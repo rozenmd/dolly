@@ -41,8 +41,9 @@ export function toolInputSchema(schema: Tool["input_schema"]): ToolFields {
  * that is not valid with `u` keeps zod's flagless compilation.
  *
  * The check reads its `def.pattern` on every parse, so replacing it there is enough. The walk
- * follows every schema reachable from the imported one, so nested and future patterns (and
- * `patternProperties` keys, which zod also compiles as string regexes) are covered.
+ * follows every schema reachable from the imported one, so nested and future property patterns
+ * are covered. `patternProperties` and `propertyNames` keys keep zod's flagless reading: zod
+ * also tests them in guards this walk can't reach, and both readings must agree.
  */
 function unicodePatterns(root: z.ZodType) {
   const seen = new Set<unknown>();
@@ -61,7 +62,11 @@ function unicodePatterns(root: z.ZodType) {
       // A `$ref` imports as a lazy schema: its target is only reachable through the getter.
       if (value instanceof z.ZodLazy) pending.push(value.unwrap());
 
-      pending.push(value._zod.def);
+      // A `patternProperties` key regex is left as zod compiled it: zod's `additionalProperties:
+      // false` guard tests the same pattern again with its own flagless copy, out of reach here,
+      // and the two must agree on which keys match.
+      if (value instanceof z.ZodRecord) pending.push(value._zod.def.valueType);
+      else pending.push(value._zod.def);
     } else if (Array.isArray(value)) {
       pending.push(...value);
     } else if (value instanceof Object && !(value instanceof Function)) {

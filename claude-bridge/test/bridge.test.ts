@@ -784,6 +784,23 @@ const workspaceTool = {
   },
 };
 
+/** Strict `patternProperties`: a key must match the pattern, and its value then be a number. */
+const labelsTool = {
+  name: "labels",
+  description: "Set labels",
+  input_schema: {
+    type: "object",
+    properties: {
+      labels: {
+        type: "object",
+        patternProperties: { [String.raw`^[^\p{Cc}]+$`]: { type: "number" } },
+        additionalProperties: false,
+      },
+    },
+    required: ["labels"],
+  },
+};
+
 test("validates Unicode patterns in client tool schemas as Dolly does", async () => {
   const read = (path: string) => ({
     operation: { action: "read_file", repository: "rozenmd/dolly", path, ref: "main" },
@@ -806,6 +823,7 @@ test("validates Unicode patterns in client tool schemas as Dolly does", async ()
     ["toolu_dotdot", "github", read("src/../secrets")],
     ["toolu_absolute", "github", read("/etc/passwd")],
     ["toolu_ref_control", "workspace", { action: "checkout", ref: "main\u0000" }],
+    ["toolu_labels", "labels", { labels: { "name\u0007": "wrong" } }],
   ];
 
   replies.push(
@@ -821,8 +839,9 @@ test("validates Unicode patterns in client tool schemas as Dolly does", async ()
     { content: [{ type: "text", text: "Checked." }], stop: "end_turn" },
   );
 
+  const tools = [githubTool, workspaceTool, labelsTool];
   const messages: ClientMessage[] = [{ role: "user", content: "Read those files" }];
-  const reply = await ask(messages, "conversation-patterns", [githubTool, workspaceTool]);
+  const reply = await ask(messages, "conversation-patterns", tools);
   const calls = reply.content.filter((block) => block.type === "tool_use");
 
   // Every call the schema allows reaches the client, with the arguments the model gave.
@@ -843,7 +862,7 @@ test("validates Unicode patterns in client tool schemas as Dolly does", async ()
     },
   );
 
-  const answer = await ask(messages, "conversation-patterns", [githubTool, workspaceTool]);
+  const answer = await ask(messages, "conversation-patterns", tools);
 
   assert.deepEqual(answer.content, [{ type: "text", text: "Checked." }]);
   assert.equal(requests.length, 2);
