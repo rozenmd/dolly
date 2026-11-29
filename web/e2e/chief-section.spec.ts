@@ -59,21 +59,34 @@ const sessions: SavedSession[] = [
 let saved: Partial<Preferences> = {};
 const writes: unknown[] = [];
 
+// Sessions a test adds to the list.
+let extra: SavedSession[] = [];
+
+// How long the next save takes to reach the server, to model a slow request.
+let nextWriteDelay = 0;
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 test.beforeEach(async ({ page }) => {
   saved = {};
   writes.length = 0;
+  extra = [];
+  nextWriteDelay = 0;
 
-  await page.route("**/api/**", (route) => {
+  await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
 
-    if (path === "/api/sessions") return route.fulfill({ json: sessions });
+    if (path === "/api/sessions") return route.fulfill({ json: [...sessions, ...extra] });
 
     if (path === "/api/settings/chief") return route.fulfill({ json: { name: "Dolly" } });
 
     if (path === "/api/settings/preferences") {
       if (request.method() === "PUT") {
         const body = Schema.decodeUnknownSync(PreferencesBody)(request.postDataJSON());
+        const delay = nextWriteDelay;
+        nextWriteDelay = 0;
+        await pause(delay);
         writes.push(body);
         saved = { ...saved, ...body };
       }
@@ -175,6 +188,50 @@ test("closing the section saves it for the owner, and a fresh browser opens it c
   await expect
     .poll(() => writes)
     .toEqual([{ chiefWorkspacesOpen: false }, { chiefWorkspacesOpen: true }]);
+});
+
+test("saves toggles in click order even when a save is slow", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/workspace/human-1/session/human-1");
+  await expect(chiefList(page)).toBeVisible();
+
+  // The close is slow to arrive; the reopen right after it must still be what the server keeps.
+  nextWriteDelay = 1_500;
+  await toggle(page).click();
+  await toggle(page).click();
+  await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+  await expect
+    .poll(() => writes)
+    .toEqual([{ chiefWorkspacesOpen: false }, { chiefWorkspacesOpen: true }]);
+  expect(saved).toEqual({ chiefWorkspacesOpen: true });
+});
+
+test("a closed section's workspaces are not offered by Show older", async ({ page }) => {
+  // Only the chief's workspaces have older ones.
+  extra = Array.from({ length: 6 }, (_, index) =>
+    session({
+      id: `old-${index}`,
+      parentId: "chief",
+      title: `Old delegated ${index}`,
+      updatedAt: now - (10 + index) * 86_400_000,
+    }),
+  );
+  saved = { chiefWorkspacesOpen: false };
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/workspace/human-1/session/human-1");
+  await expect(ownList(page)).toContainText("Redesign onboarding flow");
+
+  // Closed, it counts every one of its workspaces and leaves nothing for Show older.
+  const heading = page.getByRole("button", { name: /^From Dolly 9/ });
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("button", { name: /^Show older/ })).toHaveCount(0);
+
+  // Open, the old ones wait behind Show older as in Recent.
+  await heading.click();
+  await expect(chiefList(page).locator(".workspace-row")).toHaveCount(5);
+  await page.getByRole("button", { name: "Show older (4)", exact: true }).click();
+  await expect(chiefList(page).locator(".workspace-row")).toHaveCount(9);
 });
 
 test("screenshots the sidebar on desktop and phone", async ({ page }) => {

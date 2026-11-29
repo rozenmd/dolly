@@ -253,7 +253,6 @@ export function Sidebar({
   const owned = split(false);
   const delegated = split(true);
   const searched = Boolean(query.trim());
-  const older = owned.older + delegated.older;
 
   const unfold = (list: typeof owned) => (showOlder || searched ? list.unpinned : list.recent);
 
@@ -264,9 +263,15 @@ export function Sidebar({
 
   const filtered = visible.filter(matches);
   const pinned = archived ? [] : lists.pinned.filter(matches);
-  const fromChief = archived ? [] : unfold(delegated).filter(matches);
   // A search looks through the section even when it is closed, without changing the preference.
   const chiefExpanded = chiefOpen || searched;
+
+  // A closed section counts all its workspaces, and "Show older" counts only rows it can reveal.
+  const fromChief = archived
+    ? []
+    : (chiefExpanded ? unfold(delegated) : delegated.unpinned).filter(matches);
+
+  const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
   const item = (row: WorkspaceRow) => (
     <SidebarRow

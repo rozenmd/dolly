@@ -31,6 +31,8 @@ export function useChiefSectionOpen() {
   const [open, setOpen] = useState(readHint);
   // A toggle before the saved preference arrives wins over it.
   const toggled = useRef(false);
+  // Saves go out one at a time, so the server keeps the last click, not the slowest request.
+  const saving = useRef(Promise.resolve());
 
   useEffect(() => {
     let live = true;
@@ -57,7 +59,12 @@ export function useChiefSectionOpen() {
     setOpen(next);
     writeHint(next);
     // A failed save leaves this browser's choice in place; the next load reads the server again.
-    preferences({ chiefWorkspacesOpen: next }).catch(() => undefined);
+    saving.current = saving.current.then(() =>
+      preferences({ chiefWorkspacesOpen: next }).then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
   };
 
   return [open, toggle] as const;
