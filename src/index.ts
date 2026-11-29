@@ -24,6 +24,7 @@ import type { Env } from "./env";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
 import { SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
+import { PREFERENCES_RULE, PreferencesChange } from "./preferences";
 import { HISTORY_PAGE_LIMIT } from "./transcript-window";
 
 const CHIEF_NAME_RULE = `Expected a name of 1 to ${CHIEF_NAME_MAX} characters without control characters`;
@@ -426,6 +427,29 @@ app.put("/api/settings/chief", (c) =>
       );
 
       return result ? c.json(result) : c.json({ error: CHIEF_NAME_RULE }, 400);
+    }),
+  ),
+);
+
+app.get("/api/settings/preferences", (c) =>
+  handle(
+    c,
+    rpc("settings.preferences.read", async () => c.json(await owner(c).preferences())),
+  ),
+);
+
+app.put("/api/settings/preferences", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(PreferencesChange)),
+        Effect.mapError(() => new InvalidInput({ message: PREFERENCES_RULE })),
+      );
+
+      return c.json(
+        yield* rpc("settings.preferences.write", async () => await owner(c).setPreferences(input)),
+      );
     }),
   ),
 );

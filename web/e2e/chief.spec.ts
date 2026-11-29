@@ -214,9 +214,17 @@ test("lists each session the chief spawns as a workspace of its repository, mark
 
   if (shots) await page.screenshot({ path: `${shots}/chief-spawned-desktop.png` });
 
-  await expect(workspaces.locator(".workspace-row")).toHaveCount(2);
+  // It is listed in the chief's own section, above Recent, rather than among the owner's.
+  const fromChief = page.getByRole("navigation", {
+    name: "Workspaces from chief of staff",
+    exact: true,
+  });
 
-  const delegated = workspaces
+  await expect(page.getByRole("button", { name: "From Dolly 1", exact: true })).toBeVisible();
+  await expect(fromChief.locator(".workspace-row")).toHaveCount(1);
+  await expect(workspaces.locator(".workspace-row")).toHaveCount(1);
+
+  const delegated = fromChief
     .locator(".workspace-row")
     .filter({ hasText: "Fix the sidebar grouping" });
 
@@ -227,8 +235,8 @@ test("lists each session the chief spawns as a workspace of its repository, mark
 
   // Other sessions' children, and the delegated session's own, stay with their parent.
   await expect(workspaces).not.toContainText("Child of recent work");
-  await expect(workspaces).not.toContainText("Read the CI logs");
-  await expect(workspaces.locator(".workspace-from")).toHaveCount(1);
+  await expect(fromChief).not.toContainText("Read the CI logs");
+  await expect(fromChief.locator(".workspace-from")).toHaveCount(1);
 
   // It opens as its own workspace, with a breadcrumb back to the chief and no keep-as-tab toggle.
   await delegated.click();
@@ -245,5 +253,5 @@ test("lists each session the chief spawns as a workspace of its repository, mark
 
   if (shots) await page.screenshot({ path: `${shots}/chief-spawned-phone.png` });
 
-  await expect(workspaces).toContainText("Fix the sidebar grouping");
+  await expect(fromChief).toContainText("Fix the sidebar grouping");
 });

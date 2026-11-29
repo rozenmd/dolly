@@ -1,6 +1,6 @@
 import { useState, type SVGProps } from "react";
 import { Link } from "@tanstack/react-router";
-import { ChevronDownIcon, XMarkIcon } from "@heroicons/react/16/solid";
+import { ChevronDownIcon, ChevronRightIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import {
   ArchiveBoxIcon,
   BoltIcon,
@@ -12,6 +12,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { ago } from "../lib/time";
 import { sessionList } from "../lib/session-list";
+import { useChiefSectionOpen } from "../lib/chief-section";
 import { IconButton, Input, RepoBadge } from "./ui";
 import type { SavedSession } from "../lib/api";
 
@@ -235,22 +236,42 @@ export function Sidebar({
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
   const [showOlder, setShowOlder] = useState(false);
+  const [chiefOpen, toggleChief] = useChiefSectionOpen();
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
   const workspaces = chief ? rows.filter((row) => row !== chief) : rows;
   const lists = sessionList(workspaces, selected, now);
 
-  const visible = archived
-    ? lists.archived
-    : showOlder || query.trim()
-      ? lists.unpinned
-      : lists.recent;
+  // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
+  const split = (fromChief: boolean) =>
+    sessionList(
+      workspaces.filter((row) => Boolean(row.from) === fromChief),
+      selected,
+      now,
+    );
+
+  const owned = split(false);
+  const delegated = split(true);
+  const searched = Boolean(query.trim());
+
+  const unfold = (list: typeof owned) => (showOlder || searched ? list.unpinned : list.recent);
+
+  const visible = archived ? lists.archived : unfold(owned);
 
   const matches = (row: WorkspaceRow) =>
     `${row.title} ${row.repository}`.toLowerCase().includes(query.trim().toLowerCase());
 
   const filtered = visible.filter(matches);
   const pinned = archived ? [] : lists.pinned.filter(matches);
+  // A search looks through the section even when it is closed, without changing the preference.
+  const chiefExpanded = chiefOpen || searched;
+
+  // A closed section counts all its workspaces, and "Show older" counts only rows it can reveal.
+  const fromChief = archived
+    ? []
+    : (chiefExpanded ? unfold(delegated) : delegated.unpinned).filter(matches);
+
+  const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
   const item = (row: WorkspaceRow) => (
     <SidebarRow
@@ -364,14 +385,45 @@ export function Sidebar({
             </nav>
           </>
         )}
-        {workspaces.length > 0 && (archived || filtered.length > 0 || pinned.length === 0) && (
-          <p className="sidebar-group">
-            {archived ? "Archived" : "Recent"} <span>{filtered.length}</span>
-          </p>
+        {fromChief.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="sidebar-group sidebar-group-toggle"
+              aria-expanded={chiefExpanded}
+              aria-controls="chief-workspaces"
+              disabled={searched}
+              onClick={toggleChief}
+            >
+              <ChevronRightIcon className="sidebar-group-chevron" aria-hidden="true" />
+              <span className="sidebar-group-name">
+                From {chief?.title ?? "chief of staff"}
+              </span>{" "}
+              <span>{fromChief.length}</span>
+              {!chiefExpanded && fromChief.some((row) => row.running) && (
+                <span className="status-dot working pulse" aria-label="Agent working" />
+              )}
+            </button>
+            {chiefExpanded && (
+              <nav
+                id="chief-workspaces"
+                className="workspace-list"
+                aria-label="Workspaces from chief of staff"
+              >
+                {fromChief.map(item)}
+              </nav>
+            )}
+          </>
         )}
+        {workspaces.length > 0 &&
+          (archived || filtered.length > 0 || pinned.length + fromChief.length === 0) && (
+            <p className="sidebar-group">
+              {archived ? "Archived" : "Recent"} <span>{filtered.length}</span>
+            </p>
+          )}
         <nav className="workspace-list" aria-label="Workspaces">
           {filtered.map(item)}
-          {query && filtered.length === 0 && pinned.length === 0 && (
+          {query && filtered.length === 0 && pinned.length === 0 && fromChief.length === 0 && (
             <p className="sidebar-empty">No matching workspaces.</p>
           )}
           {connected && workspaces.length === 0 && (
@@ -381,9 +433,9 @@ export function Sidebar({
             <p className="sidebar-empty">No archived workspaces.</p>
           )}
         </nav>
-        {!archived && lists.older > 0 && !query.trim() && (
+        {!archived && older > 0 && !searched && (
           <button type="button" className="nav-row" onClick={() => setShowOlder(!showOlder)}>
-            {showOlder ? "Hide older" : `Show older (${lists.older})`}
+            {showOlder ? "Hide older" : `Show older (${older})`}
           </button>
         )}
         <button
