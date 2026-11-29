@@ -102,7 +102,7 @@ function lastResults(body: UpstreamBody) {
 
 type Block =
   | { type: "text"; text: string }
-  | { type: "tool_use"; id: string; name: string; input: Record<string, string | number> };
+  | { type: "tool_use"; id: string; name: string; input: JsonObject };
 
 type Reply = { content: Block[]; stop: "end_turn" | "tool_use" | "max_tokens" };
 
@@ -513,7 +513,11 @@ const ClientReply = z.object({
 });
 
 /** One client request, as Dolly's agent loop makes it: the whole conversation each time. */
-async function ask(messages: ClientMessage[], session: string, tools = [webFetchTool]) {
+async function ask(
+  messages: ClientMessage[],
+  session: string,
+  tools: z.input<typeof MessagesRequest>["tools"] = [webFetchTool],
+) {
   const response = await send(
     { stream: false, system: "You are Dolly.", messages, tools },
     session,
@@ -727,6 +731,154 @@ test(
     assert.doesNotMatch(replayed, TURN_ENDING);
   },
 );
+
+/** Dolly's repository-path pattern (src/github-contracts.ts), as its JSON Schema carries it. */
+const REPOSITORY_PATH = String.raw`^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\p{Cc}\\]+$`;
+
+/** The shape of Dolly's github tool: an operation union whose path fields carry the pattern. */
+const githubTool = {
+  name: "github",
+  description: "Read files from GitHub",
+  input_schema: {
+    type: "object",
+    properties: {
+      operation: {
+        anyOf: [
+          {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["read_file"] },
+              repository: { type: "string" },
+              path: { type: "string", minLength: 1, maxLength: 512, pattern: REPOSITORY_PATH },
+              ref: { type: "string" },
+            },
+            required: ["action", "repository", "path", "ref"],
+          },
+          {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["list_files"] },
+              repository: { type: "string" },
+              path: { type: "string", pattern: REPOSITORY_PATH },
+            },
+            required: ["action", "repository"],
+          },
+        ],
+      },
+    },
+    required: ["operation"],
+  },
+};
+
+/** The shape of Dolly's workspace tool: `ref` must hold no control character (src/workspace.ts). */
+const workspaceTool = {
+  name: "workspace",
+  description: "Check out a repository",
+  input_schema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["checkout"] },
+      ref: { type: "string", minLength: 1, maxLength: 200, pattern: String.raw`^[^\p{Cc}]+$` },
+    },
+    required: ["action"],
+  },
+};
+
+/** Strict `patternProperties`: a key must match the pattern, and its value then be a number. */
+const labelsTool = {
+  name: "labels",
+  description: "Set labels",
+  input_schema: {
+    type: "object",
+    properties: {
+      labels: {
+        type: "object",
+        patternProperties: { [String.raw`^[^\p{Cc}]+$`]: { type: "number" } },
+        additionalProperties: false,
+      },
+    },
+    required: ["labels"],
+  },
+};
+
+test("validates Unicode patterns in client tool schemas as Dolly does", async () => {
+  const read = (path: string) => ({
+    operation: { action: "read_file", repository: "rozenmd/dolly", path, ref: "main" },
+  });
+
+  const accepted: Array<[string, string, JsonObject]> = [
+    ["toolu_frontier", "github", read("proof/fleet-search/FRONTIER.md")],
+    ["toolu_braces", "github", read("src/{a}.ts")],
+    ["toolu_unicode", "github", read("docs/Ünïcödé.md")],
+    [
+      "toolu_list",
+      "github",
+      { operation: { action: "list_files", repository: "a/b", path: "pc/C" } },
+    ],
+    ["toolu_ref", "workspace", { action: "checkout", ref: "chore/cleanup-{deps}" }],
+  ];
+
+  const refused: Array<[string, string, JsonObject]> = [
+    ["toolu_control", "github", read("src/a\u0007b.ts")],
+    ["toolu_dotdot", "github", read("src/../secrets")],
+    ["toolu_absolute", "github", read("/etc/passwd")],
+    ["toolu_ref_control", "workspace", { action: "checkout", ref: "main\u0000" }],
+    ["toolu_labels", "labels", { labels: { "name\u0007": "wrong" } }],
+  ];
+
+  replies.push(
+    {
+      content: [...accepted, ...refused].map(([id, name, input]) => ({
+        type: "tool_use" as const,
+        id,
+        name: `mcp__dolly__${name}`,
+        input,
+      })),
+      stop: "tool_use",
+    },
+    { content: [{ type: "text", text: "Checked." }], stop: "end_turn" },
+  );
+
+  const tools = [githubTool, workspaceTool, labelsTool];
+  const messages: ClientMessage[] = [{ role: "user", content: "Read those files" }];
+  const reply = await ask(messages, "conversation-patterns", tools);
+  const calls = reply.content.filter((block) => block.type === "tool_use");
+
+  // Every call the schema allows reaches the client, with the arguments the model gave.
+  assert.deepEqual(
+    calls.map((call) => [call.id, call.name, call.input]),
+    accepted,
+  );
+
+  messages.push(
+    { role: "assistant", content: reply.content },
+    {
+      role: "user",
+      content: calls.map((call) => ({
+        type: "tool_result" as const,
+        tool_use_id: call.id,
+        content: "ok",
+      })),
+    },
+  );
+
+  const answer = await ask(messages, "conversation-patterns", tools);
+
+  assert.deepEqual(answer.content, [{ type: "text", text: "Checked." }]);
+  assert.equal(requests.length, 2);
+
+  // The others fail Claude Code's validation against the same schema: the model is told so
+  // with the next round's results, and the client never saw them.
+  const refusals = lastResults(requests[1]!.body).filter((block) =>
+    refused.some(([id]) => id === block.tool_use_id),
+  );
+
+  assert.deepEqual(
+    refusals.map((block) => block.tool_use_id).sort(),
+    refused.map(([id]) => id).sort(),
+  );
+  assert.ok(refusals.every((block) => block.is_error));
+});
 
 test("hands over a complete tool call from a reply that hit the output limit", async () => {
   replies.push(
