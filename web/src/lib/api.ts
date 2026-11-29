@@ -509,6 +509,8 @@ export type ApiBody = {
   images?: readonly { mimeType: string; data: string }[];
   /** While a run works: join it at its next step instead of queueing for the next turn. */
   steer?: boolean;
+  /** The sidebar's section of workspaces the chief of staff started is open (preferences). */
+  chiefWorkspacesOpen?: boolean;
   /** The queued follow-ups' submission IDs, in their new order. */
   order?: readonly number[];
   model?: string | null;
@@ -598,6 +600,24 @@ export async function chiefSettings(name?: string) {
       : await request("/settings/chief", { name }, undefined, "PUT");
 
   return Schema.decodeUnknownSync(Schema.fromJsonString(ChiefSettings))(text);
+}
+
+/** The owner's interface preferences, saved on the server so they follow the owner across browsers. */
+export const Preferences = Schema.Struct({
+  /** Whether the sidebar's section of workspaces the chief of staff started is expanded. */
+  chiefWorkspacesOpen: Schema.Boolean,
+});
+
+export type Preferences = typeof Preferences.Type;
+
+/** Reads the owner's preferences, or saves a change to some of them and returns them all. */
+export async function preferences(change?: Partial<Preferences>) {
+  const text =
+    change === undefined
+      ? await request("/settings/preferences")
+      : await request("/settings/preferences", change, undefined, "PUT");
+
+  return Schema.decodeUnknownSync(Schema.fromJsonString(Preferences))(text);
 }
 
 /** How Claude requests go out: straight from the Worker, or through the real Claude Code. */
