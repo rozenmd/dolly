@@ -146,6 +146,11 @@ it("reuses installed and cached toolchains, and re-verifies what the cache retur
     "cache",
   );
 
+  const bloated = workspaceConfig(
+    { repository: `fixture/bloat-go-${crypto.randomUUID()}` },
+    "cache",
+  );
+
   const poisoned = workspaceConfig(
     { repository: `fixture/poison-go-${crypto.randomUUID()}` },
     "cache",
@@ -157,7 +162,9 @@ it("reuses installed and cached toolchains, and re-verifies what the cache retur
 mkdir -p /workspace/repo /workspace/scripts
 cd /workspace/repo
 git init -q
-printf '%s\\n' 'module example.com/fixture' '' 'go 1.22.0' '' 'toolchain go1.22.12' > go.mod
+# A requirement with no go.sum: \`go mod download\` in the checkout would create one.
+printf '%s\\n' 'module example.com/fixture' '' 'go 1.22.0' '' 'toolchain go1.22.12' '' 'require golang.org/x/text v0.21.0' > go.mod
+cp go.mod /workspace/scripts/go.mod.orig
 printf '%s\\n' 'package main' '' 'func main() { println("hello") }' > main.go`),
     ).toMatchObject({ exitCode: 0 });
     await withCache(sandbox, reused, token);
@@ -165,7 +172,10 @@ printf '%s\\n' 'package main' '' 'func main() { println("hello") }' > main.go`),
     const first = await sandbox.run(`set -eu
 cd /workspace/repo
 ${setup}
-go run .`);
+# The modules were prefetched into the module cache, and the checkout is as it was.
+test -d "$(go env GOMODCACHE)/golang.org/x/text@v0.21.0"
+cmp go.mod /workspace/scripts/go.mod.orig
+test ! -e go.sum`);
 
     expect(first.exitCode, first.stdout + first.stderr).toBe(0);
     expect(first.stdout).toContain(
@@ -215,6 +225,35 @@ go version`);
       "toolchains: installed Go 1.22.12 for go.mod toolchain (1.22.12) from upstream",
     );
     expect(replaced.stdout).toContain("go version go1.22.12 linux/amd64");
+    // A cache entry that expands past the limit is refused while streaming, not buffered.
+    await withCache(sandbox, bloated, token);
+
+    const bounded = await sandbox.run(`set -eu
+rm -rf "$HOME/.cache/dolly-toolchains" /usr/local/bin/go /usr/local/bin/gofmt
+cd /workspace/scripts
+python3 -I -c '
+import sys, tarfile
+class Zeros:
+    def read(self, size):
+        return bytes(size)
+info = tarfile.TarInfo("toolchain.zip")
+info.size = 1100 * 1024 * 1024
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
+    tar.addfile(info, Zeros())
+' | zstd -q -o bloated.tar.zst
+key=$(cd /usr/local/lib && python3 -c 'import toolchains; print(toolchains.cache_key("go", "1.22.12", ["toolchain.zip"]))')
+curl -s -o /dev/null -w '%{http_code}\\n' -H "X-Dolly-Dependency-Cache: ${token}" -H 'Content-Type: application/zstd' --upload-file bloated.tar.zst "http://dependencies.workspace/v1/$key"
+rm bloated.tar.zst
+cd /workspace/repo
+${setup}
+go version`);
+
+    expect(bounded.exitCode, bounded.stdout + bounded.stderr).toBe(0);
+    expect(bounded.stdout).toMatch(/^201\n/);
+    expect(bounded.stdout).toContain(
+      "toolchains: installed Go 1.22.12 for go.mod toolchain (1.22.12) from upstream",
+    );
+    expect(bounded.stdout).toContain("go version go1.22.12 linux/amd64");
   } finally {
     await sandbox.restart();
   }

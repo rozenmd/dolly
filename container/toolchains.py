@@ -17,7 +17,6 @@ per version, so a second setup in the same container reuses them.
 """
 import base64
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -41,6 +40,8 @@ HASHICORP_KEY = next(
 )
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 MAX_DOWNLOAD = 512 * 1024 * 1024
+# The largest expanded cache archive accepted: a toolchain's artifacts, uncompressed.
+MAX_EXPANDED = 1024 * 1024 * 1024
 # Spellings asdf and mise use for each toolchain this module installs.
 NAMES = {"go": "go", "golang": "go", "terraform": "terraform"}
 # Declared through node_runtime.py's own files; never reported as unsupported here.
@@ -118,12 +119,54 @@ def go_mod(root):
     return Declared("go", go[1], "go.mod go") if go else None
 
 
+HCL_TOKEN = re.compile(
+    r'(?P<comment>#[^\n]*|//[^\n]*|/\*.*?\*/)'
+    r'|(?P<string>"(?:\\.|[^"\\\n])*")'
+    r'|(?P<word>[A-Za-z_][A-Za-z0-9_-]*)'
+    r'|(?P<open>\{)|(?P<close>\})|(?P<equals>=(?!=))|(?P<newline>\n)|(?P<other>\S)',
+    re.S,
+)
+
+
+def terraform_constraints(text):
+    """`required_version` strings set directly in top-level `terraform` blocks.
+
+    A small scanner that skips comments and strings and tracks brace depth, so a local,
+    variable or nested block attribute of the same name is not mistaken for the CLI
+    constraint.
+    """
+    found, depth, header, block, line = [], 0, [], None, []
+    for match in HCL_TOKEN.finditer(text):
+        kind, value = match.lastgroup, match[0]
+        if kind == "comment":
+            continue
+        if kind == "open":
+            if depth == 0:
+                block = header[0] if header else None
+            depth += 1
+            header, line = [], []
+        elif kind == "close":
+            depth = max(depth - 1, 0)
+            if depth == 0:
+                block = None
+            header, line = [], []
+        elif kind == "newline":
+            if block == "terraform" and depth == 1 and len(line) == 3 and line[0] == ("word", "required_version") and line[1][0] == "equals" and line[2][0] == "string":
+                found.append(json.loads(line[2][1]))
+            line = []
+        else:
+            if depth == 0:
+                header.append(value)
+            line.append((kind, value))
+    return found
+
+
 def required_version(root):
     """Terraform's required_version constraints from the root module's .tf files."""
     constraints, sources = [], []
     for path in sorted(root.glob("*.tf")):
-        for match in re.finditer(r'(?m)^\s*required_version\s*=\s*"([^"]+)"', path.read_text()):
-            constraints.append(match[1])
+        for constraint in terraform_constraints(path.read_text() + "\n"):
+            constraints.append(constraint)
             sources.append(path.name)
     if not constraints:
         return None
@@ -283,23 +326,57 @@ def broker(method, key, path):
     return 0 if result.returncode else int(result.stdout or 0)
 
 
+class BoundedReader:
+    """A stream that fails once more than `limit` bytes have been read from it."""
+
+    def __init__(self, stream, limit):
+        self.stream, self.limit, self.size = stream, limit, 0
+
+    def read(self, size=-1):
+        data = self.stream.read(min(size, 1024 * 1024) if size and size > 0 else 1024 * 1024)
+        self.size += len(data)
+        if self.size > self.limit:
+            raise ValueError("cached toolchain archive exceeds its expanded limit")
+        return data
+
+
 def restore_artifacts(key, files, directory):
-    """Unpack exactly the named regular files from a cached archive, or return False."""
+    """Unpack exactly the named regular files from a cached archive, or return False.
+
+    The archive is streamed through a byte limit, so an oversized entry fails here and
+    setup falls back to upstream instead of buffering it.
+    """
     archive = directory / "cached.tar.zst"
+    extracted = []
     try:
         if broker("GET", key, archive) != 200:
             return False
-        tarball = subprocess.run(
-            ["zstd", "-q", "-d", "-c", "--memory=256MB", str(archive)], capture_output=True, check=True,
-        ).stdout
-        with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:") as tar:
-            members = tar.getmembers()
-            if sorted(member.name for member in members) != sorted(files) or not all(m.isfile() for m in members):
-                return False
-            for member in members:
-                tar.extract(member, directory, filter="data")
+        with subprocess.Popen(
+            ["zstd", "-q", "-d", "-c", "--memory=256MB", str(archive)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as decoder:
+            try:
+                reader = BoundedReader(decoder.stdout, MAX_EXPANDED)
+                with tarfile.open(fileobj=reader, mode="r|") as tar:
+                    for member in tar:
+                        if member.name not in files or not member.isfile() or member.name in extracted:
+                            raise ValueError("unexpected member in cached toolchain archive")
+                        tar.extract(member, directory, filter="data")
+                        extracted.append(member.name)
+                # Drain through the bound so zstd's own checksum is checked.
+                while reader.read(1024 * 1024):
+                    pass
+                if decoder.wait() != 0:
+                    raise ValueError("invalid zstd archive")
+            finally:
+                if decoder.poll() is None:
+                    decoder.kill()
+        if sorted(extracted) != sorted(files):
+            raise ValueError("cached toolchain archive is incomplete")
         return True
     except Exception:
+        for name in extracted:
+            (directory / name).unlink(missing_ok=True)
         return False
     finally:
         archive.unlink(missing_ok=True)
@@ -549,11 +626,27 @@ def prepare(root=Path("."), report=print, failed=None):
 
 
 def download_dependencies(root=Path(".")):
-    """Fetch Go modules for the root module, so builds and tests start offline-ready.
+    """Prefetch the root module's Go modules into the module cache.
 
-    Returns the failed command's description, or None. Vendored modules need nothing.
+    `go mod download` may rewrite go.mod or create go.sum, so it runs on a copy of
+    those two files in a scratch directory and only the shared module cache keeps
+    the result: the checkout is never touched. Workspaces, vendored modules and
+    local `replace` directories need the real tree, so they are left to the first
+    build. Returns the failure to report, or None.
     """
-    if not (root / "go.mod").is_file() or (root / "vendor/modules.txt").is_file() or not shutil.which("go"):
+    module = root / "go.mod"
+    if not module.is_file() or not shutil.which("go"):
         return None
-    code = subprocess.run(["go", "mod", "download"], cwd=root, stdin=subprocess.DEVNULL).returncode
+    if (root / "vendor/modules.txt").is_file() or (root / "go.work").is_file():
+        return None
+    if re.search(r"=>\s*(?:\.{1,2}/|/)", module.read_text()):
+        return None
+    with tempfile.TemporaryDirectory(prefix="dolly-go-modules-") as scratch:
+        for name in ("go.mod", "go.sum"):
+            if (root / name).is_file():
+                shutil.copyfile(root / name, Path(scratch) / name)
+        code = subprocess.run(
+            ["go", "mod", "download"], cwd=scratch, stdin=subprocess.DEVNULL,
+            env={**os.environ, "GOFLAGS": "-mod=mod", "GOWORK": "off"},
+        ).returncode
     return f"go mod download exited {code}" if code else None

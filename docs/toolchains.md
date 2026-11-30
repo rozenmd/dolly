@@ -30,8 +30,11 @@ Version forms:
 After installing, setup also fetches the toolchain's own dependencies when that is cheap,
 standard and leaves the checkout untouched:
 
-- **Go:** `go mod download` for the root module (skipped when `vendor/modules.txt` exists).
-  `go env -w GOBIN=/usr/local/bin` makes `go install`ed tools land on `PATH`.
+- **Go:** `go mod download` for the root module, run on a scratch copy of `go.mod` and
+  `go.sum` so only the shared module cache changes and the checkout is never rewritten.
+  Skipped for vendored modules, `go.work` workspaces and local `replace` directories, which
+  `go` fetches on the first build instead. `go env -w GOBIN=/usr/local/bin` makes
+  `go install`ed tools land on `PATH`.
 - **Terraform:** nothing. `terraform init` writes `.terraform/` and can create a lock file,
   so it is left to the agent or the repository's setup hook.
 
@@ -40,6 +43,14 @@ A repository that declares nothing gets nothing new. Tools named in `.tool-versi
 setup log as `toolchains: not installing …`, so an agent knows to use the setup hook instead.
 
 ## Where installs live and how they are cached
+
+HashiCorp's key is `container/keys/hashicorp.asc` (primary fingerprint
+`C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F`). It merges the certificate HashiCorp
+publishes today, at `https://www.hashicorp.com/.well-known/pgp-key.txt`, with the 2021
+self-signatures that `hashicorp/hc-install` shipped before the key's expiry was extended in 2026. A release signature is checked against the binding that was valid when it was made,
+so releases from 2021 to 2026 need the older self-signatures. Every self-signature is made
+by the primary key and checked by `sqv`, so merging them adds no trust. When HashiCorp
+extends the key again, append the new certificate's signatures the same way.
 
 Each install goes to `~/.cache/dolly-toolchains/<tool>/<version>` and is linked into
 `/usr/local/bin`, so a second setup in the same sandbox reuses it.
