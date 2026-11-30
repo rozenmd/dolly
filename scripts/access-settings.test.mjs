@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 test("missing settings keep an unconfigured deployment fail-closed", () => {
-  assert.deepEqual(readAccessSettings(fixture().target), {
+  assert.deepEqual(readAccessSettings(fixture().target, {}), {
     ACCESS_AUD: "",
     ACCESS_TEAM_DOMAIN: "",
     PR_SCREENSHOTS_URL: "",
@@ -68,4 +68,27 @@ test("malformed generated configuration fails rather than silently disabling Acc
   const { target } = fixture();
   writeFileSync(target, "{}");
   assert.throws(() => readAccessSettings(target));
+});
+
+test("build variables configure Access when the generated file is absent", () => {
+  const { ACCESS_AUD, ACCESS_TEAM_DOMAIN, PR_SCREENSHOTS_URL } = settings;
+  const env = { ACCESS_AUD, ACCESS_TEAM_DOMAIN, PR_SCREENSHOTS_URL, WORKERS_CI: "1" };
+  assert.deepEqual(readAccessSettings(fixture().target, env), {
+    ACCESS_AUD,
+    ACCESS_TEAM_DOMAIN,
+    PR_SCREENSHOTS_URL,
+  });
+});
+
+test("a Workers Builds deploy without Access variables fails", () => {
+  assert.throws(() => readAccessSettings(fixture().target, { WORKERS_CI: "1" }));
+  assert.throws(() =>
+    readAccessSettings(fixture().target, { ACCESS_AUD: "a".repeat(64), ACCESS_TEAM_DOMAIN: "" }),
+  );
+});
+
+test("the generated file wins over build variables", () => {
+  const { target } = fixture();
+  writeFileSync(target, JSON.stringify(settings));
+  assert.deepEqual(readAccessSettings(target, { WORKERS_CI: "1" }), settings);
 });

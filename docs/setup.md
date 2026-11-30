@@ -89,6 +89,17 @@ pnpm exec cf auth whoami
 
 **Check:** open `https://<DOLLY_ACCESS_HOSTNAME>`. The Cloudflare Access login page opens. Enter one of the emails from `DOLLY_ACCESS_EMAILS`, then enter the code that you get by email. The **Set up dolly** page opens.
 
+### Optional: deploy on push with Workers Builds
+
+To redeploy on every push to `main`, connect both Workers to the repository in Workers Builds, with root directory `/` and branch `main`:
+
+| Worker          | Build command | Deploy command                  |
+| --------------- | ------------- | ------------------------------- |
+| `dolly`         | (empty)       | `pnpm run deploy`               |
+| `dolly-ingress` | (empty)       | `pnpm --dir ingress run deploy` |
+
+`infra/access.generated.json` is never committed, so give the `dolly` build the values from that file as build variables: `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` and, if set, `PR_SCREENSHOTS_URL`. A Workers Builds deploy without them fails instead of deploying with Access unconfigured.
+
 ## 5. First-run setup in the browser
 
 Do these steps on your Dolly page.
