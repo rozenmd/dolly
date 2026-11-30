@@ -47,7 +47,7 @@ async function egress(urls: string[], networkHosts: string[] = [], init?: Reques
 
 it("lets every sandbox fetch raw.githubusercontent.com without credentials", async () => {
   const schema =
-    "https://raw.githubusercontent.com/OnlineOrNot/api-schemas/0a0a0ad28c651096f4c496d4cf1b41091e4a8ceb/openapi.json";
+    "https://raw.githubusercontent.com/example-org/api-schemas/9d4e2a7c1b8f3e6a0c5d9b2e7f4a1c8d3b6e0f92/openapi.json";
 
   const { statuses, sent } = await egress([schema], [], {
     headers: { Authorization: "Bearer secret", Cookie: "session=secret" },
@@ -59,10 +59,10 @@ it("lets every sandbox fetch raw.githubusercontent.com without credentials", asy
 
 it("still refuses other GitHub hosts and insecure raw.githubusercontent.com requests", async () => {
   const { statuses, sent } = await egress([
-    "https://codeload.github.com/OnlineOrNot/api-schemas/tar.gz/main",
-    "https://api.github.com/repos/OnlineOrNot/api-schemas",
-    "http://raw.githubusercontent.com/OnlineOrNot/api-schemas/main/openapi.json",
-    "https://raw.githubusercontent.com:8443/OnlineOrNot/api-schemas/main/openapi.json",
+    "https://codeload.github.com/example-org/api-schemas/tar.gz/main",
+    "https://api.github.com/repos/example-org/api-schemas",
+    "http://raw.githubusercontent.com/example-org/api-schemas/main/openapi.json",
+    "https://raw.githubusercontent.com:8443/example-org/api-schemas/main/openapi.json",
   ]);
 
   expect(statuses).toEqual([403, 403, 403, 403]);
