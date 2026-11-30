@@ -33,6 +33,13 @@ export const PREVIEW_SOCKET_ERROR_BINDING = "__dollyPreviewSocketError";
 /** Most WebSocket problems a screenshot reports. */
 export const MAX_PREVIEW_SOCKET_ERRORS = 5;
 
+/**
+ * The query parameter that marks the shim's ticket request. The shim asks at the socket's own
+ * path, so the browser sends exactly the cookies it would send with the WebSocket (a cookie
+ * scoped to Path=/settings goes with /settings/events); the value is a per-screenshot key.
+ */
+export const PREVIEW_TICKET_PARAM = "__dolly_preview_socket";
+
 /** The longest path and query a page may ask a ticket for. */
 export const MAX_PREVIEW_SOCKET_PATH = 4096;
 
@@ -81,6 +88,18 @@ export function ticketPath(body: string) {
   return new URL(body, "http://preview.test").origin === "http://preview.test" ? body : undefined;
 }
 
+/**
+ * The socket's path and query when url is the shim's ticket request for this screenshot's key
+ * (the marker appended last), or undefined for any other request.
+ */
+export function ticketRequestPath(url: URL, key: string) {
+  const marker = `${PREVIEW_TICKET_PARAM}=${key}`;
+
+  for (const separator of ["?", "&"])
+    if (url.search.endsWith(separator + marker))
+      return url.pathname + url.search.slice(0, -(separator + marker).length);
+}
+
 /** Split `<sandbox id>.<secret>` from the public URL; anything else is refused. */
 export function parseTicket(value: string | null) {
   const match = value === null ? null : TICKET.exec(value);
@@ -96,14 +115,14 @@ export function parseTicket(value: string | null) {
  * sandbox cannot serve (another port, wss: on the preview host) or a refused ticket is reported
  * through the console and the error binding, then left to the browser, which fails it as before.
  */
-export function previewSocketShim(hostname: string, endpoint: string) {
+export function previewSocketShim(hostname: string, key: string) {
   return `(() => {
   const scope = globalThis;
   const Native = scope.WebSocket;
   const mark = Symbol.for("dolly.previewSocket");
   if (typeof Native !== "function" || Native[mark]) return;
   const host = ${JSON.stringify(hostname)};
-  const endpoint = ${JSON.stringify(endpoint)};
+  const marker = ${JSON.stringify(`${PREVIEW_TICKET_PARAM}=`)} + ${JSON.stringify(key)};
   const binding = ${JSON.stringify(PREVIEW_SOCKET_ERROR_BINDING)};
   const report = (message) => {
     const text = "Dolly preview: " + message;
@@ -127,9 +146,9 @@ export function previewSocketShim(hostname: string, endpoint: string) {
     let status = 0, answer = "";
     try {
       const request = new XMLHttpRequest();
-      request.open("POST", endpoint, false);
-      request.setRequestHeader("Content-Type", "text/plain");
-      request.send(target.pathname + target.search);
+      // At the socket's own path, so path-scoped cookies go with it as with the socket.
+      request.open("POST", "http://" + host + target.pathname + target.search + (target.search ? "&" : "?") + marker, false);
+      request.send();
       status = request.status;
       answer = request.responseText;
     } catch (error) {
@@ -141,6 +160,13 @@ export function previewSocketShim(hostname: string, endpoint: string) {
     }
     const socket = open(new.target, [answer].concat(args.slice(1)));
     try { Object.defineProperty(socket, "url", { value: asked, enumerable: true }); } catch {}
+    // Routed, but refused before it opened: say so without the ticket URL. An ingress Worker
+    // older than the main Worker has no route for it.
+    let opened = false;
+    socket.addEventListener("open", () => { opened = true; });
+    socket.addEventListener("error", () => {
+      if (!opened) report("WebSocket " + asked + " was routed to the ingress Worker but failed before it opened; check that the ingress Worker is deployed with this version of Dolly");
+    });
     return socket;
   }
   WebSocket.prototype = Native.prototype;

@@ -507,8 +507,8 @@ const CdpEvent = Schema.Struct({
   ),
 });
 
-/** Where the page's WebSocket shim asks for tickets, and the ingress host its sockets reach. */
-export type PreviewSockets = { path: string; hostname?: string };
+/** The key marking the WebSocket shim's ticket requests, and the ingress host its sockets reach. */
+export type PreviewSockets = { key: string; hostname?: string };
 
 const AUTO_ATTACH: CdpParams = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
 
@@ -521,9 +521,9 @@ export async function routeSockets(
   cdp: PreviewCdp,
   socket: EventTarget,
   hostname: string,
-  path: string,
+  key: string,
 ) {
-  const shim = previewSocketShim(hostname, `http://${hostname}${path}`);
+  const shim = previewSocketShim(hostname, key);
   const errors: string[] = [];
 
   const install = async (sessionId?: string) => {
@@ -617,7 +617,7 @@ export async function capturePreview(
     const cdp = new PreviewCdp(socket);
     await cdp.send("Page.enable");
 
-    if (sockets) routed = await routeSockets(cdp, socket, hostname, sockets.path);
+    if (sockets) routed = await routeSockets(cdp, socket, hostname, sockets.key);
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: input.width ?? 1280,
       height: input.height ?? 800,

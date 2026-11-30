@@ -1201,7 +1201,7 @@ export class Agent extends DurableObject<Env> {
               Schema.is(Schema.String)(ingress) ? ingress : undefined,
             );
 
-            const socketPath = `/__dolly-preview/socket-${crypto.randomUUID()}`;
+            const socketKey = crypto.randomUUID();
 
             // SAFETY: PreviewOutbound is declared in the production Worker's exports.
             const exports = this.ctx.exports as Cloudflare.Exports & {
@@ -1209,7 +1209,7 @@ export class Agent extends DurableObject<Env> {
             };
 
             const outbound = exports.PreviewOutbound({
-              props: { sandboxId, token, hostname, socketPath, socketOrigin: sockets?.origin },
+              props: { sandboxId, token, hostname, socketKey, socketOrigin: sockets?.origin },
             });
 
             try {
@@ -1219,7 +1219,7 @@ export class Agent extends DurableObject<Env> {
                 hostname,
                 parsed,
                 active?.config.networkHosts,
-                { path: socketPath, hostname: sockets?.hostname },
+                { key: socketKey, hostname: sockets?.hostname },
               );
             } catch (error) {
               // The agent's to fix, so a reply rather than a failure (guidance.ts).

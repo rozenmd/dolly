@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
-import { PREVIEW_SOCKET_PATH, ticketPath } from "./preview-socket";
+import { PREVIEW_SOCKET_PATH, ticketPath, ticketRequestPath } from "./preview-socket";
 
 export const PREVIEW_TTL_MS = 15 * 60 * 1000;
 export const PreviewPort = Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65535 }));
@@ -193,8 +193,8 @@ export type PreviewRoute = {
   sandboxId: string;
   token: string;
   hostname: string;
-  /** The preview-origin path where the injected WebSocket shim asks for tickets. */
-  socketPath?: string;
+  /** The per-screenshot key that marks the WebSocket shim's ticket requests. */
+  socketKey?: string;
   /** The ingress Worker's ws(s) origin, where ticketed WebSockets connect; unset without one. */
   socketOrigin?: string;
 };
@@ -335,10 +335,10 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
 
     if (!forwarded) return new Response("Not found", { status: 404 });
     const sandbox = this.env.SANDBOX.getByName(this.ctx.props.sandboxId);
-    const { socketPath } = this.ctx.props;
+    const { socketKey } = this.ctx.props;
+    const asked = socketKey ? ticketRequestPath(new URL(forwarded.url), socketKey) : undefined;
 
-    if (socketPath && new URL(forwarded.url).pathname === socketPath)
-      return this.socketTicket(forwarded);
+    if (asked !== undefined) return this.socketTicket(forwarded, asked);
 
     // Browser Run never sends an upgrade here (outboundByHost carries HTTP only), but a caller
     // holding this Fetcher may.
@@ -349,11 +349,11 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
   }
 
   /**
-   * Answer the WebSocket shim (preview-socket.ts) with a single-use URL for the path it posts.
-   * This request came through Browser Run like the page's other HTTP requests, so its cookies
-   * are the ones the page would have sent with the WebSocket.
+   * Answer the WebSocket shim (preview-socket.ts) with a single-use URL for the socket's path.
+   * The shim asks at that path through Browser Run, like the page's other HTTP requests, so its
+   * cookies are the ones the page would have sent with the WebSocket.
    */
-  private async socketTicket(request: Request) {
+  private async socketTicket(request: Request, asked: string) {
     const text = (body: string, status = 200) =>
       new Response(body, {
         status,
@@ -361,7 +361,7 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
       });
 
     if (request.method !== "POST") return text("Use POST", 405);
-    const path = ticketPath(await request.text());
+    const path = ticketPath(asked);
 
     if (!path) return text("Expected the WebSocket's path and query", 400);
     const { socketOrigin, sandboxId, token, hostname } = this.ctx.props;

@@ -436,18 +436,21 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
 
   const hostname = "preview-sockets.test";
   const own = `http://${hostname}`;
-  const socketPath = "/__dolly-preview/socket-test";
+  const socketKey = "key-test";
+
+  const marked = (path: string, key = socketKey) =>
+    `${own}${path}${path.includes("?") ? "&" : "?"}__dolly_preview_socket=${key}`;
 
   const outbound = (token: string, socketOrigin: string | undefined = "wss://ingress.test") =>
     loopback.PreviewOutbound({
-      props: { sandboxId: name, token, hostname, socketPath, socketOrigin },
+      props: { sandboxId: name, token, hostname, socketKey, socketOrigin },
     });
 
-  // What the shim does: post the WebSocket's path to the preview origin, with the page's cookies.
+  // What the shim does: POST at the WebSocket's own path, marked with this screenshot's key, so
+  // the browser attaches the cookies it would send with the socket.
   const ticket = (token: string, path: string, socketOrigin?: string) =>
-    outbound(token, socketOrigin).fetch(`${own}${socketPath}`, {
+    outbound(token, socketOrigin).fetch(marked(path), {
       method: "POST",
-      body: path,
       headers: { Cookie: "dolly-host--session=abc; theme=dark", Origin: own },
     });
 
@@ -480,9 +483,14 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     const url = await minted.text();
     expect(url).toMatch(/^wss:\/\/ingress\.test\/preview\/socket\?ticket=[0-9a-f]{64}\.[\w-]{43}$/);
 
-    const live = openSocket(
-      await connect(url, { "X-Dolly-Browser-Port": "3001", "X-Dolly-Preview-Token": token }),
-    );
+    const upgraded = await connect(url, {
+      "X-Dolly-Browser-Port": "3001",
+      "X-Dolly-Preview-Token": token,
+    });
+
+    // The server's chosen subprotocol reaches the browser (Vite's HMR client requires it).
+    expect(upgraded.headers.get("Sec-WebSocket-Protocol")).toBe("chat");
+    const live = openSocket(upgraded);
 
     // The preview's port, with the page's own Origin matching the Host the server saw, the
     // cookies the page sent to its own origin under the names the server set, and the
@@ -490,7 +498,6 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await live.next()).toBe(
       "ws:/api/events?x=1 host:localhost origin:http://localhost cookie:__Host-session=abc; theme=dark protocol:chat, other port:3000",
     );
-    expect(live.socket.protocol).toBe("chat");
     live.socket.send("ping");
     expect(await live.next()).toBe("echo:ping");
     live.socket.send(new Uint8Array([0, 1, 2, 255]));
@@ -528,11 +535,12 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
 
     // Tickets are only for the preview origin's own paths, from this preview's capability.
     expect((await ticket(token, "//localhost:3001/")).status).toBe(400);
-    expect((await ticket(token, "http://localhost:3001/")).status).toBe(400);
+    // Without this screenshot's key, a request is the page's own and goes to the dev server.
+    expect(
+      await (await outbound(token).fetch(marked("/ws", "wrong"), { method: "POST" })).text(),
+    ).toBe("http:/ws?__dolly_preview_socket=wrong port:3000");
     expect((await ticket("forged", "/ws")).status).toBe(404);
-    expect((await outbound(token).fetch(`${own}${socketPath}`, { method: "GET" })).status).toBe(
-      405,
-    );
+    expect((await outbound(token).fetch(marked("/ws"), { method: "GET" })).status).toBe(405);
     // Without an ingress URL, the shim is told why.
     const unset = await ticket(token, "/ws", "");
     expect(unset.status).toBe(503);

@@ -512,7 +512,7 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
     "one.test",
     { action: "screenshot" },
     ["api.example.com"],
-    { path: "/__dolly-preview/socket-1", hostname: "dolly-ingress.example.workers.dev" },
+    { key: "key-1", hostname: "dolly-ingress.example.workers.dev" },
   );
 
   // Guardrails cover WebSockets too, so the ingress host joins the workspace's hosts.
@@ -521,7 +521,7 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
       guardrails: { allowedDomains: ["api.example.com", "dolly-ingress.example.workers.dev"] },
     }),
   );
-  const shim = previewSocketShim("one.test", "http://one.test/__dolly-preview/socket-1");
+  const shim = previewSocketShim("one.test", "key-1");
   const methods = socket.commands.map((command) => command.method);
 
   // Installed for every new document before the page navigates, with auto-attach pausing workers.
@@ -582,7 +582,7 @@ it("names the WebSockets that failed when the page never showed its waitFor sele
     "one.test",
     { action: "screenshot", waitFor: ".message" },
     [],
-    { path: "/__dolly-preview/socket-1" },
+    { key: "key-1" },
   );
 
   await expect(failure).rejects.toBeInstanceOf(GuidanceError);

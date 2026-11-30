@@ -5,6 +5,7 @@ import {
   PREVIEW_TICKET_HEADER,
   PreviewSocketIngress,
   previewSocketOrigin,
+  ticketRequestPath,
 } from "../src/preview-socket";
 
 it("forwards a preview WebSocket's ticket from the query to a header, so neither Worker logs it", async () => {
@@ -64,4 +65,19 @@ it("connects preview WebSockets to the ingress Worker named by the GitHub ingres
   });
   expect(previewSocketOrigin(undefined)).toBeUndefined();
   expect(previewSocketOrigin("not a url")).toBeUndefined();
+});
+
+it("recognises the shim's ticket request at the socket's own path only by this screenshot's key", () => {
+  const path = (url: string) => ticketRequestPath(new URL(url), "key-1");
+
+  expect(path("http://one.test/settings/events?__dolly_preview_socket=key-1")).toBe(
+    "/settings/events",
+  );
+  expect(path("http://one.test/ws?token=a%2Fb&x=1&__dolly_preview_socket=key-1")).toBe(
+    "/ws?token=a%2Fb&x=1",
+  );
+  // Another key, or a marker that is not last, is the page's own request.
+  expect(path("http://one.test/ws?__dolly_preview_socket=key-2")).toBeUndefined();
+  expect(path("http://one.test/ws?__dolly_preview_socket=key-1&x=1")).toBeUndefined();
+  expect(path("http://one.test/ws?x__dolly_preview_socket=key-1")).toBeUndefined();
 });
