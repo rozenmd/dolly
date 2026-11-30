@@ -1,0 +1,23 @@
+#!/bin/sh
+# npx, started from / so the caller's package.json cannot veto it, with the
+# fetched command still run in the caller's directory.
+#
+# npm checks the devEngines of the package.json nearest its working directory
+# before every command, npx included, so a repository pinning another manager
+# (devEngines.packageManager: pnpm) makes `npx --package=pnpm@… -- pnpm` fail
+# with EBADDEVENGINES. `/` has no package.json; unlike --prefix, --global or
+# --force, changing directory exports no npm_config_* setting to the command.
+#
+# Usage, as npx: dolly-npx --yes --package=pnpm@10.2.3 -- pnpm install
+dir=$(pwd) || exit 1
+seen=
+for argument do
+  shift
+  set -- "$@" "$argument"
+  if [ -z "$seen" ] && [ "$argument" = -- ]; then
+    seen=1
+    set -- "$@" sh -c 'cd "$0" && exec "$@"' "$dir"
+  fi
+done
+cd / || exit 1
+exec npx "$@"

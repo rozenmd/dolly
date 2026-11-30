@@ -17,10 +17,15 @@ LOCKFILES = {
 # Corepack is deliberately unused: its downloader is unreliable in the sandbox.
 # npx fetches the exact declared release from the npm registry instead.
 VERSION = re.compile(r"(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
+# devEngines versions are semver ranges; anything else (a tag, URL or path)
+# would reach npx as a non-registry spec.
+RANGE = re.compile(r"[0-9xX*<>=^~][0-9A-Za-z.*\s<>=^~|+-]*")
+# npx from outside the checkout, whose devEngines would otherwise veto it.
+NPX = str(Path(__file__).with_name("dolly-npx"))
 
 
 def npx(package, binary):
-    return ["npx", "--yes", "--package=" + package, "--", binary]
+    return [NPX, "--yes", "--package=" + package, "--", binary]
 
 
 def declared_version(name, declared):
@@ -37,10 +42,38 @@ def installed(command, timeout=30):
         return ""
 
 
+def dev_engine(package):
+    """(name, version or None) from devEngines.packageManager, an object or a list of them."""
+    entries = (package.get("devEngines") or {}).get("packageManager")
+    entries = [
+        entry for entry in (entries if isinstance(entries, list) else [entries])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]
+    ]
+    if not entries:
+        return None
+    # A list allows any of its managers: prefer the one the lockfile belongs to.
+    locked = [
+        entry for entry in entries
+        if any(Path(lock).is_file() for lock in LOCKFILES.get(entry["name"], ()))
+    ]
+    supported = [entry for entry in entries if entry["name"] in LOCKFILES]
+    entry = (locked or supported or entries)[0]
+    version = entry.get("version")
+    if not isinstance(version, str) or not version.strip():
+        return entry["name"], None
+    version = version.strip().removeprefix("v")
+    if not RANGE.fullmatch(version):
+        raise RuntimeError(entry["name"] + " devEngines.packageManager version must be a version or range")
+    return entry["name"], version
+
+
 def selected_manager():
     package = json.loads(Path("package.json").read_text())
     declared = package.get("packageManager", "")
     name = declared.split("@")[0]
+    version = declared_version(name, declared) if declared else None
+    if not name:
+        name, version = dev_engine(package) or (None, None)
     if not name:
         matches = [
             manager for manager, locks in LOCKFILES.items()
@@ -51,18 +84,23 @@ def selected_manager():
         name = matches[0] if matches else "npm"
     if name not in LOCKFILES:
         raise RuntimeError("Automatic dependency setup does not support " + name)
-    version = declared_version(name, declared) if declared else None
+    # devEngines may give a range: npx resolves it to the newest matching release.
+    exact = version is not None and VERSION.fullmatch(version)
     if name == "pnpm":
         command = npx("pnpm@" + (version or "latest"), "pnpm")
     elif name == "yarn":
         # Yarn 2+ is published as @yarnpkg/cli-dist; the yarn package is Classic.
-        if version and int(VERSION.fullmatch(version)[1]) >= 2:
+        # A range is read by its first major (^4.1.0, >=4).
+        major = re.search(r"\d+", version or "")
+        if major and int(major[0]) >= 2:
             command = npx("@yarnpkg/cli-dist@" + version, "yarn")
         else:
             command = npx("yarn@" + (version or "1"), "yarn")
-    elif version and installed([name]) != version:
+    elif exact and installed([name]) != version:
         command = npx(name + "@" + version, name)
     else:
+        # The image's npm and bun stand in for a range: npm's own devEngines
+        # check (and the repository's lockfile) say whether that suffices.
         command = [name]
     return name, command
 
@@ -78,7 +116,7 @@ def install_command(name, command):
 
 def pinned(command):
     """Replace a floating npx package (latest, yarn@1) with the version it resolves to."""
-    package = command[2].removeprefix("--package=") if command[:1] == ["npx"] else ""
+    package = command[2].removeprefix("--package=") if command[:1] == [NPX] else ""
     if not package or VERSION.fullmatch(package.rpartition("@")[2]):
         return command
     version = installed(command, timeout=120)
