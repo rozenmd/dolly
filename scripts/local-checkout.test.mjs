@@ -11,7 +11,7 @@ test("partial-clone local setup fetches fresh refs, supports exact revisions and
     [
       "-c",
       `
-import pathlib, socket, subprocess, sys, tempfile, time
+import os, pathlib, socket, subprocess, sys, tempfile, time
 def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, stderr=subprocess.PIPE, **kwargs).strip()
 with tempfile.TemporaryDirectory() as temporary:
@@ -65,6 +65,18 @@ with tempfile.TemporaryDirectory() as temporary:
             run("sh", sys.argv[1], "invalid-remote", "invalid-ref", "other-branch", str(workspace))
             assert (repo / "tracked").read_text() == "dirty work"
             assert (repo / ".git/index").read_bytes() == before
+        # History that takes too long to fetch falls back to the latest commit only.
+        fake = root / "fake-bin"
+        fake.mkdir()
+        (fake / "timeout").write_text("#!/bin/sh\\nexit 124\\n")
+        (fake / "timeout").chmod(0o755)
+        slow = root / "slow"
+        slow.mkdir()
+        run("sh", sys.argv[1], remote, "HEAD", "dolly/slow", str(slow), env={**os.environ, "PATH": str(fake) + ":" + os.environ["PATH"]})
+        repo = slow / "repo"
+        assert run("git", "-C", str(repo), "rev-parse", "HEAD", "origin/main") == latest + "\\n" + latest
+        assert run("git", "-C", str(repo), "rev-parse", "--is-shallow-repository") == "true"
+        assert (repo / "tracked").read_text() == "latest"
         retry = root / "retry"
         retry.mkdir()
         failed = subprocess.run(["sh", sys.argv[1], remote, "missing-ref", "dolly/retry", str(retry)], capture_output=True)
