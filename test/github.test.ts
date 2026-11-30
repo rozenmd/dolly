@@ -1620,7 +1620,7 @@ it("brokers real Worker RPC Git requests without exposing credentials or allowin
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
 
@@ -1676,7 +1676,7 @@ it("lets a session push and force-push any branch but the default one", async ()
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
 
@@ -1732,7 +1732,7 @@ it("lets a shallow checkout push a new branch, and shows git why other pushes ar
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
   const pkt = (text: string) => (text.length + 4).toString(16).padStart(4, "0") + text;
@@ -3529,4 +3529,56 @@ it("refuses a workspace commit to a public repository whose message names a priv
       /Container|container/,
     );
   });
+});
+
+it("refuses a push to a public repository that it can't check for private repository names", async () => {
+  await connect();
+  const config = workspaceConfig({ repository }, "45");
+  let upstream = 0;
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    if (url.pathname === "/app/installations")
+      return Response.json([{ id: 7, account: { login: "example" } }]);
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    if (url.pathname === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          { full_name: "example/project", private: false, visibility: "public" },
+          { full_name: "example/secret-app", private: true, visibility: "private" },
+        ],
+      });
+
+    return Response.json({ default_branch: "main", private: false });
+  });
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
+
+  // The pushed commits are scanned in the sandbox that pushes them; a push from no known sandbox
+  // (or one whose scan fails or times out) is refused rather than published unchecked.
+  const response = await env.AGENT.getByName("owner").gitTransport(
+    new Request(`http://github.workspace/${repository}.git/git-receive-pack`, {
+      method: "POST",
+      body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+    }),
+    config,
+  );
+
+  expect(response.status).toBe(403);
+  expect(await response.text()).toContain("couldn't check this push's commits");
+  expect(upstream).toBe(0);
 });

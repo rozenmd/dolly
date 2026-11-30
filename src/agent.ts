@@ -77,7 +77,7 @@ import {
   WorkspaceRequest,
   WorkspaceToolInput,
   shellQuote,
-  unpushedMatchesScript,
+  pushScanScript,
   type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
@@ -816,7 +816,7 @@ export class Agent extends DurableObject<Env> {
       name: "workspace",
       description:
         "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
-        `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit, push and open_pull_request fail with names_private_repository when the message, or a pushed commit's message or added lines, names a repository the App can reach that isn't public. In a public repository push with workspace push or open_pull_request: git push from the shell isn't checked.`,
+        `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit fails with names_private_repository when its message names a repository the App can reach that isn't public, and any push (workspace push, open_pull_request or git push from the shell) is refused when a pushed commit's message or added lines do.`,
       parameters: workspaceSchema,
       replay: "unsafe",
       executionMode: "sequential",
@@ -2902,22 +2902,35 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Why a workspace push (or the push before opening a pull request) is refused: the commits it
-   * publishes to a public repository name one that isn't, in their messages or the lines they add.
-   * Unlike a commit, it fails closed when GitHub can't say whether the repository is public.
+   * Why a push to a public repository is refused (see repository-privacy.ts): the commits it
+   * points branches at name a repository the App can reach that isn't public, in their messages
+   * or the lines they add. The pushing sandbox scans its own repository, so every push is checked,
+   * from workspace push or git in the shell, in any worktree. It fails closed: a push that can't be
+   * scanned is refused.
    */
   private async publicPushRefusal(
     repository: string,
-    sandbox: { run(command: string): Promise<{ stdout: string }> },
+    sandbox: string | undefined,
+    updates: readonly string[],
   ) {
+    if (!updates.length) return undefined;
     const context = await this.publicWriteContext(repository);
 
     if (!context.public) return undefined;
     const names = privateNames(repository, context.repositories).flatMap((item) => item.names);
 
     if (!names.length) return undefined;
-    const matches = await sandbox.run(unpushedMatchesScript(names));
-    const found = privateMentions(matches.stdout, repository, context.repositories);
+
+    const scan = sandbox
+      ? await this.env.SANDBOX.get(this.env.SANDBOX.idFromString(sandbox)).scanPush(
+          pushScanScript(names, updates),
+        )
+      : { exitCode: -1, stdout: "" };
+
+    if (scan.exitCode !== 0)
+      return `Nothing was pushed: ${repository} is public, and Dolly couldn't check this push's commits for names of repositories that aren't public. Push fewer commits at a time, or try again.`;
+
+    const found = privateMentions(scan.stdout, repository, context.repositories);
 
     return found.length
       ? privacyRefusal(
@@ -3010,19 +3023,9 @@ export class Agent extends DurableObject<Env> {
             await this.agentGitEnv(),
           );
 
-        case "push": {
-          const refusal = await this.publicPushRefusal(workspace.repository, sandbox);
-
-          if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
-
+        case "push":
           return sandbox.run(push);
-        }
-
         case "open_pull_request": {
-          const refusal = await this.publicPushRefusal(workspace.repository, sandbox);
-
-          if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
-
           // GitHub rejects a pull request for a branch it has not seen with a bare 422.
           const pushed = await sandbox.run(push);
 
@@ -3091,7 +3094,7 @@ export class Agent extends DurableObject<Env> {
     this.browserLeases.delete(lease);
   }
 
-  gitTransport(request: Request, workspace: WorkspaceConfig) {
+  gitTransport(request: Request, workspace: WorkspaceConfig & { sandbox?: string }) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const route = gitRoute(request, workspace.repository);
@@ -3110,13 +3113,19 @@ export class Agent extends DurableObject<Env> {
             ? yield* attempt("git.push.validate", () =>
                 checkedPush(request.body, authorized.defaultBranch),
               )
-            : { accepted: true as const, body: request.body };
+            : { accepted: true as const, body: request.body, updates: [], sideband: false };
 
         if (!checked.accepted)
           return pushRefusal(
             `Pushes may update any branch except the default branch (${authorized.defaultBranch}), and may not delete branches or push tags`,
             checked.sideband,
           );
+
+        const refusal = yield* attempt("git.push.privacy", () =>
+          this.publicPushRefusal(workspace.repository, workspace.sandbox, checked.updates),
+        );
+
+        if (refusal) return pushRefusal(refusal, checked.sideband);
         const body = checked.body;
         const headers = new Headers();
 

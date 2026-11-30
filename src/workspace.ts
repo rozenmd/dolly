@@ -431,22 +431,32 @@ export function checkoutScript(config: WorkspaceConfig) {
   return `sh /usr/local/lib/dolly-checkout.sh ${remote} ${shellQuote(config.ref)} ${shellQuote(config.branch)}`;
 }
 
+/** The most candidate text a push scan returns; more fails the push rather than being cut. */
+export const PUSH_SCAN_LIMIT = 24_000;
+
 /**
- * The lines a push would publish that contain any of `names`, for the public-write guard: from
- * the messages of commits no remote branch has yet and the lines they add. A shallow checkout's
- * base commit is left out, since its diff is the whole tree that is already on GitHub. Only
- * matching lines come back, so the check stays cheap however large the push.
+ * What a push of `revisions` would publish that might name any of `names`, for the public-write
+ * guard: from the messages of their commits no remote branch has yet and the lines those commits
+ * add, including lines a merge commit adds itself (a combined diff, so conflict resolutions count).
+ * A shallow checkout's base commit is left out, since its diff is the whole tree that is already
+ * on GitHub. Only each match with the characters around it comes back, enough for privateMentions
+ * to check its bounds, so the check stays cheap however large the push. Any git failure, or more
+ * than PUSH_SCAN_LIMIT characters of candidates, exits non-zero: the push is then refused.
  */
-export function unpushedMatchesScript(names: readonly string[]) {
-  // Each match with the characters around it, enough for privateMentions to check its bounds.
+export function pushScanScript(names: readonly string[], revisions: readonly string[]) {
   // GitHub names hold only letters, digits, `-`, `_`, `.` and the owner's `/`.
   const patterns = names
     .map((name) => `-e ${shellQuote(`.?${name.replace(/[^A-Za-z0-9/_-]/g, "\\$&")}.{0,2}`)}`)
     .join(" ");
 
-  return `shallow=$(sed 's/^/^/' "$(git rev-parse --git-dir)/shallow" 2>/dev/null)
-{ git log --max-count=200 --format=%B HEAD $shallow --not --remotes
-git log --max-count=200 -p --format= --no-color --no-ext-diff HEAD $shallow --not --remotes | grep -a '^+'
-} | grep -a -i -o -E ${patterns} | head -n 500
-exit 0`;
+  const revs = revisions.map(shellQuote).join(" ");
+
+  return `set -o pipefail
+shallow=$(sed 's/^/^/' "$(git rev-parse --git-dir)/shallow" 2>/dev/null)
+matches=$({ git log --format=%B ${revs} $shallow --not --remotes &&
+  git log -p --cc --format= --no-color --no-ext-diff ${revs} $shallow --not --remotes |
+  { grep -a -E '^[ +]?\\+' || test $? = 1; }
+} | { grep -a -i -o -E ${patterns} || test $? = 1; } | sort -u) || exit 2
+if [ \${#matches} -gt ${PUSH_SCAN_LIMIT} ]; then echo "too many candidates" >&2; exit 3; fi
+printf '%s\\n' "$matches"`;
 }
