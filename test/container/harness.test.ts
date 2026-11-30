@@ -25,6 +25,8 @@ mkdir -p remotes/another-owner
  cd seed
  git config user.name Fixture
   git config user.email fixture@example.com
+  printf 'export const answer = 0;\n' > answer.mjs
+  git add . && git commit -m 'Earlier answer'
   printf 'export const answer = 1;\n' > answer.mjs
   mkdir -p .agents/skills/verify
   printf '%s\\n' 'echo started > /workspace/setup-started' 'for i in $(seq 1 120); do' '  if test -f /workspace/setup-release; then echo finished > /workspace/setup-finished; exit 0; fi' '  sleep 0.1' 'done' 'exit 19' > .agents/setup
@@ -408,7 +410,15 @@ mkdir -p remotes/another-owner
 test "$(pwd)" = /workspace/repo
 test ! -L /workspace/repo
 test -d .git
-test "$(git rev-parse --is-shallow-repository)" = true
+test "$(git rev-parse --is-shallow-repository)" = false
+test "$(git config remote.origin.partialclonefilter)" = blob:none
+test "$(git log -2 --format=%s | tr '\\n' '|')" = 'initial|Earlier answer|'
+# Older blobs are not in the checkout: these fetch them through the git proxy on demand.
+git diff HEAD^ HEAD -- answer.mjs | grep -qx -- '-export const answer = 0;'
+git cat-file -p HEAD^ | grep -q '^tree '
+git show HEAD^:answer.mjs | grep -qx 'export const answer = 0;'
+test "$(git merge-base HEAD origin/main)" = "$(git rev-parse HEAD)"
+test "$(git rev-parse origin/HEAD)" = "$(git rev-parse HEAD)"
 git commit --allow-empty -m 'Unpushed local commit'
 printf 'staged work' > staged.txt
 git add staged.txt

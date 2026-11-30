@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 const script = fileURLToPath(new URL("../container/checkout.sh", import.meta.url));
 
-test("shallow local setup fetches fresh refs, supports exact revisions and never resets existing work", () => {
+test("partial-clone local setup fetches fresh refs, supports exact revisions and never resets existing work", () => {
   const result = spawnSync(
     "python3",
     [
@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as temporary:
     latest = git("rev-parse", "HEAD")
     run("git", "clone", "--bare", str(seed), str(root / "remote.git"))
     run("git", "--git-dir=" + str(root / "remote.git"), "config", "uploadpack.allowAnySHA1InWant", "true")
+    run("git", "--git-dir=" + str(root / "remote.git"), "config", "uploadpack.allowFilter", "true")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -53,7 +54,11 @@ with tempfile.TemporaryDirectory() as temporary:
             repo = workspace / "repo"
             assert repo.is_dir() and not repo.is_symlink()
             assert run("git", "-C", str(repo), "rev-parse", "HEAD") == expected
-            assert run("git", "-C", str(repo), "rev-list", "--count", "HEAD") == "1"
+            assert run("git", "-C", str(repo), "rev-list", "--count", "HEAD") == ("2" if expected == latest else "1")
+            assert run("git", "-C", str(repo), "rev-parse", "--is-shallow-repository") == "false"
+            assert run("git", "-C", str(repo), "config", "remote.origin.partialclonefilter") == "blob:none"
+            assert run("git", "-C", str(repo), "rev-parse", "origin/main", "origin/HEAD") == latest + "\\n" + latest
+            assert run("git", "-C", str(repo), "merge-base", "HEAD", "origin/main") == expected
             assert run("git", "-C", str(repo), "branch", "--show-current") == "dolly/session-test"
             (repo / "tracked").write_text("dirty work")
             before = (repo / ".git/index").read_bytes()
