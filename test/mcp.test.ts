@@ -1078,16 +1078,34 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
       (id, name) => called(id, name),
     ),
     "DELETE https://big.example/mcp": () => new Response(null, { status: 204 }),
+    // The same tools with descriptions no longer than the cut that decides which tools fit.
+    "POST https://trim.example/mcp": scriptedServer(
+      (page) => ({
+        tools: Array.from({ length: 200 }, (_, index) => ({
+          name: `tool_${page}_${index}`,
+          description: "d".repeat(2_000),
+          inputSchema: schema,
+        })),
+        nextCursor: `page-${page + 1}`,
+      }),
+      (id, name) => called(id, name),
+    ),
+    "DELETE https://trim.example/mcp": () => new Response(null, { status: 204 }),
   });
 
   await call("/connections/mcp", "POST", { name: "big", url: "https://big.example/mcp" });
+  await call("/connections/mcp", "POST", { name: "trim", url: "https://trim.example/mcp" });
   const counted = await runProgram('search({ namespace: "big", limit: 1 }).remaining + 1');
+
+  const trimmed = await runProgram('search({ namespace: "trim", limit: 1 }).remaining + 1');
 
   // The listing stopped inside the first page once the catalog budget was spent.
   expect(pages).toBe(1);
   const kept = Number(resultText(counted));
   expect(kept).toBeGreaterThan(10);
   expect(kept).toBeLessThan(200);
+  // Long descriptions never cost a tool: only budget left once the tools fit lengthens them.
+  expect(kept).toBe(Number(resultText(trimmed)));
 
   const stored = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     JSON.stringify(await state.storage.get("mcp:tools:big")),
