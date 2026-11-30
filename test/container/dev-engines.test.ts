@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import { workspaceConfig } from "../../src/workspace";
+import { devEnginesLockfile } from "./dev-engines-lockfile";
 
 it("installs with the pnpm a repository pins only through devEngines.packageManager", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
@@ -27,14 +28,12 @@ printf '%s\\n' node_modules/ > .gitignore
 # npm vetoes every command run under this manifest, npx included: the failure setup must avoid.
 if npx --yes --package=pnpm@${pinned} -- pnpm --version > /workspace/npx.log 2>&1; then exit 41; fi
 grep -q EBADDEVENGINES /workspace/npx.log
-# Write the lockfile from outside the checkout, where npm reads no devEngines.
-(cd / && npx --yes --package=pnpm@${pinned} -- sh -c 'cd /workspace/repo && pnpm install --lockfile-only')
+# Pregenerated: the container reaches the registry only once the workspace is prepared.
+cat > pnpm-lock.yaml <<'LOCK'
+${devEnginesLockfile}LOCK
 test -f pnpm-lock.yaml
 test ! -e node_modules
 touch /workspace/ready`,
-      {},
-      // A cold pnpm fetch and resolution.
-      { timeout: 300 },
     );
 
     expect(fixture.exitCode, fixture.stdout + fixture.stderr).toBe(0);
