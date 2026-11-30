@@ -275,6 +275,10 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
+    // The repository is private, so answers posted to it aren't redacted.
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
     if (parsed.pathname.endsWith("/access_tokens"))
       return Response.json({
         token: "private-installation-token",
@@ -478,6 +482,10 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
+    // The repository is private, so answers posted to it aren't redacted.
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
     if (parsed.pathname.endsWith("/access_tokens"))
       return Response.json({
         token: "private-installation-token",
@@ -664,6 +672,10 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     }
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    // The repository is private, so answers posted to it aren't redacted.
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
 
     if (parsed.pathname.endsWith("/access_tokens"))
       return Response.json({

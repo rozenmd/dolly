@@ -202,7 +202,8 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       expires_at: new Date(Date.now() + 3_600_000).toISOString(),
     });
 
-  if (path === `/repos/${repository}`) return Response.json({ default_branch: "main" });
+  if (path === `/repos/${repository}`)
+    return Response.json({ default_branch: "main", private: true });
 
   if (path === `/repos/${repository}/pulls` && method === "POST") {
     const body: { head: string } = JSON.parse(String(init?.body));
