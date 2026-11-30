@@ -404,13 +404,22 @@ function openSocket(response: Response) {
   const waiting: (() => void)[] = [];
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
 
+  // Blobs are read asynchronously, so chain the reads to keep messages in order.
+  let received = Promise.resolve();
+
   socket.addEventListener("message", (event) => {
-    messages.push(
-      event.data instanceof ArrayBuffer ? [...new Uint8Array(event.data)] : String(event.data),
-    );
-    waiting.splice(0).forEach((wake) => wake());
+    const data: unknown = event.data;
+
+    received = received.then(async () => {
+      if (data instanceof Blob) messages.push([...new Uint8Array(await data.arrayBuffer())]);
+      else if (data instanceof ArrayBuffer) messages.push([...new Uint8Array(data)]);
+      else messages.push(String(data));
+      waiting.splice(0).forEach((wake) => wake());
+    });
   });
   socket.addEventListener("close", (event) => closed.resolve(event));
+  // Binary messages arrive as Blobs by default; read them as bytes.
+  socket.binaryType = "arraybuffer";
   socket.accept();
 
   return {
