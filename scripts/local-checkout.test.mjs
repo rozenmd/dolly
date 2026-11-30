@@ -5,13 +5,13 @@ import { test } from "node:test";
 
 const script = fileURLToPath(new URL("../container/checkout.sh", import.meta.url));
 
-test("shallow local setup fetches fresh refs, supports exact revisions and never resets existing work", () => {
+test("partial-clone local setup fetches fresh refs, supports exact revisions and never resets existing work", () => {
   const result = spawnSync(
     "python3",
     [
       "-c",
       `
-import pathlib, socket, subprocess, sys, tempfile, time
+import os, pathlib, socket, subprocess, sys, tempfile, time
 def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, stderr=subprocess.PIPE, **kwargs).strip()
 with tempfile.TemporaryDirectory() as temporary:
@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as temporary:
     latest = git("rev-parse", "HEAD")
     run("git", "clone", "--bare", str(seed), str(root / "remote.git"))
     run("git", "--git-dir=" + str(root / "remote.git"), "config", "uploadpack.allowAnySHA1InWant", "true")
+    run("git", "--git-dir=" + str(root / "remote.git"), "config", "uploadpack.allowFilter", "true")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -53,13 +54,29 @@ with tempfile.TemporaryDirectory() as temporary:
             repo = workspace / "repo"
             assert repo.is_dir() and not repo.is_symlink()
             assert run("git", "-C", str(repo), "rev-parse", "HEAD") == expected
-            assert run("git", "-C", str(repo), "rev-list", "--count", "HEAD") == "1"
+            assert run("git", "-C", str(repo), "rev-list", "--count", "HEAD") == ("2" if expected == latest else "1")
+            assert run("git", "-C", str(repo), "rev-parse", "--is-shallow-repository") == "false"
+            assert run("git", "-C", str(repo), "config", "remote.origin.partialclonefilter") == "blob:none"
+            assert run("git", "-C", str(repo), "rev-parse", "origin/main", "origin/HEAD") == latest + "\\n" + latest
+            assert run("git", "-C", str(repo), "merge-base", "HEAD", "origin/main") == expected
             assert run("git", "-C", str(repo), "branch", "--show-current") == "dolly/session-test"
             (repo / "tracked").write_text("dirty work")
             before = (repo / ".git/index").read_bytes()
             run("sh", sys.argv[1], "invalid-remote", "invalid-ref", "other-branch", str(workspace))
             assert (repo / "tracked").read_text() == "dirty work"
             assert (repo / ".git/index").read_bytes() == before
+        # History that takes too long to fetch falls back to the latest commit only.
+        fake = root / "fake-bin"
+        fake.mkdir()
+        (fake / "timeout").write_text("#!/bin/sh\\nexit 124\\n")
+        (fake / "timeout").chmod(0o755)
+        slow = root / "slow"
+        slow.mkdir()
+        run("sh", sys.argv[1], remote, "HEAD", "dolly/slow", str(slow), env={**os.environ, "PATH": str(fake) + ":" + os.environ["PATH"]})
+        repo = slow / "repo"
+        assert run("git", "-C", str(repo), "rev-parse", "HEAD", "origin/main") == latest + "\\n" + latest
+        assert run("git", "-C", str(repo), "rev-parse", "--is-shallow-repository") == "true"
+        assert (repo / "tracked").read_text() == "latest"
         retry = root / "retry"
         retry.mkdir()
         failed = subprocess.run(["sh", sys.argv[1], remote, "missing-ref", "dolly/retry", str(retry)], capture_output=True)
