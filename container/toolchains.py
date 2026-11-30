@@ -34,7 +34,11 @@ CACHE_ORIGIN = "http://dependencies.workspace/v1/"
 GO_PROXY = "https://proxy.golang.org/golang.org/toolchain/@v/"
 GO_SUMDB = "https://sum.golang.org/lookup/golang.org/toolchain@"
 TERRAFORM = "https://releases.hashicorp.com/terraform/"
-HASHICORP_KEY = Path(__file__).with_name("dolly-keys") / "hashicorp.asc"
+# The image copies keys/ to dolly-keys/ beside this file; a checkout keeps it in keys/.
+HASHICORP_KEY = next(
+    (path for path in (Path(__file__).with_name(name) / "hashicorp.asc" for name in ("dolly-keys", "keys")) if path.is_file()),
+    Path(__file__).with_name("dolly-keys") / "hashicorp.asc",
+)
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 MAX_DOWNLOAD = 512 * 1024 * 1024
 # Spellings asdf and mise use for each toolchain this module installs.
@@ -223,10 +227,11 @@ def choose(spec, versions, label):
         found = [v for v in stable if pattern.search(v)]
     elif spec.startswith("min-required:"):
         found = [v for v in stable if satisfies(v, spec.removeprefix("min-required:"))][:1]
+    elif re.fullmatch(r"\d+(\.\d+)?", spec):
+        # A major.minor (go.mod's `go 1.22`, mise's `1.22`) takes its newest patch release.
+        found = [v for v in stable if v == spec or v.startswith(spec + ".")]
     elif spec in versions:
         return spec
-    elif re.fullmatch(r"\d+(\.\d+)?", spec):
-        found = [v for v in stable if v == spec or v.startswith(spec + ".")]
     elif re.search(r"[<>=~!,]", spec):
         found = [v for v in stable if satisfies(v, spec)]
     else:
@@ -511,7 +516,6 @@ def install(request, root_store=None, bin_directory=None):
     tool = TOOLCHAINS[request.tool]
     label = LABELS[request.tool]
     version = exact(request.spec) or choose(request.spec, tool["versions"](), label)
-    # go.mod's `go 1.20` names the first 1.20 release, go1.20, not 1.20.0.
     target = Path(root_store or store()) / request.tool / version
     bin_directory = Path(bin_directory or shims())
     if (target / tool["binary"]).is_file():

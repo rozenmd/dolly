@@ -8,6 +8,7 @@ import fcntl
 from dependency_cache import eligible_key, publish, restore
 from node_runtime import prepare as prepare_node
 from package_manager import selected_manager, install_command, install_shim
+import toolchains
 
 # The DO may be evicted while its container remains alive. Join the original
 # attempt and replay its result instead of running two installers in one tree.
@@ -48,6 +49,14 @@ try:
         print(status, flush=True)
 except Exception as error:
     failed(f"node_runtime: could not install the declared Node: {error}")
+
+# Then every other toolchain the repository declares (go.mod, .terraform-version,
+# .tool-versions, mise.toml, ...). A repository that declares none gets nothing.
+try:
+    installed_toolchains = toolchains.prepare(report=lambda line: print(line, flush=True), failed=failed)
+except Exception as error:
+    installed_toolchains = []
+    failed(f"toolchains: {error}")
 
 
 def select(report):
@@ -100,6 +109,13 @@ if selected:
             failed(f"{shlex.join(command)} exited {code}")
         elif key is not None:
             publish(key)
+
+# Toolchain dependencies whose download is cheap, standard and leaves the checkout
+# untouched (Go modules go to the module cache, not the repository).
+if "go" in installed_toolchains:
+    problem = toolchains.download_dependencies()
+    if problem:
+        failed(problem)
 
 if failures:
     print("Setup finished with problems:\n" + "\n".join("- " + failure for failure in failures), file=sys.stderr, flush=True)
