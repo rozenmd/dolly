@@ -202,6 +202,7 @@ export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
 /** The only tools a read-only session is offered. An allowlist, so tools added later stay out. */
 export const READ_ONLY_TOOLS = [
   "shell",
+  "shell_jobs",
   "read_file",
   "github",
   "workspace",

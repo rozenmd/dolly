@@ -3,6 +3,7 @@ import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { WorkspaceOutbound } from "./git-transport";
 import {
@@ -55,10 +56,40 @@ import previewSupervisor from "../container/preview.py?raw";
 import { EXEC_SCRIPT } from "./exec-script";
 import { guidance } from "./guidance";
 import skillsInventory from "../container/skills.py?raw";
+import jobSupervisor from "../container/job.py?raw";
+import {
+  SHELL_JOB_DIRECTORY,
+  SHELL_JOB_LIMIT,
+  SHELL_JOB_MAX_SECONDS,
+  SHELL_JOB_TAIL_BYTES,
+  newShellJobId,
+  shellJobFiles,
+  type ShellJobRecord,
+  type ShellJobStarted,
+  type ShellJobStatus,
+} from "./shell-job";
 
 const PREVIEW_DIRECTORY = "/workspace/.dolly-preview";
 const PREVIEW_SUPERVISOR = `${PREVIEW_DIRECTORY}/supervisor.py`;
 const PREVIEW_LOG = `${PREVIEW_DIRECTORY}/preview.log`;
+const JOB_SUPERVISOR = `${SHELL_JOB_DIRECTORY}/job.py`;
+const JOB_RECORD_PREFIX = "shell-job:";
+
+/** Finished job records kept for shell_jobs list; older ones are forgotten. */
+const JOB_RECORDS_KEPT = 30;
+const CA_BUNDLE = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+
+/** The environment of an agent command: its own variables, then fixed git and TLS settings. */
+const commandEnv = (env: Readonly<Record<string, string>>, command: string) => ({
+  ...env,
+  DOLLY_COMMAND: command,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_SSL_CAINFO: CA_BUNDLE,
+  CURL_CA_BUNDLE: CA_BUNDLE,
+  SSL_CERT_FILE: CA_BUNDLE,
+  NODE_EXTRA_CA_CERTS: CA_BUNDLE,
+});
 
 type RunningPreview = {
   token: string;
@@ -175,13 +206,24 @@ export type RunOptions = {
   readonly onOutput?: (text: string) => void | Promise<void>;
 };
 
+/** Options of {@link Sandbox.shell}. */
+export type ShellOptions = RunOptions & {
+  /** Start in the background and return at once. */
+  readonly background?: boolean;
+};
+
 /** A command's result. `timedOut` commands were stopped, and carry their output so far. */
 export type RunResult = {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
   readonly timedOut?: true;
+  /** Why a shell tool command was stopped rather than moved to the background. */
+  readonly note?: string;
 };
+
+/** A shell tool command's result: finished, still running in the background, or refused. */
+export type ShellOutcome = RunResult | ShellJobStarted | ReturnType<typeof guidance>;
 
 /** Stream a file through a line window, cancelling the read once the window is full. */
 export const readWindow = Effect.fn("Sandbox.readWindow")(function* (
@@ -255,6 +297,57 @@ export type FileResult = { readonly change: FileChange } | { readonly refused: s
  */
 const INACTIVITY_TIMEOUT_MS = 300_000;
 const KEEPALIVE_MS = 60_000;
+
+/** A command timeout in whole seconds, within what the shell tool accepts. */
+const commandTimeout = (seconds: number) =>
+  Math.min(Math.max(Math.ceil(seconds), 1), SHELL_TIMEOUT_MAX_SECONDS);
+
+/** Stop a supervised command: TERM reaches its isolated process group, then KILL if it lingers. */
+const terminate = (process: ExecProcess) =>
+  attempt("sandbox.process.terminate", async () => {
+    // The supervisor forwards TERM to the command's isolated group,
+    // then escalates and waits. Do not kill just its shell.
+    process.kill(15);
+    await process.exitCode;
+  }).pipe(
+    Effect.timeout("5 seconds"),
+    Effect.catchCause((cause) =>
+      Effect.gen(function* () {
+        yield* Effect.try(() => process.kill(9)).pipe(Effect.ignore);
+        yield* Effect.logWarning({
+          event: "process_cleanup_failed",
+          error: redact(Cause.pretty(cause)),
+        });
+      }),
+    ),
+  );
+
+/** What `job.py status` prints. */
+const JobReport = Schema.Struct({
+  state: Schema.Literals(["running", "exited", "lost", "missing"]),
+  exitCode: Schema.optional(Schema.Number),
+  timedOut: Schema.optional(Schema.Boolean),
+  stopped: Schema.optional(Schema.Boolean),
+  startedAt: Schema.optional(Schema.NullOr(Schema.Number)),
+  finishedAt: Schema.optional(Schema.Number),
+  stdout: Schema.optional(Schema.String),
+  stderr: Schema.optional(Schema.String),
+  stdoutBytes: Schema.optional(Schema.Number),
+  stderrBytes: Schema.optional(Schema.Number),
+});
+
+const decodeJobReport = (text: string) => {
+  try {
+    return Schema.decodeUnknownOption(JobReport)(JSON.parse(text)).pipe(
+      Option.map(({ startedAt, ...report }) => ({
+        ...report,
+        startedAt: startedAt ?? undefined,
+      })),
+    );
+  } catch {
+    return Option.none();
+  }
+};
 
 /** A setup that failed before the installer could report: nothing says dependencies are in. */
 const setupFailure = (cause: Cause.Cause<unknown>) => ({
@@ -389,6 +482,10 @@ export class Sandbox extends DurableObject<Env> {
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
   private initialization?: ContainerInitialization;
+  /** Whether this container has the current job supervisor; reset when a container starts. */
+  private jobSupervisorInstalled = false;
+  /** Supervisors of commands moved to the background, so their handles outlive the call. */
+  private readonly jobProcesses = new Map<string, ExecProcess>();
 
   constructor(ctx: SandboxState, env: Env) {
     super(ctx, env);
@@ -539,6 +636,8 @@ export class Sandbox extends DurableObject<Env> {
           );
           this.initialized = false;
           this.prepared = false;
+          this.jobSupervisorInstalled = false;
+          this.jobProcesses.clear();
 
           // The previous container held changes newer than the last save. They are
           // gone now; record it so the next repository tool says so explicitly.
@@ -674,16 +773,7 @@ export class Sandbox extends DurableObject<Env> {
         container.exec(["python3", "/usr/local/lib/dolly-exec.py", EXEC_SCRIPT], {
           cwd,
           signal,
-          env: {
-            ...env,
-            DOLLY_COMMAND: command,
-            GIT_TERMINAL_PROMPT: "0",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_SSL_CAINFO: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-            CURL_CA_BUNDLE: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-            SSL_CERT_FILE: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-            NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-          },
+          env: commandEnv(env, command),
         }),
       ).pipe(
         Effect.tap(() =>
@@ -722,26 +812,7 @@ export class Sandbox extends DurableObject<Env> {
           // Never completes: keeps the container alive for as long as the command runs.
           this.heartbeat(container),
         ),
-      (process) =>
-        exited
-          ? Effect.void
-          : attempt("sandbox.process.terminate", async () => {
-              // The supervisor forwards TERM to the command's isolated group,
-              // then escalates and waits. Do not kill just its shell.
-              process.kill(15);
-              await process.exitCode;
-            }).pipe(
-              Effect.timeout("5 seconds"),
-              Effect.catchCause((cause) =>
-                Effect.gen(function* () {
-                  yield* Effect.try(() => process.kill(9)).pipe(Effect.ignore);
-                  yield* Effect.logWarning({
-                    event: "process_cleanup_failed",
-                    error: redact(Cause.pretty(cause)),
-                  });
-                }),
-              ),
-            ),
+      (process) => (exited ? Effect.void : terminate(process)),
     ).pipe(
       Effect.timeout(`${timeout} seconds`),
       Effect.onExit((exit) =>
@@ -1353,11 +1424,47 @@ export class Sandbox extends DurableObject<Env> {
     env: Readonly<Record<string, string>> = {},
     options: RunOptions = {},
   ): Promise<RunResult | RunCancelled> {
-    const timeout = Math.min(
-      Math.max(Math.ceil(options.timeout ?? 60), 1),
-      SHELL_TIMEOUT_MAX_SECONDS,
-    );
+    const timeout = commandTimeout(options.timeout ?? 60);
 
+    return this.cancellableCommand(options, (cwd, streamed) =>
+      this.execute(command, cwd, timeout, undefined, env, streamed).pipe(
+        Effect.catchTag("TimeoutError", () =>
+          Effect.succeed<RunResult>({
+            stdout: streamed.stdout.text(),
+            stderr: streamed.stderr.text(),
+            exitCode: SHELL_TIMEOUT_EXIT_CODE,
+            timedOut: true,
+          }),
+        ),
+      ),
+    );
+  }
+
+  /**
+   * The shell tool's command. Unlike {@link runUntilCancelled}, a command that reaches its timeout
+   * moves to the background instead of being stopped, and `background` starts it there: it keeps
+   * running (up to SHELL_JOB_MAX_SECONDS) with its output in files, and {@link shellJobStatus}
+   * follows it. A background command does not hold the sandbox, so other tools run meanwhile.
+   */
+  shell(
+    command: string,
+    env: Readonly<Record<string, string>> = {},
+    options: ShellOptions = {},
+  ): Promise<ShellOutcome | RunCancelled> {
+    const timeout = commandTimeout(options.timeout ?? 60);
+
+    return this.cancellableCommand<ShellOutcome>(options, (cwd, streamed) =>
+      options.background
+        ? this.backgroundJob(command, cwd, env)
+        : this.foregroundJob(command, cwd, timeout, env, streamed),
+    );
+  }
+
+  /** Run a command under the permit in the prepared workspace, stoppable through {@link cancel}. */
+  private cancellableCommand<A>(
+    options: RunOptions,
+    run: (cwd: string, streamed: StreamedOutput) => Effect.Effect<A, unknown>,
+  ): Promise<A | RunCancelled> {
     const streamed: StreamedOutput = {
       stdout: new OutputTail(SHELL_OUTPUT_LIMIT),
       stderr: new OutputTail(SHELL_OUTPUT_LIMIT),
@@ -1381,30 +1488,11 @@ export class Sandbox extends DurableObject<Env> {
           yield* this.markUnsaved();
         }
 
-        return yield* this.execute(
-          command,
-          workspace ? "/workspace/repo" : "/workspace",
-          timeout,
-          undefined,
-          env,
-          streamed,
-        ).pipe(
-          Effect.catchTag("TimeoutError", () =>
-            Effect.succeed<RunResult>({
-              stdout: streamed.stdout.text(),
-              stderr: streamed.stderr.text(),
-              exitCode: SHELL_TIMEOUT_EXIT_CODE,
-              timedOut: true,
-            }),
-          ),
-        );
+        return yield* run(workspace ? "/workspace/repo" : "/workspace", streamed);
       }),
     );
 
-    const result: Promise<RunResult | RunCancelled> = this.runWorkspaceOperation(
-      operation,
-      cancel.signal,
-    );
+    const result: Promise<A | RunCancelled> = this.runWorkspaceOperation(operation, cancel.signal);
 
     return result
       .catch(() => (cancel.signal.aborted ? RUN_CANCELLED : result))
@@ -1415,6 +1503,409 @@ export class Sandbox extends DurableObject<Env> {
         // Live output must reach the caller before the result does.
         await streamed.relay?.close();
       });
+  }
+
+  /** Write the job supervisor once per container: a container restored from a snapshot may predate it. */
+  private installJobSupervisor(container: Container) {
+    if (this.jobSupervisorInstalled) return Effect.void;
+
+    return Effect.acquireUseRelease(
+      attempt("sandbox.job.install", (signal) =>
+        container.exec(
+          [
+            "sh",
+            "-c",
+            `mkdir -p ${SHELL_JOB_DIRECTORY} && printf %s "$DOLLY_JOB_SUPERVISOR" > ${JOB_SUPERVISOR}.tmp && mv ${JOB_SUPERVISOR}.tmp ${JOB_SUPERVISOR}`,
+          ],
+          { cwd: "/workspace", signal, env: { DOLLY_JOB_SUPERVISOR: jobSupervisor } },
+        ),
+      ),
+      (process) =>
+        Effect.all(
+          {
+            stderr: readBounded(process.stderr, { limit: 4096 }),
+            exitCode: attempt("sandbox.job.install.exit", () => process.exitCode),
+          },
+          { concurrency: "unbounded" },
+        ).pipe(
+          Effect.flatMap(({ stderr, exitCode }) =>
+            exitCode === 0
+              ? Effect.sync(() => {
+                  this.jobSupervisorInstalled = true;
+                })
+              : Effect.fail(
+                  new OperationError({
+                    operation: "sandbox.job.install",
+                    message: `Could not install the job supervisor (exit ${exitCode}): ${stderr.trim()}`,
+                    details: null,
+                  }),
+                ),
+          ),
+        ),
+      (process) => Effect.try(() => process.kill(9)).pipe(Effect.ignore),
+    ).pipe(Effect.timeout("30 seconds"));
+  }
+
+  private spawnJob(
+    container: Container,
+    id: string,
+    command: string,
+    cwd: string,
+    env: Readonly<Record<string, string>>,
+    background: boolean,
+  ) {
+    return attempt("sandbox.exec", (signal) =>
+      container.exec(
+        [
+          "python3",
+          "-I",
+          JOB_SUPERVISOR,
+          "run",
+          `${SHELL_JOB_DIRECTORY}/${id}`,
+          String(SHELL_JOB_MAX_SECONDS),
+          ...(background ? ["--keep"] : []),
+        ],
+        // A background job writes only to files: nobody reads its pipes.
+        background
+          ? { cwd, signal, env: commandEnv(env, command), stdout: "ignore", stderr: "ignore" }
+          : { cwd, signal, env: commandEnv(env, command) },
+      ),
+    ).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          this.lastActivity = Date.now();
+        }),
+      ),
+    );
+  }
+
+  /** Keep a background supervisor's handle while it runs, and remember the job. */
+  private adoptJob = Effect.fn("Sandbox.adoptJob")(function* (
+    this: Sandbox,
+    id: string,
+    command: string,
+    process: ExecProcess,
+    startedAt: number,
+  ) {
+    this.jobProcesses.set(id, process);
+
+    const forget = () => {
+      if (this.jobProcesses.get(id) === process) this.jobProcesses.delete(id);
+    };
+
+    void process.exitCode.then(forget, forget);
+
+    const record: ShellJobRecord = { id, command, startedAt };
+    yield* attempt("sandbox.job.record", () =>
+      this.ctx.storage.put(`${JOB_RECORD_PREFIX}${id}`, record),
+    );
+    yield* this.pruneJobRecords();
+  });
+
+  private foregroundJob = Effect.fn("Sandbox.foregroundJob")(function* (
+    this: Sandbox,
+    command: string,
+    cwd: string,
+    timeout: number,
+    env: Readonly<Record<string, string>>,
+    streamed: StreamedOutput,
+  ) {
+    const container = yield* this.container();
+    yield* this.installJobSupervisor(container);
+    const id = newShellJobId();
+    const startedAt = Date.now();
+    let exited = false;
+    let detached = false;
+
+    return yield* Effect.acquireUseRelease(
+      this.spawnJob(container, id, command, cwd, env, false),
+      (process) =>
+        Effect.gen({ self: this }, function* () {
+          const finished = yield* Effect.raceFirst(
+            Effect.all(
+              {
+                stdout: drainStream(process.stdout, streamed.stdout, streamed.relay).pipe(
+                  Effect.map(() => streamed.stdout.text()),
+                ),
+                stderr: drainStream(process.stderr, streamed.stderr, streamed.relay).pipe(
+                  Effect.map(() => streamed.stderr.text()),
+                ),
+                exitCode: attempt("sandbox.exit", () => process.exitCode).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      exited = true;
+                    }),
+                  ),
+                ),
+              },
+              { concurrency: "unbounded" },
+            ),
+            // Never completes: keeps the container alive for as long as the command runs.
+            this.heartbeat(container),
+          ).pipe(Effect.timeoutOption(`${timeout} seconds`));
+
+          if (Option.isSome(finished)) return finished.value;
+
+          const sofar = { stdout: streamed.stdout.text(), stderr: streamed.stderr.text() };
+
+          // Too many already run in the background: stop this one, as before jobs existed.
+          if ((yield* this.runningJobs()) >= SHELL_JOB_LIMIT)
+            return {
+              ...sofar,
+              exitCode: SHELL_TIMEOUT_EXIT_CODE,
+              timedOut: true as const,
+              note: `Stopped at its timeout: ${SHELL_JOB_LIMIT} commands already run in the background (shell_jobs list).`,
+            };
+
+          detached = true;
+          yield* this.adoptJob(id, command, process, startedAt);
+
+          const started: ShellJobStarted = {
+            ...sofar,
+            exitCode: null,
+            background: { id, movedAfterSeconds: timeout, outputFiles: shellJobFiles(id) },
+          };
+
+          return started;
+        }),
+      (process) =>
+        exited
+          ? Effect.void
+          : detached
+            ? // SIGUSR1: the supervisor stops forwarding output to this call and keeps it in files.
+              Effect.try(() => process.kill(10)).pipe(Effect.ignore)
+            : terminate(process),
+    );
+  });
+
+  private backgroundJob = Effect.fn("Sandbox.backgroundJob")(function* (
+    this: Sandbox,
+    command: string,
+    cwd: string,
+    env: Readonly<Record<string, string>>,
+  ) {
+    if ((yield* this.runningJobs()) >= SHELL_JOB_LIMIT)
+      return guidance(
+        "shell_jobs_busy",
+        `${SHELL_JOB_LIMIT} commands already run in the background: wait for one to finish (you will be told) or stop one with shell_jobs.`,
+      );
+
+    const container = yield* this.container();
+    yield* this.installJobSupervisor(container);
+    const id = newShellJobId();
+    const startedAt = Date.now();
+    const process = yield* this.spawnJob(container, id, command, cwd, env, true);
+    yield* this.adoptJob(id, command, process, startedAt);
+
+    const started: ShellJobStarted = {
+      stdout: "",
+      stderr: "",
+      exitCode: null,
+      background: { id, outputFiles: shellJobFiles(id) },
+    };
+
+    return started;
+  });
+
+  /** Run job.py with an action, never through a login shell: it must be quick and quiet. */
+  private jobCommand = Effect.fn("Sandbox.jobCommand")(function* (
+    this: Sandbox,
+    container: Container,
+    args: readonly string[],
+  ) {
+    return yield* Effect.acquireUseRelease(
+      attempt("sandbox.job.exec", (signal) =>
+        container.exec(["python3", "-I", JOB_SUPERVISOR, ...args], { cwd: "/workspace", signal }),
+      ),
+      (process) =>
+        Effect.all(
+          {
+            stdout: readBounded(process.stdout, { limit: 8 * SHELL_JOB_TAIL_BYTES + 4096 }),
+            stderr: readBounded(process.stderr, { limit: 4096 }),
+            exitCode: attempt("sandbox.job.exit", () => process.exitCode),
+          },
+          { concurrency: "unbounded" },
+        ),
+      (process) => Effect.try(() => process.kill(9)).pipe(Effect.ignore),
+    ).pipe(Effect.timeout("15 seconds"));
+  });
+
+  private jobRecords() {
+    return attempt("sandbox.job.records", () =>
+      this.ctx.storage.list<ShellJobRecord>({ prefix: JOB_RECORD_PREFIX }),
+    ).pipe(
+      Effect.map((records) => [...records.values()].sort((a, b) => b.startedAt - a.startedAt)),
+    );
+  }
+
+  /** Forget the oldest finished jobs past JOB_RECORDS_KEPT; job.py prunes their files. */
+  private pruneJobRecords() {
+    return this.jobRecords().pipe(
+      Effect.flatMap((records) => {
+        const old = records
+          .filter((record) => record.outcome)
+          .slice(JOB_RECORDS_KEPT)
+          .map((record) => `${JOB_RECORD_PREFIX}${record.id}`);
+
+        return old.length
+          ? attempt("sandbox.job.prune", () => this.ctx.storage.delete(old))
+          : Effect.void;
+      }),
+    );
+  }
+
+  /** The container if it is running: job reads never start one, since a stopped one lost its jobs. */
+  private liveContainer() {
+    const container = this.ctx.container;
+
+    return container?.running && this.initialized ? container : undefined;
+  }
+
+  /** Background commands still running, checked in the container. */
+  private runningJobs = Effect.fn("Sandbox.runningJobs")(function* (this: Sandbox) {
+    let running = 0;
+
+    for (const record of yield* this.jobRecords())
+      if (!record.outcome && (yield* this.probeJob(record)).state === "running") running++;
+
+    return running;
+  });
+
+  /**
+   * A job's state and the end of its output, read in the container. Never starts a container: a
+   * stopped one lost its jobs. While a job runs this registers activity, so the container is not
+   * stopped as idle under it; the first look at a finished one records its outcome.
+   */
+  private probeJob = Effect.fn("Sandbox.probeJob")(function* (
+    this: Sandbox,
+    record: ShellJobRecord,
+  ) {
+    const base = {
+      id: record.id,
+      command: record.command,
+      startedAt: record.startedAt,
+      outputFiles: shellJobFiles(record.id),
+    };
+
+    const container = this.liveContainer();
+    let status: ShellJobStatus = { ...base, ...record.outcome, state: "lost" };
+
+    if (container) {
+      const result = yield* this.jobCommand(container, [
+        "status",
+        `${SHELL_JOB_DIRECTORY}/${record.id}`,
+        String(SHELL_JOB_TAIL_BYTES),
+      ]).pipe(Effect.option);
+
+      const reported = Option.flatMap(result, (output) =>
+        output.exitCode === 0 ? decodeJobReport(output.stdout) : Option.none(),
+      );
+
+      if (Option.isSome(reported)) {
+        const { state, ...rest } = reported.value;
+
+        status =
+          state === "missing"
+            ? // Its supervisor may not have written anything yet.
+              { ...base, state: Date.now() - record.startedAt < 10_000 ? "running" : "lost" }
+            : { ...base, ...rest, startedAt: rest.startedAt ?? record.startedAt, state };
+      } else if (record.outcome) status = { ...base, ...record.outcome };
+    }
+
+    if (status.state === "running") {
+      if (container && Date.now() - this.lastActivity >= KEEPALIVE_MS) yield* this.touch(container);
+    } else if (!record.outcome) {
+      const outcome = {
+        state: status.state,
+        exitCode: status.exitCode,
+        timedOut: status.timedOut,
+        stopped: status.stopped ?? record.stopped,
+        finishedAt: status.finishedAt ?? Date.now(),
+      };
+
+      yield* attempt("sandbox.job.record", () =>
+        this.ctx.storage.put(`${JOB_RECORD_PREFIX}${record.id}`, { ...record, outcome }),
+      );
+
+      // It may have changed files after the last turn-end save.
+      if (status.state === "exited" && this.prepared) yield* this.markUnsaved();
+    }
+
+    return { ...status, stopped: status.stopped ?? record.stopped };
+  });
+
+  /** A background command's state and the end of its output; `unknown` for an id it never started. */
+  shellJobStatus(id: string): Promise<ShellJobStatus> {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const record = yield* attempt("sandbox.job.record", () =>
+          this.ctx.storage.get<ShellJobRecord>(`${JOB_RECORD_PREFIX}${id}`),
+        );
+
+        if (!record) return { id, command: "", state: "unknown" as const };
+
+        return yield* this.probeJob(record);
+      }),
+    );
+  }
+
+  /** This sandbox's background commands, newest first, without their output. */
+  shellJobs() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const jobs = [];
+
+        for (const record of yield* this.jobRecords()) {
+          const status: ShellJobStatus = record.outcome
+            ? {
+                id: record.id,
+                command: record.command,
+                startedAt: record.startedAt,
+                ...record.outcome,
+                stopped: record.outcome.stopped ?? record.stopped,
+              }
+            : yield* this.probeJob(record);
+
+          const { stdout: _stdout, stderr: _stderr, ...summary } = status;
+          jobs.push(summary);
+        }
+
+        return { jobs };
+      }),
+    );
+  }
+
+  /** Stop a background command (TERM to its process group, then KILL) and report how it ended. */
+  shellJobStop(id: string): Promise<ShellJobStatus | ReturnType<typeof guidance>> {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const key = `${JOB_RECORD_PREFIX}${id}`;
+
+        const record = yield* attempt("sandbox.job.record", () =>
+          this.ctx.storage.get<ShellJobRecord>(key),
+        );
+
+        if (!record) return guidance("not_found", `No background command ${id} in this sandbox`);
+
+        const container = this.liveContainer();
+
+        if (record.outcome || !container) return yield* this.probeJob(record);
+
+        const stopping = { ...record, stopped: true };
+        yield* attempt("sandbox.job.record", () => this.ctx.storage.put(key, stopping));
+        yield* this.jobCommand(container, ["stop", `${SHELL_JOB_DIRECTORY}/${id}`]);
+
+        // The supervisor escalates to KILL after a second; give it a little more.
+        let status = yield* this.probeJob(stopping);
+
+        for (let tries = 0; status.state === "running" && tries < 10; tries++) {
+          yield* Effect.sleep("500 millis");
+          status = yield* this.probeJob(stopping);
+        }
+
+        return status;
+      }),
+    );
   }
 
   /**
@@ -1919,6 +2410,8 @@ export class Sandbox extends DurableObject<Env> {
             yield* attempt("workspace.restart", () => this.ctx.container!.destroy());
           this.initialized = false;
           this.prepared = false;
+          this.jobSupervisorInstalled = false;
+          this.jobProcesses.clear();
           this.dependencySetup = undefined;
           this.dependencyAbort = undefined;
         }),

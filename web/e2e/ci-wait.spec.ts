@@ -1,4 +1,4 @@
-import { ciWaitMessage } from "../../src/ci-wait-message";
+import { ciWaitMessage, shellJobMessage } from "../../src/ci-wait-message";
 import { expect, test, type Page } from "./browser";
 
 const signedIn = {
@@ -19,8 +19,15 @@ const HEADLINE = "PR #8: 1 failed, 1 still running";
 const TRIGGER = "1 check(s) failed on aaaaaaa while 1 still run: lint (https://ci.example/lint).";
 const NEXT = "Fix whatever failed and push again";
 
-/** A session where the agent waited on PR checks and a failure woke it. */
-function entries(start: number) {
+const CI_WAKE = ciWaitMessage("22", {
+  outcome: "failed",
+  headline: HEADLINE,
+  detail: TRIGGER,
+  prompt: NEXT,
+});
+
+/** A session where the agent waited on PR checks and a failure woke it (or another wake-up). */
+function entries(start: number, wake: string) {
   return [
     {
       id: 1,
@@ -87,12 +94,7 @@ function entries(start: number) {
       model: [
         {
           role: "user",
-          content: ciWaitMessage("22", {
-            outcome: "failed",
-            headline: HEADLINE,
-            detail: TRIGGER,
-            prompt: NEXT,
-          }),
+          content: wake,
           timestamp: start + 6 * 60_000,
         },
       ],
@@ -121,7 +123,7 @@ type Wait = {
   last_seen?: string;
 };
 
-async function open(page: Page, active?: Wait) {
+async function open(page: Page, active?: Wait, wake = CI_WAKE) {
   const start = Date.now() - 8 * 60_000;
   let current = active ?? null;
   const cancelled: string[] = [];
@@ -152,7 +154,7 @@ async function open(page: Page, active?: Wait) {
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/ci/events", (socket) =>
-    socket.send(JSON.stringify({ entries: entries(start), docs: { "pi.live": {} } })),
+    socket.send(JSON.stringify({ entries: entries(start, wake), docs: { "pi.live": {} } })),
   );
   await page.goto("/", { waitUntil: "networkidle" });
 
@@ -181,6 +183,35 @@ test("a CI wake-up reads as an outcome notice, and wait_for's row names the PR",
   await page.getByText("Worked", { exact: true }).first().click();
   await page.getByText("1 step", { exact: true }).click();
   await expect(page.getByText("octocat/project#8", { exact: true })).toBeVisible();
+});
+
+test("a background shell command's result reads as an outcome notice with its output", async ({
+  page,
+}) => {
+  const output = "Test Files  1 failed | 43 passed (44)";
+
+  await open(
+    page,
+    undefined,
+    shellJobMessage("job-3f9a1c2e", {
+      outcome: "failed",
+      headline: "`pnpm test` exited 1 after 312s",
+      detail: `Background job job-3f9a1c2e. Full command:\n\n\`\`\`\npnpm test\n\`\`\`\n\nEnd of stdout:\n\n\`\`\`\n${output}\n\`\`\``,
+      prompt: "Act on this result if your work depends on it.",
+    }),
+  );
+  await expect(page.getByText("Lint failed on an unused import; fixing it.")).toBeVisible();
+
+  // Not the owner's bubble, and none of the model-facing wording shows.
+  await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
+  await expect(page.getByText("[Shell job", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("This is system context", { exact: false })).toHaveCount(0);
+
+  const notice = page.getByRole("group", { name: "Background command result" });
+  await expect(notice).toHaveAttribute("data-outcome", "failed");
+  await expect(notice).toContainText("pnpm test exited 1 after 312s");
+  await notice.getByText("pnpm test exited 1 after 312s", { exact: true }).click();
+  await expect(notice).toContainText(output);
 });
 
 test("while the agent waits on CI, the composer says on what, and the owner can stop it", async ({

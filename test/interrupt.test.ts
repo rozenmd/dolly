@@ -22,6 +22,13 @@ import { mockFetch } from "./titles";
 
 type Script = (stopped: Promise<number>) => Promise<number>;
 
+/** A process that exits 0 at once without output. */
+function finishedProcess() {
+  const empty = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+
+  return { stdout: empty(), stderr: empty(), exitCode: Promise.resolve(0), kill: () => {} };
+}
+
 /** A container whose commands are scripts that end when they are stopped. */
 function fakeContainer(scripts: Record<string, Script>) {
   const kills: { command: string; signal: number }[] = [];
@@ -30,8 +37,11 @@ function fakeContainer(scripts: Record<string, Script>) {
     kills,
     running: true,
     // The command travels in DOLLY_COMMAND; argv carries only the fixed wrapper script.
-    exec: async (_argv: string[], options: { env: Record<string, string> }) => {
-      const command = options.env["DOLLY_COMMAND"]!;
+    exec: async (_argv: string[], options: { env?: Record<string, string> }) => {
+      const command = options.env?.["DOLLY_COMMAND"];
+
+      // The Sandbox's own housekeeping, such as installing the background job supervisor.
+      if (command === undefined) return finishedProcess();
       const script = scripts[command];
 
       if (!script) throw new Error(`Unexpected command: ${command}`);

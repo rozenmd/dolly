@@ -24,6 +24,8 @@ export const GUIDANCE_CODES = [
   "dev_server_exited",
   /** The page loaded without the waitFor selector, or the selector is not valid CSS. */
   "selector_missing",
+  /** Too many background shell commands are running: wait for one or stop one. */
+  "shell_jobs_busy",
 ] as const;
 
 export type GuidanceCode = (typeof GUIDANCE_CODES)[number];

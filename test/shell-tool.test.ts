@@ -33,16 +33,50 @@ function writableStream() {
   return { stream, controller };
 }
 
+/** What job.py status reports for a job id. */
+type JobReports = (id: string) => object;
+
+/** A process that exits 0 at once without output. */
+function finishedProcess(stdout = "") {
+  const stream = (text: string) =>
+    new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        if (text) controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+
+  return {
+    stdout: stream(stdout),
+    stderr: stream(""),
+    exitCode: Promise.resolve(0),
+    kill: () => {},
+  };
+}
+
 /** A container whose commands are scripts: each gets a writer for stdout and stderr and a promise of the signal that stops it. */
-function fakeContainer(scripts: Record<string, Script>) {
+function fakeContainer(
+  scripts: Record<string, Script>,
+  jobs: JobReports = () => ({ state: "missing" }),
+) {
   const kills: { command: string; signal: number }[] = [];
 
   return {
     kills,
     running: true,
     // The command travels in DOLLY_COMMAND; argv carries only the fixed wrapper script.
-    exec: async (_argv: string[], options: { env: Record<string, string> }) => {
-      const command = options.env["DOLLY_COMMAND"]!;
+    exec: async (argv: string[], options: { env?: Record<string, string> }) => {
+      const command = options.env?.["DOLLY_COMMAND"];
+
+      // The Sandbox's own housekeeping: installing the job supervisor, and its status reports.
+      if (command === undefined) {
+        const [, , , action, directory] = argv;
+
+        return finishedProcess(
+          action === "status" ? JSON.stringify(jobs(directory!.split("/").pop()!)) : "",
+        );
+      }
+
       const script = scripts[command];
 
       if (!script) throw new Error(`Unexpected command: ${command}`);
@@ -146,16 +180,23 @@ async function toolResults(id: string) {
 }
 
 /** Start a session whose model makes `calls` to shell, on a sandbox running `scripts`. */
-async function start(calls: readonly { arguments: object }[], scripts: Record<string, Script>) {
+async function start(
+  calls: readonly { arguments: object }[],
+  scripts: Record<string, Script>,
+  jobs?: JobReports,
+) {
   const created = await (await post("/api/sessions")).json<{ id: string }>();
 
   const conversation = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
     state.storage.get(`session:${created.id}`),
   );
 
-  const container = fakeContainer(scripts);
+  const container = fakeContainer(scripts, jobs);
   await runInDurableObject(env.SANDBOX.getByName(String(conversation)), async (instance) => {
-    Object.assign(instance, { container: () => Effect.succeed(container) });
+    Object.assign(instance, {
+      container: () => Effect.succeed(container),
+      liveContainer: () => container,
+    });
   });
 
   let requests = 0;
@@ -242,7 +283,7 @@ it(
 );
 
 it(
-  "stops a command at the model's timeout and returns its output so far",
+  "moves a command to the background at the model's timeout and returns its output so far",
   { timeout: 45_000 },
   async () => {
     const { id, container } = await start([{ arguments: { command: "hang", timeout: 1 } }], {
@@ -255,19 +296,78 @@ it(
       },
     });
 
-    await expect.poll(async () => (await toolResults(id)).length, { timeout: 15_000 }).toBe(1);
+    await expect
+      .poll(async () => (await toolResults(id)).length, { timeout: 15_000 })
+      .toBeGreaterThanOrEqual(1);
 
     const [result] = await toolResults(id);
 
-    // The result fits whole, so it still parses and keeps the timeout and both streams' ends.
+    // The result fits whole, so it still parses and keeps the job and both streams' ends.
     expect(new TextEncoder().encode(result!.text).length).toBeLessThanOrEqual(48 * 1024);
     expect(JSON.parse(result!.text)).toMatchObject({
       stdout: expect.stringMatching(/^\[\d+ earlier bytes omitted\]\n"+\nwaiting forever\n$/),
-      stderr: expect.stringMatching(/^\[\d+ earlier bytes omitted\]\n\\+\nstill waiting\n$/),
-      exitCode: 124,
-      timedOut: true,
+      stderr: expect.stringMatching(/^\[\d+ earlier bytes omitted\]\n\\\\+\nstill waiting\n$/),
+      exitCode: null,
+      background: { id: expect.stringMatching(/^job-/), movedAfterSeconds: 1 },
+      note: expect.stringContaining("do not poll"),
     });
-    expect(container.kills).toEqual([{ command: "hang", signal: 15 }]);
+    // Not stopped: SIGUSR1 only tells its supervisor to stop forwarding output to the call.
+    expect(container.kills).toEqual([{ command: "hang", signal: 10 }]);
+  },
+);
+
+it(
+  "starts a command in the background and tells the session when it finishes",
+  { timeout: 45_000 },
+  async () => {
+    let reported = false;
+
+    const { id } = await start(
+      [{ arguments: { command: "suite", background: true } }],
+      { suite: () => new Promise(() => {}) },
+      (job) =>
+        reported
+          ? {
+              state: "exited",
+              exitCode: 1,
+              startedAt: 1,
+              finishedAt: 43_001,
+              stdout: "41 passed, 1 failed\n",
+              stderr: `FAIL ${job}\n`,
+            }
+          : { state: "running", startedAt: 1 },
+    );
+
+    await expect.poll(async () => (await toolResults(id)).length, { timeout: 15_000 }).toBe(1);
+    const started = JSON.parse((await toolResults(id))[0]!.text);
+    expect(started).toMatchObject({
+      exitCode: null,
+      background: { id: expect.stringMatching(/^job-/) },
+      note: expect.stringContaining("do not poll"),
+    });
+    expect(started.background.movedAfterSeconds).toBeUndefined();
+
+    // The suite finishes: the waiter's next look reports it as a message in the session.
+    reported = true;
+
+    const notice = async () =>
+      (await session(id)).entries
+        .flatMap((entry) => entry.model ?? [])
+        .filter((message) => message.role === "user")
+        .map((message) =>
+          Schema.is(Schema.String)(message.content)
+            ? message.content
+            : message.content.map((block) => ("text" in block ? block.text : "")).join(""),
+        )
+        .find((text) => text.startsWith("[Shell job"));
+
+    await expect.poll(notice, { timeout: 30_000 }).toBeDefined();
+    const text = (await notice())!;
+    expect(text).toContain(
+      `[Shell job ${started.background.id}: failed · \`suite\` exited 1 after 43s]`,
+    );
+    expect(text).toContain("41 passed, 1 failed");
+    expect(text).toContain(`FAIL ${started.background.id}`);
   },
 );
 

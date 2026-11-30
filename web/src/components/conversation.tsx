@@ -610,7 +610,7 @@ function CiWaitNotice({
     <details
       className="scheduled-notice ci-wait-notice"
       data-outcome={wake.outcome}
-      aria-label={wake.kind === "session_turn" ? "Session wait result" : "CI wait result"}
+      aria-label={WAKE_LABELS[wake.kind]}
       {...disclosure}
     >
       <summary>
@@ -628,6 +628,12 @@ function CiWaitNotice({
     </details>
   );
 }
+
+const WAKE_LABELS = {
+  ci: "CI wait result",
+  session_turn: "Session wait result",
+  shell_job: "Background command result",
+} as const;
 
 /**
  * Another session's send_to_session: a worker reporting back, the server's notice that a worker's
