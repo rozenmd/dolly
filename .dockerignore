@@ -1,0 +1,5 @@
+# The root Dockerfile (the sandbox image) only copies files from container/, so send only those
+# as build context instead of the whole repository (node_modules, .git, web/, ...).
+# claude-bridge/ builds from its own context with its own .dockerignore.
+*
+!container/
