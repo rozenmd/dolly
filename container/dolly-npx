@@ -1,23 +1,58 @@
 #!/bin/sh
-# npx, started from / so the caller's package.json cannot veto it, with the
-# fetched command still run in the caller's directory.
+# npx, run where the caller's package.json cannot veto it, with the fetched
+# command still run in the caller's directory.
 #
-# npm checks the devEngines of the package.json nearest its working directory
-# before every command, npx included, so a repository pinning another manager
+# npm checks the devEngines of the package.json at its project root (the nearest
+# directory above its working directory holding package.json or node_modules)
+# before every command, npx included. A repository pinning another manager
 # (devEngines.packageManager: pnpm) makes `npx --package=pnpm@… -- pnpm` fail
-# with EBADDEVENGINES. `/` has no package.json; unlike --prefix, --global or
-# --force, changing directory exports no npm_config_* setting to the command.
+# with EBADDEVENGINES. Unlike --prefix, --global or --force, changing directory
+# exports no npm_config_* setting to the command.
 #
-# Usage, as npx: dolly-npx --yes --package=pnpm@10.2.3 -- pnpm install
+# npm still has to read that project's .npmrc (a mirror registry, its auth), so
+# npm runs from a directory holding a copy of it and an empty node_modules, which
+# makes that directory npm's project root. Without a project .npmrc it runs from /.
+#
+# Usage, as npx:       dolly-npx --yes --package=pnpm@10.2.3 -- pnpm install
+#        or as npm:    dolly-npx --npm view yarn@1 version
 dir=$(pwd) || exit 1
-seen=
-for argument do
+program=npx
+if [ "${1-}" = --npm ]; then
+  program=npm
   shift
-  set -- "$@" "$argument"
-  if [ -z "$seen" ] && [ "$argument" = -- ]; then
-    seen=1
-    set -- "$@" sh -c 'cd "$0" && exec "$@"' "$dir"
+fi
+
+project=$dir
+while [ ! -e "$project/package.json" ] && [ ! -e "$project/node_modules" ]; do
+  if [ "$project" = / ]; then
+    project=
+    break
   fi
+  project=$(dirname "$project")
 done
-cd / || exit 1
-exec npx "$@"
+
+run=/
+if [ -n "$project" ] && [ -f "$project/.npmrc" ]; then
+  # Keyed by content, so concurrent and later calls share one directory.
+  digest=$(sha256sum "$project/.npmrc" | cut -c1-32) || exit 1
+  run=${XDG_CACHE_HOME:-$HOME/.cache}/dolly-npx/$digest
+  mkdir -p "$run/node_modules" || exit 1
+  if [ ! -f "$run/.npmrc" ]; then
+    staged=$(mktemp "$run/.npmrc.XXXXXX") || exit 1
+    cp "$project/.npmrc" "$staged" && mv -f "$staged" "$run/.npmrc" || exit 1
+  fi
+fi
+
+if [ "$program" = npx ]; then
+  seen=
+  for argument do
+    shift
+    set -- "$@" "$argument"
+    if [ -z "$seen" ] && [ "$argument" = -- ]; then
+      seen=1
+      set -- "$@" sh -c 'cd "$0" && exec "$@"' "$dir"
+    fi
+  done
+fi
+cd "$run" || exit 1
+exec "$program" "$@"

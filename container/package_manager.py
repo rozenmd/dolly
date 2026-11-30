@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+from node_runtime import npm_root
 
 LOCKFILES = {
     "pnpm": ("pnpm-lock.yaml",),
@@ -17,10 +18,7 @@ LOCKFILES = {
 # Corepack is deliberately unused: its downloader is unreliable in the sandbox.
 # npx fetches the exact declared release from the npm registry instead.
 VERSION = re.compile(r"(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
-# devEngines versions are semver ranges; anything else (a tag, URL or path)
-# would reach npx as a non-registry spec.
-RANGE = re.compile(r"[0-9xX*<>=^~][0-9A-Za-z.*\s<>=^~|+-]*")
-# npx from outside the checkout, whose devEngines would otherwise veto it.
+# npx (or npm, with --npm) out of reach of the checkout's devEngines.
 NPX = str(Path(__file__).with_name("dolly-npx"))
 
 
@@ -61,10 +59,38 @@ def dev_engine(package):
     version = entry.get("version")
     if not isinstance(version, str) or not version.strip():
         return entry["name"], None
-    version = version.strip().removeprefix("v")
-    if not RANGE.fullmatch(version):
+    version = version.strip()
+    if not valid_range(version):
+        # A tag, URL or path (10.2.3.tgz) would reach npx as a non-registry spec.
         raise RuntimeError(entry["name"] + " devEngines.packageManager version must be a version or range")
-    return entry["name"], version
+    return entry["name"], version.removeprefix("v")
+
+
+def valid_range(spec):
+    """Ask npm's bundled semver, so a range means what it means to npm."""
+    script = (
+        "const semver=require(process.argv[1]);"
+        "process.exit(semver.validRange(process.argv[2])===null?1:0)"
+    )
+    return subprocess.run(
+        ["node", "-e", script, str(npm_root() / "node_modules/semver"), spec],
+        timeout=30,
+    ).returncode == 0
+
+
+def newest(package, spec):
+    """The newest release of package matching spec, or None when none does."""
+    result = subprocess.run(
+        [NPX, "--npm", "view", package + "@" + spec, "version", "--json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode:
+        if "E404" in result.stderr:
+            return None
+        raise RuntimeError("npm view " + package + "@" + spec + " failed: " + result.stderr.strip()[-500:])
+    versions = json.loads(result.stdout) if result.stdout.strip() else []
+    versions = versions if isinstance(versions, list) else [versions]
+    return versions[-1] if versions else None
 
 
 def selected_manager():
@@ -90,12 +116,19 @@ def selected_manager():
         command = npx("pnpm@" + (version or "latest"), "pnpm")
     elif name == "yarn":
         # Yarn 2+ is published as @yarnpkg/cli-dist; the yarn package is Classic.
-        # A range is read by its first major (^4.1.0, >=4).
-        major = re.search(r"\d+", version or "")
-        if major and int(major[0]) >= 2:
-            command = npx("@yarnpkg/cli-dist@" + version, "yarn")
+        if not version or exact:
+            if exact and int(exact[1]) >= 2:
+                command = npx("@yarnpkg/cli-dist@" + version, "yarn")
+            else:
+                command = npx("yarn@" + (version or "1"), "yarn")
+        elif berry := newest("@yarnpkg/cli-dist", version):
+            # A range can span both (>=1) or bound either (<2, ^4): take the
+            # newest matching release, and every Berry release is newer.
+            command = npx("@yarnpkg/cli-dist@" + berry, "yarn")
+        elif classic := newest("yarn", version):
+            command = npx("yarn@" + classic, "yarn")
         else:
-            command = npx("yarn@" + (version or "1"), "yarn")
+            raise RuntimeError("No yarn release matches devEngines.packageManager " + version)
     elif exact and installed([name]) != version:
         command = npx(name + "@" + version, name)
     else:

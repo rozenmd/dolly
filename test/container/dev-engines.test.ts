@@ -17,7 +17,8 @@ it("installs with the pnpm a repository pins only through devEngines.packageMana
   });
 
   try {
-    const fixture = await sandbox.run(`set -eu
+    const fixture = await sandbox.run(
+      `set -eu
 mkdir -p /workspace/repo
 cd /workspace/repo
 git init
@@ -30,7 +31,11 @@ grep -q EBADDEVENGINES /workspace/npx.log
 (cd / && npx --yes --package=pnpm@${pinned} -- sh -c 'cd /workspace/repo && pnpm install --lockfile-only')
 test -f pnpm-lock.yaml
 test ! -e node_modules
-touch /workspace/ready`);
+touch /workspace/ready`,
+      {},
+      // A cold pnpm fetch and resolution.
+      { timeout: 300 },
+    );
 
     expect(fixture.exitCode, fixture.stdout + fixture.stderr).toBe(0);
 
@@ -46,12 +51,16 @@ touch /workspace/ready`);
 
     // Later shells, in the checkout and below it, get the pinned release from the PATH shim.
     expect(
-      await sandbox.run(`set -eu
+      await sandbox.run(
+        `set -eu
 cd /workspace/repo
 command -v pnpm
 pnpm -v
 mkdir -p nested && cd nested && pnpm -v
-node -e 'process.exit(require("is-number")(4) ? 0 : 1)'`),
+node -e 'process.exit(require("is-number")(4) ? 0 : 1)'`,
+        {},
+        { timeout: 120 },
+      ),
     ).toMatchObject({
       exitCode: 0,
       stdout: `/usr/local/bin/pnpm\n${pinned}\n${pinned}\n`,

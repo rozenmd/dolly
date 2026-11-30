@@ -221,6 +221,34 @@ test("keeps installing when the shim directory is not writable", (t) => {
   assert.ok(statSync(join(root, "installed")).isFile());
 });
 
+// The registry's releases for `npm view`, so yarn ranges resolve without the network.
+const published = {
+  yarn: ["1.22.21", "1.22.22"],
+  "@yarnpkg/cli-dist": ["4.0.0", "4.19.0"],
+};
+
+const realNpm = spawnSync("sh", ["-c", "command -v npm"], { encoding: "utf8" }).stdout.trim();
+
+/** A fake npm on PATH: answers `view` from {@link published}, passes anything else to npm. */
+function fakeNpm(root) {
+  writeFileSync(
+    join(root, "npm"),
+    `#!${process.execPath}
+const [command, spec] = process.argv.slice(2);
+if (command !== "view") {
+  const { status } = require("node:child_process").spawnSync(${JSON.stringify(realNpm)}, process.argv.slice(2), { stdio: "inherit" });
+  process.exit(status ?? 1);
+}
+const at = spec.lastIndexOf("@");
+const semver = require(${JSON.stringify(join(realpathSync(realNpm), "../../node_modules/semver"))});
+const matching = (${JSON.stringify(published)}[spec.slice(0, at)] ?? []).filter((v) => semver.satisfies(v, spec.slice(at + 1)));
+if (!matching.length) { console.error("npm error code E404"); process.exit(1); }
+console.log(JSON.stringify(matching.length === 1 ? matching[0] : matching));
+`,
+    { mode: 0o755 },
+  );
+}
+
 for (const [name, manifest, lockfiles, expected] of [
   [
     "a devEngines.packageManager object",
@@ -239,7 +267,13 @@ for (const [name, manifest, lockfiles, expected] of [
       },
     },
     ["yarn.lock"],
-    ["--yes", "--package=@yarnpkg/cli-dist@^4.1.0", "--", "yarn", "install"],
+    ["--yes", "--package=@yarnpkg/cli-dist@4.19.0", "--", "yarn", "install"],
+  ],
+  [
+    "a devEngines yarn range bounding Classic",
+    { devEngines: { packageManager: { name: "yarn", version: "<2" } } },
+    ["yarn.lock"],
+    ["--yes", "--package=yarn@1.22.22", "--", "yarn", "install"],
   ],
   [
     "packageManager over devEngines.packageManager",
@@ -274,6 +308,7 @@ else require("node:fs").writeFileSync(process.env.SETUP_RESULT, JSON.stringify(p
 `,
       { mode: 0o755 },
     );
+    fakeNpm(root);
     const shims = join(root, "shims");
     mkdirSync(shims);
 
@@ -293,21 +328,63 @@ else require("node:fs").writeFileSync(process.env.SETUP_RESULT, JSON.stringify(p
   });
 }
 
-test("rejects a devEngines.packageManager version that is not a version or range", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "dolly-setup-"));
+for (const version of ["file:../pnpm", "10.2.3.tgz", "latest"]) {
+  test(`rejects a devEngines.packageManager version ${version}`, (t) => {
+    const root = mkdtempSync(join(tmpdir(), "dolly-setup-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({ devEngines: { packageManager: { name: "pnpm", version } } }),
+    );
+    writeFileSync(join(root, "npx"), '#!/bin/sh\ntouch "$SETUP_ROOT/installed"\n', { mode: 0o755 });
+
+    const result = spawnSync("python3", [script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PATH: `${root}:${process.env.PATH}`,
+        SETUP_ROOT: root,
+        DOLLY_SHIM_DIR: root,
+      },
+      encoding: "utf8",
+    });
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /devEngines\.packageManager version must be a version or range/);
+    assert.throws(() => statSync(join(root, "installed")));
+  });
+}
+
+test("keeps the checkout's .npmrc for npm, out of reach of its devEngines", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "dolly-setup-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(
     join(root, "package.json"),
-    JSON.stringify({ devEngines: { packageManager: { name: "pnpm", version: "file:../pnpm" } } }),
+    JSON.stringify({ devEngines: { packageManager: { name: "pnpm", version: "12.21.0" } } }),
   );
-  writeFileSync(join(root, "npx"), "#!/bin/sh\ntouch installed\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(root, ".npmrc"), "registry=http://registry.invalid/\n");
+  mkdirSync(join(root, "nested"));
+  const launcher = fileURLToPath(new URL("../container/dolly-npx", import.meta.url));
+  const env = { ...process.env, XDG_CACHE_HOME: join(root, "cache") };
 
-  const result = spawnSync("python3", [script], {
+  // Real npm: run in the checkout it refuses outright.
+  const vetoed = spawnSync(realNpm, ["config", "get", "registry"], {
     cwd: root,
-    env: { ...process.env, PATH: `${root}:${process.env.PATH}`, DOLLY_SHIM_DIR: root },
+    env,
     encoding: "utf8",
   });
 
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /devEngines\.packageManager version must be a version or range/);
+  assert.notEqual(vetoed.status, 0);
+  assert.match(vetoed.stderr, /EBADDEVENGINES/);
+
+  for (const cwd of [root, join(root, "nested")]) {
+    const registry = spawnSync(launcher, ["--npm", "config", "get", "registry"], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+
+    assert.equal(registry.status, 0, registry.stderr);
+    assert.equal(registry.stdout, "http://registry.invalid/\n");
+  }
 });

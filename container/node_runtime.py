@@ -56,6 +56,15 @@ def current():
 
 
 def npm_root():
+    """npm's own package directory.
+
+    `npm root --global` follows the linked node: once prepare() has swapped in
+    another release it names that release's prefix, which holds no npm.
+    """
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory or ".") / "npm"
+        if candidate.is_file() and candidate.resolve().name == "npm-cli.js":
+            return candidate.resolve().parent.parent
     return Path(npm("root", "--global").strip()) / "npm"
 
 
