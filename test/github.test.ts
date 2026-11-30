@@ -131,7 +131,8 @@ it("persists session PR creation without a transcript and retains it after failu
         changed_files: 2,
       });
 
-    if (path === "/repos/example/project") return Response.json({ default_branch: "main" });
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
     throw new Error(`Unexpected GitHub path ${path}`);
   });
 
@@ -1126,7 +1127,8 @@ it("creates only feature branches, preserves optimistic file writes, and opens b
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
 
-    if (path === "/repos/example/project") return Response.json({ default_branch: defaultBranch });
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: defaultBranch, private: true });
 
     if (init?.method !== "GET") writes.push(`${init?.method} ${path}`);
 
@@ -1228,7 +1230,8 @@ it.each(["x".repeat(32_769), "漢".repeat(16_384), "漢🙂".repeat(65_536), ""]
           expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         });
 
-      if (path === "/repos/example/project") return Response.json({ default_branch: "main" });
+      if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
 
       if (path === "/repos/example/project/contents/large.txt" && init?.method === "PUT") {
         writes.push(JSON.parse(String(init.body)));
@@ -2589,6 +2592,8 @@ it("posts inline reviews only against the current head and diff, and never appro
         : Response.json({ id: 77, user: null, state: "PENDING", html_url: "review" });
     }
 
+    if (path === "/repos/example/project") return Response.json({ private: true });
+
     if (path === "/repos/example/project/pulls/49") return Response.json(pullDetails);
 
     if (path.endsWith("/pulls/49/files"))
@@ -2785,6 +2790,8 @@ it("edits only pull request titles and descriptions through the App, never state
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
     }
+
+    if (path === "/repos/example/project") return Response.json({ private: true });
 
     if (path === "/repos/example/project/pulls/49" && init?.method === "PATCH") {
       expect(new Headers(init.headers).get("Authorization")).toBe(
