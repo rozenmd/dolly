@@ -91,7 +91,7 @@ test.beforeEach(async ({ page }) => {
         saved = { ...saved, ...body };
       }
 
-      return route.fulfill({ json: { chiefWorkspacesOpen: true, ...saved } });
+      return route.fulfill({ json: { chiefWorkspacesOpen: true, busySend: "steer", ...saved } });
     }
 
     if (path === "/api/auth")

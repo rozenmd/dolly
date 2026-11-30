@@ -156,8 +156,21 @@ test("queues a message while running and promotes it with Send now, including af
   let interrupts = 0;
   // Once interrupted, the steer is delivered as the next turn, carrying the model's delivery note.
   let delivered = false;
-  await page.route("**/api/**", (route) => {
+  // The owner saved Queue; the server's answer is held until the test releases it.
+  let releasePreferences = () => {};
+
+  const preferencesHeld = new Promise<void>((resolve) => {
+    releasePreferences = resolve;
+  });
+
+  await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/settings/preferences") {
+      await preferencesHeld;
+
+      return route.fulfill({ json: { chiefWorkspacesOpen: true, busySend: "queue" } });
+    }
 
     if (path === "/api/sessions")
       return route.fulfill({
@@ -228,11 +241,22 @@ test("queues a message while running and promotes it with Send now, including af
 
     return route.fulfill({ json: {} });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
-  await page.getByLabel("Message your agent").fill("Use pnpm instead");
-  await page
-    .getByRole("button", { name: "Queue until the current turn finishes", exact: true })
-    .click();
+  await page.goto("/");
+  const field = page.getByLabel("Message your agent");
+  await field.fill("Use pnpm instead");
+  // Until the saved choice arrives, a send to the running turn waits rather than guess steer.
+  await expect(
+    page.getByRole("button", { name: "Loading what Enter does while the agent works" }),
+  ).toBeDisabled();
+  await field.press("Enter");
+  expect(submissions).toBe(0);
+  await expect(field).toHaveValue("Use pnpm instead");
+  // With Queue loaded, Enter queues.
+  releasePreferences();
+  await expect(
+    page.getByRole("button", { name: "Queue until the current turn finishes", exact: true }),
+  ).not.toBeDisabled();
+  await field.press("Enter");
   const queue = page.getByRole("region", { name: "Queued messages" });
   await expect(queue).toContainText("Use pnpm instead");
   await expect(page.getByLabel("Message your agent")).toHaveValue("");
@@ -274,6 +298,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   ];
 
   const sent: { content: string; steer?: boolean }[] = [];
+  const preferenceWrites: unknown[] = [];
   const orders: number[][] = [];
   const deleted: number[] = [];
   let aborts = 0;
@@ -290,6 +315,12 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
+
+    if (path === "/api/settings/preferences") {
+      if (method === "PUT") preferenceWrites.push(route.request().postDataJSON());
+
+      return route.fulfill({ json: { chiefWorkspacesOpen: true, busySend: "steer" } });
+    }
 
     if (path === "/api/sessions")
       return route.fulfill({
@@ -417,12 +448,12 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await expect(queue).toContainText("1 message queued");
   expect(deleted).toEqual([43]);
 
-  // Enter queues while the agent works; Ctrl+Enter steers into the running turn.
+  // By default Enter steers into the running turn while the agent works; Ctrl+Enter queues.
   await field.fill("Then lint");
-  await field.press("Enter");
+  await field.press("Control+Enter");
   await expect(queue).toContainText("Then lint");
   await field.fill("Use pnpm");
-  await field.press("Control+Enter");
+  await field.press("Enter");
   await expect(page.getByRole("article", { name: "steering message" })).toContainText("Use pnpm");
   await expect(queue).not.toContainText("Use pnpm");
   expect(sent).toEqual([
@@ -452,26 +483,28 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
     ]);
   await expect(queue.getByRole("listitem").nth(1)).toContainText("Then lint");
 
-  // The send button's menu makes Enter steer, and hands queueing to Ctrl+Enter.
+  // The send button's menu makes Enter queue, and hands steering to Ctrl+Enter.
   await field.fill("Swap");
-  const send = page.getByRole("button", { name: "Queue until the current turn finishes" });
+  const send = page.getByRole("button", { name: "Steer into the running turn", exact: true });
   await send.dispatchEvent("contextmenu");
-  await page.getByRole("menuitemradio", { name: /Steer into running turn/ }).click();
+  await page.getByRole("menuitemradio", { name: /Queue after run finishes/ }).click();
   await expect(
-    page.getByRole("button", { name: "Steer into the running turn", exact: true }),
+    page.getByRole("button", { name: "Queue until the current turn finishes" }),
   ).toHaveCount(1);
-  await field.press("Control+Enter");
+  await field.press("Enter");
   await expect(queue).toContainText("Swap");
   expect(sent.at(-1)).toEqual({ content: "Swap", steer: false });
+  // The choice is the owner's, saved on the server, not in this browser.
+  expect(preferenceWrites).toEqual([{ busySend: "queue" }]);
+  expect(
+    await page.evaluate(() => Object.keys(localStorage).filter((key) => /busy/i.test(key))),
+  ).toEqual([]);
 
   // Escape twice stops the run; once does not.
   await field.press("Escape");
   expect(aborts).toBe(0);
   await field.press("Escape");
   await expect.poll(() => aborts).toBe(1);
-
-  // Put the default back for later tests sharing this browser's storage.
-  await page.evaluate(() => localStorage.removeItem("dolly-busy-send"));
 });
 
 test("one composer pill switches the session's model, effort, speed and fallback, rolls back a refusal, and saves and restores defaults", async ({
