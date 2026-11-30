@@ -133,7 +133,22 @@ const MAX_CATALOG_CHARS = 512 * 1024;
 
 const MAX_TOOLS = 500;
 
-const MAX_TOOL_DESCRIPTION = 2_000;
+/**
+ * Characters of one tool's description that count toward which tools a listing keeps: the same
+ * tools fit MAX_CATALOG_CHARS as always, however long their descriptions.
+ */
+const BASE_TOOL_DESCRIPTION = 2_000;
+
+/**
+ * Characters of one tool's description search() may show when the catalog has room left once
+ * every kept tool fits. Servers put calling rules late in long descriptions (Cloudflare's
+ * `execute` says to pass account_id when the session has several accounts after about 2,000
+ * characters of type declarations), so cutting at BASE_TOOL_DESCRIPTION hides them.
+ */
+const MAX_TOOL_DESCRIPTION = 6_000;
+
+/** Ends a cut description, so a reader knows text is missing. */
+const descriptionCut = (kept: number) => `\n[description cut at ${kept} characters]`;
 
 /** A tool's input schema larger than this is dropped; its errors still say what it expects. */
 const MAX_SCHEMA_CHARS = 16 * 1024;
@@ -341,12 +356,22 @@ function initializeMessage(id: number) {
 function compactTool(tool: ListedTool): CatalogTool {
   const compact: CatalogTool = { name: tool.name };
 
-  if (tool.description) compact.description = tool.description.slice(0, MAX_TOOL_DESCRIPTION);
+  if (tool.description) compact.description = tool.description.slice(0, BASE_TOOL_DESCRIPTION);
   const schema = Option.getOrUndefined(decodeJsonObject(tool.inputSchema));
 
   if (schema && JSON.stringify(schema).length <= MAX_SCHEMA_CHARS) compact.inputSchema = schema;
 
   return compact;
+}
+
+/** Longer descriptions, in that order, for the kept tools the base cut shortened. */
+function longerDescriptions(full: string) {
+  const longest =
+    full.length > MAX_TOOL_DESCRIPTION
+      ? full.slice(0, MAX_TOOL_DESCRIPTION) + descriptionCut(MAX_TOOL_DESCRIPTION)
+      : full;
+
+  return [longest, full.slice(0, BASE_TOOL_DESCRIPTION) + descriptionCut(BASE_TOOL_DESCRIPTION)];
 }
 
 const epochOf = (entry: McpServerEntry) => entry.epoch ?? 0;
@@ -978,12 +1003,13 @@ export class McpConnections {
   /**
    * A fresh tools/list over its own MCP session, compacted while reading and bounded in total
    * (MAX_CATALOG_CHARS), so a server can't make the Worker hold its whole catalog: descriptions
-   * are cut, oversized schemas dropped, and listing stops at the budget. Cached only if the
-   * server is still the one it was read from.
+   * are cut, oversized schemas dropped, and listing stops at the budget; budget left over then
+   * lengthens cut descriptions. Cached only if the server is still the one it was read from.
    */
   private async fetchTools(name: string, entry: McpServerEntry): Promise<ToolList> {
     const session = await this.open(name, entry, await this.requestHeaders(name, entry));
     const tools: CatalogTool[] = [];
+    const cut: { tool: CatalogTool; full: string }[] = [];
     const cursors = new Set<string>();
     let chars = 0;
     let cursor: string | undefined;
@@ -1004,6 +1030,9 @@ export class McpConnections {
 
           if (chars > MAX_CATALOG_CHARS || tools.length >= MAX_TOOLS) break;
           tools.push(compact);
+
+          if (tool.description && tool.description.length > BASE_TOOL_DESCRIPTION)
+            cut.push({ tool: compact, full: tool.description.slice(0, MAX_TOOL_DESCRIPTION + 1) });
         }
 
         cursor = result.nextCursor;
@@ -1019,6 +1048,22 @@ export class McpConnections {
       }
     } finally {
       session.close();
+    }
+
+    // Only then spend what the budget has left on longer descriptions, so they never cost a tool.
+    let left = MAX_CATALOG_CHARS - chars;
+
+    for (const { tool, full } of cut) {
+      const base = JSON.stringify(tool.description).length;
+
+      for (const description of longerDescriptions(full)) {
+        const extra = JSON.stringify(description).length - base;
+
+        if (extra > left) continue;
+        tool.description = description;
+        left -= extra;
+        break;
+      }
     }
 
     const list: ToolList = {

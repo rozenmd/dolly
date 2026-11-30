@@ -1078,16 +1078,34 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
       (id, name) => called(id, name),
     ),
     "DELETE https://big.example/mcp": () => new Response(null, { status: 204 }),
+    // The same tools with descriptions no longer than the cut that decides which tools fit.
+    "POST https://trim.example/mcp": scriptedServer(
+      (page) => ({
+        tools: Array.from({ length: 200 }, (_, index) => ({
+          name: `tool_${page}_${index}`,
+          description: "d".repeat(2_000),
+          inputSchema: schema,
+        })),
+        nextCursor: `page-${page + 1}`,
+      }),
+      (id, name) => called(id, name),
+    ),
+    "DELETE https://trim.example/mcp": () => new Response(null, { status: 204 }),
   });
 
   await call("/connections/mcp", "POST", { name: "big", url: "https://big.example/mcp" });
+  await call("/connections/mcp", "POST", { name: "trim", url: "https://trim.example/mcp" });
   const counted = await runProgram('search({ namespace: "big", limit: 1 }).remaining + 1');
+
+  const trimmed = await runProgram('search({ namespace: "trim", limit: 1 }).remaining + 1');
 
   // The listing stopped inside the first page once the catalog budget was spent.
   expect(pages).toBe(1);
   const kept = Number(resultText(counted));
   expect(kept).toBeGreaterThan(10);
   expect(kept).toBeLessThan(200);
+  // Long descriptions never cost a tool: only budget left once the tools fit lengthens them.
+  expect(kept).toBe(Number(resultText(trimmed)));
 
   const stored = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     JSON.stringify(await state.storage.get("mcp:tools:big")),
@@ -1114,6 +1132,39 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
   expect(prompt).toContain(`- big (Big, https://big.example/mcp, ${kept}+ tools): tool_0_0, `);
   expect(prompt.length).toBeLessThan(6_000);
   expect(prompt).not.toContain("ddd");
+});
+
+it("keeps calling rules at the end of a long tool description, and marks one it has to cut", async () => {
+  // Like Cloudflare's execute tool: ~2,000 characters of type declarations, then the rule an
+  // agent needs before its first call.
+  const rule = "When the session has access to multiple accounts, pass account_id.";
+  const long = `${"t".repeat(3_000)}\n\n${rule}`;
+
+  network({
+    "POST https://rules.example/mcp": scriptedServer(
+      () => ({
+        tools: [
+          { name: "execute", description: long },
+          { name: "huge", description: `${"h".repeat(9_000)} the end` },
+        ],
+      }),
+      (id, name) => called(id, name),
+    ),
+    "DELETE https://rules.example/mcp": () => new Response(null, { status: 204 }),
+  });
+
+  await call("/connections/mcp", "POST", { name: "rules", url: "https://rules.example/mcp" });
+
+  const result = await runProgram(
+    'Object.fromEntries(search({ namespace: "rules" }).items.map((item) => [item.path, item.description]))',
+  );
+
+  const descriptions = JSON.parse(resultText(result));
+
+  expect(descriptions["tools.rules.execute"]).toBe(long);
+  expect(descriptions["tools.rules.huge"]).toBe(
+    `${"h".repeat(6_000)}\n[description cut at 6000 characters]`,
+  );
 });
 
 it("attaches images from tool results within one budget", () => {
