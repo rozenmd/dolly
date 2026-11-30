@@ -1,49 +1,95 @@
+import { preferences, type Preferences } from "./api";
+
 /**
  * What sending does while a run is working. Enter (and the send button) does the chosen action;
  * ⌘/Ctrl+Enter does the other one, so both always have a key. "queue" holds the message until the
  * run finishes and delivers it as the next turn; "steer" folds it into the running turn at its
  * next step boundary (at once while the model is only thinking).
+ *
+ * The choice belongs to the owner, not to a browser: the server keeps it in the owner Durable
+ * Object (GET/PUT /api/settings/preferences), and nothing is stored in the browser. It is set from
+ * the send button's menu or Settings > Account; both share the one value held here.
  */
-export type BusySend = "queue" | "steer";
+export type BusySend = Preferences["busySend"];
 
-const KEY = "dolly-busy-send";
-const CHANGED = "dolly-busy-send-changed";
+export const DEFAULT_BUSY_SEND: BusySend = "steer";
 
-export function readBusySend(): BusySend {
-  try {
-    return localStorage.getItem(KEY) === "steer" ? "steer" : "queue";
-  } catch {
-    return "queue";
-  }
+let current: BusySend = DEFAULT_BUSY_SEND;
+
+let loaded = false;
+
+// A choice made before the saved one arrives wins over it.
+let chosen = false;
+
+// Saves go out one at a time, so the server keeps the last choice, not the slowest request.
+let saving = Promise.resolve();
+
+const listeners = new Set<(value: BusySend) => void>();
+
+function set(value: BusySend) {
+  current = value;
+
+  for (const listener of listeners) listener(value);
 }
+
+/** Read the saved choice from the server; on failure the current value stays. */
+function load() {
+  // After any save in flight, so it reads back what this page last chose.
+  saving
+    .then(() => preferences())
+    .then(
+      (saved) => {
+        loaded = true;
+        set(chosen ? current : saved.busySend);
+      },
+      () => {
+        // Offline or signed out: keep the default until the next load.
+      },
+    );
+}
+
+export const readBusySend = () => current;
+
+/** Whether the saved choice has arrived from the server. */
+export const busySendLoaded = () => loaded;
 
 export function saveBusySend(value: BusySend) {
-  try {
-    // The default's absence is its stored form.
-    if (value === "queue") localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, value);
-  } catch {
-    // Private mode or storage disabled: the choice lasts this page only.
-  }
-
-  window.dispatchEvent(new Event(CHANGED));
+  chosen = true;
+  set(value);
+  // A failed save leaves this page's choice in place; the next load reads the server again.
+  saving = saving.then(() =>
+    preferences({ busySend: value }).then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
 }
 
-/** Follow changes made in this tab and in others. */
+/**
+ * Follow the choice, loading it from the server on first use. Returning to the tab reads it
+ * again, so a change made in another browser or tab shows up here.
+ */
 export function onBusySendChanged(listener: (value: BusySend) => void) {
-  const local = () => listener(readBusySend());
+  listeners.add(listener);
 
-  const other = (event: StorageEvent) => {
-    if (event.key === KEY) listener(readBusySend());
-  };
-
-  window.addEventListener(CHANGED, local);
-  window.addEventListener("storage", other);
+  if (listeners.size === 1) {
+    chosen = false;
+    load();
+    document.addEventListener("visibilitychange", refresh);
+  }
 
   return () => {
-    window.removeEventListener(CHANGED, local);
-    window.removeEventListener("storage", other);
+    listeners.delete(listener);
+
+    if (listeners.size === 0) document.removeEventListener("visibilitychange", refresh);
   };
+}
+
+function refresh() {
+  if (document.visibilityState === "visible") {
+    chosen = false;
+    load();
+  }
 }
 
 export const otherBusySend = (value: BusySend): BusySend => (value === "queue" ? "steer" : "queue");

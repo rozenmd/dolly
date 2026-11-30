@@ -48,7 +48,7 @@ import {
   type ChiefRecord,
 } from "./chief";
 import { formatHandoffEvidence } from "./child-report";
-import { PREFERENCES_KEY, PreferencesChange, withDefaults } from "./preferences";
+import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import {
@@ -4049,12 +4049,14 @@ export class Agent extends DurableObject<Env> {
 
   /** The owner's interface preferences, such as which sidebar sections are open. */
   async preferences() {
-    // Anything stored that no longer decodes reads as the defaults.
-    const saved = Schema.decodeUnknownOption(PreferencesChange)(
-      await this.ctx.storage.get(PREFERENCES_KEY),
+    const stored = await this.ctx.storage.get(PREFERENCES_KEY);
+
+    // A stored value that no longer decodes reads as its default.
+    const [chief, busySend] = StoredPreference.map((schema) =>
+      Option.getOrUndefined(Schema.decodeUnknownOption(schema)(stored)),
     );
 
-    return withDefaults(Option.getOrElse(saved, () => ({})));
+    return withDefaults({ ...chief, ...busySend });
   }
 
   /** Change some of the owner's interface preferences, keeping the rest. */

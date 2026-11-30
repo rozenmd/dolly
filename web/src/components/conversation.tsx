@@ -1107,18 +1107,14 @@ export function Composer({
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
 
   // While a run works, Enter (and the send button) does the chosen action and ⌘/Ctrl+Enter the other.
-  const [busySend, setBusySend] = useState<BusySend>("queue");
+  const [busySend, setBusySend] = useState<BusySend>(readBusySend);
   const [modifierHeld, setModifierHeld] = useState(false);
   const [sendMenu, setSendMenu] = useState(false);
   const sendRoot = useRef<HTMLDivElement>(null);
   const longPress = useRef<ReturnType<typeof setTimeout>>(undefined);
   const pressedLong = useRef(false);
 
-  useEffect(() => {
-    setBusySend(readBusySend());
-
-    return onBusySendChanged(setBusySend);
-  }, []);
+  useEffect(() => onBusySendChanged(setBusySend), []);
 
   useEffect(() => {
     const sync = (event: KeyboardEvent) => setModifierHeld(event.metaKey || event.ctrlKey);

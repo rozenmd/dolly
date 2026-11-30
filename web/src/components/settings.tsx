@@ -22,6 +22,13 @@ import {
   type DefaultModel,
   type DefaultModelChange,
 } from "../lib/api";
+import {
+  busySendLoaded,
+  onBusySendChanged,
+  readBusySend,
+  saveBusySend,
+  type BusySend,
+} from "../lib/busy-send";
 import { AnthropicConnection } from "./anthropic";
 import { ChatGPTLogin } from "./chatgpt-login";
 import { ingressHook } from "./github";
@@ -168,7 +175,10 @@ export function AccountSettings() {
   const { pending, run, alert } = useAction();
 
   return (
-    <Section title="Account" description="Who you are signed in to dolly as, and who answers you.">
+    <Section
+      title="Account"
+      description="Who you are signed in to dolly as, who answers you, and how your messages are sent."
+    >
       <div className="connection-row">
         <span className="status-dot idle" />
         <span className="connection-label">
@@ -191,6 +201,7 @@ export function AccountSettings() {
       </div>
       {alert}
       <ChiefName />
+      <BusySendSetting />
     </Section>
   );
 }
@@ -256,6 +267,48 @@ function ChiefName() {
       </form>
       {alert}
     </>
+  );
+}
+
+const BUSY_SEND_OPTIONS: { value: BusySend; label: string }[] = [
+  { value: "steer", label: "Steer into running turn" },
+  { value: "queue", label: "Queue after run finishes" },
+];
+
+/** Saved on the server; the send button's menu changes the same choice. */
+function BusySendSetting() {
+  const [value, setValue] = useState<BusySend | null>(() =>
+    busySendLoaded() ? readBusySend() : null,
+  );
+
+  useEffect(() => onBusySendChanged(setValue), []);
+
+  return (
+    <div className="connection-row">
+      <span className="connection-label">
+        While the agent is working
+        <span className="muted">
+          What Enter does with a new message during a run; ⌘/Ctrl+Enter does the other
+        </span>
+      </span>
+      <Picker
+        id="busy-send"
+        label="While the agent is working"
+        className="model-picker"
+        align="end"
+        value={value ?? ""}
+        options={BUSY_SEND_OPTIONS}
+        disabled={!value}
+        onChange={(next) => {
+          const choice = BUSY_SEND_OPTIONS.find((option) => option.value === next);
+
+          if (choice) saveBusySend(choice.value);
+        }}
+        trigger={
+          <span>{BUSY_SEND_OPTIONS.find((option) => option.value === value)?.label ?? "…"}</span>
+        }
+      />
+    </div>
   );
 }
 
