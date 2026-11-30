@@ -868,7 +868,13 @@ function expectedOutcome(reply: Reply, command: string | undefined) {
 
   if (stderr.length > 0) return stderr.every((line) => namedMissingPath(line, full));
 
-  if (reply.exitCode === 1 && (!stdout || ANSWERS_NO.test(last))) return true;
+  // Progress lines alone still say something ran and failed, like a fetch.
+  if (
+    reply.exitCode === 1 &&
+    !(reply.stderr ?? "").replace(OMITTED, "").trim() &&
+    (!stdout || ANSWERS_NO.test(last))
+  )
+    return true;
 
   if (thrownLine(stdout)) return false;
 

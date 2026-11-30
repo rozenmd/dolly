@@ -844,7 +844,7 @@ it("refuses to resolve papercuts from a read-only session", async () => {
   expect(rows.find((row) => row.id === old)?.resolved_at).toBeNull();
 });
 
-it("logs github and workspace failures with their real error, action and repository", async () => {
+it("logs github and workspace failures with their real error, action and repository", { timeout: 30_000 }, async () => {
   await credentials();
 
   const calls = [
@@ -871,14 +871,22 @@ it("logs github and workspace failures with their real error, action and reposit
       "github",
       { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
     ],
+    // A readable repository without that pull request: an answer, not a failure.
+    ["github", { operation: { action: "read_pull_request", repository: "example/here", number: 201 } }],
   ] as const;
 
   let requests = 0;
+  const bodies: string[] = [];
 
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-    if (new URL(String(input)).hostname.endsWith("github.com"))
-      return Response.json({ message: "Not Found" }, { status: 404 });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+
+    if (url.hostname.endsWith("github.com"))
+      return url.pathname === "/repos/example/here"
+        ? Response.json({ id: 1, full_name: "example/here", private: false })
+        : Response.json({ message: "Not Found" }, { status: 404 });
     const index = requests++;
+    bodies.push(String(init?.body ?? ""));
 
     const call = calls[index];
 
@@ -930,7 +938,14 @@ it("logs github and workspace failures with their real error, action and reposit
     agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
   });
   await start();
+  // The model got the answer; the log never did.
+  await expect
+    .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
+      timeout: 15_000,
+    })
+    .toMatch(/not_found/);
   await expect.poll(async () => (await entries()).length).toBe(5);
+  expect((await entries()).some((row) => row.message.includes("example/here"))).toBe(false);
 
   const messages = (await entries()).map((row) => `${row.source} ${row.message}`);
   expect(messages.join("\n")).not.toContain("Effect.tryPromise");
@@ -1155,7 +1170,8 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
       stderr: `${fetch}${updates}\nwc: AGENTS.md: No such file or directory\n`,
       exitCode: 1,
     }),
-    { arguments: { command: "git fetch origin && wc -l AGENTS.md" } },
+    // A path the command did not name: a missing file it typed would be the agent's guess.
+    { arguments: { command: "git fetch origin && wc -l $(cat files.txt)" } },
   )!;
 
   expect(JSON.parse(stored).stderr).toBe("wc: AGENTS.md: No such file or directory");
@@ -1306,7 +1322,8 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
       "tool:shell",
       summary("git rev-parse HEAD; git grep -n mcp -- workers/app.ts; sed -n 1,5p a.html", "<p>"),
     ),
-  ).toBe("tool:shell|1|git");
+    // The status is the last command's, so it names the group.
+  ).toBe("tool:shell|1|sed");
   expect(
     papercutSignature(
       "tool:shell",

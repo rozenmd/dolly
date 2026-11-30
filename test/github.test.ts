@@ -1108,7 +1108,9 @@ it("mints repository-scoped tokens with a valid App signature and reads UTF-8 fi
   expect(await (await execute({ ...operation, repository: "other/project" })).text()).toContain(
     "HTTP 404",
   );
-  expect(fetch).toHaveBeenCalledTimes(9);
+  // The repository check behind a 404 adds its own reads; the repository itself is missing, so
+  // the reply stays a provider error rather than a not_found answer.
+  expect(fetch).toHaveBeenCalledTimes(11);
 });
 
 it("creates only feature branches, preserves optimistic file writes, and opens but never merges PRs", async () => {
@@ -1977,7 +1979,11 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
   const fetch = mockFetch(async (input, init) => {
     const path = new URL(String(input)).pathname;
 
-    if (path.includes("/contents/") && !new Headers(init?.headers).has("Authorization"))
+    // A private repository: anonymous reads of it, and of its contents, are 404s.
+    if (
+      (path.includes("/contents/") || path === `/repos/${repository}`) &&
+      !new Headers(init?.headers).has("Authorization")
+    )
       return Response.json({ message: "Not Found" }, { status: 404 });
 
     if (path.endsWith("/installation")) return Response.json({ id: 7 });
@@ -2007,8 +2013,12 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
     ok: false,
     message: "Provider returned HTTP 404: Not Found",
   });
-  expect(fetch).toHaveBeenCalledTimes(1);
-  expect(new Headers(fetch.mock.calls[0][1]?.headers).has("Authorization")).toBe(false);
+  // The read and the check that the repository is readable, both anonymous: a private
+  // repository's 404 is never mistaken for a missing file.
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  for (const [, init] of fetch.mock.calls)
+    expect(new Headers(init?.headers).has("Authorization")).toBe(false);
   fetch.mockClear();
 
   for (const op of [
@@ -3305,7 +3315,7 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     await (await execute({ action: "read_job_log", repository, job_id: 124 })).json(),
   ).toMatchObject({
     ok: false,
-    code: "job_log_unavailable",
+    code: "job_in_progress",
     message: expect.stringContaining("in_progress"),
   });
 
@@ -3313,7 +3323,7 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     await (await execute({ action: "read_job_log", repository, job_id: 125 })).json(),
   ).toMatchObject({
     ok: false,
-    code: "job_log_unavailable",
+    code: "not_found",
     message: expect.stringContaining("expired"),
   });
 });
