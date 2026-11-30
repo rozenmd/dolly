@@ -1,6 +1,7 @@
 import { defineDoc } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import { Repository } from "./github-contracts";
+import { PUBLIC_WRITE_RULE, type Visibility } from "./repository-privacy";
 
 export const WorkspaceInput = Schema.Struct({
   repository: Repository,
@@ -302,16 +303,23 @@ export function pinReviewWorkspace(
 }
 
 /** Configuration is context for the model, not an access grant or a claim that checkout succeeded. */
-export function workspacePrompt(state: WorkspaceState | null | undefined) {
+export function workspacePrompt(
+  state: WorkspaceState | null | undefined,
+  /** Each selected repository's visibility, by name; a missing one is unknown. */
+  visibility: Readonly<Record<string, Visibility>> = {},
+) {
   const active = activeWorkspace(state, "context")?.config;
+  const visible = (repository: string) => visibility[repository] ?? "unknown";
 
   const selection = {
     primary: state?.config?.repository ?? null,
+    ...(state?.config && { primaryVisibility: visible(state.config.repository) }),
     active: active?.repository ?? null,
     ref: active?.ref ?? null,
     branch: active?.branch ?? null,
     attached: (state?.attached ?? []).map((repo) => ({
       repository: repo.repository,
+      visibility: visible(repo.repository),
       ref: repo.ref,
       branch: repo.branch,
     })),
@@ -326,6 +334,7 @@ export function workspacePrompt(state: WorkspaceState | null | undefined) {
     "Shell and relative read_file, write_file and edit_file paths use the active repo's /workspace/repo. Each attachment has its own sandbox. Use workspace attach to activate another repo without replacing the primary or losing changes.",
     "An empty repository discovery/enrolment list does not establish that a known selected repo is inaccessible. Try the selected repo directly with workspace checkout and report the actual authorization or checkout error. Do not treat repository selection as an authorization grant.",
     "If GitHub access is denied, explain the concrete configuration step from the tool result. Never claim that no repository access is available merely because discovery returned an empty list.",
+    `Visibility is GitHub's: public, private, internal, or unknown (treat unknown as private). ${PUBLIC_WRITE_RULE} Writes to a public repository that name a repository the App can reach that isn't public are refused.`,
     isReadOnly(state)
       ? "This session is read-only. Read code and run commands; its GitHub writes are its one review, a github create_review COMMENT on the pull request and commit it was started for, and github resolve_review_thread on that pull request's threads Dolly started, including findings posted by earlier review rounds (each head is reviewed in a new session), once it has verified their fixes. Thread replies, write_file, edit_file, commits, pushes and opening or editing pull requests are refused, and git push from the shell is rejected."
       : "workspace push and open_pull_request use the branch above. With git in the shell you may push (or force-push) any branch except the repository's default branch, such as an existing PR's head branch; deleting branches and pushing tags are refused.",
@@ -420,4 +429,34 @@ export function checkoutScript(config: WorkspaceConfig) {
   const remote = shellQuote(`http://github.workspace/${config.repository}.git`);
 
   return `sh /usr/local/lib/dolly-checkout.sh ${remote} ${shellQuote(config.ref)} ${shellQuote(config.branch)}`;
+}
+
+/** The most candidate text a push scan returns; more fails the push rather than being cut. */
+export const PUSH_SCAN_LIMIT = 24_000;
+
+/**
+ * What a push of `revisions` would publish that might name any of `names`, for the public-write
+ * guard: from the messages of their commits no remote branch has yet and the lines those commits
+ * add, including lines a merge commit adds itself (a combined diff, so conflict resolutions count).
+ * A shallow checkout's base commit is left out, since its diff is the whole tree that is already
+ * on GitHub. Only each match with the characters around it comes back, enough for privateMentions
+ * to check its bounds, so the check stays cheap however large the push. Any git failure, or more
+ * than PUSH_SCAN_LIMIT characters of candidates, exits non-zero: the push is then refused.
+ */
+export function pushScanScript(names: readonly string[], revisions: readonly string[]) {
+  // GitHub names hold only letters, digits, `-`, `_`, `.` and the owner's `/`.
+  const patterns = names
+    .map((name) => `-e ${shellQuote(`.?${name.replace(/[^A-Za-z0-9/_-]/g, "\\$&")}.{0,2}`)}`)
+    .join(" ");
+
+  const revs = revisions.map(shellQuote).join(" ");
+
+  return `set -o pipefail
+shallow=$(sed 's/^/^/' "$(git rev-parse --git-dir)/shallow" 2>/dev/null)
+matches=$({ git log --format=%B ${revs} $shallow --not --remotes &&
+  git log -p --cc --format= --no-color --no-ext-diff ${revs} $shallow --not --remotes |
+  { grep -a -E '^[ +]?\\+' || test $? = 1; }
+} | { grep -a -i -o -E ${patterns} || test $? = 1; } | sort -u) || exit 2
+if [ \${#matches} -gt ${PUSH_SCAN_LIMIT} ]; then echo "too many candidates" >&2; exit 3; fi
+printf '%s\\n' "$matches"`;
 }

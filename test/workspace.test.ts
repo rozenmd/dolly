@@ -19,6 +19,7 @@ import {
   WorkspaceToolInput,
   type WorkspaceState,
 } from "../src/workspace";
+import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 it("publishes workspace actions as root object properties while validating action requirements", () => {
   const schema = Schema.toJsonSchemaDocument(WorkspaceToolInput).schema;
@@ -56,6 +57,13 @@ it("gives the model authoritative primary/active repository context without inve
   expect(prompt).toContain('"ref":"develop"');
   expect(prompt).toContain('"branch":"dolly/session-42"');
   expect(prompt).toContain("empty repository discovery");
+  // Visibility the host doesn't know yet is unknown, which the rule treats as private.
+  expect(prompt).toContain('"primaryVisibility":"unknown"');
+  expect(prompt).toContain(PUBLIC_WRITE_RULE);
+
+  const known = workspacePrompt(state, { "rozenmd/dolly": "public", "org/secondary": "private" });
+  expect(known).toContain('"primaryVisibility":"public"');
+  expect(known).toContain('"repository":"org/secondary","visibility":"private"');
 });
 
 it("describes repo-less sessions without assuming that Dolly means this codebase", () => {

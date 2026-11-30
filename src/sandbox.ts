@@ -1489,6 +1489,24 @@ export class Sandbox extends DurableObject<Env> {
     return this.fileOperation((files) => fileResult(editChange(files, path, edit)), true);
   }
 
+  /**
+   * Run the git proxy's scan of a push (see pushScanScript) beside the command that holds the
+   * permit: that command is the `git push` waiting on the proxy, so taking the permit would
+   * deadlock. The scan only reads the repository. Any failure is returned as exit code -1.
+   */
+  scanPush(script: string): Promise<{ exitCode: number; stdout: string }> {
+    const container = this.ctx.container;
+
+    if (!container?.running) return Promise.resolve({ exitCode: -1, stdout: "" });
+
+    return Effect.runPromise(
+      this.execute(script, "/workspace/repo", 60, container).pipe(
+        Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+        Effect.catchCause(() => Effect.succeed({ exitCode: -1, stdout: "" })),
+      ),
+    );
+  }
+
   /** Read only the ready active checkout; never start a container just to build a prompt. */
   skills() {
     if (!this.prepared || !this.ctx.container?.running)

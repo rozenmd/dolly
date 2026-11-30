@@ -52,7 +52,13 @@ function readOnlyDestination(method: string, url: URL) {
 
 /** A checked receive-pack request: forward `body`, or refuse it with `pushRefusal`. */
 export type CheckedPush =
-  | { accepted: true; body: ReadableStream<Uint8Array> }
+  | {
+      accepted: true;
+      body: ReadableStream<Uint8Array>;
+      /** The commits the push points branches at, for the public-write guard. */
+      updates: string[];
+      sideband: boolean;
+    }
   | { accepted: false; sideband: boolean };
 
 /** Capabilities that make git demultiplex the receive-pack response into sideband channels. */
@@ -76,7 +82,7 @@ export async function checkedPush(
   const reader = body.getReader();
   let prefix = new Uint8Array(0);
   let offset = 0;
-  let commands = 0;
+  const updates: string[] = [];
   let sideband = false;
 
   const forward = () =>
@@ -116,7 +122,7 @@ export async function checkedPush(
 
         // A flush ends the command list, which must hold at least one update.
         if (length === 0) {
-          if (commands > 0) return { accepted: true, body: forward() };
+          if (updates.length > 0) return { accepted: true, body: forward(), updates, sideband };
 
           // Only a lone flush, with nothing before or after it, is the probe.
           if (offset !== 0 || prefix.length !== 4) break read;
@@ -127,7 +133,12 @@ export async function checkedPush(
             if (next.done) {
               reader.releaseLock();
 
-              return { accepted: true, body: new Blob([prefix]).stream() };
+              return {
+                accepted: true,
+                body: new Blob([prefix]).stream(),
+                updates: [],
+                sideband: false,
+              };
             }
 
             if (next.value.length > 0) break read;
@@ -148,20 +159,20 @@ export async function checkedPush(
 
         // Shallow clones announce their boundary commits before ref updates.
         if (/^shallow [0-9a-f]{40}$/.test(packet)) {
-          if (commands > 0) break read;
+          if (updates.length > 0) break read;
           continue;
         }
 
         const [command, capabilities] = packet.split("\0");
 
         // The first command lists the capabilities, which say how the refusal can be shown.
-        if (commands === 0 && capabilities !== undefined)
+        if (updates.length === 0 && capabilities !== undefined)
           sideband = capabilities.split(" ").some((capability) => SIDEBAND.has(capability));
 
         const match = /^[0-9a-f]{40} ([0-9a-f]{40}) refs\/heads\/(\S+)$/.exec(command);
 
         if (!match || /^0+$/.test(match[1]) || match[2] === defaultBranch) break read;
-        commands++;
+        updates.push(match[1]);
       }
 
       const next = await reader.read();

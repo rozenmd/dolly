@@ -328,7 +328,8 @@ function fakeGitHub(url: URL, init?: RequestInit) {
     });
   }
 
-  if (path === `/repos/${repository}`) return Response.json({ default_branch: "main" });
+  if (path === `/repos/${repository}`)
+    return Response.json({ default_branch: "main", private: true });
 
   if (path === `/repos/${repository}/pulls`) {
     github.opened += 1;

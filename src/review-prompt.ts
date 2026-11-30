@@ -4,6 +4,7 @@
 // MIT license: third_party/opensession/LICENSE.
 import { isAutomaticReview } from "./github-review";
 import { VERDICT_INSTRUCTION, type LastReview } from "./review-handoff";
+import { PUBLIC_WRITE_RULE } from "./repository-privacy";
 
 /**
  * The automatic review's prompt, after OpenSession: the review automation's prompt (by default
@@ -366,6 +367,7 @@ Publish exactly one review with github create_review: event COMMENT, commit_id $
 - severity is P0 (blocker / data loss / broken build), P1 (important bug), P2 (should fix) or P3 (minor / style).
 - Anchor each comment to a line in THIS PR's diff: side RIGHT for added or context lines, LEFT for removed ones. For a multi-line suggestion, line is the LAST line replaced and start_line the first.
 - No comments is a perfectly good review when there's nothing worth one.
+- Everyone who can see ${review.repository} can read the review. ${PUBLIC_WRITE_RULE} A review of a public repository that names one the App can reach that isn't public is refused.
 If create_review reports that the head moved, do not review the new head; say so instead.
 
 Finish with the same short summary as your final answer. If you could not publish the review, that answer is posted as the review instead.`;

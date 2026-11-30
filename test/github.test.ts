@@ -131,7 +131,8 @@ it("persists session PR creation without a transcript and retains it after failu
         changed_files: 2,
       });
 
-    if (path === "/repos/example/project") return Response.json({ default_branch: "main" });
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
     throw new Error(`Unexpected GitHub path ${path}`);
   });
 
@@ -1128,7 +1129,8 @@ it("creates only feature branches, preserves optimistic file writes, and opens b
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
 
-    if (path === "/repos/example/project") return Response.json({ default_branch: defaultBranch });
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: defaultBranch, private: true });
 
     if (init?.method !== "GET") writes.push(`${init?.method} ${path}`);
 
@@ -1230,7 +1232,8 @@ it.each(["x".repeat(32_769), "漢".repeat(16_384), "漢🙂".repeat(65_536), ""]
           expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         });
 
-      if (path === "/repos/example/project") return Response.json({ default_branch: "main" });
+      if (path === "/repos/example/project")
+        return Response.json({ default_branch: "main", private: true });
 
       if (path === "/repos/example/project/contents/large.txt" && init?.method === "PUT") {
         writes.push(JSON.parse(String(init.body)));
@@ -1619,7 +1622,7 @@ it("brokers real Worker RPC Git requests without exposing credentials or allowin
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
 
@@ -1675,7 +1678,7 @@ it("lets a session push and force-push any branch but the default one", async ()
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
 
@@ -1731,7 +1734,7 @@ it("lets a shallow checkout push a new branch, and shows git why other pushes ar
         expires_at: new Date(Date.now() + 3600000).toISOString(),
       });
 
-    return Response.json({ default_branch: "main" });
+    return Response.json({ default_branch: "main", private: true });
   });
   const agent = env.AGENT.getByName("owner");
   const pkt = (text: string) => (text.length + 4).toString(16).padStart(4, "0") + text;
@@ -2620,6 +2623,8 @@ it("posts inline reviews only against the current head and diff, and never appro
         : Response.json({ id: 77, user: null, state: "PENDING", html_url: "review" });
     }
 
+    if (path === "/repos/example/project") return Response.json({ private: true });
+
     if (path === "/repos/example/project/pulls/49") return Response.json(pullDetails);
 
     if (path.endsWith("/pulls/49/files"))
@@ -2816,6 +2821,8 @@ it("edits only pull request titles and descriptions through the App, never state
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
     }
+
+    if (path === "/repos/example/project") return Response.json({ private: true });
 
     if (path === "/repos/example/project/pulls/49" && init?.method === "PATCH") {
       expect(new Headers(init.headers).get("Authorization")).toBe(
@@ -3347,4 +3354,262 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     code: "not_found",
     message: expect.stringContaining("expired"),
   });
+});
+
+/**
+ * The repositories the App can reach: the target, a private one with a distinctive name, a private
+ * one named with a common word, and a name both a public and a private repository use.
+ */
+function privacyGitHub(target: { private: boolean }, posted: string[]) {
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+
+    if (path === "/app/installations")
+      return Response.json([
+        { id: 7, account: { login: "example" } },
+        { id: 8, account: { login: "another-owner" } },
+      ]);
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (path === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          { full_name: "example/project", ...target },
+          { full_name: "example/secret-app", private: true, visibility: "private" },
+          { full_name: "example/website", private: true, visibility: "private" },
+          { full_name: "example/zephyr", private: false, visibility: "public" },
+          { full_name: "another-owner/zephyr", private: true, visibility: "private" },
+          { full_name: "another-owner/handbook", private: true, visibility: "internal" },
+        ],
+      });
+
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", ...target });
+
+    if (init?.method === "POST" || init?.method === "PATCH" || init?.method === "PUT") {
+      posted.push(path);
+
+      if (path.endsWith("/replies"))
+        return Response.json({ id: 99, user: null, body: "", path: "a.ts", html_url: "reply" });
+
+      if (path.includes("/contents/")) return Response.json({ commit: { sha } }, { status: 201 });
+
+      return Response.json(
+        { number: 49, html_url: "https://github.com/example/project/pull/49" },
+        { status: 201 },
+      );
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
+  });
+}
+
+const openPull = (body: string, title = "Speed up checkouts") => ({
+  action: "open_pull_request" as const,
+  repository,
+  branch: "dolly/session-1",
+  base: "main",
+  title,
+  body,
+});
+
+it("refuses writes to a public repository that name a private one the App can reach", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: false }, posted);
+
+  const leaks = [
+    "Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git, checkout in 94s.",
+    // Short names, other casing and URLs are caught too.
+    "Cloning Secret-App took twice as long.",
+    "Seen in https://github.com/Example/Secret-App/pull/3.",
+    // A common-word name is caught by its full name, an internal repository like a private one.
+    "Mirrors the config of example/website.",
+    "Copied from another-owner/handbook.",
+    // A private repository sharing a public one's short name is caught by its full name.
+    "Fails in another-owner/zephyr too.",
+  ];
+
+  for (const body of leaks) {
+    const result = await (await execute(openPull(body))).json<{ code: string; message: string }>();
+
+    expect(result).toMatchObject({ ok: false, code: "names_private_repository" });
+    expect(result.message).toContain("example/project is public");
+    expect(result.message).toContain("a larger private repository");
+  }
+
+  // Titles, reviews, replies, description edits and file writes are held to the same rule.
+  const writes = [
+    openPull("Faster checkouts.", "Port the secret-app cache"),
+    {
+      action: "create_review" as const,
+      repository,
+      number: 49,
+      commit_id: sha,
+      body: "Looks fine.",
+      event: "COMMENT" as const,
+      comments: [{ path: "a.ts", line: 2, side: "RIGHT" as const, body: "As in secret-app." }],
+    },
+    {
+      action: "reply_to_review_comment" as const,
+      repository,
+      number: 49,
+      comment_id: 5,
+      body: "Same as example/secret-app.",
+    },
+    { action: "update_pull_request" as const, repository, number: 49, body: "See secret-app." },
+    {
+      action: "write_file" as const,
+      repository,
+      branch: "dolly/session-1",
+      path: "test/fixture.json",
+      content: '{ "mirrors": "example/secret-app" }',
+      message: "Add a fixture",
+    },
+    {
+      action: "write_file" as const,
+      repository,
+      branch: "dolly/session-1",
+      path: "notes.md",
+      content: "Notes",
+      message: "Match secret-app's setup",
+    },
+  ];
+
+  for (const write of writes)
+    expect(await (await execute(write)).json()).toMatchObject({
+      ok: false,
+      code: "names_private_repository",
+    });
+
+  expect(posted).toEqual([]);
+});
+
+it("lets a public repository's writes name itself, public repositories and common words", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: false }, posted);
+
+  const body = [
+    "Changes example/project (see https://github.com/example/project/pull/48) and the project's",
+    "website. Tested against example/zephyr and a larger private repository; the zephyr",
+    "fixture and the secret-application flag are unchanged.",
+  ].join(" ");
+
+  expect(await (await execute(openPull(body))).json()).toEqual({
+    ok: true,
+    result: { kind: "pull_request", number: 49, url: "https://github.com/example/project/pull/49" },
+  });
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+});
+
+it("lets a private repository's writes name other private repositories", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: true }, posted);
+
+  expect(
+    await (
+      await execute(openPull("Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git."))
+    ).json(),
+  ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 49 } });
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+});
+
+it("refuses a workspace commit to a public repository whose message names a private one", async () => {
+  await connect();
+  const posted: string[] = [];
+  const target = { private: false };
+  privacyGitHub(target, posted);
+  const agent = env.AGENT.getByName("owner");
+
+  await runInDurableObject(agent, async (instance) => {
+    const harness = instance["harness"];
+
+    const conversation = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await harness.commit(async (tx) => {
+      (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+        { repository },
+        "44",
+      );
+    }, BACKGROUND_CONTEXT);
+
+    const commit = { action: "commit" as const, message: "Match the example/secret-app setup" };
+
+    expect(await instance["runWorkspace"](conversation.id, commit)).toMatchObject({
+      ok: false,
+      code: "names_private_repository",
+    });
+
+    // A private target takes the same message; the commit then needs the sandbox, which this
+    // test has no container for, so it fails there instead.
+    target.private = true;
+    await expect(instance["runWorkspace"](conversation.id, commit)).rejects.toThrow(
+      /Container|container/,
+    );
+  });
+});
+
+it("refuses a push to a public repository that it can't check for private repository names", async () => {
+  await connect();
+  const config = workspaceConfig({ repository }, "45");
+  let upstream = 0;
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    if (url.pathname === "/app/installations")
+      return Response.json([{ id: 7, account: { login: "example" } }]);
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    if (url.pathname === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          { full_name: "example/project", private: false, visibility: "public" },
+          { full_name: "example/secret-app", private: true, visibility: "private" },
+        ],
+      });
+
+    return Response.json({ default_branch: "main", private: false });
+  });
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
+
+  // The pushed commits are scanned in the sandbox that pushes them; a push from no known sandbox
+  // (or one whose scan fails or times out) is refused rather than published unchecked.
+  const response = await env.AGENT.getByName("owner").gitTransport(
+    new Request(`http://github.workspace/${repository}.git/git-receive-pack`, {
+      method: "POST",
+      body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+    }),
+    config,
+  );
+
+  expect(response.status).toBe(403);
+  expect(await response.text()).toContain("couldn't check this push's commits");
+  expect(upstream).toBe(0);
 });

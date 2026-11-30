@@ -77,8 +77,16 @@ import {
   WorkspaceRequest,
   WorkspaceToolInput,
   shellQuote,
+  pushScanScript,
   type WorkspaceConfig,
+  type WorkspaceState,
 } from "./workspace";
+import {
+  PUBLIC_WRITE_RULE,
+  privacyRefusal,
+  privateMentions,
+  privateNames,
+} from "./repository-privacy";
 import { gitRoute, checkedPush, pushRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import { pullRequestChange, WebhookProfile, WebhookSetup } from "./github-webhook";
@@ -781,7 +789,8 @@ export class Agent extends DurableObject<Env> {
       name: "github",
       description:
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is a check run id from read_pull_request_checks or the number after /job/ in an Actions URL; list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews.",
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is a check run id from read_pull_request_checks or the number after /job/ in an Actions URL; list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
+        `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       replay: "unsafe",
       executionMode: "sequential",
@@ -807,7 +816,8 @@ export class Agent extends DurableObject<Env> {
     const workspaceTool = {
       name: "workspace",
       description:
-        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption.",
+        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
+        `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit fails with names_private_repository when its message names a repository the App can reach that isn't public, and any push (workspace push, open_pull_request or git push from the shell) is refused when a pushed commit's message or added lines do.`,
       parameters: workspaceSchema,
       replay: "unsafe",
       executionMode: "sequential",
@@ -1266,9 +1276,11 @@ export class Agent extends DurableObject<Env> {
             "You are a coding assistant. Use the Linux sandbox for commands and files. Never claim a command ran unless its tool result confirms it.",
           { tag: false },
         ),
-        section("workspace-context", async ({ read, conversationId }, context) =>
-          workspacePrompt(await read.snapshot(ConversationWorkspace, conversationId, context)),
-        ),
+        section("workspace-context", async ({ read, conversationId }, context) => {
+          const state = await read.snapshot(ConversationWorkspace, conversationId, context);
+
+          return workspacePrompt(state, await this.repositoryVisibility(state));
+        }),
         section(
           "repository-guidance",
           () =>
@@ -2864,6 +2876,84 @@ export class Agent extends DurableObject<Env> {
       });
   }
 
+  /** The selected repositories' visibility for the session's context; empty when unknown. */
+  private async repositoryVisibility(state: WorkspaceState | null | undefined) {
+    const names = [state?.config, ...(state?.attached ?? [])].flatMap((config) =>
+      config ? [config.repository] : [],
+    );
+
+    if (!names.length) return {};
+
+    return Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.visibilities(names)).pipe(
+        Effect.provide(this.services),
+      ),
+    ).catch(() => ({}));
+  }
+
+  /** Whether `repository` is public and what the App can reach, for the public-write guard. */
+  private publicWriteContext(repository: string) {
+    return Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.publicWriteContext(repository)).pipe(
+        Effect.provide(this.services),
+      ),
+    );
+  }
+
+  /**
+   * Why a workspace commit message is refused (see repository-privacy.ts). A commit stays in the
+   * sandbox, so when GitHub can't be asked it goes ahead: the push is checked again.
+   */
+  private async publicCommitRefusal(repository: string, message: string) {
+    const context = await this.publicWriteContext(repository).catch(() => undefined);
+
+    if (!context?.public) return undefined;
+    const names = privateMentions(message, repository, context.repositories);
+
+    return names.length ? privacyRefusal(repository, "commit message", names) : undefined;
+  }
+
+  /**
+   * Why a push to a public repository is refused (see repository-privacy.ts): the commits it
+   * points branches at name a repository the App can reach that isn't public, in their messages
+   * or the lines they add. The pushing sandbox scans its own repository, so every push is checked,
+   * from workspace push or git in the shell, in any worktree. It fails closed: a push that can't be
+   * scanned is refused.
+   */
+  private async publicPushRefusal(
+    repository: string,
+    sandbox: string | undefined,
+    updates: readonly string[],
+  ) {
+    if (!updates.length) return undefined;
+    const context = await this.publicWriteContext(repository);
+
+    if (!context.public) return undefined;
+    const names = privateNames(repository, context.repositories).flatMap((item) => item.names);
+
+    if (!names.length) return undefined;
+
+    const scan = sandbox
+      ? await this.env.SANDBOX.get(this.env.SANDBOX.idFromString(sandbox)).scanPush(
+          pushScanScript(names, updates),
+        )
+      : { exitCode: -1, stdout: "" };
+
+    if (scan.exitCode !== 0)
+      return `Nothing was pushed: ${repository} is public, and Dolly couldn't check this push's commits for names of repositories that aren't public. Push fewer commits at a time, or try again.`;
+
+    const found = privateMentions(scan.stdout, repository, context.repositories);
+
+    return found.length
+      ? privacyRefusal(
+          repository,
+          "push's commit messages or added lines",
+          found,
+          "then amend or rebase those commits (or remove the lines) and try again",
+        )
+      : undefined;
+  }
+
   private async runWorkspace(id: ConversationId, input: typeof WorkspaceRequest.Type) {
     if (!READ_ONLY_WORKSPACE_ACTIONS.has(input.action) && (await this.isReadOnly(id)))
       return { ok: false, code: "read_only", message: READ_ONLY_REFUSAL };
@@ -2911,6 +3001,17 @@ export class Agent extends DurableObject<Env> {
       }, BACKGROUND_CONTEXT);
     }
 
+    // Checked before the sandbox is prepared: the message alone decides it.
+    if (input.action === "commit") {
+      const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+      const active = activeWorkspace(state, String(id));
+
+      const refusal =
+        active && (await this.publicCommitRefusal(active.config.repository, input.message));
+
+      if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
+    }
+
     const workspace = await this.prepareWorkspace(id);
 
     if (!workspace) return { error: "Select a repository using workspace checkout first" };
@@ -2933,6 +3034,7 @@ export class Agent extends DurableObject<Env> {
             `git add -A && git commit -m ${shellQuote(input.message)}`,
             await this.agentGitEnv(),
           );
+
         case "push":
           return sandbox.run(push);
         case "open_pull_request": {
@@ -3004,7 +3106,7 @@ export class Agent extends DurableObject<Env> {
     this.browserLeases.delete(lease);
   }
 
-  gitTransport(request: Request, workspace: WorkspaceConfig) {
+  gitTransport(request: Request, workspace: WorkspaceConfig & { sandbox?: string }) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const route = gitRoute(request, workspace.repository);
@@ -3023,13 +3125,19 @@ export class Agent extends DurableObject<Env> {
             ? yield* attempt("git.push.validate", () =>
                 checkedPush(request.body, authorized.defaultBranch),
               )
-            : { accepted: true as const, body: request.body };
+            : { accepted: true as const, body: request.body, updates: [], sideband: false };
 
         if (!checked.accepted)
           return pushRefusal(
             `Pushes may update any branch except the default branch (${authorized.defaultBranch}), and may not delete branches or push tags`,
             checked.sideband,
           );
+
+        const refusal = yield* attempt("git.push.privacy", () =>
+          this.publicPushRefusal(workspace.repository, workspace.sandbox, checked.updates),
+        );
+
+        if (refusal) return pushRefusal(refusal, checked.sideband);
         const body = checked.body;
         const headers = new Headers();
 

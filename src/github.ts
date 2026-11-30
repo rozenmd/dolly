@@ -44,6 +44,14 @@ import {
   type Post,
 } from "./github-comments";
 import type { Env } from "./env";
+import {
+  privacyRefusal,
+  privateMentions,
+  redactPrivate,
+  visibilityOf,
+  type KnownRepository,
+  type Visibility,
+} from "./repository-privacy";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
@@ -95,6 +103,14 @@ const Token = Schema.Struct({ token: Schema.NonEmptyString, expires_at: Schema.S
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 const RefResponse = Schema.Struct({ object: Schema.Struct({ sha: Sha }) });
 const RepoResponse = Schema.Struct({ default_branch: Schema.String });
+
+const RepoVisibility = Schema.Struct({
+  private: Schema.Boolean,
+  visibility: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+/** How long the list of repositories the App can reach (and their visibility) is reused. */
+const KNOWN_REPOSITORIES_MS = 5 * 60_000;
 
 /** A read_file result; lines, nextOffset and note describe a window of a longer file. */
 type FileRead = {
@@ -1039,6 +1055,7 @@ function makeGitHub(
     const connected = yield* read();
     const appToken = yield* jwt(connected.app);
     const found = new Map<string, typeof EnrolledRepository.Type>();
+    const seen = new Map<string, KnownRepository>();
 
     for (let page = 1; ; page++) {
       const installations = yield* api(
@@ -1077,6 +1094,7 @@ function makeGitHub(
                       full_name: Repository,
                       default_branch: Schema.optional(Schema.String),
                       private: Schema.optional(Schema.Boolean),
+                      visibility: Schema.optional(Schema.NullOr(Schema.String)),
                       description: Schema.optional(Schema.NullOr(Schema.String)),
                     }),
                   ),
@@ -1086,6 +1104,14 @@ function makeGitHub(
           );
 
           for (const repository of result.repositories) {
+            // Every repository the App can reach, for the public-write guard: one whose
+            // visibility GitHub left out counts as private.
+            seen.set(repository.full_name.toLowerCase(), {
+              fullName: repository.full_name,
+              private: repository.private ?? true,
+              visibility: repository.visibility ?? null,
+            });
+
             if (yield* accountAllowed(repository.full_name.split("/")[0]))
               found.set(repository.full_name.toLowerCase(), {
                 fullName: repository.full_name,
@@ -1102,7 +1128,91 @@ function makeGitHub(
       if (installations.length < 100) break;
     }
 
+    known = { repositories: [...seen.values()], expires: Date.now() + KNOWN_REPOSITORIES_MS };
+
     return [...found.values()].sort((a, b) => a.fullName.localeCompare(b.fullName));
+  });
+
+  /** Every repository the App can reach and its visibility, listed at most every few minutes. */
+  let known: { repositories: KnownRepository[]; expires: number } | undefined;
+
+  const knownRepositories = Effect.fn("GitHub.knownRepositories")(function* () {
+    if (!known || known.expires <= Date.now()) yield* repositories();
+
+    return known?.repositories ?? [];
+  });
+
+  /** A repository's visibility as GitHub reports it now. */
+  const repositoryVisibility = Effect.fn("GitHub.repositoryVisibility")(function* (
+    repository: string,
+    token: string,
+  ) {
+    const repo = yield* api(`/repos/${repository}`, token).pipe(
+      Effect.flatMap(decode(RepoVisibility)),
+    );
+
+    return visibilityOf(repo);
+  });
+
+  /**
+   * Why text written to `repository` is refused, or undefined when it may go ahead: a public
+   * repository's pull requests, reviews, comments, commits and files never name a repository the
+   * App can reach that isn't public (see repository-privacy.ts).
+   */
+  const publicWriteRefusal = Effect.fn("GitHub.publicWriteRefusal")(function* (
+    repository: string,
+    token: string,
+    where: string,
+    texts: readonly (string | undefined)[],
+  ) {
+    const text = texts.filter((value) => value !== undefined).join("\n");
+
+    if (!text || (yield* repositoryVisibility(repository, token)) !== "public") return undefined;
+    const names = privateMentions(text, repository, yield* knownRepositories());
+
+    return names.length ? privacyRefusal(repository, where, names) : undefined;
+  });
+
+  /**
+   * For text the sandbox publishes (workspace commits and pushes): whether `repository` is public
+   * and the repositories the App can reach, to check that text with privateMentions.
+   */
+  const publicWriteContext = Effect.fn("GitHub.publicWriteContext")(function* (repository: string) {
+    const token = yield* tokenFor(yield* read(), repository, "read");
+
+    if ((yield* repositoryVisibility(repository, token)) !== "public")
+      return { public: false as const };
+
+    return { public: true as const, repositories: yield* knownRepositories() };
+  });
+
+  /** `text` with names of repositories that aren't public redacted when `repository` is public. */
+  const redactForPublic = Effect.fn("GitHub.redactForPublic")(function* (
+    connected: typeof Connected.Type,
+    repository: string,
+    text: string,
+  ) {
+    const token = yield* tokenFor(connected, repository, "read");
+
+    if ((yield* repositoryVisibility(repository, token)) !== "public") return text;
+
+    return redactPrivate(text, repository, yield* knownRepositories());
+  });
+
+  /** The visibility of each of `names` the App can reach; others are unknown. */
+  const visibilities = Effect.fn("GitHub.visibilities")(function* (names: readonly string[]) {
+    const repositories = yield* knownRepositories();
+    const result: Record<string, Visibility> = {};
+
+    for (const name of names) {
+      const repository = repositories.find(
+        (item) => item.fullName.toLowerCase() === name.toLowerCase(),
+      );
+
+      result[name] = repository ? visibilityOf(repository) : "unknown";
+    }
+
+    return result;
   });
 
   const enrolled = Effect.gen(function* () {
@@ -2474,6 +2584,19 @@ function makeGitHub(
 
     const connected = yield* read();
 
+    const outgoing = outgoingText(op);
+
+    if (outgoing) {
+      const refusal = yield* publicWriteRefusal(
+        outgoing.repository,
+        yield* tokenFor(connected, outgoing.repository, "write"),
+        outgoing.where,
+        outgoing.texts,
+      );
+
+      if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
+    }
+
     if (op.action === "upload_screenshot") return yield* uploadScreenshot(op, connected);
 
     if (op.action === "resolve_review_thread")
@@ -2809,7 +2932,11 @@ function makeGitHub(
   const reply = Effect.fn("GitHub.reply")(function* (event: GitHubDelivery, text: string) {
     const connected = yield* read();
 
-    if ("kind" in event) return yield* replyReview(connected, event, text);
+    // The session's answer is posted as is, with no chance to rewrite it, so names of
+    // repositories that aren't public are redacted from it rather than refused.
+    const published = yield* redactForPublic(connected, event.repository, text);
+
+    if ("kind" in event) return yield* replyReview(connected, event, published);
 
     const token = yield* tokenFor(connected, event.repository, "write");
     const root = `/repos/${event.repository}/issues/${event.number}/comments`;
@@ -2835,7 +2962,7 @@ function makeGitHub(
         return "posted" as const;
 
       if (comments.length < 100) {
-        yield* api(root, token, { body: `${text.slice(0, 16_384)}\n\n${marker}` });
+        yield* api(root, token, { body: `${published.slice(0, 16_384)}\n\n${marker}` });
 
         return "posted" as const;
       }
@@ -3325,7 +3452,32 @@ function makeGitHub(
     reviewPublished,
     comment,
     authorize,
+    publicWriteContext,
+    visibilities,
   };
+}
+
+/** What a GitHub write would publish, for the public-write guard; undefined for other actions. */
+function outgoingText(op: typeof GitHubRequest.Type.operation) {
+  const text = (where: string, texts: readonly (string | undefined)[]) =>
+    "repository" in op ? { repository: op.repository, where, texts } : undefined;
+
+  switch (op.action) {
+    case "create_review":
+      return text("review", [op.body, ...op.comments.map((comment) => comment.body)]);
+    case "reply_to_review_comment":
+      return text("review comment reply", [op.body]);
+    case "update_pull_request":
+      return text("pull request title or body", [op.title, op.body]);
+    case "open_pull_request":
+      return text("pull request title or body", [op.branch, op.title, op.body]);
+    case "write_file":
+      return text("file or commit message", [op.branch, op.path, op.message, op.content]);
+    case "create_branch":
+      return text("branch name", [op.branch]);
+    default:
+      return undefined;
+  }
 }
 
 export class GitHub extends Context.Service<GitHub, ReturnType<typeof makeGitHub>>()(
