@@ -807,9 +807,11 @@ export function shellCommands(command: string) {
 
   end(false);
 
-  return list
-    .map((pipeline) => pipeline.filter(Boolean))
-    .filter((pipeline) => pipeline.length > 0);
+  return list.flatMap((pipeline) => {
+    const commands = pipeline.filter(Boolean);
+
+    return commands.length > 0 ? [commands] : [];
+  });
 }
 
 /** Commands whose exit 1 means "no": no match, no difference, condition false. */

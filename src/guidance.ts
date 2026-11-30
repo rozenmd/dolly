@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+
 /**
  * Guidance: a tool working as designed and telling the agent what to do next, such as "that pull
  * request doesn't exist" or "the job is still running, wait for it". The agent gets it as an
@@ -26,10 +28,8 @@ export const GUIDANCE_CODES = [
 
 export type GuidanceCode = (typeof GUIDANCE_CODES)[number];
 
-const codes: ReadonlySet<string> = new Set(GUIDANCE_CODES);
-
-export const isGuidanceCode = (code: unknown): code is GuidanceCode =>
-  typeof code === "string" && codes.has(code);
+/** Whether a reply's code is guidance. */
+export const isGuidanceCode = Schema.is(Schema.Literals(GUIDANCE_CODES));
 
 /** The reply a tool returns for guidance. */
 export const guidance = (code: GuidanceCode, message: string) => ({

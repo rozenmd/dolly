@@ -190,15 +190,11 @@ it("privately previews without an image-provided runtime directory and preserves
         await sandbox.previewFetch(new Request("http://private.test/hello?a=1"), token)
       ).text(),
     ).toBe("preview:/hello?a=1");
-    let duplicate: unknown;
-
-    try {
-      await sandbox.previewStart("sleep 60", 3001);
-    } catch (error) {
-      duplicate = error;
-    }
-
-    expect(String(duplicate)).toContain("already running");
+    expect(await sandbox.previewStart("sleep 60", 3001)).toEqual({
+      ok: false,
+      code: "preview_running",
+      message: "A preview is already running; stop it first",
+    });
     await sandbox.previewStop();
     expect((await sandbox.previewFetch(new Request("http://private.test/"), token)).status).toBe(
       404,
@@ -348,21 +344,20 @@ it("stops failed preview commands and retains bounded failure logs", async () =>
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 
   try {
-    let failure: unknown;
+    // Bash-only syntax: preview commands run in bash, like shell commands.
+    const failure = await sandbox.previewStart(
+      'a=(deliberate preview failure); IFS=-; echo "${a[*]}"; exit 1',
+      3000,
+    );
 
-    try {
-      // Bash-only syntax: preview commands run in bash, like shell commands.
-      await sandbox.previewStart(
-        'a=(deliberate preview failure); IFS=-; echo "${a[*]}"; exit 1',
-        3000,
-      );
-    } catch (error) {
-      failure = error;
-    }
-
-    // The error carries the log tail, so the agent need not call status to see why.
-    expect(String(failure)).toContain("Dev server exited before it answered on port 3000");
-    expect(String(failure)).toContain("deliberate-preview-failure");
+    // Guidance, not a thrown error: the command is the agent's to fix (guidance.ts). It carries
+    // the log tail, so the agent need not call status to see why.
+    expect(failure).toMatchObject({
+      ok: false,
+      code: "dev_server_exited",
+      message: expect.stringContaining("Dev server exited before it answered on port 3000"),
+    });
+    expect(JSON.stringify(failure)).toContain("deliberate-preview-failure");
     expect(await sandbox.previewStatus()).toMatchObject({
       running: false,
       logs: expect.stringContaining("deliberate-preview-failure"),

@@ -2436,8 +2436,8 @@ function makeGitHub(
           code: "job_log_unavailable",
           message:
             download.status === 403 || download.status === 401
-                ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
-                : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
+              ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
+              : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
         };
 
       const note = download.cut ? "The log exceeds 64 MiB; only its first 64 MiB were read." : null;

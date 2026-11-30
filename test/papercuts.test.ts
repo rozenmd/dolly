@@ -8,6 +8,7 @@ import {
   Papercuts,
   SIGNATURE_VERSION,
   papercutSignature,
+  shellCommands,
   toolFailure,
 } from "../src/papercuts";
 import { STEER_TOOL_SKIP } from "../src/steer-interrupt";
@@ -844,133 +845,140 @@ it("refuses to resolve papercuts from a read-only session", async () => {
   expect(rows.find((row) => row.id === old)?.resolved_at).toBeNull();
 });
 
-it("logs github and workspace failures with their real error, action and repository", { timeout: 30_000 }, async () => {
-  await credentials();
+it(
+  "logs github and workspace failures with their real error, action and repository",
+  { timeout: 30_000 },
+  async () => {
+    await credentials();
 
-  const calls = [
-    [
-      "github",
-      { operation: { action: "list_files", repository: "example/build-failures", ref: "main" } },
-    ],
-    ["workspace", { action: "status" }],
-    ["workspace", { action: "commit", message: "x".repeat(1001) }],
-    [
-      "github",
-      {
-        operation: {
-          action: "write_file",
-          repository: "example/project",
-          branch: "dolly/x",
-          path: "a.txt",
-          content: "",
-          message: "x".repeat(201),
+    const calls = [
+      [
+        "github",
+        { operation: { action: "list_files", repository: "example/build-failures", ref: "main" } },
+      ],
+      ["workspace", { action: "status" }],
+      ["workspace", { action: "commit", message: "x".repeat(1001) }],
+      [
+        "github",
+        {
+          operation: {
+            action: "write_file",
+            repository: "example/project",
+            branch: "dolly/x",
+            path: "a.txt",
+            content: "",
+            message: "x".repeat(201),
+          },
         },
-      },
-    ],
-    [
-      "github",
-      { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
-    ],
-    // A readable repository without that pull request: an answer, not a failure.
-    ["github", { operation: { action: "read_pull_request", repository: "example/here", number: 201 } }],
-  ] as const;
+      ],
+      [
+        "github",
+        { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
+      ],
+      // A readable repository without that pull request: an answer, not a failure.
+      [
+        "github",
+        { operation: { action: "read_pull_request", repository: "example/here", number: 201 } },
+      ],
+    ] as const;
 
-  let requests = 0;
-  const bodies: string[] = [];
+    let requests = 0;
+    const bodies: string[] = [];
 
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    const url = new URL(String(input));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
 
-    if (url.hostname.endsWith("github.com"))
-      return url.pathname === "/repos/example/here"
-        ? Response.json({ id: 1, full_name: "example/here", private: false })
-        : Response.json({ message: "Not Found" }, { status: 404 });
-    const index = requests++;
-    bodies.push(String(init?.body ?? ""));
+      if (url.hostname.endsWith("github.com"))
+        return url.pathname === "/repos/example/here"
+          ? Response.json({ id: 1, full_name: "example/here", private: false })
+          : Response.json({ message: "Not Found" }, { status: 404 });
+      const index = requests++;
+      bodies.push(String(init?.body ?? ""));
 
-    const call = calls[index];
+      const call = calls[index];
 
-    const item = call
-      ? {
-          type: "function_call",
-          id: `fc_${index}`,
-          call_id: `call_${index}`,
-          name: call[0],
-          arguments: JSON.stringify(call[1]),
-        }
-      : {
-          type: "message",
-          id: "msg_done",
-          role: "assistant",
-          status: "completed",
-          content: [{ type: "output_text", text: "Done", annotations: [] }],
-        };
+      const item = call
+        ? {
+            type: "function_call",
+            id: `fc_${index}`,
+            call_id: `call_${index}`,
+            name: call[0],
+            arguments: JSON.stringify(call[1]),
+          }
+        : {
+            type: "message",
+            id: "msg_done",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text: "Done", annotations: [] }],
+          };
 
-    const events = [
-      {
-        type: "response.created",
-        response: { id: `resp_${index}`, status: "in_progress", output: [] },
-      },
-      { type: "response.output_item.done", output_index: 0, item },
-      {
-        type: "response.completed",
-        response: {
-          id: `resp_${index}`,
-          status: "completed",
-          output: [item],
-          usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      const events = [
+        {
+          type: "response.created",
+          response: { id: `resp_${index}`, status: "in_progress", output: [] },
         },
-      },
-    ];
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: `resp_${index}`,
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
 
-    return new Response(
-      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-      { headers: { "Content-Type": "text/event-stream" } },
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    });
+
+    // A rejection such as a dropped connection, with the code Node and Workers errors carry.
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      const github = agent["githubForSession"].bind(agent);
+      agent["githubForSession"] = async (id, input) =>
+        input.operation.action === "list_files" ? Promise.reject(reset) : github(id, input);
+      agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
+    });
+    await start();
+    // The model got the answer; the log never did.
+    await expect
+      .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
+        timeout: 15_000,
+      })
+      .toMatch(/not_found/);
+    await expect.poll(async () => (await entries()).length).toBe(5);
+    expect((await entries()).some((row) => row.message.includes("example/here"))).toBe(false);
+
+    const messages = (await entries()).map((row) => `${row.source} ${row.message}`);
+    expect(messages.join("\n")).not.toContain("Effect.tryPromise");
+    expect(messages).toEqual(
+      expect.arrayContaining([
+        "tool:github socket hang up (code ECONNRESET)\n[github list_files on example/build-failures]",
+        "tool:workspace Sandbox went away",
+        expect.stringMatching(/^tool:workspace .*message: expected at most 1000 characters/s),
+        expect.stringMatching(
+          /^tool:github .*operation\.message: expected at most 200 characters.*\n\[github write_file on example\/project\]$/s,
+        ),
+      ]),
     );
-  });
-
-  // A rejection such as a dropped connection, with the code Node and Workers errors carry.
-  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
-    const github = agent["githubForSession"].bind(agent);
-    agent["githubForSession"] = async (id, input) =>
-      input.operation.action === "list_files" ? Promise.reject(reset) : github(id, input);
-    agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
-  });
-  await start();
-  // The model got the answer; the log never did.
-  await expect
-    .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
-      timeout: 15_000,
-    })
-    .toMatch(/not_found/);
-  await expect.poll(async () => (await entries()).length).toBe(5);
-  expect((await entries()).some((row) => row.message.includes("example/here"))).toBe(false);
-
-  const messages = (await entries()).map((row) => `${row.source} ${row.message}`);
-  expect(messages.join("\n")).not.toContain("Effect.tryPromise");
-  expect(messages).toEqual(
-    expect.arrayContaining([
-      "tool:github socket hang up (code ECONNRESET)\n[github list_files on example/build-failures]",
-      "tool:workspace Sandbox went away",
-      expect.stringMatching(/^tool:workspace .*message: expected at most 1000 characters/s),
-      expect.stringMatching(
-        /^tool:github .*operation\.message: expected at most 200 characters.*\n\[github write_file on example\/project\]$/s,
-      ),
-    ]),
-  );
-  // The context names where it failed, never what: an error-like repository name isn't the key.
-  expect((await entries()).find((row) => row.message.startsWith("socket hang up"))?.signature).toBe(
-    "tool:github||socket hang up (code econnreset)",
-  );
-  const notFound = (await entries()).find((row) => row.message.includes("example/gone"));
-  expect(JSON.parse(notFound!.message)).toMatchObject({
-    action: "read_file",
-    repository: "example/gone",
-    message: expect.stringContaining("HTTP 404"),
-  });
-  expect(notFound!.signature).toBe("tool:github||provider returned http <n>: not found");
-});
+    // The context names where it failed, never what: an error-like repository name isn't the key.
+    expect(
+      (await entries()).find((row) => row.message.startsWith("socket hang up"))?.signature,
+    ).toBe("tool:github||socket hang up (code econnreset)");
+    const notFound = (await entries()).find((row) => row.message.includes("example/gone"));
+    expect(JSON.parse(notFound!.message)).toMatchObject({
+      action: "read_file",
+      repository: "example/gone",
+      message: expect.stringContaining("HTTP 404"),
+    });
+    expect(notFound!.signature).toBe("tool:github||provider returned http <n>: not found");
+  },
+);
 
 /** A tool result carrying one text part, as tools return them. */
 type Reply = {
@@ -1629,4 +1637,269 @@ it("groups preview errors across ports, times and pages under the current signat
     );
     expect(papercutSignature("tool:preview", first)).not.toMatch(/\d/);
   }
+});
+
+it("never logs guidance: the tool answering as designed, from the replies the log filled with", () => {
+  const text = (value: { ok: false; code: string; message: string }) => ({
+    output: [{ type: "text" as const, text: JSON.stringify(value) }],
+  });
+
+  const github = (action: string, repository = "rozenmd/dolly") => ({
+    arguments: { operation: { action, repository } },
+  });
+
+  for (const [value, call] of [
+    [
+      { ok: false, code: "not_found", message: "rozenmd/dolly has no pull request #201" },
+      github("read_pull_request"),
+    ],
+    [
+      {
+        ok: false,
+        code: "not_found",
+        message: "golang/go has no file src/go.mod at go1.25 (the path or the ref does not exist)",
+      },
+      github("read_file", "golang/go"),
+    ],
+    [
+      {
+        ok: false,
+        code: "job_in_progress",
+        message:
+          "Job 142053457548 (Test shard 2) is in_progress; GitHub serves its log once the job completes. Use wait_for, then read it again.",
+      },
+      github("read_job_log", "OnlineOrNot/onlineornot-next"),
+    ],
+    [
+      {
+        ok: false,
+        code: "stale_commit",
+        message:
+          "The pull request head is now 6b378f460fd6f83bd6421596916282c206d17d43, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
+      },
+      github("create_review", "onlineornot/onlineornot-next"),
+    ],
+    [
+      {
+        ok: false,
+        code: "preview_running",
+        message: "A preview is already running; stop it first",
+      },
+    ],
+    [
+      {
+        ok: false,
+        code: "dev_server_exited",
+        message:
+          "Dev server exited before it answered on port 5199; fix the command and start again. Last log lines:\nbash: line 1: ./node_modules/.bin/vite: No such file or directory",
+      },
+    ],
+    [
+      {
+        ok: false,
+        code: "selector_missing",
+        message:
+          "The page at http://preview-9ca456e2-bd91-4a30-8224-f8a04aa7c28a.test/photos loaded, but waitFor selector \"a[href^='/photos/']\" did not appear within 15 seconds; check the selector, or the path if the page redirected or shows an error.",
+      },
+    ],
+  ] as const)
+    expect(toolFailure(text(value), call)).toBeUndefined();
+
+  // A 404 for the repository itself, a refused log and other codes still point to a problem.
+  for (const [value, call] of [
+    [
+      { ok: false, code: "provider_error", message: "Provider returned HTTP 404: Not Found" },
+      github("read_file", "example/gone"),
+    ],
+    [
+      {
+        ok: false,
+        code: "job_log_unavailable",
+        message:
+          "GitHub refused the log for job 7 (HTTP 403). Logs need the Dolly GitHub App installed on rozenmd/dolly with Actions read access, and its owner in Settings → Accounts dolly can work in.",
+      },
+      github("read_job_log"),
+    ],
+    [{ ok: false, code: "workflow_denied", message: "Workflow changes are not allowed" }],
+  ] as const)
+    expect(toolFailure(text(value), call)).toBeTruthy();
+});
+
+it("skips agent path guesses and silenced probes in shell commands, but logs environment failures", () => {
+  const shell = (command: string, value: { stdout?: string; stderr?: string; exitCode: number }) =>
+    toolFailure(reply({ stdout: "", stderr: "", ...value }), { arguments: { command } });
+
+  // From the catch-all groups `tool:shell|1|git`, `|1|sed`, `|1|curl`, `|2|grep`, `|2|git`,
+  // `|1|cat`, `|2|ls` and the missing-path ones: the agent's own guesses.
+  for (const [command, value] of [
+    // The last command is rg or grep answering "no"; the `|` inside its quotes is not a pipe.
+    [
+      "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'X-Image-Width|X-Image-Height|process-photo|generate-thumbnail|exifData\\.orientation|aspect_ratio' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
+      { stdout: "./AGENTS.md\n./thumbnail-worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
+    ],
+    [
+      "sed -n '1338,1428p' src/sandbox.ts; nl -ba test/container/dev-engines.test.ts | sed -n '17,53p'; rg -n 'enableInternet: false|without.*network|outside.*network' test/container",
+      { stdout: "    53\t    expect(", exitCode: 1 },
+    ],
+    [
+      'curl -s http://browser.workspace/json/version; echo; hostname -I 2>/dev/null; ls web/node_modules/.bin | grep -i -E "^vite$|playwright|puppeteer"; ls node_modules/.bin | grep -iE "playwright|puppeteer"',
+      { stdout: '{"Browser":"Cloudflare Browser Run"}\n10.0.0.1 fd00::11', exitCode: 1 },
+    ],
+    // A heredoc's body is not commands: the status is the grep after it.
+    [
+      "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'orient' web/app/routes/api.upload.photo.ts",
+      { stdout: " 3 files changed, 38 insertions(+), 27 deletions(-)", exitCode: 1 },
+    ],
+    // Its stderr sent to /dev/null: a probe the agent expected might fail.
+    [
+      "cat AGENTS.md | head -80; echo ----; cd workers/ci-runners; cat wrangler.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
+      { stdout: '  "triggers": { "crons": ["* * * * *"] },\n}', exitCode: 1 },
+    ],
+    [
+      'grep -rn "schema.sql" packages/pglite-test/package.json package.json 2>/dev/null; ls packages/pglite-test packages/pglite-test/scripts 2>/dev/null',
+      { stdout: "packages/pglite-test:\nAGENTS.md\npackage.json", exitCode: 2 },
+    ],
+    [
+      "git ls-files | grep -iE 'docker|compose' ; ls -la; cat AGENTS.md CLAUDE.md 2>/dev/null | head -50; ls .claude .agents 2>/dev/null",
+      { stdout: "… `main`. The deploy workflow", exitCode: 2 },
+    ],
+    // Paths the command named that don't exist, on stderr or (with 2>&1) at the end of stdout.
+    [
+      "grep -rho '\"ACCESS_[A-Z_]*\"[^}]*' .cloudflare/output 2>/dev/null | head -4; ls .cloudflare/output/v1/workers/default/",
+      {
+        stderr:
+          "ls: cannot access '.cloudflare/output/v1/workers/default/': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "git show -s --format='%P %s'; sed -n '146,170p' web/src/workspace-app.tsx; cat web/src/main.tsx",
+      {
+        stdout: "abc Fix",
+        stderr: "cat: web/src/main.tsx: No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cat AGENTS.md web/AGENTS.md; rg -n 'thumbnail-worker' web/wrangler* thumbnail-worker/wrangler*",
+      {
+        stderr:
+          "rg: web/wrangler*: No such file or directory (os error 2)\nrg: thumbnail-worker/wrangler*: No such file or directory (os error 2)",
+        exitCode: 2,
+      },
+    ],
+    [
+      'cd web && f=$(find node_modules/@tanstack/virtual-core/dist/esm -name index.js | head -1); grep -n "estimateSize" $f | head -20; grep -n \'"version"\' node_modules/@tanstack/virtual-core/package.json',
+      {
+        stderr:
+          "find: ‘node_modules/@tanstack/virtual-core/dist/esm’: No such file or directory\ngrep: node_modules/@tanstack/virtual-core/package.json: No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cd /tmp; npm config get registry; ls /usr/lib/x86_64-linux-gnu/libjpeg*",
+      {
+        stdout: "https://registry.npmjs.org/",
+        stderr: "ls: cannot access '/usr/lib/x86_64-linux-gnu/libjpeg*': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cp /tmp/fixed-grid.tsx web/app/components/photo-grid.tsx && sleep 2",
+      { stderr: "cp: cannot stat '/tmp/fixed-grid.tsx': No such file or directory", exitCode: 1 },
+    ],
+    [
+      "head -5 go.mod; grep -n toolchain go.mod; ls .terraform-version 2>&1",
+      {
+        stdout:
+          "module github.com/onlineornot/terraform-provider-onlineornot\n\ngo 1.25.5\nls: cannot access '.terraform-version': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+  ] as const)
+    expect(shell(command, value), command).toBeUndefined();
+
+  // Real failures still log: the environment, not the agent's typing.
+  for (const [command, value, signature] of [
+    [
+      "cat AGENTS.md thumbnail-worker/AGENTS.md; cat package.json; npx --yes pnpm@latest install",
+      {
+        stderr:
+          "npm error code EBADDEVENGINES\nnpm error EBADDEVENGINES The developer of this package has specified the following through devEngines",
+        exitCode: 1,
+      },
+      "tool:shell|1|npm error code ebaddevengines",
+    ],
+    [
+      "curl -fsSL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip",
+      { stderr: "curl: (22) The requested URL returned error: 403", exitCode: 22 },
+      "tool:shell|22|curl: (<n>) the requested url returned error: <n>",
+    ],
+    [
+      "ls /usr/bin/sq*; terraform version",
+      { stderr: "bash: line 1: terraform: command not found", exitCode: 127 },
+      "tool:shell||command not found: terraform",
+    ],
+    // A thrown error on stdout outranks a silenced or no-match ending.
+    [
+      'grep -n "apt-get\\|python3" Dockerfile | head -20; python3 -c "import yaml" 2>&1; which strings go terraform',
+      {
+        stdout:
+          "12:RUN apt-get install -y\nTraceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nModuleNotFoundError: No module named 'yaml'\n/usr/bin/strings",
+        exitCode: 1,
+      },
+      "tool:shell|1|modulenotfounderror: no module named 'yaml'",
+    ],
+    [
+      "nl -ba web/app/components/photo-grid.tsx | sed -n '65,115p'; git cat-file -p HEAD:web/app/x.tsx",
+      { stderr: "fatal: git cat-file: could not get object info", exitCode: 128 },
+      "tool:shell|128|fatal: git cat-file: could not get object info",
+    ],
+    // A missing path the command did not name, as a `cd $(npm root -g)/npm` into a broken prefix.
+    [
+      'cd $(npm root -g)/npm && grep -rn "devEngines" lib | head -20',
+      {
+        stderr:
+          "bash: line 1: cd: /home/node/.cache/dolly-node/24.22.2/lib/node_modules/npm: No such file or directory",
+        exitCode: 1,
+      },
+      "tool:shell|1|bash: line <n>: cd: <path>: no such file or directory",
+    ],
+    // Mixed with a missing path, another error still logs.
+    [
+      "cat missing.txt; pnpm build",
+      {
+        stderr: "cat: missing.txt: No such file or directory\nError: Build failed with 1 error",
+        exitCode: 1,
+      },
+      "tool:shell|1|error: build failed with <n> error",
+    ],
+    // An unsilenced command that printed only to stdout is still a failure, keyed on the command
+    // whose status it is.
+    [
+      "cat package.json; pnpm lint",
+      { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
+      "tool:shell|1|pnpm",
+    ],
+  ] as const) {
+    const logged = shell(command, value);
+    expect(logged, command).toBeTruthy();
+    expect(papercutSignature("tool:shell", logged!)).toBe(signature);
+  }
+});
+
+it("splits shell commands outside quotes, substitutions and heredocs", () => {
+  expect(
+    shellCommands(
+      `cd web && f=$(find a | head -1); grep -n "a|b;c" $f 2>&1 | tail -3 # x | y\nnode <<'JS'\nconsole.log("a && b | c")\nJS\nrg 'x|y' || echo none & wait`,
+    ),
+  ).toEqual([
+    ["cd web"],
+    ["f=$(find a | head -1)"],
+    ['grep -n "a|b;c" $f 2>&1', "tail -3"],
+    ["node <<'JS'"],
+    ["rg 'x|y'"],
+    ["echo none"],
+    ["wait"],
+  ]);
 });

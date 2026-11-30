@@ -7,6 +7,7 @@ import {
   type CdpParams,
   type CdpResult,
 } from "../src/browser-preview";
+import { GuidanceError } from "../src/guidance";
 import { resolveImages } from "../src/images";
 
 class BrowserSocket extends EventTarget {
@@ -202,6 +203,47 @@ it("says when the page loaded but the waitFor selector never appeared", async ()
   );
   expect(socket.commands.map((command) => command.method)).not.toContain("Page.captureScreenshot");
   expect(browser.closeSession).toHaveBeenCalledWith("session");
+});
+
+it("marks a missing or invalid selector as guidance, and a page that never loaded as a failure", async () => {
+  // Guidance becomes an { ok: false, code } reply the papercut log skips (guidance.ts).
+  type Readiness = {
+    ready: false;
+    readyState: string;
+    url: string;
+    selectorFound?: boolean;
+    invalidSelector?: boolean;
+  };
+
+  const failure = async (value: Readiness, waitFor?: string) => {
+    const { bindings } = fixture(undefined, (socket) => {
+      socket.evaluations = [{ result: { value } }];
+    });
+
+    return capturePreview(bindings, unusedOutbound, "one.test", {
+      action: "screenshot",
+      waitFor,
+    }).then(
+      () => undefined,
+      (error: Error) => error,
+    );
+  };
+
+  for (const [value, waitFor] of [
+    [{ ready: false, selectorFound: false, readyState: "complete", url: "http://one.test/" }, "#a"],
+    [
+      { ready: false, invalidSelector: true, readyState: "complete", url: "http://one.test/" },
+      "a[",
+    ],
+  ] as const) {
+    const error = await failure(value, waitFor);
+    expect(error).toBeInstanceOf(GuidanceError);
+    expect(error).toMatchObject({ code: "selector_missing" });
+  }
+
+  const never = await failure({ ready: false, readyState: "loading", url: "http://one.test/" });
+  expect(never).toBeInstanceOf(Error);
+  expect(never).not.toBeInstanceOf(GuidanceError);
 });
 
 it("says when the page never finished loading", async () => {
