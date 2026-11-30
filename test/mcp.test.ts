@@ -1116,6 +1116,39 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
   expect(prompt).not.toContain("ddd");
 });
 
+it("keeps calling rules at the end of a long tool description, and marks one it has to cut", async () => {
+  // Like Cloudflare's execute tool: ~2,000 characters of type declarations, then the rule an
+  // agent needs before its first call.
+  const rule = "When the session has access to multiple accounts, pass account_id.";
+  const long = `${"t".repeat(3_000)}\n\n${rule}`;
+
+  network({
+    "POST https://rules.example/mcp": scriptedServer(
+      () => ({
+        tools: [
+          { name: "execute", description: long },
+          { name: "huge", description: `${"h".repeat(9_000)} the end` },
+        ],
+      }),
+      (id, name) => called(id, name),
+    ),
+    "DELETE https://rules.example/mcp": () => new Response(null, { status: 204 }),
+  });
+
+  await call("/connections/mcp", "POST", { name: "rules", url: "https://rules.example/mcp" });
+
+  const result = await runProgram(
+    'Object.fromEntries(search({ namespace: "rules" }).items.map((item) => [item.path, item.description]))',
+  );
+
+  const descriptions = JSON.parse(resultText(result));
+
+  expect(descriptions["tools.rules.execute"]).toBe(long);
+  expect(descriptions["tools.rules.huge"]).toBe(
+    `${"h".repeat(6_000)}\n[description cut at 6000 characters]`,
+  );
+});
+
 it("attaches images from tool results within one budget", () => {
   const images = new ImageSink();
   const image = { type: "image" as const, data: "a".repeat(1_500_000), mimeType: "image/png" };

@@ -133,7 +133,16 @@ const MAX_CATALOG_CHARS = 512 * 1024;
 
 const MAX_TOOLS = 500;
 
-const MAX_TOOL_DESCRIPTION = 2_000;
+/**
+ * Characters of one tool's description kept for search(). Servers put calling rules in long
+ * descriptions (Cloudflare's `execute` says to pass account_id when the session has several
+ * accounts after about 2,000 characters of type declarations), so cutting early hides them;
+ * MAX_CATALOG_CHARS still bounds the whole list.
+ */
+const MAX_TOOL_DESCRIPTION = 6_000;
+
+/** Ends a description cut at MAX_TOOL_DESCRIPTION, so a reader knows text is missing. */
+const DESCRIPTION_CUT = `\n[description cut at ${MAX_TOOL_DESCRIPTION} characters]`;
 
 /** A tool's input schema larger than this is dropped; its errors still say what it expects. */
 const MAX_SCHEMA_CHARS = 16 * 1024;
@@ -341,7 +350,11 @@ function initializeMessage(id: number) {
 function compactTool(tool: ListedTool): CatalogTool {
   const compact: CatalogTool = { name: tool.name };
 
-  if (tool.description) compact.description = tool.description.slice(0, MAX_TOOL_DESCRIPTION);
+  if (tool.description)
+    compact.description =
+      tool.description.length > MAX_TOOL_DESCRIPTION
+        ? tool.description.slice(0, MAX_TOOL_DESCRIPTION) + DESCRIPTION_CUT
+        : tool.description;
   const schema = Option.getOrUndefined(decodeJsonObject(tool.inputSchema));
 
   if (schema && JSON.stringify(schema).length <= MAX_SCHEMA_CHARS) compact.inputSchema = schema;
