@@ -58,6 +58,8 @@ You need Node.js 24, pnpm 12, Docker, a paid Cloudflare Workers account and Clou
 
 To connect Slack or use Claude, see [Connect Slack](docs/setup.md#6-optional-connect-slack) and [Use Claude instead of ChatGPT](docs/setup.md#7-optional-use-claude-instead-of-chatgpt).
 
+Sandboxes install the toolchains a repository declares (Node, Go, Terraform; from `go.mod`, `.terraform-version`, `.tool-versions`, `mise.toml` and the like) and reach only official package hosts plus those you enable. See [Toolchains in sandboxes](docs/toolchains.md) for what is detected, which hosts are contacted and how a repository adds its own setup.
+
 ## Status
 
 Dolly is early. Right now it has a single owner: the first GitHub account to sign in owns the deployment. Slack replies arrive when the agent finishes its turn, not as it works.

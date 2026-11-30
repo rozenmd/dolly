@@ -19,6 +19,37 @@ const defaultNetworkHosts = new Set([
   "playwright.download.prss.microsoft.com",
 ]);
 
+/**
+ * Official toolchain distribution hosts and the package registries those toolchains use,
+ * reachable from every sandbox for reads only (GET and HEAD), so setup can install the
+ * toolchains a repository declares (container/toolchains.py) and agents can fetch their
+ * modules, providers and packages afterwards. A `path` limits a shared host to one prefix:
+ * proxy.golang.org redirects module zips to its own Cloud Storage bucket, and the rest of
+ * storage.googleapis.com stays closed. See docs/toolchains.md.
+ */
+const readOnlyNetworkHosts: { host: string; path?: string }[] = [
+  // Go: module proxy (also serves the golang.org/toolchain releases) and checksum database.
+  { host: "proxy.golang.org" },
+  { host: "sum.golang.org" },
+  { host: "storage.googleapis.com", path: "/proxy-golang-org-prod/" },
+  // Terraform: releases (Terraform itself and HashiCorp's providers) and the public registry.
+  { host: "releases.hashicorp.com" },
+  { host: "registry.terraform.io" },
+  // Python: the package index and the files it serves.
+  { host: "pypi.org" },
+  { host: "files.pythonhosted.org" },
+];
+
+/** Whether a sandbox may send `request` to `url` without the owner adding the host. */
+function readOnlyDestination(method: string, url: URL) {
+  if (method !== "GET" && method !== "HEAD") return false;
+  const host = url.hostname.toLowerCase();
+
+  return readOnlyNetworkHosts.some(
+    (entry) => entry.host === host && (!entry.path || url.pathname.startsWith(entry.path)),
+  );
+}
+
 /** A checked receive-pack request: forward `body`, or refuse it with `pushRefusal`. */
 export type CheckedPush =
   | { accepted: true; body: ReadableStream<Uint8Array> }
@@ -222,6 +253,7 @@ export class WorkspaceOutbound extends WorkerEntrypoint<
       url.protocol !== "https:" ||
       url.port ||
       (!defaultNetworkHosts.has(url.hostname) &&
+        !readOnlyDestination(request.method, url) &&
         !this.ctx.props.networkHosts?.some(
           (host) => host.toLowerCase() === url.hostname.toLowerCase(),
         ))

@@ -15,6 +15,8 @@ COPY container/dependency_cache.py /usr/local/lib/dependency_cache.py
 COPY container/package_manager.py /usr/local/lib/package_manager.py
 COPY container/dolly-npx /usr/local/lib/dolly-npx
 COPY container/node_runtime.py /usr/local/lib/node_runtime.py
+COPY container/toolchains.py /usr/local/lib/toolchains.py
+COPY container/keys/ /usr/local/lib/dolly-keys/
 COPY container/exec.py /usr/local/lib/dolly-exec.py
 COPY container/preview.py /usr/local/lib/dolly-preview.py
 USER node

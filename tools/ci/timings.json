@@ -28,6 +28,7 @@
   "test/container/browser-workspace.test.ts": 1063,
   "test/container/background-setup.test.ts": 9628,
   "test/container/dependency-cache.test.ts": 13223,
+  "test/container/toolchains.test.ts": 90000,
   "test/container/cache-npm.test.ts": 19130,
   "test/container/cache-yarn.test.ts": 14985,
   "test/container/cache-bun.test.ts": 19938,

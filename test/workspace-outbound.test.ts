@@ -98,3 +98,51 @@ it("keeps package registries and configured hosts reachable", async () => {
     "https://pkg.pr.new/example",
   ]);
 });
+
+it("lets every sandbox read official toolchain hosts, and only read them", async () => {
+  const reads = [
+    "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go1.23.4.linux-amd64.zip",
+    "https://sum.golang.org/lookup/golang.org/toolchain@v0.0.1-go1.23.4.linux-amd64",
+    "https://storage.googleapis.com/proxy-golang-org-prod/0123456789abcdef-golang.org:toolchain-v0.0.1.zip",
+    "https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_SHA256SUMS",
+    "https://registry.terraform.io/v1/providers/hashicorp/null/versions",
+    "https://pypi.org/simple/pillow/",
+    "https://files.pythonhosted.org/packages/example.whl",
+  ];
+
+  const { statuses, sent } = await egress(
+    [
+      ...reads,
+      // Other Cloud Storage buckets, and the bucket's path escaped with dot segments.
+      "https://storage.googleapis.com/attacker-bucket/upload",
+      "https://storage.googleapis.com/proxy-golang-org-prod/../attacker-bucket/object",
+      "http://proxy.golang.org/golang.org/toolchain/@v/list",
+    ],
+    [],
+    { headers: { Authorization: "Bearer secret" } },
+  );
+
+  expect(statuses).toEqual([...reads.map(() => 200), 403, 403, 403]);
+  expect(sent).toEqual(reads.map((url) => ({ url, authorization: null, cookie: null })));
+
+  const writes = await egress(
+    [
+      "https://proxy.golang.org/upload",
+      "https://pypi.org/legacy/",
+      "https://releases.hashicorp.com/",
+    ],
+    [],
+    { method: "POST", body: "data" },
+  );
+
+  expect(writes.statuses).toEqual([403, 403, 403]);
+  expect(writes.sent).toEqual([]);
+
+  // An owner who adds one of these hosts in Settings gets every method, as for any configured host.
+  const configured = await egress(["https://pypi.org/legacy/"], ["pypi.org"], {
+    method: "POST",
+    body: "data",
+  });
+
+  expect(configured.statuses).toEqual([200]);
+});
