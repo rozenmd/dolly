@@ -142,8 +142,8 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
 
   expect(fresh[0].content).toEqual([{ type: "text", text: "compare" }, image(1), image(2)]);
 
-  // Later in the run a tool screenshot uses the budget first; the prompt still goes in whole, and
-  // only images older than it are left out.
+  // Later in the run the prompt's attachments use the budget first: a newer tool screenshot only
+  // gets what is left, and older images are left out.
   const run = await resolveImages(
     env.SCREENSHOTS,
     [
@@ -164,8 +164,27 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
   expect(run.map((message) => message.content)).toEqual([
     [{ type: "text", text: omittedImage(older[0].data) }],
     [image(1), image(2)],
-    [image(3)],
+    [{ type: "text", text: omittedImage(shot[0].data) }],
   ]);
+
+  // With room left after the prompt, the newer screenshot is hydrated too.
+  const roomy = await resolveImages(
+    env.SCREENSHOTS,
+    [
+      { role: "user", content: [...first], timestamp: 2 },
+      {
+        role: "toolResult",
+        toolCallId: "call",
+        toolName: "preview",
+        content: shot,
+        isError: false,
+        timestamp: 3,
+      },
+    ],
+    { bytes: 650, images: 2 },
+  );
+
+  expect(roomy.map((message) => message.content)).toEqual([[image(1)], [image(3)]]);
 });
 
 it("accepts the exact decoded size limit but rejects the next byte", () => {

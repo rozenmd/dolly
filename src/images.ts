@@ -69,8 +69,8 @@ type Block = TextContent | ImageContent;
 /**
  * Request-only hydration: never write base64 back into Pi entries, submissions or task state.
  * The newest user prompt's own attachments are always hydrated: prompt admission already bounds
- * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`), and the model must see what the owner just sent. Other
- * images are hydrated newest first within what is left of `MAX_HYDRATED_IMAGE_BYTES` and
+ * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`), and the model must see what the owner just sent. They
+ * are debited from the budget first; other images are hydrated newest first within what is left of `MAX_HYDRATED_IMAGE_BYTES` and
  * `MAX_HYDRATED_IMAGES`, one at a time; older ones become a text note naming their reference,
  * which the history keeps.
  */
@@ -121,23 +121,29 @@ export async function resolveImages(
   const resolved = [...messages];
   const prompt = resolved.findLastIndex((message) => message.role === "user");
 
-  for (let index = resolved.length - 1; index >= 0; index -= 1) {
+  const resolve = async (index: number, required: boolean) => {
     const message = resolved[index];
 
     if (
       (message.role !== "user" && message.role !== "toolResult") ||
       Schema.is(Schema.String)(message.content)
     )
-      continue;
+      return;
 
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block], index === prompt));
+      content.unshift(await hydrate(message.content[block], required));
 
     // Per role, so each keeps its own message type without an assertion.
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
-  }
+  };
+
+  // The prompt's attachments are debited first, so later tool screenshots only get what is left.
+  if (prompt >= 0) await resolve(prompt, true);
+
+  for (let index = resolved.length - 1; index >= 0; index -= 1)
+    if (index !== prompt) await resolve(index, false);
 
   return resolved;
 }
