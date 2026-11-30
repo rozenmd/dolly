@@ -599,7 +599,7 @@ const ToolReply = Schema.fromJsonString(
     // Written by summarize below, read back when computing signatures.
     stdoutTail: Schema.optional(Schema.String),
     command: Schema.optional(Schema.String),
-    // Written by summarize: the program whose status the command exited with (see commandName).
+    // Written by summarize for a clipped command: the program whose status it exited with.
     program: Schema.optional(Schema.String),
     // A workspace setup status (`ready`, `installing`, `warning`): its error is an install log's tail.
     state: Schema.optional(Schema.Json),
@@ -912,8 +912,10 @@ function summarize(
     ...(reply.ok === false && { ok: false }),
     ...(isSetup(reply) && { state: setupState(reply) }),
     ...(command && { command: head(command, COMMAND_MAX) }),
-    ...(rawCommand !== undefined &&
-      commandName(rawCommand) && { program: head(safe(commandName(rawCommand)), FIELD_MAX) }),
+    // A clipped command may have lost the part its status came from: name that program.
+    ...(command &&
+      command.length > COMMAND_MAX &&
+      commandName(command) && { program: head(commandName(command), FIELD_MAX) }),
     ...(error && { error: isSetup(reply) ? setupError(error) : head(error, FIELD_MAX) }),
     ...(message && { message: head(message, FIELD_MAX) }),
     ...(code && { code: head(code, FIELD_MAX) }),

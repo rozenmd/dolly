@@ -1881,6 +1881,12 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
       "tool:shell|1|pnpm",
     ],
+    // Also when the stored command is clipped before that part.
+    [
+      `git status; ${"sed -n '1,80p' src/papercuts.ts; ".repeat(10)}pnpm lint`,
+      { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
+      "tool:shell|1|pnpm",
+    ],
   ] as const) {
     const logged = shell(command, value);
     expect(logged, command).toBeTruthy();
