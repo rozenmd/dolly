@@ -16,16 +16,16 @@ git -C "$setup/repo" remote add origin "$remote"
 # A blobless partial clone: every commit and tree, but file contents only when something reads
 # them (checkout, diff, blame), fetched on demand through the same remote. History, parents and
 # merge bases work like a full clone, and later fetches keep the filter.
-fetch() { git -C "$setup/repo" -c protocol.file.allow=never fetch --filter=blob:none --no-tags -- origin "$@"; }
-# The default branch as origin/<default> and origin/HEAD, so `origin/main..HEAD` and merge bases
-# with it work even when the checkout is pinned to another branch or an exact commit.
+# The same fetch also stores the default branch as origin/<default> (and origin/HEAD), so
+# `origin/main..HEAD` and merge bases with it work even when the checkout is pinned to another
+# branch or an exact commit.
 default=$(git -C "$setup/repo" ls-remote --symref -- origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)	HEAD$|\1|p')
+# Git handles HEAD, branches, tags and exact revisions without a separate lookup. FETCH_HEAD's
+# first line, which checkout uses, is the first refspec: $ref.
+git -C "$setup/repo" -c protocol.file.allow=never fetch --filter=blob:none --no-tags -- origin "$ref" ${default:+"+refs/heads/$default:refs/remotes/origin/$default"}
 if test -n "$default"; then
-  fetch "+refs/heads/$default:refs/remotes/origin/$default"
   git -C "$setup/repo" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$default"
 fi
-# Git handles HEAD, branches, tags and exact revisions without a separate lookup.
-fetch "$ref"
 phase git_checkout_branch
 git -C "$setup/repo" checkout -b "$branch" FETCH_HEAD
 git -C "$setup/repo" config user.name 'Dolly'
