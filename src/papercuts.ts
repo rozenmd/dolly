@@ -868,6 +868,9 @@ function expectedOutcome(reply: Reply, command: string | undefined) {
     .map((line) => line.trim())
     .filter(Boolean);
 
+  // A thrown error on stdout (`node … 2>&1`) is evidence of its own, whatever else went wrong.
+  if (thrownLine(stdout)) return false;
+
   if (stderr.length > 0) return stderr.every((line) => namedMissingPath(line, full));
 
   // Progress lines alone still say something ran and failed, like a fetch.
@@ -877,8 +880,6 @@ function expectedOutcome(reply: Reply, command: string | undefined) {
     (!stdout || ANSWERS_NO.test(last))
   )
     return true;
-
-  if (thrownLine(stdout)) return false;
 
   return (
     (PROBE.test(last) && SILENCED.test(last)) ||
@@ -1120,9 +1121,12 @@ function missingCommand(stderr: string) {
 
 /**
  * The program whose status a shell command exited with, for failures that say nothing else: the
- * first command of its last pipeline (`pnpm` for `cd web && pnpm test 2>&1 | tail`, `rg` for
- * `cat a; rg x`). Trailing `cd`s, leading variable assignments and paths are skipped. A command
- * clipped by an older summary (ending in `…`) loses its partial last part first.
+ * last command of its last pipeline (`node` for `printf x | node check.js`, `rg` for
+ * `cat a; rg x`), passing over output filters such as `tail` or `grep` at its end to the command
+ * they trim (`pnpm` for `cd web && pnpm test 2>&1 | tail`): a timeout or a kill is that
+ * command's, and a filter's own failure says little. Trailing `cd`s, leading variable
+ * assignments and paths are skipped. A command clipped by an older summary (ending in `…`) loses
+ * its partial last part first.
  */
 export function commandName(command: string | undefined) {
   const clipped = (command ?? "").endsWith("…");
@@ -1131,17 +1135,49 @@ export function commandName(command: string | undefined) {
   if (clipped) pipelines.pop();
 
   for (const pipeline of pipelines.reverse()) {
-    const word = pipeline[0]!
-      .replace(/^[({!\s]+/, "")
-      .split(/\s+/)
-      .find((candidate) => !/^[A-Za-z_]\w*=/.test(candidate));
+    const words = pipeline.map(program);
+    const word = words.findLast((candidate) => !FILTERS.has(candidate)) ?? words[0];
 
     if (!word || word === "cd") continue;
 
-    return word.replace(/["'`]/g, "").split("/").at(-1) ?? "";
+    return word;
   }
 
   return "";
+}
+
+/** Commands that only trim or reshape the output piped into them. */
+const FILTERS = new Set([
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "sed",
+  "awk",
+  "cut",
+  "tr",
+  "sort",
+  "uniq",
+  "wc",
+  "tee",
+  "cat",
+  "less",
+  "more",
+  "column",
+  "nl",
+  "jq",
+]);
+
+/** A command's program: its first word after variable assignments, without quotes or path. */
+function program(command: string) {
+  const word = command
+    .replace(/^[({!\s]+/, "")
+    .split(/\s+/)
+    .find((candidate) => !/^[A-Za-z_]\w*=/.test(candidate));
+
+  return word === undefined ? "" : (word.replace(/["'`]/g, "").split("/").at(-1) ?? "");
 }
 
 /** Strip what varies between repeats of the same failure: times, ids, hashes, paths, numbers. */

@@ -1684,6 +1684,29 @@ function makeGitHub(
   const readApi = (repository: string, path: string) => readWith(repository, path, json);
 
   /**
+   * A 404 from this request itself, never from the reads around it (the repository check, token
+   * minting), marked `object` so execute can tell an absent file, pull request, run or job from
+   * a failure anywhere else in the operation.
+   */
+  const objectJson: Get<unknown> = (path, token) =>
+    api(path, token).pipe(
+      Effect.mapError((error) =>
+        Option.isSome(
+          Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Literal(404) }))(error.details),
+        )
+          ? new OperationError({
+              operation: error.operation,
+              message: error.message,
+              details: { status: 404, object: true },
+            })
+          : error,
+      ),
+    );
+
+  /** Read the one object an action asks for: see {@link objectJson}. */
+  const readObject = (repository: string, path: string) => readWith(repository, path, objectJson);
+
+  /**
    * Items `[(page - 1) * perPage, page * perPage)` of a REST list. A batch over the 1 MiB
    * response bound is read again as ten smaller batches, down to single items: GitHub caps a
    * comment at 65,536 characters, so one always fits.
@@ -2042,7 +2065,6 @@ function makeGitHub(
         return `${op.repository} has no directory ${op.path ?? "/"} at ${op.ref} (the path or the ref does not exist)`;
       case "read_pull_request":
       case "list_pull_request_files":
-      case "list_pull_request_comments":
       case "read_pull_request_checks":
         return `${op.repository} has no pull request #${op.number}`;
       case "list_workflow_jobs":
@@ -2054,14 +2076,16 @@ function makeGitHub(
     }
   };
 
-  const notFoundStatus = Schema.decodeUnknownOption(
-    Schema.Struct({ status: Schema.Literal(404), repository: Schema.optional(Schema.Unknown) }),
+  /** A 404 from the requested object's own read (readObject), not from any other request. */
+  const objectNotFound = Schema.decodeUnknownOption(
+    Schema.Struct({ status: Schema.Literal(404), object: Schema.Literal(true) }),
   );
 
   /**
    * The boundary between an answer and a misconfiguration: a read's 404 is `not_found` guidance
-   * (guidance.ts, never a papercut) only when the repository itself is readable, which costs one
-   * more request on that path. A 404 for the repository (it doesn't exist, it's private to an
+   * (guidance.ts, never a papercut) only when it came from the requested object's own request
+   * (readObject) and the repository itself is readable, which costs one more request on that
+   * path. A 404 for the repository (it doesn't exist, it's private to an
    * owner who isn't approved, or the App can't see it) stays a provider_error, as do 404s from
    * writes, whose objects the agent has just read.
    */
@@ -2072,14 +2096,13 @@ function makeGitHub(
     executeOperation(input, options).pipe(
       Effect.catchTag("OperationError", (error) => {
         const missing = missingObject(input.operation);
-        const status = notFoundStatus(error.details);
 
-        // notPublic carries the repository: that 404 is the repository's own.
+        // Only the object's own read: a 404 from a later request (a PR's check runs) or from
+        // minting a token says nothing about whether the object exists.
         if (
           missing === undefined ||
           !("repository" in input.operation) ||
-          Option.isNone(status) ||
-          status.value.repository !== undefined
+          Option.isNone(objectNotFound(error.details))
         )
           return Effect.fail(error);
         const repository = input.operation.repository;
@@ -2105,7 +2128,7 @@ function makeGitHub(
       const ref = encodeURIComponent(op.ref);
       const range = { offset: op.offset, limit: op.limit };
 
-      const file = yield* readApi(
+      const file = yield* readObject(
         op.repository,
         `/repos/${op.repository}/contents/${encoded}?ref=${ref}`,
       ).pipe(
@@ -2127,7 +2150,7 @@ function makeGitHub(
               // The directory listing names the file's blob without inlining its content.
               const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
 
-              const listing = yield* readApi(
+              const listing = yield* readObject(
                 op.repository,
                 `/repos/${op.repository}/contents/${parent}?ref=${ref}`,
               ).pipe(Effect.flatMap(decode(BlobListing)));
@@ -2138,7 +2161,7 @@ function makeGitHub(
                 return yield* new OperationError({
                   operation: "github.file",
                   message: `${op.path} is not a file at ${op.ref}`,
-                  details: { status: 404 },
+                  details: { status: 404, object: true },
                 });
 
               return { path: entry.path, sha: entry.sha };
@@ -2175,7 +2198,7 @@ function makeGitHub(
       // repository exceeds the 1 MiB provider response limit.
       const directory = (op.path ?? "").split("/").map(encodeURIComponent).join("/");
 
-      const listing = yield* readApi(
+      const listing = yield* readObject(
         op.repository,
         `/repos/${op.repository}/contents/${directory}?ref=${encodeURIComponent(op.ref)}`,
       ).pipe(
@@ -2213,9 +2236,10 @@ function makeGitHub(
     }
 
     if (op.action === "read_pull_request") {
-      const pull = yield* readApi(op.repository, `/repos/${op.repository}/pulls/${op.number}`).pipe(
-        Effect.flatMap(decode(PullDetails)),
-      );
+      const pull = yield* readObject(
+        op.repository,
+        `/repos/${op.repository}/pulls/${op.number}`,
+      ).pipe(Effect.flatMap(decode(PullDetails)));
 
       return {
         ok: true,
@@ -2247,7 +2271,7 @@ function makeGitHub(
     if (op.action === "list_pull_request_files") {
       const page = op.page ?? 1;
 
-      const files = yield* readApi(
+      const files = yield* readObject(
         op.repository,
         `/repos/${op.repository}/pulls/${op.number}/files?per_page=${FILES_PER_PAGE}&page=${page}`,
       ).pipe(Effect.flatMap(decode(Schema.Array(PullFile))));
@@ -2315,7 +2339,7 @@ function makeGitHub(
     if (op.action === "read_pull_request_checks") {
       const root = `/repos/${op.repository}`;
 
-      const pull = yield* readApi(op.repository, `${root}/pulls/${op.number}`).pipe(
+      const pull = yield* readObject(op.repository, `${root}/pulls/${op.number}`).pipe(
         Effect.flatMap(decode(PullDetails)),
       );
 
@@ -2343,7 +2367,7 @@ function makeGitHub(
     }
 
     if (op.action === "list_workflow_jobs") {
-      const listing = yield* readApi(
+      const listing = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/runs/${op.run_id}/jobs?filter=latest&per_page=100`,
       ).pipe(Effect.flatMap(decode(ActionsJobs)));
@@ -2376,7 +2400,7 @@ function makeGitHub(
     if (op.action === "read_job_log") {
       // Reading the job first confirms the repository is readable (public, or an allowed owner)
       // and says whether a log can exist yet.
-      const job = yield* readApi(
+      const job = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
       ).pipe(Effect.flatMap(decode(ActionsJob)));

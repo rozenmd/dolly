@@ -1108,9 +1108,9 @@ it("mints repository-scoped tokens with a valid App signature and reads UTF-8 fi
   expect(await (await execute({ ...operation, repository: "other/project" })).text()).toContain(
     "HTTP 404",
   );
-  // The repository check behind a 404 adds its own reads; the repository itself is missing, so
-  // the reply stays a provider error rather than a not_found answer.
-  expect(fetch).toHaveBeenCalledTimes(11);
+  // The last 404 is the App installation's, not the file's: a provider error, never not_found,
+  // and no repository check is spent on it.
+  expect(fetch).toHaveBeenCalledTimes(9);
 });
 
 it("creates only feature branches, preserves optimistic file writes, and opens but never merges PRs", async () => {
@@ -2080,11 +2080,21 @@ const pullDetails = {
 };
 
 it("reads public pull requests, files, comment threads and checks anonymously", async () => {
+  let checksGone = false;
+
   const fetch = mockFetch(async (url, init) => {
     expect(new Headers(init?.headers).has("Authorization")).toBe(false);
     const { pathname, searchParams } = new URL(String(url));
 
     if (pathname === "/repos/example/project/pulls/49") return Response.json(pullDetails);
+
+    if (pathname === "/repos/example/project") return Response.json({ private: false });
+
+    if (
+      pathname === "/repos/example/project/pulls/50" ||
+      (checksGone && pathname.endsWith(`/commits/${head}/check-runs`))
+    )
+      return Response.json({ message: "Not Found" }, { status: 404 });
 
     if (pathname.endsWith("/pulls/49/files"))
       return Response.json(
@@ -2209,6 +2219,17 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
     },
   });
   expect(fetch).toHaveBeenCalledTimes(8);
+
+  // A pull request the readable repository doesn't have is an answer (guidance.ts)…
+  expect(
+    await (await execute({ action: "read_pull_request_checks", repository, number: 50 })).json(),
+  ).toEqual({ ok: false, code: "not_found", message: "example/project has no pull request #50" });
+
+  // …but a 404 from a later request of an existing pull request is not.
+  checksGone = true;
+  expect(
+    await (await execute({ action: "read_pull_request_checks", repository, number })).json(),
+  ).toMatchObject({ ok: false, code: "provider_error", message: expect.stringContaining("404") });
 });
 
 const minute = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();

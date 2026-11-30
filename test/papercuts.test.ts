@@ -1662,9 +1662,9 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         ok: false,
         code: "job_in_progress",
         message:
-          "Job 142053457548 (Test shard 2) is in_progress; GitHub serves its log once the job completes. Use wait_for, then read it again.",
+          "Job 900000000001 (unit tests) is in_progress; GitHub serves its log once the job completes. Use wait_for, then read it again.",
       },
-      github("read_job_log", "OnlineOrNot/onlineornot-next"),
+      github("read_job_log", "example-org/secret-app"),
     ],
     [
       {
@@ -1673,7 +1673,7 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         message:
           "The pull request head is now 6b378f460fd6f83bd6421596916282c206d17d43, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
       },
-      github("create_review", "onlineornot/onlineornot-next"),
+      github("create_review", "example-org/secret-app"),
     ],
     [
       {
@@ -1687,7 +1687,7 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         ok: false,
         code: "dev_server_exited",
         message:
-          "Dev server exited before it answered on port 5199; fix the command and start again. Last log lines:\nbash: line 1: ./node_modules/.bin/vite: No such file or directory",
+          "Dev server exited before it answered on port 5173; fix the command and start again. Last log lines:\nbash: line 1: ./node_modules/.bin/vite: No such file or directory",
       },
     ],
     [
@@ -1695,7 +1695,7 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         ok: false,
         code: "selector_missing",
         message:
-          "The page at http://preview-9ca456e2-bd91-4a30-8224-f8a04aa7c28a.test/photos loaded, but waitFor selector \"a[href^='/photos/']\" did not appear within 15 seconds; check the selector, or the path if the page redirected or shows an error.",
+          'The page at http://preview-00000000-0000-4000-8000-000000000000.test/items loaded, but waitFor selector "#item-list" did not appear within 15 seconds; check the selector, or the path if the page redirected or shows an error.',
       },
     ],
   ] as const)
@@ -1730,8 +1730,8 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
   for (const [command, value] of [
     // The last command is rg or grep answering "no"; the `|` inside its quotes is not a pipe.
     [
-      "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'X-Image-Width|X-Image-Height|process-photo|generate-thumbnail|exifData\\.orientation|aspect_ratio' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
-      { stdout: "./AGENTS.md\n./thumbnail-worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
+      "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'Widget|Gadget|render-item|exportItems|itemData\\.size' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
+      { stdout: "./AGENTS.md\n./worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
     ],
     [
       "sed -n '1338,1428p' src/sandbox.ts; nl -ba test/container/dev-engines.test.ts | sed -n '17,53p'; rg -n 'enableInternet: false|without.*network|outside.*network' test/container",
@@ -1743,17 +1743,17 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
     ],
     // A heredoc's body is not commands: the status is the grep after it.
     [
-      "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'orient' web/app/routes/api.upload.photo.ts",
+      "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'items' src/routes/items.ts",
       { stdout: " 3 files changed, 38 insertions(+), 27 deletions(-)", exitCode: 1 },
     ],
     // Its stderr sent to /dev/null: a probe the agent expected might fail.
     [
-      "cat AGENTS.md | head -80; echo ----; cd workers/ci-runners; cat wrangler.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
-      { stdout: '  "triggers": { "crons": ["* * * * *"] },\n}', exitCode: 1 },
+      "cat AGENTS.md | head -80; echo ----; cd services/api; cat config.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
+      { stdout: '  "name": "api",\n}', exitCode: 1 },
     ],
     [
-      'grep -rn "schema.sql" packages/pglite-test/package.json package.json 2>/dev/null; ls packages/pglite-test packages/pglite-test/scripts 2>/dev/null',
-      { stdout: "packages/pglite-test:\nAGENTS.md\npackage.json", exitCode: 2 },
+      'grep -rn "schema.sql" packages/db/package.json package.json 2>/dev/null; ls packages/db packages/db/scripts 2>/dev/null',
+      { stdout: "packages/db:\nAGENTS.md\npackage.json", exitCode: 2 },
     ],
     [
       "git ls-files | grep -iE 'docker|compose' ; ls -la; cat AGENTS.md CLAUDE.md 2>/dev/null | head -50; ls .claude .agents 2>/dev/null",
@@ -1777,38 +1777,39 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       },
     ],
     [
-      "cat AGENTS.md web/AGENTS.md; rg -n 'thumbnail-worker' web/wrangler* thumbnail-worker/wrangler*",
+      "cat AGENTS.md web/AGENTS.md; rg -n 'worker' web/config* worker/config*",
       {
         stderr:
-          "rg: web/wrangler*: No such file or directory (os error 2)\nrg: thumbnail-worker/wrangler*: No such file or directory (os error 2)",
+          "rg: web/config*: No such file or directory (os error 2)\nrg: worker/config*: No such file or directory (os error 2)",
         exitCode: 2,
       },
     ],
     [
-      'cd web && f=$(find node_modules/@tanstack/virtual-core/dist/esm -name index.js | head -1); grep -n "estimateSize" $f | head -20; grep -n \'"version"\' node_modules/@tanstack/virtual-core/package.json',
+      'cd web && f=$(find node_modules/left-pad/dist/esm -name index.js | head -1); grep -n "leftPad" $f | head -20; grep -n \'"version"\' node_modules/left-pad/package.json',
       {
         stderr:
-          "find: ‘node_modules/@tanstack/virtual-core/dist/esm’: No such file or directory\ngrep: node_modules/@tanstack/virtual-core/package.json: No such file or directory",
+          "find: ‘node_modules/left-pad/dist/esm’: No such file or directory\ngrep: node_modules/left-pad/package.json: No such file or directory",
         exitCode: 2,
       },
     ],
     [
-      "cd /tmp; npm config get registry; ls /usr/lib/x86_64-linux-gnu/libjpeg*",
+      "cd /tmp; npm config get registry; ls /usr/lib/x86_64-linux-gnu/libexample*",
       {
         stdout: "https://registry.npmjs.org/",
-        stderr: "ls: cannot access '/usr/lib/x86_64-linux-gnu/libjpeg*': No such file or directory",
+        stderr:
+          "ls: cannot access '/usr/lib/x86_64-linux-gnu/libexample*': No such file or directory",
         exitCode: 2,
       },
     ],
     [
-      "cp /tmp/fixed-grid.tsx web/app/components/photo-grid.tsx && sleep 2",
-      { stderr: "cp: cannot stat '/tmp/fixed-grid.tsx': No such file or directory", exitCode: 1 },
+      "cp /tmp/fixed-list.tsx src/components/list.tsx && sleep 2",
+      { stderr: "cp: cannot stat '/tmp/fixed-list.tsx': No such file or directory", exitCode: 1 },
     ],
     [
       "head -5 go.mod; grep -n toolchain go.mod; ls .terraform-version 2>&1",
       {
         stdout:
-          "module github.com/onlineornot/terraform-provider-onlineornot\n\ngo 1.25.5\nls: cannot access '.terraform-version': No such file or directory",
+          "module github.com/example-org/terraform-provider-example\n\ngo 1.25.5\nls: cannot access '.terraform-version': No such file or directory",
         exitCode: 2,
       },
     ],
@@ -1818,7 +1819,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
   // Real failures still log: the environment, not the agent's typing.
   for (const [command, value, signature] of [
     [
-      "cat AGENTS.md thumbnail-worker/AGENTS.md; cat package.json; npx --yes pnpm@latest install",
+      "cat AGENTS.md worker/AGENTS.md; cat package.json; npx --yes pnpm@latest install",
       {
         stderr:
           "npm error code EBADDEVENGINES\nnpm error EBADDEVENGINES The developer of this package has specified the following through devEngines",
@@ -1847,7 +1848,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       "tool:shell|1|modulenotfounderror: no module named 'yaml'",
     ],
     [
-      "nl -ba web/app/components/photo-grid.tsx | sed -n '65,115p'; git cat-file -p HEAD:web/app/x.tsx",
+      "nl -ba src/components/list.tsx | sed -n '65,115p'; git cat-file -p HEAD:src/x.tsx",
       { stderr: "fatal: git cat-file: could not get object info", exitCode: 128 },
       "tool:shell|128|fatal: git cat-file: could not get object info",
     ],
@@ -1860,6 +1861,29 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
         exitCode: 1,
       },
       "tool:shell|1|bash: line <n>: cd: <path>: no such file or directory",
+    ],
+    // A thrown error on stdout outranks a missing path on stderr from an earlier command.
+    [
+      `cat missing.txt; node -e 'throw new Error("build failed")' 2>&1`,
+      {
+        stdout:
+          '[eval]:1\nthrow new Error("build failed")\n^\n\nError: build failed\n    at [eval]:1:7',
+        stderr: "cat: missing.txt: No such file or directory",
+        exitCode: 1,
+      },
+      "tool:shell|1|cat: missing.txt: no such file or directory",
+    ],
+    // Without pipefail a pipeline's status is its last command's, which names the group, unless
+    // that is an output filter like tail.
+    [
+      `printf '%s\n' data | node -e 'console.log("checks failed"); process.exitCode = 1'`,
+      { stdout: "checks failed", exitCode: 1 },
+      "tool:shell|1|node",
+    ],
+    [
+      "cd web && pnpm test 2>&1 | tail -30",
+      { stdout: "Tests 1 failed", exitCode: 1 },
+      "tool:shell|1|pnpm",
     ],
     // Mixed with a missing path, another error still logs.
     [
