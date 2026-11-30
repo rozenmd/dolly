@@ -342,9 +342,11 @@ export function reviewPrompt(
     ? `\n\nYou last reviewed \`${last}\`. Run \`git fetch origin ${lastReview!.sha} && git diff --find-renames ${lastReview!.sha} HEAD\` in the checkout to see exactly what changed since then. Check that this delta fixes what it set out to fix and breaks nothing, then confirm the full diff still holds together as a whole. Don't treat the delta as fresh territory to audit for new edge cases. If that commit is unknown to git (force-push rewrote it), fall back to reviewing the full diff.`
     : "";
 
+  const base = pull?.baseRef ?? "<base>";
+
   const diffSection = `## The diff
 
-Read the PR with github read_pull_request and the complete diff with github list_pull_request_files. Your sandbox checkout of ${review.repository} is pinned to the PR's HEAD, ${review.sha}, with the full commit history and origin/<default branch> (file contents download on demand), so \`git diff $(git merge-base HEAD origin/HEAD) HEAD\` shows the PR's changes; fetch any other commit you need with \`git fetch origin <sha>\`, never with --depth, which would make the checkout shallow. Use it for surrounding context.${deltaHint}
+Read the PR with github read_pull_request and the complete diff with github list_pull_request_files. Your sandbox checkout of ${review.repository} is pinned to the PR's HEAD, ${review.sha}, normally with the full commit history (file contents download on demand), so \`git fetch origin ${base} && git diff origin/${base}...HEAD\` shows the PR's changes against its base branch${pull ? "" : " (the base branch from read_pull_request)"}. If \`git rev-parse --is-shallow-repository\` prints true, its history was too large to fetch at checkout and there is no local merge base: take the PR's changes from list_pull_request_files instead. Fetch any other commit you need with \`git fetch origin <sha>\`, never with --depth, which would make a full checkout shallow. Use it for surrounding context.${deltaHint}
 
 Skip files that are noise rather than authored code: vendored dependencies, minified or bundled assets (\`.min.js\`, \`.min.css\`, \`.bundle.js\`), source maps (\`.map\`) and files marked generated (\`@generated\`, "Code generated ... DO NOT EDIT"). Review one anyway when an authored change in this PR depends on it, or when it was edited by hand, as with a vendored file the repository adapted locally. Always review database migrations, even when a tool marked them generated.
 

@@ -42,7 +42,7 @@ export const AUTOMATION_RECIPES: readonly AutomationRecipe[] = [
     schedule: "0 14 * * 5",
     readOnly: true,
     mcpServers: [],
-    prompt: `Draft a user-facing changelog for this week from the repository's history. Your checkout has the full commit history, so read \`git log --since="7 days ago" origin/HEAD\` (the default branch as of checkout). If you still can't see a week of history, say so rather than drafting from part of it.
+    prompt: `Draft a user-facing changelog for this week from the repository's history. Read \`git log --since="7 days ago" origin/HEAD\` (the default branch as of checkout). Your checkout normally has the full commit history, but if \`git rev-parse --is-shallow-repository\` prints true it holds only the latest commit: first fetch the week with \`git fetch --shallow-since="8 days ago" origin <default branch>\` and read \`git log --since="7 days ago" FETCH_HEAD\` instead. If you still can't see a week of history, say so rather than drafting from part of it.
 
 Merged pull requests show up as merge or squash commits, usually ending in their number, like "(#123)". Leave out internal-only changes (refactors, CI, tooling) unless users would notice them, such as performance or reliability.
 
