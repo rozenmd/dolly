@@ -4,6 +4,11 @@ import type { Env } from "./env";
 import { GuidanceError } from "./guidance";
 import { MAX_PREVIEW_WAIT_MS, type PreviewAction, type PreviewRequest } from "./preview";
 import * as Schema from "effect/Schema";
+import {
+  MAX_PREVIEW_SOCKET_ERRORS,
+  PREVIEW_SOCKET_ERROR_BINDING,
+  previewSocketShim,
+} from "./preview-socket";
 
 const CdpReply = Schema.Struct({
   id: Schema.optional(Schema.Number),
@@ -50,6 +55,11 @@ export type CdpParams = {
   text?: string;
   unmodifiedText?: string;
   windowsVirtualKeyCode?: number;
+  name?: string;
+  source?: string;
+  autoAttach?: boolean;
+  waitForDebuggerOnStart?: boolean;
+  flatten?: boolean;
 };
 
 type CdpSocket = EventTarget & { send(data: string): void };
@@ -106,7 +116,8 @@ export class PreviewCdp {
     }
   }
 
-  send(method: string, params: CdpParams = {}) {
+  /** Send a command; with sessionId, to a target attached through Target.setAutoAttach. */
+  send(method: string, params: CdpParams = {}, sessionId?: string) {
     return new Promise<NonNullable<typeof CdpReply.Type.result>>((resolve, reject) => {
       const id = ++this.nextId;
 
@@ -142,7 +153,7 @@ export class PreviewCdp {
       this.socket.addEventListener("error", closed);
 
       try {
-        this.socket.send(JSON.stringify({ id, method, params }));
+        this.socket.send(JSON.stringify({ id, method, params, sessionId }));
       } catch (error) {
         cleanup();
         reject(error);
@@ -484,21 +495,111 @@ export async function runActions(cdp: PreviewCdp, actions: readonly PreviewActio
 
 type ScreenshotRequest = Extract<typeof PreviewRequest.Type, { action: "screenshot" }>;
 
+const CdpEvent = Schema.Struct({
+  method: Schema.String,
+  params: Schema.optional(
+    Schema.Struct({
+      name: Schema.optional(Schema.String),
+      payload: Schema.optional(Schema.String),
+      sessionId: Schema.optional(Schema.String),
+      targetInfo: Schema.optional(Schema.Struct({ type: Schema.String })),
+    }),
+  ),
+});
+
+/** Where the page's WebSocket shim asks for tickets, and the ingress host its sockets reach. */
+export type PreviewSockets = { path: string; hostname?: string };
+
+const AUTO_ATTACH: CdpParams = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+
+/**
+ * Route the page's WebSockets to its dev server (preview-socket.ts): install the shim before any
+ * page script, and in each dedicated worker before it runs, and collect what it could not route.
+ * Returns the errors seen so far and a function that stops listening.
+ */
+export async function routeSockets(
+  cdp: PreviewCdp,
+  socket: EventTarget,
+  hostname: string,
+  path: string,
+) {
+  const shim = previewSocketShim(hostname, `http://${hostname}${path}`);
+  const errors: string[] = [];
+
+  const install = async (sessionId?: string) => {
+    await cdp.send("Runtime.addBinding", { name: PREVIEW_SOCKET_ERROR_BINDING }, sessionId);
+    await cdp.send("Target.setAutoAttach", AUTO_ATTACH, sessionId);
+  };
+
+  const listener = (event: Event) => {
+    if (!(event instanceof MessageEvent) || typeof event.data !== "string") return;
+    let message: typeof CdpEvent.Type;
+
+    try {
+      message = Schema.decodeUnknownSync(CdpEvent)(JSON.parse(event.data));
+    } catch {
+      return;
+    }
+
+    const params = message.params;
+
+    if (message.method === "Runtime.bindingCalled") {
+      if (params?.name === PREVIEW_SOCKET_ERROR_BINDING && params.payload !== undefined)
+        if (errors.length < MAX_PREVIEW_SOCKET_ERRORS && !errors.includes(params.payload))
+          errors.push(params.payload);
+
+      return;
+    }
+
+    if (message.method !== "Target.attachedToTarget" || !params?.sessionId) return;
+    const child = params.sessionId;
+
+    // A worker paused before its first statement: wrap its WebSocket, then let it run. Other
+    // targets (such as out-of-process frames) only need resuming.
+    void (async () => {
+      try {
+        if (params.targetInfo?.type === "worker") {
+          await install(child);
+          await cdp.send("Runtime.evaluate", { expression: shim }, child);
+        }
+      } finally {
+        await cdp.send("Runtime.runIfWaitingForDebugger", {}, child);
+      }
+    })().catch(() => {
+      // The target went away; nothing to resume.
+    });
+  };
+
+  socket.addEventListener("message", listener);
+  await install();
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: shim });
+
+  return { errors, stop: () => socket.removeEventListener("message", listener) };
+}
+
 export async function capturePreview(
   env: Pick<Env, "BROWSER" | "SCREENSHOTS">,
   outbound: Fetcher,
   hostname: string,
   input: ScreenshotRequest,
   networkHosts: string[] = [],
+  sockets?: PreviewSockets,
 ) {
-  // Guardrails do not cover outboundByHost: PreviewOutbound separately pins its route.
+  // Guardrails do not cover outboundByHost: PreviewOutbound separately pins its route. They do
+  // cover WebSockets, so the ingress host that carries the page's own must be allowed.
+  const allowedDomains = [...networkHosts];
+
+  if (sockets?.hostname && !allowedDomains.includes(sockets.hostname))
+    allowedDomains.push(sockets.hostname);
+
   const session = await env.BROWSER.acquire({
     keepAlive: 60_000,
     outboundByHost: { [hostname]: outbound },
-    guardrails: { allowedDomains: networkHosts },
+    guardrails: { allowedDomains },
   });
 
   let socket: WebSocket | undefined;
+  let routed: Awaited<ReturnType<typeof routeSockets>> | undefined;
 
   try {
     const target = await env.BROWSER.devtools.newTarget(session.sessionId, "about:blank");
@@ -513,6 +614,8 @@ export async function capturePreview(
     socket.accept();
     const cdp = new PreviewCdp(socket);
     await cdp.send("Page.enable");
+
+    if (sockets) routed = await routeSockets(cdp, socket, hostname, sockets.path);
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: input.width ?? 1280,
       height: input.height ?? 800,
@@ -520,14 +623,21 @@ export async function capturePreview(
       mobile: false,
     });
     const url = `http://${hostname}${input.path ?? "/"}`;
-    await cdp.navigate(url);
 
-    await waitForPage(cdp, url, input.waitFor);
+    try {
+      await cdp.navigate(url);
+      await waitForPage(cdp, url, input.waitFor);
 
-    if (input.actions?.length) {
-      await runActions(cdp, input.actions);
-      // An action may have navigated: capture a loaded, painted document.
-      await waitForPage(cdp, url);
+      if (input.actions?.length) {
+        await runActions(cdp, input.actions);
+        // An action may have navigated: capture a loaded, painted document.
+        await waitForPage(cdp, url);
+      }
+    } catch (error) {
+      // A page waiting on data from a WebSocket that never connected should say so.
+      if (routed?.errors.length && error instanceof Error)
+        error.message += ` The page's WebSockets also failed: ${routed.errors.join("; ")}`;
+      throw error;
     }
 
     const screenshot = await cdp.send("Page.captureScreenshot", {
@@ -558,12 +668,15 @@ export async function capturePreview(
             scale: input.scale ?? 1,
             actions: input.actions?.length ?? 0,
             image: images[0].data,
+            ...(routed?.errors.length && { webSocketErrors: [...routed.errors] }),
           }),
         },
         ...images,
       ],
     };
   } finally {
+    routed?.stop();
+
     try {
       socket?.close();
     } finally {

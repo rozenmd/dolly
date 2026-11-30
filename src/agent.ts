@@ -262,6 +262,7 @@ import { SessionsFeed } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
+import { previewSocketOrigin } from "./preview-socket";
 import { workspaceCheckpoint } from "./workspace-checkpoint";
 import {
   selfQuery,
@@ -1166,7 +1167,7 @@ export class Agent extends DurableObject<Env> {
       {
         name: "preview",
         description:
-          "Private, opt-in dev-server previews in the active repository's sandbox. Use when the user asks for a preview, screenshot, or browser verification, or to capture a visible UI change for its PR. start requires command (run with bash) and port (1024–65535); run workspace wait_for_dependencies first, bind the server to 0.0.0.0 on that same port and keep it in the foreground. start waits up to 30 seconds: ready true means the server answered; a slow server is left running with ready false and state starting (not an error), so call status until ready is true, or screenshot, which waits up to 60 more seconds for it. Don't start again while one is running: stop it first. A preview expires 15 minutes after start and ends when the sandbox restarts; screenshot and status then say which happened, so start it again. screenshot captures a relative path (default /), optional width/height in CSS pixels (200–2560), scale (device pixel ratio 1–3, default 1; 2 for retina) and waitFor CSS selector, using Cloudflare Browser Run; no public URL exists. The page's own WebSockets reach the dev server. The dev server sees Host localhost, and the page's own Origin and Referer as http://localhost, so same-origin checks pass. Cookies round-trip within one screenshot (each uses a fresh browser, so sign in with path or actions in that same call): Set-Cookie loses Secure, Domain and Partitioned, SameSite=None becomes Lax, and __Host-/__Secure- cookies are stored under other names and renamed back on requests, so page scripts reading document.cookie see the stored names. Optional actions (at most 10) run in order after waitFor and before capture: {click: selector}, {type: {selector, text}} (appends to a focused input, textarea or contenteditable), {press: key} (Enter, Escape, Tab, Backspace, Delete, Space, arrows, Home, End, PageUp, PageDown or one character), {waitFor: selector} (up to 15 s) and {wait: ms} (up to 5000); click and type wait up to 5 s for a visible, uncovered element, for example [{click: \"button[aria-label='Open menu']\"}, {waitFor: \"[role=menu]\"}]. A failed action names its number and why (no match, hidden, covered by another element, not editable) and takes no screenshot. Its errors say whether the page never loaded or loaded without the selector, with the final URL, title and the start of the page text; give waitFor only for an element the page really renders. External browser requests are limited to the workspace's configured network hosts. status returns ready, state, why no preview is running, and bounded server logs; stop revokes access and stops only the dev server, preserving workspace files. Never start a server via shell backgrounding for this workflow.",
+          "Private, opt-in dev-server previews in the active repository's sandbox. Use when the user asks for a preview, screenshot, or browser verification, or to capture a visible UI change for its PR. start requires command (run with bash) and port (1024–65535); run workspace wait_for_dependencies first, bind the server to 0.0.0.0 on that same port and keep it in the foreground. start waits up to 30 seconds: ready true means the server answered; a slow server is left running with ready false and state starting (not an error), so call status until ready is true, or screenshot, which waits up to 60 more seconds for it. Don't start again while one is running: stop it first. A preview expires 15 minutes after start and ends when the sandbox restarts; screenshot and status then say which happened, so start it again. screenshot captures a relative path (default /), optional width/height in CSS pixels (200–2560), scale (device pixel ratio 1–3, default 1; 2 for retina) and waitFor CSS selector, using Cloudflare Browser Run; no public URL exists. The page's WebSockets to its own origin (ws://, no port) reach the dev server, text and binary with close codes, also from dedicated workers but not shared or service workers; they connect through the ingress Worker with a single-use ticket, so they need the ingress URL set in Settings > GitHub, and the result's webSocketErrors names any the preview could not route. The dev server sees Host localhost, and the page's own Origin and Referer as http://localhost, so same-origin checks pass, for WebSockets too. Cookies round-trip within one screenshot (each uses a fresh browser, so sign in with path or actions in that same call): Set-Cookie loses Secure, Domain and Partitioned, SameSite=None becomes Lax, and __Host-/__Secure- cookies are stored under other names and renamed back on requests, so page scripts reading document.cookie see the stored names. Optional actions (at most 10) run in order after waitFor and before capture: {click: selector}, {type: {selector, text}} (appends to a focused input, textarea or contenteditable), {press: key} (Enter, Escape, Tab, Backspace, Delete, Space, arrows, Home, End, PageUp, PageDown or one character), {waitFor: selector} (up to 15 s) and {wait: ms} (up to 5000); click and type wait up to 5 s for a visible, uncovered element, for example [{click: \"button[aria-label='Open menu']\"}, {waitFor: \"[role=menu]\"}]. A failed action names its number and why (no match, hidden, covered by another element, not editable) and takes no screenshot. Its errors say whether the page never loaded or loaded without the selector, with the final URL, title and the start of the page text; give waitFor only for an element the page really renders. External browser requests are limited to the workspace's configured network hosts. status returns ready, state, why no preview is running, and bounded server logs; stop revokes access and stops only the dev server, preserving workspace files. Never start a server via shell backgrounding for this workflow.",
         parameters: Schema.toJsonSchemaDocument(PreviewToolInput).schema,
         replay: "unsafe",
         executionMode: "sequential",
@@ -1193,19 +1194,27 @@ export class Agent extends DurableObject<Env> {
           if (parsed.action === "screenshot") {
             const { token } = await sandbox.previewCapability();
             const hostname = `preview-${crypto.randomUUID()}.test`;
+            // The page's WebSockets connect through the ingress Worker (preview-socket.ts).
+            const sockets = previewSocketOrigin(await this.ctx.storage.get("github:ingress"));
+            const socketPath = `/__dolly-preview/socket-${crypto.randomUUID()}`;
 
             // SAFETY: PreviewOutbound is declared in the production Worker's exports.
             const exports = this.ctx.exports as Cloudflare.Exports & {
               PreviewOutbound: LoopbackForExport<typeof PreviewOutbound>;
             };
 
+            const outbound = exports.PreviewOutbound({
+              props: { sandboxId, token, hostname, socketPath, socketOrigin: sockets?.origin },
+            });
+
             try {
               return await capturePreview(
                 this.env,
-                exports.PreviewOutbound({ props: { sandboxId, token, hostname } }),
+                outbound,
                 hostname,
                 parsed,
                 active?.config.networkHosts,
+                { path: socketPath, hostname: sockets?.hostname },
               );
             } catch (error) {
               // The agent's to fix, so a reply rather than a failure (guidance.ts).
