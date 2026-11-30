@@ -543,8 +543,12 @@ it("moves a shell command to the background at its timeout, lets other tools run
 
     if (!("background" in started)) throw new Error("Expected a background job");
     expect(await sandbox.shellJobStatus(started.background.id)).toMatchObject({ state: "running" });
-    // A recreated Durable Object still follows jobs in the container that outlived it.
-    await evictDurableObject(sandbox);
+    // A recreated Durable Object still follows jobs in the container that outlived it. Eviction
+    // waits on the job's process handle, so reset the in-memory state a fresh instance starts with.
+    await runInDurableObject(sandbox, (instance) => {
+      Object.assign(instance, { initialized: false, prepared: false });
+      instance["jobProcesses"].clear();
+    });
     expect(await sandbox.shellJobStatus(started.background.id)).toMatchObject({ state: "running" });
     expect(await sandbox.shellJobs()).toMatchObject({
       jobs: [
