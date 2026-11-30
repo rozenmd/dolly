@@ -116,6 +116,58 @@ it("hydrates only the newest images within the budget and names the older ones",
   ]);
 });
 
+it("always hydrates every attachment of the newest prompt, past the budget", async () => {
+  const image = (index: number) => ({
+    type: "image" as const,
+    mimeType: "image/png" as const,
+    data: btoa(String(index).repeat(300)),
+  });
+
+  const [older, first, second, shot] = await Promise.all(
+    [0, 1, 2, 3].map((index) => storeImages(env.SCREENSHOTS, [image(index)])),
+  );
+
+  // A fresh prompt with two attachments larger together than the budget: both reach the model.
+  const fresh = await resolveImages(
+    env.SCREENSHOTS,
+    [
+      {
+        role: "user",
+        content: [{ type: "text", text: "compare" }, ...first, ...second],
+        timestamp: 1,
+      },
+    ],
+    { bytes: 400, images: 1 },
+  );
+
+  expect(fresh[0].content).toEqual([{ type: "text", text: "compare" }, image(1), image(2)]);
+
+  // Later in the run a tool screenshot uses the budget first; the prompt still goes in whole, and
+  // only images older than it are left out.
+  const run = await resolveImages(
+    env.SCREENSHOTS,
+    [
+      { role: "user", content: older, timestamp: 1 },
+      { role: "user", content: [...first, ...second], timestamp: 2 },
+      {
+        role: "toolResult",
+        toolCallId: "call",
+        toolName: "preview",
+        content: shot,
+        isError: false,
+        timestamp: 3,
+      },
+    ],
+    { bytes: 400, images: 1 },
+  );
+
+  expect(run.map((message) => message.content)).toEqual([
+    [{ type: "text", text: omittedImage(older[0].data) }],
+    [image(1), image(2)],
+    [image(3)],
+  ]);
+});
+
 it("accepts the exact decoded size limit but rejects the next byte", () => {
   const image = { mimeType: "image/png", data: btoa("x".repeat(MAX_IMAGE_BYTES)) };
 

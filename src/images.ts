@@ -68,8 +68,11 @@ type Block = TextContent | ImageContent;
 
 /**
  * Request-only hydration: never write base64 back into Pi entries, submissions or task state.
- * Hydrates the newest images within `MAX_HYDRATED_IMAGE_BYTES` and `MAX_HYDRATED_IMAGES`, one at a
- * time; older ones become a text note naming their reference, which the history keeps.
+ * The newest user prompt's own attachments are always hydrated: prompt admission already bounds
+ * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`), and the model must see what the owner just sent. Other
+ * images are hydrated newest first within what is left of `MAX_HYDRATED_IMAGE_BYTES` and
+ * `MAX_HYDRATED_IMAGES`, one at a time; older ones become a text note naming their reference,
+ * which the history keeps.
  */
 export async function resolveImages(
   bucket: R2Bucket,
@@ -81,13 +84,13 @@ export async function resolveImages(
   // Once one image is left out, every older one is too, so a request never skips back in time.
   let full = false;
 
-  const hydrate = async (block: Block): Promise<Block> => {
+  const hydrate = async (block: Block, required: boolean): Promise<Block> => {
     if (block.type !== "image" || !block.data.startsWith("r2://")) return block;
 
     if (!Schema.is(ScreenshotReference)(block.data))
       throw new Error("Invalid screenshot reference");
 
-    if (full || images <= 0) {
+    if (!required && (full || images <= 0)) {
       full = true;
 
       return { type: "text", text: omittedImage(block.data) };
@@ -99,7 +102,7 @@ export async function resolveImages(
 
     if (!head) throw new Error("Screenshot is missing from R2");
 
-    if (head.size > bytes) {
+    if (!required && head.size > bytes) {
       full = true;
 
       return { type: "text", text: omittedImage(block.data) };
@@ -116,6 +119,7 @@ export async function resolveImages(
   };
 
   const resolved = [...messages];
+  const prompt = resolved.findLastIndex((message) => message.role === "user");
 
   for (let index = resolved.length - 1; index >= 0; index -= 1) {
     const message = resolved[index];
@@ -129,7 +133,7 @@ export async function resolveImages(
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block]));
+      content.unshift(await hydrate(message.content[block], index === prompt));
 
     // Per role, so each keeps its own message type without an assertion.
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
