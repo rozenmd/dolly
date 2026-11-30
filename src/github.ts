@@ -46,6 +46,7 @@ import {
 import type { Env } from "./env";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReviewContext } from "./review-prompt";
+import { guidance } from "./guidance";
 
 import {
   GITHUB_APP_GRANT_PERMISSIONS,
@@ -2028,7 +2029,72 @@ function makeGitHub(
     return done(false);
   });
 
-  const execute = Effect.fn("GitHub.execute")(function* (
+  /**
+   * What a read that GitHub answered 404 was looking for, when that is one object in a repository
+   * (its file, pull request, run or job), so an absent object can be told from an unreadable
+   * repository. Undefined for the actions whose 404 says nothing about one object.
+   */
+  const missingObject = (op: typeof GitHubRequest.Type.operation) => {
+    switch (op.action) {
+      case "read_file":
+        return `${op.repository} has no file ${op.path} at ${op.ref} (the path or the ref does not exist)`;
+      case "list_files":
+        return `${op.repository} has no directory ${op.path ?? "/"} at ${op.ref} (the path or the ref does not exist)`;
+      case "read_pull_request":
+      case "list_pull_request_files":
+      case "list_pull_request_comments":
+      case "read_pull_request_checks":
+        return `${op.repository} has no pull request #${op.number}`;
+      case "list_workflow_jobs":
+        return `${op.repository} has no workflow run ${op.run_id}`;
+      case "read_job_log":
+        return `${op.repository} has no Actions job ${op.job_id}`;
+      default:
+        return undefined;
+    }
+  };
+
+  const notFoundStatus = Schema.decodeUnknownOption(
+    Schema.Struct({ status: Schema.Literal(404), repository: Schema.optional(Schema.Unknown) }),
+  );
+
+  /**
+   * The boundary between an answer and a misconfiguration: a read's 404 is `not_found` guidance
+   * (guidance.ts, never a papercut) only when the repository itself is readable, which costs one
+   * more request on that path. A 404 for the repository (it doesn't exist, it's private to an
+   * owner who isn't approved, or the App can't see it) stays a provider_error, as do 404s from
+   * writes, whose objects the agent has just read.
+   */
+  const execute = (
+    input: typeof GitHubRequest.Type,
+    options: { ownThreadsOnly?: boolean; head?: string } = {},
+  ) =>
+    executeOperation(input, options).pipe(
+      Effect.catchTag("OperationError", (error) => {
+        const missing = missingObject(input.operation);
+        const status = notFoundStatus(error.details);
+
+        // notPublic carries the repository: that 404 is the repository's own.
+        if (
+          missing === undefined ||
+          !("repository" in input.operation) ||
+          Option.isNone(status) ||
+          status.value.repository !== undefined
+        )
+          return Effect.fail(error);
+        const repository = input.operation.repository;
+
+        return readApi(repository, `/repos/${repository}`).pipe(
+          Effect.matchEffect({
+            onFailure: () => Effect.fail(error),
+            onSuccess: () => Effect.succeed(guidance("not_found", missing)),
+          }),
+        );
+      }),
+      Effect.withSpan("GitHub.execute"),
+    );
+
+  const executeOperation = Effect.fn("GitHub.executeOperation")(function* (
     input: typeof GitHubRequest.Type,
     options: { ownThreadsOnly?: boolean; head?: string } = {},
   ): Effect.fn.Return<typeof GitHubReply.Type, OperationError> {
@@ -2072,7 +2138,7 @@ function makeGitHub(
                 return yield* new OperationError({
                   operation: "github.file",
                   message: `${op.path} is not a file at ${op.ref}`,
-                  details: null,
+                  details: { status: 404 },
                 });
 
               return { path: entry.path, sha: entry.sha };
@@ -2330,7 +2396,7 @@ function makeGitHub(
       if (job.status !== "completed")
         return {
           ok: false,
-          code: "job_log_unavailable",
+          code: "job_in_progress",
           message: `Job ${job.id} (${job.name}) is ${job.status}; GitHub serves its log once the job completes. Use wait_for, then read it again.`,
         };
 
@@ -2357,14 +2423,19 @@ function makeGitHub(
         ),
       );
 
+      if (!download.ok && (download.status === 410 || download.status === 404))
+        return {
+          ok: false,
+          code: "not_found",
+          message: `GitHub has no log for job ${job.id} (HTTP ${download.status}): it may have expired or been deleted.`,
+        };
+
       if (!download.ok)
         return {
           ok: false,
           code: "job_log_unavailable",
           message:
-            download.status === 410 || download.status === 404
-              ? `GitHub has no log for job ${job.id} (HTTP ${download.status}): it may have expired or been deleted.`
-              : download.status === 403 || download.status === 401
+            download.status === 403 || download.status === 401
                 ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
                 : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
         };

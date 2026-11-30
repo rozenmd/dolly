@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { MAX_IMAGE_BYTES, storeImages } from "./images";
 import type { Env } from "./env";
+import { GuidanceError } from "./guidance";
 import { MAX_PREVIEW_WAIT_MS, type PreviewAction, type PreviewRequest } from "./preview";
 import * as Schema from "effect/Schema";
 
@@ -248,7 +249,12 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
       throw new Error(`The page at ${url} loaded, but its readiness check returned no result`);
 
     if (state.ready) return;
-    throw new Error(readinessError(url, selector, state));
+    const message = readinessError(url, selector, state);
+
+    // A missing or invalid selector is the agent's to fix; a page that never loaded may not be.
+    throw state.invalidSelector || state.readyState === "complete"
+      ? new GuidanceError("selector_missing", message)
+      : new Error(message);
   }
 
   throw new Error(
