@@ -62,6 +62,7 @@ it("fails closed for invalid or missing R2 references", async () => {
 
 it("hydrates only the newest images within the budget and names the older ones", async () => {
   const sizes = [100, 300, 200, 400];
+
   const stored = await Promise.all(
     sizes.map((size, index) =>
       storeImages(env.SCREENSHOTS, [
@@ -69,6 +70,7 @@ it("hydrates only the newest images within the budget and names the older ones",
       ]),
     ),
   );
+
   const messages: Message[] = [
     { role: "user", content: [{ type: "text", text: "first" }, ...stored[0]], timestamp: 1 },
     {
@@ -81,11 +83,13 @@ it("hydrates only the newest images within the budget and names the older ones",
     },
     { role: "user", content: stored[3], timestamp: 3 },
   ];
+
   const before = structuredClone(messages);
 
   // 650 bytes fit the newest (400) and the next (200); the 300-byte one does not, so it and
   // everything older is left out even though the oldest (100) would still fit.
   const resolved = await resolveImages(env.SCREENSHOTS, messages, { bytes: 650, images: 20 });
+
   const image = (index: number) => ({
     type: "image",
     mimeType: "image/png",

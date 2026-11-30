@@ -89,6 +89,7 @@ export async function resolveImages(
 
     if (full || images <= 0) {
       full = true;
+
       return { type: "text", text: omittedImage(block.data) };
     }
 
@@ -100,6 +101,7 @@ export async function resolveImages(
 
     if (head.size > bytes) {
       full = true;
+
       return { type: "text", text: omittedImage(block.data) };
     }
 
@@ -129,7 +131,8 @@ export async function resolveImages(
     for (let block = message.content.length - 1; block >= 0; block -= 1)
       content.unshift(await hydrate(message.content[block]));
 
-    resolved[index] = { ...message, content } as Message;
+    // Per role, so each keeps its own message type without an assertion.
+    resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
   }
 
   return resolved;
