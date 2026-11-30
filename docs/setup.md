@@ -79,7 +79,7 @@ pnpm exec cf auth whoami
    pnpm run deploy
    ```
 
-3. Deploy the ingress Worker. It receives events from GitHub and Slack.
+3. Deploy the ingress Worker. It receives events from GitHub and Slack, and carries the WebSockets of pages that the `preview` tool screenshots. Deploy it again whenever you update Dolly, after the main Worker.
 
    ```sh
    pnpm --dir ingress run deploy

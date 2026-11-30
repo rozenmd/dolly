@@ -256,6 +256,9 @@ async function firstMessage(response: Response) {
   }
 }
 
+// Browser Run never sends a page's upgrade to PreviewOutbound (outboundByHost carries HTTP only),
+// so a real page's WebSockets take the ingress ticket route tested below; this covers the
+// Sandbox's own upgrade handling, which that route shares, and the brokered browser's host.
 it("carries a page's WebSocket upgrades, same-origin headers and cookies to the dev server with the preview's access checks", async () => {
   const name = crypto.randomUUID();
   const sandbox = env.SANDBOX.getByName(name);

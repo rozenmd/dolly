@@ -40,13 +40,14 @@ screenshot action `{press: "Escape"}`. Sign-in needs both `DEV_SIGNED_IN=true` a
 both). This mode keeps its storage in `.cloudflare/dev-signed-in`, apart from plain `dev:sandbox`'s
 `.cloudflare/state`, so a real local sign-in is never replaced; delete it to seed afresh.
 
-Until the preview forwards a matching `Origin`, this covers the signed-in shell, sidebar and
-session chrome only, not the transcript: the preview rewrites `Host` to `localhost` but forwards
-the page's `Origin` (`http://preview-….test`), so Dolly's same-origin WebSocket check refuses
-`/api/sessions/:id/events` and `/api/events`, and the page shows "Session connection lost".
-Over a direct connection the transcript streams (`test/dev-seed.test.ts`). Once the preview is
-fixed, verify the transcript with a screenshot whose `waitFor` names seeded message text, not
-just `.app-shell`.
+The preview's page WebSockets, such as the session view's `/api/sessions/:id/events` and
+`/api/events` and Vite's HMR socket, reach the dev server only from a deployed Dolly whose ingress
+Worker is deployed with the same version and whose ingress URL is set in Settings > GitHub.
+Browser Run's `outboundByHost` carries HTTP only, so the preview injects a WebSocket shim that
+connects through the ingress Worker with a single-use ticket (`src/preview-socket.ts`). With them,
+verify the transcript with a screenshot whose `waitFor` names seeded message text, not just
+`.app-shell`. Without them, the page shows "Session connection lost" and the screenshot result's
+`webSocketErrors` says why.
 
 If the dev server fails with `ReferenceError: module is not defined`, delete
 `node_modules/.vite`: an optimizer cache from a run that could not resolve React
