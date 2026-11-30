@@ -494,6 +494,85 @@ echo survived`,
   }
 });
 
+it("moves a shell command to the background at its timeout, lets other tools run and reports how it ended", async () => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+
+  const until = async (id: string, state: string) => {
+    for (let tries = 0; tries < 60; tries++) {
+      const status = await sandbox.shellJobStatus(id);
+
+      if (status.state === state) return status;
+      await scheduler.wait(500);
+    }
+
+    throw new Error(`${id} never reached ${state}`);
+  };
+
+  try {
+    // A command that finishes in time is an ordinary result, with no job left behind.
+    expect(await sandbox.shell("printf out; printf err >&2; exit 3")).toMatchObject({
+      exitCode: 3,
+      stdout: "out",
+      stderr: "err",
+    });
+
+    // One that doesn't moves to the background, its output so far in the result.
+    const moved = await sandbox.shell(
+      "echo early; touch go-wait; while [ -e go-wait ]; do sleep 0.2; done; echo late; exit 4",
+      {},
+      { timeout: 2 },
+    );
+
+    expect(moved).toMatchObject({ exitCode: null, stdout: "early\n" });
+
+    if (!("background" in moved)) throw new Error("Expected a background job");
+    expect(moved.background.movedAfterSeconds).toBe(2);
+
+    // The sandbox is free meanwhile: this command releases the one still running.
+    expect(await sandbox.run("rm go-wait && printf free")).toMatchObject({ stdout: "free" });
+    expect(await until(moved.background.id, "exited")).toMatchObject({
+      exitCode: 4,
+      stdout: "early\nlate\n",
+    });
+    expect(await sandbox.run(`cat ${moved.background.outputFiles.stdout}`)).toMatchObject({
+      stdout: "early\nlate\n",
+    });
+
+    // background: true returns at once; stop ends it and says so.
+    const started = await sandbox.shell("sleep 100", {}, { background: true });
+
+    if (!("background" in started)) throw new Error("Expected a background job");
+    expect(await sandbox.shellJobStatus(started.background.id)).toMatchObject({ state: "running" });
+    // A recreated Durable Object still follows jobs in the container that outlived it. Eviction
+    // waits on the job's process handle, so reset the in-memory state a fresh instance starts with.
+    await runInDurableObject(sandbox, (instance) => {
+      Object.assign(instance, { initialized: false, prepared: false });
+      instance["jobProcesses"].clear();
+    });
+    expect(await sandbox.shellJobStatus(started.background.id)).toMatchObject({ state: "running" });
+    expect(await sandbox.shellJobs()).toMatchObject({
+      jobs: [
+        { id: started.background.id, command: "sleep 100", state: "running" },
+        { id: moved.background.id, state: "exited", exitCode: 4 },
+      ],
+    });
+    expect(await sandbox.shellJobStop(started.background.id)).toMatchObject({
+      state: "exited",
+      stopped: true,
+    });
+    expect(await sandbox.shellJobStatus("job-missing")).toMatchObject({ state: "unknown" });
+
+    // A restart takes running jobs with it: they report as lost, not running forever.
+    const doomed = await sandbox.shell("sleep 100", {}, { background: true });
+
+    if (!("background" in doomed)) throw new Error("Expected a background job");
+    await sandbox.restart();
+    expect(await sandbox.shellJobStatus(doomed.background.id)).toMatchObject({ state: "lost" });
+  } finally {
+    await sandbox.restart();
+  }
+});
+
 it("writes and edits files through Sandbox Files with line diff stats and clear failures", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 

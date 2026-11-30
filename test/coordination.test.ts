@@ -771,6 +771,7 @@ it("keeps a read-only parent's children read-only, whatever mode they ask for, a
 
     expect(tools).toEqual([
       "shell",
+      "shell_jobs",
       "read_file",
       "github",
       "workspace",

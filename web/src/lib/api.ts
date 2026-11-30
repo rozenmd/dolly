@@ -176,7 +176,7 @@ export type Turn = {
     scheduled?: { id: string; at: number };
     /** A wait's wake-up (CI or another session's turn), written for the model: shown as a notice of its outcome. */
     ciWait?: {
-      kind: "ci" | "session_turn";
+      kind: "ci" | "session_turn" | "shell_job";
       outcome: CiWaitOutcome;
       headline: string;
       trigger: string;

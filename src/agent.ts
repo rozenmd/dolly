@@ -27,7 +27,7 @@ import {
   type Wake,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -100,12 +100,15 @@ import {
   submissionId as queuedId,
 } from "./queue";
 import { INTERRUPT_NOTE_BLOCK } from "./interrupt-message";
+import { runCancellable, serializeShellResult, SHELL_TIMEOUT_MAX_SECONDS } from "./shell-output";
 import {
-  runCancellable,
-  serializeShellResult,
-  SHELL_TIMEOUT_DEFAULT_SECONDS,
-  SHELL_TIMEOUT_MAX_SECONDS,
-} from "./shell-output";
+  SHELL_BACKGROUND_AFTER_SECONDS,
+  SHELL_BACKGROUND_INSTRUCTION,
+  SHELL_JOB_LIMIT,
+  SHELL_JOB_MAX_SECONDS,
+  SHELL_JOB_TOOL_NAMES,
+} from "./shell-job";
+import { followShellJob, shellJobWaitTask } from "./shell-job-wait";
 import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from "./github-inbox";
 import { admitSlack, slackDelivery, slackNotice } from "./slack-inbox";
 import { SlackHostService } from "./slack-host";
@@ -441,6 +444,10 @@ export class Agent extends DurableObject<Env> {
     () => this.harness,
     (conversationId) => this.startedFromWeb(conversationId),
   );
+  /** Follows background shell commands and tells their session when each ends. */
+  private readonly shellJobTask = shellJobWaitTask(
+    () => (sandboxId, jobId) => this.env.SANDBOX.getByName(sandboxId).shellJobStatus(jobId),
+  );
   /** CI waits read GitHub here in the Worker, never through the sandbox. */
   private readonly ciWaiter = new CiWaiter(
     () => this.harness,
@@ -577,7 +584,13 @@ export class Agent extends DurableObject<Env> {
         int({
           minimum: 1,
           maximum: SHELL_TIMEOUT_MAX_SECONDS,
-          description: `Seconds before the command is stopped (default ${SHELL_TIMEOUT_DEFAULT_SECONDS}, at most ${SHELL_TIMEOUT_MAX_SECONDS}); seconds, not milliseconds`,
+          description: `Seconds to wait in the foreground (default ${SHELL_BACKGROUND_AFTER_SECONDS}, at most ${SHELL_TIMEOUT_MAX_SECONDS}); a command still running then moves to the background instead of being stopped. Seconds, not milliseconds`,
+        }),
+      ),
+      background: opt(
+        bool({
+          description:
+            "Start the command in the background and return at once (long test suites, builds). Don't add '&'. You are told in this session when it finishes: don't poll.",
         }),
       ),
     });
@@ -585,7 +598,11 @@ export class Agent extends DurableObject<Env> {
     const shell = {
       name: "shell",
       description:
-        "Run a bash command (bash -lc, so bash syntax such as arrays, brace expansion and ${PIPESTATUS[0]} works) in the active repository's isolated Linux checkout. Commands start in /workspace/repo (or /workspace when no repo is selected), so no cd is needed. Dependency setup runs in the background: use workspace action wait_for_dependencies before builds, tests, starting a dev server, or changing dependency inputs; file reads and ordinary shell commands do not wait. Use workspace checkout to switch repositories in this same conversation; other live checkouts are preserved. Git credentials stay outside the container. The checkout is a blobless partial clone: it has the full commit history and origin/<default branch>, so HEAD^, merge bases and git log work, and file contents of older commits download on demand; don't fetch with --depth or --shallow-since, which make it shallow. A repository whose history is too large to fetch in time gets only its latest commit instead: then `git rev-parse --is-shallow-repository` prints true and `git fetch --deepen=<n> origin` adds history. Setup installs the toolchains a repository declares: Node, Go (go.mod, .go-version) and Terraform (.terraform-version, required_version), also from .tool-versions or mise.toml. Repository sandboxes can reach only package registries (npm, Go modules, Terraform, PyPI), raw.githubusercontent.com, Playwright's browser download CDN and configured network hosts; a sandbox with no repository has no network access. To read a web page, use web_fetch rather than curl. Node's built-in TypeScript support only strips types, so plain `node` can't run .ts files that use TypeScript-only syntax (parameter properties, enums, namespaces); run them through the repository's own test runner or TypeScript tooling (see its package.json scripts), for example a throwaway test file. For browser automation or browser tests, use the Chrome DevTools endpoint at http://browser.workspace (Cloudflare Browser Run; /json/version names its WebSocket) instead of installing a browser. Output streams live while a command runs; the result keeps the last 32 KiB of stdout and of stderr. Commands are stopped after 10 minutes unless you pass timeout (seconds, up to 3600): run slow builds and test suites in the foreground with a long enough timeout rather than backgrounding them and polling with sleep. A command stopped at its timeout returns its output so far with timedOut: true and exit code 124. Repository files are snapshotted once after the agent turn answers, not after each command. Changes since the last successful turn-end save can be lost on container shutdown or restart; if that happens, the next repository tool result starts with a WORKSPACE RESTORED notice (workspaceRestored) naming the snapshot, so re-check git status before continuing. Push important work to GitHub for long-term storage.",
+        "Run a bash command (bash -lc, so bash syntax such as arrays, brace expansion and ${PIPESTATUS[0]} works) in the active repository's isolated Linux checkout. Commands start in /workspace/repo (or /workspace when no repo is selected), so no cd is needed. Dependency setup runs in the background: use workspace action wait_for_dependencies before builds, tests, starting a dev server, or changing dependency inputs; file reads and ordinary shell commands do not wait. Use workspace checkout to switch repositories in this same conversation; other live checkouts are preserved. Git credentials stay outside the container. The checkout is a blobless partial clone: it has the full commit history and origin/<default branch>, so HEAD^, merge bases and git log work, and file contents of older commits download on demand; don't fetch with --depth or --shallow-since, which make it shallow. A repository whose history is too large to fetch in time gets only its latest commit instead: then `git rev-parse --is-shallow-repository` prints true and `git fetch --deepen=<n> origin` adds history. Setup installs the toolchains a repository declares: Node, Go (go.mod, .go-version) and Terraform (.terraform-version, required_version), also from .tool-versions or mise.toml. Repository sandboxes can reach only package registries (npm, Go modules, Terraform, PyPI), raw.githubusercontent.com, Playwright's browser download CDN and configured network hosts; a sandbox with no repository has no network access. To read a web page, use web_fetch rather than curl. Node's built-in TypeScript support only strips types, so plain `node` can't run .ts files that use TypeScript-only syntax (parameter properties, enums, namespaces); run them through the repository's own test runner or TypeScript tooling (see its package.json scripts), for example a throwaway test file. For browser automation or browser tests, use the Chrome DevTools endpoint at http://browser.workspace (Cloudflare Browser Run; /json/version names its WebSocket) instead of installing a browser. Output streams live while a command runs; the result keeps the last 32 KiB of stdout and of stderr. A command still running after its timeout (default 2 minutes) moves to the background instead of being stopped: the result has its output so far, exitCode null and a background job id, and it keeps running (stopped after " +
+        String(SHELL_JOB_MAX_SECONDS / 3600) +
+        " hours). Pass background: true to start a long test suite or build there at once. Either way you are told in this session when it finishes, with its exit code and the end of its output, so keep working on what doesn't depend on it (other tools work meanwhile) or end your turn; never poll with sleep, tail or shell_jobs status in a loop. Up to " +
+        String(SHELL_JOB_LIMIT) +
+        " background commands run at once; shell_jobs lists and stops them. Never background commands with '&', nohup or setsid: use background: true. Repository files are snapshotted once after the agent turn answers, not after each command. Changes since the last successful turn-end save can be lost on container shutdown or restart; if that happens, the next repository tool result starts with a WORKSPACE RESTORED notice (workspaceRestored) naming the snapshot, so re-check git status before continuing. Push important work to GitHub for long-term storage.",
       parameters: shellParameters,
       // A stray extra field (GPT's `"x": 0` or `"}": "x"`) no longer fails a complete command.
       prepareArguments: dropUnknownFields(shellParameters),
@@ -593,14 +610,20 @@ export class Agent extends DurableObject<Env> {
       executionMode: "sequential",
       // Live output keeps its newest lines; the result itself fits Pi's limit (serializeShellResult).
       outputLimits: { retain: "tail" },
-      execute: ({ command, timeout }: { command: string; timeout?: number }, api, context) =>
+      execute: (
+        {
+          command,
+          timeout,
+          background,
+        }: { command: string; timeout?: number; background?: boolean },
+        api,
+        context,
+      ) =>
         Effect.runPromise(
           rpc("sandbox.shell", async () => {
             const workspace = await this.prepareWorkspace(api.conversationId);
-
-            const sandbox = this.env.SANDBOX.getByName(
-              workspace?.sandboxId ?? String(api.conversationId),
-            );
+            const sandboxId = workspace?.sandboxId ?? String(api.conversationId);
+            const sandbox = this.env.SANDBOX.getByName(sandboxId);
 
             const env = await this.agentGitEnv();
 
@@ -608,8 +631,9 @@ export class Agent extends DurableObject<Env> {
               sandbox,
               context.abortSignal,
               async (executionId) =>
-                await sandbox.runUntilCancelled(command, env, {
-                  timeout: timeout ?? SHELL_TIMEOUT_DEFAULT_SECONDS,
+                await sandbox.shell(command, env, {
+                  timeout: timeout ?? SHELL_BACKGROUND_AFTER_SECONDS,
+                  background,
                   executionId,
                   onOutput: (text: string) => {
                     // Output after the call has settled has nowhere to go.
@@ -620,7 +644,22 @@ export class Agent extends DurableObject<Env> {
                 }),
             );
 
-            const output = { ...result, workspaceSetup: workspace?.setup };
+            if ("background" in result)
+              // Told when it ends, in a running turn or the next one (shell-job-wait.ts).
+              await followShellJob(this.harness, this.shellJobTask, api.conversationId, {
+                sandboxId,
+                jobId: result.background.id,
+                command,
+              });
+
+            const output =
+              "background" in result
+                ? {
+                    ...result,
+                    note: SHELL_BACKGROUND_INSTRUCTION,
+                    workspaceSetup: workspace?.setup,
+                  }
+                : { ...result, workspaceSetup: workspace?.setup };
 
             // Lead with the notice when a container replacement discarded unsaved work.
             return workspace?.restored
@@ -628,7 +667,53 @@ export class Agent extends DurableObject<Env> {
               : output;
           }).pipe(
             Effect.map((result) => ({
-              output: [{ type: "text", text: serializeShellResult(result) }],
+              output: [
+                {
+                  type: "text",
+                  text: "stdout" in result ? serializeShellResult(result) : JSON.stringify(result),
+                },
+              ],
+            })),
+          ),
+        ),
+    } satisfies ToolRegistration;
+
+    const shellJobsParameters = obj({
+      action: oneOf(["list", "status", "stop"] as const),
+      id: opt(str({ description: "The job id a background command reported (status, stop)" })),
+    });
+
+    const shellJobs = {
+      name: "shell_jobs",
+      description:
+        "The active repository's background shell commands (started with shell background: true, or moved there at their timeout). list: each job's id, command and state (running, exited, lost: the sandbox restarted under it). status {id}: one job's state and the end of its output, for a one-off look when it helps you work now; never call it in a loop to wait, since you are told in this session when a job finishes. stop {id}: stop a job (TERM, then KILL) and return how it ended; no finish notice follows.",
+      parameters: shellJobsParameters,
+      prepareArguments: dropUnknownFields(shellJobsParameters),
+      replay: "unsafe",
+      executionMode: "sequential",
+      execute: ({ action, id }: { action: "list" | "status" | "stop"; id?: string }, api) =>
+        Effect.runPromise(
+          rpc("sandbox.shellJobs", async () => {
+            const workspace = await this.prepareWorkspace(api.conversationId);
+
+            const sandbox = this.env.SANDBOX.getByName(
+              workspace?.sandboxId ?? String(api.conversationId),
+            );
+
+            if (action === "list") return sandbox.shellJobs();
+
+            if (!id)
+              return { ok: false as const, code: "invalid_input", message: `${action} needs id` };
+
+            return action === "status" ? sandbox.shellJobStatus(id) : sandbox.shellJobStop(id);
+          }).pipe(
+            Effect.map((result) => ({
+              output: [
+                {
+                  type: "text" as const,
+                  text: serializeShellResult({ stdout: "", stderr: "", ...result }),
+                },
+              ],
             })),
           ),
         ),
@@ -1065,6 +1150,7 @@ export class Agent extends DurableObject<Env> {
 
     const tools = [
       shell,
+      shellJobs,
       readFile,
       writeFile,
       editFile,
@@ -1166,6 +1252,7 @@ export class Agent extends DurableObject<Env> {
         AutomationRunTask,
         this.ciWaiter.task,
         this.ciWaiter.sessionTask,
+        this.shellJobTask,
         this.githubTask,
         this.slackTask,
         this.slackNoticeTask,
@@ -1576,6 +1663,35 @@ export class Agent extends DurableObject<Env> {
             } while (cursor);
           }, BACKGROUND_CONTEXT)
           .then(() => this.ctx.storage.put("migration:ci-wait-tools", true)),
+      );
+
+    if (
+      !(yield* attempt("shell-jobs.migration.read", () =>
+        this.ctx.storage.get("migration:shell-jobs-tool"),
+      ))
+    )
+      yield* attempt("shell-jobs.tools.update", () =>
+        this.harness
+          .commit(async (tx) => {
+            let cursor: Cursor | undefined;
+
+            do {
+              const page = await tx.scanConversations({}, 100, cursor);
+
+              for (const conversation of page.items) {
+                const agent = await tx.doc(AgentDoc, conversation.id);
+
+                // Only where shell is offered: read-only sessions keep their own allowlist.
+                for (const names of [agent.tools, agent.modelTools])
+                  if (Array.isArray(names) && names.includes("shell"))
+                    for (const name of SHELL_JOB_TOOL_NAMES)
+                      if (!names.includes(name)) names.push(name);
+              }
+
+              cursor = page.next;
+            } while (cursor);
+          }, BACKGROUND_CONTEXT)
+          .then(() => this.ctx.storage.put("migration:shell-jobs-tool", true)),
       );
 
     if (

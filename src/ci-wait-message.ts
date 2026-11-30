@@ -1,9 +1,16 @@
 /**
- * The message a finished wait arrives as: a CI wait, or a session_turn wait on another session. The label tells the model the turn is a background
+ * The message a finished wait arrives as: a CI wait, a session_turn wait on another session, or a
+ * shell command that finished in the background. The label tells the model the turn is a background
  * wake-up, not something the owner typed; the web app reads it back to show the turn as a CI
  * notice instead of a user bubble. Shared by the Worker and the web app.
  */
-const LABEL = /^\[(CI|Session) wait ([^\s:\]]+): ([^\n\]]+)\]\n\n/;
+const LABEL = /^\[(CI wait|Session wait|Shell job) ([^\s:\]]+): ([^\n\]]+)\]\n\n/;
+
+const LABEL_KINDS = {
+  "CI wait": "ci",
+  "Session wait": "session_turn",
+  "Shell job": "shell_job",
+} as const;
 
 const PREAMBLE =
   "A background wait you registered with wait_for has finished. This is system context, not a message from the user.";
@@ -46,6 +53,30 @@ export function sessionWaitMessage(
   ].join("\n\n");
 }
 
+const SHELL_JOB_PREAMBLE =
+  "A shell command you ran has finished in the background. This is system context, not a message from the user.";
+
+const SHELL_JOB_CLOSING =
+  "Other background commands report separately when they finish. If this one leaves nothing to act on, reply in one short line and end your turn.";
+
+/**
+ * A background shell command's notification: its outcome, then the end of its output, which runs
+ * to many lines, so it follows the trigger line as the session wait's detail does.
+ */
+export function shellJobMessage(
+  id: string,
+  wake: { outcome: CiWaitOutcome; headline: string; detail: string; prompt: string },
+) {
+  return [
+    `[Shell job ${id}: ${wake.outcome} · ${wake.headline.replaceAll(/[\n\]]/g, " ")}]`,
+    SHELL_JOB_PREAMBLE,
+    `Trigger: ${wake.headline.replaceAll("\n", " ")}`,
+    wake.detail,
+    `Continue with: ${wake.prompt}`,
+    SHELL_JOB_CLOSING,
+  ].join("\n\n");
+}
+
 /** The wait behind a delivered message, or undefined for an ordinary one. */
 export function parseCiWaitMessage(text: string) {
   const match = LABEL.exec(text);
@@ -63,19 +94,20 @@ export function parseCiWaitMessage(text: string) {
   const field = (prefix: string) =>
     sections.find((section) => section.startsWith(prefix))?.slice(prefix.length) ?? "";
 
-  const session = match[1] === "Session";
+  const kind = Object.entries(LABEL_KINDS).find(([prefix]) => prefix === match[1])?.[1] ?? "ci";
 
-  // A session wake's detail is the watched session's own text, so it is cut out by position.
+  // A session wake's detail is the watched session's own text, and a shell job's is its output,
+  // so either is cut out by position.
   const start = sections.findIndex((section) => section.startsWith("Trigger: "));
   const end = sections.findLastIndex((section) => section.startsWith("Continue with: "));
 
   return {
-    kind: session ? ("session_turn" as const) : ("ci" as const),
+    kind,
     id: match[2] ?? "",
     outcome,
     headline: label.slice(split + 3),
     trigger:
-      session && start >= 0 && end > start
+      kind !== "ci" && start >= 0 && end > start
         ? sections.slice(start + 1, end).join("\n\n")
         : field("Trigger: "),
     prompt: end >= 0 ? (sections[end]?.slice("Continue with: ".length) ?? "") : "",
