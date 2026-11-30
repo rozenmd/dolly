@@ -1,13 +1,15 @@
 """Supervise a shell tool command that may outlive its tool call.
 
-run DIR DEADLINE_SECONDS [--keep]
+run DIR DEADLINE_SECONDS
     Runs $DOLLY_COMMAND in its own process group; like dolly-exec.py, the command
     text never appears in any process's argv. Its stdout and stderr go to DIR/stdout and DIR/stderr and,
     while the caller is attached, to this process's own stdout and stderr. SIGUSR1
     detaches: forwarding stops (a caller that stopped reading can never block the
     command), and the command keeps running with its output in DIR. SIGTERM stops
-    the group (TERM, then KILL). On exit DIR/exit records the outcome. Without
-    --keep, a command that ends while still attached removes DIR.
+    the group (TERM, then KILL). On exit DIR/exit always records the outcome, even
+    while attached: a detach can race the exit, and the Worker removes the directory
+    once it has a foreground result. Past MAX_LOG_BYTES a stream's log stops growing
+    and DIR/<stream>.tail keeps its real end instead.
 status DIR TAIL_BYTES
     Prints the job's state as JSON: running, exited, or lost (no outcome and no
     supervisor, e.g. after the container was replaced or restored from a snapshot).
@@ -24,8 +26,11 @@ import sys
 import time
 
 EVAL = 'dolly_command=$DOLLY_COMMAND; unset DOLLY_COMMAND; eval "$dolly_command"'
-# A stream past this is truncated on disk (its tail is what matters); the size keeps counting.
-MAX_LOG_BYTES = 64 * 1024 * 1024
+# A stream's log stops growing past this; DIR/<stream>.tail then keeps its last TAIL_KEEP bytes.
+MAX_LOG_BYTES = int(os.environ.get("DOLLY_JOB_MAX_LOG_BYTES", 64 * 1024 * 1024))
+TAIL_KEEP = 1024 * 1024
+# How often a capped stream's tail file is rewritten while the command runs.
+TAIL_FLUSH_SECONDS = 1.0
 # Finished jobs older than this are pruned when another job starts.
 PRUNE_AFTER_SECONDS = 24 * 60 * 60
 
@@ -78,7 +83,7 @@ def prune(directory):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def run(directory, deadline_seconds, keep):
+def run(directory, deadline_seconds):
     os.makedirs(directory, exist_ok=True)
     prune(directory)
     state = {"stop": 0, "attached": True, "timed_out": False}
@@ -119,10 +124,20 @@ def run(directory, deadline_seconds, keep):
         },
     )
 
+    # Per stream: log file, bytes seen, forwarding fd, name, rolling tail once capped, its last flush.
     logs = {
-        child.stdout.fileno(): [open(os.path.join(directory, "stdout"), "wb"), 0, 1],
-        child.stderr.fileno(): [open(os.path.join(directory, "stderr"), "wb"), 0, 2],
+        child.stdout.fileno(): [open(os.path.join(directory, "stdout"), "wb"), 0, 1, "stdout", None, 0.0],
+        child.stderr.fileno(): [open(os.path.join(directory, "stderr"), "wb"), 0, 2, "stderr", None, 0.0],
     }
+
+    def flush_tail(log, force=False):
+        if log[4] is None or (not force and time.time() - log[5] < TAIL_FLUSH_SECONDS):
+            return
+        log[5] = time.time()
+        path = os.path.join(directory, f"{log[3]}.tail")
+        with open(f"{path}.tmp", "wb") as f:
+            f.write(log[4])
+        os.replace(f"{path}.tmp", path)
     selector = selectors.DefaultSelector()
     for fd in logs:
         os.set_blocking(fd, False)
@@ -141,6 +156,10 @@ def run(directory, deadline_seconds, keep):
             if log[1] < MAX_LOG_BYTES:
                 log[0].write(chunk[: MAX_LOG_BYTES - log[1]])
                 log[0].flush()
+            if log[1] + len(chunk) > MAX_LOG_BYTES:
+                # The log keeps the start; the tail keeps the end, where summaries are.
+                log[4] = ((log[4] or b"") + chunk)[-TAIL_KEEP:]
+                flush_tail(log)
             log[1] += len(chunk)
             if state["attached"]:
                 try:
@@ -189,6 +208,7 @@ def run(directory, deadline_seconds, keep):
             break
     for log in logs.values():
         log[0].close()
+        flush_tail(log, force=True)
 
     exit_code = code if code >= 0 else 128 - code
     outcome = {
@@ -201,10 +221,7 @@ def run(directory, deadline_seconds, keep):
         outcome["timedOut"] = True
     elif stopped:
         outcome["stopped"] = True
-    if state["attached"] and not keep:
-        shutil.rmtree(directory, ignore_errors=True)
-    else:
-        write_json(os.path.join(directory, "exit"), outcome)
+    write_json(os.path.join(directory, "exit"), outcome)
     sys.exit(exit_code if not stopped else 128 + stopped)
 
 
@@ -224,6 +241,23 @@ def tail(path, limit):
     return text, size
 
 
+def stream_tail(directory, name, limit, total=None):
+    """The end of a stream: its log, or its tail file once the log hit MAX_LOG_BYTES."""
+    tail_path = os.path.join(directory, f"{name}.tail")
+    if not os.path.exists(tail_path):
+        return tail(os.path.join(directory, name), limit)
+    try:
+        with open(tail_path, "rb") as f:
+            data = f.read()[-limit:]
+    except OSError:
+        return tail(os.path.join(directory, name), limit)
+    capped = MAX_LOG_BYTES // (1024 * 1024)
+    omitted = "Earlier output" if total is None else f"{total - len(data)} earlier bytes"
+    note = f"[{omitted} omitted; the log file keeps only the first {capped} MiB]\n"
+    size = total if total is not None else MAX_LOG_BYTES + len(data)
+    return note + data.decode("utf-8", "replace").lstrip("\ufffd"), size
+
+
 def supervisor_alive(meta):
     pid = meta.get("supervisorPid")
     return (
@@ -240,8 +274,9 @@ def status(directory, limit):
     if meta is None and outcome is None:
         print(json.dumps(result))
         return
-    stdout, stdout_size = tail(os.path.join(directory, "stdout"), limit)
-    stderr, stderr_size = tail(os.path.join(directory, "stderr"), limit)
+    outcome_sizes = outcome or {}
+    stdout, stdout_size = stream_tail(directory, "stdout", limit, outcome_sizes.get("stdoutBytes"))
+    stderr, stderr_size = stream_tail(directory, "stderr", limit, outcome_sizes.get("stderrBytes"))
     result = {
         "stdout": stdout,
         "stderr": stderr,
@@ -270,7 +305,7 @@ def stop(directory):
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "run":
-        run(sys.argv[2], float(sys.argv[3]), "--keep" in sys.argv[4:])
+        run(sys.argv[2], float(sys.argv[3]))
     elif action == "status":
         status(sys.argv[2], int(sys.argv[3]))
     elif action == "stop":

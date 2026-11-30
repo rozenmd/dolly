@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,10 +13,15 @@ const home = mkdtempSync(join(tmpdir(), "dolly-job-home-"));
 const root = mkdtempSync(join(tmpdir(), "dolly-jobs-"));
 const env = (command) => ({ ...process.env, HOME: home, DOLLY_COMMAND: command });
 
-const status = (directory) =>
-  JSON.parse(
-    spawnSync("python3", ["-I", script, "status", directory, "100"], { encoding: "utf8" }).stdout,
-  );
+const { SHELL_JOB_STATUS_MAX_BYTES, SHELL_JOB_TAIL_BYTES } = await import("../src/shell-job.ts");
+
+const statusText = (directory, limit = 100, extra = {}) =>
+  spawnSync("python3", ["-I", script, "status", directory, String(limit)], {
+    encoding: "utf8",
+    env: { ...process.env, ...extra },
+  }).stdout;
+
+const status = (directory) => JSON.parse(statusText(directory));
 
 /** Wait for a running job to settle, as the Worker's notification task does. */
 async function settled(directory) {
@@ -31,7 +36,7 @@ async function settled(directory) {
 }
 
 test(
-  "an attached command forwards its output and exit code, then leaves nothing behind",
+  "an attached command forwards its output and exit code, and records its outcome",
   linux,
   () => {
     const directory = join(root, "attached");
@@ -44,7 +49,13 @@ test(
     assert.equal(result.status, 3);
     assert.equal(result.stdout, "out");
     assert.equal(result.stderr, "err");
-    assert.equal(existsSync(directory), false);
+    // Kept even while attached: a detach can race the exit, and the Worker removes it after use.
+    assert.deepEqual(
+      (({ state, exitCode, stdout, stderr }) => ({ state, exitCode, stdout, stderr }))(
+        status(directory),
+      ),
+      { state: "exited", exitCode: 3, stdout: "out", stderr: "err" },
+    );
   },
 );
 
@@ -80,7 +91,7 @@ test(
 test("stop ends the whole process group and records it as stopped", linux, async () => {
   const directory = join(root, "stopped");
 
-  const child = spawn("python3", ["-I", script, "run", directory, "60", "--keep"], {
+  const child = spawn("python3", ["-I", script, "run", directory, "60"], {
     env: env("sleep 100 & sleep 100; wait"),
     stdio: "ignore",
   });
@@ -101,7 +112,7 @@ test("stop ends the whole process group and records it as stopped", linux, async
 test("a command past its deadline is stopped and marked timed out", linux, () => {
   const directory = join(root, "deadline");
 
-  const result = spawnSync("python3", ["-I", script, "run", directory, "1", "--keep"], {
+  const result = spawnSync("python3", ["-I", script, "run", directory, "1"], {
     encoding: "utf8",
     env: env("echo started; sleep 100"),
     timeout: 15_000,
@@ -125,4 +136,42 @@ test("a job whose supervisor is gone is lost, and an unknown one is missing", li
 
   assert.equal(status(directory).state, "lost");
   assert.equal(status(join(root, "never")).state, "missing");
+});
+
+test(
+  "a status report of escape-heavy output on both streams fits what the Worker reads",
+  linux,
+  () => {
+    const directory = join(root, "escaped");
+    const nuls = `head -c ${SHELL_JOB_TAIL_BYTES} /dev/zero`;
+
+    spawnSync("python3", ["-I", script, "run", directory, "60"], {
+      env: env(`${nuls}; ${nuls} >&2; exit 2`),
+    });
+
+    const text = statusText(directory, SHELL_JOB_TAIL_BYTES);
+    assert.ok(Buffer.byteLength(text) > 6 * SHELL_JOB_TAIL_BYTES, "both tails are escape-heavy");
+    assert.ok(
+      Buffer.byteLength(text) <= SHELL_JOB_STATUS_MAX_BYTES,
+      `${Buffer.byteLength(text)} bytes`,
+    );
+    assert.equal(JSON.parse(text).exitCode, 2);
+  },
+);
+
+test("a stream past the log cap still reports its real end", linux, () => {
+  const directory = join(root, "capped");
+  const cap = { DOLLY_JOB_MAX_LOG_BYTES: "1000" };
+
+  spawnSync("python3", ["-I", script, "run", directory, "60"], {
+    env: {
+      ...env("head -c 5000 /dev/zero | tr '\\0' x; echo; echo FINAL TEST SUMMARY; exit 3"),
+      ...cap,
+    },
+  });
+
+  const outcome = JSON.parse(statusText(directory, 100, cap));
+  assert.equal(outcome.exitCode, 3);
+  assert.match(outcome.stdout, /FINAL TEST SUMMARY\n$/);
+  assert.match(outcome.stdout, /^\[\d+ earlier bytes omitted; the log file keeps only the first/);
 });

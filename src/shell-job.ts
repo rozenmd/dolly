@@ -20,6 +20,12 @@ export const SHELL_JOB_LIMIT = 4;
 /** Bytes of each of stdout and stderr a job status (and its notification) carries: the end. */
 export const SHELL_JOB_TAIL_BYTES = 16_384;
 
+/**
+ * The most `job.py status` prints: JSON escaping can make each tail byte six (a control byte
+ * becomes \u0000), for both streams, plus the outcome fields.
+ */
+export const SHELL_JOB_STATUS_MAX_BYTES = 2 * 6 * SHELL_JOB_TAIL_BYTES + 16_384;
+
 /** Where jobs keep their output: outside the checkout, so git never sees it. */
 export const SHELL_JOB_DIRECTORY = "/workspace/.dolly-jobs";
 

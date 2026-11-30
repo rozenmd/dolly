@@ -61,6 +61,7 @@ import {
   SHELL_JOB_DIRECTORY,
   SHELL_JOB_LIMIT,
   SHELL_JOB_MAX_SECONDS,
+  SHELL_JOB_STATUS_MAX_BYTES,
   SHELL_JOB_TAIL_BYTES,
   newShellJobId,
   shellJobFiles,
@@ -1563,7 +1564,6 @@ export class Sandbox extends DurableObject<Env> {
           "run",
           `${SHELL_JOB_DIRECTORY}/${id}`,
           String(SHELL_JOB_MAX_SECONDS),
-          ...(background ? ["--keep"] : []),
         ],
         // A background job writes only to files: nobody reads its pipes.
         background
@@ -1575,6 +1575,21 @@ export class Sandbox extends DurableObject<Env> {
         Effect.sync(() => {
           this.lastActivity = Date.now();
         }),
+      ),
+    );
+  }
+
+  /** Delete a job's directory without waiting: a failure only leaves files job.py prunes later. */
+  private removeJobFiles(container: Container, id: string) {
+    this.ctx.waitUntil(
+      Effect.runPromise(
+        attempt("sandbox.job.remove", async () => {
+          const process = await container.exec(["rm", "-rf", `${SHELL_JOB_DIRECTORY}/${id}`], {
+            cwd: "/workspace",
+          });
+
+          await process.exitCode;
+        }).pipe(Effect.timeout("15 seconds"), Effect.ignore),
       ),
     );
   }
@@ -1669,12 +1684,14 @@ export class Sandbox extends DurableObject<Env> {
           return started;
         }),
       (process) =>
-        exited
-          ? Effect.void
-          : detached
-            ? // SIGUSR1: the supervisor stops forwarding output to this call and keeps it in files.
-              Effect.try(() => process.kill(10)).pipe(Effect.ignore)
-            : terminate(process),
+        detached
+          ? // SIGUSR1: the supervisor stops forwarding output to this call and keeps it in files.
+            // If the command ended meanwhile, its outcome is still in its directory for the waiter.
+            Effect.try(() => process.kill(10)).pipe(Effect.ignore)
+          : (exited ? Effect.void : terminate(process)).pipe(
+              // A foreground result was delivered (or the call stopped): nobody needs its files.
+              Effect.andThen(Effect.sync(() => this.removeJobFiles(container, id))),
+            ),
     );
   });
 
@@ -1720,7 +1737,7 @@ export class Sandbox extends DurableObject<Env> {
       (process) =>
         Effect.all(
           {
-            stdout: readBounded(process.stdout, { limit: 8 * SHELL_JOB_TAIL_BYTES + 4096 }),
+            stdout: readBounded(process.stdout, { limit: SHELL_JOB_STATUS_MAX_BYTES }),
             stderr: readBounded(process.stderr, { limit: 4096 }),
             exitCode: attempt("sandbox.job.exit", () => process.exitCode),
           },
@@ -1758,7 +1775,9 @@ export class Sandbox extends DurableObject<Env> {
   private liveContainer() {
     const container = this.ctx.container;
 
-    return container?.running && this.initialized ? container : undefined;
+    // Not this.initialized: a recreated Durable Object starts without it, while the container
+    // (and the jobs in it) may have kept running.
+    return container?.running ? container : undefined;
   }
 
   /** Background commands still running, checked in the container. */
