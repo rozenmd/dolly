@@ -1671,7 +1671,7 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         ok: false,
         code: "stale_commit",
         message:
-          "The pull request head is now 6b378f460fd6f83bd6421596916282c206d17d43, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
+          "The pull request head is now d81f5a3c9e2b7046a1c8f3e5b9d2074c6e1a8b35, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
       },
       github("create_review", "example-org/secret-app"),
     ],
