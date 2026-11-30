@@ -1195,7 +1195,12 @@ export class Agent extends DurableObject<Env> {
             const { token } = await sandbox.previewCapability();
             const hostname = `preview-${crypto.randomUUID()}.test`;
             // The page's WebSockets connect through the ingress Worker (preview-socket.ts).
-            const sockets = previewSocketOrigin(await this.ctx.storage.get("github:ingress"));
+            const ingress = await this.ctx.storage.get("github:ingress");
+
+            const sockets = previewSocketOrigin(
+              Schema.is(Schema.String)(ingress) ? ingress : undefined,
+            );
+
             const socketPath = `/__dolly-preview/socket-${crypto.randomUUID()}`;
 
             // SAFETY: PreviewOutbound is declared in the production Worker's exports.

@@ -43,8 +43,8 @@ const TICKET = /^([0-9a-f]{64})\.([A-Za-z0-9_-]{43})$/;
 const PRIVATE_HEADERS = /^(authorization|cookie|cf-access-.*|x-dolly-.*)$/i;
 
 /** Where a preview page's WebSockets connect: the ingress Worker named by the GitHub ingress URL. */
-export function previewSocketOrigin(ingress: unknown) {
-  if (typeof ingress !== "string") return;
+export function previewSocketOrigin(ingress: string | undefined) {
+  if (ingress === undefined) return;
   let url: URL;
 
   try {

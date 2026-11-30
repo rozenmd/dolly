@@ -8,10 +8,13 @@ import {
   type CdpResult,
 } from "../src/browser-preview";
 import { GuidanceError } from "../src/guidance";
+import { PREVIEW_SOCKET_ERROR_BINDING, previewSocketShim } from "../src/preview-socket";
 import { resolveImages } from "../src/images";
 
 class BrowserSocket extends EventTarget {
-  commands: { id: number; method: string; params: CdpParams }[] = [];
+  commands: { id: number; method: string; params: CdpParams; sessionId?: string }[] = [];
+  /** CDP events dispatched after Page.navigate answers, as Chrome sends them while loading. */
+  navigationEvents: { method: string; params: object }[] = [];
   fail?: string;
   /** Runtime.evaluate results, in order; the last one repeats. */
   evaluations: CdpResult[] = [{ result: { value: { ready: true } } }];
@@ -53,11 +56,8 @@ class BrowserSocket extends EventTarget {
       );
 
       if (command.method === "Page.navigate")
-        this.dispatchEvent(
-          new MessageEvent("message", {
-            data: JSON.stringify({ method: "Page.loadEventFired" }),
-          }),
-        );
+        for (const event of [...this.navigationEvents, { method: "Page.loadEventFired" }])
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
     });
   }
 }
@@ -479,4 +479,114 @@ it("names the failed action and why, and takes no screenshot", async () => {
 it("embeds action selectors in page scripts as data", () => {
   const expression = elementExpression('a"); alert(1); ("', "click", 5000);
   expect(expression).toContain(JSON.stringify('a"); alert(1); ("'));
+});
+
+/** What Chrome sends while a page loads: a paused worker and frame, and two shim reports. */
+const SOCKET_EVENTS = [
+  {
+    method: "Target.attachedToTarget",
+    params: { sessionId: "worker-1", targetInfo: { type: "worker" }, waitingForDebugger: true },
+  },
+  {
+    method: "Target.attachedToTarget",
+    params: { sessionId: "frame-1", targetInfo: { type: "iframe" }, waitingForDebugger: true },
+  },
+  {
+    method: "Runtime.bindingCalled",
+    params: {
+      name: PREVIEW_SOCKET_ERROR_BINDING,
+      payload: "Dolly preview: ws://one.test:5173/ cannot reach the dev server",
+    },
+  },
+  { method: "Runtime.bindingCalled", params: { name: "pageOwnBinding", payload: "ignored" } },
+];
+
+it("routes the page's WebSockets: the shim runs before page and worker scripts, the ingress host is allowed, and unroutable sockets are reported", async () => {
+  const { browser, socket, bindings } = fixture(undefined, (socket) => {
+    socket.navigationEvents = SOCKET_EVENTS;
+  });
+
+  const result = await capturePreview(
+    bindings,
+    unusedOutbound,
+    "one.test",
+    { action: "screenshot" },
+    ["api.example.com"],
+    { path: "/__dolly-preview/socket-1", hostname: "dolly-ingress.example.workers.dev" },
+  );
+
+  // Guardrails cover WebSockets too, so the ingress host joins the workspace's hosts.
+  expect(browser.acquire).toHaveBeenCalledWith(
+    expect.objectContaining({
+      guardrails: { allowedDomains: ["api.example.com", "dolly-ingress.example.workers.dev"] },
+    }),
+  );
+  const shim = previewSocketShim("one.test", "http://one.test/__dolly-preview/socket-1");
+  const methods = socket.commands.map((command) => command.method);
+
+  // Installed for every new document before the page navigates, with auto-attach pausing workers.
+  expect(methods.indexOf("Page.addScriptToEvaluateOnNewDocument")).toBeLessThan(
+    methods.indexOf("Page.navigate"),
+  );
+  expect(socket.commands).toContainEqual(
+    expect.objectContaining({
+      method: "Page.addScriptToEvaluateOnNewDocument",
+      params: { source: shim },
+    }),
+  );
+  expect(
+    socket.commands.find(
+      (command) => command.method === "Target.setAutoAttach" && !command.sessionId,
+    )?.params,
+  ).toEqual({ autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+
+  // The worker gets the shim (and its own auto-attach) before it resumes; the frame just resumes.
+  const worker = socket.commands
+    .filter((command) => command.sessionId === "worker-1")
+    .map((command) => command.method);
+
+  expect(worker).toEqual([
+    "Runtime.enable",
+    "Runtime.addBinding",
+    "Target.setAutoAttach",
+    "Runtime.evaluate",
+    "Runtime.runIfWaitingForDebugger",
+  ]);
+  expect(socket.commands).toContainEqual(
+    expect.objectContaining({ sessionId: "worker-1", params: { expression: shim } }),
+  );
+  expect(
+    socket.commands
+      .filter((command) => command.sessionId === "frame-1")
+      .map((command) => command.method),
+  ).toEqual(["Runtime.runIfWaitingForDebugger"]);
+
+  // Only the shim's own reports are surfaced.
+  const text = result.output.find((block) => block.type === "text");
+  expect(JSON.parse(text?.text ?? "{}").webSocketErrors).toEqual([
+    "Dolly preview: ws://one.test:5173/ cannot reach the dev server",
+  ]);
+});
+
+it("names the WebSockets that failed when the page never showed its waitFor selector", async () => {
+  const { bindings } = fixture(undefined, (socket) => {
+    socket.navigationEvents = SOCKET_EVENTS;
+    socket.evaluations = [
+      { result: { value: { ready: false, selectorFound: false, readyState: "complete" } } },
+    ];
+  });
+
+  const failure = capturePreview(
+    bindings,
+    unusedOutbound,
+    "one.test",
+    { action: "screenshot", waitFor: ".message" },
+    [],
+    { path: "/__dolly-preview/socket-1" },
+  );
+
+  await expect(failure).rejects.toBeInstanceOf(GuidanceError);
+  await expect(failure).rejects.toThrow(
+    "The page's WebSockets also failed: Dolly preview: ws://one.test:5173/ cannot reach the dev server",
+  );
 });

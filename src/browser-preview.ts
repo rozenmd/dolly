@@ -527,12 +527,14 @@ export async function routeSockets(
   const errors: string[] = [];
 
   const install = async (sessionId?: string) => {
+    // Browser Run reports Runtime.bindingCalled only with the Runtime domain enabled.
+    await cdp.send("Runtime.enable", {}, sessionId);
     await cdp.send("Runtime.addBinding", { name: PREVIEW_SOCKET_ERROR_BINDING }, sessionId);
     await cdp.send("Target.setAutoAttach", AUTO_ATTACH, sessionId);
   };
 
   const listener = (event: Event) => {
-    if (!(event instanceof MessageEvent) || typeof event.data !== "string") return;
+    if (!(event instanceof MessageEvent) || !Schema.is(Schema.String)(event.data)) return;
     let message: typeof CdpEvent.Type;
 
     try {
