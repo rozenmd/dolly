@@ -135,7 +135,7 @@ export function previewSocketShim(hostname: string, endpoint: string) {
     } catch (error) {
       answer = String(error);
     }
-    if (status !== 200) {
+    if (status !== 200 || !/^wss?:\\/\\/\\S+$/.test(answer)) {
       report("WebSocket " + asked + " could not be routed to the dev server: " + (answer || "HTTP " + status));
       return open(new.target, args);
     }
