@@ -1231,7 +1231,7 @@ it.each(["x".repeat(32_769), "漢".repeat(16_384), "漢🙂".repeat(65_536), ""]
         });
 
       if (path === "/repos/example/project")
-      return Response.json({ default_branch: "main", private: true });
+        return Response.json({ default_branch: "main", private: true });
 
       if (path === "/repos/example/project/contents/large.txt" && init?.method === "PUT") {
         writes.push(JSON.parse(String(init.body)));
@@ -3322,5 +3322,211 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     ok: false,
     code: "job_log_unavailable",
     message: expect.stringContaining("expired"),
+  });
+});
+
+/**
+ * The repositories the App can reach: the target, a private one with a distinctive name, a private
+ * one named with a common word, and a name both a public and a private repository use.
+ */
+function privacyGitHub(target: { private: boolean }, posted: string[]) {
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+
+    if (path === "/app/installations")
+      return Response.json([
+        { id: 7, account: { login: "example" } },
+        { id: 8, account: { login: "another-owner" } },
+      ]);
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (path === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          { full_name: "example/project", ...target },
+          { full_name: "example/secret-app", private: true, visibility: "private" },
+          { full_name: "example/website", private: true, visibility: "private" },
+          { full_name: "example/zephyr", private: false, visibility: "public" },
+          { full_name: "another-owner/zephyr", private: true, visibility: "private" },
+          { full_name: "another-owner/handbook", private: true, visibility: "internal" },
+        ],
+      });
+
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", ...target });
+
+    if (init?.method === "POST" || init?.method === "PATCH" || init?.method === "PUT") {
+      posted.push(path);
+
+      if (path.endsWith("/replies"))
+        return Response.json({ id: 99, user: null, body: "", path: "a.ts", html_url: "reply" });
+
+      if (path.includes("/contents/")) return Response.json({ commit: { sha } }, { status: 201 });
+
+      return Response.json(
+        { number: 49, html_url: "https://github.com/example/project/pull/49" },
+        { status: 201 },
+      );
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
+  });
+}
+
+const openPull = (body: string, title = "Speed up checkouts") => ({
+  action: "open_pull_request" as const,
+  repository,
+  branch: "dolly/session-1",
+  base: "main",
+  title,
+  body,
+});
+
+it("refuses writes to a public repository that name a private one the App can reach", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: false }, posted);
+
+  const leaks = [
+    "Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git, checkout in 94s.",
+    // Short names, other casing and URLs are caught too.
+    "Cloning Secret-App took twice as long.",
+    "Seen in https://github.com/Example/Secret-App/pull/3.",
+    // A common-word name is caught by its full name, an internal repository like a private one.
+    "Mirrors the config of example/website.",
+    "Copied from another-owner/handbook.",
+    // A private repository sharing a public one's short name is caught by its full name.
+    "Fails in another-owner/zephyr too.",
+  ];
+
+  for (const body of leaks) {
+    const result = await (await execute(openPull(body))).json<{ code: string; message: string }>();
+
+    expect(result).toMatchObject({ ok: false, code: "names_private_repository" });
+    expect(result.message).toContain("example/project is public");
+    expect(result.message).toContain("a larger private repository");
+  }
+
+  // Titles, reviews, replies, description edits and file writes are held to the same rule.
+  const writes = [
+    openPull("Faster checkouts.", "Port the secret-app cache"),
+    {
+      action: "create_review" as const,
+      repository,
+      number: 49,
+      commit_id: sha,
+      body: "Looks fine.",
+      event: "COMMENT" as const,
+      comments: [{ path: "a.ts", line: 2, side: "RIGHT" as const, body: "As in secret-app." }],
+    },
+    {
+      action: "reply_to_review_comment" as const,
+      repository,
+      number: 49,
+      comment_id: 5,
+      body: "Same as example/secret-app.",
+    },
+    { action: "update_pull_request" as const, repository, number: 49, body: "See secret-app." },
+    {
+      action: "write_file" as const,
+      repository,
+      branch: "dolly/session-1",
+      path: "test/fixture.json",
+      content: '{ "mirrors": "example/secret-app" }',
+      message: "Add a fixture",
+    },
+    {
+      action: "write_file" as const,
+      repository,
+      branch: "dolly/session-1",
+      path: "notes.md",
+      content: "Notes",
+      message: "Match secret-app's setup",
+    },
+  ];
+
+  for (const write of writes)
+    expect(await (await execute(write)).json()).toMatchObject({
+      ok: false,
+      code: "names_private_repository",
+    });
+
+  expect(posted).toEqual([]);
+});
+
+it("lets a public repository's writes name itself, public repositories and common words", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: false }, posted);
+
+  const body = [
+    "Changes example/project (see https://github.com/example/project/pull/48) and the project's",
+    "website. Tested against example/zephyr and a larger private repository; the zephyr",
+    "fixture and the secret-application flag are unchanged.",
+  ].join(" ");
+
+  expect(await (await execute(openPull(body))).json()).toEqual({
+    ok: true,
+    result: { kind: "pull_request", number: 49, url: "https://github.com/example/project/pull/49" },
+  });
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+});
+
+it("lets a private repository's writes name other private repositories", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: true }, posted);
+
+  expect(
+    await (
+      await execute(openPull("Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git."))
+    ).json(),
+  ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 49 } });
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+});
+
+it("refuses a workspace commit to a public repository whose message names a private one", async () => {
+  await connect();
+  const posted: string[] = [];
+  const target = { private: false };
+  privacyGitHub(target, posted);
+  const agent = env.AGENT.getByName("owner");
+
+  await runInDurableObject(agent, async (instance) => {
+    const harness = instance["harness"];
+
+    const conversation = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await harness.commit(async (tx) => {
+      (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+        { repository },
+        "44",
+      );
+    }, BACKGROUND_CONTEXT);
+
+    const commit = { action: "commit" as const, message: "Match the example/secret-app setup" };
+
+    expect(await instance["runWorkspace"](conversation.id, commit)).toMatchObject({
+      ok: false,
+      code: "names_private_repository",
+    });
+
+    // A private target takes the same message; the commit then needs the sandbox, which this
+    // test has no container for, so it fails there instead.
+    target.private = true;
+    await expect(instance["runWorkspace"](conversation.id, commit)).rejects.toThrow(
+      /Container|container/,
+    );
   });
 });

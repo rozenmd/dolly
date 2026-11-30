@@ -16,6 +16,7 @@ import { ingress } from "../src/ingress";
 import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
+import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 const pair = await crypto.subtle.generateKey(
   {
@@ -813,6 +814,8 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts[0]).toContain("VERDICT: verdict=");
   expect(prompts[0]).toContain(`commit_id ${sha}`);
   expect(prompts[0]).toContain("This session is read-only");
+  // The prompt is JSON-encoded in the request, so check a part of the rule without quotes.
+  expect(prompts[0]).toContain(PUBLIC_WRITE_RULE.split(": no names")[0]);
   expect(prompts[0]).toContain("MCP servers are not available in this session");
 
   // A review session is only offered read-only tools.

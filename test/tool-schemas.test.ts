@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
+import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 /**
  * Pi's Anthropic adapter keeps only a tool schema's root properties/required, because Anthropic
@@ -125,6 +126,12 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.workspace?.description).toContain(
     "commit requires message (at most 1,000 characters",
   );
+
+  // Both tools that write to GitHub carry the rule for public repositories.
+  for (const tool of [byName.github, byName.workspace]) {
+    expect(tool?.description).toContain(PUBLIC_WRITE_RULE);
+    expect(tool?.description).toContain("names_private_repository");
+  }
 
   expect(byName.papercuts?.input_schema).toMatchObject({
     required: ["action"],

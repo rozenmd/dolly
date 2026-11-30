@@ -816,7 +816,7 @@ export class Agent extends DurableObject<Env> {
       name: "workspace",
       description:
         "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
-        `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit, push and open_pull_request fail with names_private_repository when the message, or a pushed commit's message or added lines, names a repository the App can reach that isn't public.`,
+        `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit, push and open_pull_request fail with names_private_repository when the message, or a pushed commit's message or added lines, names a repository the App can reach that isn't public. In a public repository push with workspace push or open_pull_request: git push from the shell isn't checked.`,
       parameters: workspaceSchema,
       replay: "unsafe",
       executionMode: "sequential",
@@ -2976,6 +2976,17 @@ export class Agent extends DurableObject<Env> {
       }, BACKGROUND_CONTEXT);
     }
 
+    // Checked before the sandbox is prepared: the message alone decides it.
+    if (input.action === "commit") {
+      const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+      const active = activeWorkspace(state, String(id));
+
+      const refusal =
+        active && (await this.publicCommitRefusal(active.config.repository, input.message));
+
+      if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
+    }
+
     const workspace = await this.prepareWorkspace(id);
 
     if (!workspace) return { error: "Select a repository using workspace checkout first" };
@@ -2993,16 +3004,11 @@ export class Agent extends DurableObject<Env> {
           return sandbox.waitForDependencies();
         case "diff":
           return sandbox.run("git diff --binary HEAD");
-        case "commit": {
-          const refusal = await this.publicCommitRefusal(workspace.repository, input.message);
-
-          if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
-
+        case "commit":
           return sandbox.run(
             `git add -A && git commit -m ${shellQuote(input.message)}`,
             await this.agentGitEnv(),
           );
-        }
 
         case "push": {
           const refusal = await this.publicPushRefusal(workspace.repository, sandbox);
