@@ -205,8 +205,24 @@ mkdir -p remotes/another-owner
         return Response.json({ id: 9001, login: "fixture[bot]" });
       }
 
+      // The repository is public and the App can also reach a private one, so the push below is
+      // scanned for that one's name in the working sandbox, beside the git push it checks.
+      if (url.pathname === "/app/installations")
+        return Response.json([{ id: 7, account: { login: "another-owner" } }]);
+
+      if (url.pathname === "/installation/repositories")
+        return Response.json({
+          repositories: [
+            { full_name: "another-owner/project", private: false, visibility: "public" },
+            { full_name: "another-owner/secret-app", private: true, visibility: "private" },
+          ],
+        });
+
       if (url.pathname.endsWith("/access_tokens")) {
-        expect(JSON.parse(String(init?.body)).repositories).toEqual(["project"]);
+        const scope = JSON.parse(String(init?.body)).repositories;
+
+        // Listing the installation's repositories takes an unscoped token.
+        if (scope !== undefined) expect(scope).toEqual(["project"]);
 
         return Response.json({
           token: "private-installation-token",
@@ -239,7 +255,7 @@ mkdir -p remotes/another-owner
 
       expect(url.pathname).toBe("/repos/another-owner/project");
 
-      return Response.json({ default_branch: "main" });
+      return Response.json({ default_branch: "main", private: false, visibility: "public" });
     }
 
     if (url.hostname !== "github.com") return originalFetch(input, init);
