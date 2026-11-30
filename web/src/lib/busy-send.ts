@@ -14,15 +14,16 @@ export type BusySend = Preferences["busySend"];
 
 export const DEFAULT_BUSY_SEND: BusySend = "steer";
 
-let current: BusySend = DEFAULT_BUSY_SEND;
+// Unknown (null) until the saved choice arrives or the owner picks one, so a send made before
+// then never guesses: the composer holds sends to a running turn until it is known.
+let current: BusySend | null = null;
 
-let loaded = false;
-
-// A choice made before the saved one arrives wins over it.
-let chosen = false;
+// Every load and save takes the next generation; only the latest may publish what it learned,
+// so a slow read never overwrites a newer read or a choice made since.
+let generation = 0;
 
 // Saves go out one at a time, so the server keeps the last choice, not the slowest request.
-let saving = Promise.resolve();
+let saving: Promise<unknown> = Promise.resolve();
 
 const listeners = new Set<(value: BusySend) => void>();
 
@@ -32,36 +33,44 @@ function set(value: BusySend) {
   for (const listener of listeners) listener(value);
 }
 
-/** Read the saved choice from the server; on failure the current value stays. */
+/** Read the saved choice from the server, after any save in flight. */
 function load() {
-  // After any save in flight, so it reads back what this page last chose.
+  const id = ++generation;
+
   saving
     .then(() => preferences())
     .then(
       (saved) => {
-        loaded = true;
-        set(chosen ? current : saved.busySend);
+        if (id === generation) set(saved.busySend);
       },
       () => {
-        // Offline or signed out: keep the default until the next load.
+        // Offline or signed out: fall back to the default rather than block sending for good.
+        if (id === generation && current === null) set(DEFAULT_BUSY_SEND);
       },
     );
 }
 
+/** The current choice, or null while it is still loading. */
 export const readBusySend = () => current;
 
-/** Whether the saved choice has arrived from the server. */
-export const busySendLoaded = () => loaded;
-
-export function saveBusySend(value: BusySend) {
-  chosen = true;
+/**
+ * Choose what Enter does while a run works. It applies at once; the returned promise settles
+ * with this save, and on failure the saved choice is read back from the server.
+ */
+export function saveBusySend(value: BusySend): Promise<void> {
+  const id = ++generation;
   set(value);
-  // A failed save leaves this page's choice in place; the next load reads the server again.
-  saving = saving.then(() =>
-    preferences({ busySend: value }).then(
-      () => undefined,
-      () => undefined,
-    ),
+
+  const write = saving.then(() => preferences({ busySend: value }));
+  saving = write.catch(() => undefined);
+
+  return write.then(
+    () => undefined,
+    (cause: unknown) => {
+      if (id === generation) load();
+
+      throw cause;
+    },
   );
 }
 
@@ -73,7 +82,6 @@ export function onBusySendChanged(listener: (value: BusySend) => void) {
   listeners.add(listener);
 
   if (listeners.size === 1) {
-    chosen = false;
     load();
     document.addEventListener("visibilitychange", refresh);
   }
@@ -86,10 +94,7 @@ export function onBusySendChanged(listener: (value: BusySend) => void) {
 }
 
 function refresh() {
-  if (document.visibilityState === "visible") {
-    chosen = false;
-    load();
-  }
+  if (document.visibilityState === "visible") load();
 }
 
 export const otherBusySend = (value: BusySend): BusySend => (value === "queue" ? "steer" : "queue");

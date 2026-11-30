@@ -156,8 +156,21 @@ test("queues a message while running and promotes it with Send now, including af
   let interrupts = 0;
   // Once interrupted, the steer is delivered as the next turn, carrying the model's delivery note.
   let delivered = false;
-  await page.route("**/api/**", (route) => {
+  // The owner saved Queue; the server's answer is held until the test releases it.
+  let releasePreferences = () => {};
+
+  const preferencesHeld = new Promise<void>((resolve) => {
+    releasePreferences = resolve;
+  });
+
+  await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/settings/preferences") {
+      await preferencesHeld;
+
+      return route.fulfill({ json: { chiefWorkspacesOpen: true, busySend: "queue" } });
+    }
 
     if (path === "/api/sessions")
       return route.fulfill({
@@ -228,10 +241,22 @@ test("queues a message while running and promotes it with Send now, including af
 
     return route.fulfill({ json: {} });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
-  await page.getByLabel("Message your agent").fill("Use pnpm instead");
-  // Enter steers by default; Ctrl+Enter queues.
-  await page.getByLabel("Message your agent").press("Control+Enter");
+  await page.goto("/");
+  const field = page.getByLabel("Message your agent");
+  await field.fill("Use pnpm instead");
+  // Until the saved choice arrives, a send to the running turn waits rather than guess steer.
+  await expect(
+    page.getByRole("button", { name: "Loading what Enter does while the agent works" }),
+  ).toBeDisabled();
+  await field.press("Enter");
+  expect(submissions).toBe(0);
+  await expect(field).toHaveValue("Use pnpm instead");
+  // With Queue loaded, Enter queues.
+  releasePreferences();
+  await expect(
+    page.getByRole("button", { name: "Queue until the current turn finishes", exact: true }),
+  ).not.toBeDisabled();
+  await field.press("Enter");
   const queue = page.getByRole("region", { name: "Queued messages" });
   await expect(queue).toContainText("Use pnpm instead");
   await expect(page.getByLabel("Message your agent")).toHaveValue("");

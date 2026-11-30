@@ -1107,7 +1107,9 @@ export function Composer({
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
 
   // While a run works, Enter (and the send button) does the chosen action and ⌘/Ctrl+Enter the other.
-  const [busySend, setBusySend] = useState<BusySend>(readBusySend);
+  // Null until the owner's saved choice loads: sends to a running turn wait for it.
+  const [busySend, setBusySend] = useState<BusySend | null>(readBusySend);
+  const [busySendError, setBusySendError] = useState("");
   const [modifierHeld, setModifierHeld] = useState(false);
   const [sendMenu, setSendMenu] = useState(false);
   const sendRoot = useRef<HTMLDivElement>(null);
@@ -1153,14 +1155,20 @@ export function Composer({
 
   /** Whether a send made now, with or without the modifier, steers the running turn. */
   const steers = (modifier: boolean) =>
-    running && (modifier ? otherBusySend(busySend) : busySend) === "steer";
+    running && busySend !== null && (modifier ? otherBusySend(busySend) : busySend) === "steer";
+
+  /** Whether a send now must wait: a run works and the owner's choice hasn't loaded yet. */
+  const busyUnknown = running && busySend === null;
 
   const steerSend = steers(modifierHeld);
   const modGlyph = modEnterGlyph();
 
   function pickBusySend(value: BusySend) {
-    saveBusySend(value);
+    setBusySendError("");
     setSendMenu(false);
+    saveBusySend(value).catch(() =>
+      setBusySendError("Could not save what Enter does while the agent works. Try again."),
+    );
   }
 
   // Escape twice while a run works stops it: the first press arms, a second within the window stops.
@@ -1220,7 +1228,7 @@ export function Composer({
   }
 
   async function submit(steer: boolean) {
-    if ((!content.trim() && !attachments.length) || pending || input.reading) return;
+    if ((!content.trim() && !attachments.length) || pending || input.reading || busyUnknown) return;
 
     const requestId =
       retry?.content === content &&
@@ -1278,7 +1286,13 @@ export function Composer({
             name="prompt"
             ref={field}
             rows={1}
-            placeholder={running ? "Queue for when it finishes…" : "Ask dolly…"}
+            placeholder={
+              running
+                ? busySend === "queue"
+                  ? "Queue for when it finishes…"
+                  : "Steer the running turn…"
+                : "Ask dolly…"
+            }
             value={content}
             maxLength={32768}
             disabled={pending}
@@ -1336,13 +1350,15 @@ export function Composer({
                 <button
                   type="submit"
                   className={`round-button send${running ? (steerSend ? " steer" : " queue") : ""}`}
-                  disabled={!hasDraft || pending || input.reading}
+                  disabled={!hasDraft || pending || input.reading || busyUnknown}
                   aria-label={
-                    running
-                      ? steerSend
-                        ? "Steer into the running turn"
-                        : "Queue until the current turn finishes"
-                      : "Send message"
+                    busyUnknown
+                      ? "Loading what Enter does while the agent works"
+                      : running
+                        ? steerSend
+                          ? "Steer into the running turn"
+                          : "Queue until the current turn finishes"
+                        : "Send message"
                   }
                   title={
                     running
@@ -1418,6 +1434,11 @@ export function Composer({
       {attachError && (
         <p role="alert" className="error-text">
           {attachError}
+        </p>
+      )}
+      {busySendError && (
+        <p role="alert" className="error-text">
+          {busySendError}
         </p>
       )}
     </div>
