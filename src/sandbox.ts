@@ -53,6 +53,7 @@ import {
 import * as Schema from "effect/Schema";
 import previewSupervisor from "../container/preview.py?raw";
 import { EXEC_SCRIPT } from "./exec-script";
+import { guidance } from "./guidance";
 import skillsInventory from "../container/skills.py?raw";
 
 const PREVIEW_DIRECTORY = "/workspace/.dolly-preview";
@@ -1610,7 +1611,8 @@ export class Sandbox extends DurableObject<Env> {
     return Effect.runPromise(
       this.permit.withPermit(
         attempt("preview.start", async () => {
-          if (this.livePreview()) throw new Error("A preview is already running; stop it first");
+          if (this.livePreview())
+            return guidance("preview_running", "A preview is already running; stop it first");
           await this.stopPreviewProcess();
           const container = await Effect.runPromise(this.container());
 
@@ -1699,7 +1701,10 @@ export class Sandbox extends DurableObject<Env> {
               };
             }
 
-            throw new Error(
+            await this.stopPreviewProcess("failed");
+
+            return guidance(
+              "dev_server_exited",
               `Dev server exited before it answered on port ${port}; fix the command and start again. Last log lines:\n${logTail(logs) || "(no output)"}`,
             );
           } catch (error) {

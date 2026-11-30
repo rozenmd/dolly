@@ -8,6 +8,7 @@ import {
   Papercuts,
   SIGNATURE_VERSION,
   papercutSignature,
+  shellCommands,
   toolFailure,
 } from "../src/papercuts";
 import { STEER_TOOL_SKIP } from "../src/steer-interrupt";
@@ -871,14 +872,25 @@ it("logs github and workspace failures with their real error, action and reposit
       "github",
       { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
     ],
+    // A readable repository without that pull request: an answer, not a failure.
+    [
+      "github",
+      { operation: { action: "read_pull_request", repository: "example/here", number: 201 } },
+    ],
   ] as const;
 
   let requests = 0;
+  const bodies: string[] = [];
 
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-    if (new URL(String(input)).hostname.endsWith("github.com"))
-      return Response.json({ message: "Not Found" }, { status: 404 });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+
+    if (url.hostname.endsWith("github.com"))
+      return url.pathname === "/repos/example/here"
+        ? Response.json({ id: 1, full_name: "example/here", private: false })
+        : Response.json({ message: "Not Found" }, { status: 404 });
     const index = requests++;
+    bodies.push(String(init?.body ?? ""));
 
     const call = calls[index];
 
@@ -930,7 +942,14 @@ it("logs github and workspace failures with their real error, action and reposit
     agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
   });
   await start();
+  // The model got the answer; the log never did.
+  await expect
+    .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
+      timeout: 4_000,
+    })
+    .toMatch(/not_found/);
   await expect.poll(async () => (await entries()).length).toBe(5);
+  expect((await entries()).some((row) => row.message.includes("example/here"))).toBe(false);
 
   const messages = (await entries()).map((row) => `${row.source} ${row.message}`);
   expect(messages.join("\n")).not.toContain("Effect.tryPromise");
@@ -1155,7 +1174,8 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
       stderr: `${fetch}${updates}\nwc: AGENTS.md: No such file or directory\n`,
       exitCode: 1,
     }),
-    { arguments: { command: "git fetch origin && wc -l AGENTS.md" } },
+    // A path the command did not name: a missing file it typed would be the agent's guess.
+    { arguments: { command: "git fetch origin && wc -l $(cat files.txt)" } },
   )!;
 
   expect(JSON.parse(stored).stderr).toBe("wc: AGENTS.md: No such file or directory");
@@ -1306,7 +1326,8 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
       "tool:shell",
       summary("git rev-parse HEAD; git grep -n mcp -- workers/app.ts; sed -n 1,5p a.html", "<p>"),
     ),
-  ).toBe("tool:shell|1|git");
+    // The status is the last command's, so it names the group.
+  ).toBe("tool:shell|1|sed");
   expect(
     papercutSignature(
       "tool:shell",
@@ -1612,4 +1633,299 @@ it("groups preview errors across ports, times and pages under the current signat
     );
     expect(papercutSignature("tool:preview", first)).not.toMatch(/\d/);
   }
+});
+
+it("never logs guidance: the tool answering as designed, from the replies the log filled with", () => {
+  const text = (value: { ok: false; code: string; message: string }) => ({
+    output: [{ type: "text" as const, text: JSON.stringify(value) }],
+  });
+
+  const github = (action: string, repository = "rozenmd/dolly") => ({
+    arguments: { operation: { action, repository } },
+  });
+
+  for (const [value, call] of [
+    [
+      { ok: false, code: "not_found", message: "rozenmd/dolly has no pull request #201" },
+      github("read_pull_request"),
+    ],
+    [
+      {
+        ok: false,
+        code: "not_found",
+        message: "golang/go has no file src/go.mod at go1.25 (the path or the ref does not exist)",
+      },
+      github("read_file", "golang/go"),
+    ],
+    [
+      {
+        ok: false,
+        code: "job_in_progress",
+        message:
+          "Job 900000000001 (unit tests) is in_progress; GitHub serves its log once the job completes. Use wait_for, then read it again.",
+      },
+      github("read_job_log", "example-org/secret-app"),
+    ],
+    [
+      {
+        ok: false,
+        code: "stale_commit",
+        message:
+          "The pull request head is now 6b378f460fd6f83bd6421596916282c206d17d43, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
+      },
+      github("create_review", "example-org/secret-app"),
+    ],
+    [
+      {
+        ok: false,
+        code: "preview_running",
+        message: "A preview is already running; stop it first",
+      },
+    ],
+    [
+      {
+        ok: false,
+        code: "dev_server_exited",
+        message:
+          "Dev server exited before it answered on port 5173; fix the command and start again. Last log lines:\nbash: line 1: ./node_modules/.bin/vite: No such file or directory",
+      },
+    ],
+    [
+      {
+        ok: false,
+        code: "selector_missing",
+        message:
+          'The page at http://preview-00000000-0000-4000-8000-000000000000.test/items loaded, but waitFor selector "#item-list" did not appear within 15 seconds; check the selector, or the path if the page redirected or shows an error.',
+      },
+    ],
+  ] as const)
+    expect(toolFailure(text(value), call)).toBeUndefined();
+
+  // A 404 for the repository itself, a refused log and other codes still point to a problem.
+  for (const [value, call] of [
+    [
+      { ok: false, code: "provider_error", message: "Provider returned HTTP 404: Not Found" },
+      github("read_file", "example/gone"),
+    ],
+    [
+      {
+        ok: false,
+        code: "job_log_unavailable",
+        message:
+          "GitHub refused the log for job 7 (HTTP 403). Logs need the Dolly GitHub App installed on rozenmd/dolly with Actions read access, and its owner in Settings → Accounts dolly can work in.",
+      },
+      github("read_job_log"),
+    ],
+    [{ ok: false, code: "workflow_denied", message: "Workflow changes are not allowed" }],
+  ] as const)
+    expect(toolFailure(text(value), call)).toBeTruthy();
+});
+
+it("skips agent path guesses and silenced probes in shell commands, but logs environment failures", () => {
+  const shell = (command: string, value: { stdout?: string; stderr?: string; exitCode: number }) =>
+    toolFailure(reply({ stdout: "", stderr: "", ...value }), { arguments: { command } });
+
+  // From the catch-all groups `tool:shell|1|git`, `|1|sed`, `|1|curl`, `|2|grep`, `|2|git`,
+  // `|1|cat`, `|2|ls` and the missing-path ones: the agent's own guesses.
+  for (const [command, value] of [
+    // The last command is rg or grep answering "no"; the `|` inside its quotes is not a pipe.
+    [
+      "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'Widget|Gadget|render-item|exportItems|itemData\\.size' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
+      { stdout: "./AGENTS.md\n./worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
+    ],
+    [
+      "sed -n '1338,1428p' src/sandbox.ts; nl -ba test/container/dev-engines.test.ts | sed -n '17,53p'; rg -n 'enableInternet: false|without.*network|outside.*network' test/container",
+      { stdout: "    53\t    expect(", exitCode: 1 },
+    ],
+    [
+      'curl -s http://browser.workspace/json/version; echo; hostname -I 2>/dev/null; ls web/node_modules/.bin | grep -i -E "^vite$|playwright|puppeteer"; ls node_modules/.bin | grep -iE "playwright|puppeteer"',
+      { stdout: '{"Browser":"Cloudflare Browser Run"}\n10.0.0.1 fd00::11', exitCode: 1 },
+    ],
+    // A heredoc's body is not commands: the status is the grep after it.
+    [
+      "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'items' src/routes/items.ts",
+      { stdout: " 3 files changed, 38 insertions(+), 27 deletions(-)", exitCode: 1 },
+    ],
+    // Its stderr sent to /dev/null: a probe the agent expected might fail.
+    [
+      "cat AGENTS.md | head -80; echo ----; cd services/api; cat config.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
+      { stdout: '  "name": "api",\n}', exitCode: 1 },
+    ],
+    [
+      'grep -rn "schema.sql" packages/db/package.json package.json 2>/dev/null; ls packages/db packages/db/scripts 2>/dev/null',
+      { stdout: "packages/db:\nAGENTS.md\npackage.json", exitCode: 2 },
+    ],
+    [
+      "git ls-files | grep -iE 'docker|compose' ; ls -la; cat AGENTS.md CLAUDE.md 2>/dev/null | head -50; ls .claude .agents 2>/dev/null",
+      { stdout: "… `main`. The deploy workflow", exitCode: 2 },
+    ],
+    // Paths the command named that don't exist, on stderr or (with 2>&1) at the end of stdout.
+    [
+      "grep -rho '\"ACCESS_[A-Z_]*\"[^}]*' .cloudflare/output 2>/dev/null | head -4; ls .cloudflare/output/v1/workers/default/",
+      {
+        stderr:
+          "ls: cannot access '.cloudflare/output/v1/workers/default/': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "git show -s --format='%P %s'; sed -n '146,170p' web/src/workspace-app.tsx; cat web/src/main.tsx",
+      {
+        stdout: "abc Fix",
+        stderr: "cat: web/src/main.tsx: No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cat AGENTS.md web/AGENTS.md; rg -n 'worker' web/config* worker/config*",
+      {
+        stderr:
+          "rg: web/config*: No such file or directory (os error 2)\nrg: worker/config*: No such file or directory (os error 2)",
+        exitCode: 2,
+      },
+    ],
+    [
+      'cd web && f=$(find node_modules/left-pad/dist/esm -name index.js | head -1); grep -n "leftPad" $f | head -20; grep -n \'"version"\' node_modules/left-pad/package.json',
+      {
+        stderr:
+          "find: ‘node_modules/left-pad/dist/esm’: No such file or directory\ngrep: node_modules/left-pad/package.json: No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cd /tmp; npm config get registry; ls /usr/lib/x86_64-linux-gnu/libexample*",
+      {
+        stdout: "https://registry.npmjs.org/",
+        stderr:
+          "ls: cannot access '/usr/lib/x86_64-linux-gnu/libexample*': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+    [
+      "cp /tmp/fixed-list.tsx src/components/list.tsx && sleep 2",
+      { stderr: "cp: cannot stat '/tmp/fixed-list.tsx': No such file or directory", exitCode: 1 },
+    ],
+    [
+      "head -5 go.mod; grep -n toolchain go.mod; ls .terraform-version 2>&1",
+      {
+        stdout:
+          "module github.com/example-org/terraform-provider-example\n\ngo 1.25.5\nls: cannot access '.terraform-version': No such file or directory",
+        exitCode: 2,
+      },
+    ],
+  ] as const)
+    expect(shell(command, value), command).toBeUndefined();
+
+  // Real failures still log: the environment, not the agent's typing.
+  for (const [command, value, signature] of [
+    [
+      "cat AGENTS.md worker/AGENTS.md; cat package.json; npx --yes pnpm@latest install",
+      {
+        stderr:
+          "npm error code EBADDEVENGINES\nnpm error EBADDEVENGINES The developer of this package has specified the following through devEngines",
+        exitCode: 1,
+      },
+      "tool:shell|1|npm error code ebaddevengines",
+    ],
+    [
+      "curl -fsSL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip",
+      { stderr: "curl: (22) The requested URL returned error: 403", exitCode: 22 },
+      "tool:shell|22|curl: (<n>) the requested url returned error: <n>",
+    ],
+    [
+      "ls /usr/bin/sq*; terraform version",
+      { stderr: "bash: line 1: terraform: command not found", exitCode: 127 },
+      "tool:shell||command not found: terraform",
+    ],
+    // A thrown error on stdout outranks a silenced or no-match ending.
+    [
+      'grep -n "apt-get\\|python3" Dockerfile | head -20; python3 -c "import yaml" 2>&1; which strings go terraform',
+      {
+        stdout:
+          "12:RUN apt-get install -y\nTraceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nModuleNotFoundError: No module named 'yaml'\n/usr/bin/strings",
+        exitCode: 1,
+      },
+      "tool:shell|1|modulenotfounderror: no module named 'yaml'",
+    ],
+    [
+      "nl -ba src/components/list.tsx | sed -n '65,115p'; git cat-file -p HEAD:src/x.tsx",
+      { stderr: "fatal: git cat-file: could not get object info", exitCode: 128 },
+      "tool:shell|128|fatal: git cat-file: could not get object info",
+    ],
+    // A missing path the command did not name, as a `cd $(npm root -g)/npm` into a broken prefix.
+    [
+      'cd $(npm root -g)/npm && grep -rn "devEngines" lib | head -20',
+      {
+        stderr:
+          "bash: line 1: cd: /home/node/.cache/dolly-node/24.22.2/lib/node_modules/npm: No such file or directory",
+        exitCode: 1,
+      },
+      "tool:shell|1|bash: line <n>: cd: <path>: no such file or directory",
+    ],
+    // A thrown error on stdout outranks a missing path on stderr from an earlier command.
+    [
+      `cat missing.txt; node -e 'throw new Error("build failed")' 2>&1`,
+      {
+        stdout:
+          '[eval]:1\nthrow new Error("build failed")\n^\n\nError: build failed\n    at [eval]:1:7',
+        stderr: "cat: missing.txt: No such file or directory",
+        exitCode: 1,
+      },
+      "tool:shell|1|cat: missing.txt: no such file or directory",
+    ],
+    // Without pipefail a pipeline's status is its last command's, which names the group, unless
+    // that is an output filter like tail.
+    [
+      `printf '%s\n' data | node -e 'console.log("checks failed"); process.exitCode = 1'`,
+      { stdout: "checks failed", exitCode: 1 },
+      "tool:shell|1|node",
+    ],
+    [
+      "cd web && pnpm test 2>&1 | tail -30",
+      { stdout: "Tests 1 failed", exitCode: 1 },
+      "tool:shell|1|pnpm",
+    ],
+    // Mixed with a missing path, another error still logs.
+    [
+      "cat missing.txt; pnpm build",
+      {
+        stderr: "cat: missing.txt: No such file or directory\nError: Build failed with 1 error",
+        exitCode: 1,
+      },
+      "tool:shell|1|error: build failed with <n> error",
+    ],
+    // An unsilenced command that printed only to stdout is still a failure, keyed on the command
+    // whose status it is.
+    [
+      "cat package.json; pnpm lint",
+      { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
+      "tool:shell|1|pnpm",
+    ],
+    // Also when the stored command is clipped before that part.
+    [
+      `git status; ${"sed -n '1,80p' src/papercuts.ts; ".repeat(10)}pnpm lint`,
+      { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
+      "tool:shell|1|pnpm",
+    ],
+  ] as const) {
+    const logged = shell(command, value);
+    expect(logged, command).toBeTruthy();
+    expect(papercutSignature("tool:shell", logged!)).toBe(signature);
+  }
+});
+
+it("splits shell commands outside quotes, substitutions and heredocs", () => {
+  expect(
+    shellCommands(
+      `cd web && f=$(find a | head -1); grep -n "a|b;c" $f 2>&1 | tail -3 # x | y\nnode <<'JS'\nconsole.log("a && b | c")\nJS\nrg 'x|y' || echo none & wait`,
+    ),
+  ).toEqual([
+    ["cd web"],
+    ["f=$(find a | head -1)"],
+    ['grep -n "a|b;c" $f 2>&1', "tail -3"],
+    ["node <<'JS'"],
+    ["rg 'x|y'"],
+    ["echo none"],
+    ["wait"],
+  ]);
 });

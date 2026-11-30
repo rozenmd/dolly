@@ -263,6 +263,7 @@ import {
 import { SlackThreads } from "./slack-inbox";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { normalizeEffort, ultrafastPlan } from "./model-capabilities";
+import { guidance, GuidanceError } from "./guidance";
 import {
   defaultsView,
   effectiveDefaultModel,
@@ -1102,13 +1103,24 @@ export class Agent extends DurableObject<Env> {
               PreviewOutbound: LoopbackForExport<typeof PreviewOutbound>;
             };
 
-            return capturePreview(
-              this.env,
-              exports.PreviewOutbound({ props: { sandboxId, token, hostname } }),
-              hostname,
-              parsed,
-              active?.config.networkHosts,
-            );
+            try {
+              return await capturePreview(
+                this.env,
+                exports.PreviewOutbound({ props: { sandboxId, token, hostname } }),
+                hostname,
+                parsed,
+                active?.config.networkHosts,
+              );
+            } catch (error) {
+              // The agent's to fix, so a reply rather than a failure (guidance.ts).
+              if (!(error instanceof GuidanceError)) throw error;
+
+              return {
+                output: [
+                  { type: "text", text: JSON.stringify(guidance(error.code, error.message)) },
+                ],
+              };
+            }
           }
 
           let result;

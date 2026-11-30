@@ -2,6 +2,7 @@ import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { STEER_TOOL_SKIP } from "./steer-interrupt";
+import { isGuidanceCode } from "./guidance";
 
 export const RESOLUTION_REASONS = [
   "fixed",
@@ -130,7 +131,7 @@ export const DUPLICATE_WINDOW_MS = 10_000;
  * The version of {@link papercutSignature}. Raising it recomputes the signatures of open entries
  * once, at the next start, so groups made by an older algorithm merge or split as the new one says.
  */
-export const SIGNATURE_VERSION = 3;
+export const SIGNATURE_VERSION = 4;
 
 /**
  * A page's serialized budget. Tool results past 50 KiB are cut, which would drop `more` and
@@ -598,6 +599,8 @@ const ToolReply = Schema.fromJsonString(
     // Written by summarize below, read back when computing signatures.
     stdoutTail: Schema.optional(Schema.String),
     command: Schema.optional(Schema.String),
+    // Written by summarize for a clipped command: the program whose status it exited with.
+    program: Schema.optional(Schema.String),
     // A workspace setup status (`ready`, `installing`, `warning`): its error is an install log's tail.
     state: Schema.optional(Schema.Json),
     message: Schema.optional(Schema.Json),
@@ -671,35 +674,6 @@ function setupError(error: string) {
   return problems >= 0 ? head(log.slice(problems), FIELD_MAX) : tail(log, FIELD_MAX);
 }
 
-/** Commands whose exit 1 means "no": no match, no difference, condition false. */
-const ANSWERS_NO = /^(?:grep|egrep|fgrep|rg|diff|cmp|test|\[|git\s+(?:diff|grep))(?:\s|$)/;
-
-/**
- * Expected outcomes that are not failures: a shell command that exits 1 with nothing on stderr
- * and either nothing on stdout or a final command such as grep, diff or test, which exit 1 to
- * answer "no" (no match, no difference). Test runners also exit 1 with an empty stderr but print
- * their failures to stdout, so those are still logged.
- */
-function expectedOutcome(reply: Reply, command: string | undefined) {
-  if (
-    reply.exitCode !== 1 ||
-    reply.timedOut ||
-    reply.ok === false ||
-    reply.error ||
-    (reply.stderr ?? "").replace(OMITTED, "").trim()
-  )
-    return false;
-
-  // The status of a list or pipeline is its last command's.
-  const last =
-    (command ?? "")
-      .split(/&&|\|\||;|\||\n/)
-      .at(-1)
-      ?.trim() ?? "";
-
-  return !(reply.stdout ?? "").trim() || ANSWERS_NO.test(last);
-}
-
 /**
  * Progress lines tools print on stderr whatever the outcome, which never name a failure:
  * - git: `From <url>`, `To <url>`, ` * branch <sha> -> FETCH_HEAD`, `   a1b2c3d..e4f5a6b  main -> origin/main`,
@@ -735,6 +709,185 @@ const withoutProgress = (stderr: string) =>
     .trim();
 
 /**
+ * A shell command as a list of pipelines, each a list of its commands' text: split on `;`, `&&`,
+ * `||`, `&`, newlines and `|` outside quotes, `$(…)`, subshells and comments, with heredoc bodies
+ * left out. Enough to tell which command a status came from, not a full shell parser.
+ */
+export function shellCommands(command: string) {
+  const list: string[][] = [[]];
+  let current = "";
+  let quote: string | undefined;
+  let depth = 0;
+  const heredocs: { delimiter: string; strip: boolean }[] = [];
+
+  const end = (pipe: boolean) => {
+    list.at(-1)!.push(current.trim());
+    current = "";
+
+    if (!pipe) list.push([]);
+  };
+
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]!;
+    const next = command[index + 1];
+
+    if (quote) {
+      current += char;
+
+      if (char === "\\" && quote === '"') current += command[++index] ?? "";
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+
+    if (char === "\\") {
+      current += char + (command[++index] ?? "");
+      continue;
+    }
+
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      current += char;
+      continue;
+    }
+
+    if (char === "#" && (index === 0 || /\s/.test(command[index - 1]!))) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
+      continue;
+    }
+
+    if (char === "<" && next === "<" && command[index + 2] !== "<") {
+      const match = /^<<(-?)\s*(['"]?)([\w.-]+)\2/.exec(command.slice(index));
+
+      if (match) {
+        heredocs.push({ delimiter: match[3]!, strip: match[1] === "-" });
+        current += match[0];
+        index += match[0].length - 1;
+        continue;
+      }
+    }
+
+    if (char === "(") depth++;
+    else if (char === ")" && depth > 0) depth--;
+
+    if (char === "\n" && heredocs.length > 0) {
+      // Each body runs to its delimiter alone on a line.
+      let at = index + 1;
+
+      for (const { delimiter, strip } of heredocs.splice(0)) {
+        while (at <= command.length) {
+          const stop = command.indexOf("\n", at);
+          const line = command.slice(at, stop < 0 ? command.length : stop);
+          at = stop < 0 ? command.length + 1 : stop + 1;
+
+          if ((strip ? line.replace(/^\t+/, "") : line) === delimiter) break;
+        }
+      }
+
+      if (depth === 0) end(false);
+      index = at - 1;
+      continue;
+    }
+
+    if (depth > 0) {
+      current += char;
+      continue;
+    }
+
+    if ((char === "&" && next === "&") || (char === "|" && next === "|")) {
+      end(false);
+      index++;
+    } else if (char === ";" || char === "\n") end(false);
+    else if (char === "|") {
+      end(true);
+
+      if (next === "&") index++;
+    } else if (char === "&" && next !== ">" && !/[<>]/.test(command[index - 1] ?? "")) end(false);
+    else current += char;
+  }
+
+  end(false);
+
+  return list.flatMap((pipeline) => {
+    const commands = pipeline.filter(Boolean);
+
+    return commands.length > 0 ? [commands] : [];
+  });
+}
+
+/** Commands whose exit 1 means "no": no match, no difference, condition false. */
+const ANSWERS_NO = /^(?:grep|egrep|fgrep|rg|diff|cmp|test|\[|git\s+(?:diff|grep))(?:\s|$)/;
+
+/** Commands that look at files and paths, whose failures are about the path they were given. */
+const PROBE =
+  /^(?:cat|ls|head|tail|sed|awk|nl|wc|stat|file|find|grep|egrep|fgrep|rg|diff|cmp|test|\[|readlink|realpath|du|tree|which|type|command\s+-v)(?:\s|$)/;
+
+/** Its stderr thrown away (`2>/dev/null`, `&>/dev/null`): the agent expected it might fail. */
+const SILENCED = /(?:^|\s)(?:2|&)>\s*\/dev\/null(?:\s|$)/;
+
+/**
+ * `ls: cannot access 'x': No such file or directory`, `cat: x: No such file or directory`,
+ * `rg: x: No such file or directory (os error 2)`, `cp: cannot stat 'x': …`, `find: ‘x’: …`.
+ * Never a shell's own line (`bash: line 1: cd: x: …`, `bash: ./x: …`), which may be an environment's.
+ */
+const MISSING_PATH =
+  /^(?!(?:\S*\/)?[a-z]*sh:)[\w.-]+: (?:cannot (?:access|stat|open) |can't read )?['‘"]?(.+?)['’"]?(?: for reading)?: No such file or directory(?: \(os error 2\))?$/;
+
+/** A missing file or directory the command itself named: the agent's guess, not the sandbox's fault. */
+function namedMissingPath(line: string, command: string) {
+  const path = MISSING_PATH.exec(line.replace(ANSI, "").trim())?.[1];
+
+  return path !== undefined && path.length > 0 && command.includes(path.replace(/(.)\/$/, "$1"));
+}
+
+/**
+ * Expected outcomes that are not failures, all with exit 1 or 2:
+ * - grep, diff or test answering "no" (exit 1, nothing on stderr), or exit 1 with nothing at all;
+ * - a file-inspecting command whose stderr the agent sent to /dev/null, like `cat AGENTS.md
+ *   2>/dev/null`, ending the command;
+ * - stderr (or, with nothing on stderr, stdout's last line) saying only that paths the command
+ *   named do not exist: the agent guessed a path.
+ * The status of a list is its last pipeline's, and a pipeline's its last command's. Test runners
+ * exit 1 with an empty stderr but print their failures to stdout, so those are still logged, as
+ * is anything that printed a thrown error.
+ */
+function expectedOutcome(reply: Reply, command: string | undefined) {
+  if (
+    (reply.exitCode !== 1 && reply.exitCode !== 2) ||
+    reply.timedOut ||
+    reply.ok === false ||
+    reply.error
+  )
+    return false;
+
+  const full = command ?? "";
+  const last = shellCommands(full).at(-1)?.at(-1) ?? "";
+  const stdout = (reply.stdout ?? "").trim();
+
+  const stderr = withoutProgress((reply.stderr ?? "").replace(OMITTED, ""))
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  // A thrown error on stdout (`node … 2>&1`) is evidence of its own, whatever else went wrong.
+  if (thrownLine(stdout)) return false;
+
+  if (stderr.length > 0) return stderr.every((line) => namedMissingPath(line, full));
+
+  // Progress lines alone still say something ran and failed, like a fetch.
+  if (
+    reply.exitCode === 1 &&
+    !(reply.stderr ?? "").replace(OMITTED, "").trim() &&
+    (!stdout || ANSWERS_NO.test(last))
+  )
+    return true;
+
+  return (
+    (PROBE.test(last) && SILENCED.test(last)) ||
+    namedMissingPath(stdout.split(/\r?\n/).at(-1) ?? "", full)
+  );
+}
+
+/**
  * A compact record of a failed JSON reply: the facts needed to triage it, never its whole output
  * (file contents, diffs and install logs belong to the session, not the log).
  */
@@ -760,6 +913,10 @@ function summarize(
     ...(reply.ok === false && { ok: false }),
     ...(isSetup(reply) && { state: setupState(reply) }),
     ...(command && { command: head(command, COMMAND_MAX) }),
+    // A clipped command may have lost the part its status came from: name that program.
+    ...(command &&
+      command.length > COMMAND_MAX &&
+      commandName(command) && { program: head(commandName(command), FIELD_MAX) }),
     ...(error && { error: isSetup(reply) ? setupError(error) : head(error, FIELD_MAX) }),
     ...(message && { message: head(message, FIELD_MAX) }),
     ...(code && { code: head(code, FIELD_MAX) }),
@@ -780,6 +937,7 @@ export function toolFailure(
   safe: (text: string) => string = (text) => text,
 ): string | undefined {
   const failures: string[] = [];
+  let guided = false;
   const command = Option.getOrUndefined(decodeCommand(call?.arguments))?.command;
   const operation = Option.getOrUndefined(decodeOperation(call?.arguments))?.operation;
 
@@ -799,6 +957,17 @@ export function toolFailure(
 
     const value = parsed.value;
 
+    // The tool answering as designed, such as "no such pull request" (guidance.ts).
+    if (
+      value.ok === false &&
+      isGuidanceCode(value.code) &&
+      value.exitCode === undefined &&
+      !value.error
+    ) {
+      guided = true;
+      continue;
+    }
+
     if (
       value.ok === false ||
       value.error ||
@@ -814,7 +983,8 @@ export function toolFailure(
     }
   }
 
-  if (!failures.length) return result.isError ? "Tool failed without details" : undefined;
+  if (!failures.length)
+    return result.isError && !guided ? "Tool failed without details" : undefined;
 
   // Name the github action and repository, so its failures can be told apart. JSON summaries carry
   // them as fields above; plain text gets a last context line, which signatures ignore.
@@ -950,24 +1120,64 @@ function missingCommand(stderr: string) {
 }
 
 /**
- * The program a shell command ran first, for failures that say nothing else: `pnpm` for
- * `cd web && pnpm test`. Leading `cd`s and variable assignments are skipped; paths keep only
- * their last part.
+ * The program whose status a shell command exited with, for failures that say nothing else: the
+ * last command of its last pipeline (`node` for `printf x | node check.js`, `rg` for
+ * `cat a; rg x`), passing over output filters such as `tail` or `grep` at its end to the command
+ * they trim (`pnpm` for `cd web && pnpm test 2>&1 | tail`): a timeout or a kill is that
+ * command's, and a filter's own failure says little. Trailing `cd`s, leading variable
+ * assignments and paths are skipped. A command clipped by an older summary (ending in `…`) loses
+ * its partial last part first.
  */
 export function commandName(command: string | undefined) {
-  for (const segment of (command ?? "").split(/&&|\|\||;|\||\n/)) {
-    const word = segment
-      .trim()
-      .replace(/^[({!\s]+/, "")
-      .split(/\s+/)
-      .find((candidate) => !/^[A-Za-z_]\w*=/.test(candidate));
+  const clipped = (command ?? "").endsWith("…");
+  const pipelines = shellCommands(command ?? "");
+
+  if (clipped) pipelines.pop();
+
+  for (const pipeline of pipelines.reverse()) {
+    const words = pipeline.map(program);
+    const word = words.findLast((candidate) => !FILTERS.has(candidate)) ?? words[0];
 
     if (!word || word === "cd") continue;
 
-    return word.replace(/["'`]/g, "").split("/").at(-1) ?? "";
+    return word;
   }
 
   return "";
+}
+
+/** Commands that only trim or reshape the output piped into them. */
+const FILTERS = new Set([
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "sed",
+  "awk",
+  "cut",
+  "tr",
+  "sort",
+  "uniq",
+  "wc",
+  "tee",
+  "cat",
+  "less",
+  "more",
+  "column",
+  "nl",
+  "jq",
+]);
+
+/** A command's program: its first word after variable assignments, without quotes or path. */
+function program(command: string) {
+  const word = command
+    .replace(/^[({!\s]+/, "")
+    .split(/\s+/)
+    .find((candidate) => !/^[A-Za-z_]\w*=/.test(candidate));
+
+  return word === undefined ? "" : (word.replace(/["'`]/g, "").split("/").at(-1) ?? "");
 }
 
 /** Strip what varies between repeats of the same failure: times, ids, hashes, paths, numbers. */
@@ -1037,6 +1247,7 @@ export function papercutSignature(source: string, logged: string) {
       keyLine(text(reply.error) ?? "", setupLike(source, reply) ? EXITED : undefined) ||
       keyLine(text(reply.message) ?? "") ||
       thrownLine(stdout) ||
+      reply.program ||
       commandName(reply.command) ||
       (reply.timedOut ? "timed out" : "");
   } else if (message.trimStart().startsWith("{")) {

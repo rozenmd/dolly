@@ -46,6 +46,7 @@ import {
 import type { Env } from "./env";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReviewContext } from "./review-prompt";
+import { guidance } from "./guidance";
 
 import {
   GITHUB_APP_GRANT_PERMISSIONS,
@@ -1683,6 +1684,29 @@ function makeGitHub(
   const readApi = (repository: string, path: string) => readWith(repository, path, json);
 
   /**
+   * A 404 from this request itself, never from the reads around it (the repository check, token
+   * minting), marked `object` so execute can tell an absent file, pull request, run or job from
+   * a failure anywhere else in the operation.
+   */
+  const objectJson: Get<unknown> = (path, token) =>
+    api(path, token).pipe(
+      Effect.mapError((error) =>
+        Option.isSome(
+          Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Literal(404) }))(error.details),
+        )
+          ? new OperationError({
+              operation: error.operation,
+              message: error.message,
+              details: { status: 404, object: true },
+            })
+          : error,
+      ),
+    );
+
+  /** Read the one object an action asks for: see {@link objectJson}. */
+  const readObject = (repository: string, path: string) => readWith(repository, path, objectJson);
+
+  /**
    * Items `[(page - 1) * perPage, page * perPage)` of a REST list. A batch over the 1 MiB
    * response bound is read again as ten smaller batches, down to single items: GitHub caps a
    * comment at 65,536 characters, so one always fits.
@@ -2028,7 +2052,72 @@ function makeGitHub(
     return done(false);
   });
 
-  const execute = Effect.fn("GitHub.execute")(function* (
+  /**
+   * What a read that GitHub answered 404 was looking for, when that is one object in a repository
+   * (its file, pull request, run or job), so an absent object can be told from an unreadable
+   * repository. Undefined for the actions whose 404 says nothing about one object.
+   */
+  const missingObject = (op: typeof GitHubRequest.Type.operation) => {
+    switch (op.action) {
+      case "read_file":
+        return `${op.repository} has no file ${op.path} at ${op.ref} (the path or the ref does not exist)`;
+      case "list_files":
+        return `${op.repository} has no directory ${op.path ?? "/"} at ${op.ref} (the path or the ref does not exist)`;
+      case "read_pull_request":
+      case "list_pull_request_files":
+      case "read_pull_request_checks":
+        return `${op.repository} has no pull request #${op.number}`;
+      case "list_workflow_jobs":
+        return `${op.repository} has no workflow run ${op.run_id}`;
+      case "read_job_log":
+        return `${op.repository} has no Actions job ${op.job_id}`;
+      default:
+        return undefined;
+    }
+  };
+
+  /** A 404 from the requested object's own read (readObject), not from any other request. */
+  const objectNotFound = Schema.decodeUnknownOption(
+    Schema.Struct({ status: Schema.Literal(404), object: Schema.Literal(true) }),
+  );
+
+  /**
+   * The boundary between an answer and a misconfiguration: a read's 404 is `not_found` guidance
+   * (guidance.ts, never a papercut) only when it came from the requested object's own request
+   * (readObject) and the repository itself is readable, which costs one more request on that
+   * path. A 404 for the repository (it doesn't exist, it's private to an
+   * owner who isn't approved, or the App can't see it) stays a provider_error, as do 404s from
+   * writes, whose objects the agent has just read.
+   */
+  const execute = (
+    input: typeof GitHubRequest.Type,
+    options: { ownThreadsOnly?: boolean; head?: string } = {},
+  ) =>
+    executeOperation(input, options).pipe(
+      Effect.catchTag("OperationError", (error) => {
+        const missing = missingObject(input.operation);
+
+        // Only the object's own read: a 404 from a later request (a PR's check runs) or from
+        // minting a token says nothing about whether the object exists.
+        if (
+          missing === undefined ||
+          !("repository" in input.operation) ||
+          Option.isNone(objectNotFound(error.details))
+        )
+          return Effect.fail(error);
+        const repository = input.operation.repository;
+
+        return readApi(repository, `/repos/${repository}`).pipe(
+          Effect.matchEffect({
+            onFailure: () => Effect.fail(error),
+            onSuccess: () => Effect.succeed(guidance("not_found", missing)),
+          }),
+        );
+      }),
+      Effect.withSpan("GitHub.execute"),
+    );
+
+  const executeOperation = Effect.fn("GitHub.executeOperation")(function* (
     input: typeof GitHubRequest.Type,
     options: { ownThreadsOnly?: boolean; head?: string } = {},
   ): Effect.fn.Return<typeof GitHubReply.Type, OperationError> {
@@ -2039,7 +2128,7 @@ function makeGitHub(
       const ref = encodeURIComponent(op.ref);
       const range = { offset: op.offset, limit: op.limit };
 
-      const file = yield* readApi(
+      const file = yield* readObject(
         op.repository,
         `/repos/${op.repository}/contents/${encoded}?ref=${ref}`,
       ).pipe(
@@ -2061,7 +2150,7 @@ function makeGitHub(
               // The directory listing names the file's blob without inlining its content.
               const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
 
-              const listing = yield* readApi(
+              const listing = yield* readObject(
                 op.repository,
                 `/repos/${op.repository}/contents/${parent}?ref=${ref}`,
               ).pipe(Effect.flatMap(decode(BlobListing)));
@@ -2072,7 +2161,7 @@ function makeGitHub(
                 return yield* new OperationError({
                   operation: "github.file",
                   message: `${op.path} is not a file at ${op.ref}`,
-                  details: null,
+                  details: { status: 404, object: true },
                 });
 
               return { path: entry.path, sha: entry.sha };
@@ -2109,7 +2198,7 @@ function makeGitHub(
       // repository exceeds the 1 MiB provider response limit.
       const directory = (op.path ?? "").split("/").map(encodeURIComponent).join("/");
 
-      const listing = yield* readApi(
+      const listing = yield* readObject(
         op.repository,
         `/repos/${op.repository}/contents/${directory}?ref=${encodeURIComponent(op.ref)}`,
       ).pipe(
@@ -2147,9 +2236,10 @@ function makeGitHub(
     }
 
     if (op.action === "read_pull_request") {
-      const pull = yield* readApi(op.repository, `/repos/${op.repository}/pulls/${op.number}`).pipe(
-        Effect.flatMap(decode(PullDetails)),
-      );
+      const pull = yield* readObject(
+        op.repository,
+        `/repos/${op.repository}/pulls/${op.number}`,
+      ).pipe(Effect.flatMap(decode(PullDetails)));
 
       return {
         ok: true,
@@ -2181,7 +2271,7 @@ function makeGitHub(
     if (op.action === "list_pull_request_files") {
       const page = op.page ?? 1;
 
-      const files = yield* readApi(
+      const files = yield* readObject(
         op.repository,
         `/repos/${op.repository}/pulls/${op.number}/files?per_page=${FILES_PER_PAGE}&page=${page}`,
       ).pipe(Effect.flatMap(decode(Schema.Array(PullFile))));
@@ -2249,7 +2339,7 @@ function makeGitHub(
     if (op.action === "read_pull_request_checks") {
       const root = `/repos/${op.repository}`;
 
-      const pull = yield* readApi(op.repository, `${root}/pulls/${op.number}`).pipe(
+      const pull = yield* readObject(op.repository, `${root}/pulls/${op.number}`).pipe(
         Effect.flatMap(decode(PullDetails)),
       );
 
@@ -2277,7 +2367,7 @@ function makeGitHub(
     }
 
     if (op.action === "list_workflow_jobs") {
-      const listing = yield* readApi(
+      const listing = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/runs/${op.run_id}/jobs?filter=latest&per_page=100`,
       ).pipe(Effect.flatMap(decode(ActionsJobs)));
@@ -2310,7 +2400,7 @@ function makeGitHub(
     if (op.action === "read_job_log") {
       // Reading the job first confirms the repository is readable (public, or an allowed owner)
       // and says whether a log can exist yet.
-      const job = yield* readApi(
+      const job = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
       ).pipe(Effect.flatMap(decode(ActionsJob)));
@@ -2330,7 +2420,7 @@ function makeGitHub(
       if (job.status !== "completed")
         return {
           ok: false,
-          code: "job_log_unavailable",
+          code: "job_in_progress",
           message: `Job ${job.id} (${job.name}) is ${job.status}; GitHub serves its log once the job completes. Use wait_for, then read it again.`,
         };
 
@@ -2357,16 +2447,21 @@ function makeGitHub(
         ),
       );
 
+      if (!download.ok && (download.status === 410 || download.status === 404))
+        return {
+          ok: false,
+          code: "not_found",
+          message: `GitHub has no log for job ${job.id} (HTTP ${download.status}): it may have expired or been deleted.`,
+        };
+
       if (!download.ok)
         return {
           ok: false,
           code: "job_log_unavailable",
           message:
-            download.status === 410 || download.status === 404
-              ? `GitHub has no log for job ${job.id} (HTTP ${download.status}): it may have expired or been deleted.`
-              : download.status === 403 || download.status === 401
-                ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
-                : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
+            download.status === 403 || download.status === 401
+              ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
+              : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
         };
 
       const note = download.cut ? "The log exceeds 64 MiB; only its first 64 MiB were read." : null;
