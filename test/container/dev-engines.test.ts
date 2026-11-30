@@ -8,7 +8,7 @@ it("installs with the pnpm a repository pins only through devEngines.packageMana
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const config = workspaceConfig({ repository: "fixture/dev-engines" }, "dev-engines");
   // Not latest, so the shim must report the pinned release rather than whatever npx resolves.
-  const pinned = "12.21.0";
+  const pinned = "12.20.0";
 
   const manifest = JSON.stringify({
     name: "dev-engines-fixture",

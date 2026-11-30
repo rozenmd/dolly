@@ -1068,27 +1068,27 @@ it("keys a Node crash on its error line, not on Node's boilerplate or code frame
 });
 
 it("keys a setup warning on what failed, not on the head of an install log cut to its tail", () => {
-  // onlineornot-next's `.agents/setup exited 22`, split into groups by where the tail started.
+  // A repository's `.agents/setup exited 22`, split into groups by where the tail started.
   const log = (start: string) =>
     [
       start,
-      ".../node_modules/.pnpm-efceae3c postinstall: Done",
-      ".../node_modules/@sentry/.pnpm-efceae3c postinstall$ node ./scripts/install.js",
-      "Agent skills awaiting approval: @tanstack/react-router, better-result.",
+      ".../node_modules/.pnpm-3f9a1c07 postinstall: Done",
+      ".../node_modules/@sentry/.pnpm-3f9a1c07 postinstall$ node ./scripts/install.js",
+      "Agent skills awaiting approval: @tanstack/react-router, example-skill.",
       'Run "pnpm approve" to review them.',
       "devDependencies:",
-      "+ typescript 7.0.2",
-      "Done in 42.5s using pnpm v12.21.0",
-      "npm notice New major version of npm available! 11.19.1 -> 12.2.3",
+      "+ typescript 5.0.0",
+      "Done in 42.5s using pnpm v10.0.0",
+      "npm notice New major version of npm available! 10.0.0 -> 11.0.0",
       "Setup finished with problems:",
       "- .agents/setup exited 22",
       "",
     ].join("\n");
 
   const heads = [
-    `odules/.pnpm-efceae3c postinstall$ node -e "import('./config/scripts/postinstall.js').catch(() => void 0)"`,
-    "odules/.pnpm-65eb1774 postinstall: Done",
-    `('./config/scripts/postinstall.js').catch(() => void 0)"`,
+    `odules/.pnpm-3f9a1c07 postinstall$ node -e "import('./scripts/postinstall.js').catch(() => void 0)"`,
+    "odules/.pnpm-b82d4e51 postinstall: Done",
+    `('./scripts/postinstall.js').catch(() => void 0)"`,
   ];
 
   const signatures = heads.map((start) =>
@@ -1146,20 +1146,20 @@ it("keys a setup warning on what failed, not on the head of an install log cut t
 
 it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing the key line", () => {
   const fetch =
-    "From http://github.workspace/onlineornot/onlineornot-next\n * branch            c91656966bfcc08bae1b7f4ea60d378fb5103cf0 -> FETCH_HEAD\n";
+    "From http://github.workspace/example-org/secret-app\n * branch            5e2b8d0c4a7f19e3b6d2c8a04f7e1b9d3c6a2f58 -> FETCH_HEAD\n";
 
   // c078d578: the real error sat under git fetch's progress lines.
   expect(
     papercutSignature(
       "tool:shell",
       JSON.stringify({
-        stdout: "lambdas/AGENTS.md\n  140 AGENTS.md\n",
-        stderr: `${fetch}wc: apps/{,web-rr7/}AGENTS.md: No such file or directory\nwc: apps/web-rr7/{_content,app/components}/AGENTS.md: No such file or directory\n`,
+        stdout: "services/api/AGENTS.md\n  140 AGENTS.md\n",
+        stderr: `${fetch}wc: apps/{,web-v2/}AGENTS.md: No such file or directory\nwc: apps/web-v2/{_content,app/components}/AGENTS.md: No such file or directory\n`,
         exitCode: 1,
         workspaceSetup: { state: "installing", updatedAt: 1795707881988 },
       }),
     ),
-  ).toBe("tool:shell|1|wc: apps/{,web-rr<n>/}agents.md: no such file or directory");
+  ).toBe("tool:shell|1|wc: apps/{,web-v<n>/}agents.md: no such file or directory");
 
   // The stored summary clips stderr to its head: progress is dropped first, so the error survives.
   const updates = Array.from(
@@ -1241,19 +1241,19 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
 
   // ea14b23a, d5cc5678: a shell reply clipped at 4,000 characters whose only error-like text is
   // the setup status it ended with: that describes setup, not the command.
-  const setup = `,"workspaceSetup":{"state":"warning","updatedAt":1795646315642,"error":"les/.pnpm-461938ce postinstall: Done\\n.../node_modules/.pnpm-461938ce postinstall$ node -e \\"import('./config/scripts/postinstall.js').catch(() => void 0)\\"\\n.../node_modules/@sentry/.pnpm-461938ce postinstall$ node ./scripts/install.js\\nAgent skills awaiting approval: @tan`;
+  const setup = `,"workspaceSetup":{"state":"warning","updatedAt":1795646315642,"error":"les/.pnpm-7c05e2fa postinstall: Done\\n.../node_modules/.pnpm-7c05e2fa postinstall$ node -e \\"import('./scripts/postinstall.js').catch(() => void 0)\\"\\n.../node_modules/@sentry/.pnpm-7c05e2fa postinstall$ node ./scripts/install.js\\nAgent skills awaiting approval: @tan`;
 
   expect(
     papercutSignature(
       "tool:shell",
-      `{"stdout":"workers/auth/package.json:14:    \\"build\\": \\"wrangler deploy\\",\\n","stderr":"","exitCode":1${setup}`,
+      `{"stdout":"services/api/package.json:14:    \\"build\\": \\"wrangler deploy\\",\\n","stderr":"","exitCode":1${setup}`,
     ),
   ).toBe("tool:shell|1|truncated tool result");
 
   // pnpm lifecycle lines never name a failure; `: Failed` does.
   const pnpm = [
-    ".../node_modules/.pnpm-461938ce postinstall: Done",
-    `.../node_modules/.pnpm-461938ce postinstall$ node -e "import('./config/scripts/postinstall.js').catch(() => void 0)"`,
+    ".../node_modules/.pnpm-7c05e2fa postinstall: Done",
+    `.../node_modules/.pnpm-7c05e2fa postinstall$ node -e "import('./scripts/postinstall.js').catch(() => void 0)"`,
     ". prepare$ husky",
     ". prepare: Done",
   ].join("\n");
@@ -1274,8 +1274,8 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
   // c50d1a16: lint-staged's progress on stderr of a commit that went through.
   const lintStaged = [
     "[STARTED] Backing up original state...",
-    "[COMPLETED] Backed up original state in git stash (f4906a891)",
-    '[STARTED] oxfmt --write --config "/workspace/x/apps/web-rr7/.oxfmtrc.json" --ignore-path "/workspace/x/.oxfmtignore" --no-error-on-unmatched-pattern',
+    "[COMPLETED] Backed up original state in git stash (a3c7e9b21)",
+    '[STARTED] oxfmt --write --config "/workspace/x/apps/web/.oxfmtrc.json" --ignore-path "/workspace/x/.oxfmtignore" --no-error-on-unmatched-pattern',
     "[COMPLETED] Cleaning up temporary files...",
   ].join("\n");
 
@@ -1441,11 +1441,11 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
       // The shape main stored: the error's first 500 characters, without `state`.
       a: JSON.stringify({
         error:
-          "npm ERR! code E404\nodules/.pnpm-65eb1774 postinstall: Done\nSetup finished with problems:\n- .agents/setup exited 22",
+          "npm ERR! code E404\nodules/.pnpm-b82d4e51 postinstall: Done\nSetup finished with problems:\n- .agents/setup exited 22",
       }),
       b: JSON.stringify({
         state: "warning",
-        error: `odules/.pnpm-efceae3c postinstall$ node -e "import('./config/scripts/postinstall.js').catch(() => void 0)"\nSetup finished with problems:\n- .agents/setup exited 22\n`,
+        error: `odules/.pnpm-3f9a1c07 postinstall$ node -e "import('./scripts/postinstall.js').catch(() => void 0)"\nSetup finished with problems:\n- .agents/setup exited 22\n`,
       }),
       c: JSON.stringify({
         exitCode: 1,
@@ -1460,7 +1460,7 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
       e: JSON.stringify({
         exitCode: 1,
         stderr:
-          "From http://github.workspace/a/b\n * branch            c91656966bfcc08bae1b7f4ea60d378fb5103cf0 -> FETCH_HEAD\nwc: x: No such file or directory",
+          "From http://github.workspace/a/b\n * branch            5e2b8d0c4a7f19e3b6d2c8a04f7e1b9d3c6a2f58 -> FETCH_HEAD\nwc: x: No such file or directory",
       }),
     };
 
@@ -1671,7 +1671,7 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
         ok: false,
         code: "stale_commit",
         message:
-          "The pull request head is now 6b378f460fd6f83bd6421596916282c206d17d43, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
+          "The pull request head is now d81f5a3c9e2b7046a1c8f3e5b9d2074c6e1a8b35, not 44c216a72e448b5a0a5002bbf4de38c2b0000000. Re-read the diff and anchor comments to the new head.",
       },
       github("create_review", "example-org/secret-app"),
     ],

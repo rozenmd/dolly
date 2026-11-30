@@ -15,7 +15,7 @@ it("installs the declared Node before the setup hook and still installs dependen
 mkdir -p /workspace/repo/.agents
 cd /workspace/repo
 git init
-printf 'v24.21.0\\n' > .nvmrc
+printf 'v24.20.0\\n' > .nvmrc
 printf '%s' '{"name":"node-runtime-fixture","private":true,"packageManager":"pnpm@10.12.1","dependencies":{"is-number":"7.0.0"}}' > package.json
 printf '%s\\n' 'echo "hook saw node=$(node --version) pnpm=$(pnpm --version)" > /workspace/hook.txt' 'echo hook-failed >&2' 'exit 3' > .agents/setup
 touch /workspace/ready`),
@@ -37,7 +37,7 @@ touch /workspace/ready`),
       ),
     ).toMatchObject({
       exitCode: 0,
-      stdout: "hook saw node=v24.21.0 pnpm=10.12.1\nv24.21.0\n",
+      stdout: "hook saw node=v24.20.0 pnpm=10.12.1\nv24.20.0\n",
     });
   } finally {
     await sandbox.restart();

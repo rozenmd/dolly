@@ -32,9 +32,9 @@ const launched = (npx, directory) => {
 
 for (const [manager, lockfile, expected] of [
   [
-    "pnpm@12.18.0",
+    "pnpm@12.16.0",
     "pnpm-lock.yaml",
-    ["--yes", "--package=pnpm@12.18.0", "--", "pnpm", "install", "--frozen-lockfile"],
+    ["--yes", "--package=pnpm@12.16.0", "--", "pnpm", "install", "--frozen-lockfile"],
   ],
   [
     "yarn@4.0.0",
@@ -252,9 +252,9 @@ console.log(JSON.stringify(matching.length === 1 ? matching[0] : matching));
 for (const [name, manifest, lockfiles, expected] of [
   [
     "a devEngines.packageManager object",
-    { devEngines: { packageManager: { name: "pnpm", version: "12.21.0", onFail: "error" } } },
+    { devEngines: { packageManager: { name: "pnpm", version: "12.20.0", onFail: "error" } } },
     ["pnpm-lock.yaml"],
-    ["--yes", "--package=pnpm@12.21.0", "--", "pnpm", "install", "--frozen-lockfile"],
+    ["--yes", "--package=pnpm@12.20.0", "--", "pnpm", "install", "--frozen-lockfile"],
   ],
   [
     "the locked entry of a devEngines.packageManager list",
@@ -279,7 +279,7 @@ for (const [name, manifest, lockfiles, expected] of [
     "packageManager over devEngines.packageManager",
     {
       packageManager: "pnpm@10.2.3",
-      devEngines: { packageManager: { name: "pnpm", version: "12.21.0" } },
+      devEngines: { packageManager: { name: "pnpm", version: "12.20.0" } },
     },
     ["pnpm-lock.yaml"],
     ["--yes", "--package=pnpm@10.2.3", "--", "pnpm", "install", "--frozen-lockfile"],
@@ -303,7 +303,7 @@ for (const [name, manifest, lockfiles, expected] of [
     writeFileSync(
       join(root, "npx"),
       `#!${process.execPath}
-if (process.argv.at(-1) === "--version") console.log("12.21.0");
+if (process.argv.at(-1) === "--version") console.log("12.20.0");
 else require("node:fs").writeFileSync(process.env.SETUP_RESULT, JSON.stringify(process.argv.slice(2)));
 `,
       { mode: 0o755 },
@@ -360,7 +360,7 @@ test("keeps the checkout's .npmrc for npm, out of reach of its devEngines", (t) 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(
     join(root, "package.json"),
-    JSON.stringify({ devEngines: { packageManager: { name: "pnpm", version: "12.21.0" } } }),
+    JSON.stringify({ devEngines: { packageManager: { name: "pnpm", version: "12.20.0" } } }),
   );
   writeFileSync(join(root, ".npmrc"), "registry=http://registry.invalid/\n");
   mkdirSync(join(root, "nested"));
