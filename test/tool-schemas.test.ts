@@ -136,8 +136,9 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.papercuts?.input_schema).toMatchObject({
     required: ["action"],
     properties: {
-      action: { enum: ["log", "list", "read", "resolve", "resolve_stale"] },
+      action: { enum: ["log", "list", "read", "resolve", "resolve_stale", "tool_failures"] },
       message: expect.anything(),
+      area: expect.anything(),
       repository: expect.anything(),
       status: expect.anything(),
       signature: expect.anything(),
