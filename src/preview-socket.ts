@@ -40,6 +40,12 @@ export const MAX_PREVIEW_SOCKET_ERRORS = 5;
  */
 export const PREVIEW_TICKET_PARAM = "__dolly_preview_socket";
 
+/**
+ * The query (on `/`) that marks the shim's question after a routed WebSocket failed before it
+ * opened: did the dev server refuse it? Its body is the ticket; the value is the screenshot's key.
+ */
+export const PREVIEW_FAILURE_PARAM = "__dolly_preview_socket_failure";
+
 /** The longest path and query a page may ask a ticket for. */
 export const MAX_PREVIEW_SOCKET_PATH = 4096;
 
@@ -100,6 +106,11 @@ export function ticketRequestPath(url: URL, key: string) {
       return url.pathname + url.search.slice(0, -(separator + marker).length);
 }
 
+/** Whether url is the shim's question about a failed WebSocket, for this screenshot's key. */
+export function isFailureRequest(url: URL, key: string) {
+  return url.pathname === "/" && url.search === `?${PREVIEW_FAILURE_PARAM}=${key}`;
+}
+
 /** Split `<sandbox id>.<secret>` from the public URL; anything else is refused. */
 export function parseTicket(value: string | null) {
   const match = value === null ? null : TICKET.exec(value);
@@ -123,6 +134,7 @@ export function previewSocketShim(hostname: string, key: string) {
   if (typeof Native !== "function" || Native[mark]) return;
   const host = ${JSON.stringify(hostname)};
   const marker = ${JSON.stringify(`${PREVIEW_TICKET_PARAM}=`)} + ${JSON.stringify(key)};
+  const failureMarker = ${JSON.stringify(`${PREVIEW_FAILURE_PARAM}=`)} + ${JSON.stringify(key)};
   const binding = ${JSON.stringify(PREVIEW_SOCKET_ERROR_BINDING)};
   const report = (message) => {
     const text = "Dolly preview: " + message;
@@ -160,12 +172,25 @@ export function previewSocketShim(hostname: string, key: string) {
     }
     const socket = open(new.target, [answer].concat(args.slice(1)));
     try { Object.defineProperty(socket, "url", { value: asked, enumerable: true }); } catch {}
-    // Routed, but refused before it opened: say so without the ticket URL. An ingress Worker
-    // older than the main Worker has no route for it.
+    // Routed, but failed before it opened: ask whether the dev server refused or dropped it, and
+    // say so without the ticket URL. Without a recorded reason the cause is unknown: the server
+    // may have gone, or an ingress Worker older than the main Worker has no route for it.
+    let ticket = null;
+    try { ticket = new URL(answer).searchParams.get("ticket"); } catch {}
     let opened = false;
     socket.addEventListener("open", () => { opened = true; });
     socket.addEventListener("error", () => {
-      if (!opened) report("WebSocket " + asked + " was routed to the ingress Worker but failed before it opened; check that the ingress Worker is deployed with this version of Dolly");
+      if (opened) return;
+      let why = "";
+      try {
+        const request = new XMLHttpRequest();
+        request.open("POST", "http://" + host + "/?" + failureMarker, false);
+        request.send(ticket);
+        if (request.status === 200) why = request.responseText;
+      } catch {}
+      report(why
+        ? "WebSocket " + asked + " failed: " + why
+        : "WebSocket " + asked + " was routed to the ingress Worker but failed before it opened, and the Sandbox recorded no reason from the dev server; the dev server may have stopped, or the ingress Worker may be missing or older than this version of Dolly");
     });
     return socket;
   }

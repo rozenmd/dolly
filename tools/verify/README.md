@@ -45,9 +45,12 @@ The preview's page WebSockets, such as the session view's `/api/sessions/:id/eve
 Worker is deployed with the same version and whose ingress URL is set in Settings > GitHub.
 Browser Run's `outboundByHost` carries HTTP only, so the preview injects a WebSocket shim that
 connects through the ingress Worker with a single-use ticket (`src/preview-socket.ts`). With them,
-verify the transcript with a screenshot whose `waitFor` names seeded message text, not just
-`.app-shell`. Without them, the page shows "Session connection lost" and the screenshot result's
-`webSocketErrors` says why.
+verify the transcript with a screenshot whose `waitFor` is
+`article[aria-label='assistant message']` (the seeded answer, which renders only once the
+session's WebSocket delivers the transcript), not just `.app-shell`; `waitFor` takes a CSS
+selector, not text. Without them, the page shows "Session connection lost" and the screenshot
+result's `webSocketErrors` says why: that the dev server refused the upgrade (with its HTTP
+status) or dropped it, or that it never got past the ingress Worker.
 
 If the dev server fails with `ReferenceError: module is not defined`, delete
 `node_modules/.vite`: an optimizer cache from a run that could not resolve React
