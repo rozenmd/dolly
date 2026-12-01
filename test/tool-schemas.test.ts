@@ -2,6 +2,8 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 /**
@@ -177,5 +179,102 @@ it("sends Claude every tool's arguments as root properties", async () => {
       session: expect.anything(),
       limit: expect.anything(),
     },
+  });
+});
+
+/** A Responses request: tools sit in `tools` or in an `additional_tools` input item. */
+const OpenAIRequest = Schema.Struct({
+  tools: Schema.optional(Schema.Array(Schema.Unknown)),
+  input: Schema.optional(Schema.Array(Schema.Unknown)),
+});
+
+const ToolsItem = Schema.Struct({ tools: Schema.Array(Schema.Unknown) });
+
+const FunctionTool = Schema.Struct({
+  type: Schema.Literal("function"),
+  name: Schema.String,
+  parameters: Schema.Unknown,
+});
+
+/** What OpenAI accepts as a function's parameters: an object schema that names its properties. */
+const ObjectSchema = Schema.Struct({
+  type: Schema.Literal("object"),
+  properties: Schema.Record(Schema.String, Schema.Unknown),
+});
+
+/** Every function tool a request offers the model. */
+function functionTools(request: typeof OpenAIRequest.Type) {
+  const items = (request.input ?? []).flatMap((item) =>
+    Option.match(Schema.decodeUnknownOption(ToolsItem)(item), {
+      onNone: () => [],
+      onSome: ({ tools }) => tools,
+    }),
+  );
+
+  return [...(request.tools ?? []), ...items].flatMap((tool) =>
+    Option.toArray(Schema.decodeUnknownOption(FunctionTool)(tool)),
+  );
+}
+
+/**
+ * OpenAI rejects the whole request when any tool's parameters are not an object schema, so one
+ * argument-less tool whose empty `Schema.Struct({})` exported as `{"not": {"type": "null"}}`
+ * (retitle_session) made every ChatGPT session fail before answering. Check every tool in the
+ * request a ChatGPT session actually sends.
+ */
+it("sends OpenAI an object schema with properties for every tool", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const requests: (typeof OpenAIRequest.Type)[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (request.url.includes("/responses"))
+      requests.push(Schema.decodeUnknownSync(OpenAIRequest)(await request.json()));
+
+    return Response.json({}, { status: 500 });
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Rename this session", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The turn's own request carries the tools; a title request has none.
+  const turn = () => requests.map(functionTools).find((tools) => tools.length > 0);
+
+  await expect.poll(turn).toBeDefined();
+
+  const tools = turn() ?? [];
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+  expect(Object.keys(byName)).toEqual(
+    expect.arrayContaining(["retitle_session", "github", "workspace", "dolly", "mcp"]),
+  );
+
+  const invalid = tools.filter((tool) => !Schema.is(ObjectSchema)(tool.parameters));
+
+  expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
+
+  expect(byName.retitle_session?.parameters).toEqual({
+    type: "object",
+    properties: {},
+    additionalProperties: false,
   });
 });

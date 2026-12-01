@@ -11,13 +11,27 @@ import * as Schema from "effect/Schema";
  * anyOf/oneOf), so a root union reached Claude as `{"properties": {}}`: the model saw no arguments
  * and its first call always failed validation. Expose a flat struct to the model and decode the
  * stricter action-specific union inside `execute` instead.
+ *
+ * Effect exports an empty `Schema.Struct({})` as `{"not": {"type": "null"}}` (any non-null
+ * value), not an object. Claude tolerated that, but OpenAI rejects the whole request when any
+ * tool's parameters are not `type: "object"`, so a no-argument tool (retitle_session) failed every
+ * ChatGPT turn. A struct with no fields is sent as an empty object schema instead, and anything
+ * else that is not an object schema with properties fails here, at startup.
  */
 export function toolParameters<const Fields extends Schema.Struct.Fields>(
   schema: Schema.Struct<Fields>,
 ) {
+  if (Object.keys(schema.fields).length === 0)
+    return { type: "object", properties: {}, additionalProperties: false };
+
   const parameters = Schema.toJsonSchemaDocument(schema).schema;
 
-  if (!Predicate.isObject(parameters)) throw new Error("Tool parameters must be an object schema");
+  if (
+    !Predicate.isObject(parameters) ||
+    parameters.type !== "object" ||
+    !Predicate.isObject(parameters.properties)
+  )
+    throw new Error("Tool parameters must be an object schema");
 
   return parameters;
 }
