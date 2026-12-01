@@ -209,7 +209,7 @@ import {
   systemToolFailure,
   harnessInterruption,
 } from "./papercuts";
-import { dropUnknownFields, toolParameters } from "./tool-schema";
+import { dropUnknownFields, repairToolDeclarations, toolParameters } from "./tool-schema";
 import {
   formatPage,
   formatSlice,
@@ -1315,7 +1315,10 @@ export class Agent extends DurableObject<Env> {
                 steerInterrupts(await api.snapshot(InboxDoc, api.conversationId, context)),
               );
 
-            return { messages: await resolveImages(this.env.SCREENSHOTS, messages) };
+            // Sessions that declared a tool before its schema was fixed still replay the old one.
+            return {
+              messages: await resolveImages(this.env.SCREENSHOTS, repairToolDeclarations(messages)),
+            };
           },
           beforeProviderRequest: async ({ model, payload }, api) => {
             // A fast session asks ChatGPT for a faster service tier (model-capabilities.ts).

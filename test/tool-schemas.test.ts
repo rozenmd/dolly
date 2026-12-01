@@ -2,6 +2,8 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 /**
@@ -179,4 +181,236 @@ it("sends Claude every tool's arguments as root properties", async () => {
       limit: expect.anything(),
     },
   });
+});
+
+/** A Responses request: tools sit in `tools` or in an `additional_tools` input item. */
+const OpenAIRequest = Schema.Struct({
+  tools: Schema.optional(Schema.Array(Schema.Unknown)),
+  input: Schema.optional(Schema.Array(Schema.Unknown)),
+});
+
+const ToolsItem = Schema.Struct({ tools: Schema.Array(Schema.Unknown) });
+
+const FunctionTool = Schema.Struct({
+  type: Schema.Literal("function"),
+  name: Schema.String,
+  parameters: Schema.Unknown,
+});
+
+type Json = typeof Schema.Json.Type;
+
+const JsonObject = Schema.Record(Schema.String, Schema.Json);
+
+/** What OpenAI accepts as a function's parameters: an object schema that names its properties. */
+const ObjectSchema = Schema.Struct({
+  type: Schema.Literal("object"),
+  properties: Schema.Record(Schema.String, Schema.Unknown),
+});
+
+/** Every function tool a request offers the model. */
+function functionTools(request: typeof OpenAIRequest.Type) {
+  const items = (request.input ?? []).flatMap((item) =>
+    Option.match(Schema.decodeUnknownOption(ToolsItem)(item), {
+      onNone: () => [],
+      onSome: ({ tools }) => tools,
+    }),
+  );
+
+  return [...(request.tools ?? []), ...items].flatMap((tool) =>
+    Option.toArray(Schema.decodeUnknownOption(FunctionTool)(tool)),
+  );
+}
+
+/**
+ * OpenAI rejects the whole request when any tool's parameters are not an object schema, so one
+ * argument-less tool whose empty `Schema.Struct({})` exported as `{"not": {"type": "null"}}`
+ * (retitle_session) made every ChatGPT session fail before answering. Check every tool in the
+ * request a ChatGPT session actually sends.
+ */
+it("sends OpenAI an object schema with properties for every tool", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const requests: (typeof OpenAIRequest.Type)[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (request.url.includes("/responses"))
+      requests.push(Schema.decodeUnknownSync(OpenAIRequest)(await request.json()));
+
+    return Response.json({}, { status: 500 });
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Rename this session", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The turn's own request carries the tools; a title request has none.
+  const turn = () => requests.map(functionTools).find((tools) => tools.length > 0);
+
+  await expect.poll(turn).toBeDefined();
+
+  const tools = turn() ?? [];
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+  expect(Object.keys(byName)).toEqual(
+    expect.arrayContaining(["retitle_session", "github", "workspace", "dolly", "mcp"]),
+  );
+
+  const invalid = tools.filter((tool) => !Schema.is(ObjectSchema)(tool.parameters));
+
+  expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
+
+  expect(byName.retitle_session?.parameters).toEqual({
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  });
+});
+
+/** A Codex Responses stream answering `text`. */
+function codexAnswer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_answer",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_answer", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_answer",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/**
+ * Pi replays every tool declaration saved in the transcript on each request, so a session that
+ * declared retitle_session before the fix kept sending `{"not": {"type": "null"}}` to OpenAI next
+ * to the corrected declaration, and kept failing. Rewrite the saved declaration to that old shape
+ * and check the next request sends only valid schemas.
+ */
+it("repairs a tool schema an existing session declared before the fix", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const requests: (typeof OpenAIRequest.Type)[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (!request.url.includes("/responses")) return Response.json({}, { status: 404 });
+
+    requests.push(Schema.decodeUnknownSync(OpenAIRequest)(await request.json()));
+
+    return codexAnswer("Done");
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  const send = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  const turns = () =>
+    requests.flatMap((request) => {
+      const tools = functionTools(request);
+
+      return tools.length > 0 ? [tools] : [];
+    });
+
+  expect((await send("First")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(1);
+
+  // The declaration as a session saved it before the fix.
+  const legacy = (value: Json): Json => {
+    if (Array.isArray(value)) return value.map(legacy);
+
+    if (!Schema.is(JsonObject)(value)) return value;
+
+    const entries = Object.entries(value);
+
+    if (value.name === "retitle_session" && "parameters" in value)
+      return Object.fromEntries([...entries, ["parameters", { not: { type: "null" } }]]);
+
+    return Object.fromEntries(entries.map(([key, item]) => [key, legacy(item)]));
+  };
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const rows = state.storage.sql
+      .exec<{ id: number; record: string }>(
+        "SELECT id, record FROM entries WHERE record LIKE '%retitle_session%'",
+      )
+      .toArray();
+
+    expect(rows.length).toBeGreaterThan(0);
+
+    for (const row of rows)
+      state.storage.sql.exec(
+        "UPDATE entries SET record = ? WHERE id = ?",
+        JSON.stringify(legacy(Schema.decodeUnknownSync(Schema.Json)(JSON.parse(row.record)))),
+        row.id,
+      );
+  });
+
+  // Drop the Durable Object's cached transcript so the next turn reads the rewritten entry.
+  await abortAllDurableObjects();
+
+  expect((await send("Second")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(2);
+
+  const tools = turns()[1] ?? [];
+  const retitles = tools.filter((tool) => tool.name === "retitle_session");
+
+  // The old declaration is still replayed (the transcript is unchanged), but repaired.
+  expect(retitles.length).toBeGreaterThan(0);
+
+  const invalid = tools.filter((tool) => !Schema.is(ObjectSchema)(tool.parameters));
+
+  expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
 });
