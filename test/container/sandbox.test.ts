@@ -347,8 +347,11 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
 
 /**
  * A dependency-free WebSocket echo server for the port given as its argument: its first message
- * says what the upgrade saw; it echoes text as `echo:<text>` and binary as is, closes with code N
- * when sent `close:N`, and echoes a client's close code.
+ * says what the upgrade saw, including any proxy or CDN header (`edge:`); it echoes text as
+ * `echo:<text>` and binary as is, closes with code N when sent `close:N`, and echoes a client's
+ * close code. Like the Cloudflare Vite plugin, it takes its own origin's scheme from
+ * X-Forwarded-Proto and refuses (403) an upgrade whose Origin is not that origin; it drops an
+ * upgrade to /drop without answering.
  */
 const ECHO_SERVER = `
 const http = require("http"), crypto = require("crypto");
@@ -359,11 +362,16 @@ const frame = (opcode, payload) => Buffer.concat([
 ]);
 const server = http.createServer((req, res) => res.end("http:" + req.url + " port:" + port));
 server.on("upgrade", (req, socket) => {
+  if (req.url === "/drop") return socket.destroy();
+  const own = (req.headers["x-forwarded-proto"] || "http") + "://" + req.headers.host;
+  if (req.headers.origin && req.headers.origin !== own)
+    return socket.end("HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
+  const edge = Object.keys(req.headers).filter((name) => /^(cf-|x-forwarded-|forwarded$|via$|x-real-ip$|true-client-ip$|cdn-loop$)/.test(name));
   const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   const asked = req.headers["sec-websocket-protocol"];
   const protocol = asked ? "Sec-WebSocket-Protocol: " + asked.split(",")[0].trim() + "\\r\\n" : "";
   socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n" + protocol + "\\r\\n");
-  socket.write(frame(1, Buffer.from("ws:" + req.url + " host:" + req.headers.host + " origin:" + (req.headers.origin || "none") + " cookie:" + (req.headers.cookie || "none") + " protocol:" + (asked || "none") + " port:" + port)));
+  socket.write(frame(1, Buffer.from("ws:" + req.url + " host:" + req.headers.host + " origin:" + (req.headers.origin || "none") + " cookie:" + (req.headers.cookie || "none") + " protocol:" + (asked || "none") + " edge:" + (edge.join(",") || "none") + " port:" + port)));
   let buffer = Buffer.alloc(0);
   socket.on("error", () => {});
   socket.on("data", (data) => {
@@ -464,7 +472,9 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     });
 
   // What the browser then does: open the ticket's URL on the public ingress Worker. Its own
-  // cookies for that host, and any capability header it forges, must not reach the sandbox.
+  // cookies for that host, and any capability header it forges, must not reach the sandbox;
+  // nor must the headers Cloudflare's edge adds on the way to wss://ingress, or the dev server
+  // would take its origin to be https://localhost and refuse the page's http://localhost.
   const connect = (url: string, headers: Record<string, string> = {}) =>
     ingress.request(
       url.replace(/^wss:/, "https:"),
@@ -474,6 +484,17 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
           Origin: own,
           Cookie: "ingress=1",
           "Sec-WebSocket-Protocol": "chat, other",
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-For": "203.0.113.7",
+          "X-Forwarded-Host": "ingress.test",
+          Forwarded: "for=203.0.113.7;proto=https",
+          "X-Real-IP": "203.0.113.7",
+          "True-Client-IP": "203.0.113.7",
+          "CF-Visitor": '{"scheme":"https"}',
+          "CF-Ray": "8f0000000000000-SYD",
+          "CF-Connecting-IP": "203.0.113.7",
+          "CF-IPCountry": "AU",
+          "CDN-Loop": "cloudflare",
           ...headers,
         },
       },
@@ -501,11 +522,11 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(upgraded.headers.get("Sec-WebSocket-Protocol")).toBe("chat");
     const live = openSocket(upgraded);
 
-    // The preview's port, with the page's own Origin matching the Host the server saw, the
-    // cookies the page sent to its own origin under the names the server set, and the
-    // subprotocols it asked for.
+    // The preview's port, with the page's own Origin matching the Host the server saw (so its
+    // X-Forwarded-Proto guard passed), the cookies the page sent to its own origin under the
+    // names the server set, the subprotocols it asked for, and none of the edge's headers.
     expect(await live.next()).toBe(
-      "ws:/api/events?x=1 host:localhost origin:http://localhost cookie:__Host-session=abc; theme=dark protocol:chat, other port:3000",
+      "ws:/api/events?x=1 host:localhost origin:http://localhost cookie:__Host-session=abc; theme=dark protocol:chat, other edge:none port:3000",
     );
     live.socket.send("ping");
     expect(await live.next()).toBe("echo:ping");
@@ -520,6 +541,29 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await second.next()).toMatch(/^ws:\/second .* port:3000$/);
     second.socket.close(4321, "bye");
     expect(await second.closed).toMatchObject({ code: 4321, reason: "bye" });
+
+    // When the dev server refuses an upgrade or drops it unanswered, the shim's question gets
+    // the reason, once, instead of blaming the ingress Worker.
+    const why = (url: string) =>
+      outbound(token).fetch(`${own}/?__dolly_preview_socket_failure=${socketKey}`, {
+        method: "POST",
+        body: new URL(url).searchParams.get("ticket"),
+      });
+
+    const foreign = await (await ticket(token, "/foreign")).text();
+    expect((await connect(foreign, { Origin: "http://evil.test" })).status).toBe(403);
+    expect(await (await why(foreign)).text()).toBe(
+      "the dev server refused the WebSocket upgrade (HTTP 403)",
+    );
+    expect((await why(foreign)).status).toBe(404);
+    const drop = await (await ticket(token, "/drop")).text();
+    expect((await connect(drop)).status).toBe(502);
+    expect(await (await why(drop)).text()).toBe(
+      "the dev server closed the connection without answering the WebSocket upgrade",
+    );
+    // An opened WebSocket, or one whose ticket never reached the Sandbox, has no reason.
+    expect((await why(url)).status).toBe(404);
+    expect((await why(await (await ticket(token, "/never")).text())).status).toBe(404);
 
     // A ticket opens one WebSocket; a wrong, forged or missing one opens none.
     expect((await connect(url)).status).toBe(404);

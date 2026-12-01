@@ -189,7 +189,7 @@ export function previewSocketShim(hostname: string, key: string) {
         if (request.status === 200) why = request.responseText;
       } catch {}
       report(why
-        ? "WebSocket " + asked + " reached the dev server, but " + why
+        ? "WebSocket " + asked + " failed: " + why
         : "WebSocket " + asked + " was routed to the ingress Worker but failed before it opened, without reaching the dev server; check that the ingress Worker is deployed with this version of Dolly");
     });
     return socket;
