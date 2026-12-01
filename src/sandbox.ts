@@ -39,6 +39,7 @@ import {
   isWebSocketUpgrade,
   localOrigin,
   logTail,
+  withoutEdgeHeaders,
   PREVIEW_RECORD_KEY,
   PREVIEW_TOKEN_HEADER,
   PREVIEW_SCREENSHOT_WAIT_MS,
@@ -109,6 +110,8 @@ type RunningPreview = {
   ready: boolean;
   /** Unused WebSocket tickets by secret; they end with the preview (preview-socket.ts). */
   tickets: Map<string, PreviewTicket>;
+  /** Why a used ticket's upgrade failed at the dev server, by secret, for the shim to report. */
+  socketFailures: Map<string, { message: string; expiresAt: number }>;
 };
 
 /** What one preview WebSocket may open: the page's path, origin and cookies, until expiresAt. */
@@ -2191,6 +2194,7 @@ export class Sandbox extends DurableObject<Env> {
             exited: false,
             ready: false,
             tickets: new Map(),
+            socketFailures: new Map(),
           };
 
           this.preview = preview;
@@ -2386,8 +2390,12 @@ export class Sandbox extends DurableObject<Env> {
     return secret;
   }
 
-  /** Redeem a WebSocket ticket once: open the page's path on the live preview's port. */
-  private previewSocket(request: Request, secret: string) {
+  /**
+   * Redeem a WebSocket ticket once: open the page's path on the live preview's port. When the
+   * dev server refuses the upgrade or drops the connection, remember why under the ticket, so the
+   * shim can report that rather than suspect the ingress Worker (previewSocketFailure).
+   */
+  private async previewSocket(request: Request, secret: string) {
     const preview = this.livePreview();
     const ticket = preview?.tickets.get(secret);
     preview?.tickets.delete(secret);
@@ -2399,14 +2407,56 @@ export class Sandbox extends DurableObject<Env> {
 
     if (ticket.cookie) headers.set("Cookie", ticket.cookie);
 
-    // The page's own origin, so portFetch rewrites a same-origin Origin as it does for HTTP.
-    return this.portFetch(
-      new Request(`http://${ticket.hostname}${ticket.path}`, {
-        method: request.method,
-        headers,
-      }),
-      preview.port,
-    );
+    const failed = (message: string) => {
+      const now = Date.now();
+
+      for (const [key, { expiresAt }] of preview.socketFailures)
+        if (expiresAt <= now) preview.socketFailures.delete(key);
+
+      for (const key of preview.socketFailures.keys()) {
+        if (preview.socketFailures.size < MAX_PREVIEW_TICKETS) break;
+        preview.socketFailures.delete(key);
+      }
+
+      preview.socketFailures.set(secret, { message, expiresAt: now + PREVIEW_TICKET_MS });
+    };
+
+    let response: Response;
+
+    try {
+      // The page's own origin, so portFetch rewrites a same-origin Origin as it does for HTTP.
+      response = await this.portFetch(
+        new Request(`http://${ticket.hostname}${ticket.path}`, {
+          method: request.method,
+          headers,
+        }),
+        preview.port,
+      );
+    } catch {
+      const message =
+        "the dev server closed the connection without answering the WebSocket upgrade";
+
+      failed(message);
+
+      return new Response(message, { status: 502 });
+    }
+
+    if (response.status !== 101)
+      failed(`the dev server refused the WebSocket upgrade (HTTP ${response.status})`);
+
+    return response;
+  }
+
+  /**
+   * Why the dev server refused a used ticket's WebSocket, once, or null when it never got that
+   * far (the ticket was never redeemed here, so the ingress Worker is the suspect).
+   */
+  previewSocketFailure(token: string, secret: string) {
+    const preview = this.livePreview(token);
+    const failure = preview?.socketFailures.get(secret);
+    preview?.socketFailures.delete(secret);
+
+    return failure && failure.expiresAt > Date.now() ? failure.message : null;
   }
 
   async previewFetch(request: Request, token: string) {
@@ -2434,7 +2484,8 @@ export class Sandbox extends DurableObject<Env> {
     const page = url.origin;
     // Use an internal host accepted by dev servers, rather than disabling host checks.
     url.host = "localhost";
-    const headers = new Headers(request.headers);
+    // As if the browser had connected to http://localhost itself: no proxy's forwarding headers.
+    const headers = withoutEdgeHeaders(new Headers(request.headers));
     headers.set("Host", "localhost");
     // The page's own Origin must match that Host, or same-origin checks refuse it.
     localOrigin(headers, page, url.origin);

@@ -1,7 +1,13 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
-import { PREVIEW_SOCKET_PATH, ticketPath, ticketRequestPath } from "./preview-socket";
+import {
+  isFailureRequest,
+  parseTicket,
+  PREVIEW_SOCKET_PATH,
+  ticketPath,
+  ticketRequestPath,
+} from "./preview-socket";
 
 export const PREVIEW_TTL_MS = 15 * 60 * 1000;
 export const PreviewPort = Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65535 }));
@@ -212,6 +218,28 @@ export const BROWSER_PORT_HEADER = "X-Dolly-Browser-Port";
 const INTERNAL_HEADERS = /^(authorization|cf-access-.*|x-dolly-.*)$/i;
 
 /**
+ * What a proxy or CDN adds on the way in: Cloudflare's own (`cf-ray`, `cf-visitor`,
+ * `cf-connecting-ip`, ...) and the forwarding headers (`X-Forwarded-*`, `Forwarded`,
+ * `X-Real-IP`, ...). A preview's WebSocket reaches the sandbox from `wss://<ingress>` through
+ * Cloudflare's edge, so it carries `X-Forwarded-Proto: https`; dev servers that trust it (the
+ * Cloudflare Vite plugin builds the request URL from it) then see `https://localhost` and refuse
+ * the page's `Origin: http://localhost`.
+ */
+const EDGE_HEADERS =
+  /^(cf-.*|x-forwarded-.*|forwarded|via|x-real-ip|x-client-ip|x-cluster-client-ip|true-client-ip|fastly-client-ip|cdn-loop|x-original-(url|host|proto)|x-amzn-trace-id)$/i;
+
+/**
+ * Drop every header a proxy or CDN added, so a request reaches the dev server as if the
+ * browser had connected to `http://localhost` itself.
+ */
+export function withoutEdgeHeaders(headers: Headers) {
+  for (const name of Array.from(headers.keys()).filter((name) => EDGE_HEADERS.test(name)))
+    headers.delete(name);
+
+  return headers;
+}
+
+/**
  * Cookie name prefixes a browser accepts only from a secure origin, and the names the plain-http
  * preview origin stores them under instead. The proxy renames them back on the way in.
  */
@@ -336,6 +364,9 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
     if (!forwarded) return new Response("Not found", { status: 404 });
     const sandbox = this.env.SANDBOX.getByName(this.ctx.props.sandboxId);
     const { socketKey } = this.ctx.props;
+
+    if (socketKey && isFailureRequest(new URL(forwarded.url), socketKey))
+      return this.socketFailure(forwarded);
     const asked = socketKey ? ticketRequestPath(new URL(forwarded.url), socketKey) : undefined;
 
     if (asked !== undefined) return this.socketTicket(forwarded, asked);
@@ -346,6 +377,33 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
       return sandbox.fetch(sandboxUpgrade(forwarded, PREVIEW_TOKEN_HEADER, this.ctx.props.token));
 
     return previewResponse(await sandbox.previewFetch(forwarded, this.ctx.props.token));
+  }
+
+  /**
+   * Tell the WebSocket shim why a routed socket failed before it opened, when the dev server
+   * refused it: the body is the used ticket, and only this preview's own tickets are looked up.
+   * An empty 404 means the ticket never reached the Sandbox.
+   */
+  private async socketFailure(request: Request) {
+    const text = (body: string, status = 200) =>
+      new Response(body, {
+        status,
+        headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+      });
+
+    if (request.method !== "POST") return text("Use POST", 405);
+    const ticket = parseTicket((await request.text()).trim());
+    const { sandboxId, token } = this.ctx.props;
+
+    if (!ticket || ticket.sandbox !== this.env.SANDBOX.idFromName(sandboxId).toString())
+      return text("", 404);
+
+    const message = await this.env.SANDBOX.getByName(sandboxId).previewSocketFailure(
+      token,
+      ticket.secret,
+    );
+
+    return message ? text(message) : text("", 404);
   }
 
   /**
