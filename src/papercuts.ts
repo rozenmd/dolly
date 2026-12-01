@@ -890,15 +890,8 @@ export class Papercuts {
 }
 
 function summary(row: Papercut): PapercutSummary {
-  const {
-    message,
-    resolved_at,
-    resolution_reason,
-    resolution_note,
-    area,
-    last_seen_at,
-    ...rest
-  } = row;
+  const { message, resolved_at, resolution_reason, resolution_note, area, last_seen_at, ...rest } =
+    row;
 
   return {
     ...rest,

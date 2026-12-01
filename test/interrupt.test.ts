@@ -142,14 +142,14 @@ const userTexts = async (id: string) =>
         : message.content.map((block) => block.text ?? "").join("\n\n"),
     );
 
-/** Tool failures the Agent logged as papercuts for session `id`. */
+/** Tool failures the Agent counted for session `id`. */
 const toolPapercuts = (id: string) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const conversationId = await state.storage.get<ConversationId>(`session:${id}`);
 
     return state.storage.sql
       .exec<{ source: string; message: string }>(
-        "SELECT source, message FROM app_papercuts WHERE source LIKE 'tool:%' AND conversation_id = ?",
+        "SELECT source, message FROM app_tool_failures WHERE conversation_id = ?",
         String(conversationId),
       )
       .toArray();

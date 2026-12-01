@@ -540,7 +540,7 @@ git log -1 --format=%s`);
       .poll(() =>
         runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => [
           ...state.storage.sql.exec(
-            "SELECT id FROM app_papercuts WHERE source = 'workspace:checkpoint'",
+            "SELECT id FROM app_papercuts WHERE source = 'system:workspace-checkpoint'",
           ),
         ]),
       )

@@ -7,8 +7,12 @@ import {
   PAGE_BYTES,
   Papercuts,
   SIGNATURE_VERSION,
+  TOOL_PAPERCUTS_RETIRED,
+  TOOL_PAPERCUTS_RETIRED_NOTE,
   papercutSignature,
+  papercutsPrompt,
   shellCommands,
+  systemToolFailure,
   toolFailure,
 } from "../src/papercuts";
 import { STEER_TOOL_SKIP } from "../src/steer-interrupt";
@@ -195,12 +199,12 @@ it("stores a compact summary of a shell failure instead of its whole output", ()
 it("groups checkpoint timeouts by cause, whatever the restore point was", () => {
   const signature = (previous: Parameters<typeof checkpointTimeoutMessage>[1]) =>
     papercutSignature(
-      "workspace:checkpoint",
+      "system:workspace-checkpoint",
       checkpointTimeoutMessage(CHECKPOINT_TIMEOUT_MS, previous),
     );
 
   expect(signature(null)).toBe(
-    "workspace:checkpoint||workspace save timed out: the container snapshot did not finish within <n> minutes.",
+    "system:workspace-checkpoint||workspace save timed out: the container snapshot did not finish within <n> minutes.",
   );
   expect(signature({ id: "snapshot-abc", turnId: "turn-1", savedAt: Date.now() })).toBe(
     signature(null),
@@ -581,6 +585,25 @@ async function credentials() {
   });
 }
 
+/** Every counted tool failure, one row per UTC day, signature and session. */
+async function toolFailureRows() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    new Papercuts(state.storage.sql);
+
+    return state.storage.sql
+      .exec<{
+        day: string;
+        signature: string;
+        conversation_id: string;
+        source: string;
+        repository: string | null;
+        count: number;
+        message: string;
+      }>("SELECT * FROM app_tool_failures ORDER BY first_seen")
+      .toArray();
+  });
+}
+
 async function entries() {
   // Every entry, open or resolved, with its full message.
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -638,7 +661,9 @@ it("logs model failures automatically with secrets redacted", async () => {
     Response.json({ error: { message: "Model unavailable private-refresh" } }, { status: 400 }),
   );
   await start();
-  await expect.poll(async () => (await entries()).some((row) => row.source === "model")).toBe(true);
+  await expect
+    .poll(async () => (await entries()).some((row) => row.source === "system:model"))
+    .toBe(true);
   expect(JSON.stringify(await entries())).toContain("Model unavailable");
   expect(JSON.stringify(await entries())).not.toContain("private-refresh");
 });
@@ -664,8 +689,12 @@ it("keeps every field of a redacted shell failure, so a bearer token can't swall
     for (const port of [443, 8443])
       await agent["captureToolFailure"]({ name: "shell", arguments: { command } }, failure(port));
   });
-  const rows = (await entries()).filter((row) => row.source === "tool:shell");
-  expect(rows).toHaveLength(2);
+  // Counted, not logged: one row for the signature, holding the latest redacted summary.
+  expect((await entries()).filter((row) => row.source.startsWith("tool:"))).toEqual([]);
+  const rows = (await toolFailureRows()).filter((row) => row.source === "tool:shell");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ count: 2, conversation_id: "" });
+  expect(rows[0]!.message).toContain("port 8443");
 
   for (const row of rows) {
     expect(row.message).not.toContain("private-token");
@@ -739,7 +768,7 @@ it("registers the papercuts tool and captures failed tool results through the re
     );
   });
   await start();
-  await expect.poll(async () => (await entries()).length).toBe(2);
+  await expect.poll(async () => (await toolFailureRows()).length).toBe(1);
   await expect
     .poll(async () => (await entries()).find((row) => row.source === "agent")?.resolution_reason)
     .toBe("wontfix");
@@ -750,9 +779,12 @@ it("registers the papercuts tool and captures failed tool results through the re
     resolution_reason: "wontfix",
     resolution_note: "Documented elsewhere",
   });
-  expect(rows.find((row) => row.source === "tool:workspace")?.message).toContain(
-    "Select a repository",
-  );
+  // The failed workspace call is counted, not logged.
+  expect(rows).toHaveLength(1);
+  const [failure] = await toolFailureRows();
+  expect(failure).toMatchObject({ source: "tool:workspace", count: 1 });
+  expect(failure!.message).toContain("Select a repository");
+  expect(failure!.conversation_id).not.toBe("");
   expect(rows.every((row) => row.conversation_id !== null)).toBe(true);
   expect(rows.every((row) => row.signature.length > 0)).toBe(true);
 });
@@ -845,7 +877,7 @@ it("refuses to resolve papercuts from a read-only session", async () => {
   expect(rows.find((row) => row.id === old)?.resolved_at).toBeNull();
 });
 
-it("logs github and workspace failures with their real error, action and repository", async () => {
+it("counts github and workspace failures with their real error, action and repository", async () => {
   await credentials();
 
   const calls = [
@@ -948,10 +980,11 @@ it("logs github and workspace failures with their real error, action and reposit
       timeout: 4_000,
     })
     .toMatch(/not_found/);
-  await expect.poll(async () => (await entries()).length).toBe(5);
-  expect((await entries()).some((row) => row.message.includes("example/here"))).toBe(false);
+  await expect.poll(async () => (await toolFailureRows()).length).toBe(5);
+  expect(await entries()).toEqual([]);
+  expect((await toolFailureRows()).some((row) => row.message.includes("example/here"))).toBe(false);
 
-  const messages = (await entries()).map((row) => `${row.source} ${row.message}`);
+  const messages = (await toolFailureRows()).map((row) => `${row.source} ${row.message}`);
   expect(messages.join("\n")).not.toContain("Effect.tryPromise");
   expect(messages).toEqual(
     expect.arrayContaining([
@@ -964,10 +997,10 @@ it("logs github and workspace failures with their real error, action and reposit
     ]),
   );
   // The context names where it failed, never what: an error-like repository name isn't the key.
-  expect((await entries()).find((row) => row.message.startsWith("socket hang up"))?.signature).toBe(
-    "tool:github||socket hang up (code econnreset)",
-  );
-  const notFound = (await entries()).find((row) => row.message.includes("example/gone"));
+  expect(
+    (await toolFailureRows()).find((row) => row.message.startsWith("socket hang up"))?.signature,
+  ).toBe("tool:github||socket hang up (code econnreset)");
+  const notFound = (await toolFailureRows()).find((row) => row.message.includes("example/gone"));
   expect(JSON.parse(notFound!.message)).toMatchObject({
     action: "read_file",
     repository: "example/gone",
@@ -1504,7 +1537,7 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
   });
 });
 
-it("does not log calls the harness cut off for a steer, a restart or a deliberate stop", async () => {
+it("does not count calls the harness cut off for a steer, a restart or a deliberate stop", async () => {
   await credentials();
   const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
   const { id } = await created.json<{ id: string }>();
@@ -1530,7 +1563,7 @@ it("does not log calls the harness cut off for a steer, a restart or a deliberat
   });
 
   const logged = async () =>
-    (await entries())
+    (await toolFailureRows())
       .filter((row) => row.conversation_id === String(conversationId))
       .map((row) => row.message);
 
@@ -1928,4 +1961,352 @@ it("splits shell commands outside quotes, substitutions and heredocs", () => {
     ["echo none"],
     ["wait"],
   ]);
+});
+
+it("logs only Dolly's own infrastructure failures as system papercuts, one open entry per signature", async () => {
+  await credentials();
+  // SAFETY: these conversations are never read; capture only stores their ids.
+  const [first, second, third] = [9001, 9002, 9003] as ConversationId[];
+
+  const github = (action: string) => ({
+    name: "github",
+    arguments: { operation: { action, repository: "example-org/secret-app" } },
+  });
+
+  const providerError = (message: string) => ({
+    output: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({ ok: false, code: "provider_error", message }),
+      },
+    ],
+  });
+
+  const push = {
+    name: "shell",
+    arguments: { command: "git push origin HEAD" },
+  };
+
+  const refused = reply({
+    stdout: "",
+    stderr:
+      "To https://github.com/example-org/secret-app.git\n ! [remote rejected] HEAD -> dolly/x (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)\nerror: failed to push some refs to 'https://github.com/example-org/secret-app.git'",
+    exitCode: 1,
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const capture = agent["captureToolFailure"].bind(agent);
+
+    for (const conversation of [first!, second!]) {
+      await capture(
+        github("read_pull_request"),
+        providerError("Provider returned HTTP 502: Bad Gateway"),
+        conversation,
+      );
+      await capture(
+        github("create_review"),
+        providerError("Provider returned HTTP 403: Resource not accessible by integration"),
+        conversation,
+      );
+      await capture(push, refused, conversation);
+      await capture(
+        { name: "workspace", arguments: { action: "wait_for_dependencies" } },
+        reply({
+          state: "warning",
+          updatedAt: 1,
+          error: "Setup finished with problems:\n- .agents/setup exited 22",
+        }),
+        conversation,
+      );
+    }
+
+    // Not infrastructure: a 404 and an ordinary command failure are only counted.
+    await capture(
+      github("read_file"),
+      providerError("Provider returned HTTP 404: Not Found"),
+      first,
+    );
+    await capture(
+      { name: "shell", arguments: { command: "pnpm test" } },
+      reply({ stdout: "", stderr: "Error: expected 1 to be 2", exitCode: 1 }),
+      first,
+    );
+  });
+
+  const rows = await entries();
+  expect(rows.map((row) => [row.source, row.occurrences]).sort()).toEqual([
+    ["system:github-403", 2],
+    ["system:github-5xx", 2],
+    ["system:push-permission", 2],
+    ["system:workspace-setup", 2],
+  ]);
+  expect(rows.every((row) => row.last_seen_at !== null && row.resolved_at === null)).toBe(true);
+  expect((await toolFailureRows()).map((row) => row.source).sort()).toEqual([
+    "tool:github",
+    "tool:shell",
+  ]);
+
+  // A group counts the repeats, and a resolved system entry opens a new one when it comes back.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = new Papercuts(state.storage.sql);
+    const push = store.groups().groups.find((group) => group.source === "system:push-permission");
+    expect(push).toMatchObject({ count: 2, sessions: 1 });
+    expect(store.resolve({ signature: push!.signature })).toEqual({ resolved: 1 });
+    await agent["captureToolFailure"](
+      { name: "shell", arguments: { command: "git push origin HEAD" } },
+      refused,
+      third,
+    );
+    expect(
+      store
+        .list({ signature: push!.signature })
+        .entries.map((entry) => [entry.occurrences, entry.conversation_id]),
+    ).toEqual([[1, "9003"]]);
+  });
+});
+
+it("counts a system entry's repeats across sessions while agent entries stay one per log", async () => {
+  await credentials();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+
+    for (const conversationId of ["a", "b", "c"])
+      store.log({
+        kind: "error",
+        source: "system:harness:task",
+        conversationId,
+        message: '{"message":"Task failed"}',
+      });
+    store.log({ kind: "error", source: "agent", conversationId: "a", message: "Same text" });
+    store.log({ kind: "error", source: "agent", conversationId: "b", message: "Same text" });
+    expect(
+      store
+        .list()
+        .entries.map((entry) => [entry.source, entry.occurrences])
+        .sort(),
+    ).toEqual([
+      ["agent", 1],
+      ["agent", 1],
+      ["system:harness:task", 3],
+    ]);
+  });
+});
+
+it("counts tool failures by day, signature and session, and reads the most widespread first", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+    const now = Date.UTC(2026, 11, 1, 12);
+
+    const record = (
+      time: number,
+      conversationId: string,
+      message: string,
+      repository = "example-org/secret-app",
+    ) => {
+      vi.spyOn(Date, "now").mockReturnValue(time);
+
+      return store.recordToolFailure({
+        conversationId,
+        repository,
+        source: "tool:shell",
+        message,
+      });
+    };
+
+    const flaky = JSON.stringify({
+      exitCode: 1,
+      stderr: "Error: socket hang up",
+      command: "pnpm i",
+    });
+
+    const often = JSON.stringify({ exitCode: 2, stderr: "fatal: bad object", command: "git log" });
+
+    // `often` fails five times in one session; `flaky` once each in three sessions, over two days.
+    for (let index = 0; index < 5; index++) record(now - index, "a", often);
+    record(now - 86_400_000, "a", flaky);
+    record(now, "b", flaky, "Example-Org/Other-App");
+    record(now, "c", flaky);
+    // Older than the 30 days kept: dropped when a later failure is recorded.
+    record(now - 31 * 86_400_000, "d", flaky);
+    record(now, "c", flaky);
+
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const week = store.toolFailures();
+    expect(week).toMatchObject({
+      since: "2026-11-25",
+      days: 7,
+      total: 2,
+      failures: 9,
+      sessions: 3,
+    });
+    expect(week.groups.map((group) => [group.sessions, group.count, group.days])).toEqual([
+      [3, 4, 2],
+      [1, 5, 1],
+    ]);
+    expect(week.groups[0]).toMatchObject({
+      source: "tool:shell",
+      signature: "tool:shell|1|error: socket hang up",
+      repositories: ["example-org/other-app", "example-org/secret-app"],
+      repository_count: 2,
+      sample_message: flaky,
+    });
+
+    expect(store.toolFailures({ days: 1 }).groups[0]).toMatchObject({ sessions: 2, count: 3 });
+    expect(
+      store.toolFailures({ repository: "EXAMPLE-ORG/OTHER-APP" }).groups.map((g) => g.count),
+    ).toEqual([1]);
+    expect(store.toolFailures({ limit: 1 })).toMatchObject({ more: true });
+    expect(store.toolFailures({ days: 365 }).days).toBe(30);
+    expect(
+      state.storage.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM app_tool_failures WHERE conversation_id = 'd'",
+        )
+        .one().n,
+    ).toBe(0);
+  });
+});
+
+it(
+  "answers tool_failures and logs an area through the papercuts tool",
+  { timeout: 20_000 },
+  async () => {
+    await credentials();
+
+    const calls = [
+      { action: "log", message: "The preview never reached the dev server", area: "preview" },
+      { action: "tool_failures", days: 3 },
+      { action: "list", group: true, by: "area" },
+    ];
+
+    const bodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const body = String(init?.body ?? "");
+      // The session title is generated alongside: not one of this conversation's turns.
+      const title = body.includes("as a short title");
+      const index = title ? calls.length : bodies.length;
+
+      if (!title) bodies.push(body);
+
+      const item =
+        index < calls.length
+          ? {
+              type: "function_call",
+              id: `fc_${index}`,
+              call_id: `call_${index}`,
+              name: "papercuts",
+              arguments: JSON.stringify(calls[index]),
+            }
+          : {
+              type: "message",
+              id: "msg_done",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text: "Done", annotations: [] }],
+            };
+
+      const events = [
+        {
+          type: "response.created",
+          response: { id: `resp_${index}`, status: "in_progress", output: [] },
+        },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: `resp_${index}`,
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
+
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    });
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      new Papercuts(state.storage.sql).recordToolFailure({
+        conversationId: "earlier",
+        source: "tool:github",
+        message: "Provider returned HTTP 404: Not Found",
+      });
+    });
+    await start();
+    await expect.poll(() => bodies.length, { timeout: 15_000 }).toBe(calls.length + 1);
+
+    expect(bodies[0]).toContain("tool_failures");
+    expect(bodies[2]).toContain("tool:github||provider returned http <n>: not found");
+    expect(bodies[3]).toContain('\\"area\\":\\"preview\\"');
+    expect((await entries()).map((row) => [row.source, row.area])).toEqual([["agent", "preview"]]);
+  },
+);
+
+it("resolves open tool-failure papercuts as stale once, leaving every other entry", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    let store = new Papercuts(state.storage.sql);
+
+    const log = (source: string, message: string) =>
+      store.log({ kind: "error", source, message }).id;
+
+    const tool = log("tool:shell", "Build failed");
+    const github = log("tool:github", "socket hang up");
+    const resolved = log("tool:shell", "Old failure");
+    store.resolve({ id: resolved, reason: "fixed", note: "Fixed earlier" });
+
+    const kept = [
+      log("agent", "Setup is undocumented"),
+      log("model", "Overloaded"),
+      log("harness:task", "Task failed"),
+      log("workspace:checkpoint", "Workspace save timed out"),
+    ];
+
+    // As on the first start after deploy.
+    state.storage.sql.exec("DELETE FROM app_papercuts_meta WHERE key = ?", TOOL_PAPERCUTS_RETIRED);
+    store = new Papercuts(state.storage.sql);
+
+    for (const id of [tool, github])
+      expect(store.read(id)).toMatchObject({
+        resolved_at: expect.any(Number),
+        resolution_reason: "stale",
+        resolution_note: TOOL_PAPERCUTS_RETIRED_NOTE,
+      });
+    expect(store.read(resolved)).toMatchObject({
+      resolution_reason: "fixed",
+      resolution_note: "Fixed earlier",
+    });
+
+    for (const id of kept) expect(store.read(id).resolved_at).toBeNull();
+
+    // It ran once: a later start leaves a new tool entry open.
+    const later = log("tool:shell", "Later failure");
+    store = new Papercuts(state.storage.sql);
+    expect(store.read(later).resolved_at).toBeNull();
+  });
+  expect(TOOL_PAPERCUTS_RETIRED_NOTE).toMatch(/^automatic tool-failure logging retired \(#\d+\)$/);
+});
+
+it("defines a papercut in the prompt as friction an agent noticed, not failures Dolly can count", () => {
+  for (const text of [
+    "Log environment or tooling friction as it happens",
+    "Do not use it for ordinary task difficulty or planned product work.",
+    "what you were doing → what got in the way → how you worked around it (or didn't) → where you think the fix belongs",
+    "Not for your own mistakes",
+    "a tool answering as designed",
+    "an expected non-zero exit",
+    "anything Dolly can compute itself",
+    "tool_failures {days?, repository?, limit?}",
+    "One occurrence is noise; three is a bug.",
+    "system:",
+  ])
+    expect(papercutsPrompt).toContain(text);
+
+  expect(papercutsPrompt).not.toContain("Tool failures are logged automatically");
+  expect(
+    systemToolFailure('{"code":"provider_error","message":"Provider returned HTTP 503"}'),
+  ).toBe("system:github-5xx");
+  expect(systemToolFailure('{"exitCode":1,"stderr":"Error: expected 1 to be 2"}')).toBeUndefined();
 });
