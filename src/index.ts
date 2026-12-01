@@ -35,6 +35,8 @@ export { Sandbox } from "./sandbox";
 
 export { PreviewOutbound } from "./preview";
 
+export { PreviewSocketIngress } from "./preview-socket";
+
 export { ClaudeCode, ClaudeCodeOutbound } from "./claude-code";
 
 class InvalidInput extends Schema.TaggedError<InvalidInput>()("InvalidInput", {

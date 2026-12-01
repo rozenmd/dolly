@@ -54,6 +54,12 @@ import {
 import * as Schema from "effect/Schema";
 import previewSupervisor from "../container/preview.py?raw";
 import { EXEC_SCRIPT } from "./exec-script";
+import {
+  MAX_PREVIEW_TICKETS,
+  PREVIEW_TICKET_HEADER,
+  PREVIEW_TICKET_MS,
+  ticketSecret,
+} from "./preview-socket";
 import { guidance } from "./guidance";
 import skillsInventory from "../container/skills.py?raw";
 import jobSupervisor from "../container/job.py?raw";
@@ -101,7 +107,12 @@ type RunningPreview = {
   exited: boolean;
   /** Whether the server has answered on its port at least once. */
   ready: boolean;
+  /** Unused WebSocket tickets by secret; they end with the preview (preview-socket.ts). */
+  tickets: Map<string, PreviewTicket>;
 };
+
+/** What one preview WebSocket may open: the page's path, origin and cookies, until expiresAt. */
+type PreviewTicket = { path: string; hostname: string; cookie?: string; expiresAt: number };
 
 type InitializationTiming = {
   operation: string;
@@ -2179,6 +2190,7 @@ export class Sandbox extends DurableObject<Env> {
             expiresAt: startedAt + PREVIEW_TTL_MS,
             exited: false,
             ready: false,
+            tickets: new Map(),
           };
 
           this.preview = preview;
@@ -2326,11 +2338,16 @@ export class Sandbox extends DurableObject<Env> {
     const headers = new Headers(request.headers);
     const token = headers.get(PREVIEW_TOKEN_HEADER);
     const port = headers.get(BROWSER_PORT_HEADER);
+    const ticket = headers.get(PREVIEW_TICKET_HEADER);
     headers.delete(PREVIEW_TOKEN_HEADER);
     headers.delete(BROWSER_PORT_HEADER);
+    headers.delete(PREVIEW_TICKET_HEADER);
 
     if (!isWebSocketUpgrade(request)) return new Response("Not found", { status: 404 });
     const forwarded = new Request(request, { headers });
+
+    // A public request (PreviewSocketIngress): its ticket is its only capability.
+    if (ticket !== null) return this.previewSocket(forwarded, ticket);
 
     if (token !== null) return this.previewFetch(forwarded, token);
 
@@ -2338,6 +2355,58 @@ export class Sandbox extends DurableObject<Env> {
       return this.browserFetch(forwarded, Number(port));
 
     return new Response("Not found", { status: 404 });
+  }
+
+  /**
+   * A single-use ticket for one WebSocket from a live preview's page to path, carrying the
+   * page's cookies; null when the preview is stopped, expired or another's (preview-socket.ts).
+   */
+  previewSocketTicket(token: string, ticket: { path: string; hostname: string; cookie?: string }) {
+    const preview = this.livePreview(token);
+
+    if (!preview) return null;
+    const now = Date.now();
+
+    for (const [secret, { expiresAt }] of preview.tickets)
+      if (expiresAt <= now) preview.tickets.delete(secret);
+
+    // Map order is insertion order: drop the oldest beyond the cap.
+    for (const secret of preview.tickets.keys()) {
+      if (preview.tickets.size < MAX_PREVIEW_TICKETS) break;
+      preview.tickets.delete(secret);
+    }
+
+    const secret = ticketSecret();
+
+    preview.tickets.set(secret, {
+      ...ticket,
+      expiresAt: Math.min(now + PREVIEW_TICKET_MS, preview.expiresAt),
+    });
+
+    return secret;
+  }
+
+  /** Redeem a WebSocket ticket once: open the page's path on the live preview's port. */
+  private previewSocket(request: Request, secret: string) {
+    const preview = this.livePreview();
+    const ticket = preview?.tickets.get(secret);
+    preview?.tickets.delete(secret);
+
+    if (!preview || !ticket || ticket.expiresAt <= Date.now())
+      return new Response("Preview WebSocket ticket is invalid, used or expired", { status: 404 });
+    const headers = new Headers(request.headers);
+    headers.delete("Cookie");
+
+    if (ticket.cookie) headers.set("Cookie", ticket.cookie);
+
+    // The page's own origin, so portFetch rewrites a same-origin Origin as it does for HTTP.
+    return this.portFetch(
+      new Request(`http://${ticket.hostname}${ticket.path}`, {
+        method: request.method,
+        headers,
+      }),
+      preview.port,
+    );
   }
 
   async previewFetch(request: Request, token: string) {

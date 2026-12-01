@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 import type { Env as WorkerEnv } from "../../src/env";
 import { workspaceConfig } from "../../src/workspace";
 import type { PreviewOutbound } from "../../src/preview";
+import type { PreviewSocketIngress } from "../../src/preview-socket";
+import { ingress } from "../../src/ingress";
 import type { SandboxOutbound } from "../../src/browser-workspace";
 
 declare global {
@@ -254,6 +256,9 @@ async function firstMessage(response: Response) {
   }
 }
 
+// Browser Run never sends a page's upgrade to PreviewOutbound (outboundByHost carries HTTP only),
+// so a real page's WebSockets take the ingress ticket route tested below; this covers the
+// Sandbox's own upgrade handling, which that route shares, and the brokered browser's host.
 it("carries a page's WebSocket upgrades, same-origin headers and cookies to the dev server with the preview's access checks", async () => {
   const name = crypto.randomUUID();
   const sandbox = env.SANDBOX.getByName(name);
@@ -334,6 +339,227 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
 
     await sandbox.previewStop();
     expect((await outbound(token).fetch(upgrade(`${own}/ws`))).status).toBe(404);
+  } finally {
+    await sandbox.previewStop();
+    await sandbox.restart();
+  }
+});
+
+/**
+ * A dependency-free WebSocket echo server for the port given as its argument: its first message
+ * says what the upgrade saw; it echoes text as `echo:<text>` and binary as is, closes with code N
+ * when sent `close:N`, and echoes a client's close code.
+ */
+const ECHO_SERVER = `
+const http = require("http"), crypto = require("crypto");
+const port = Number(process.argv[2]);
+const frame = (opcode, payload) => Buffer.concat([
+  Buffer.from(payload.length < 126 ? [0x80 | opcode, payload.length] : [0x80 | opcode, 126, payload.length >> 8, payload.length & 255]),
+  payload,
+]);
+const server = http.createServer((req, res) => res.end("http:" + req.url + " port:" + port));
+server.on("upgrade", (req, socket) => {
+  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  const asked = req.headers["sec-websocket-protocol"];
+  const protocol = asked ? "Sec-WebSocket-Protocol: " + asked.split(",")[0].trim() + "\\r\\n" : "";
+  socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n" + protocol + "\\r\\n");
+  socket.write(frame(1, Buffer.from("ws:" + req.url + " host:" + req.headers.host + " origin:" + (req.headers.origin || "none") + " cookie:" + (req.headers.cookie || "none") + " protocol:" + (asked || "none") + " port:" + port)));
+  let buffer = Buffer.alloc(0);
+  socket.on("error", () => {});
+  socket.on("data", (data) => {
+    buffer = Buffer.concat([buffer, data]);
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 15, masked = buffer[1] & 128;
+      let length = buffer[1] & 127, offset = 2;
+      if (length === 127) return socket.destroy();
+      if (length === 126) { if (buffer.length < 4) return; length = buffer.readUInt16BE(2); offset = 4; }
+      const mask = masked ? buffer.subarray(offset, offset + 4) : undefined;
+      offset += masked ? 4 : 0;
+      if (buffer.length < offset + length) return;
+      const payload = Buffer.from(buffer.subarray(offset, offset + length));
+      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+      buffer = buffer.subarray(offset + length);
+      const text = payload.toString(), close = /^close:(\\d+)$/.exec(text);
+      if (opcode === 1 && close) {
+        const code = Buffer.alloc(2);
+        code.writeUInt16BE(Number(close[1]));
+        return socket.end(frame(8, Buffer.concat([code, Buffer.from("server")])));
+      }
+      if (opcode === 1) socket.write(frame(1, Buffer.from("echo:" + text)));
+      else if (opcode === 2) socket.write(frame(2, payload));
+      else if (opcode === 8) return socket.end(frame(8, payload));
+      else if (opcode === 9) socket.write(frame(10, payload));
+    }
+  });
+});
+server.listen(port, "0.0.0.0");
+`;
+
+/** A live WebSocket's messages in order, as text or bytes, and how it closed. */
+function openSocket(response: Response) {
+  const socket = response.webSocket;
+
+  if (!socket) throw new Error(`Expected a WebSocket, got HTTP ${response.status}`);
+  const messages: (string | number[])[] = [];
+  const waiting: (() => void)[] = [];
+  const closed = Promise.withResolvers<{ code: number; reason: string }>();
+
+  // Blobs are read asynchronously, so chain the reads to keep messages in order.
+  let received = Promise.resolve();
+
+  socket.addEventListener("message", (event) => {
+    const data: unknown = event.data;
+
+    received = received.then(async () => {
+      if (data instanceof Blob) messages.push([...new Uint8Array(await data.arrayBuffer())]);
+      else if (data instanceof ArrayBuffer) messages.push([...new Uint8Array(data)]);
+      else messages.push(String(data));
+      waiting.splice(0).forEach((wake) => wake());
+    });
+  });
+  socket.addEventListener("close", (event) => closed.resolve(event));
+  // Binary messages arrive as Blobs by default; read them as bytes.
+  socket.binaryType = "arraybuffer";
+  socket.accept();
+
+  return {
+    socket,
+    closed: closed.promise,
+    async next() {
+      while (!messages.length) await new Promise<void>((resolve) => waiting.push(resolve));
+
+      return messages.shift();
+    },
+  };
+}
+
+it("carries a preview page's WebSockets through a single-use ingress ticket, both ways, only to a live preview's port", async () => {
+  const name = crypto.randomUUID();
+  const sandbox = env.SANDBOX.getByName(name);
+
+  // SAFETY: src/index.ts exports both entrypoints.
+  const loopback = entrypoints as Cloudflare.Exports & {
+    PreviewOutbound: LoopbackForExport<typeof PreviewOutbound>;
+    PreviewSocketIngress: LoopbackForExport<typeof PreviewSocketIngress>;
+  };
+
+  const hostname = "preview-sockets.test";
+  const own = `http://${hostname}`;
+  const socketKey = "key-test";
+
+  const marked = (path: string, key = socketKey) =>
+    `${own}${path}${path.includes("?") ? "&" : "?"}__dolly_preview_socket=${key}`;
+
+  const outbound = (token: string, socketOrigin: string | undefined = "wss://ingress.test") =>
+    loopback.PreviewOutbound({
+      props: { sandboxId: name, token, hostname, socketKey, socketOrigin },
+    });
+
+  // What the shim does: POST at the WebSocket's own path, marked with this screenshot's key, so
+  // the browser attaches the cookies it would send with the socket.
+  const ticket = (token: string, path: string, socketOrigin?: string) =>
+    outbound(token, socketOrigin).fetch(marked(path), {
+      method: "POST",
+      headers: { Cookie: "dolly-host--session=abc; theme=dark", Origin: own },
+    });
+
+  // What the browser then does: open the ticket's URL on the public ingress Worker. Its own
+  // cookies for that host, and any capability header it forges, must not reach the sandbox.
+  const connect = (url: string, headers: Record<string, string> = {}) =>
+    ingress.request(
+      url.replace(/^wss:/, "https:"),
+      {
+        headers: {
+          Upgrade: "websocket",
+          Origin: own,
+          Cookie: "ingress=1",
+          "Sec-WebSocket-Protocol": "chat, other",
+          ...headers,
+        },
+      },
+      { PREVIEWS: { fetch: (request: Request) => loopback.PreviewSocketIngress.fetch(request) } },
+    );
+
+  try {
+    await sandbox.writeFile("/workspace/echo.js", ECHO_SERVER);
+    // Another server in the same container: no preview WebSocket may reach it.
+    await sandbox.run("setsid node /workspace/echo.js 3001 > /dev/null 2>&1 < /dev/null &");
+    await sandbox.previewStart("node /workspace/echo.js 3000", 3000);
+    const { token } = await sandbox.previewCapability();
+
+    const minted = await ticket(token, "/api/events?x=1");
+    expect(minted.status).toBe(200);
+    const url = await minted.text();
+    expect(url).toMatch(/^wss:\/\/ingress\.test\/preview\/socket\?ticket=[0-9a-f]{64}\.[\w-]{43}$/);
+
+    const upgraded = await connect(url, {
+      "X-Dolly-Browser-Port": "3001",
+      "X-Dolly-Preview-Token": token,
+    });
+
+    // The server's chosen subprotocol reaches the browser (Vite's HMR client requires it).
+    expect(upgraded.headers.get("Sec-WebSocket-Protocol")).toBe("chat");
+    const live = openSocket(upgraded);
+
+    // The preview's port, with the page's own Origin matching the Host the server saw, the
+    // cookies the page sent to its own origin under the names the server set, and the
+    // subprotocols it asked for.
+    expect(await live.next()).toBe(
+      "ws:/api/events?x=1 host:localhost origin:http://localhost cookie:__Host-session=abc; theme=dark protocol:chat, other port:3000",
+    );
+    live.socket.send("ping");
+    expect(await live.next()).toBe("echo:ping");
+    live.socket.send(new Uint8Array([0, 1, 2, 255]));
+    expect(await live.next()).toEqual([0, 1, 2, 255]);
+    // The server's close code reaches the page.
+    live.socket.send("close:4123");
+    expect(await live.closed).toMatchObject({ code: 4123, reason: "server" });
+
+    // And the page's close code reaches the server, which echoes it back.
+    const second = openSocket(await connect(await (await ticket(token, "/second")).text()));
+    expect(await second.next()).toMatch(/^ws:\/second .* port:3000$/);
+    second.socket.close(4321, "bye");
+    expect(await second.closed).toMatchObject({ code: 4321, reason: "bye" });
+
+    // A ticket opens one WebSocket; a wrong, forged or missing one opens none.
+    expect((await connect(url)).status).toBe(404);
+    const secret = /\.([\w-]{43})$/.exec(url)?.[1] ?? "";
+    expect((await connect(url.replace(secret, "A".repeat(43)))).status).toBe(404);
+    expect(
+      (await connect(url.replace(/ticket=[0-9a-f]{64}/, `ticket=${"0".repeat(64)}`))).status,
+    ).toBe(404);
+    expect((await connect("wss://ingress.test/preview/socket")).status).toBe(404);
+    expect(
+      (await connect("wss://ingress.test/preview/socket", { "X-Dolly-Browser-Port": "3001" }))
+        .status,
+    ).toBe(404);
+
+    // An expired ticket opens nothing either.
+    const stale = await (await ticket(token, "/stale")).text();
+
+    await runInDurableObject(sandbox, (instance) => {
+      for (const entry of instance["preview"]?.tickets.values() ?? []) entry.expiresAt = 0;
+    });
+    expect((await connect(stale)).status).toBe(404);
+
+    // Tickets are only for the preview origin's own paths, from this preview's capability.
+    expect((await ticket(token, "//localhost:3001/")).status).toBe(400);
+    // Without this screenshot's key, a request is the page's own and goes to the dev server.
+    expect(
+      await (await outbound(token).fetch(marked("/ws", "wrong"), { method: "POST" })).text(),
+    ).toBe("http:/ws?__dolly_preview_socket=wrong port:3000");
+    expect((await ticket("forged", "/ws")).status).toBe(404);
+    expect((await outbound(token).fetch(marked("/ws"), { method: "GET" })).status).toBe(405);
+    // Without an ingress URL, the shim is told why.
+    const unset = await ticket(token, "/ws", "");
+    expect(unset.status).toBe(503);
+    expect(await unset.text()).toContain("ingress URL");
+
+    // Stopping the preview revokes unused tickets and refuses new ones.
+    const unused = await (await ticket(token, "/unused")).text();
+    await sandbox.previewStop();
+    expect((await connect(unused)).status).toBe(404);
+    expect((await ticket(token, "/ws")).status).toBe(404);
   } finally {
     await sandbox.previewStop();
     await sandbox.restart();

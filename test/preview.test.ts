@@ -15,6 +15,7 @@ import {
   previewSetCookie,
   readinessHints,
 } from "../src/preview";
+import { PREVIEW_TICKET_HEADER } from "../src/preview-socket";
 
 it("pins browser routing to one hostname and strips application credentials but not its cookies", async () => {
   for (const url of ["https://scoped.test/", "http://other.test/", "http://scoped.test:3000/"])
@@ -187,6 +188,16 @@ it("refuses sandbox WebSocket upgrades without a live capability, without starti
     expect((await upgrade({ Upgrade: "websocket", [BROWSER_PORT_HEADER]: "3000" })).status).toBe(
       503,
     );
+    // A public preview WebSocket's ticket is its only capability: it outranks a forged port.
+    expect(
+      (
+        await upgrade({
+          Upgrade: "websocket",
+          [PREVIEW_TICKET_HEADER]: "A".repeat(43),
+          [BROWSER_PORT_HEADER]: "3000",
+        })
+      ).status,
+    ).toBe(404);
   });
 });
 

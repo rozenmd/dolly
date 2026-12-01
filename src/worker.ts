@@ -12,6 +12,7 @@ export {
   AutomationIngress,
   WorkspaceOutbound,
   PreviewOutbound,
+  PreviewSocketIngress,
   SandboxOutbound,
   ClaudeCode,
   ClaudeCodeOutbound,

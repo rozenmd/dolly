@@ -1,6 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
+import { PREVIEW_SOCKET_PATH, ticketPath, ticketRequestPath } from "./preview-socket";
 
 export const PREVIEW_TTL_MS = 15 * 60 * 1000;
 export const PreviewPort = Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65535 }));
@@ -188,7 +189,15 @@ export function readinessHints(logs: string, port: number) {
   return hints;
 }
 
-export type PreviewRoute = { sandboxId: string; token: string; hostname: string };
+export type PreviewRoute = {
+  sandboxId: string;
+  token: string;
+  hostname: string;
+  /** The per-screenshot key that marks the WebSocket shim's ticket requests. */
+  socketKey?: string;
+  /** The ingress Worker's ws(s) origin, where ticketed WebSockets connect; unset without one. */
+  socketOrigin?: string;
+};
 
 export const isWebSocketUpgrade = (request: Request) =>
   request.headers.get("Upgrade")?.toLowerCase() === "websocket";
@@ -326,10 +335,52 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
 
     if (!forwarded) return new Response("Not found", { status: 404 });
     const sandbox = this.env.SANDBOX.getByName(this.ctx.props.sandboxId);
+    const { socketKey } = this.ctx.props;
+    const asked = socketKey ? ticketRequestPath(new URL(forwarded.url), socketKey) : undefined;
 
+    if (asked !== undefined) return this.socketTicket(forwarded, asked);
+
+    // Browser Run never sends an upgrade here (outboundByHost carries HTTP only), but a caller
+    // holding this Fetcher may.
     if (isWebSocketUpgrade(forwarded))
       return sandbox.fetch(sandboxUpgrade(forwarded, PREVIEW_TOKEN_HEADER, this.ctx.props.token));
 
     return previewResponse(await sandbox.previewFetch(forwarded, this.ctx.props.token));
+  }
+
+  /**
+   * Answer the WebSocket shim (preview-socket.ts) with a single-use URL for the socket's path.
+   * The shim asks at that path through Browser Run, like the page's other HTTP requests, so its
+   * cookies are the ones the page would have sent with the WebSocket.
+   */
+  private async socketTicket(request: Request, asked: string) {
+    const text = (body: string, status = 200) =>
+      new Response(body, {
+        status,
+        headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+      });
+
+    if (request.method !== "POST") return text("Use POST", 405);
+    const path = ticketPath(asked);
+
+    if (!path) return text("Expected the WebSocket's path and query", 400);
+    const { socketOrigin, sandboxId, token, hostname } = this.ctx.props;
+
+    if (!socketOrigin)
+      return text(
+        "preview WebSockets connect through the ingress Worker, and no ingress URL is set: set it in Settings > GitHub",
+        503,
+      );
+
+    const secret = await this.env.SANDBOX.getByName(sandboxId).previewSocketTicket(token, {
+      path,
+      hostname,
+      cookie: request.headers.get("Cookie") ?? undefined,
+    });
+
+    if (!secret) return text("the preview is stopped or expired", 404);
+    const ticket = `${this.env.SANDBOX.idFromName(sandboxId).toString()}.${secret}`;
+
+    return text(`${socketOrigin}${PREVIEW_SOCKET_PATH}?ticket=${ticket}`);
   }
 }
