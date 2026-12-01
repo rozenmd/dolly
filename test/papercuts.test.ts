@@ -596,7 +596,7 @@ async function toolFailureRows() {
         signature: string;
         conversation_id: string;
         source: string;
-        repository: string | null;
+        repository: string;
         count: number;
         message: string;
       }>("SELECT * FROM app_tool_failures ORDER BY first_seen")
@@ -1995,7 +1995,15 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    const capture = agent["captureToolFailure"].bind(agent);
+    // As the afterTool hook does: every result is checked for a setup that ended badly.
+    const capture = async (
+      call: { name: string; arguments?: object },
+      result: Parameters<typeof toolFailure>[0],
+      conversation?: ConversationId,
+    ) => {
+      await agent["captureSetupFailure"](result, conversation);
+      await agent["captureToolFailure"](call, result, conversation);
+    };
 
     for (const conversation of [first!, second!]) {
       await capture(
@@ -2020,6 +2028,18 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
       );
     }
 
+    // The same setup's end, read again by a successful shell call, isn't counted again.
+    await capture(
+      { name: "shell", arguments: { command: "ls" } },
+      reply({
+        stdout: "a",
+        stderr: "",
+        exitCode: 0,
+        workspaceSetup: { state: "warning", updatedAt: 1 },
+      }),
+      second,
+    );
+
     // Not infrastructure: a 404 and an ordinary command failure are only counted.
     await capture(
       github("read_file"),
@@ -2041,9 +2061,10 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     ["system:workspace-setup", 2],
   ]);
   expect(rows.every((row) => row.last_seen_at !== null && row.resolved_at === null)).toBe(true);
-  expect((await toolFailureRows()).map((row) => row.source).sort()).toEqual([
+  expect([...new Set((await toolFailureRows()).map((row) => row.source))].sort()).toEqual([
     "tool:github",
     "tool:shell",
+    "tool:workspace",
   ]);
 
   // A group counts the repeats, and a resolved system entry opens a new one when it comes back.
@@ -2051,6 +2072,17 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     const store = new Papercuts(state.storage.sql);
     const push = store.groups().groups.find((group) => group.source === "system:push-permission");
     expect(push).toMatchObject({ count: 2, sessions: 1 });
+    // First seen two days ago, last seen a minute ago: a fix merged yesterday didn't fix it.
+    state.storage.sql.exec(
+      "UPDATE app_papercuts SET created_at = ?, last_seen_at = ? WHERE id = ?",
+      Date.now() - 2 * 86_400_000,
+      Date.now() - 60_000,
+      push!.sample_ids[0],
+    );
+    expect(store.resolve({ signature: push!.signature, before: Date.now() - 86_400_000 })).toEqual({
+      resolved: 0,
+    });
+    expect(store.resolveStale({ olderThanDays: 1 })).toEqual({ resolved: 0 });
     expect(store.resolve({ signature: push!.signature })).toEqual({ resolved: 1 });
     await agent["captureToolFailure"](
       { name: "shell", arguments: { command: "git push origin HEAD" } },
@@ -2129,6 +2161,8 @@ it("counts tool failures by day, signature and session, and reads the most wides
     // Older than the 30 days kept: dropped when a later failure is recorded.
     record(now - 31 * 86_400_000, "d", flaky);
     record(now, "c", flaky);
+    // The same session after switching repositories: counted under each repository.
+    record(now, "c", flaky, "example-org/other-app");
 
     vi.spyOn(Date, "now").mockReturnValue(now);
     const week = store.toolFailures();
@@ -2136,11 +2170,11 @@ it("counts tool failures by day, signature and session, and reads the most wides
       since: "2026-11-25",
       days: 7,
       total: 2,
-      failures: 9,
+      failures: 10,
       sessions: 3,
     });
     expect(week.groups.map((group) => [group.sessions, group.count, group.days])).toEqual([
-      [3, 4, 2],
+      [3, 5, 2],
       [1, 5, 1],
     ]);
     expect(week.groups[0]).toMatchObject({
@@ -2151,10 +2185,18 @@ it("counts tool failures by day, signature and session, and reads the most wides
       sample_message: flaky,
     });
 
-    expect(store.toolFailures({ days: 1 }).groups[0]).toMatchObject({ sessions: 2, count: 3 });
+    expect(store.toolFailures({ days: 1 }).groups[0]).toMatchObject({ sessions: 2, count: 4 });
     expect(
       store.toolFailures({ repository: "EXAMPLE-ORG/OTHER-APP" }).groups.map((g) => g.count),
-    ).toEqual([1]);
+    ).toEqual([2]);
+    expect(
+      store
+        .toolFailures({ repository: "example-org/secret-app" })
+        .groups.map((g) => [g.sessions, g.count]),
+    ).toEqual([
+      [2, 3],
+      [1, 5],
+    ]);
     expect(store.toolFailures({ limit: 1 })).toMatchObject({ more: true });
     expect(store.toolFailures({ days: 365 }).days).toBe(30);
     expect(

@@ -205,6 +205,7 @@ import {
   papercutsPrompt,
   parseTime,
   toolFailure,
+  setupFailure,
   systemToolFailure,
   harnessInterruption,
 } from "./papercuts";
@@ -1334,13 +1335,14 @@ export class Agent extends DurableObject<Env> {
           afterResponse: async (message, api) => {
             if (message.stopReason !== "error") return;
 
-            // Pi retries some failures itself: only the ones it gave up on are worth a look.
-            if (!retriedByPi(message))
-              await this.capturePapercut(
-                "system:model",
-                message.errorMessage ?? "Model request failed",
-                api.conversationId,
-              );
+            // Pi decides whether to retry after this hook, and whether its retries ran out isn't
+            // known here, so every model error is logged: as a system entry, its repeats only
+            // count on one open entry per signature.
+            await this.capturePapercut(
+              "system:model",
+              message.errorMessage ?? "Model request failed",
+              api.conversationId,
+            );
 
             const error = message.errorMessage ?? "Model request failed";
 
@@ -1368,6 +1370,7 @@ export class Agent extends DurableObject<Env> {
               ? { block: STEER_TOOL_SKIP }
               : undefined,
           afterTool: async (call, result, api, context) => {
+            await this.captureSetupFailure(result, api.conversationId);
             await this.captureToolFailure(
               call,
               result,
@@ -2129,6 +2132,33 @@ export class Agent extends DurableObject<Env> {
     } catch {
       // Best effort: the harness/storage itself may be unavailable.
       console.error("Tool failure capture failed");
+    }
+  }
+
+  /**
+   * Log a dependency setup that ended `failed` or `warning` as a `system:workspace-setup` entry,
+   * once per setup attempt (its end time), whichever tool result reported it: the Sandbox that
+   * runs setup has no way to reach this log, and shell replies carry its status. Never throws.
+   */
+  private async captureSetupFailure(result: ToolExecutionResult, conversationId?: ConversationId) {
+    if (!setupFailure(result)) return;
+
+    try {
+      const { safe, repository } = await this.papercutContext(conversationId);
+      const setup = setupFailure(result, safe);
+
+      if (!setup) return;
+      const conversation = conversationId === undefined ? undefined : String(conversationId);
+
+      this.papercuts.logOnce(`setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`, {
+        source: "system:workspace-setup",
+        kind: "error",
+        conversationId: conversation,
+        repository,
+        message: setup.message,
+      });
+    } catch {
+      console.error("Setup failure capture failed");
     }
   }
 

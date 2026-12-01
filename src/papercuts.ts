@@ -353,19 +353,26 @@ export class Papercuts {
 
     sql.exec(`CREATE INDEX IF NOT EXISTS app_papercuts_signature ON app_papercuts(signature)`);
 
-    // Failed tool calls, counted rather than stored one by one: one row per UTC day, signature
-    // and session, so distinct sessions and repositories can be counted over any window.
+    // Failed tool calls, counted rather than stored one by one: one row per UTC day, signature,
+    // session and repository ('' for none), so distinct sessions and repositories can be counted
+    // over any window, and a session that switches repositories keeps each one's failures apart.
     sql.exec(`CREATE TABLE IF NOT EXISTS app_tool_failures (
       day TEXT NOT NULL,
       signature TEXT NOT NULL,
       conversation_id TEXT NOT NULL,
+      repository TEXT NOT NULL,
       source TEXT NOT NULL,
-      repository TEXT,
       count INTEGER NOT NULL,
       message TEXT NOT NULL,
       first_seen INTEGER NOT NULL,
       last_seen INTEGER NOT NULL,
-      PRIMARY KEY (day, signature, conversation_id)
+      PRIMARY KEY (day, signature, conversation_id, repository)
+    )`);
+
+    // Events a system entry has already counted, such as one dependency setup's end.
+    sql.exec(`CREATE TABLE IF NOT EXISTS app_papercuts_counted (
+      key TEXT PRIMARY KEY,
+      counted_at INTEGER NOT NULL
     )`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS app_papercuts_meta (
@@ -504,6 +511,29 @@ export class Papercuts {
   }
 
   /**
+   * Log a `system:` entry once per event `key` (such as one dependency setup's end, read by many
+   * tool calls): repeats of the same key are ignored. Keys are kept for {@link TOOL_FAILURE_DAYS}.
+   */
+  logOnce(key: string, input: Parameters<Papercuts["log"]>[0]) {
+    const now = Date.now();
+    this.sql.exec(
+      "DELETE FROM app_papercuts_counted WHERE counted_at < ?",
+      now - TOOL_FAILURE_DAYS * DAY,
+    );
+
+    const fresh = this.sql
+      .exec(
+        `INSERT INTO app_papercuts_counted (key, counted_at) VALUES (?, ?)
+         ON CONFLICT(key) DO NOTHING RETURNING key`,
+        key,
+        now,
+      )
+      .toArray();
+
+    return fresh.length > 0 ? this.log(input) : undefined;
+  }
+
+  /**
    * Count one failed tool call under today's (UTC) row for its signature and session, keeping
    * the latest redacted summary as the sample. Counts older than {@link TOOL_FAILURE_DAYS} go.
    */
@@ -526,14 +556,13 @@ export class Papercuts {
       `INSERT INTO app_tool_failures
        (day, signature, conversation_id, source, repository, count, message, first_seen, last_seen)
        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-       ON CONFLICT(day, signature, conversation_id) DO UPDATE SET
-         count = count + 1, message = excluded.message, last_seen = excluded.last_seen,
-         repository = COALESCE(excluded.repository, repository)`,
+       ON CONFLICT(day, signature, conversation_id, repository) DO UPDATE SET
+         count = count + 1, message = excluded.message, last_seen = excluded.last_seen`,
       day,
       signature,
       input.conversationId ?? "",
       input.source,
-      input.repository?.toLowerCase() ?? null,
+      input.repository?.toLowerCase() ?? "",
       message,
       now,
       now,
@@ -610,7 +639,7 @@ export class Papercuts {
       const repositories = this.sql
         .exec<{ repository: string; repository_count: number }>(
           `SELECT repository, COUNT(*) OVER () AS repository_count FROM app_tool_failures
-           WHERE ${filter} AND signature = ? AND repository IS NOT NULL
+           WHERE ${filter} AND signature = ? AND repository != ''
            GROUP BY repository ORDER BY repository LIMIT ${GROUP_REPOSITORIES}`,
           ...values,
           row.signature,
@@ -801,8 +830,9 @@ export class Papercuts {
   }
 
   /**
-   * Resolve open entries by id, by ids, or by signature. A signature resolves only entries logged
-   * before `before` (default now), so failures logged after the fix stay open.
+   * Resolve open entries by id, by ids, or by signature. A signature resolves only entries last
+   * seen before `before` (default now), so failures logged after the fix, and a `system:` entry
+   * that recurred after it, stay open.
    */
   resolve(input: {
     id?: string;
@@ -834,7 +864,7 @@ export class Papercuts {
       resolved = this.sql
         .exec(
           `UPDATE app_papercuts SET resolved_at = ?, resolution_reason = ?, resolution_note = ?
-         WHERE ${clauses.join(" AND ")} AND created_at < ? RETURNING id`,
+         WHERE ${clauses.join(" AND ")} AND COALESCE(last_seen_at, created_at) < ? RETURNING id`,
           ...set,
           ...values,
           input.before ?? now + 1,
@@ -854,7 +884,7 @@ export class Papercuts {
     return { resolved };
   }
 
-  /** Resolve, as stale, open entries logged more than `olderThanDays` days ago. */
+  /** Resolve, as stale, open entries last seen more than `olderThanDays` days ago. */
   resolveStale(input: { olderThanDays: number; repository?: string; note?: string }) {
     if (!Number.isFinite(input.olderThanDays) || input.olderThanDays < 0)
       throw new Error("olderThanDays must be a non-negative number");
@@ -865,7 +895,8 @@ export class Papercuts {
       resolved: this.sql
         .exec(
           `UPDATE app_papercuts SET resolved_at = ?, resolution_reason = 'stale', resolution_note = ?
-         WHERE ${clauses.join(" AND ")} AND created_at < ? RETURNING id`,
+         WHERE ${clauses.join(" AND ")} AND COALESCE(last_seen_at, created_at) < ?
+         RETURNING id`,
           Date.now(),
           input.note?.trim().slice(0, NOTE_MAX) || null,
           ...values,
@@ -910,15 +941,53 @@ export const SYSTEM_PREFIX = "system:";
 
 export const isSystemSource = (source: string) => source.startsWith(SYSTEM_PREFIX);
 
+const SetupEnd = Schema.Struct({
+  state: Schema.Literals(["failed", "warning"]),
+  updatedAt: Schema.Finite,
+  error: Schema.optional(Schema.String),
+  dependencies: Schema.optional(Schema.String),
+});
+
+/** A workspace setup status that ended badly: a workspace reply, or the one a shell reply carries. */
+const decodeSetupEnd = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Union([Schema.Struct({ workspaceSetup: SetupEnd }), SetupEnd])),
+);
+
+/**
+ * The dependency setup that ended `failed` or `warning` a tool result reports, if any, as the
+ * time that setup ended (one attempt's key) and a redacted summary of what failed. Any result
+ * may carry it, successful or not, since shell replies carry the workspace's setup status.
+ */
+export function setupFailure(
+  result: ToolExecutionResult,
+  safe: (text: string) => string = (text) => text,
+) {
+  for (const part of result.output ?? []) {
+    if (part.type !== "text") continue;
+    const decoded = Option.getOrUndefined(decodeSetupEnd(part.text));
+
+    if (!decoded) continue;
+    const setup = "workspaceSetup" in decoded ? decoded.workspaceSetup : decoded;
+
+    return {
+      updatedAt: setup.updatedAt,
+      message: JSON.stringify({
+        state: setup.state,
+        ...(setup.dependencies && { dependencies: head(safe(setup.dependencies), FIELD_MAX) }),
+        ...(setup.error && { error: setupError(safe(setup.error)) }),
+      }),
+    };
+  }
+
+  return undefined;
+}
+
 /**
  * Failed tool calls that point at Dolly's own infrastructure, which the agent can neither see
  * nor fix, as the `system:` source to log them under; any other failure is only counted.
  * `summary` is the redacted {@link toolFailure} summary.
  */
 export function systemToolFailure(summary: string): string | undefined {
-  // Dependency setup that ended failed, or with a warning (workspace setup replies carry `state`).
-  if (/"state":"(?:failed|warning)"/.test(summary)) return `${SYSTEM_PREFIX}workspace-setup`;
-
   if (/Resource not accessible by integration/i.test(summary)) return `${SYSTEM_PREFIX}github-403`;
 
   if (/"code":"provider_error"/.test(summary) && /\bHTTP 5\d\d\b/.test(summary))
