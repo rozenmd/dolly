@@ -1,4 +1,4 @@
-import type { ToolCall } from "@earendil-works/pi-ai";
+import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { Schema as JsonSchema } from "@earendil-works/pi-schema";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -21,8 +21,7 @@ import * as Schema from "effect/Schema";
 export function toolParameters<const Fields extends Schema.Struct.Fields>(
   schema: Schema.Struct<Fields>,
 ) {
-  if (Object.keys(schema.fields).length === 0)
-    return { type: "object", properties: {}, additionalProperties: false };
+  if (Object.keys(schema.fields).length === 0) return emptyParameters();
 
   const parameters = Schema.toJsonSchemaDocument(schema).schema;
 
@@ -34,6 +33,39 @@ export function toolParameters<const Fields extends Schema.Struct.Fields>(
     throw new Error("Tool parameters must be an object schema");
 
   return parameters;
+}
+
+/** The parameters of a tool that takes no arguments, in a shape every provider accepts. */
+function emptyParameters() {
+  return { type: "object", properties: {}, additionalProperties: false };
+}
+
+/** What an empty `Schema.Struct({})` exported as before `toolParameters` handled it. */
+const LegacyEmptyParameters = Schema.Struct({
+  not: Schema.Struct({ type: Schema.Literal("null") }),
+});
+
+/**
+ * Messages with tool declarations saved before `toolParameters` handled empty structs repaired.
+ *
+ * Pi keeps each declared tool in the transcript's system messages and replays every declaration
+ * on each request (OpenAI as `additional_tools` items), so a session that declared
+ * retitle_session as `{"not": {"type": "null"}}` kept sending it after the fix and OpenAI kept
+ * rejecting the request. Use in `beforeRequest`: it changes only that request, not the history.
+ */
+export function repairToolDeclarations(messages: readonly Message[]) {
+  const legacy = Schema.is(LegacyEmptyParameters);
+
+  return messages.map((message) =>
+    message.role === "system" && message.toolsAdded?.some((tool) => legacy(tool.parameters))
+      ? {
+          ...message,
+          toolsAdded: message.toolsAdded.map((tool) =>
+            legacy(tool.parameters) ? { ...tool, parameters: emptyParameters() } : tool,
+          ),
+        }
+      : message,
+  );
 }
 
 /**
