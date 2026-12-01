@@ -1018,6 +1018,8 @@ type Reply = {
   updatedAt?: number;
   error?: string;
   workspaceSetup?: { state: string; updatedAt: number };
+  repository?: string;
+  setup?: { state: string; updatedAt: number; error?: string };
 };
 
 const reply = (value: Reply) => ({
@@ -2028,6 +2030,32 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
       );
     }
 
+    // A checkout or attach reports it under `setup`: a new attempt counts once, however often
+    // it is read after.
+    for (const command of ["ls", "pwd"]) {
+      await capture(
+        {
+          name: "workspace",
+          arguments: { action: "attach", repository: "example-org/secret-app" },
+        },
+        reply({
+          repository: "example-org/secret-app",
+          setup: { state: "warning", updatedAt: 2, error: "- .agents/setup exited 1" },
+        }),
+        third,
+      );
+      await capture(
+        { name: "shell", arguments: { command } },
+        reply({
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          workspaceSetup: { state: "warning", updatedAt: 2 },
+        }),
+        third,
+      );
+    }
+
     // The same setup's end, read again by a successful shell call, isn't counted again.
     await capture(
       { name: "shell", arguments: { command: "ls" } },
@@ -2058,7 +2086,8 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     ["system:github-403", 2],
     ["system:github-5xx", 2],
     ["system:push-permission", 2],
-    ["system:workspace-setup", 2],
+    // Two sessions' setup, plus one more attempt read through attach and shell: once each.
+    ["system:workspace-setup", 3],
   ]);
   expect(rows.every((row) => row.last_seen_at !== null && row.resolved_at === null)).toBe(true);
   expect([...new Set((await toolFailureRows()).map((row) => row.source))].sort()).toEqual([
