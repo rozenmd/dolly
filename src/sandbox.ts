@@ -2448,11 +2448,12 @@ export class Sandbox extends DurableObject<Env> {
   }
 
   /**
-   * Why the dev server refused a used ticket's WebSocket, once, or null when it never got that
-   * far (the ticket was never redeemed here, so the ingress Worker is the suspect).
+   * Why the dev server refused a used ticket's WebSocket, once, or null when nothing was recorded.
+   * Still answered once the server has exited (as it may have mid-upgrade), until the preview
+   * is stopped or replaced.
    */
   previewSocketFailure(token: string, secret: string) {
-    const preview = this.livePreview(token);
+    const preview = this.preview?.token === token ? this.preview : undefined;
     const failure = preview?.socketFailures.get(secret);
     preview?.socketFailures.delete(secret);
 

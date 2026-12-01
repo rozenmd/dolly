@@ -172,11 +172,21 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
       { PREVIEWS: { fetch: (request: Request) => loopback.PreviewSocketIngress.fetch(request) } },
     );
 
-  const why = (ticket: string, key = socketKey) =>
-    outbound.fetch(`http://${hostname}/?${PREVIEW_FAILURE_PARAM}=${key}`, {
-      method: "POST",
-      body: ticket,
-    });
+  const why = (ticket: string, key = socketKey, capability = token) =>
+    loopback
+      .PreviewOutbound({
+        props: {
+          sandboxId,
+          token: capability,
+          hostname,
+          socketKey,
+          socketOrigin: "wss://ingress.test",
+        },
+      })
+      .fetch(`http://${hostname}/?${PREVIEW_FAILURE_PARAM}=${key}`, {
+        method: "POST",
+        body: ticket,
+      });
 
   const refused = await ticket();
   expect((await connect(refused)).status).toBe(403);
@@ -200,13 +210,20 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   expect(await answered.text()).toBe("the dev server refused the WebSocket upgrade (HTTP 403)");
   expect((await why(refused)).status).toBe(404);
 
-  // A dropped connection is the dev server's doing too.
+  // A dropped connection is the dev server's doing too, reported even once the server has exited.
   answer = "drop";
   const dropped = await ticket();
   expect((await connect(dropped)).status).toBe(502);
+  await runInDurableObject(sandbox, (instance) => {
+    Object.assign(instance["preview"] ?? {}, { exited: true });
+  });
+  expect((await why(dropped, socketKey, "forged")).status).toBe(404);
   expect(await (await why(dropped)).text()).toBe(
     "the dev server closed the connection without answering the WebSocket upgrade",
   );
+  await runInDurableObject(sandbox, (instance) => {
+    Object.assign(instance["preview"] ?? {}, { exited: false });
+  });
 
   // A ticket that never reached the Sandbox, or one for another sandbox, has no answer: the
   // shim then suspects the ingress Worker.

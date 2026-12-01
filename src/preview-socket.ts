@@ -172,9 +172,9 @@ export function previewSocketShim(hostname: string, key: string) {
     }
     const socket = open(new.target, [answer].concat(args.slice(1)));
     try { Object.defineProperty(socket, "url", { value: asked, enumerable: true }); } catch {}
-    // Routed, but failed before it opened: ask whether the dev server refused it (the ticket
-    // reached the Sandbox), and say so without the ticket URL. Otherwise the ingress Worker never
-    // handed it on; one older than the main Worker has no route for it.
+    // Routed, but failed before it opened: ask whether the dev server refused or dropped it, and
+    // say so without the ticket URL. Without a recorded reason the cause is unknown: the server
+    // may have gone, or an ingress Worker older than the main Worker has no route for it.
     let ticket = null;
     try { ticket = new URL(answer).searchParams.get("ticket"); } catch {}
     let opened = false;
@@ -190,7 +190,7 @@ export function previewSocketShim(hostname: string, key: string) {
       } catch {}
       report(why
         ? "WebSocket " + asked + " failed: " + why
-        : "WebSocket " + asked + " was routed to the ingress Worker but failed before it opened, without reaching the dev server; check that the ingress Worker is deployed with this version of Dolly");
+        : "WebSocket " + asked + " was routed to the ingress Worker but failed before it opened, and the Sandbox recorded no reason from the dev server; the dev server may have stopped, or the ingress Worker may be missing or older than this version of Dolly");
     });
     return socket;
   }
