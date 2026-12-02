@@ -1,15 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, sep } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath, URL } from "node:url";
 
 /**
  * Dolly's two container images, addressed by a hash of what goes into them.
  *
- * `pnpm run deploy` first runs scripts/push-container-images.ts: it builds and pushes an image only when the registry lacks
- * its hashed tag, then builds the Worker with DOLLY_PREBUILT_IMAGES=1, so the config references those
- * tags instead of Dockerfiles and a deploy that changes neither image skips Docker entirely.
+ * `pnpm run deploy` first runs scripts/push-container-images.ts: it builds and pushes an image only
+ * when the registry lacks its hashed tag, and records the digest that tag points to. It then builds
+ * the Worker with DOLLY_PREBUILT_IMAGES=1, so the config references those digests instead of
+ * Dockerfiles, and a deploy that changes neither image skips Docker entirely. Deploy has to get a
+ * digest, not a tag: Cloudflare prepares only digest-pinned images.
  * Everything else (`pnpm dev`, `pnpm build`, the sandbox suite) still builds from the Dockerfiles.
  */
 
@@ -94,16 +96,80 @@ export function containerImageTag(image: ContainerImage, root = repositoryRoot) 
   return hash.digest("hex").slice(0, 24);
 }
 
-/** A bare `name:tag`, which deploy resolves to the account's namespace in registry.cloudflare.com. */
+/** The hashed tag the registry stores an image under. */
 export function containerImageReference(image: ContainerImage) {
   return `${image.repository}:${containerImageTag(image)}`;
 }
 
-/** What cloudflare.config.ts gives an image: the pushed tag when deploying, else its Dockerfile. */
+/**
+ * Where push-container-images.ts records the digest-pinned reference of each image for the build that
+ * follows it. Generated, never committed (.cloudflare/ is ignored).
+ */
+export const prebuiltImagesPath = join(repositoryRoot, ".cloudflare", "prebuilt-images.json");
+
+interface PrebuiltImage {
+  /** The content tag the digest was resolved from, so a stale file can't be deployed. */
+  readonly tag: string;
+  /** `registry.cloudflare.com/<account>/<repository>@sha256:<digest>`. */
+  readonly reference: string;
+}
+
+const digestPattern = /^sha256:[a-f0-9]{64}$/;
+
+/** Image preparation accepts only digest-pinned images in the account's managed registry. */
+function isDigestPinned(reference: string, image: ContainerImage) {
+  const [repository, digest] = reference.split("@");
+
+  return (
+    digest !== undefined &&
+    digestPattern.test(digest) &&
+    /^registry\.cloudflare\.com\/[a-f0-9]{32}\/[a-z0-9._/-]+$/.test(repository ?? "") &&
+    repository?.endsWith(`/${image.repository}`) === true
+  );
+}
+
+/** The digest-pinned reference push-container-images.ts recorded for this image's current inputs. */
+export function prebuiltImageReference(image: ContainerImage, path = prebuiltImagesPath) {
+  const tag = containerImageTag(image);
+  let recorded: PrebuiltImage | undefined;
+
+  try {
+    // SAFETY: written by recordPrebuiltImages below; every field is checked before use.
+    const file = JSON.parse(readFileSync(path, "utf8")) as Record<string, PrebuiltImage>;
+    recorded = file[image.repository];
+  } catch {
+    recorded = undefined;
+  }
+
+  if (recorded?.tag !== tag || !isDigestPinned(recorded.reference, image))
+    throw new Error(
+      `No digest-pinned ${image.repository}:${tag} is recorded in ${path}. ` +
+        "Run `node scripts/push-container-images.ts` first, as `pnpm run deploy` does.",
+    );
+
+  return recorded.reference;
+}
+
+/** What cloudflare.config.ts gives an image: its pushed digest when deploying, else its Dockerfile. */
 export function containerImageSource(image: ContainerImage, env = process.env) {
-  if (env.DOLLY_PREBUILT_IMAGES === "1") return { reference: containerImageReference(image) };
+  if (env.DOLLY_PREBUILT_IMAGES === "1") return { reference: prebuiltImageReference(image) };
 
   return { dockerfile: image.dockerfile };
+}
+
+export function recordPrebuiltImages(
+  references: Map<ContainerImage, string>,
+  path = prebuiltImagesPath,
+) {
+  const file = Object.fromEntries(
+    [...references].map(([image, reference]) => [
+      image.repository,
+      { tag: containerImageTag(image), reference },
+    ]),
+  );
+
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
 }
 
 // The same CLI as `cf deploy`, so the registry checked and pushed to is the account it deploys to:
@@ -118,48 +184,140 @@ function cf(args: string[], capture: boolean) {
 
   if (result.error) throw result.error;
 
-  if (result.status !== 0) throw new Error(`cf ${args.join(" ")} exited ${result.status}`);
+  // Never echo captured output: registry credentials carry a password.
+  if (result.status !== 0)
+    throw new Error(`cf ${args.slice(0, 3).join(" ")} exited ${result.status}`);
 
   return result.stdout ?? "";
 }
 
-interface RegistryRepository {
-  readonly name: string;
-  readonly tags: readonly string[];
+/** The account's managed registry, as one image's manifests are read from it. */
+export interface Registry {
+  /** `https://registry.cloudflare.com`. */
+  readonly origin: string;
+  /** The account namespace, which is also how `cf deploy` resolves images. */
+  readonly accountId: string;
+  /** An HTTP Basic authorization header value. */
+  readonly authorization: string;
 }
 
-/** Parse `cf containers images list`: a JSON array of repositories with their tags. */
-export function registryTags(output: string, repository: string) {
-  // The JSON starts a line; coloured notices before it start with an escape, not a bracket.
-  const start = output.search(/^\[/m);
-
-  if (start === -1) throw new Error(`Unexpected registry listing: ${output.slice(0, 200)}`);
-
-  // SAFETY: cf prints listContainerImages' result, an array of { name, tags }.
-  const repositories = JSON.parse(output.slice(start)) as RegistryRepository[];
-
-  return new Set(
-    repositories.filter((entry) => entry.name === repository).flatMap((entry) => entry.tags),
-  );
+interface RegistryCredentials {
+  readonly account_id: string;
+  readonly registry_host: string;
+  readonly password: string;
 }
 
-/** Build and push an image unless the registry already has its hashed tag. */
-export function ensurePushed(image: ContainerImage) {
-  const tag = containerImageTag(image);
-  const reference = `${image.repository}:${tag}`;
-
-  // The filter is a regex over `<account id>/<repository>`.
-  const listing = cf(
-    ["containers", "images", "list", "--filter", `(^|/)${image.repository}$`],
+/** Short-lived pull credentials for the account's managed registry, from the same CLI as deploy. */
+function registryFromCf(): Registry {
+  const output = cf(
+    [
+      "containers",
+      "registries",
+      "credentials",
+      "generate",
+      "registry.cloudflare.com",
+      "--permissions",
+      "pull",
+      "--expiration-minutes",
+      "10",
+    ],
     true,
   );
 
-  if (registryTags(listing, image.repository).has(tag)) {
-    console.log(`${reference} is already in the registry; skipping its build and push.`);
+  const start = output.search(/^\{/m);
 
-    return;
+  if (start === -1) throw new Error("cf printed no registry credentials");
+
+  // SAFETY: cf prints the credentials result; each field is checked below.
+  const credentials = JSON.parse(output.slice(start)) as RegistryCredentials;
+
+  if (
+    !/^[a-f0-9]{32}$/.test(credentials.account_id) ||
+    credentials.registry_host !== "registry.cloudflare.com" ||
+    !credentials.password
+  )
+    throw new Error("cf returned unexpected registry credentials");
+
+  return {
+    origin: `https://${credentials.registry_host}`,
+    accountId: credentials.account_id,
+    // How cf itself authenticates to the registry API (getCreds in its containers code).
+    authorization: `Basic ${Buffer.from(`v1:${credentials.password}`).toString("base64")}`,
+  };
+}
+
+/**
+ * The digest of exactly `<account>/<repository>:<tag>`, or undefined when the registry answers that
+ * this tag doesn't exist. Anything else (auth, server errors, a missing digest) throws: a deploy must
+ * never skip a build on a guess.
+ */
+export async function manifestDigest(registry: Registry, repository: string, tag: string) {
+  const response = await fetch(
+    `${registry.origin}/v2/${registry.accountId}/${repository}/manifests/${tag}`,
+    {
+      method: "HEAD",
+      headers: {
+        Authorization: registry.authorization,
+        Accept: [
+          "application/vnd.oci.image.manifest.v1+json",
+          "application/vnd.docker.distribution.manifest.v2+json",
+          "application/vnd.oci.image.index.v1+json",
+          "application/vnd.docker.distribution.manifest.list.v2+json",
+        ].join(", "),
+      },
+    },
+  );
+
+  if (response.status === 404) return undefined;
+
+  if (!response.ok)
+    throw new Error(`Registry answered ${response.status} for ${repository}:${tag}`);
+
+  const digest = response.headers.get("Docker-Content-Digest") ?? "";
+
+  if (!digestPattern.test(digest))
+    throw new Error(`Registry returned no digest for ${repository}:${tag}`);
+
+  return digest;
+}
+
+/**
+ * Build and push an image unless the registry already has its hashed tag, and return the
+ * digest-pinned reference deploy needs: image preparation rejects tags ("image must be digest-pinned").
+ */
+export async function ensurePushed(
+  image: ContainerImage,
+  registry: Registry,
+  build = (reference: string) =>
+    void cf(["containers", "build", image.context, "--tag", reference, "--push"], false),
+) {
+  const tag = containerImageTag(image);
+  const tagged = `${image.repository}:${tag}`;
+  let digest = await manifestDigest(registry, image.repository, tag);
+
+  if (digest === undefined) {
+    console.log(`${tagged} is not in the registry; building and pushing it.`);
+    build(tagged);
+    digest = await manifestDigest(registry, image.repository, tag);
+
+    if (digest === undefined) throw new Error(`${tagged} is still missing after its push`);
+  } else {
+    console.log(`${tagged} is already in the registry; skipping its build and push.`);
   }
 
-  console.log(`${reference} is not in the registry; building and pushing it.`);
-  cf(["containers", "build", image.context, "--tag", reference, "--push"], false);
+  const host = new URL(registry.origin).host;
+
+  return `${host}/${registry.accountId}/${image.repository}@${digest}`;
+}
+
+/** The first step of `pnpm run deploy`. */
+export async function pushContainerImages(registry = registryFromCf()) {
+  const references = new Map<ContainerImage, string>();
+
+  for (const image of Object.values(containerImages))
+    references.set(image, await ensurePushed(image, registry));
+
+  recordPrebuiltImages(references);
+
+  for (const reference of references.values()) console.log(`Deploying ${reference}`);
 }

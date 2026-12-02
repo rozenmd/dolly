@@ -18,7 +18,7 @@
     "test": "pnpm run test:node && vp test run",
     "test:node": "node --test scripts/*.test.mjs infra/*.test.ts",
     "build": "vp -C . build && cf deploy --prebuilt --dry-run && pnpm --dir ingress run build && pnpm --dir ingress exec cf deploy --prebuilt --dry-run",
-    "build:prebuilt-images": "DOLLY_PREBUILT_IMAGES=1 vp -C . build && cf deploy --prebuilt --dry-run",
+    "build:prebuilt-images": "node scripts/fixture-prebuilt-images.ts && DOLLY_PREBUILT_IMAGES=1 vp -C . build && cf deploy --prebuilt --dry-run",
     "test:sandbox": "bash scripts/test-sandbox.sh",
     "test:claude-bridge": "pnpm run deps:claude-bridge && tsrs --noEmit -p claude-bridge/tsconfig.json && npm test --prefix claude-bridge",
     "deps:claude-bridge": "test claude-bridge/node_modules/.package-lock.json -nt claude-bridge/package-lock.json || npm ci --prefix claude-bridge",

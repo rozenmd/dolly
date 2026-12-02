@@ -12,12 +12,16 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createServer } from "node:http";
 import {
   containerImageReference,
   containerImageSource,
   containerImageTag,
   containerImages,
-  registryTags,
+  ensurePushed,
+  manifestDigest,
+  prebuiltImageReference,
+  recordPrebuiltImages,
 } from "./container-images.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -111,33 +115,139 @@ test("an image's tag changes only with its own inputs", () => {
   }
 });
 
-test("only a prebuilt-images build references the registry", () => {
+const account = "a".repeat(32);
+const digest = `sha256:${"b".repeat(64)}`;
+
+test("builds from the Dockerfile unless deploying prebuilt images", () => {
   const image = containerImages.claude;
   assert.deepEqual(containerImageSource(image, {}), { dockerfile: "./claude-bridge/Dockerfile" });
-  assert.deepEqual(containerImageSource(image, { DOLLY_PREBUILT_IMAGES: "1" }), {
-    reference: `dolly-claude-code:${containerImageTag(image)}`,
-  });
-  // A bare name:tag, which deploy resolves to the account's own registry namespace.
   assert.match(containerImageReference(image), /^dolly-claude-code:[a-f0-9]{24}$/);
 });
 
-test("reads an image's tags from cf's registry listing", () => {
-  const listing = [
-    "\u001b[33m▲ [WARNING]\u001b[0m a notice",
-    JSON.stringify(
-      [
-        { name: "dolly-sandbox", tags: ["aaa", "bbb"] },
-        { name: "other/dolly-sandbox", tags: ["ccc"] },
-      ],
-      null,
-      2,
-    ),
-  ].join("\n");
+test("deploys only a digest-pinned reference recorded for the current inputs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dolly-prebuilt-"));
+  const path = join(dir, "prebuilt-images.json");
+  const image = containerImages.claude;
+  const pinned = `registry.cloudflare.com/${account}/dolly-claude-code@${digest}`;
 
-  assert.deepEqual(registryTags(listing, "dolly-sandbox"), new Set(["aaa", "bbb"]));
-  assert.deepEqual(registryTags("[]\n", "dolly-sandbox"), new Set());
-  assert.throws(
-    () => registryTags("Not logged in", "dolly-sandbox"),
-    /Unexpected registry listing/,
+  try {
+    assert.throws(() => prebuiltImageReference(image, path), /push-container-images/);
+
+    recordPrebuiltImages(new Map([[image, pinned]]), path);
+    assert.equal(prebuiltImageReference(image, path), pinned);
+
+    // The regression: deploy was handed a tag, and image preparation rejects anything not
+    // digest-pinned ("image must be digest-pinned"), even when the tag exists.
+    for (const reference of [
+      `dolly-claude-code:${containerImageTag(image)}`,
+      `registry.cloudflare.com/${account}/dolly-claude-code:${containerImageTag(image)}`,
+      `dolly-claude-code@${digest}`,
+      `registry.cloudflare.com/${account}/dolly-sandbox@${digest}`,
+    ]) {
+      recordPrebuiltImages(new Map([[image, reference]]), path);
+      assert.throws(() => prebuiltImageReference(image, path), /digest-pinned/, reference);
+    }
+
+    // A digest recorded for other inputs is stale.
+    writeFileSync(
+      path,
+      JSON.stringify({ "dolly-claude-code": { tag: "0".repeat(24), reference: pinned } }),
+    );
+    assert.throws(() => prebuiltImageReference(image, path), /digest-pinned/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A registry that holds exactly the given `<account>/<repository>:<tag>` manifests. */
+async function fakeRegistry(manifests, status = new Map()) {
+  const requests = [];
+
+  const server = createServer((request, response) => {
+    requests.push(`${request.method} ${request.url} ${request.headers.authorization}`);
+    const path = request.url ?? "";
+
+    if (status.has(path)) {
+      response.writeHead(status.get(path)).end();
+
+      return;
+    }
+
+    const found = manifests.get(path);
+    response.writeHead(found ? 200 : 404, found ? { "Docker-Content-Digest": found } : {}).end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  return {
+    requests,
+    registry: { origin: `http://127.0.0.1:${port}`, accountId: account, authorization: "Basic x" },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+test("finds a digest only for the exact repository and tag", async () => {
+  const tag = "c".repeat(24);
+
+  const fake = await fakeRegistry(
+    new Map([
+      [`/v2/${account}/dolly-claude-code/manifests/${tag}`, digest],
+      [`/v2/${account}/cloudflare-build/x/dolly-claude-code-claude/manifests/${tag}`, digest],
+      [`/v2/${"f".repeat(32)}/dolly-sandbox/manifests/${tag}`, digest],
+    ]),
+    new Map([[`/v2/${account}/broken/manifests/${tag}`, 500]]),
   );
+
+  try {
+    assert.equal(await manifestDigest(fake.registry, "dolly-claude-code", tag), digest);
+    assert.equal(
+      fake.requests[0],
+      `HEAD /v2/${account}/dolly-claude-code/manifests/${tag} Basic x`,
+    );
+
+    // Another repository path, another account or another tag is not a hit.
+    assert.equal(await manifestDigest(fake.registry, "dolly-sandbox", tag), undefined);
+    assert.equal(
+      await manifestDigest(fake.registry, "dolly-claude-code", "d".repeat(24)),
+      undefined,
+    );
+
+    // Anything but a found manifest or a 404 fails the deploy instead of skipping a build.
+    await assert.rejects(manifestDigest(fake.registry, "broken", tag), /answered 500/);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("builds only a missing image and always returns its digest-pinned reference", async () => {
+  const image = containerImages.sandbox;
+  const tag = containerImageTag(image);
+  const path = `/v2/${account}/dolly-sandbox/manifests/${tag}`;
+  const manifests = new Map();
+  const fake = await fakeRegistry(manifests);
+  const host = new URL(fake.registry.origin).host;
+  const builds = [];
+
+  try {
+    const pushed = await ensurePushed(image, fake.registry, (reference) => {
+      builds.push(reference);
+      manifests.set(path, digest);
+    });
+
+    assert.deepEqual(builds, [`dolly-sandbox:${tag}`]);
+    assert.equal(pushed, `${host}/${account}/dolly-sandbox@${digest}`);
+
+    const reused = await ensurePushed(image, fake.registry, (reference) => builds.push(reference));
+    assert.equal(builds.length, 1);
+    assert.equal(reused, pushed);
+
+    manifests.clear();
+    await assert.rejects(
+      ensurePushed(image, fake.registry, () => {}),
+      /still missing after its push/,
+    );
+  } finally {
+    await fake.close();
+  }
 });
