@@ -397,7 +397,10 @@ it("withholds search from GitHub and Slack threads but lets automatic reviews se
 it("reads windows of a transcript around, before and after an entry", async () => {
   model([
     answer("Step one: drained the queue"),
-    callTool("schedule_prompt", () => ({ prompt: "Check the heron queue", in_minutes: 30 })),
+    callTool("schedule_prompt", () => ({
+      prompt: 'Check the heron queue; export DB_PASSWORD="dollar test password"',
+      in_minutes: 30,
+    })),
     answer("Step two: scheduled a heron check"),
     answer("Step three: restarted the workers"),
     dolly(() => ({ action: "read_session", session: work, limit: 50 })),
@@ -468,6 +471,10 @@ it("reads windows of a transcript around, before and after an entry", async () =
       }),
     ]),
   );
+
+  // Arguments and output are redacted value by value: JSON escaping hides no quoted password.
+  expect(JSON.stringify(full)).toContain("DB_PASSWORD=[redacted]");
+  expect(JSON.stringify([whole, around, before, after, full])).not.toContain("dollar test");
 
   expect(both).toMatchObject({ ok: false, error: expect.stringContaining("at most one") });
 });

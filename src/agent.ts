@@ -199,7 +199,7 @@ import {
   commitAttributionPrompt,
   githubNoreplyIdentity,
 } from "./git-identity";
-import { exceptionDetails, OAUTH_FIELD, redact } from "./diagnostics";
+import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
   Papercuts,
   PapercutRequest,
@@ -5792,7 +5792,8 @@ function transcriptMessage(
       toolResult: {
         tool: message.toolName,
         isError: message.isError,
-        ...(output.trim() && { text: redact(output, secrets) }),
+        // A serialized result (shell's JSON) is redacted value by value.
+        ...(output.trim() && { text: redactText(output, secrets) }),
       },
     };
   }
@@ -5817,7 +5818,8 @@ function transcriptMessage(
       full && calls.length
         ? calls.map((call) => ({
             tool: call.name,
-            arguments: redact(JSON.stringify(call.arguments ?? {}), secrets),
+            // Each value is redacted before JSON escaping could hide a quoted secret.
+            arguments: redactedJson(call.arguments ?? {}, secrets),
           }))
         : undefined,
   };
