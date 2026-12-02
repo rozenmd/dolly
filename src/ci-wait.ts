@@ -1522,7 +1522,7 @@ export class CiWaiter {
     // With several (or the implicit children), watch only the ones working now: one that is
     // already idle would wake the wait straight away, every time it is registered again. Only an
     // explicit single session_id keeps the immediate wake for an idle session.
-    const several = targets.length > 1 || !named.length;
+    const several = targets.length > 1 || !input.session_id?.trim() || !!input.session_ids?.length;
     const busy: ConversationId[] = [];
 
     if (several)

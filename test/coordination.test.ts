@@ -516,9 +516,20 @@ it("wakes a session_turn wait with no session_id when the first working child fi
 
     if (request.last.includes("[Session wait")) return answer("Ack");
 
-    if (!request.last.includes("WAIT_ANY")) return answer("Hi");
+    const list = /WAIT_LIST=(\w+)/.exec(request.last)?.[1];
+
+    if (!list && !request.last.includes("WAIT_ANY")) return answer("Hi");
 
     if (request.recent.length) return answer("Waiting");
+
+    if (list)
+      return sse({
+        type: "function_call",
+        id: `fc_list_${seen.length}`,
+        call_id: `call_list_${seen.length}`,
+        name: "wait_for",
+        arguments: JSON.stringify({ kind: "session_turn", session_ids: [list] }),
+      });
 
     return toolCall("wait_for", { kind: "session_turn" }, `wait_${seen.length}`);
   });
@@ -559,6 +570,16 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   expect(seen[2]).toContain('"waiting_on":"nothing"');
   expect(seen[2]).toContain(`"idle":["${fast.id}","${slow.id}"]`);
   await expect.poll(async () => (await userMessages(parent)).length).toBe(5);
+  expect(await sessionWakes(parent)).toHaveLength(2);
+
+  // A list of one idle session is still a list: nothing to wait for, not an immediate wake.
+  await post(`${parent}/messages`, {
+    content: `WAIT_LIST=${slow.id}`,
+    requestId: crypto.randomUUID(),
+  });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(4);
+  expect(seen[3]).toContain('"waiting_on":"nothing"');
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(6);
   expect(await sessionWakes(parent)).toHaveLength(2);
 }, 30000);
 
