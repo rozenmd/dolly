@@ -2243,13 +2243,7 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
         head_sha: head,
         combined_state: "success",
         check_runs: [
-          {
-            id: 1,
-            name: "test",
-            conclusion: "failure",
-            app: { slug: "github-actions", name: "GitHub Actions" },
-            output: { title: "Process completed with exit code 1.", summary: null },
-          },
+          // Failed checks other Apps report come first, then failed Actions jobs.
           {
             id: 2,
             name: "Workers Builds: secret-app",
@@ -2258,6 +2252,13 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
             app: { slug: "cloudflare-workers-and-pages", name: "Cloudflare Workers and Pages" },
             output: { title: "Build failed", summary: expect.stringMatching(/^Build failed\n/) },
             hint: expect.stringContaining("read_job_log reads only GitHub Actions jobs"),
+          },
+          {
+            id: 1,
+            name: "test",
+            conclusion: "failure",
+            app: { slug: "github-actions", name: "GitHub Actions" },
+            output: { title: "Process completed with exit code 1.", summary: null },
           },
           { id: 3, conclusion: "success", output: { summary: "ok" } },
         ],
@@ -2271,7 +2272,7 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
     result: { data: { check_runs: Array<{ hint?: string; output: { summary: string | null } }> } };
   }>();
 
-  const [actions, workers, deploy] = checks.result.data.check_runs;
+  const [workers, actions, deploy] = checks.result.data.check_runs;
 
   // Actions failures are read with read_job_log, and passing checks need no hint.
   expect(actions).not.toHaveProperty("hint");
@@ -2295,6 +2296,67 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
   expect(
     await (await execute({ action: "read_pull_request_checks", repository, number })).json(),
   ).toMatchObject({ ok: false, code: "provider_error", message: expect.stringContaining("404") });
+});
+
+it("keeps failed checks and the whole inventory in a checks reply with many long summaries", async () => {
+  const passing = Array.from({ length: 35 }, (_, index) => ({
+    id: 100 + index,
+    name: `preview ${index}`,
+    status: "completed",
+    conclusion: "success",
+    details_url: `https://deploy.example/${index}`,
+    app: { slug: "example-deployer", name: "Example Deployer" },
+    output: { title: "Deployed", summary: "y".repeat(5_000) },
+  }));
+
+  mockFetch(async (url) => {
+    const { pathname } = new URL(String(url));
+
+    if (pathname === "/repos/example/project/pulls/49") return Response.json(pullDetails);
+
+    if (pathname === "/repos/example/project") return Response.json({ private: false });
+
+    if (pathname.endsWith(`/commits/${head}/check-runs`))
+      return Response.json({
+        check_runs: [
+          ...passing,
+          {
+            id: 7,
+            name: "Workers Builds: secret-app",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "cloudflare-workers-and-pages", name: "Cloudflare Workers and Pages" },
+            output: { title: "t".repeat(1_000), summary: "z".repeat(5_000) },
+          },
+        ],
+      });
+
+    if (pathname.endsWith(`/commits/${head}/status`))
+      return Response.json({ state: "success", statuses: [{ context: "ci", state: "success" }] });
+    throw new Error(`Unexpected GitHub path ${pathname}`);
+  });
+
+  const reply = await (
+    await execute({ action: "read_pull_request_checks", repository, number: 49 })
+  ).text();
+
+  // Well inside the 51,200 bytes the agent keeps of one tool reply.
+  expect(new TextEncoder().encode(reply).length).toBeLessThan(30_000);
+
+  const checks = JSON.parse(reply).result.data.check_runs;
+
+  expect(checks).toHaveLength(36);
+  expect(checks[0]).toMatchObject({
+    id: 7,
+    output: { summary: expect.stringMatching(/^z{1500}\n…\[truncated/) },
+    hint: expect.stringContaining("read_job_log reads only GitHub Actions jobs"),
+  });
+  expect(checks[0].output.title).toMatch(/^t{200}\n…\[truncated/);
+  // The summaries share one budget, so the last passing checks keep their metadata only.
+  expect(checks.at(-1)).toMatchObject({
+    id: 134,
+    output: { title: "Deployed", summary: null, summary_omitted: true },
+  });
 });
 
 const minute = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();

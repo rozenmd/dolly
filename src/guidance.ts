@@ -18,6 +18,8 @@ export const GUIDANCE_CODES = [
   "stale_commit",
   /** A job's log exists only once the job completes. */
   "job_in_progress",
+  /** The check run asked for is another App's check, not an Actions job: read it elsewhere. */
+  "not_actions_job",
   /** A preview is already running: stop it before starting another. */
   "preview_running",
   /** The preview command exited before it served: its log says why. */

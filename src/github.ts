@@ -781,8 +781,17 @@ function truncate(text: string, limit: number) {
     : `${text.slice(0, limit)}\n…[truncated ${text.length - limit} characters]`;
 }
 
-/** How much of a check run's output summary read_pull_request_checks returns. */
+/** How much of one check run's output summary read_pull_request_checks returns. */
 const CHECK_SUMMARY_LIMIT = 1_500;
+
+/**
+ * How many summary characters one read_pull_request_checks reply holds in all, so a pull request
+ * with many checks still fits the tool's reply: the agent keeps only the first 51,200 bytes.
+ */
+const CHECK_SUMMARIES_BUDGET = 12_000;
+
+/** Check run titles are short in practice, but GitHub doesn't bound them tightly. */
+const CHECK_TITLE_LIMIT = 200;
 
 const ACTIONS_APP = "github-actions";
 
@@ -793,8 +802,7 @@ export function nonActionsCheckHint(app: string) {
   return `read_job_log reads only GitHub Actions jobs, and ${app} reported this check. Look at the check's own output (its title and summary in read_pull_request_checks) and its details_url, or use the provider's own tooling: if this session has a connected MCP server for that provider, read the build or run log through it.`;
 }
 
-/** One check run as read_pull_request_checks returns it. */
-export function checkRunView(run: {
+type CheckRunInput = {
   id?: number | undefined;
   name: string;
   status: string;
@@ -805,30 +813,58 @@ export function checkRunView(run: {
     | { title?: string | null | undefined; summary?: string | null | undefined }
     | null
     | undefined;
-}) {
-  const slug = run.app?.slug ?? null;
-  const summary = run.output?.summary ?? null;
+};
 
-  const view = {
-    id: run.id ?? null,
-    name: run.name,
-    status: run.status,
-    conclusion: run.conclusion,
-    details_url: run.details_url ?? null,
-    app: run.app ? { slug, name: run.app.name ?? null } : null,
-    output: {
-      title: run.output?.title ?? null,
-      summary: summary === null ? null : truncate(summary, CHECK_SUMMARY_LIMIT),
-    },
-  };
+/**
+ * Check runs as read_pull_request_checks returns them: failed checks first (other Apps' before
+ * Actions', since read_job_log can't read theirs), so a reply cut short still shows them. Each
+ * summary is cut to {@link CHECK_SUMMARY_LIMIT} and all of them share
+ * {@link CHECK_SUMMARIES_BUDGET} in that order; a summary left out for it says so.
+ */
+export function checkRunViews(runs: readonly CheckRunInput[]) {
+  const ranked = runs
+    .map((run, index) => {
+      const failed = FAILED_CONCLUSIONS.has(run.conclusion?.toLowerCase() ?? "");
+      const actions = run.app?.slug === ACTIONS_APP;
 
-  if (!FAILED_CONCLUSIONS.has(run.conclusion?.toLowerCase() ?? "") || slug === ACTIONS_APP)
-    return view;
+      return { run, index, failed, actions, rank: failed ? (actions ? 1 : 0) : 2 };
+    })
+    .sort((a, b) => a.rank - b.rank || a.index - b.index);
 
-  return {
-    ...view,
-    hint: nonActionsCheckHint(run.app?.name ?? slug ?? "a GitHub App other than Actions"),
-  };
+  let budget = CHECK_SUMMARIES_BUDGET;
+
+  return ranked.map(({ run, failed, actions }) => {
+    const summary = run.output?.summary ?? null;
+    const allowance = Math.min(CHECK_SUMMARY_LIMIT, budget);
+    const omitted = summary !== null && summary.length > 0 && allowance === 0;
+
+    budget -= Math.min(summary?.length ?? 0, allowance);
+
+    const title = run.output?.title ?? null;
+
+    const view = {
+      id: run.id ?? null,
+      name: run.name,
+      status: run.status,
+      conclusion: run.conclusion,
+      details_url: run.details_url ?? null,
+      app: run.app ? { slug: run.app.slug ?? null, name: run.app.name ?? null } : null,
+      output: {
+        title: title === null ? null : truncate(title, CHECK_TITLE_LIMIT),
+        summary: summary === null || omitted ? null : truncate(summary, allowance),
+        summary_omitted: omitted,
+      },
+    };
+
+    return failed && !actions
+      ? {
+          ...view,
+          hint: nonActionsCheckHint(
+            run.app?.name ?? run.app?.slug ?? "a GitHub App other than Actions",
+          ),
+        }
+      : view;
+  });
 }
 
 function base64url(bytes: Uint8Array) {
@@ -2543,7 +2579,7 @@ function makeGitHub(
           data: {
             head_sha: pull.head.sha,
             combined_state: status.state,
-            check_runs: runs.check_runs.map(checkRunView),
+            check_runs: checkRunViews(runs.check_runs),
             statuses: status.statuses,
           },
         },
@@ -2608,11 +2644,10 @@ function makeGitHub(
       );
 
       if (found.app)
-        return {
-          ok: false,
-          code: "not_actions_job",
-          message: `Check run ${found.app.id} (${found.app.name}) is not a GitHub Actions job. ${nonActionsCheckHint(found.app.app?.name ?? found.app.app?.slug ?? "a GitHub App other than Actions")}`,
-        };
+        return guidance(
+          "not_actions_job",
+          `Check run ${found.app.id} (${found.app.name}) is not a GitHub Actions job. ${nonActionsCheckHint(found.app.app?.name ?? found.app.app?.slug ?? "a GitHub App other than Actions")}`,
+        );
 
       const job = found.job;
 
