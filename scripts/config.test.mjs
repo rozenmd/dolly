@@ -11,7 +11,11 @@ test("builds production Workers explicitly before prebuilt deployment or dry run
     await readFile(new URL("../ingress/package.json", import.meta.url), "utf8"),
   );
 
-  assert.equal(root.scripts.deploy, "vp -C . build && cf deploy --prebuilt");
+  // Images are pushed by content hash first, so the build references them instead of Dockerfiles.
+  assert.equal(
+    root.scripts.deploy,
+    "node scripts/push-container-images.ts && DOLLY_PREBUILT_IMAGES=1 vp -C . build && cf deploy --prebuilt",
+  );
   assert.equal(
     root.scripts.build,
     "vp -C . build && cf deploy --prebuilt --dry-run && pnpm --dir ingress run build && pnpm --dir ingress exec cf deploy --prebuilt --dry-run",

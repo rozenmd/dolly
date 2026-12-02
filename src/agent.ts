@@ -323,6 +323,10 @@ const STREAM_TAG = "stream";
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
+/** Why a shell command an owner's message moved to the background returned early. */
+const SHELL_STEER_NOTE =
+  "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
+
 /** Stored on each session stream socket so a woken instance can resume its watch. */
 const StreamAttachment = Schema.Struct({ session: Schema.String });
 
@@ -431,6 +435,11 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly steerInterrupts = new SteerInterrupts();
+  /**
+   * Foreground shell commands running now, by conversation, each with how to move it to the
+   * background (Sandbox.detach). In memory only: a restart has already cut them off.
+   */
+  private readonly runningShells = new Map<string, Map<string, () => Promise<void>>>();
   /**
    * Running turns whose checkouts are kept from idling out (Sandbox.keepAlive), by conversation:
    * every live checkout is touched each minute while the turn works, including while one of its
@@ -665,21 +674,44 @@ export class Agent extends DurableObject<Env> {
 
             const env = await this.agentGitEnv();
 
+            const conversationKey = String(api.conversationId);
+            let detached = false;
+
             const result = await runCancellable(
               sandbox,
               context.abortSignal,
-              async (executionId) =>
-                await sandbox.shell(command, env, {
-                  timeout: timeout ?? SHELL_BACKGROUND_AFTER_SECONDS,
-                  background,
-                  executionId,
-                  onOutput: (text: string) => {
-                    // Output after the call has settled has nowhere to go.
-                    try {
-                      api.output(text);
-                    } catch {}
-                  },
-                }),
+              async (executionId) => {
+                // An owner's message moves it to the background (detachShells).
+                const running = this.runningShells.get(conversationKey) ?? new Map();
+
+                running.set(executionId, async () => {
+                  // Set first: the command's background result can arrive before this answer.
+                  detached = true;
+
+                  // Not moved (the background is full): a later timeout's move isn't this one.
+                  if (!(await sandbox.detach(executionId))) detached = false;
+                });
+                this.runningShells.set(conversationKey, running);
+
+                try {
+                  return await sandbox.shell(command, env, {
+                    timeout: timeout ?? SHELL_BACKGROUND_AFTER_SECONDS,
+                    background,
+                    executionId,
+                    onOutput: (text: string) => {
+                      // Output after the call has settled has nowhere to go.
+                      try {
+                        api.output(text);
+                      } catch {}
+                    },
+                  });
+                } finally {
+                  running.delete(executionId);
+
+                  if (running.size === 0 && this.runningShells.get(conversationKey) === running)
+                    this.runningShells.delete(conversationKey);
+                }
+              },
             );
 
             if ("background" in result)
@@ -694,7 +726,9 @@ export class Agent extends DurableObject<Env> {
               "background" in result
                 ? {
                     ...result,
-                    note: SHELL_BACKGROUND_INSTRUCTION,
+                    note: detached
+                      ? `${SHELL_STEER_NOTE} ${SHELL_BACKGROUND_INSTRUCTION}`
+                      : SHELL_BACKGROUND_INSTRUCTION,
                     workspaceSetup: workspace?.setup,
                   }
                 : { ...result, workspaceSetup: workspace?.setup };
@@ -2055,21 +2089,36 @@ export class Agent extends DurableObject<Env> {
           "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
       };
 
-    // As the transcript index redacts: model credentials and stored MCP secrets.
-    const secrets = [
-      ...(await Effect.runPromise(this.credentials.secrets)),
-      ...(await this.mcp.secrets()),
-    ];
-
-    const title = redact(exact.title, secrets);
-
     const previous = (
       await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId))
     )?.title;
 
-    await Effect.runPromise(this.patchSessionMetadata(conversationId, { title }));
+    const { title } = await this.saveTitle(conversationId, exact.title);
 
     return { title, ...(previous && { previous }) };
+  }
+
+  /** What every session title is redacted against: model credentials and stored MCP secrets. */
+  private async titleSecrets() {
+    return [...(await Effect.runPromise(this.credentials.secrets)), ...(await this.mcp.secrets())];
+  }
+
+  /**
+   * The one way a session title is saved, exact or generated: redacted against `titleSecrets`,
+   * then written and broadcast to the sidebar, only when `when` accepts the current metadata.
+   */
+  private async saveTitle(
+    conversationId: ConversationId,
+    raw: string,
+    when?: (current: SessionMetadata | undefined) => boolean,
+  ) {
+    const title = redact(raw, await this.titleSecrets());
+
+    const saved = await Effect.runPromise(
+      this.patchSessionMetadata(conversationId, { title }, when),
+    );
+
+    return { title, saved };
   }
 
   /** Spawned children's titles still generating, by conversation, in memory only (titleSpawned). */
@@ -2091,7 +2140,10 @@ export class Agent extends DurableObject<Env> {
 
       if (isReadOnly(workspace)) return;
 
-      const generated = await this.generateTitle(spawnTitlePrompt(prompt), sanitizeSpawnTitle);
+      const generated = await this.generateTitle(
+        (clean) => spawnTitlePrompt(clean(prompt)),
+        sanitizeSpawnTitle,
+      );
 
       // Fixed messages only: a provider error can echo a credential back.
       if ("error" in generated) {
@@ -2101,34 +2153,30 @@ export class Agent extends DurableObject<Env> {
       }
 
       // A title saved meanwhile (retitle_session, the automatic title) stays.
-      await Effect.runPromise(
-        this.patchSessionMetadata(
-          conversationId,
-          { title: generated.title },
-          (current) => !current?.title,
-        ),
-      );
+      await this.saveTitle(conversationId, generated.title, (current) => !current?.title);
     } catch {
       console.warn("session.spawn-title", "title generation failed; the first line stays");
     }
   }
 
   /**
-   * One tool-less title call on the cheapest model of the owner's default model provider, with
-   * `prompt` redacted, its answer cleaned by `sanitize` and redacted. Never touches a session.
+   * One tool-less title call on the cheapest model of the owner's default model provider. `prompt`
+   * builds the request from inputs passed through `clean` (redacted before the prompt clips them),
+   * and its answer is redacted, cleaned by `sanitize` and redacted again. Never touches a session.
    */
   private async generateTitle(
-    prompt: string,
+    prompt: (clean: (text: string) => string) => string,
     sanitize: (raw: string) => string,
   ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
-    const { openai, anthropic, stored, secrets } = await Effect.runPromise(
+    const { openai, anthropic, stored } = await Effect.runPromise(
       Effect.all({
         openai: this.credentials.get("openai"),
         anthropic: this.credentials.get("anthropic"),
         stored: this.storedDefaults(),
-        secrets: this.credentials.secrets,
       }),
     );
+
+    const secrets = await this.titleSecrets();
 
     const provider = modelProvider(
       effectiveDefaultModel(stored.model, Option.isSome(openai), Option.isSome(anthropic)),
@@ -2149,7 +2197,16 @@ export class Agent extends DurableObject<Env> {
       {
         systemPrompt:
           "This is a tool-less one-shot text transformation. Return only the requested answer.",
-        messages: [{ role: "user", content: redact(prompt, secrets), timestamp: Date.now() }],
+        messages: [
+          {
+            role: "user",
+            content: redact(
+              prompt((text) => redact(text, secrets)),
+              secrets,
+            ),
+            timestamp: Date.now(),
+          },
+        ],
       },
       { transport: "sse", timeoutMs: 60_000, cacheRetention: "none", disableContinuation: true },
     );
@@ -2158,7 +2215,8 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in completion) return { error: completion.error, model: modelId };
 
-    const title = redact(sanitize(completion.text), secrets);
+    // Redacted before sanitize clips it: a clipped secret no longer matches in full.
+    const title = redact(sanitize(redact(completion.text, secrets)), secrets);
 
     if (!title)
       return {
@@ -2184,22 +2242,25 @@ export class Agent extends DurableObject<Env> {
     const previous = (await this.ctx.storage.get<SessionMetadata>(key))?.title;
 
     const generated = await this.generateTitle(
-      titlePrompt({ ...prompts, current: previous }),
+      (clean) =>
+        titlePrompt({
+          first: clean(prompts.first),
+          latest: prompts.latest && clean(prompts.latest),
+          current: previous && clean(previous),
+        }),
       sanitizeTitle,
     );
 
     if ("error" in generated) return generated;
 
-    const { title, model: modelId } = generated;
+    const modelId = generated.model;
 
     // An automatic title loses to one saved while it was generated (retitle_session); checked in
     // the same transaction as the write. An explicit retitle always replaces the title.
-    const saved = await Effect.runPromise(
-      this.patchSessionMetadata(
-        conversationId,
-        { title },
-        (current) => !automatic || !current?.title,
-      ),
+    const { title, saved } = await this.saveTitle(
+      conversationId,
+      generated.title,
+      (current) => !automatic || !current?.title,
     );
 
     if (!saved)
@@ -2215,6 +2276,17 @@ export class Agent extends DurableObject<Env> {
    * labels the calls it cuts off itself.
    */
   private readonly stops = new Map<string, { at: number; calls: Set<string> }>();
+
+  /**
+   * Move `conversationId`'s running foreground shell commands to the background, so an owner's
+   * message waiting for the next step boundary doesn't wait for them. They keep running, and the
+   * session is told when each finishes (followShellJob).
+   */
+  private async detachShells(conversationId: ConversationId) {
+    const running = this.runningShells.get(String(conversationId));
+
+    if (running) await Promise.all([...running.values()].map((detach) => detach()));
+  }
 
   /** Record the tool calls running in `conversationId` before its run is stopped. Never throws. */
   private async noteStop(conversationId: ConversationId) {
@@ -4534,7 +4606,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessions() {
-    const secrets = await Effect.runPromise(this.credentials.secrets);
+    // As titles are saved: stored and first-line titles alike are shown redacted.
+    const secrets = await this.titleSecrets();
     const chief = await this.ensureChief().catch(() => undefined);
     const chiefTitle = chief && (await this.chiefSettings()).name;
 
@@ -4997,15 +5070,15 @@ export class Agent extends DurableObject<Env> {
   });
 
   /**
-   * Send the owner's message. While a run is working it queues for the next turn, or with `steer`
-   * joins the running turn at its next step boundary (at once while the model is only thinking).
+   * Send the owner's message. It never queues: while a run is working it joins that turn at its
+   * next step boundary (at once while the model is only thinking), and the turn's running shell
+   * commands move to the background so that boundary comes now rather than when they finish.
    */
   prompt(
     id: string,
     content: string,
     requestId: string,
     images: readonly PromptImage[] = [],
-    steer = false,
     documents: readonly PromptDocument[] = [],
     files: readonly PromptFile[] = [],
   ) {
@@ -5069,7 +5142,7 @@ export class Agent extends DurableObject<Env> {
                     ]
                   : content,
               requestId,
-              whenBusy: steer ? "steer" : "followUp",
+              whenBusy: "steer",
             });
 
             // Every queued message stays the owner's until its run: a follow-up queued behind a
@@ -5081,12 +5154,29 @@ export class Agent extends DurableObject<Env> {
 
             const inbox = await tx.doc(InboxDoc, target.id);
 
-            return { id, interrupts: steer && steerInterrupts(inbox) };
+            // Ahead of queued follow-ups: a boundary that ends the turn would otherwise place one
+            // first. Steers (earlier messages among them) and writes keep their order.
+            const index = inbox.items.findIndex((item) => item.id === id);
+            const first = inbox.items.findIndex((item) => item.mode === "followUp");
+
+            if (index > first && first >= 0) {
+              const [item] = inbox.items.splice(index, 1);
+
+              if (item) inbox.items.splice(first, 0, copyInboxItem(item));
+            }
+
+            // Placed ahead of the follow-ups, it may cut a thinking response short even with
+            // follow-ups queued: the boundary that ends the turn places it first.
+            return { id, interrupts: steerQueued(inbox) };
           }, BACKGROUND_CONTEXT),
         );
 
         // A response still only thinking is cut short so the steer is answered now.
         if (submission.interrupts) this.steerInterrupts.interrupt(String(target.id));
+
+        // A long command would hold the boundary: it keeps running, in the background. Not
+        // awaited: the message is already in; a failed detach only means the boundary waits.
+        this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));

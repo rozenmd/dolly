@@ -65,7 +65,10 @@ const PromptMessage = Schema.Struct({
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
   /** Any other file: written into the sandbox, never sent to the model (files.ts). */
   files: Schema.optional(Schema.Array(PromptFile).check(Schema.isMaxLength(MAX_FILES))),
-  /** While a run is working: join it at its next step boundary instead of queueing for the next turn. */
+  /**
+   * Ignored: the owner's message always steers a working run, never queues. Older web apps still
+   * send it, and one set to queue (false) must not hold the message back.
+   */
   steer: Schema.optional(Schema.Boolean),
 }).check(
   Schema.makeFilter((message) =>
@@ -790,7 +793,6 @@ app.post("/api/sessions/:id/messages", (c) =>
         parsed.content,
         parsed.requestId,
         parsed.images,
-        parsed.steer,
         parsed.documents,
         parsed.files,
       );

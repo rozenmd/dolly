@@ -54,13 +54,12 @@ function makeAgentApi(env: Env) {
         content: string,
         requestId: string,
         images?: readonly PromptImage[],
-        steer?: boolean,
         documents?: readonly PromptDocument[],
         files?: readonly PromptFile[],
       ) =>
         rpc(
           "agent.prompt",
-          async () => await agent.prompt(id, content, requestId, images, steer, documents, files),
+          async () => await agent.prompt(id, content, requestId, images, documents, files),
         ),
     ),
     scheduledPrompts: Effect.fn("AgentApi.scheduledPrompts")((id: string) =>

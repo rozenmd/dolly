@@ -1355,34 +1355,9 @@ li.dragging .queue-handle {
 .round-button.stop {
   background: var(--red);
 }
-.send-control {
-  position: relative;
-  display: flex;
-}
-/* While a run works: queueing waits for the turn to finish, steering joins it. */
-.round-button.send.queue {
-  background: #3a3a3a;
-}
-.round-button.send.steer {
-  background: var(--blue);
-}
 .round-button.send svg {
   width: 16px;
   height: 16px;
-}
-.send-menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 30;
-  width: max-content;
-  min-width: 260px;
-  max-width: calc(100vw - 32px);
-  padding: 6px;
-  background: #282828;
-  border: 1px solid rgb(255 255 255 / 10%);
-  border-radius: 12px;
-  box-shadow: 0 16px 40px rgb(0 0 0 / 50%);
 }
 .round-button.stop svg {
   width: 12px;
