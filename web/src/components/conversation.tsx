@@ -37,7 +37,7 @@ import {
   WrenchIcon,
   XCircleIcon,
 } from "@heroicons/react/24/outline";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { diffTotal, type DiffStats, type QueuedMessage, type Step, type Turn } from "../lib/api";
 import { ago, duration } from "../lib/time";
@@ -73,10 +73,27 @@ type ThreadLookup = {
   onOpenThread?: (id: string) => void;
 };
 
+/**
+ * Every link in a transcript message, markdown or autolinked by GFM, opens in a new tab,
+ * same-origin session links included, so following one never navigates the chat away.
+ * Fragment-only links (GFM footnote references and backlinks) stay in the current document:
+ * their target is on this page, which a new tab would not show (a thread preview lives in state).
+ */
+const proseComponents: Components = {
+  a: ({ node: _node, ...props }) =>
+    props.href?.startsWith("#") ? (
+      <a {...props} />
+    ) : (
+      <a {...props} target="_blank" rel="noopener noreferrer" />
+    ),
+};
+
 function Prose({ text }: { text: string }) {
   return (
     <div className="prose">
-      <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+      <Markdown remarkPlugins={[remarkGfm]} components={proseComponents}>
+        {text}
+      </Markdown>
     </div>
   );
 }
@@ -898,7 +915,7 @@ function StepDetails({ step, now }: { step: Step; now: number }) {
           <p className="step-placeholder">{stepPlaceholder(step.status)}</p>
         )}
         {step.images?.map((src) => (
-          <a key={src} href={src} target="_blank" rel="noreferrer">
+          <a key={src} href={src} target="_blank" rel="noopener noreferrer">
             <img
               src={src}
               alt="Browser Run screenshot"
