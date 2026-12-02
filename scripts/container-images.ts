@@ -50,30 +50,45 @@ export const containerImages = {
   },
 } satisfies Record<string, ContainerImage>;
 
-function inputFiles(root: string, path: string): string[] {
-  const absolute = join(root, path);
-
-  if (!statSync(absolute).isDirectory()) return [path];
-
-  // Local test runs leave Python bytecode caches behind; no image copies them.
-  return readdirSync(absolute, { withFileTypes: true })
-    .filter((entry) => entry.name !== "__pycache__" && entry.name !== "node_modules")
-    .flatMap((entry) => inputFiles(root, join(path, entry.name)));
+interface InputEntry {
+  readonly path: string;
+  readonly directory: boolean;
 }
 
-/** Content hash of an image's inputs: paths, executable bits and bytes, so a checkout reproduces it. */
+function inputEntries(root: string, path: string): InputEntry[] {
+  const absolute = join(root, path);
+
+  if (!statSync(absolute).isDirectory()) return [{ path, directory: false }];
+
+  // Local test runs leave Python bytecode caches behind; no image copies them.
+  const children = readdirSync(absolute, { withFileTypes: true })
+    .filter((entry) => entry.name !== "__pycache__" && entry.name !== "node_modules")
+    .flatMap((entry) => inputEntries(root, join(path, entry.name)));
+
+  return [{ path, directory: true }, ...children];
+}
+
+/**
+ * Content hash of an image's inputs: paths, permission bits and bytes. Docker keeps the modes it
+ * copies, and the containers run as a non-root user, so a checkout with other modes gets its own tag.
+ */
 export function containerImageTag(image: ContainerImage, root = repositoryRoot) {
   const hash = createHash("sha256").update(`revision ${revision}\n`);
 
-  const files = image.inputs
-    .flatMap((input) => inputFiles(root, input))
-    .map((path) => path.split(sep).join("/"));
+  const entries = image.inputs
+    .flatMap((input) => inputEntries(root, input))
+    .map((entry) => ({ ...entry, path: entry.path.split(sep).join("/") }))
+    .toSorted((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-  for (const path of files.toSorted()) {
+  for (const { path, directory } of entries) {
     const absolute = join(root, path);
-    const executable = (statSync(absolute).mode & 0o111) === 0 ? "-" : "x";
-    const content = createHash("sha256").update(readFileSync(absolute)).digest("hex");
-    hash.update(`${path}\0${executable}\0${content}\n`);
+    const mode = (statSync(absolute).mode & 0o7777).toString(8);
+
+    const content = directory
+      ? "directory"
+      : createHash("sha256").update(readFileSync(absolute)).digest("hex");
+
+    hash.update(`${path}\0${mode}\0${content}\n`);
   }
 
   return hash.digest("hex").slice(0, 24);
@@ -91,8 +106,11 @@ export function containerImageSource(image: ContainerImage, env = process.env) {
   return { dockerfile: image.dockerfile };
 }
 
-function wrangler(args: string[], capture: boolean) {
-  const result = spawnSync("pnpm", ["exec", "wrangler", ...args], {
+// The same CLI as `cf deploy`, so the registry checked and pushed to is the account it deploys to:
+// CLOUDFLARE_ACCOUNT_ID, else the signed-in account. With no stdin it cannot prompt, so a login with
+// several accounts fails here, before anything is pushed, until CLOUDFLARE_ACCOUNT_ID picks one.
+function cf(args: string[], capture: boolean) {
+  const result = spawnSync("pnpm", ["exec", "cf", ...args], {
     cwd: repositoryRoot,
     encoding: "utf8",
     stdio: ["ignore", capture ? "pipe" : "inherit", "inherit"],
@@ -100,7 +118,7 @@ function wrangler(args: string[], capture: boolean) {
 
   if (result.error) throw result.error;
 
-  if (result.status !== 0) throw new Error(`wrangler ${args.join(" ")} exited ${result.status}`);
+  if (result.status !== 0) throw new Error(`cf ${args.join(" ")} exited ${result.status}`);
 
   return result.stdout ?? "";
 }
@@ -110,14 +128,14 @@ interface RegistryRepository {
   readonly tags: readonly string[];
 }
 
-/** Parse `wrangler containers images list --json`: an array of repositories with their tags. */
+/** Parse `cf containers images list`: a JSON array of repositories with their tags. */
 export function registryTags(output: string, repository: string) {
   // The JSON starts a line; coloured notices before it start with an escape, not a bracket.
   const start = output.search(/^\[/m);
 
   if (start === -1) throw new Error(`Unexpected registry listing: ${output.slice(0, 200)}`);
 
-  // SAFETY: wrangler prints listContainerImages' result, an array of { name, tags }.
+  // SAFETY: cf prints listContainerImages' result, an array of { name, tags }.
   const repositories = JSON.parse(output.slice(start)) as RegistryRepository[];
 
   return new Set(
@@ -131,8 +149,8 @@ export function ensurePushed(image: ContainerImage) {
   const reference = `${image.repository}:${tag}`;
 
   // The filter is a regex over `<account id>/<repository>`.
-  const listing = wrangler(
-    ["containers", "images", "list", "--json", "--filter", `(^|/)${image.repository}$`],
+  const listing = cf(
+    ["containers", "images", "list", "--filter", `(^|/)${image.repository}$`],
     true,
   );
 
@@ -143,5 +161,5 @@ export function ensurePushed(image: ContainerImage) {
   }
 
   console.log(`${reference} is not in the registry; building and pushing it.`);
-  wrangler(["containers", "build", image.context, "--tag", reference, "--push"], false);
+  cf(["containers", "build", image.context, "--tag", reference, "--push"], false);
 }

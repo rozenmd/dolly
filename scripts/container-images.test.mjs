@@ -1,6 +1,14 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -73,7 +81,8 @@ test("an image's tag changes only with its own inputs", () => {
 
     // Worker code and files outside the inputs never feed an image.
     writeFileSync(join(copy, "README.md"), "unrelated\n");
-    writeFileSync(join(copy, "container", "__pycache__"), "bytecode\n");
+    mkdirSync(join(copy, "container", "__pycache__"), { recursive: true });
+    writeFileSync(join(copy, "container", "__pycache__", "exec.pyc"), "bytecode\n");
     assert.deepEqual(tags(), original);
 
     writeFileSync(join(copy, "container", "exec.py"), "# changed\n", { flag: "a" });
@@ -81,9 +90,19 @@ test("an image's tag changes only with its own inputs", () => {
     assert.notEqual(sandboxChanged.sandbox, original.sandbox);
     assert.equal(sandboxChanged.claude, original.claude);
 
-    // Docker keeps the executable bit, so the hash does too.
+    // Docker keeps the modes it copies and the images run as a non-root user, so the hash keeps them too.
     chmodSync(join(copy, "container", "exec.py"), 0o755);
-    assert.notEqual(tags().sandbox, sandboxChanged.sandbox);
+    const executable = tags();
+    assert.notEqual(executable.sandbox, sandboxChanged.sandbox);
+
+    chmodSync(join(copy, "claude-bridge", "src", "server.ts"), 0o600);
+    assert.notEqual(tags().claude, executable.claude);
+    chmodSync(join(copy, "claude-bridge", "src", "server.ts"), 0o644);
+    assert.equal(tags().claude, executable.claude);
+
+    chmodSync(join(copy, "claude-bridge", "src"), 0o700);
+    assert.notEqual(tags().claude, executable.claude);
+    chmodSync(join(copy, "claude-bridge", "src"), 0o755);
 
     writeFileSync(join(copy, "claude-bridge", "Dockerfile"), "# changed\n", { flag: "a" });
     assert.notEqual(tags().claude, original.claude);
@@ -102,7 +121,7 @@ test("only a prebuilt-images build references the registry", () => {
   assert.match(containerImageReference(image), /^dolly-claude-code:[a-f0-9]{24}$/);
 });
 
-test("reads an image's tags from wrangler's registry listing", () => {
+test("reads an image's tags from cf's registry listing", () => {
   const listing = [
     "\u001b[33m▲ [WARNING]\u001b[0m a notice",
     JSON.stringify(

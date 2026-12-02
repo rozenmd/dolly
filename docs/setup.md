@@ -72,14 +72,14 @@ pnpm exec cf auth whoami
 
 ## 4. Deploy the Workers
 
-1. Make sure that Docker is running, and that Wrangler can reach your account: run `pnpm exec wrangler login`, or set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+1. Make sure that Docker is running. If your Cloudflare login has more than one account, set `CLOUDFLARE_ACCOUNT_ID` to the one to deploy to.
 2. Deploy the main Worker:
 
    ```sh
    pnpm run deploy
    ```
 
-   The deploy tags each container image with a hash of its inputs (`Dockerfile` and `container/` for the sandbox, `claude-bridge/` for Claude Code, listed in `scripts/container-images.ts`). It builds and pushes an image to your account's registry only when that tag isn't there yet, then deploys the Worker referencing the tags, so a deploy that changes neither image skips Docker. To rebuild both anyway, for example to pick up patched base images, bump `revision` in that file.
+   The deploy tags each container image with a hash of its inputs (`Dockerfile` and `container/` for the sandbox, `claude-bridge/` for Claude Code, listed in `scripts/container-images.ts`). It builds and pushes an image to your account's registry only when that tag isn't there yet, then deploys the Worker referencing the tags, so a deploy that changes neither image skips Docker. To rebuild both anyway, for example to pick up patched base images and apt packages, bump `revision` in that file and let Workers Builds deploy it: its runner starts without Docker's cache, so it pulls the base images afresh. To publish the bump from your own machine instead, first clear what Docker would reuse, with `docker builder prune --all` and a `docker pull` of each image in the Dockerfiles' `FROM` lines.
 
 3. Deploy the ingress Worker. It receives events from GitHub and Slack, and carries the WebSockets of pages that the `preview` tool screenshots. Deploy it again whenever you update Dolly, after the main Worker.
 
