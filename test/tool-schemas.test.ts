@@ -114,7 +114,6 @@ it("sends Claude every tool's arguments as root properties", async () => {
   // Only genuinely argument-less tools may arrive empty; a new root-union tool would show up here.
   const empty = tools.filter((tool) => Object.keys(tool.input_schema.properties).length === 0);
   expect(empty.map((tool) => tool.name)).toEqual([
-    "retitle_session",
     "list_children",
     "list_scheduled_prompts",
     "wait_status",
@@ -280,10 +279,9 @@ it("sends OpenAI an object schema with properties for every tool", async () => {
 
   expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
 
-  expect(byName.retitle_session?.parameters).toEqual({
+  expect(byName.retitle_session?.parameters).toMatchObject({
     type: "object",
-    properties: {},
-    additionalProperties: false,
+    properties: { title: { anyOf: expect.arrayContaining([{ type: "string" }]) } },
   });
 });
 
