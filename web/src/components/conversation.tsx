@@ -76,9 +76,16 @@ type ThreadLookup = {
 /**
  * Every link in a transcript message, markdown or autolinked by GFM, opens in a new tab,
  * same-origin session links included, so following one never navigates the chat away.
+ * Fragment-only links (GFM footnote references and backlinks) stay in the current document:
+ * their target is on this page, which a new tab would not show (a thread preview lives in state).
  */
 const proseComponents: Components = {
-  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  a: ({ node: _node, ...props }) =>
+    props.href?.startsWith("#") ? (
+      <a {...props} />
+    ) : (
+      <a {...props} target="_blank" rel="noopener noreferrer" />
+    ),
 };
 
 function Prose({ text }: { text: string }) {
