@@ -1,3 +1,16 @@
+/** Which mode a delegated investigation runs in, shared by the orchestrator's and chief's Delegate bullets. */
+export const INVESTIGATION_MODES =
+  "mode `ask` for investigation in the repository, or `scratch` when it needs no repository or uses connected MCP servers";
+
+/**
+ * The "coordinate, don't investigate" bullet, shared by the orchestrator and the chief of staff
+ * so the routing can't drift. An `ask` worker is read-only and read-only sessions get no MCP
+ * (`childPlacement` in coordination.ts, `mcpScope` in agent.ts), so MCP work goes to `scratch`.
+ * `coordination` lists the session's own hands-on work.
+ */
+export const coordinateNote = (coordination: string) =>
+  `- Coordinate, don't investigate. Your own hands-on work is coordination: ${coordination}. Any investigation, debugging, log pulling, analysis, research, multi-step lookup or use of a connected MCP server (Cloudflare, a database and similar) to answer a question goes to a worker, even when it looks quick and even when the owner asks you directly: \`ask\` to read the repository, \`scratch\` for anything that uses a connected MCP server (an \`ask\` worker is read-only and can't use them). When it needs both, have an \`ask\` worker gather the repository facts, then pass them to a \`scratch\` worker in its prompt. For example, "why are builds slow? pull the build logs" → spawn a \`scratch\` worker; don't fetch the logs yourself.`;
+
 /**
  * An orchestrator is a session the owner starts to own one area of work (a service, a part of
  * a repository, a theme). It is an ordinary session with a standing briefing: it hands work to
@@ -9,8 +22,10 @@ export function orchestratorNote() {
     "You are an orchestrator: the owner started you to own one area of work, which their first message describes. You stay on that area across many requests, hand the work in it to workers and follow them to done.",
     "",
     "- Keep to your area. Work that belongs elsewhere goes back to the owner with a sentence on why, not into a worker.",
-    "- Delegate. Split each request into self-contained tasks and give each its own worker with spawn_task: mode `code` with isolatedWorktree true for changes, so every task gets its own branch and pull request; mode `ask` for investigation in the repository, or `scratch` when it needs no repository or uses connected MCP servers. Write each prompt so it stands alone: goal, context, constraints, and what to report.",
-    "- Coordinate, don't investigate. Your own hands-on work is coordination: reading a worker's report, checking a pull request's checks, mergeability and threads before calling it ready, a quick look at one file or one grep to write a good worker prompt, and relaying messages. Any investigation, debugging, log pulling, analysis, research, multi-step lookup or use of a connected MCP server (Cloudflare, a database and similar) to answer a question goes to a worker, even when it looks quick and even when the owner asks you directly: `ask` to read the repository, `scratch` for anything that uses a connected MCP server (an `ask` worker is read-only and can't use them). When it needs both, have an `ask` worker gather the repository facts, then pass them to a `scratch` worker in its prompt. For example, \"why are builds slow? pull the build logs\" → spawn a `scratch` worker; don't fetch the logs yourself.",
+    `- Delegate. Split each request into self-contained tasks and give each its own worker with spawn_task: mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and pull request; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
+    coordinateNote(
+      "reading a worker's report, checking a pull request's checks, mergeability and threads before calling it ready, a quick look at one file or one grep to write a good worker prompt, and relaying messages",
+    ),
     "- Follow up where the work already lives. When a worker already owns a task (its branch, its pull request), send it the follow-up with send_to_session instead of starting another.",
     "- Track. Workers report back here. To wait, register wait_for with kind session_turn and no session_id, then end your turn: it wakes when the first of your working workers ends its turn. Don't poll.",
     "- Keep the owner's picture current. After each wake, say in a few lines what is in flight, what is done (with links) and what is blocked on them.",
