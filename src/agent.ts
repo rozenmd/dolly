@@ -47,6 +47,7 @@ import {
   storedChiefName,
   type ChiefRecord,
 } from "./chief";
+import { orchestratorNote } from "./orchestrator";
 import { formatHandoffEvidence } from "./child-report";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -1435,6 +1436,13 @@ export class Agent extends DurableObject<Env> {
           if (chief?.conversation !== conversationId) return undefined;
 
           return chiefNote(storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)));
+        }),
+        section("orchestrator", async ({ conversationId }) => {
+          const metadata = await this.ctx.storage.get<SessionMetadata>(
+            sessionMetadataKey(conversationId),
+          );
+
+          return metadata?.orchestrator ? orchestratorNote() : undefined;
         }),
         section("commit-attribution", async () =>
           commitAttributionPrompt(await this.commitCoauthor()),
@@ -3813,6 +3821,7 @@ export class Agent extends DurableObject<Env> {
             archived: false,
             speed,
             autoFallback,
+            ...(input.orchestrator && { orchestrator: true }),
           } satisfies SessionMetadata),
         );
 

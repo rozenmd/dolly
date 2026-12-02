@@ -448,3 +448,30 @@ it("starts a workspace for each session the chief spawns, unlike other sessions'
 
   expect(refused.status).toBe(409);
 }, 30_000);
+
+it("starts an orchestrator that is listed as one and briefed to delegate its area", async () => {
+  const response = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true }),
+  });
+
+  expect(response.status).toBe(201);
+  const lead = (await response.json<{ id: string }>()).id;
+  const work = await createSession();
+  const sessions = await list();
+
+  expect(sessions.find((session) => session.id === lead)?.orchestrator).toBe(true);
+  expect(sessions.find((session) => session.id === work)?.orchestrator).toBeUndefined();
+
+  const bodies = mockModel();
+  await send(lead, "Own the public API in api/");
+  await expect.poll(() => bodies.length).toBe(1);
+  expect(bodies[0]).toContain("You are an orchestrator");
+  expect(bodies[0]).not.toContain("chief of staff");
+
+  // Other sessions get no briefing.
+  await send(work, "Fix the bug");
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1]).not.toContain("You are an orchestrator");
+});

@@ -41,6 +41,8 @@ export function NewSessionComposer({
   const [chosenEffort, setEffort] = useState<string | null>(initial.thinkingLevel ?? null);
   const [chosenSpeed, setSpeed] = useState<Speed | null>(null);
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
+  // An orchestrator owns an area and delegates it (src/orchestrator.ts); it starts its own workspace.
+  const [orchestrator, setOrchestrator] = useState(false);
 
   // Shown and sent as the model accepts it: an unsupported level becomes High.
   const effort = normalizeEffort(
@@ -98,6 +100,7 @@ export function NewSessionComposer({
         const body: ApiBody = {};
 
         if (workspace) body.workspaceId = workspace.id;
+        else if (orchestrator) body.orchestrator = true;
 
         if (model) body.model = model;
         body.thinkingLevel = effort;
@@ -124,6 +127,7 @@ export function NewSessionComposer({
           ref,
           updatedAt: Date.now(),
           createdAt: Date.now(),
+          ...(body.orchestrator && { orchestrator: true }),
         };
         setCreated(session);
         // Keep a recoverable link even if prompt admission fails or the dialog is closed.
@@ -146,7 +150,13 @@ export function NewSessionComposer({
 
   return (
     <Modal
-      title={workspace ? `New session in ${workspace.title || "this workspace"}` : "New session"}
+      title={
+        workspace
+          ? `New session in ${workspace.title || "this workspace"}`
+          : orchestrator
+            ? "New orchestrator"
+            : "New session"
+      }
       className="new-session-modal"
       bare
       onClose={onClose}
@@ -175,7 +185,11 @@ export function NewSessionComposer({
           <Textarea
             id="new-session-prompt"
             name="content"
-            placeholder="What do you want to work on?"
+            placeholder={
+              orchestrator
+                ? "What area should it own? For example: the public API in api/"
+                : "What do you want to work on?"
+            }
             autoFocus
             maxLength={16384}
             value={content}
@@ -213,6 +227,18 @@ export function NewSessionComposer({
             <button type="button" className="ghost-button" disabled={pending} onClick={onImport}>
               Open existing
             </button>
+            {!workspace && (
+              <button
+                type="button"
+                className="ghost-button orchestrator-toggle"
+                aria-pressed={orchestrator}
+                title="Owns an area of work and hands it to workers it spawns. Listed under the chief of staff."
+                disabled={pending || Boolean(created)}
+                onClick={() => setOrchestrator(!orchestrator)}
+              >
+                Orchestrator
+              </button>
+            )}
           </div>
           <ModelControl
             id="new-session-model"

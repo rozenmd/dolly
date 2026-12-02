@@ -128,6 +128,8 @@ export type SessionMetadata = {
   title?: string;
   /** The automatic title after the first run was tried, so a failure doesn't retry every run. */
   autoTitled?: boolean;
+  /** Started as an orchestrator (orchestrator.ts): its system prompt carries the briefing. */
+  orchestrator?: boolean;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */

@@ -24,12 +24,15 @@ let extra: SavedSession[] = [];
 const shots = process.env.SCREENSHOT_DIR;
 const updates: { id: string; body: unknown }[] = [];
 const renames: unknown[] = [];
+// Bodies of the sessions a test creates.
+const created: unknown[] = [];
 
 test.beforeEach(async ({ page }) => {
   chiefName = "Dolly";
   extra = [];
   updates.length = 0;
   renames.length = 0;
+  created.length = 0;
   await page.setViewportSize({ width: 1280, height: 800 });
 
   const sessions = () => [
@@ -57,6 +60,12 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/**", (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+
+    if (path === "/api/sessions" && request.method() === "POST") {
+      created.push(request.postDataJSON());
+
+      return route.fulfill({ status: 201, json: { id: "new", model: "gpt-6-sol" } });
+    }
 
     if (path === "/api/sessions") return route.fulfill({ json: sessions() });
 
@@ -258,4 +267,56 @@ test("lists each session the chief spawns as a workspace of its repository, mark
   if (shots) await page.screenshot({ path: `${shots}/chief-spawned-phone.png` });
 
   await expect(fromChief).toContainText("Fix the sidebar grouping");
+});
+
+test("lists orchestrators under the chief of staff with their workers, and starts one", async ({
+  page,
+}) => {
+  extra = [
+    {
+      id: "api",
+      title: "Own the public API",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 60_000,
+      createdAt: now - 86_400_000,
+      archived: false,
+    },
+    {
+      id: "rate",
+      parentId: "api",
+      title: "Add rate limit headers",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 30_000,
+      archived: false,
+      running: true,
+    },
+  ];
+  await page.goto("/");
+
+  const chiefList = page.getByRole("navigation", { name: "Chief of staff", exact: true });
+  const orchestrators = chiefList.getByRole("group", { name: "Orchestrators", exact: true });
+  await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
+  await expect(orchestrators.locator(".workspace-child")).toHaveText(/Add rate limit headers/);
+
+  // Not also a workspace of its own.
+  const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
+  await expect(workspaces).not.toContainText("Own the public API");
+
+  if (shots) await page.screenshot({ path: `${shots}/orchestrators.png` });
+
+  // The new session dialog starts one.
+  await page
+    .getByRole("complementary", { name: "Workspace navigation" })
+    .getByRole("button", { name: "New session", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
+  await expect(dialog).toContainText("New orchestrator");
+  await dialog.getByRole("textbox", { name: "Task" }).fill("Own the billing service");
+  await dialog.getByRole("button", { name: /Create/ }).click();
+  await expect.poll(() => created.length).toBe(1);
+  expect(created[0]).toMatchObject({ orchestrator: true });
 });

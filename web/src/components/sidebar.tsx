@@ -33,6 +33,9 @@ export type WorkspaceRow = {
   from?: string;
   /** The chief of staff: listed first on its own, and never archived or pinned. */
   chief?: boolean;
+  /** Started by an orchestrator session: listed under the chief of staff while not archived. */
+  orchestrator?: boolean;
+  createdAt?: number;
   /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
 };
@@ -312,7 +315,10 @@ export function Sidebar({
   const [chiefOpen, toggleChief] = useChiefSectionOpen();
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
-  const workspaces = chief ? rows.filter((row) => row !== chief) : rows;
+  // Live orchestrators sit under the chief of staff, oldest first, so the roster stays put.
+  const leads = rows.filter((row) => row.orchestrator && !row.chief && !row.archived);
+
+  const workspaces = rows.filter((row) => row !== chief && !leads.includes(row));
   const lists = sessionList(workspaces, selected, now);
 
   // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
@@ -335,6 +341,13 @@ export function Sidebar({
     `${row.title} ${row.repository}`.toLowerCase().includes(query.trim().toLowerCase());
 
   const filtered = visible.filter(matches);
+
+  const orchestrators = archived
+    ? []
+    : leads
+        .filter(matches)
+        .sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt));
+
   const pinned = archived ? [] : lists.pinned.filter(matches);
   // A search looks through the section even when it is closed, without changing the preference.
   const chiefExpanded = chiefOpen || searched;
@@ -406,14 +419,21 @@ export function Sidebar({
           <BoltIcon />
           <span>Automations</span>
         </Link>
-        {chief && (
+        {(chief || orchestrators.length > 0) && (
           <nav className="workspace-list chief-list" aria-label="Chief of staff">
-            <ChiefRow
-              row={chief}
-              active={selected === chief.id && !feed}
-              now={now}
-              onSelect={onSelect}
-            />
+            {chief && (
+              <ChiefRow
+                row={chief}
+                active={selected === chief.id && !feed}
+                now={now}
+                onSelect={onSelect}
+              />
+            )}
+            {orchestrators.length > 0 && (
+              <div className="orchestrator-list" role="group" aria-label="Orchestrators">
+                {orchestrators.map(item)}
+              </div>
+            )}
           </nav>
         )}
         <div className="sidebar-heading">

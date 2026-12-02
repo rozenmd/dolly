@@ -150,6 +150,7 @@ export function WorkspaceApp() {
         workspaceId: item.workspaceId,
         createdAt: item.createdAt,
         chief: item.chief,
+        orchestrator: item.orchestrator,
       }))
     : [];
 
