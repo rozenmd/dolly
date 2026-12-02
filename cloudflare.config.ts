@@ -3,7 +3,6 @@ import { readAccessSettings } from "./scripts/access-settings.ts";
 import { screenshotsBucket } from "./infra/screenshots.ts";
 import { dependencyCacheBucket } from "./infra/dependency-cache.ts";
 import { prScreenshotsBucket } from "./infra/pr-screenshots.ts";
-import { containerImageSource, containerImages } from "./scripts/container-images.ts";
 
 const workerName = "dolly";
 const access = readAccessSettings();
@@ -11,14 +10,14 @@ const access = readAccessSettings();
 const sandbox = defineContainer({
   name: "dolly-sandbox",
   schedulingPolicy: "durable-object",
-  images: { sandbox: containerImageSource(containerImages.sandbox) },
+  images: { sandbox: { dockerfile: "./Dockerfile" } },
 });
 
 // Trusted: it only runs the Claude Code bridge (claude-bridge/), never the agent's commands.
 const claudeCode = defineContainer({
   name: "dolly-claude-code",
   schedulingPolicy: "durable-object",
-  images: { claude: containerImageSource(containerImages.claude) },
+  images: { claude: { dockerfile: "./claude-bridge/Dockerfile" } },
 });
 
 export default defineConfig({

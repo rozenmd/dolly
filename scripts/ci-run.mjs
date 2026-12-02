@@ -41,11 +41,7 @@ const commands = {
   ],
   worker: [["run", "test:worker"]],
   sandbox: [["run", "test:sandbox", ...shard, ...report]],
-  // Deploys reference the images by hashed registry tag; dry-run that build too, which needs no Docker.
-  build: [
-    ["run", "build"],
-    ["run", "build:prebuilt-images"],
-  ],
+  build: [["run", "build"]],
   "claude-bridge": [
     ["exec", "npm", "ci", "--prefix", "claude-bridge"],
     ["run", "test:claude-bridge"],
