@@ -234,3 +234,99 @@ it("lets Claude Code reach only Anthropic, with the owner's token swapped in", a
     expect((await outbound(url)).status).toBe(403);
   expect(sent).toHaveLength(1);
 });
+
+/** Rewrite every saved retitle_session declaration as the build before a deploy had it. */
+async function declareOldRetitle() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const previous = (value: Json): Json => {
+      if (Array.isArray(value)) return value.map(previous);
+
+      if (!Schema.is(JsonObject)(value)) return value;
+
+      const entries = Object.entries(value);
+
+      if (value.name === "retitle_session" && "parameters" in value)
+        return Object.fromEntries([
+          ...entries,
+          ["description", "Regenerate this session's title (old build)."],
+          ["parameters", { type: "object", properties: {}, additionalProperties: false }],
+        ]);
+
+      return Object.fromEntries(entries.map(([key, item]) => [key, previous(item)]));
+    };
+
+    const rows = state.storage.sql
+      .exec<{ id: number; record: string }>(
+        "SELECT id, record FROM entries WHERE record LIKE '%retitle_session%'",
+      )
+      .toArray();
+
+    expect(rows.length).toBeGreaterThan(0);
+
+    for (const row of rows)
+      state.storage.sql.exec(
+        "UPDATE entries SET record = ? WHERE id = ?",
+        JSON.stringify(previous(Schema.decodeUnknownSync(Schema.Json)(JSON.parse(row.record)))),
+        row.id,
+      );
+  });
+}
+
+type Json = typeof Schema.Json.Type;
+
+const JsonObject = Schema.Record(Schema.String, Schema.Json);
+
+const BridgeBody = Schema.Struct({
+  tools: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      description: Schema.String,
+      input_schema: Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }),
+    }),
+  ),
+});
+
+it("sends Claude Code the deployed tool definitions on an existing session's next turn", async () => {
+  await call("/auth/anthropic", "PUT", { token });
+  await call("/auth/anthropic/transport", "PUT", { transport: "claude-code" });
+
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Claude Code mode must not call Anthropic from the Worker"),
+  );
+
+  const bodies: (typeof BridgeBody.Type)[] = [];
+
+  vi.spyOn(ClaudeCode.prototype, "fetch").mockImplementation(async (request: Request) => {
+    const title = await titleResponse(request);
+
+    if (title) return title;
+
+    bodies.push(Schema.decodeUnknownSync(BridgeBody)(await request.json()));
+
+    return reply("Done");
+  });
+
+  const session = await (
+    await call("/sessions", "POST", { model: "claude-sonnet-5-5" })
+  ).json<{ id: string }>();
+
+  const send = (content: string) =>
+    call(`/sessions/${session.id}/messages`, "POST", { content, requestId: crypto.randomUUID() });
+
+  expect((await send("First")).status).toBe(202);
+  await expect.poll(() => bodies.length, { timeout: 4000 }).toBe(1);
+
+  // The session declared its tools under the build before a deploy; the deploy restarts the object.
+  await declareOldRetitle();
+  await abortAllDurableObjects();
+
+  expect((await send("Second")).status).toBe(202);
+  await expect.poll(() => bodies.length, { timeout: 4000 }).toBe(2);
+
+  // The bridge gets one current list, which its Claude Code process is started with.
+  const retitle = bodies[1]?.tools.filter((tool) => tool.name === "retitle_session");
+
+  expect(retitle).toHaveLength(1);
+  expect(retitle?.[0]?.description).toContain("pass it as title");
+  expect(Object.keys(retitle?.[0]?.input_schema.properties ?? {})).toEqual(["title"]);
+});
