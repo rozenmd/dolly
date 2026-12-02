@@ -24,7 +24,8 @@ import { redact } from "./diagnostics";
  *   it, so a pass that stops partway (eviction, a crash) picks up where it left off.
  *
  * What is indexed: user and assistant text, tool calls as their name and JSON arguments, tool
- * results clipped to {@link TOOL_TEXT_CHARS}, and compaction summaries. Thinking is skipped. All of
+ * results clipped to {@link TOOL_TEXT_CHARS}, and compaction summaries. Thinking is skipped, and
+ * so are the `dolly` tool's calls and results (see {@link UNINDEXED_TOOLS}). All of
  * it goes through `redact()` with the owner's current secrets before it is written; a secret added
  * later is not removed from rows already written.
  */
@@ -43,6 +44,13 @@ export const BACKFILL_DONE_KEY = "migration:transcript-index";
 
 /** The conversation a backfill stopped in; earlier ones are done. */
 const BACKFILL_CURSOR_KEY = "transcript-index:backfill-cursor";
+
+/**
+ * Tools whose calls and results aren't indexed: the `dolly` tool's results are copies of other
+ * sessions (read_session, search) or instance state (usage, listings), and its calls are past
+ * searches, so indexing them would make every search find earlier searches for the same words.
+ */
+const UNINDEXED_TOOLS = new Set(["dolly"]);
 
 /** Entries read from Pi per page. */
 const PAGE = 100;
@@ -105,13 +113,13 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
       add({ role: "assistant", kind: "text", at }, textOf(message.content), TEXT_CHARS);
 
       for (const block of message.content)
-        if (block.type === "toolCall")
+        if (block.type === "toolCall" && !UNINDEXED_TOOLS.has(block.name))
           add(
             { role: "assistant", kind: "toolCall", tool: block.name, at },
             `${block.name} ${JSON.stringify(block.arguments ?? {})}`,
             TOOL_TEXT_CHARS,
           );
-    } else if (message.role === "toolResult") {
+    } else if (message.role === "toolResult" && !UNINDEXED_TOOLS.has(message.toolName)) {
       add(
         { role: "toolResult", kind: "toolResult", tool: message.toolName, at },
         textOf(message.content),

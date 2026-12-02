@@ -183,7 +183,11 @@ afterEach(async () => {
 });
 
 it("indexes a turn's text, tool calls and tool results when it ends", async () => {
-  model([callTool("dolly", { action: "usage" }), answer("The flamingo migration is done")]);
+  model([
+    callTool("schedule_prompt", { prompt: "Check the flamingo backfill", in_minutes: 60 }),
+    callTool("dolly", { action: "usage" }),
+    answer("The flamingo migration is done"),
+  ]);
 
   const id = await session();
 
@@ -201,18 +205,21 @@ it("indexes a turn's text, tool calls and tool results when it ends", async () =
       expect.objectContaining({
         role: "assistant",
         kind: "toolCall",
-        tool: "dolly",
-        text: 'dolly {"action":"usage"}',
+        tool: "schedule_prompt",
+        text: 'schedule_prompt {"prompt":"Check the flamingo backfill","in_minutes":60}',
       }),
       expect.objectContaining({
         role: "toolResult",
         kind: "toolResult",
-        tool: "dolly",
-        text: expect.stringContaining('"providers"'),
+        tool: "schedule_prompt",
+        text: expect.any(String),
       }),
       expect.objectContaining({ role: "assistant", kind: "text" }),
     ]),
   );
+
+  // The dolly tool's calls and results (copies of other sessions) are left out.
+  expect(indexed.some((row) => row.tool === "dolly")).toBe(false);
 
   // The FTS index finds it, ranked, with a snippet.
   const hits = await runInDurableObject(agent(), (_, state) =>
@@ -225,7 +232,7 @@ it("indexes a turn's text, tool calls and tool results when it ends", async () =
       .toArray(),
   );
 
-  expect(hits.map((hit) => hit.role).sort()).toEqual(["assistant", "user"]);
+  expect(hits.map((hit) => hit.role).sort()).toEqual(["assistant", "assistant", "user"]);
   expect(hits[0]?.snippet).toContain("[flamingo]");
 
   // A second turn indexes only what is new: the watermark moved past the first.
@@ -315,7 +322,7 @@ it("never writes a known secret or a credential shape into the index", async () 
     `export ${leaks.assignment}`,
   ].join("\n");
 
-  model([callTool("dolly", { action: "usage", note: prompt }), answer(`Echo: ${prompt}`)]);
+  model([callTool("schedule_prompt", { prompt, in_minutes: 60 }), answer(`Echo: ${prompt}`)]);
   const id = await session();
   const conversationId = await send(id, prompt);
 
