@@ -96,4 +96,23 @@ describe("workspaces", () => {
       ["b", 0, true],
     ]);
   });
+
+  it("keeps an archived worker's live children, and names the tab other workers came from", () => {
+    const tree = [
+      session("main", { workspaceId: "w", createdAt: 1 }),
+      session("second", { workspaceId: "w", createdAt: 2, title: "Write the migration" }),
+      session("worker", { parentId: "main", workspaceId: "w", createdAt: 3, archived: true }),
+      session("logs", { parentId: "worker", workspaceId: "w", createdAt: 4, running: true }),
+      session("deep", { parentId: "logs", workspaceId: "w", createdAt: 5 }),
+      session("migrate", { parentId: "second", workspaceId: "w", createdAt: 6 }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    expect(row?.children.map((child) => [child.id, child.depth, child.tab?.title])).toEqual([
+      ["logs", 0, undefined],
+      ["deep", 1, undefined],
+      ["migrate", 0, "Write the migration"],
+    ]);
+  });
 });

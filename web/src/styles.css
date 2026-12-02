@@ -373,6 +373,14 @@ select.input {
   list-style: none;
   border-left: 1px solid var(--line);
 }
+.workspace-children-tab {
+  padding: 6px 8px 2px;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .workspace-child {
   display: flex;
   align-items: center;

@@ -299,7 +299,7 @@ test("lists spawned sessions under their workspace and shows them with their par
   await expect(workspaces).toContainText("Polish the settings page");
 
   // Spawned sessions are listed under their workspace's row, each after its parent, oldest first.
-  const spawned = workspaces.getByRole("list", { name: "Spawned from Coordinate the release" });
+  const spawned = workspaces.getByRole("list", { name: "Spawned in Coordinate the release" });
   const children = spawned.locator(".workspace-child");
   await expect(children).toHaveCount(3);
   await expect(children.nth(0)).toHaveText(/Bump the SDK/);

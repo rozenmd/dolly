@@ -135,11 +135,14 @@ export type WorkspaceChild<P = unknown> = {
   depth: number;
   updatedAt: number;
   pullRequest?: P;
+  /** The tab it was spawned under, when that isn't the workspace's main one. */
+  tab?: { id: string; title: string };
 };
 
 /**
  * The spawned sessions a workspace keeps out of its tabs, each after its parent, oldest first,
- * so an orchestrator's workers show under it. Archived ones are left out.
+ * so an orchestrator's workers show under it. Archived ones are left out, but not their live
+ * descendants, which take their place. Workers of a tab other than the first name it in `tab`.
  */
 function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly T[]) {
   const tabIds = new Set(tabs.map((tab) => tab.id));
@@ -147,14 +150,14 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
   const kids = new Map<string, T[]>();
 
   for (const session of members) {
-    if (tabIds.has(session.id) || session.archived || !session.parentId) continue;
+    if (tabIds.has(session.id) || !session.parentId) continue;
     kids.set(session.parentId, [...(kids.get(session.parentId) ?? []), session]);
   }
 
   const out: WorkspaceChild<T["pullRequest"]>[] = [];
   const seen = new Set<string>();
 
-  const walk = (id: string, depth: number) => {
+  const walk = (id: string, depth: number, tab?: WorkspaceChild["tab"]) => {
     const list = [...(kids.get(id) ?? [])].sort(
       (a, b) => age(a) - age(b) || a.id.localeCompare(b.id),
     );
@@ -162,6 +165,14 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
     for (const child of list) {
       if (seen.has(child.id)) continue;
       seen.add(child.id);
+
+      // An archived worker is skipped, but the walk goes on to its children at its depth.
+      if (child.archived) {
+        walk(child.id, depth, tab);
+
+        continue;
+      }
+
       out.push({
         id: child.id,
         title: child.title,
@@ -169,12 +180,14 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
         depth,
         updatedAt: child.updatedAt,
         ...(child.pullRequest !== undefined && { pullRequest: child.pullRequest }),
+        ...(tab && { tab }),
       });
-      walk(child.id, depth + 1);
+      walk(child.id, depth + 1, tab);
     }
   };
 
-  for (const tab of tabs) walk(tab.id, 0);
+  for (const [index, tab] of tabs.entries())
+    walk(tab.id, 0, index === 0 ? undefined : { id: tab.id, title: tab.title });
 
   return out;
 }

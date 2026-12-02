@@ -103,6 +103,10 @@ export function PinIcon({ off = false, ...props }: SVGProps<SVGSVGElement> & { o
   );
 }
 
+/** Whether `session` is lit as a child under `row`: archived rows show no children. */
+const childShown = (row: WorkspaceRow, session: string) =>
+  !row.archived && Boolean(row.children?.some((child) => child.id === session));
+
 /** A spawned session under its workspace's row: indented by depth, opened on its own. */
 function ChildRow({
   child,
@@ -213,16 +217,24 @@ function SidebarRow({
         )}
       </div>
       {children.length > 0 && (
-        <ul className="workspace-children" aria-label={`Spawned from ${row.title}`}>
-          {children.map((child) => (
+        <ul className="workspace-children" aria-label={`Spawned in ${row.title}`}>
+          {children.flatMap((child, index) => [
+            // Workers of another tab follow a label naming it, so they don't read as the row's.
+            ...(child.tab && child.tab.id !== children[index - 1]?.tab?.id
+              ? [
+                  <li key={`tab-${child.tab.id}`} className="workspace-children-tab">
+                    From {child.tab.title}
+                  </li>,
+                ]
+              : []),
             <ChildRow
               key={child.id}
               child={child}
               active={session === child.id}
               now={now}
               onOpen={onOpen}
-            />
-          ))}
+            />,
+          ])}
         </ul>
       )}
     </>
@@ -338,7 +350,7 @@ export function Sidebar({
     <SidebarRow
       key={row.id}
       row={row}
-      active={selected === row.id && !feed && !row.children?.some((child) => child.id === session)}
+      active={selected === row.id && !feed && !childShown(row, session)}
       session={feed ? "" : session}
       now={now}
       onSelect={onSelect}
