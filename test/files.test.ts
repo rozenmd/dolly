@@ -256,10 +256,10 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
     expect.objectContaining({ text: "Which region grew most?", files: 2 }),
   ]);
 
-  // A replacement container without them gets them back before its next file operation.
+  // A restarted container without them gets them back before its next file operation.
   await runInDurableObject(sandbox, async (instance: Sandbox) => {
     filesystem.files.clear();
-    Object.assign(instance, { attachmentsSynced: false });
+    await instance.restart();
 
     const read = await instance.readFile(zipPath);
 
@@ -267,6 +267,41 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   });
   expect(filesystem.files.get(csvPath)).toEqual(csv);
   expect(filesystem.files.get(zipPath)).toEqual(zip);
+
+  // A file staged while an earlier sync is still writing is written by the next operation, not
+  // skipped as already synced.
+  const later = bytes("late,file\n");
+  const laterKey = `attachments/${await sha256(later)}`;
+  const laterPath = `/workspace/attachments/${laterKey.slice(12, 28)}/later.csv`;
+
+  await env.SCREENSHOTS.put(laterKey, later);
+
+  await runInDurableObject(sandbox, async (instance: Sandbox) => {
+    const write = filesystem.writeFile;
+    let entered!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+
+    filesystem.files.clear();
+    await instance.restart();
+    filesystem.writeFile = async (path, content) => {
+      entered();
+      await gate;
+
+      return write(path, content);
+    };
+
+    const pending = instance.readFile(csvPath);
+
+    await writing;
+    await instance.stageAttachments([{ key: laterKey, size: later.length, path: laterPath }]);
+    release();
+    await pending;
+    filesystem.writeFile = write;
+    await instance.readFile(laterPath);
+  });
+  expect(filesystem.files.get(laterPath)).toEqual(later);
 });
 
 it("names files safely: traversal, hidden, option-like and control-character names stay one segment under the attachments directory", async () => {
@@ -284,6 +319,8 @@ it("names files safely: traversal, hidden, option-like and control-character nam
     "C:\\Users\\octocat\\report.docx",
     'line\nbreak<"x">.log',
     `${"a".repeat(200)}.tar.gz`,
+    // 244 bytes as sent; NFC decomposes each character into two, 480 bytes before the cap.
+    `${"\u0958".repeat(80)}.csv`,
   ];
 
   const response = await send(id, {
@@ -303,11 +340,14 @@ it("names files safely: traversal, hidden, option-like and control-character nam
     "_rf notes.txt",
     "report.docx",
     "line break__x__.log",
-    `${"a".repeat(113)}.tar.gz`,
+    `${"a".repeat(193)}.tar.gz`,
+    `${"\u0915\u093c".repeat(32)}.csv`,
   ]);
 
   for (const file of files ?? []) {
     expect(file.path).toMatch(ATTACHMENT_PATH);
+    // Within Linux's 255-byte limit on one path component.
+    expect(new TextEncoder().encode(file.path.split("/").at(-1)).length).toBeLessThanOrEqual(200);
     expect(file.path.split("/")).not.toContain("..");
   }
 

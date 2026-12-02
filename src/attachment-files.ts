@@ -25,13 +25,16 @@ export const ATTACHMENTS_DIRECTORY = "/workspace/attachments";
 /** How many hex digits of a file's SHA-256 name its directory. */
 const DIGEST_DIGITS = 16;
 
-const MAX_NAME_LENGTH = 120;
+/** Linux allows 255 bytes per path component; this leaves room and counts UTF-8 bytes, not characters. */
+const MAX_NAME_BYTES = 200;
+
+const utf8Length = (text: string) => new TextEncoder().encode(text).length;
 
 /**
  * A file name that is safe in a shell and as one path segment: the last segment of whatever the
  * browser sent (so `../../etc/passwd` is `passwd`), with control, format and Windows-reserved
  * characters replaced, no leading dot (no `.`, `..` or hidden file) or dash (never read as an
- * option), and at most MAX_NAME_LENGTH characters, keeping a short extension.
+ * option), and at most MAX_NAME_BYTES bytes of UTF-8 after normalising, keeping a short extension.
  */
 export function safeFileName(name: string) {
   const base = name.split(/[\\/]/).pop() ?? "";
@@ -44,15 +47,23 @@ export function safeFileName(name: string) {
     .replace(/^[.\s]+/, "")
     .replace(/^-/, "_");
 
-  const characters = Array.from(cleaned);
-
-  if (characters.length <= MAX_NAME_LENGTH) return cleaned || "file";
+  if (utf8Length(cleaned) <= MAX_NAME_BYTES) return cleaned || "file";
 
   // Up to two short extensions, so `.tar.gz` survives.
   const extension = /(?:\.[\p{L}\p{N}]{1,10}){1,2}$/u.exec(cleaned)?.[0] ?? "";
-  const stem = Array.from(cleaned.slice(0, cleaned.length - extension.length));
+  let stem = "";
 
-  return stem.slice(0, MAX_NAME_LENGTH - Array.from(extension).length).join("") + extension;
+  // Whole graphemes, so a character never loses its combining marks.
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(
+    cleaned.slice(0, cleaned.length - extension.length),
+  );
+
+  for (const { segment } of graphemes) {
+    if (utf8Length(stem + segment + extension) > MAX_NAME_BYTES) break;
+    stem += segment;
+  }
+
+  return stem + extension;
 }
 
 /** Where a file with this SHA-256 (hex) and name is written: identical uploads share a path. */
