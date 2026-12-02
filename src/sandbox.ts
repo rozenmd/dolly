@@ -2117,6 +2117,10 @@ export class Sandbox extends DurableObject<Env> {
    */
   private syncAttachments() {
     return Effect.gen({ self: this }, function* () {
+      // Before the read, so a file staged at any point after it (even while a stopped container
+      // starts below) keeps the sandbox from being marked synced with this older list.
+      const generation = this.attachmentsGeneration;
+
       const staged = yield* attempt("sandbox.attachments.read", () =>
         this.ctx.storage.get<StagedFile[]>(ATTACHMENTS_KEY),
       );
@@ -2127,7 +2131,6 @@ export class Sandbox extends DurableObject<Env> {
 
       if (this.attachmentsSynced) return;
 
-      const generation = this.attachmentsGeneration;
       let complete = true;
 
       for (const file of staged) {

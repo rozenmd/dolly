@@ -302,6 +302,45 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
     await instance.readFile(laterPath);
   });
   expect(filesystem.files.get(laterPath)).toEqual(later);
+
+  // A file staged while a stopped container is still starting, after the sync read its list, is
+  // written by the next operation too.
+  const starting = bytes("starting,file\n");
+  const startingKey = `attachments/${await sha256(starting)}`;
+  const startingPath = `/workspace/attachments/${startingKey.slice(12, 28)}/starting.csv`;
+
+  await env.SCREENSHOTS.put(startingKey, starting);
+
+  await runInDurableObject(sandbox, async (instance: Sandbox) => {
+    let entered!: () => void;
+    let release!: () => void;
+    const startingUp = new Promise<void>((resolve) => (entered = resolve));
+    const started = new Promise<void>((resolve) => (release = resolve));
+
+    filesystem.files.clear();
+    await instance.restart();
+    // The container's startup: the first files() waits until released.
+    Object.assign(instance, {
+      files: () =>
+        Effect.promise(async () => {
+          entered();
+          await started;
+
+          return filesystem;
+        }),
+    });
+
+    const pending = instance.readFile(csvPath);
+
+    await startingUp;
+    await instance.stageAttachments([
+      { key: startingKey, size: starting.length, path: startingPath },
+    ]);
+    release();
+    await pending;
+    await instance.readFile(startingPath);
+  });
+  expect(filesystem.files.get(startingPath)).toEqual(starting);
 });
 
 it("names files safely: traversal, hidden, option-like and control-character names stay one segment under the attachments directory", async () => {
