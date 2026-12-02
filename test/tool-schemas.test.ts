@@ -174,11 +174,14 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.dolly?.input_schema).toMatchObject({
     required: ["action"],
     properties: {
-      action: { enum: ["usage", "list_sessions", "read_session"] },
+      action: { enum: ["usage", "list_sessions", "read_session", "search_sessions"] },
       refresh: expect.anything(),
       query: expect.anything(),
       session: expect.anything(),
       limit: expect.anything(),
+      roles: expect.anything(),
+      around: expect.anything(),
+      offset: expect.anything(),
     },
   });
 });
