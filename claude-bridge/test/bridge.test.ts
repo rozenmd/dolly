@@ -1293,6 +1293,55 @@ test("delivers an attached PDF to Anthropic as a document block", async () => {
   assert.ok(delivered.some((block) => block.type === "text" && block.text?.includes("Summarize")));
 });
 
+test("replays an earlier turn's PDF to a fresh Claude Code session as the PDF itself", async () => {
+  replies.push({
+    content: [{ type: "text", text: "Section two says churn fell" }],
+    stop: "end_turn",
+  });
+
+  const data = Buffer.from(`%PDF-1.7\n${"earlier report ".repeat(500)}`).toString("base64");
+
+  const response = await send(
+    {
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Summarize" },
+            {
+              type: "document",
+              source: { type: "base64", media_type: "application/pdf", data },
+              title: "report.pdf",
+            },
+          ],
+        },
+        { role: "assistant", content: [{ type: "text", text: "Revenue grew" }] },
+        { role: "user", content: "Now section two" },
+      ],
+    },
+    "conversation-pdf-replay",
+  );
+
+  assert.equal(response.status, 200);
+
+  const delivered = requests
+    .at(-1)
+    ?.body.messages.find((message) => message.role === "user")?.content;
+
+  assert.ok(Array.isArray(delivered));
+  assert.equal(
+    delivered.filter((block) => block.type === "document" && JSON.stringify(block).includes(data))
+      .length,
+    1,
+  );
+  assert.ok(
+    delivered.some(
+      (block) => block.type === "text" && block.text?.includes("[PDF attached earlier: report.pdf"),
+    ),
+  );
+});
+
 test("refuses a body past Anthropic's request limit", async () => {
   const response = await send(
     { messages: [{ role: "user", content: "x".repeat(33 * 1024 * 1024) }] },

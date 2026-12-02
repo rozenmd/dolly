@@ -4,8 +4,9 @@
  *
  * Ported from Open Session's anthropic-bridge.ts (MIT, see third_party/opensession/LICENSE):
  * history replays as flat text, tool results unwrap to their labelled output so the model reads
- * them as the outcome of the call before them, and only the current user turn's images and PDFs
- * reach the SDK as real content blocks. Earlier ones leave a placeholder and are never re-sent.
+ * them as the outcome of the call before them, and only the current user turn's images reach the
+ * SDK as real content blocks; earlier ones leave a placeholder and are never re-sent. PDFs in a
+ * replay are re-sent too: the Worker bounds which ones a request carries.
  */
 import { z } from "zod";
 
@@ -154,9 +155,12 @@ export function systemText(system: MessagesRequest["system"]) {
 /** What a replay leaves where an earlier turn carried an image. */
 export const PRIOR_IMAGE_PLACEHOLDER = "[image previously attached]";
 
-/** What a replay leaves where an earlier turn carried a PDF. */
+/**
+ * What a replay leaves where an earlier turn carried a PDF. Unlike images, the PDF itself still
+ * goes with the turn (`sdkTurn`): the Worker already budgets which PDFs a request carries.
+ */
 export const priorDocumentPlaceholder = (title = "document") =>
-  `[PDF previously attached: ${title}]`;
+  `[PDF attached earlier: ${title}, included with this message]`;
 
 /** Text for a current turn whose only content is an image: an empty prompt reads as no turn. */
 export const IMAGE_ONLY_PROMPT = "(see the attached image)";
@@ -260,7 +264,7 @@ export type SdkTurn = {
   current: string;
   /** The current user turn's images, delivered as real content blocks. */
   images: ImageBlock[];
-  /** The current user turn's PDFs, delivered as real content blocks. */
+  /** PDFs in everything the SDK session hasn't seen, replayed history included, as real blocks. */
   documents: DocumentBlock[];
 };
 
@@ -277,7 +281,7 @@ export function sdkTurn(messages: readonly Message[], seen = 0): SdkTurn {
     history: replayConversation(delivered.slice(0, from), true),
     current: replayConversation(current),
     images: turnImages(current),
-    documents: turnDocuments(current),
+    documents: turnDocuments(delivered),
   };
 }
 
