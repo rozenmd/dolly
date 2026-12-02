@@ -499,7 +499,7 @@ it("rejects an exact title with a line break or over the length cap", async () =
 /** A plain MCP header secret no generic token pattern matches, stored over HTTP. */
 const MCP_SECRET = "plainsecret123456";
 
-async function storeMcpSecret() {
+async function storeMcpSecret(secret = MCP_SECRET) {
   const added = await SELF.fetch("https://worker/api/connections/mcp", {
     method: "POST",
     headers,
@@ -507,7 +507,7 @@ async function storeMcpSecret() {
       // Unique per test: stored servers outlive the per-test reset.
       name: `keyed-${crypto.randomUUID().slice(0, 8)}`,
       url: "https://keyed.example/mcp",
-      headers: { "X-Secret-Key": MCP_SECRET },
+      headers: { "X-Secret-Key": secret },
     }),
   });
 
@@ -597,6 +597,53 @@ it("redacts a stored MCP header value from a regenerated title", async () => {
     .toMatch(/^Rotate .+ now$/);
 
   expect((await sessions()).find((session) => session.id === id)?.title).not.toContain(MCP_SECRET);
+});
+
+it("redacts a long MCP header value the title would clip", async () => {
+  const secret = "q".repeat(16) + "Z".repeat(16);
+
+  // 30 characters before the key, so the 60-character cap would keep its first 30.
+  const titleRequests = titledModel(() =>
+    claude({ text: `Rotate the production MCP key ${secret}` }),
+  );
+
+  await connectClaude();
+  await storeMcpSecret(secret);
+  const id = await newSession();
+
+  await runOnce(id, "Rotate the key");
+  await expect.poll(() => titleRequests.length, { timeout: 10_000 }).toBe(1);
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === id)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Rotate the production MCP key [redacted]");
+});
+
+it("lists stored and first-line titles with MCP secrets redacted", async () => {
+  // Title calls fail, so the untitled session keeps its first line.
+  titledModel(() =>
+    Response.json(
+      { type: "error", error: { type: "invalid_request_error", message: "No titles today" } },
+      { status: 400 },
+    ),
+  );
+
+  await connectClaude();
+  await storeMcpSecret();
+  const stored = await newSession();
+  const untitled = await newSession();
+
+  // A title saved before titles were redacted against MCP secrets.
+  await nameByHand(stored, `Rotate ${MCP_SECRET} now`);
+  await runOnce(untitled, `Use ${MCP_SECRET} for the deploy\nThen report`);
+
+  const listed = await sessions();
+
+  expect(listed.find((session) => session.id === stored)?.title).toBe("Rotate [redacted] now");
+  expect(listed.find((session) => session.id === untitled)?.title).toBe(
+    "Use [redacted] for the deploy",
+  );
 });
 
 /** Spawn a child of `parent` over HTTP, as the web app and spawn_task do. */

@@ -2105,7 +2105,10 @@ export class Agent extends DurableObject<Env> {
 
       if (isReadOnly(workspace)) return;
 
-      const generated = await this.generateTitle(spawnTitlePrompt(prompt), sanitizeSpawnTitle);
+      const generated = await this.generateTitle(
+        (clean) => spawnTitlePrompt(clean(prompt)),
+        sanitizeSpawnTitle,
+      );
 
       // Fixed messages only: a provider error can echo a credential back.
       if ("error" in generated) {
@@ -2122,11 +2125,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * One tool-less title call on the cheapest model of the owner's default model provider, with
-   * `prompt` redacted, its answer cleaned by `sanitize` and redacted. Never touches a session.
+   * One tool-less title call on the cheapest model of the owner's default model provider. `prompt`
+   * builds the request from inputs passed through `clean` (redacted before the prompt clips them),
+   * and its answer is redacted, cleaned by `sanitize` and redacted again. Never touches a session.
    */
   private async generateTitle(
-    prompt: string,
+    prompt: (clean: (text: string) => string) => string,
     sanitize: (raw: string) => string,
   ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
     const { openai, anthropic, stored } = await Effect.runPromise(
@@ -2158,7 +2162,16 @@ export class Agent extends DurableObject<Env> {
       {
         systemPrompt:
           "This is a tool-less one-shot text transformation. Return only the requested answer.",
-        messages: [{ role: "user", content: redact(prompt, secrets), timestamp: Date.now() }],
+        messages: [
+          {
+            role: "user",
+            content: redact(
+              prompt((text) => redact(text, secrets)),
+              secrets,
+            ),
+            timestamp: Date.now(),
+          },
+        ],
       },
       { transport: "sse", timeoutMs: 60_000, cacheRetention: "none", disableContinuation: true },
     );
@@ -2167,7 +2180,8 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in completion) return { error: completion.error, model: modelId };
 
-    const title = redact(sanitize(completion.text), secrets);
+    // Redacted before sanitize clips it: a clipped secret no longer matches in full.
+    const title = redact(sanitize(redact(completion.text, secrets)), secrets);
 
     if (!title)
       return {
@@ -2193,7 +2207,12 @@ export class Agent extends DurableObject<Env> {
     const previous = (await this.ctx.storage.get<SessionMetadata>(key))?.title;
 
     const generated = await this.generateTitle(
-      titlePrompt({ ...prompts, current: previous }),
+      (clean) =>
+        titlePrompt({
+          first: clean(prompts.first),
+          latest: prompts.latest && clean(prompts.latest),
+          current: previous && clean(previous),
+        }),
       sanitizeTitle,
     );
 
@@ -4541,7 +4560,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessions() {
-    const secrets = await Effect.runPromise(this.credentials.secrets);
+    // As titles are saved: stored and first-line titles alike are shown redacted.
+    const secrets = await this.titleSecrets();
     const chief = await this.ensureChief().catch(() => undefined);
     const chiefTitle = chief && (await this.chiefSettings()).name;
 
