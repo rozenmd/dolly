@@ -243,6 +243,20 @@ const Review = Schema.Struct({
   submitted_at: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
+const CheckRunApp = Schema.NullOr(
+  Schema.Struct({
+    slug: Schema.optional(Schema.NullOr(Schema.String)),
+    name: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+
+const CheckRunOutput = Schema.NullOr(
+  Schema.Struct({
+    title: Schema.optional(Schema.NullOr(Schema.String)),
+    summary: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+
 const CheckRuns = Schema.Struct({
   check_runs: Schema.Array(
     Schema.Struct({
@@ -252,8 +266,18 @@ const CheckRuns = Schema.Struct({
       status: Schema.String,
       conclusion: Schema.NullOr(Schema.String),
       details_url: Schema.optional(Schema.NullOr(Schema.String)),
+      /** The GitHub App that reported the check: github-actions for Actions jobs. */
+      app: Schema.optional(CheckRunApp),
+      output: Schema.optional(CheckRunOutput),
     }),
   ),
+});
+
+/** The check run behind a check run id, to tell a non-Actions check from an absent job. */
+const CheckRun = Schema.Struct({
+  id: Schema.Number,
+  name: Schema.String,
+  app: Schema.optional(CheckRunApp),
 });
 
 const CombinedStatus = Schema.Struct({
@@ -755,6 +779,92 @@ function truncate(text: string, limit: number) {
   return text.length <= limit
     ? text
     : `${text.slice(0, limit)}\n…[truncated ${text.length - limit} characters]`;
+}
+
+/** How much of one check run's output summary read_pull_request_checks returns. */
+const CHECK_SUMMARY_LIMIT = 1_500;
+
+/**
+ * How many summary characters one read_pull_request_checks reply holds in all, so a pull request
+ * with many checks still fits the tool's reply: the agent keeps only the first 51,200 bytes.
+ */
+const CHECK_SUMMARIES_BUDGET = 12_000;
+
+/** Check run titles are short in practice, but GitHub doesn't bound them tightly. */
+const CHECK_TITLE_LIMIT = 200;
+
+const ACTIONS_APP = "github-actions";
+
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
+
+/** Where to read a check another GitHub App reported, since read_job_log reads only Actions jobs. */
+export function nonActionsCheckHint(app: string) {
+  return `read_job_log reads only GitHub Actions jobs, and ${app} reported this check. Look at the check's own output (its title and summary in read_pull_request_checks) and its details_url, or use the provider's own tooling: if this session has a connected MCP server for that provider, read the build or run log through it.`;
+}
+
+type CheckRunInput = {
+  id?: number | undefined;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  details_url?: string | null | undefined;
+  app?: { slug?: string | null | undefined; name?: string | null | undefined } | null | undefined;
+  output?:
+    | { title?: string | null | undefined; summary?: string | null | undefined }
+    | null
+    | undefined;
+};
+
+/**
+ * Check runs as read_pull_request_checks returns them: failed checks first (other Apps' before
+ * Actions', since read_job_log can't read theirs), so a reply cut short still shows them. Each
+ * summary is cut to {@link CHECK_SUMMARY_LIMIT} and all of them share
+ * {@link CHECK_SUMMARIES_BUDGET} in that order; a summary left out for it says so.
+ */
+export function checkRunViews(runs: readonly CheckRunInput[]) {
+  const ranked = runs
+    .map((run, index) => {
+      const failed = FAILED_CONCLUSIONS.has(run.conclusion?.toLowerCase() ?? "");
+      const actions = run.app?.slug === ACTIONS_APP;
+
+      return { run, index, failed, actions, rank: failed ? (actions ? 1 : 0) : 2 };
+    })
+    .sort((a, b) => a.rank - b.rank || a.index - b.index);
+
+  let budget = CHECK_SUMMARIES_BUDGET;
+
+  return ranked.map(({ run, failed, actions }) => {
+    const summary = run.output?.summary ?? null;
+    const allowance = Math.min(CHECK_SUMMARY_LIMIT, budget);
+    const omitted = summary !== null && summary.length > 0 && allowance === 0;
+
+    budget -= Math.min(summary?.length ?? 0, allowance);
+
+    const title = run.output?.title ?? null;
+
+    const view = {
+      id: run.id ?? null,
+      name: run.name,
+      status: run.status,
+      conclusion: run.conclusion,
+      details_url: run.details_url ?? null,
+      app: run.app ? { slug: run.app.slug ?? null, name: run.app.name ?? null } : null,
+      output: {
+        title: title === null ? null : truncate(title, CHECK_TITLE_LIMIT),
+        summary: summary === null || omitted ? null : truncate(summary, allowance),
+        summary_omitted: omitted,
+      },
+    };
+
+    return failed && !actions
+      ? {
+          ...view,
+          hint: nonActionsCheckHint(
+            run.app?.name ?? run.app?.slug ?? "a GitHub App other than Actions",
+          ),
+        }
+      : view;
+  });
 }
 
 function base64url(bytes: Uint8Array) {
@@ -2469,7 +2579,7 @@ function makeGitHub(
           data: {
             head_sha: pull.head.sha,
             combined_state: status.state,
-            check_runs: runs.check_runs,
+            check_runs: checkRunViews(runs.check_runs),
             statuses: status.statuses,
           },
         },
@@ -2510,10 +2620,36 @@ function makeGitHub(
     if (op.action === "read_job_log") {
       // Reading the job first confirms the repository is readable (public, or an allowed owner)
       // and says whether a log can exist yet.
-      const job = yield* readObject(
+      const found = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
-      ).pipe(Effect.flatMap(decode(ActionsJob)));
+      ).pipe(
+        Effect.flatMap(decode(ActionsJob)),
+        Effect.map((job) => ({ job, app: null })),
+        // A check run another App reported (a deploy or build service) is no Actions job: say so
+        // rather than leaving the session with a bare "no Actions job".
+        Effect.catchTag("OperationError", (error) =>
+          Option.isNone(objectNotFound(error.details))
+            ? Effect.fail(error)
+            : readApi(op.repository, `/repos/${op.repository}/check-runs/${op.job_id}`).pipe(
+                Effect.flatMap(decode(CheckRun)),
+                Effect.option,
+                Effect.flatMap((run) =>
+                  Option.isSome(run) && run.value.app?.slug !== ACTIONS_APP
+                    ? Effect.succeed({ job: null, app: run.value })
+                    : Effect.fail(error),
+                ),
+              ),
+        ),
+      );
+
+      if (found.app)
+        return guidance(
+          "not_actions_job",
+          `Check run ${found.app.id} (${found.app.name}) is not a GitHub Actions job. ${nonActionsCheckHint(found.app.app?.name ?? found.app.app?.slug ?? "a GitHub App other than Actions")}`,
+        );
+
+      const job = found.job;
 
       const summary = {
         id: job.id,
