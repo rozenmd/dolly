@@ -4,8 +4,8 @@
  */
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import { z } from "zod";
@@ -175,6 +175,81 @@ function stream(reply: Reply, model: string) {
     .join("");
 }
 
+/** The working directory the bridge gives Claude Code, which names its sessions' folder. */
+let bridgeCwd = "";
+
+/**
+ * Record a `prompt_snapshot` in a session's Claude Code transcript after the result of `toolUseId`,
+ * in the shape Claude Code itself writes (claude-agent-sdk 0.3.331): the system prompt and every
+ * tool the session was offered. Sessions the bridge started before it opted out of recording carry
+ * one, and a resumed session used to send it instead of the process's own prompt and tools.
+ */
+function recordPromptSnapshot(
+  toolUseId: string,
+  system: string,
+  tools: Array<{ name: string; description: string; input_schema: object }>,
+) {
+  const folder = join(homedir(), ".claude", "projects", bridgeCwd.replace(/[^a-zA-Z0-9]/g, "-"));
+
+  const file = readdirSync(folder)
+    .map((name) => join(folder, name))
+    .find((path) => path.endsWith(".jsonl") && readFileSync(path, "utf8").includes(toolUseId));
+
+  assert.ok(file, "the session's transcript");
+
+  const rows: JsonObject[] = readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line));
+
+  const result = rows.findIndex(
+    (row) => row.type === "user" && JSON.stringify(row.message).includes(toolUseId),
+  );
+
+  const parent = rows[result];
+  assert.ok(parent, "the tool result in the transcript");
+  const uuid = crypto.randomUUID();
+
+  const offered = tools.map(({ name, description, input_schema }) => {
+    const wire = { name: `mcp__dolly__${name}`, description };
+    const schema = { ...input_schema, $schema: "http://json-schema.org/draft-07/schema#" };
+
+    return { ...wire, schema: { ...wire, input_schema: schema }, server: "dolly" };
+  });
+
+  const snapshot = {
+    parentUuid: parent.uuid,
+    isSidechain: false,
+    attachment: {
+      type: "prompt_snapshot",
+      systemPrompt: [system],
+      tools: offered,
+      cliPrefix: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      reminderFold: false,
+      systemTurns: true,
+      toolChangeHeader: true,
+      inlineTools: false,
+      keptReminders: false,
+      echoWireToolInputs: false,
+      contextRendering: "announced",
+    },
+    type: "attachment",
+    uuid,
+    timestamp: new Date().toISOString(),
+    userType: "external",
+    entrypoint: "sdk-ts",
+    cwd: parent.cwd,
+    sessionId: parent.sessionId,
+    version: parent.version,
+    gitBranch: parent.gitBranch,
+  };
+
+  // Rows that followed the tool result now follow the snapshot, as Claude Code chains them.
+  for (const row of rows) if (row.parentUuid === parent.uuid) row.parentUuid = uuid;
+  rows.splice(result + 1, 0, snapshot);
+  writeFileSync(file, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+}
+
 let anthropic: Server;
 let bridge: Server;
 let bridgeUrl: string;
@@ -231,6 +306,7 @@ before(async () => {
   });
   await new Promise<void>((resolve) => anthropic.listen(0, "127.0.0.1", resolve));
   const home = mkdtempSync(join(tmpdir(), "claude-bridge-"));
+  bridgeCwd = join(home, "bridge-cwd");
 
   bridge = startServer(0, {
     PATH: process.env.PATH,
@@ -1034,7 +1110,8 @@ test("offers a session the client's redeployed tools and system prompt on its ne
     },
   };
 
-  // A turn on version A that calls a tool: Claude Code records the prompt it offered then.
+  // A turn on version A that calls a tool, by a session the bridge started before it opted out of
+  // recording: Claude Code recorded the prompt and tools it offered then.
   const first = [{ role: "user" as const, content: "Rename this session" }];
 
   replies.push(
@@ -1074,6 +1151,8 @@ test("offers a session the client's redeployed tools and system prompt on its ne
       "conversation-redeploy",
     ),
   );
+
+  recordPromptSnapshot("toolu_retitle", "Prompt of build A.", [shellTool, before]);
 
   // The deploy: the session's next turn comes with build B's prompt and tools.
   replies.push({ content: [{ type: "text", text: "Two" }], stop: "end_turn" });
