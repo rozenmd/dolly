@@ -2088,21 +2088,36 @@ export class Agent extends DurableObject<Env> {
           "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
       };
 
-    // As the transcript index redacts: model credentials and stored MCP secrets.
-    const secrets = [
-      ...(await Effect.runPromise(this.credentials.secrets)),
-      ...(await this.mcp.secrets()),
-    ];
-
-    const title = redact(exact.title, secrets);
-
     const previous = (
       await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId))
     )?.title;
 
-    await Effect.runPromise(this.patchSessionMetadata(conversationId, { title }));
+    const { title } = await this.saveTitle(conversationId, exact.title);
 
     return { title, ...(previous && { previous }) };
+  }
+
+  /** What every session title is redacted against: model credentials and stored MCP secrets. */
+  private async titleSecrets() {
+    return [...(await Effect.runPromise(this.credentials.secrets)), ...(await this.mcp.secrets())];
+  }
+
+  /**
+   * The one way a session title is saved, exact or generated: redacted against `titleSecrets`,
+   * then written and broadcast to the sidebar, only when `when` accepts the current metadata.
+   */
+  private async saveTitle(
+    conversationId: ConversationId,
+    raw: string,
+    when?: (current: SessionMetadata | undefined) => boolean,
+  ) {
+    const title = redact(raw, await this.titleSecrets());
+
+    const saved = await Effect.runPromise(
+      this.patchSessionMetadata(conversationId, { title }, when),
+    );
+
+    return { title, saved };
   }
 
   /** Spawned children's titles still generating, by conversation, in memory only (titleSpawned). */
@@ -2124,7 +2139,10 @@ export class Agent extends DurableObject<Env> {
 
       if (isReadOnly(workspace)) return;
 
-      const generated = await this.generateTitle(spawnTitlePrompt(prompt), sanitizeSpawnTitle);
+      const generated = await this.generateTitle(
+        (clean) => spawnTitlePrompt(clean(prompt)),
+        sanitizeSpawnTitle,
+      );
 
       // Fixed messages only: a provider error can echo a credential back.
       if ("error" in generated) {
@@ -2134,34 +2152,30 @@ export class Agent extends DurableObject<Env> {
       }
 
       // A title saved meanwhile (retitle_session, the automatic title) stays.
-      await Effect.runPromise(
-        this.patchSessionMetadata(
-          conversationId,
-          { title: generated.title },
-          (current) => !current?.title,
-        ),
-      );
+      await this.saveTitle(conversationId, generated.title, (current) => !current?.title);
     } catch {
       console.warn("session.spawn-title", "title generation failed; the first line stays");
     }
   }
 
   /**
-   * One tool-less title call on the cheapest model of the owner's default model provider, with
-   * `prompt` redacted, its answer cleaned by `sanitize` and redacted. Never touches a session.
+   * One tool-less title call on the cheapest model of the owner's default model provider. `prompt`
+   * builds the request from inputs passed through `clean` (redacted before the prompt clips them),
+   * and its answer is redacted, cleaned by `sanitize` and redacted again. Never touches a session.
    */
   private async generateTitle(
-    prompt: string,
+    prompt: (clean: (text: string) => string) => string,
     sanitize: (raw: string) => string,
   ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
-    const { openai, anthropic, stored, secrets } = await Effect.runPromise(
+    const { openai, anthropic, stored } = await Effect.runPromise(
       Effect.all({
         openai: this.credentials.get("openai"),
         anthropic: this.credentials.get("anthropic"),
         stored: this.storedDefaults(),
-        secrets: this.credentials.secrets,
       }),
     );
+
+    const secrets = await this.titleSecrets();
 
     const provider = modelProvider(
       effectiveDefaultModel(stored.model, Option.isSome(openai), Option.isSome(anthropic)),
@@ -2182,7 +2196,16 @@ export class Agent extends DurableObject<Env> {
       {
         systemPrompt:
           "This is a tool-less one-shot text transformation. Return only the requested answer.",
-        messages: [{ role: "user", content: redact(prompt, secrets), timestamp: Date.now() }],
+        messages: [
+          {
+            role: "user",
+            content: redact(
+              prompt((text) => redact(text, secrets)),
+              secrets,
+            ),
+            timestamp: Date.now(),
+          },
+        ],
       },
       { transport: "sse", timeoutMs: 60_000, cacheRetention: "none", disableContinuation: true },
     );
@@ -2191,7 +2214,8 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in completion) return { error: completion.error, model: modelId };
 
-    const title = redact(sanitize(completion.text), secrets);
+    // Redacted before sanitize clips it: a clipped secret no longer matches in full.
+    const title = redact(sanitize(redact(completion.text, secrets)), secrets);
 
     if (!title)
       return {
@@ -2217,22 +2241,25 @@ export class Agent extends DurableObject<Env> {
     const previous = (await this.ctx.storage.get<SessionMetadata>(key))?.title;
 
     const generated = await this.generateTitle(
-      titlePrompt({ ...prompts, current: previous }),
+      (clean) =>
+        titlePrompt({
+          first: clean(prompts.first),
+          latest: prompts.latest && clean(prompts.latest),
+          current: previous && clean(previous),
+        }),
       sanitizeTitle,
     );
 
     if ("error" in generated) return generated;
 
-    const { title, model: modelId } = generated;
+    const modelId = generated.model;
 
     // An automatic title loses to one saved while it was generated (retitle_session); checked in
     // the same transaction as the write. An explicit retitle always replaces the title.
-    const saved = await Effect.runPromise(
-      this.patchSessionMetadata(
-        conversationId,
-        { title },
-        (current) => !automatic || !current?.title,
-      ),
+    const { title, saved } = await this.saveTitle(
+      conversationId,
+      generated.title,
+      (current) => !automatic || !current?.title,
     );
 
     if (!saved)
@@ -4578,7 +4605,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessions() {
-    const secrets = await Effect.runPromise(this.credentials.secrets);
+    // As titles are saved: stored and first-line titles alike are shown redacted.
+    const secrets = await this.titleSecrets();
     const chief = await this.ensureChief().catch(() => undefined);
     const chiefTitle = chief && (await this.chiefSettings()).name;
 
