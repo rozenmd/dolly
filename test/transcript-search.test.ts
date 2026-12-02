@@ -10,6 +10,7 @@ import { mockFetch } from "./titles";
 import { Snapshot } from "../src/transcript";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -301,8 +302,11 @@ it("labels private hits and restates the public-write rule in a public repositor
   model([
     answer("The pangolin rollout is staged"),
     answer("Pangolin docs published"),
+    answer("Pangolin mixed notes"),
     dolly(() => ({ action: "search_sessions", query: "pangolin" })),
     dolly(() => ({ action: "search_sessions", query: "pangolin", visibility: "public" })),
+    dolly(() => ({ action: "read_session", session: hidden })),
+    dolly(() => ({ action: "read_session", session: open })),
     answer("Searched"),
     dolly(() => ({ action: "search_sessions", query: "pangolin" })),
     answer("Searched too"),
@@ -315,9 +319,52 @@ it("labels private hits and restates the public-write rule in a public repositor
   const open = await session("example-org/open-site");
   await run(open, "Publish the pangolin docs", "Pangolin docs published");
 
+  // Primary checkout public, but it attached a private repository: its text may come from either.
+  const mixed = await session("example-org/open-site");
+
+  await runInDurableObject(agent(), async (instance, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${mixed}`))!;
+
+    await instance["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, conversationId);
+
+      workspace.attached = [
+        workspaceConfig(
+          { repository: "example-org/secret-app", ref: "main" },
+          String(conversationId),
+        ),
+      ];
+    }, BACKGROUND_CONTEXT);
+  });
+  await run(mixed, "Compare the pangolin code", "Pangolin mixed notes");
+
   const publicReader = await session("example-org/open-site");
   await run(publicReader, "What happened with pangolin?", "Searched");
-  const [labelled, publicOnly] = await results(publicReader);
+  const [labelled, publicOnly, readHidden, readOpen] = await results(publicReader);
+
+  expect(hitsOf(labelled)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        session: mixed,
+        repository: "example-org/open-site",
+        visibility: "private",
+      }),
+    ]),
+  );
+  expect(labelled?.hits).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ session: mixed, attached: ["example-org/secret-app"] }),
+    ]),
+  );
+  expect(hitsOf(publicOnly).some((hit) => hit.session === mixed)).toBe(false);
+
+  // Reading a private session from a public one carries the same note; reading a public one doesn't.
+  expect(readHidden).toMatchObject({
+    ok: true,
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+  });
+  expect(readOpen).toMatchObject({ ok: true });
+  expect(readOpen).not.toHaveProperty("privateSession");
 
   expect(hitsOf(labelled)).toEqual(
     expect.arrayContaining([
@@ -488,6 +535,7 @@ it("keeps read_session within 40 KB, dropping whole older entries with a cursor"
     answer(long("third")),
     dolly(() => ({ action: "read_session", session: big, maxChars: 20_000, limit: 50 })),
     dolly(() => ({ action: "search_sessions", query: "first OR second OR third", limit: 25 })),
+    dolly(() => ({ action: "read_session", session: big, maxChars: 20_000, around: anchor() })),
     answer("Read"),
   ]);
 
@@ -496,9 +544,19 @@ it("keeps read_session within 40 KB, dropping whole older entries with a cursor"
   await run(big, "Two", long("second"));
   await run(big, "Three", long("third"));
 
+  const firstEntry = (await indexedRows(big)).find((row) =>
+    row.text.startsWith("second"),
+  )!.entry_id;
+
+  const anchor = () => firstEntry;
+
   const reader = await session();
   await run(reader, "Read the big session", "Read");
-  const [read, searched] = await dollyResults(reader);
+  const [read, searched, around] = await dollyResults(reader);
+
+  // Trimming around an entry keeps that entry, dropping the farther edges first.
+  expect(around?.size).toBeLessThanOrEqual(40_000);
+  expect(messagesOf(around?.result).map((message) => message.entry)).toContain(firstEntry);
 
   expect(read?.size).toBeLessThanOrEqual(40_000);
   expect(read?.result).toMatchObject({ ok: true, olderMessagesOmitted: true });
@@ -510,4 +568,29 @@ it("keeps read_session within 40 KB, dropping whole older entries with a cursor"
   expect(read?.result.nextBefore).toBe(kept[0]?.entry);
   expect(searched?.size).toBeLessThanOrEqual(40_000);
   expect(hitsOf(searched?.result).every((hit) => hit.snippet.length <= 320)).toBe(true);
+});
+
+it("withholds a snippet whose text holds a secret configured after it was indexed", async () => {
+  model([
+    answer("Stored the passphrase"),
+    dolly(() => ({ action: "search_sessions", query: "meadow" })),
+    answer("Searched"),
+  ]);
+
+  const notes = await session();
+  await run(notes, "The passphrase is violet meadow seven", "Stored the passphrase");
+
+  // Now that value becomes a known secret (an API key the owner connects).
+  await runInDurableObject(agent(), (_, state) =>
+    state.storage.put("credential:anthropic", { type: "api_key", key: "violet meadow seven" }),
+  );
+
+  const reader = await session();
+  await run(reader, "Find the meadow note", "Searched");
+  const [searched] = await results(reader);
+
+  expect(hitsOf(searched)).toEqual([
+    expect.objectContaining({ session: notes, snippet: expect.stringContaining("withheld") }),
+  ]);
+  expect(JSON.stringify(searched)).not.toContain("violet");
 });

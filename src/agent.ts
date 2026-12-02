@@ -263,7 +263,7 @@ import { attachDocuments, storeDocuments, type PromptDocument } from "./document
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
-import { TranscriptIndex, type SearchFilter } from "./transcript-index";
+import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import { SessionsFeed } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -4541,14 +4541,38 @@ export class Agent extends DurableObject<Env> {
       sessions: () => this.sessions(),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
       conversationIds: () => this.sessionConversations(),
+      attachedRepositories: async (conversations: readonly number[]) => {
+        const attached = new Map<number, string[]>();
+
+        for (let start = 0; start < conversations.length; start += 16)
+          await Promise.all(
+            conversations.slice(start, start + 16).map(async (id) => {
+              // SAFETY: these come from the session index's conversation IDs.
+              const conversationId = id as ConversationId;
+
+              const state = await this.harness
+                .snapshot(ConversationWorkspace, conversationId, BACKGROUND_CONTEXT)
+                .catch(() => undefined);
+
+              const repositories = (state?.attached ?? []).map((config) => config.repository);
+
+              if (repositories.length) attached.set(id, repositories);
+            }),
+          );
+
+        return attached;
+      },
       search: async (filter: SearchFilter) => {
         const secrets = await this.transcripts.secrets();
         const result = this.transcripts.search(filter);
 
         return {
           ...result,
-          // Saved redacted; redact again so a secret added since stays hidden too.
-          hits: result.hits.map((hit) => ({ ...hit, snippet: redact(hit.snippet, secrets) })),
+          // Saved redacted, but a secret added since may be in it. Check the whole text, not the
+          // snippet: highlight marks or the snippet's cut can split a secret so it won't match.
+          hits: result.hits.map(({ text, ...hit }) =>
+            redact(text, secrets) === text ? hit : { ...hit, snippet: SNIPPET_WITHHELD },
+          ),
           indexedThrough: this.transcripts.indexedThrough(),
           backfillComplete: await this.transcripts.backfillComplete(),
         };

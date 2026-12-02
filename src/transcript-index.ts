@@ -391,7 +391,13 @@ export type IndexHit = {
   tool?: string;
   at?: number;
   snippet: string;
+  /** The whole indexed text, to check against the current secrets before the snippet goes out. */
+  text: string;
 };
+
+/** A hit's snippet when its text holds a secret configured after it was indexed. */
+export const SNIPPET_WITHHELD =
+  "[snippet withheld: this text holds a secret added after it was indexed; read_session shows it redacted]";
 
 /** Characters of context a snippet keeps; FTS5 counts tokens, so it is clipped after too. */
 export const SNIPPET_CHARS = 300;
@@ -419,6 +425,7 @@ type HitRow = {
   tool: string | null;
   at: number | null;
   snippet: string;
+  text: string;
 };
 
 /** Ranked full-text search of the index (bm25, then newest first). Throws on bad FTS syntax. */
@@ -452,7 +459,7 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
 
   const rows = sql
     .exec<HitRow>(
-      `SELECT t.conversation_id, t.entry_id, t.role, t.kind, t.tool, t.at,
+      `SELECT t.conversation_id, t.entry_id, t.role, t.kind, t.tool, t.at, t.text,
         snippet(app_transcript_fts, 0, '«', '»', '…', 48) AS snippet
        ${from}
        ORDER BY bm25(app_transcript_fts), t.at DESC, t.id DESC
@@ -475,6 +482,7 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
     tool: row.tool ?? undefined,
     at: row.at ?? undefined,
     snippet: clip(row.snippet, SNIPPET_CHARS),
+    text: row.text,
   }));
 
   return { total, hits };
