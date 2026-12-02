@@ -30,7 +30,7 @@ import {
 } from "./documents";
 import { MAX_FILES, PromptFile } from "./files";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
-import { SessionUpdate } from "./session-contracts";
+import { SessionRename, SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
 import { PREFERENCES_RULE, PreferencesChange } from "./preferences";
 import { HISTORY_PAGE_LIMIT } from "./transcript-window";
@@ -515,6 +515,27 @@ app.put("/api/sessions/:id", (c) =>
       if (!result) return c.json({ error: "Session not found" }, 404);
 
       return c.json(result, "error" in result ? 409 : 200);
+    }),
+  ),
+);
+
+app.put("/api/sessions/:id/title", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(SessionRename)),
+        Effect.mapError(() => new InvalidInput({ message: "Expected a title string" })),
+      );
+
+      const result = yield* rpc("sessions.rename", async () =>
+        owner(c).renameSession(c.req.param("id"), input.title),
+      );
+
+      if (!result) return c.json({ error: "Session not found" }, 404);
+
+      // A title the rules refuse, or the chief of staff (named in Settings > Account).
+      return c.json(result, "error" in result ? 400 : 200);
     }),
   ),
 );

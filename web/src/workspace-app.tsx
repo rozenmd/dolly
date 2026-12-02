@@ -6,11 +6,13 @@ import {
   ArchiveBoxIcon,
   ArrowUturnLeftIcon,
   InboxArrowDownIcon,
+  PencilSquareIcon,
   PlusIcon,
 } from "@heroicons/react/24/outline";
 import { PinIcon, Sidebar } from "./components/sidebar";
 import { Composer, Conversation } from "./components/conversation";
 import { IconButton, Input, Modal, RepoBadge } from "./components/ui";
+import { TitleEditor, useTitleEdit } from "./components/title-editor";
 import { ChatGPTLogin } from "./components/chatgpt-login";
 import { GitHubSetup, GitHubSignIn } from "./components/github";
 import { GetStarted } from "./components/get-started";
@@ -34,6 +36,7 @@ import {
   request,
   RequestError,
   SavedSession,
+  SessionRenameResult,
   SessionUpdateResult,
   Snapshot,
   turnsFromSnapshot,
@@ -59,6 +62,7 @@ const QueuedEdit = Schema.fromJsonString(Schema.Struct({ content: Schema.String 
 
 const cacheStorageKey = "dolly.sessions.cache.v1";
 const decodeUpdate = Schema.decodeUnknownSync(Schema.fromJsonString(SessionUpdateResult));
+const decodeRename = Schema.decodeUnknownSync(Schema.fromJsonString(SessionRenameResult));
 const decodeSessions = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)));
 
 /** Model settings the composer can change on a session; each applies from the next request. */
@@ -171,6 +175,18 @@ export function WorkspaceApp() {
   const parent = session?.parentId
     ? sessions.find((item) => item.id === session.parentId)
     : undefined;
+
+  // Renaming the open session from the header; `renaming` is the session the editor opened on.
+  const renaming = useRef("");
+  const headerRenameButton = useRef<HTMLButtonElement>(null);
+
+  const headerRename = useTitleEdit(
+    (title) => renameSession(renaming.current, title),
+    headerRenameButton,
+  );
+
+  // Opening another session leaves an open rename behind.
+  const headerEditing = session?.id === renaming.current ? headerRename.editing : null;
 
   async function loadAuth() {
     setAuthError("");
@@ -645,6 +661,52 @@ export function WorkspaceApp() {
     updateSessions((current) => current.map((item) => (item.id === id ? { ...item, kept } : item)));
   }
 
+  /**
+   * Renames a session: the new title shows at once and is rolled back if the server refuses it.
+   * Resolves to the refusal for the editor to show inline, or undefined once saved.
+   */
+  async function renameSession(id: string, title: string) {
+    const previous = sessionListRef.current.find((item) => item.id === id)?.title;
+
+    if (previous === undefined) return "Session not found";
+
+    // Shown trimmed, as the server saves it; the server alone decides what is allowed.
+    const shown = title.trim();
+
+    if (shown === previous) return undefined;
+
+    const show = (from: string, to: string) =>
+      updateSessions((current) =>
+        current.some((item) => item.id === id && item.title === from)
+          ? current.map((item) => (item.id === id ? { ...item, title: to } : item))
+          : current,
+      );
+
+    show(previous, shown);
+
+    try {
+      const saved = decodeRename(
+        await request(`/sessions/${encodeURIComponent(id)}/title`, { title }, undefined, "PUT"),
+      );
+
+      // The saved title can differ, with a secret redacted.
+      show(shown, saved.title);
+
+      return undefined;
+    } catch (cause) {
+      show(shown, previous);
+
+      return cause instanceof Error ? cause.message : "Could not rename the session.";
+    }
+  }
+
+  /** A workspace row is named after its main session, so renaming the row renames that. */
+  function renameWorkspace(id: string, title: string) {
+    const row = sidebarRows.find((item) => item.id === id);
+
+    return row ? renameSession(row.main, title) : Promise.resolve("Workspace not found");
+  }
+
   // What new sessions start with; also what "Reset to default" returns a session to.
   useEffect(() => {
     if (chatgpt === null) return;
@@ -952,6 +1014,7 @@ export function WorkspaceApp() {
         onOpen={select}
         onArchive={(id) => void toggleArchiveWorkspace(id)}
         onPin={(id) => void togglePinWorkspace(id)}
+        onRename={renameWorkspace}
         onNew={() => newSession()}
         onNewOrchestrator={() => newSession(undefined, true)}
         onSettings={() => {
@@ -997,9 +1060,34 @@ export function WorkspaceApp() {
                 <ChevronRightIcon className="breadcrumb-chevron" />
               </>
             )}
-            <h1>{feed ? "Feed" : session ? session.title || "Untitled session" : "dolly"}</h1>
+            {headerEditing && session && !feed ? (
+              <TitleEditor
+                key={session.id}
+                className="header-title-editor"
+                draft={headerEditing.draft}
+                error={headerEditing.error}
+                label="Session title"
+                onSave={(title) => void headerRename.commit(title)}
+                onCancel={headerRename.cancel}
+              />
+            ) : (
+              <h1>{feed ? "Feed" : session ? session.title || "Untitled session" : "dolly"}</h1>
+            )}
           </div>
           <div className="header-actions">
+            {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
+            {session && !feed && !session.chief && !headerEditing && (
+              <IconButton
+                ref={headerRenameButton}
+                label="Rename session"
+                onClick={() => {
+                  renaming.current = session.id;
+                  headerRename.start(session.title);
+                }}
+              >
+                <PencilSquareIcon />
+              </IconButton>
+            )}
             {session && !feed && session.parentId && !parent?.chief && (
               <IconButton
                 label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}

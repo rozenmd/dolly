@@ -113,6 +113,18 @@ export const SessionUpdate = Schema.Struct({
   ),
 );
 
+/**
+ * The owner renaming a session (PUT /api/sessions/:id/title). Only the shape is checked here:
+ * the title rules are session-title.ts's `exactTitle`, applied by the Agent as for retitle_session.
+ */
+export const SessionRename = Schema.Struct({ title: Schema.String });
+
+/** A rename the server saved: the title as stored (redacted), and the one it replaced. */
+export const SessionRenameResult = Schema.Struct({
+  title: Schema.String,
+  previous: Schema.optional(Schema.String),
+});
+
 /** What a session update applied; `pinnedAt` is the server's pin time when pinned. */
 export const SessionUpdateResult = Schema.Struct({
   archived: Schema.optional(Schema.Boolean),

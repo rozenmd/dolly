@@ -4719,6 +4719,19 @@ export class Agent extends DurableObject<Env> {
     return result;
   }
 
+  /**
+   * The owner renaming a session from the web app: the same exact-title path as retitle_session
+   * with a title (nameSession), so it is validated, redacted and broadcast the same way, and the
+   * chief of staff keeps its configured name. Undefined when there is no such session.
+   */
+  async renameSession(id: string, title: string) {
+    const conversation = await Effect.runPromise(this.conversation(id));
+
+    if (Option.isNone(conversation)) return undefined;
+
+    return this.nameSession(conversation.value.id, title);
+  }
+
   /** The `dolly` tool's view of this instance, for one calling conversation (see self-query.ts). */
   private selfQueryDeps(caller: ConversationId) {
     return {
