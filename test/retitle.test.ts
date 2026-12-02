@@ -6,6 +6,7 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { AutomationRunDoc } from "../src/automations";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import type { RetitleToolInput } from "../src/session-title";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
@@ -493,6 +494,63 @@ it("rejects an exact title with a line break or over the length cap", async () =
     expect(titleRequests).toHaveLength(0);
     expect((await sessions()).find((session) => session.id === id)?.title).toBe("Keep this name");
   }
+});
+
+it("redacts a stored MCP header value from an exact title", async () => {
+  const secret = "plainsecret123456";
+  const { results } = retitleCall({ title: `Use ${secret} here` });
+
+  await connectClaude();
+
+  const added = await SELF.fetch("https://worker/api/connections/mcp", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "keyed",
+      url: "https://keyed.example/mcp",
+      headers: { "X-Secret-Key": secret },
+    }),
+  });
+
+  expect(added.status).toBe(200);
+
+  const id = await newSession();
+  await nameByHand(id, "Old name");
+  await runOnce(id, "Rename this session");
+  await settle();
+
+  const title = (await sessions()).find((session) => session.id === id)?.title;
+
+  expect(title).not.toContain(secret);
+  expect(title).toMatch(/^Use .+ here$/);
+  expect(results[0]).not.toContain(secret);
+});
+
+it("refuses an exact title for the chief of staff, which is titled by its name", async () => {
+  const { titleRequests, results } = retitleCall({ title: "Dolly" });
+
+  await connectClaude();
+  const id = await newSession();
+  await nameByHand(id, "Old name");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(CHIEF_KEY, {
+      session: id,
+      conversation: await conversationOf(id, state.storage),
+    } satisfies ChiefRecord);
+  });
+
+  await runOnce(id, "Rename this session to just: Dolly");
+  await settle();
+
+  expect(results[0]).toContain("The chief of staff is always titled by its name");
+  expect(titleRequests).toHaveLength(0);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const key = sessionMetadataKey(await conversationOf(id, state.storage));
+
+    expect((await state.storage.get<SessionMetadata>(key))?.title).toBe("Old name");
+  });
 });
 
 it("still regenerates the title when no title is passed", async () => {

@@ -2030,7 +2030,19 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in exact) return exact;
 
-    const secrets = await Effect.runPromise(this.credentials.secrets);
+    // The sidebar shows the chief of staff by its configured name, never by a saved title.
+    if ((await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === conversationId)
+      return {
+        error:
+          "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
+      };
+
+    // As the transcript index redacts: model credentials and stored MCP secrets.
+    const secrets = [
+      ...(await Effect.runPromise(this.credentials.secrets)),
+      ...(await this.mcp.secrets()),
+    ];
+
     const title = redact(exact.title, secrets);
 
     const previous = (
