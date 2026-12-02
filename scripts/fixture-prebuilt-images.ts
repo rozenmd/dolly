@@ -1,4 +1,4 @@
-import { containerImages, recordPrebuiltImages } from "./container-images.ts";
+import { containerImageTag, containerImages, recordPrebuiltImages } from "./container-images.ts";
 
 // For `pnpm build:prebuilt-images` (CI's dry run): records placeholder digests for the current image
 // tags, so the referenced-images build can be checked without registry access. A real deploy runs
@@ -10,7 +10,10 @@ recordPrebuiltImages(
   new Map(
     Object.values(containerImages).map((image) => [
       image,
-      `registry.cloudflare.com/${account}/${image.repository}@${digest}`,
+      {
+        tag: containerImageTag(image),
+        reference: `registry.cloudflare.com/${account}/${image.repository}@${digest}`,
+      },
     ]),
   ),
 );

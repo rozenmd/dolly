@@ -133,7 +133,8 @@ test("deploys only a digest-pinned reference recorded for the current inputs", (
   try {
     assert.throws(() => prebuiltImageReference(image, path), /push-container-images/);
 
-    recordPrebuiltImages(new Map([[image, pinned]]), path);
+    const tag = containerImageTag(image);
+    recordPrebuiltImages(new Map([[image, { tag, reference: pinned }]]), path);
     assert.equal(prebuiltImageReference(image, path), pinned);
 
     // The regression: deploy was handed a tag, and image preparation rejects anything not
@@ -144,15 +145,14 @@ test("deploys only a digest-pinned reference recorded for the current inputs", (
       `dolly-claude-code@${digest}`,
       `registry.cloudflare.com/${account}/dolly-sandbox@${digest}`,
     ]) {
-      recordPrebuiltImages(new Map([[image, reference]]), path);
+      recordPrebuiltImages(new Map([[image, { tag, reference }]]), path);
       assert.throws(() => prebuiltImageReference(image, path), /digest-pinned/, reference);
     }
 
-    // A digest recorded for other inputs is stale.
-    writeFileSync(
-      path,
-      JSON.stringify({ "dolly-claude-code": { tag: "0".repeat(24), reference: pinned } }),
-    );
+    // The file keeps the tag the digest was resolved for, not the tree hashed again when writing,
+    // so a digest resolved for other inputs (the tree changed mid-deploy) is stale, never relabelled.
+    recordPrebuiltImages(new Map([[image, { tag: "0".repeat(24), reference: pinned }]]), path);
+    assert.equal(JSON.parse(readFileSync(path, "utf8"))["dolly-claude-code"].tag, "0".repeat(24));
     assert.throws(() => prebuiltImageReference(image, path), /digest-pinned/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -228,23 +228,30 @@ test("builds only a missing image and always returns its digest-pinned reference
   const fake = await fakeRegistry(manifests);
   const host = new URL(fake.registry.origin).host;
   const builds = [];
+  let credentials = 0;
+
+  // Each call mints new credentials, as registryFromCf does.
+  const registry = () => ({ ...fake.registry, authorization: `Basic ${++credentials}` });
 
   try {
-    const pushed = await ensurePushed(image, fake.registry, (reference) => {
+    const pushed = await ensurePushed(image, registry, (reference) => {
       builds.push(reference);
       manifests.set(path, digest);
     });
 
     assert.deepEqual(builds, [`dolly-sandbox:${tag}`]);
-    assert.equal(pushed, `${host}/${account}/dolly-sandbox@${digest}`);
+    assert.deepEqual(pushed, { tag, reference: `${host}/${account}/dolly-sandbox@${digest}` });
 
-    const reused = await ensurePushed(image, fake.registry, (reference) => builds.push(reference));
+    // The lookup after a build uses credentials minted after it: a cold build can outlast them.
+    assert.deepEqual(fake.requests, [`HEAD ${path} Basic 1`, `HEAD ${path} Basic 2`]);
+
+    const reused = await ensurePushed(image, registry, (reference) => builds.push(reference));
     assert.equal(builds.length, 1);
-    assert.equal(reused, pushed);
+    assert.deepEqual(reused, pushed);
 
     manifests.clear();
     await assert.rejects(
-      ensurePushed(image, fake.registry, () => {}),
+      ensurePushed(image, registry, () => {}),
       /still missing after its push/,
     );
   } finally {

@@ -107,7 +107,7 @@ export function containerImageReference(image: ContainerImage) {
  */
 export const prebuiltImagesPath = join(repositoryRoot, ".cloudflare", "prebuilt-images.json");
 
-interface PrebuiltImage {
+export interface PrebuiltImage {
   /** The content tag the digest was resolved from, so a stale file can't be deployed. */
   readonly tag: string;
   /** `registry.cloudflare.com/<account>/<repository>@sha256:<digest>`. */
@@ -157,16 +157,12 @@ export function containerImageSource(image: ContainerImage, env = process.env) {
   return { dockerfile: image.dockerfile };
 }
 
+/** Record each image's resolved tag and digest: the tag looked up, never the tree hashed again later. */
 export function recordPrebuiltImages(
-  references: Map<ContainerImage, string>,
+  images: Map<ContainerImage, PrebuiltImage>,
   path = prebuiltImagesPath,
 ) {
-  const file = Object.fromEntries(
-    [...references].map(([image, reference]) => [
-      image.repository,
-      { tag: containerImageTag(image), reference },
-    ]),
-  );
+  const file = Object.fromEntries([...images].map(([image, built]) => [image.repository, built]));
 
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
@@ -287,37 +283,40 @@ export async function manifestDigest(registry: Registry, repository: string, tag
  */
 export async function ensurePushed(
   image: ContainerImage,
-  registry: Registry,
+  // Fresh credentials for each lookup: a cold build and push can outlast the previous ones.
+  registry: () => Registry,
   build = (reference: string) =>
     void cf(["containers", "build", image.context, "--tag", reference, "--push"], false),
-) {
+): Promise<PrebuiltImage> {
   const tag = containerImageTag(image);
   const tagged = `${image.repository}:${tag}`;
-  let digest = await manifestDigest(registry, image.repository, tag);
+  let current = registry();
+  let digest = await manifestDigest(current, image.repository, tag);
 
   if (digest === undefined) {
     console.log(`${tagged} is not in the registry; building and pushing it.`);
     build(tagged);
-    digest = await manifestDigest(registry, image.repository, tag);
+    current = registry();
+    digest = await manifestDigest(current, image.repository, tag);
 
     if (digest === undefined) throw new Error(`${tagged} is still missing after its push`);
   } else {
     console.log(`${tagged} is already in the registry; skipping its build and push.`);
   }
 
-  const host = new URL(registry.origin).host;
+  const host = new URL(current.origin).host;
 
-  return `${host}/${registry.accountId}/${image.repository}@${digest}`;
+  return { tag, reference: `${host}/${current.accountId}/${image.repository}@${digest}` };
 }
 
 /** The first step of `pnpm run deploy`. */
-export async function pushContainerImages(registry = registryFromCf()) {
-  const references = new Map<ContainerImage, string>();
+export async function pushContainerImages(registry = registryFromCf) {
+  const images = new Map<ContainerImage, PrebuiltImage>();
 
   for (const image of Object.values(containerImages))
-    references.set(image, await ensurePushed(image, registry));
+    images.set(image, await ensurePushed(image, registry));
 
-  recordPrebuiltImages(references);
+  recordPrebuiltImages(images);
 
-  for (const reference of references.values()) console.log(`Deploying ${reference}`);
+  for (const { reference } of images.values()) console.log(`Deploying ${reference}`);
 }
