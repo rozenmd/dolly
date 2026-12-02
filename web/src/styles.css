@@ -437,6 +437,10 @@ select.input {
 .chief-list {
   margin-top: 12px;
 }
+.orchestrator-toggle[aria-pressed="true"] {
+  background: var(--surface-hover);
+  color: var(--text);
+}
 .workspace-icon.chief {
   color: #d2a8ff;
 }

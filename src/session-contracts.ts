@@ -14,6 +14,8 @@ export const SavedSession = Schema.Struct({
   repository: Schema.String,
   /** The chief of staff (chief.ts): one per instance, titled by its name, never archived. */
   chief: Schema.optional(Schema.Boolean),
+  /** Started as an orchestrator (orchestrator.ts): the sidebar lists it under the chief of staff. */
+  orchestrator: Schema.optional(Schema.Boolean),
   updatedAt: Schema.Number,
   archived: Schema.optional(Schema.Boolean),
   /**

@@ -545,6 +545,8 @@ export type ApiBody = {
   documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
   /** While a run works: join it at its next step instead of queueing for the next turn. */
   steer?: boolean;
+  /** Start a new session as an orchestrator, listed under the chief of staff. */
+  orchestrator?: boolean;
   /** The sidebar's section of workspaces the chief of staff started is open (preferences). */
   chiefWorkspacesOpen?: boolean;
   /** The queued follow-ups' submission IDs, in their new order. */

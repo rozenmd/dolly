@@ -33,6 +33,9 @@ export type WorkspaceRow = {
   from?: string;
   /** The chief of staff: listed first on its own, and never archived or pinned. */
   chief?: boolean;
+  /** Started as an orchestrator: listed in the Orchestrators section while not archived. */
+  orchestrator?: boolean;
+  createdAt?: number;
   /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
 };
@@ -198,14 +201,17 @@ function SidebarRow({
         </button>
         {!row.archived && (
           <div className="workspace-actions">
-            <IconButton
-              label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
-              aria-pressed={pinned}
-              className="workspace-pin"
-              onClick={() => onPin(row.id)}
-            >
-              <PinIcon off={pinned} />
-            </IconButton>
+            {/* Orchestrators keep their place under the chief of staff, so they can't be pinned. */}
+            {!row.orchestrator && (
+              <IconButton
+                label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
+                aria-pressed={pinned}
+                className="workspace-pin"
+                onClick={() => onPin(row.id)}
+              >
+                <PinIcon off={pinned} />
+              </IconButton>
+            )}
             <IconButton
               label={`Archive workspace: ${row.title}`}
               className="workspace-archive"
@@ -285,6 +291,7 @@ export function Sidebar({
   onArchive,
   onPin,
   onNew,
+  onNewOrchestrator,
   onSettings,
   onClose,
   onFeed,
@@ -301,6 +308,7 @@ export function Sidebar({
   onArchive: (id: string) => void;
   onPin: (id: string) => void;
   onNew: () => void;
+  onNewOrchestrator: () => void;
   onSettings: () => void;
   onClose: () => void;
   onFeed: () => void;
@@ -312,7 +320,10 @@ export function Sidebar({
   const [chiefOpen, toggleChief] = useChiefSectionOpen();
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
-  const workspaces = chief ? rows.filter((row) => row !== chief) : rows;
+  // Live orchestrators get their own section, oldest first, so the roster stays put.
+  const leads = rows.filter((row) => row.orchestrator && !row.chief && !row.archived);
+
+  const workspaces = rows.filter((row) => row !== chief && !leads.includes(row));
   const lists = sessionList(workspaces, selected, now);
 
   // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
@@ -335,6 +346,13 @@ export function Sidebar({
     `${row.title} ${row.repository}`.toLowerCase().includes(query.trim().toLowerCase());
 
   const filtered = visible.filter(matches);
+
+  const orchestrators = archived
+    ? []
+    : leads
+        .filter(matches)
+        .sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt));
+
   const pinned = archived ? [] : lists.pinned.filter(matches);
   // A search looks through the section even when it is closed, without changing the preference.
   const chiefExpanded = chiefOpen || searched;
@@ -415,6 +433,22 @@ export function Sidebar({
               onSelect={onSelect}
             />
           </nav>
+        )}
+        {/* Orchestrators have a section of their own, with a way to start one; a search hides it when none match. */}
+        {connected && !archived && (orchestrators.length > 0 || !searched) && (
+          <>
+            <div className="sidebar-heading">
+              <h2>Orchestrators</h2>
+              <IconButton label="New orchestrator" onClick={onNewOrchestrator}>
+                <PlusIcon />
+              </IconButton>
+            </div>
+            {orchestrators.length > 0 && (
+              <nav className="workspace-list" aria-label="Orchestrators">
+                {orchestrators.map(item)}
+              </nav>
+            )}
+          </>
         )}
         <div className="sidebar-heading">
           <h2>Workspaces</h2>
@@ -498,9 +532,10 @@ export function Sidebar({
           )}
         <nav className="workspace-list" aria-label="Workspaces">
           {filtered.map(item)}
-          {query && filtered.length === 0 && pinned.length === 0 && fromChief.length === 0 && (
-            <p className="sidebar-empty">No matching workspaces.</p>
-          )}
+          {query &&
+            filtered.length + pinned.length + fromChief.length + orchestrators.length === 0 && (
+              <p className="sidebar-empty">No matching workspaces.</p>
+            )}
           {connected && workspaces.length === 0 && (
             <p className="sidebar-empty">No workspaces yet.</p>
           )}

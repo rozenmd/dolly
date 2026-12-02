@@ -92,6 +92,8 @@ export function WorkspaceApp() {
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
   // The workspace a new session joins; undefined starts a new workspace.
   const [joining, setJoining] = useState<string>();
+  // The new session dialog opens as "New orchestrator" from the sidebar's Orchestrators section.
+  const [newOrchestrator, setNewOrchestrator] = useState(false);
   const navigate = useNavigate();
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [anthropic, setAnthropic] = useState(false);
@@ -150,6 +152,7 @@ export function WorkspaceApp() {
         workspaceId: item.workspaceId,
         createdAt: item.createdAt,
         chief: item.chief,
+        orchestrator: item.orchestrator,
       }))
     : [];
 
@@ -754,9 +757,10 @@ export function WorkspaceApp() {
   }
 
   /** Starts a session in a new workspace, or in `workspace` when given. */
-  function newSession(workspace?: string) {
+  function newSession(workspace?: string, orchestrator = false) {
     setMobileOpen(false);
     setJoining(workspace);
+    setNewOrchestrator(orchestrator);
     setModal(chatgpt === false && !anthropic ? "chatgpt" : "new");
   }
 
@@ -954,6 +958,7 @@ export function WorkspaceApp() {
         onArchive={(id) => void toggleArchiveWorkspace(id)}
         onPin={(id) => void togglePinWorkspace(id)}
         onNew={() => newSession()}
+        onNewOrchestrator={() => newSession(undefined, true)}
         onSettings={() => {
           setMobileOpen(false);
           void navigate({ to: "/settings" });
@@ -1010,16 +1015,21 @@ export function WorkspaceApp() {
                 <InboxArrowDownIcon />
               </IconButton>
             )}
-            {session && !feed && workspaceRow && !workspaceRow.archived && !workspaceRow.chief && (
-              <IconButton
-                label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
-                aria-pressed={Boolean(workspaceRow.pinnedAt)}
-                className={workspaceRow.pinnedAt ? "pressed" : ""}
-                onClick={() => void togglePinWorkspace(workspaceRow.id)}
-              >
-                <PinIcon />
-              </IconButton>
-            )}
+            {session &&
+              !feed &&
+              workspaceRow &&
+              !workspaceRow.archived &&
+              !workspaceRow.chief &&
+              !workspaceRow.orchestrator && (
+                <IconButton
+                  label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
+                  aria-pressed={Boolean(workspaceRow.pinnedAt)}
+                  className={workspaceRow.pinnedAt ? "pressed" : ""}
+                  onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                >
+                  <PinIcon />
+                </IconButton>
+              )}
             {session && !feed && !session.chief && (
               <IconButton
                 label={session.archived ? "Restore session" : "Archive session"}
@@ -1192,6 +1202,7 @@ export function WorkspaceApp() {
       {modal === "new" && (
         <NewSessionComposer
           initial={session ? sessionBody(session, snapshot) : {}}
+          orchestrator={newOrchestrator}
           workspace={
             joining
               ? {
