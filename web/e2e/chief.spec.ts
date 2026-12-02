@@ -24,6 +24,7 @@ let extra: SavedSession[] = [];
 const shots = process.env.SCREENSHOT_DIR;
 const updates: { id: string; body: unknown }[] = [];
 const renames: unknown[] = [];
+
 // Bodies of the sessions a test creates.
 const created: unknown[] = [];
 
