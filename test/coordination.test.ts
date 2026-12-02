@@ -551,6 +551,15 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   expect((await sessionWakes(parent))[1]?.headline).toBe(
     `Session \`${slow.id}\` ("Slow job") is idle (turn finished).`,
   );
+
+  // With every child idle, registering again sets up nothing rather than replaying a result.
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(4);
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(3);
+  expect(seen[2]).toContain('"waiting_on":"nothing"');
+  expect(seen[2]).toContain(`"idle":["${fast.id}","${slow.id}"]`);
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(5);
+  expect(await sessionWakes(parent)).toHaveLength(2);
 }, 30000);
 
 it("tells the parent once when a worker's run dies without reporting back", async () => {

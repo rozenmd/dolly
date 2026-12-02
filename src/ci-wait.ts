@@ -1519,11 +1519,13 @@ export class CiWaiter {
         (session) => String(session) !== String(conversationId),
       );
 
-    // With several, watch only the ones working now: one that is already idle would wake the
-    // wait straight away, every time it is registered again.
+    // With several (or the implicit children), watch only the ones working now: one that is
+    // already idle would wake the wait straight away, every time it is registered again. Only an
+    // explicit single session_id keeps the immediate wake for an idle session.
+    const several = targets.length > 1 || !named.length;
     const busy: ConversationId[] = [];
 
-    if (targets.length > 1)
+    if (several)
       for (const target of targets) {
         const ids = await subtreeOfTarget(target);
 
@@ -1531,7 +1533,15 @@ export class CiWaiter {
           busy.push(target);
       }
 
-    const watched = busy.length ? busy : targets;
+    if (several && !busy.length)
+      return {
+        waiting_on: "nothing",
+        now: "no wait registered: none of these sessions is running, so there is nothing to wake you for",
+        idle: targets.map(String),
+        note: "Each of them has already ended its turn; read them with task_status instead of waiting.",
+      };
+
+    const watched = several ? busy : targets;
     const target = watched[0];
 
     if (!target) return { error: "No session to wait for" };
