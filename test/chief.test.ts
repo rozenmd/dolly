@@ -474,4 +474,18 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   await send(work, "Fix the bug");
   await expect.poll(() => bodies.length).toBe(2);
   expect(bodies[1]).not.toContain("You are an orchestrator");
+
+  // It starts a workspace of its own: joining another's is refused.
+  const workspaceId = (await list()).find((session) => session.id === work)?.workspaceId;
+  const before = (await list()).length;
+
+  const joined = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true, workspaceId }),
+  });
+
+  expect(joined.status).toBe(409);
+  expect(await joined.json()).toEqual({ error: "An orchestrator starts a workspace of its own" });
+  expect(await list()).toHaveLength(before);
 });

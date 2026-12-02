@@ -201,14 +201,17 @@ function SidebarRow({
         </button>
         {!row.archived && (
           <div className="workspace-actions">
-            <IconButton
-              label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
-              aria-pressed={pinned}
-              className="workspace-pin"
-              onClick={() => onPin(row.id)}
-            >
-              <PinIcon off={pinned} />
-            </IconButton>
+            {/* Orchestrators keep their place under the chief of staff, so they can't be pinned. */}
+            {!row.orchestrator && (
+              <IconButton
+                label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
+                aria-pressed={pinned}
+                className="workspace-pin"
+                onClick={() => onPin(row.id)}
+              >
+                <PinIcon off={pinned} />
+              </IconButton>
+            )}
             <IconButton
               label={`Archive workspace: ${row.title}`}
               className="workspace-archive"
@@ -518,9 +521,10 @@ export function Sidebar({
           )}
         <nav className="workspace-list" aria-label="Workspaces">
           {filtered.map(item)}
-          {query && filtered.length === 0 && pinned.length === 0 && fromChief.length === 0 && (
-            <p className="sidebar-empty">No matching workspaces.</p>
-          )}
+          {query &&
+            filtered.length + pinned.length + fromChief.length + orchestrators.length === 0 && (
+              <p className="sidebar-empty">No matching workspaces.</p>
+            )}
           {connected && workspaces.length === 0 && (
             <p className="sidebar-empty">No workspaces yet.</p>
           )}

@@ -3744,6 +3744,10 @@ export class Agent extends DurableObject<Env> {
 
         if (input.workspaceId !== undefined && !joined) return { error: "Workspace not found" };
 
+        // An orchestrator is listed by the workspace it starts; joined to another, it would hide.
+        if (input.orchestrator && input.workspaceId !== undefined)
+          return { error: "An orchestrator starts a workspace of its own" };
+
         // A session started in a workspace works on its repository unless told otherwise.
         const workspace = input.workspace ?? joined?.workspace;
         const workspaceId = input.workspaceId ?? crypto.randomUUID();

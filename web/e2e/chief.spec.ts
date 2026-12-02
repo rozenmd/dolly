@@ -308,6 +308,19 @@ test("lists orchestrators under the chief of staff with their workers, and start
 
   if (shots) await page.screenshot({ path: `${shots}/orchestrators.png` });
 
+  // It keeps its place: no pin, only archive.
+  await expect(orchestrators.getByRole("button", { name: /^Pin workspace/ })).toHaveCount(0);
+  await expect(
+    orchestrators.getByRole("button", { name: "Archive workspace: Own the public API" }),
+  ).toHaveCount(1);
+
+  // A search that only an orchestrator matches shows it, without an empty state.
+  await page.getByRole("button", { name: "Search workspaces", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search workspaces" }).fill("public API");
+  await expect(orchestrators.locator(".workspace-row")).toHaveCount(1);
+  await expect(page.getByText("No matching workspaces.")).toHaveCount(0);
+  await page.getByRole("searchbox", { name: "Search workspaces" }).press("Escape");
+
   // The new session dialog starts one.
   await page
     .getByRole("complementary", { name: "Workspace navigation" })

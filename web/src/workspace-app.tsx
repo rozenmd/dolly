@@ -1011,16 +1011,21 @@ export function WorkspaceApp() {
                 <InboxArrowDownIcon />
               </IconButton>
             )}
-            {session && !feed && workspaceRow && !workspaceRow.archived && !workspaceRow.chief && (
-              <IconButton
-                label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
-                aria-pressed={Boolean(workspaceRow.pinnedAt)}
-                className={workspaceRow.pinnedAt ? "pressed" : ""}
-                onClick={() => void togglePinWorkspace(workspaceRow.id)}
-              >
-                <PinIcon />
-              </IconButton>
-            )}
+            {session &&
+              !feed &&
+              workspaceRow &&
+              !workspaceRow.archived &&
+              !workspaceRow.chief &&
+              !workspaceRow.orchestrator && (
+                <IconButton
+                  label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
+                  aria-pressed={Boolean(workspaceRow.pinnedAt)}
+                  className={workspaceRow.pinnedAt ? "pressed" : ""}
+                  onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                >
+                  <PinIcon />
+                </IconButton>
+              )}
             {session && !feed && !session.chief && (
               <IconButton
                 label={session.archived ? "Restore session" : "Archive session"}
