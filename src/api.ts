@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import { rpc } from "./operations";
 import type { ChildRequest, ChildMessage, NewSession, SessionSettings } from "./models";
 import type { PromptDocument } from "./documents";
+import type { PromptFile } from "./files";
 import type { PromptImage } from "./images";
 import type { Env } from "./env";
 import type { LoginCallback } from "./chatgpt-login";
@@ -55,10 +56,11 @@ function makeAgentApi(env: Env) {
         images?: readonly PromptImage[],
         steer?: boolean,
         documents?: readonly PromptDocument[],
+        files?: readonly PromptFile[],
       ) =>
         rpc(
           "agent.prompt",
-          async () => await agent.prompt(id, content, requestId, images, steer, documents),
+          async () => await agent.prompt(id, content, requestId, images, steer, documents, files),
         ),
     ),
     scheduledPrompts: Effect.fn("AgentApi.scheduledPrompts")((id: string) =>

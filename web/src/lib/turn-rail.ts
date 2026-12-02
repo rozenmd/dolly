@@ -148,7 +148,7 @@ function sessionMessagePreview(message: SessionMessage) {
 }
 
 /** A prompt as the rail's one line: what it was about, or its attachments when it has no words. */
-function promptPreview(raw: string, images = 0, documents = 0) {
+function promptPreview(raw: string, images = 0, documents = 0, files = 0) {
   // The server's prompt index carries an interrupting message's delivery note; the rail shows its words.
   const text = stripInterruptNote(raw);
   // A scheduled prompt previews as what it asks, a wake-up as its outcome and a session's message as its words, not their labels.
@@ -164,7 +164,8 @@ function promptPreview(raw: string, images = 0, documents = 0) {
   return (
     line ||
     (images === 1 ? "Screenshot" : images ? `${images} screenshots` : "") ||
-    (documents === 1 ? "PDF" : documents ? `${documents} PDFs` : "")
+    (documents === 1 ? "PDF" : documents ? `${documents} PDFs` : "") ||
+    (files === 1 ? "File" : files ? `${files} files` : "")
   );
 }
 
@@ -181,7 +182,12 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
 
     const preview = delivered
       ? promptPreview(sessionMessagePreview(delivered))
-      : promptPreview(turn.prompt.text, turn.prompt.images, turn.prompt.documents?.length);
+      : promptPreview(
+          turn.prompt.text,
+          turn.prompt.images,
+          turn.prompt.documents?.length,
+          turn.prompt.files?.length,
+        );
 
     if (!preview) return [];
 
@@ -202,7 +208,7 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
 /** Rail marks for prompts the server indexed, for turns the browser hasn't loaded yet. */
 export function indexedMarks(prompts: (typeof PromptIndex.Type)["prompts"]): RailMark[] {
   return prompts.flatMap((prompt) => {
-    const preview = promptPreview(prompt.text, prompt.images, prompt.documents);
+    const preview = promptPreview(prompt.text, prompt.images, prompt.documents, prompt.files);
 
     if (!preview) return [];
 

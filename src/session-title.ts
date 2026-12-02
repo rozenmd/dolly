@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { Cursor, Harness } from "@earendil-works/pi-durable";
+import { parseFilesNote } from "./attachment-files";
 import { parseDocumentBlock } from "./document-block";
 
 /**
@@ -62,7 +63,13 @@ export function messageText(message: Message) {
           // An attached PDF names itself; its whole text would crowd out the owner's words.
           const document = parseDocumentBlock(block.text);
 
-          return [document ? `[Attached PDF: ${document.name}]` : block.text];
+          if (document) return [`[Attached PDF: ${document.name}]`];
+
+          const files = parseFilesNote(block.text);
+
+          return [
+            files ? `[Attached files: ${files.map((file) => file.name).join(", ")}]` : block.text,
+          ];
         })
         .join("\n");
 }

@@ -28,6 +28,7 @@ import {
   PromptDocument,
   base64Size,
 } from "./documents";
+import { MAX_FILES, PromptFile } from "./files";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
 import { SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
@@ -55,26 +56,30 @@ const Message = Schema.Struct({
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
-/** Text may be empty when screenshots or PDFs are attached: the attachments are the message. */
+/** Text may be empty when files are attached: the attachments are the message. */
 const PromptMessage = Schema.Struct({
   content: Schema.Trim.check(Schema.isMaxLength(32_768)),
   requestId: Message.fields.requestId,
   images: Schema.optional(Schema.Array(PromptImage).check(Schema.isMaxLength(MAX_IMAGES))),
   /** PDFs, sent to the model as the files themselves. */
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
+  /** Any other file: written into the sandbox, never sent to the model (files.ts). */
+  files: Schema.optional(Schema.Array(PromptFile).check(Schema.isMaxLength(MAX_FILES))),
   /** While a run is working: join it at its next step boundary instead of queueing for the next turn. */
   steer: Schema.optional(Schema.Boolean),
 }).check(
   Schema.makeFilter((message) =>
     message.content.length > 0 ||
     (message.images?.length ?? 0) > 0 ||
-    (message.documents?.length ?? 0) > 0
+    (message.documents?.length ?? 0) > 0 ||
+    (message.files?.length ?? 0) > 0
       ? undefined
       : "Expected content or at least one attachment",
   ),
-  // One request carries them all: within the providers' request and page limits.
+  // One request carries them all: within the providers' request and page limits, and the body
+  // limit of this route and of the RPC that hands them to the Agent.
   Schema.makeFilter((message) =>
-    [...(message.images ?? []), ...(message.documents ?? [])].reduce(
+    [...(message.images ?? []), ...(message.documents ?? []), ...(message.files ?? [])].reduce(
       (sum, item) => sum + base64Size(item.data),
       0,
     ) <= MAX_ATTACHMENT_BYTES
@@ -773,7 +778,7 @@ app.post("/api/sessions/:id/messages", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected content or attachments, a UUID requestId, at most 4 PNG, JPEG, GIF or WebP images under 5 MB each and at most 4 PDFs of 100 pages in all, with attachments totalling at most 20 MB",
+                "Expected content or attachments, a UUID requestId, at most 4 PNG, JPEG, GIF or WebP images under 5 MB each and at most 4 PDFs of 100 pages in all and at most 10 other files, with attachments totalling at most 20 MB",
             }),
         ),
       );
@@ -787,6 +792,7 @@ app.post("/api/sessions/:id/messages", (c) =>
         parsed.images,
         parsed.steer,
         parsed.documents,
+        parsed.files,
       );
 
       if (!result) return c.json({ error: "Session not found" }, 404);
