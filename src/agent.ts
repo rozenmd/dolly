@@ -529,7 +529,17 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put(key, { ...metadata, createdAt } satisfies SessionMetadata);
     },
     // Outside spawn_task: one cheap title call beside the child's first run, never delaying it.
-    titled: (id, prompt) => this.ctx.waitUntil(this.titleSpawned(id, prompt)),
+    // autoTitle waits for it, so a child that finishes first doesn't make a second call.
+    titled: (id, prompt) => {
+      const key = String(id);
+
+      const titling = this.titleSpawned(id, prompt).finally(() => {
+        if (this.spawnTitles.get(key) === titling) this.spawnTitles.delete(key);
+      });
+
+      this.spawnTitles.set(key, titling);
+      this.ctx.waitUntil(titling);
+    },
   });
   private readonly checkpointTask = workspaceCheckpoint(
     (sandboxId, turnId) => this.env.SANDBOX.getByName(sandboxId).checkpoint(turnId),
@@ -1999,6 +2009,9 @@ export class Agent extends DurableObject<Env> {
    */
   private async autoTitle(conversationId: ConversationId, readOnly: boolean) {
     try {
+      // A spawned child's title from its task may still be generating; it never rejects.
+      await this.spawnTitles.get(String(conversationId));
+
       const metadata = await this.ctx.storage.get<SessionMetadata>(
         sessionMetadataKey(conversationId),
       );
@@ -2019,6 +2032,9 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
+  /** Spawned children's titles still generating, by conversation, in memory only (titleSpawned). */
+  private readonly spawnTitles = new Map<string, Promise<void>>();
+
   /**
    * Name a session another session just spawned from its task, at once and beside its first run:
    * the sidebar shows a glanceable name instead of the prompt's boilerplate first line. Best
@@ -2037,8 +2053,9 @@ export class Agent extends DurableObject<Env> {
 
       const generated = await this.generateTitle(spawnTitlePrompt(prompt), sanitizeSpawnTitle);
 
+      // Fixed messages only: a provider error can echo a credential back.
       if ("error" in generated) {
-        console.warn("session.spawn-title", generated.error);
+        console.warn("session.spawn-title", "no usable title; the first line stays");
 
         return;
       }
@@ -2051,8 +2068,8 @@ export class Agent extends DurableObject<Env> {
           (current) => !current?.title,
         ),
       );
-    } catch (error) {
-      console.warn("session.spawn-title", error);
+    } catch {
+      console.warn("session.spawn-title", "title generation failed; the first line stays");
     }
   }
 

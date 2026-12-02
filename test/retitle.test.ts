@@ -532,3 +532,54 @@ it("keeps a spawned session's first line when every title call fails", async () 
   // The first line, as session-list.ts shows an untitled session.
   expect(listed?.title).toBe(SPAWN_PROMPT.split("\n")[0]?.slice(0, 80));
 });
+
+it("waits for a slow spawn title instead of calling the model again after a quick first run", async () => {
+  const titleRequests: ClaudeRequest[] = [];
+  let released = false;
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (!request.url.includes("/v1/messages")) return new Response("{}");
+
+    const body = await request.json<ClaudeRequest>();
+
+    if (text(body).includes("short title")) {
+      titleRequests.push(body);
+
+      // The spawn-time title answers only after the child's first run has ended.
+      while (!released) await new Promise((resolve) => setTimeout(resolve, 20));
+
+      return claude({ text: "Open chat links in new tabs" });
+    }
+
+    return claude({ text: "Done" });
+  });
+
+  await connectClaude();
+  const parent = await newSession();
+  const child = await spawnChild(parent, SPAWN_PROMPT);
+
+  await expect.poll(() => titleRequests.length, { timeout: 10_000 }).toBe(1);
+  await expect
+    .poll(
+      async () => {
+        const session = (await sessions()).find((session) => session.id === child);
+
+        return session?.status !== undefined && !session.running;
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+  await settle();
+
+  released = true;
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === child)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Open chat links in new tabs");
+  await settle();
+
+  expect(titleRequests.map(spawnTitle)).toEqual([true]);
+});
