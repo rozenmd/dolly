@@ -469,6 +469,10 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   await expect.poll(() => bodies.length).toBe(1);
   expect(bodies[0]).toContain("You are an orchestrator");
   expect(bodies[0]).not.toContain("chief of staff");
+  // Investigations go to workers, never into the orchestrator's own turn.
+  expect(bodies[0]).toContain("Coordinate, don't investigate.");
+  expect(bodies[0]).toContain("spawn an `ask` worker; don't fetch the logs yourself");
+  expect(bodies[0]).not.toContain("Do small, quick things");
 
   // Other sessions get no briefing.
   await send(work, "Fix the bug");
