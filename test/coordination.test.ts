@@ -493,6 +493,66 @@ it("wakes a session_turn wait at once for an idle session and refuses unreachabl
   expect(seen[1]).toBe('{"error":"No task/session with id `stranger`."}');
 });
 
+it("wakes a session_turn wait with no session_id when the first working child finishes", async () => {
+  const go = { fast: false, slow: false };
+  let seen: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Fast job")) {
+      await expect.poll(() => go.fast, { timeout: 8000 }).toBe(true);
+
+      return answer("Fast result");
+    }
+
+    if (request.first.includes("Slow job")) {
+      await expect.poll(() => go.slow, { timeout: 12000 }).toBe(true);
+
+      return answer("Slow result");
+    }
+
+    seen = request.outputs;
+
+    if (request.last.includes("[Session wait")) return answer("Ack");
+
+    if (!request.last.includes("WAIT_ANY")) return answer("Hi");
+
+    if (request.recent.length) return answer("Waiting");
+
+    return toolCall("wait_for", { kind: "session_turn" }, `wait_${seen.length}`);
+  });
+
+  const parent = await root();
+  const fast = await spawn(parent, "Fast job");
+  const slow = await spawn(parent, "Slow job");
+
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(1);
+  expect(seen[0]).toContain('"now":"when the first of 2 sessions finishes its turn');
+
+  // The fast child finishing wakes the parent, which hears the slow one is still at work.
+  go.fast = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(1);
+  const [first] = await sessionWakes(parent);
+  expect(first?.headline).toBe(`Session \`${fast.id}\` ("Fast job") is idle (turn finished).`);
+  expect(first?.trigger).toContain("Fast result");
+  expect(first?.trigger).toContain(`The same wait also watched: \`${slow.id}\` still working.`);
+
+  // Registered again, it skips the idle child and wakes for the slow one.
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(2);
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(2);
+  expect(seen[1]).toContain(`"waiting_on":"session ${slow.id}'s turn"`);
+  expect(seen[1]).toContain(`"idle":["${fast.id}"]`);
+
+  go.slow = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(2);
+  expect((await sessionWakes(parent))[1]?.headline).toBe(
+    `Session \`${slow.id}\` ("Slow job") is idle (turn finished).`,
+  );
+}, 30000);
+
 it("tells the parent once when a worker's run dies without reporting back", async () => {
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);

@@ -9,9 +9,9 @@ import {
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { ciWaitMessage, sessionWaitMessage, type CiWaitOutcome } from "./ci-wait-message";
-import { pendingDelivery, subtreeOf, workingIn } from "./coordination";
+import { childrenOf, pendingDelivery, subtreeOf, workingIn } from "./coordination";
 import { lastReply, tail } from "./child-report";
 import { AUTOMATIC_REVIEW_MARKER, isAutomaticReview } from "./github-review";
 import type { PullReviewContext } from "./review-prompt";
@@ -149,8 +149,13 @@ type PollState = {
 
 type WaitResult = { outcome: CiWaitOutcome };
 
-/** Another session whose turn end a session_turn wait watches. */
-type SessionTarget = { kind: "session_turn"; sessionId: ConversationId };
+/**
+ * The sessions whose turn end a session_turn wait watches: `sessionId`, plus `others` when it
+ * watches several and wakes on whichever ends first.
+ */
+type SessionTarget = { kind: "session_turn"; sessionId: ConversationId; others?: ConversationId[] };
+
+const watchedIds = (target: SessionTarget) => [target.sessionId, ...(target.others ?? [])];
 
 type SessionWaitInput = {
   target: SessionTarget;
@@ -252,7 +257,10 @@ const iso = (at: number) => new Date(at).toISOString();
 const short = (sha: string) => sha.slice(0, 7);
 
 export function describeTarget(target: CiTarget | SessionTarget) {
-  if (target.kind === "session_turn") return `session ${target.sessionId}'s turn`;
+  if (target.kind === "session_turn")
+    return target.others?.length
+      ? `the first turn to end among sessions ${watchedIds(target).join(", ")}`
+      : `session ${target.sessionId}'s turn`;
 
   if (target.kind === "pr_checks") return `${target.repository}#${target.number} checks`;
 
@@ -1233,6 +1241,8 @@ async function sessionTurnWake(
   target: ConversationId,
   watched: "idle" | "missing" | "timed_out",
   context: Context,
+  /** The other sessions the same wait watched, and the session that waited. */
+  also?: { others: ConversationId[]; waiter: ConversationId },
 ) {
   const conversation = await harness.conversation(target, context);
 
@@ -1296,6 +1306,26 @@ async function sessionTurnWake(
 
   lines.push(`Use task_status with id \`${target}\` for more of the transcript.`);
 
+  // Several sessions were watched: say where each of the rest stands, so one whose turn ended at
+  // the same moment isn't missed when the wait is registered again.
+  if (also?.others.length) {
+    const states = await Promise.all(
+      also.others.map(async (id) => {
+        const ids = (await subtreeOf(harness, id, context)).filter(
+          (session) => String(session) !== String(also.waiter),
+        );
+
+        const working = await harness.commit((tx) => workingIn(tx, ids), context);
+
+        return `\`${id}\` ${working === undefined ? "idle: its turn ended too, read it with task_status" : "still working"}`;
+      }),
+    );
+
+    lines.push(
+      `The same wait also watched: ${states.join("; ")}. To wait for the next one, call wait_for kind session_turn again (with no session_id it watches your working children).`,
+    );
+  }
+
   return { outcome: TURN_OUTCOME[outcome].wake, headline, detail: lines.join("\n\n") };
 }
 
@@ -1309,16 +1339,37 @@ function sessionTurnTask(getHarness: () => Harness, sessions: () => SessionWatch
         const harness = getHarness();
         const target = task.input.target.sessionId;
 
-        const watched = await awaitTurnEnd(
-          harness,
-          target,
-          runtime.conversationId,
-          task.input.deadlineAt,
-          runtime.now(),
-          context,
-        );
+        const ids = watchedIds(task.input.target);
 
-        const wake = await sessionTurnWake(harness, sessions(), target, watched, context);
+        // Whichever watched session's turn ends first wakes the wait; a timeout is reported on the
+        // first one only when none of them ended.
+        const watch = (id: ConversationId) =>
+          awaitTurnEnd(
+            harness,
+            id,
+            runtime.conversationId,
+            task.input.deadlineAt,
+            runtime.now(),
+            context,
+          ).then((watched) => ({ id, watched }));
+
+        const first = await new Promise<Awaited<ReturnType<typeof watch>>>((resolve, reject) => {
+          let timedOut = 0;
+
+          for (const id of ids)
+            watch(id).then((result) => {
+              if (result.watched !== "timed_out") resolve(result);
+              else if (++timedOut === ids.length) resolve({ id: target, watched: "timed_out" });
+            }, reject);
+        });
+
+        const others = ids.filter((id) => String(id) !== String(first.id));
+
+        const wake = await sessionTurnWake(harness, sessions(), first.id, first.watched, context, {
+          others,
+          waiter: runtime.conversationId,
+        });
+
         const conversation = await runtime.conversation(runtime.conversationId, context);
 
         if (!conversation) throw new Error("Session wait conversation missing");
@@ -1361,6 +1412,7 @@ type WaitForInput = {
   kind: "pr_checks" | "workflow_run" | "session_turn";
   repository?: string;
   session_id?: string;
+  session_ids?: string[];
   number?: number;
   run_id?: number;
   workflow?: string;
@@ -1426,18 +1478,35 @@ export class CiWaiter {
     context: Context,
   ) {
     const sessions = this.sessions?.();
-    const id = input.session_id?.trim() ?? "";
 
     if (!sessions) return { error: "session_turn waits are not available here" };
 
-    if (!id) return { error: "session_turn needs session_id, the session to watch" };
-    const reached = await sessions.reach(conversationId, id, context);
+    const named = [input.session_id ?? "", ...(input.session_ids ?? [])].flatMap(
+      (id) => id.trim() || [],
+    );
 
-    if ("error" in reached) return { error: reached.error };
-    const target = reached.target;
+    // No session named: watch this session's own children, the orchestrator's usual wait.
+    const children = named.length ? [] : await childrenOf(this.harness, conversationId, context);
 
-    if (String(target) === String(conversationId))
-      return { error: "A session can't wait for its own turn to end" };
+    if (!named.length && !children.length)
+      return {
+        error:
+          "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
+      };
+
+    const targets: ConversationId[] = [...children];
+
+    for (const id of named) {
+      const reached = await sessions.reach(conversationId, id, context);
+
+      if ("error" in reached) return { error: reached.error };
+
+      if (String(reached.target) === String(conversationId))
+        return { error: "A session can't wait for its own turn to end" };
+
+      if (!targets.some((target) => String(target) === String(reached.target)))
+        targets.push(reached.target);
+    }
 
     const now = this.now();
     const minutes = input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES;
@@ -1445,9 +1514,36 @@ export class CiWaiter {
 
     if (!conversation) return { error: "Session not found" };
 
-    const subtree = (await subtreeOf(this.harness, target, context)).filter(
-      (session) => String(session) !== String(conversationId),
-    );
+    const subtreeOfTarget = async (target: ConversationId) =>
+      (await subtreeOf(this.harness, target, context)).filter(
+        (session) => String(session) !== String(conversationId),
+      );
+
+    // With several, watch only the ones working now: one that is already idle would wake the
+    // wait straight away, every time it is registered again.
+    const busy: ConversationId[] = [];
+
+    if (targets.length > 1)
+      for (const target of targets) {
+        const ids = await subtreeOfTarget(target);
+
+        if ((await this.harness.commit((tx) => workingIn(tx, ids), context)) !== undefined)
+          busy.push(target);
+      }
+
+    const watched = busy.length ? busy : targets;
+    const target = watched[0];
+
+    if (!target) return { error: "No session to wait for" };
+    const others = watched.slice(1);
+
+    const sessionTarget: SessionTarget = {
+      kind: "session_turn",
+      sessionId: target,
+      ...(others.length && { others }),
+    };
+
+    const subtree = (await Promise.all(watched.map(subtreeOfTarget))).flat();
 
     const registered = await conversation.commit(async (tx) => {
       // Task reads come before the commit's first table write.
@@ -1456,7 +1552,7 @@ export class CiWaiter {
       const previous = waits.current?.taskId;
 
       const input_: SessionWaitInput = {
-        target: { kind: "session_turn", sessionId: target },
+        target: sessionTarget,
         prompt:
           input.prompt?.trim() ||
           "Read what the session reported and decide the next step: follow up with send_to_session, start other work, or tell the owner what changed, linking the session rather than pasting its transcript.",
@@ -1481,10 +1577,15 @@ export class CiWaiter {
 
     return {
       id: String(registered.taskId),
-      waiting_on: describeTarget({ kind: "session_turn", sessionId: target }),
+      waiting_on: describeTarget(sessionTarget),
       now: registered.working
-        ? `when session ${target} finishes its turn (timeout ${iso(now + minutes * MINUTE)})`
-        : `right away: session ${target} is not running`,
+        ? `when ${others.length ? `the first of ${watched.length} sessions` : `session ${target}`} finishes its turn (timeout ${iso(now + minutes * MINUTE)})`
+        : `right away: ${watched.length > 1 ? "none of them is" : `session ${target} is not`} running`,
+      ...(targets.length > watched.length && {
+        idle: targets.flatMap((id) =>
+          watched.some((other) => String(other) === String(id)) ? [] : [String(id)],
+        ),
+      }),
       timeout: iso(now + minutes * MINUTE),
       replaced: registered.previous !== undefined,
       note: "Now write the human a concise status message and end this turn. If this turn only re-armed a wait after a wake that changed nothing, one short line is enough. Do not poll or sleep; this session will be triggered automatically. One wait per session; calling wait_for again replaces it.",
@@ -1713,11 +1814,18 @@ export class CiWaiter {
     return [
       defineTool({
         name: "wait_for",
-        description: `End this turn cleanly and wake this same session later without sleeping in a tool call: register the wait, write the owner a normal status message and end your turn. A session_turn wait wakes when ANOTHER session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message, so use it after spawn_task or send_to_session instead of guessing a delay (session_id: a task you spawned, your parent, or in sessions started from the web app any session). An already idle target wakes you right away. For CI, use it instead of sleep or polling after pushing: kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref (branch, tag or commit sha), so it can be registered right after a push or tag before the run exists. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait, so just end your turn. CI waits only in sessions started from the web app.`,
+        description: `End this turn cleanly and wake this same session later without sleeping in a tool call: register the wait, write the owner a normal status message and end your turn. A session_turn wait wakes when ANOTHER session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message, so use it after spawn_task or send_to_session instead of guessing a delay (session_id: a task you spawned, your parent, or in sessions started from the web app any session). To watch several, pass session_ids, or no session_id at all to watch every child you spawned: it wakes when the first working one ends its turn, says where the others stand, and skips ones already idle (listed as idle in the result); register it again for the next. An already idle target wakes you right away. For CI, use it instead of sleep or polling after pushing: kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref (branch, tag or commit sha), so it can be registered right after a push or tag before the run exists. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait, so just end your turn. CI waits only in sessions started from the web app.`,
         parameters: obj({
           kind: oneOf(["pr_checks", "workflow_run", "session_turn"]),
           repository: opt(str({ description: "owner/name, for pr_checks and workflow_run" })),
           session_id: opt(str({ description: "The session to watch, for session_turn" })),
+          session_ids: opt(
+            arr(str(), {
+              maxItems: 32,
+              description:
+                "Several sessions to watch, for session_turn: wakes when the first one ends its turn. Omit both this and session_id to watch your own children.",
+            }),
+          ),
           number: opt(int({ minimum: 1, description: "Pull request number, for pr_checks" })),
           run_id: opt(int({ minimum: 1, description: "Actions run id, for workflow_run" })),
           workflow: opt(str({ description: "Workflow file name or id, for workflow_run" })),
