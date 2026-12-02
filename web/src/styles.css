@@ -363,6 +363,41 @@ select.input {
   text-align: left;
   width: 100%;
 }
+/* Spawned sessions under their workspace's row, like an orchestrator's workers. */
+.workspace-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 4px 17px;
+  padding: 0 0 0 8px;
+  list-style: none;
+  border-left: 1px solid var(--line);
+}
+.workspace-child {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--muted);
+}
+.workspace-child .status-dot {
+  margin: 0 4px;
+}
+.workspace-child:hover {
+  background: var(--surface);
+}
+.workspace-child.active {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.workspace-child:has(.working) .workspace-time {
+  color: var(--amber);
+}
 .workspace-item:hover .workspace-row {
   background: var(--surface);
 }

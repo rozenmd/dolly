@@ -76,4 +76,24 @@ describe("workspaces", () => {
         .sort(),
     ).toEqual(["chief", "delegated", "legacy", "work"]);
   });
+
+  it("lists a workspace's spawned sessions under its row, each after its parent", () => {
+    const tree = [
+      session("orch", { workspaceId: "w", createdAt: 1 }),
+      session("b", { parentId: "orch", workspaceId: "w", createdAt: 3, running: true }),
+      session("a", { parentId: "orch", workspaceId: "w", createdAt: 2 }),
+      session("a1", { parentId: "a", workspaceId: "w", createdAt: 4 }),
+      session("gone", { parentId: "orch", workspaceId: "w", createdAt: 5, archived: true }),
+      session("kept", { parentId: "orch", workspaceId: "w", createdAt: 6, kept: true }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    // Archived ones are left out, and a kept one is a tab instead.
+    expect(row?.children.map((child) => [child.id, child.depth, child.running])).toEqual([
+      ["a", 0, false],
+      ["a1", 1, false],
+      ["b", 0, true],
+    ]);
+  });
 });

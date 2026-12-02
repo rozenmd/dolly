@@ -233,9 +233,13 @@ test("lists each session the chief spawns as a workspace of its repository, mark
   await expect(delegated.getByRole("img", { name: "Started by Dolly" })).toBeVisible();
   await expect(delegated.getByLabel("Agent working")).toBeVisible();
 
-  // Other sessions' children, and the delegated session's own, stay with their parent.
-  await expect(workspaces).not.toContainText("Child of recent work");
-  await expect(fromChief).not.toContainText("Read the CI logs");
+  // Other sessions' children, and the delegated session's own, are listed under their parent's row.
+  await expect(
+    workspaces.locator(".workspace-child").filter({ hasText: "Child of recent work" }),
+  ).toHaveCount(1);
+  await expect(
+    fromChief.locator(".workspace-child").filter({ hasText: "Read the CI logs" }),
+  ).toHaveCount(1);
   await expect(fromChief.locator(".workspace-from")).toHaveCount(1);
 
   // It opens as its own workspace, with a breadcrumb back to the chief and no keep-as-tab toggle.

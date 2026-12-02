@@ -15,6 +15,7 @@ import { sessionList } from "../lib/session-list";
 import { useChiefSectionOpen } from "../lib/chief-section";
 import { IconButton, Input, RepoBadge } from "./ui";
 import type { SavedSession } from "../lib/api";
+import type { WorkspaceChild } from "../lib/workspaces";
 
 export type WorkspaceRow = {
   id: string;
@@ -32,6 +33,8 @@ export type WorkspaceRow = {
   from?: string;
   /** The chief of staff: listed first on its own, and never archived or pinned. */
   chief?: boolean;
+  /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
+  children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
 };
 
 const PULL_LABELS = {
@@ -100,76 +103,129 @@ export function PinIcon({ off = false, ...props }: SVGProps<SVGSVGElement> & { o
   );
 }
 
+/** A spawned session under its workspace's row: indented by depth, opened on its own. */
+function ChildRow({
+  child,
+  active,
+  now,
+  onOpen,
+}: {
+  child: WorkspaceChild<SavedSession["pullRequest"]>;
+  active: boolean;
+  now: number;
+  onOpen: (id: string) => void;
+}) {
+  return (
+    <li style={{ paddingLeft: `${child.depth * 12}px` }}>
+      <button
+        type="button"
+        className={`workspace-child ${active ? "active" : ""}`}
+        aria-current={active ? "page" : undefined}
+        onClick={() => onOpen(child.id)}
+      >
+        {child.running || child.pullRequest ? (
+          <RowStatus row={{ ...child, repository: "" }} />
+        ) : (
+          <span className="status-dot" aria-label="Idle" />
+        )}
+        <span className="workspace-title">{child.title}</span>
+        <span className="workspace-time">{ago(child.updatedAt, now)}</span>
+      </button>
+    </li>
+  );
+}
+
 function SidebarRow({
   row,
   active,
+  session,
   now,
   onSelect,
+  onOpen,
   onArchive,
   onPin,
 }: {
   row: WorkspaceRow;
   active: boolean;
+  /** The open session, to light a child row. */
+  session: string;
   now: number;
   onSelect: (id: string) => void;
+  onOpen: (id: string) => void;
   onArchive: (id: string) => void;
   onPin: (id: string) => void;
 }) {
   const pinned = Boolean(row.pinnedAt);
+  const children = row.archived ? [] : (row.children ?? []);
 
   return (
-    <div className="workspace-item">
-      <button
-        type="button"
-        className={`workspace-row ${active ? "active" : ""}`}
-        aria-current={active ? "page" : undefined}
-        onClick={() => onSelect(row.id)}
-      >
-        <RowStatus row={row} />
-        <RepoBadge repository={row.repository} />
-        <span className="workspace-title">{row.title}</span>
-        {row.automationRun && (
-          <span
-            className="workspace-automation"
-            role="img"
-            aria-label={`Started by automation ${row.automationRun}`}
-            title={`Started by automation ${row.automationRun}`}
-          >
-            <BoltIcon />
-          </span>
+    <>
+      <div className="workspace-item">
+        <button
+          type="button"
+          className={`workspace-row ${active ? "active" : ""}`}
+          aria-current={active ? "page" : undefined}
+          onClick={() => onSelect(row.id)}
+        >
+          <RowStatus row={row} />
+          <RepoBadge repository={row.repository} />
+          <span className="workspace-title">{row.title}</span>
+          {row.automationRun && (
+            <span
+              className="workspace-automation"
+              role="img"
+              aria-label={`Started by automation ${row.automationRun}`}
+              title={`Started by automation ${row.automationRun}`}
+            >
+              <BoltIcon />
+            </span>
+          )}
+          {row.from && (
+            <span
+              className="workspace-automation workspace-from"
+              role="img"
+              aria-label={`Started by ${row.from}`}
+              title={`Started by ${row.from}`}
+            >
+              <SparklesIcon />
+            </span>
+          )}
+          <span className="workspace-time">{ago(row.updatedAt, now)}</span>
+        </button>
+        {!row.archived && (
+          <div className="workspace-actions">
+            <IconButton
+              label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
+              aria-pressed={pinned}
+              className="workspace-pin"
+              onClick={() => onPin(row.id)}
+            >
+              <PinIcon off={pinned} />
+            </IconButton>
+            <IconButton
+              label={`Archive workspace: ${row.title}`}
+              className="workspace-archive"
+              onClick={() => onArchive(row.id)}
+            >
+              <ArchiveBoxIcon />
+            </IconButton>
+          </div>
         )}
-        {row.from && (
-          <span
-            className="workspace-automation workspace-from"
-            role="img"
-            aria-label={`Started by ${row.from}`}
-            title={`Started by ${row.from}`}
-          >
-            <SparklesIcon />
-          </span>
-        )}
-        <span className="workspace-time">{ago(row.updatedAt, now)}</span>
-      </button>
-      {!row.archived && (
-        <div className="workspace-actions">
-          <IconButton
-            label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
-            aria-pressed={pinned}
-            className="workspace-pin"
-            onClick={() => onPin(row.id)}
-          >
-            <PinIcon off={pinned} />
-          </IconButton>
-          <IconButton
-            label={`Archive workspace: ${row.title}`}
-            className="workspace-archive"
-            onClick={() => onArchive(row.id)}
-          >
-            <ArchiveBoxIcon />
-          </IconButton>
-        </div>
+      </div>
+      {children.length > 0 && (
+        <ul className="workspace-children" aria-label={`Spawned from ${row.title}`}>
+          {children.map((child) => (
+            <ChildRow
+              key={child.id}
+              child={child}
+              active={session === child.id}
+              now={now}
+              onOpen={onOpen}
+            />
+          ))}
+        </ul>
       )}
-    </div>
+    </>
   );
 }
 
@@ -208,10 +264,12 @@ function ChiefRow({
 export function Sidebar({
   rows,
   selected,
+  session,
   connected,
   open,
   feed,
   onSelect,
+  onOpen,
   onArchive,
   onPin,
   onNew,
@@ -221,10 +279,13 @@ export function Sidebar({
 }: {
   rows: readonly WorkspaceRow[];
   selected: string;
+  /** The open session, which may be a spawned one listed under its workspace. */
+  session: string;
   connected: boolean;
   open: boolean;
   feed: boolean;
   onSelect: (id: string) => void;
+  onOpen: (id: string) => void;
   onArchive: (id: string) => void;
   onPin: (id: string) => void;
   onNew: () => void;
@@ -277,9 +338,11 @@ export function Sidebar({
     <SidebarRow
       key={row.id}
       row={row}
-      active={selected === row.id && !feed}
+      active={selected === row.id && !feed && !row.children?.some((child) => child.id === session)}
+      session={feed ? "" : session}
       now={now}
       onSelect={onSelect}
+      onOpen={onOpen}
       onArchive={onArchive}
       onPin={onPin}
     />
