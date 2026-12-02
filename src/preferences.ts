@@ -9,15 +9,17 @@ import * as Schema from "effect/Schema";
 export const PREFERENCES_KEY = "settings:preferences";
 
 /**
- * What sending does while a run works: "steer" folds the message into the running turn at its
- * next step boundary, "queue" holds it until the run finishes. The other is on ⌘/Ctrl+Enter.
+ * Retired: what sending did while a run worked ("queue" held the message until the run finished).
+ * The owner's message now always steers a working run (never queues), whatever is saved here; the
+ * value is still read and written so a saved "queue" and older web apps that write it stay
+ * harmless.
  */
 export const BusySend = Schema.Literals(["steer", "queue"]);
 
 export const Preferences = Schema.Struct({
   /** Whether the sidebar's section of workspaces the chief of staff started is expanded. */
   chiefWorkspacesOpen: Schema.Boolean,
-  /** What Enter does with a new message while the agent is working. */
+  /** Retired (see BusySend): no longer changes what sending does. */
   busySend: BusySend,
 });
 

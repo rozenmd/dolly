@@ -322,6 +322,10 @@ const STREAM_TAG = "stream";
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
+/** Why a shell command an owner's message moved to the background returned early. */
+const SHELL_STEER_NOTE =
+  "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
+
 /** Stored on each session stream socket so a woken instance can resume its watch. */
 const StreamAttachment = Schema.Struct({ session: Schema.String });
 
@@ -430,6 +434,11 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly steerInterrupts = new SteerInterrupts();
+  /**
+   * Foreground shell commands running now, by conversation, each with how to move it to the
+   * background (Sandbox.detach). In memory only: a restart has already cut them off.
+   */
+  private readonly runningShells = new Map<string, Map<string, () => Promise<void>>>();
   /**
    * Running turns whose checkouts are kept from idling out (Sandbox.keepAlive), by conversation:
    * every live checkout is touched each minute while the turn works, including while one of its
@@ -664,21 +673,44 @@ export class Agent extends DurableObject<Env> {
 
             const env = await this.agentGitEnv();
 
+            const conversationKey = String(api.conversationId);
+            let detached = false;
+
             const result = await runCancellable(
               sandbox,
               context.abortSignal,
-              async (executionId) =>
-                await sandbox.shell(command, env, {
-                  timeout: timeout ?? SHELL_BACKGROUND_AFTER_SECONDS,
-                  background,
-                  executionId,
-                  onOutput: (text: string) => {
-                    // Output after the call has settled has nowhere to go.
-                    try {
-                      api.output(text);
-                    } catch {}
-                  },
-                }),
+              async (executionId) => {
+                // An owner's message moves it to the background (detachShells).
+                const running = this.runningShells.get(conversationKey) ?? new Map();
+
+                running.set(executionId, async () => {
+                  // Set first: the command's background result can arrive before this answer.
+                  detached = true;
+
+                  // Not moved (the background is full): a later timeout's move isn't this one.
+                  if (!(await sandbox.detach(executionId))) detached = false;
+                });
+                this.runningShells.set(conversationKey, running);
+
+                try {
+                  return await sandbox.shell(command, env, {
+                    timeout: timeout ?? SHELL_BACKGROUND_AFTER_SECONDS,
+                    background,
+                    executionId,
+                    onOutput: (text: string) => {
+                      // Output after the call has settled has nowhere to go.
+                      try {
+                        api.output(text);
+                      } catch {}
+                    },
+                  });
+                } finally {
+                  running.delete(executionId);
+
+                  if (running.size === 0 && this.runningShells.get(conversationKey) === running)
+                    this.runningShells.delete(conversationKey);
+                }
+              },
             );
 
             if ("background" in result)
@@ -693,7 +725,9 @@ export class Agent extends DurableObject<Env> {
               "background" in result
                 ? {
                     ...result,
-                    note: SHELL_BACKGROUND_INSTRUCTION,
+                    note: detached
+                      ? `${SHELL_STEER_NOTE} ${SHELL_BACKGROUND_INSTRUCTION}`
+                      : SHELL_BACKGROUND_INSTRUCTION,
                     workspaceSetup: workspace?.setup,
                   }
                 : { ...result, workspaceSetup: workspace?.setup };
@@ -2214,6 +2248,17 @@ export class Agent extends DurableObject<Env> {
    * labels the calls it cuts off itself.
    */
   private readonly stops = new Map<string, { at: number; calls: Set<string> }>();
+
+  /**
+   * Move `conversationId`'s running foreground shell commands to the background, so an owner's
+   * message waiting for the next step boundary doesn't wait for them. They keep running, and the
+   * session is told when each finishes (followShellJob).
+   */
+  private async detachShells(conversationId: ConversationId) {
+    const running = this.runningShells.get(String(conversationId));
+
+    if (running) await Promise.all([...running.values()].map((detach) => detach()));
+  }
 
   /** Record the tool calls running in `conversationId` before its run is stopped. Never throws. */
   private async noteStop(conversationId: ConversationId) {
@@ -4996,15 +5041,15 @@ export class Agent extends DurableObject<Env> {
   });
 
   /**
-   * Send the owner's message. While a run is working it queues for the next turn, or with `steer`
-   * joins the running turn at its next step boundary (at once while the model is only thinking).
+   * Send the owner's message. It never queues: while a run is working it joins that turn at its
+   * next step boundary (at once while the model is only thinking), and the turn's running shell
+   * commands move to the background so that boundary comes now rather than when they finish.
    */
   prompt(
     id: string,
     content: string,
     requestId: string,
     images: readonly PromptImage[] = [],
-    steer = false,
     documents: readonly PromptDocument[] = [],
   ) {
     return Effect.runPromise(
@@ -5057,7 +5102,7 @@ export class Agent extends DurableObject<Env> {
                     ]
                   : content,
               requestId,
-              whenBusy: steer ? "steer" : "followUp",
+              whenBusy: "steer",
             });
 
             // Every queued message stays the owner's until its run: a follow-up queued behind a
@@ -5069,12 +5114,29 @@ export class Agent extends DurableObject<Env> {
 
             const inbox = await tx.doc(InboxDoc, target.id);
 
-            return { id, interrupts: steer && steerInterrupts(inbox) };
+            // Ahead of queued follow-ups: a boundary that ends the turn would otherwise place one
+            // first. Steers (earlier messages among them) and writes keep their order.
+            const index = inbox.items.findIndex((item) => item.id === id);
+            const first = inbox.items.findIndex((item) => item.mode === "followUp");
+
+            if (index > first && first >= 0) {
+              const [item] = inbox.items.splice(index, 1);
+
+              if (item) inbox.items.splice(first, 0, copyInboxItem(item));
+            }
+
+            // Placed ahead of the follow-ups, it may cut a thinking response short even with
+            // follow-ups queued: the boundary that ends the turn places it first.
+            return { id, interrupts: steerQueued(inbox) };
           }, BACKGROUND_CONTEXT),
         );
 
         // A response still only thinking is cut short so the steer is answered now.
         if (submission.interrupts) this.steerInterrupts.interrupt(String(target.id));
+
+        // A long command would hold the boundary: it keeps running, in the background. Not
+        // awaited: the message is already in; a failed detach only means the boundary waits.
+        this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));

@@ -221,6 +221,20 @@ export type RunOptions = {
   readonly onOutput?: (text: string) => void | Promise<void>;
 };
 
+/** A foreground shell command that `Sandbox.detach` can move to the background. */
+type Detachable = { readonly detach: AbortController };
+
+/** Resolves with no result once `signal` aborts; never otherwise. */
+function whenDetached(signal: AbortSignal) {
+  return Effect.promise(
+    () =>
+      new Promise<Option.Option<never>>((resolve) => {
+        if (signal.aborted) resolve(Option.none());
+        else signal.addEventListener("abort", () => resolve(Option.none()), { once: true });
+      }),
+  );
+}
+
 /** Options of {@link Sandbox.shell}. */
 export type ShellOptions = RunOptions & {
   /** Start in the background and return at once. */
@@ -492,6 +506,8 @@ export class Sandbox extends DurableObject<Env> {
   private readonly executions = new Map<string, AbortController>();
   /** Cancelled execution IDs whose run had not arrived yet, with when they were cancelled. */
   private readonly earlyCancels = new Map<string, number>();
+  /** In-progress foreground shell commands by execution ID, for `detach`. */
+  private readonly detachable = new Map<string, Detachable>();
   private dependencySetup: Promise<void> | undefined;
   private dependencyAbort: AbortController | undefined;
   private readonly loopback: SandboxState["exports"];
@@ -1467,11 +1483,43 @@ export class Sandbox extends DurableObject<Env> {
     options: ShellOptions = {},
   ): Promise<ShellOutcome | RunCancelled> {
     const timeout = commandTimeout(options.timeout ?? 60);
+    const { executionId } = options;
+    const detachable: Detachable = { detach: new AbortController() };
+
+    if (executionId && !options.background) this.detachable.set(executionId, detachable);
 
     return this.cancellableCommand<ShellOutcome>(options, (cwd, streamed) =>
       options.background
         ? this.backgroundJob(command, cwd, env)
-        : this.foregroundJob(command, cwd, timeout, env, streamed),
+        : this.foregroundJob(command, cwd, timeout, env, streamed, detachable),
+    ).finally(() => {
+      if (executionId && this.detachable.get(executionId) === detachable)
+        this.detachable.delete(executionId);
+    });
+  }
+
+  /**
+   * Move a foreground {@link shell} command started with this `executionId` to the background
+   * now, as if it had reached its timeout: it keeps running and the call returns its job. One
+   * still starting moves as soon as it starts. Nothing moves while {@link SHELL_JOB_LIMIT}
+   * commands already run in the background: the command keeps running in the foreground. Returns
+   * whether it will move.
+   */
+  detach(executionId: string): Promise<boolean> {
+    const command = this.detachable.get(executionId);
+
+    if (!command) return Promise.resolve(false);
+
+    return Effect.runPromise(
+      this.runningJobs().pipe(
+        Effect.map((jobs) => {
+          if (jobs >= SHELL_JOB_LIMIT) return false;
+          command.detach.abort();
+
+          return true;
+        }),
+        Effect.orElseSucceed(() => false),
+      ),
     );
   }
 
@@ -1638,6 +1686,7 @@ export class Sandbox extends DurableObject<Env> {
     timeout: number,
     env: Readonly<Record<string, string>>,
     streamed: StreamedOutput,
+    detachable?: Detachable,
   ) {
     const container = yield* this.container();
     yield* this.installJobSupervisor(container);
@@ -1650,7 +1699,7 @@ export class Sandbox extends DurableObject<Env> {
       this.spawnJob(container, id, command, cwd, env, false),
       (process) =>
         Effect.gen({ self: this }, function* () {
-          const finished = yield* Effect.raceFirst(
+          const running = Effect.raceFirst(
             Effect.all(
               {
                 stdout: drainStream(process.stdout, streamed.stdout, streamed.relay).pipe(
@@ -1673,6 +1722,11 @@ export class Sandbox extends DurableObject<Env> {
             this.heartbeat(container),
           ).pipe(Effect.timeoutOption(`${timeout} seconds`));
 
+          // A detach (the owner's message interrupted the turn) moves it on now, as a timeout would.
+          const finished = yield* detachable
+            ? running.pipe(Effect.raceFirst(whenDetached(detachable.detach.signal)))
+            : running;
+
           if (Option.isSome(finished)) return finished.value;
 
           const sofar = { stdout: streamed.stdout.text(), stderr: streamed.stderr.text() };
@@ -1692,7 +1746,13 @@ export class Sandbox extends DurableObject<Env> {
           const started: ShellJobStarted = {
             ...sofar,
             exitCode: null,
-            background: { id, movedAfterSeconds: timeout, outputFiles: shellJobFiles(id) },
+            background: {
+              id,
+              movedAfterSeconds: detachable?.detach.signal.aborted
+                ? Math.round((Date.now() - startedAt) / 1000)
+                : timeout,
+              outputFiles: shellJobFiles(id),
+            },
           };
 
           return started;

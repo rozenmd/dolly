@@ -13,6 +13,7 @@ import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
+import { queueInput } from "./queue-input";
 import { mockFetch } from "./titles";
 import { ConversationWorkspace, READ_ONLY_TOOLS } from "../src/workspace";
 import { AutomationIngress } from "../src/automation-ingress";
@@ -971,7 +972,8 @@ it("follows the active run: an owner steer can't vouch for a handoff's run, and 
   });
 
   await expect.poll(() => prompts.length, { timeout: 10_000 }).toBe(1);
-  const steer = await send("Keep going, just don't push");
+  // Queued, then promoted, as an older web app did: the owner's sends no longer queue.
+  const steer = await queueInput(session.id, "Keep going, just don't push", "followUp", true);
   expect((await api(`/sessions/${session.id}/queue/${steer}/steer`, "POST")).status).toBe(202);
   release();
 
@@ -983,7 +985,7 @@ it("follows the active run: an owner steer can't vouch for a handoff's run, and 
   gate = held();
   await send("Add a weekly changelog automation");
   await expect.poll(() => prompts.length, { timeout: 10_000 }).toBe(4);
-  await send("Also check the tests");
+  await queueInput(session.id, "Also check the tests", "followUp", true);
   release();
 
   await expect.poll(() => prompts.length, { timeout: 10_000 }).toBe(6);

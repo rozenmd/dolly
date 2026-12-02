@@ -147,16 +147,21 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test("queues a message while running and promotes it with Send now, including after reload", async ({
+test("sends at once while running, even before preferences load, and promotes a queued message with Send now", async ({
   page,
 }) => {
-  const items: { id: number; mode: string; content: string }[] = [];
+  // Queued before owner sends stopped queueing (or by a schedule): it stays until sent or deleted.
+  const items: { id: number; mode: string; content: string }[] = [
+    { id: 42, mode: "followUp", content: "Use pnpm instead" },
+  ];
+
+  const sent: string[][] = [];
   let submissions = 0;
   let promotions = 0;
   let interrupts = 0;
   // Once interrupted, the steer is delivered as the next turn, carrying the model's delivery note.
   let delivered = false;
-  // The owner saved Queue; the server's answer is held until the test releases it.
+  // The owner once saved Queue, a choice that no longer exists; the server's answer is held.
   let releasePreferences = () => {};
 
   const preferencesHeld = new Promise<void>((resolve) => {
@@ -193,9 +198,16 @@ test("queues a message while running and promotes it with Send now, including af
 
     if (path === "/api/sessions/queue-session/messages") {
       submissions++;
-      items.push({ id: 42, mode: "followUp", content: route.request().postDataJSON().content });
+      sent.push(
+        Object.keys(
+          Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(
+            route.request().postDataJSON(),
+          ),
+        ).sort(),
+      );
 
-      return route.fulfill({ status: 202, json: { submissionId: 42 } });
+      // The server cuts the message into the running turn at once: it never queues.
+      return route.fulfill({ status: 202, json: { submissionId: 50 } });
     }
 
     if (path === "/api/sessions/queue-session/queue/42/steer") {
@@ -243,23 +255,19 @@ test("queues a message while running and promotes it with Send now, including af
   });
   await page.goto("/");
   const field = page.getByLabel("Message your agent");
-  await field.fill("Use pnpm instead");
-  // Until the saved choice arrives, a send to the running turn waits rather than guess steer.
+  await field.fill("Also check the logs");
+  // Nothing waits for the saved preference: Enter sends at once, interrupting the turn.
   await expect(
-    page.getByRole("button", { name: "Loading what Enter does while the agent works" }),
-  ).toBeDisabled();
-  await field.press("Enter");
-  expect(submissions).toBe(0);
-  await expect(field).toHaveValue("Use pnpm instead");
-  // With Queue loaded, Enter queues.
-  releasePreferences();
-  await expect(
-    page.getByRole("button", { name: "Queue until the current turn finishes", exact: true }),
+    page.getByRole("button", { name: "Steer into the running turn", exact: true }),
   ).not.toBeDisabled();
   await field.press("Enter");
+  await expect.poll(() => submissions).toBe(1);
+  await expect(field).toHaveValue("");
+  // No queue or steer choice travels with it.
+  expect(sent).toEqual([["content", "requestId"]]);
   const queue = page.getByRole("region", { name: "Queued messages" });
-  await expect(queue).toContainText("Use pnpm instead");
-  await expect(page.getByLabel("Message your agent")).toHaveValue("");
+  await expect(queue).not.toContainText("Also check the logs");
+  releasePreferences();
   await page.reload();
   await expect(queue).toContainText("Use pnpm instead");
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
@@ -295,6 +303,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
     // Snapshots are redacted; Edit returns the text as typed.
     { id: 42, mode: "followUp", content: "Update the README with Bearer [redacted]" },
     { id: 43, mode: "followUp", content: "Review feedback" },
+    { id: 44, mode: "followUp", content: "Check CI" },
   ];
 
   const sent: { content: string; steer?: boolean }[] = [];
@@ -346,8 +355,8 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
         Schema.Struct({ content: Schema.String, steer: Schema.optional(Schema.Boolean) }),
       )(route.request().postDataJSON());
 
+      // Cut into the running turn at once: the server never queues the owner's message.
       sent.push({ content: body.content, steer: body.steer });
-      items.push({ id: next, mode: body.steer ? "steer" : "followUp", content: body.content });
 
       return route.fulfill({ status: 202, json: { submissionId: next++ } });
     }
@@ -404,7 +413,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
           docs: {
             "pi.live": { run: {} },
             "pi.inbox": { items },
-            "app.owner-inputs": { submissions: [41, 42, ...sent.map((_, index) => 50 + index)] },
+            "app.owner-inputs": { submissions: [41, 42] },
           },
         },
       });
@@ -415,7 +424,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await page.goto("/", { waitUntil: "networkidle" });
   const queue = page.getByRole("region", { name: "Queued messages" });
   const field = page.getByLabel("Message your agent");
-  await expect(queue).toContainText("3 messages queued");
+  await expect(queue).toContainText("4 messages queued");
 
   // Only text the owner typed offers Edit; every message can be deleted or sent now.
   const rows = queue.getByRole("listitem");
@@ -435,7 +444,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   // Edit moves the text back into the composer and out of the queue.
   await rows.nth(1).getByRole("button", { name: "Edit in composer" }).click();
   await expect(field).toHaveValue("Draft\n\nUpdate the README with Bearer abc");
-  await expect(queue).toContainText("2 messages queued");
+  await expect(queue).toContainText("3 messages queued");
   await expect(queue).not.toContainText("Update the README");
 
   // Delete withdraws it.
@@ -445,26 +454,24 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
     .nth(1)
     .getByRole("button", { name: "Delete queued message" })
     .click();
-  await expect(queue).toContainText("1 message queued");
+  await expect(queue).toContainText("2 messages queued");
   expect(deleted).toEqual([43]);
 
-  // By default Enter steers into the running turn while the agent works; Ctrl+Enter queues.
+  // Enter and Ctrl+Enter both send at once, into the running turn; neither queues.
   await field.fill("Then lint");
   await field.press("Control+Enter");
-  await expect(queue).toContainText("Then lint");
+  await expect(field).toHaveValue("");
   await field.fill("Use pnpm");
   await field.press("Enter");
-  await expect(page.getByRole("article", { name: "steering message" })).toContainText("Use pnpm");
+  await expect(field).toHaveValue("");
+  await expect(queue).not.toContainText("Then lint");
   await expect(queue).not.toContainText("Use pnpm");
-  expect(sent).toEqual([
-    { content: "Then lint", steer: false },
-    { content: "Use pnpm", steer: true },
-  ]);
+  expect(sent).toEqual([{ content: "Then lint" }, { content: "Use pnpm" }]);
 
   // The handle reorders from the keyboard.
   await queue.getByRole("button", { name: "Reorder: 2 of 2" }).press("ArrowUp");
-  await expect.poll(() => orders).toEqual([[50, 41]]);
-  await expect(queue.getByRole("listitem").nth(0)).toContainText("Then lint");
+  await expect.poll(() => orders).toEqual([[44, 41]]);
+  await expect(queue.getByRole("listitem").nth(0)).toContainText("Check CI");
 
   // Dragging a handle down past the next row, then releasing off the handles, still saves.
   await queue.getByRole("button", { name: "Reorder: 1 of 2" }).evaluate((handle) => {
@@ -478,27 +485,18 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await expect
     .poll(() => orders)
     .toEqual([
-      [50, 41],
-      [41, 50],
+      [44, 41],
+      [41, 44],
     ]);
-  await expect(queue.getByRole("listitem").nth(1)).toContainText("Then lint");
+  await expect(queue.getByRole("listitem").nth(1)).toContainText("Check CI");
 
-  // The send button's menu makes Enter queue, and hands steering to Ctrl+Enter.
+  // The send button has no queue option any more: no menu opens and nothing is saved.
   await field.fill("Swap");
   const send = page.getByRole("button", { name: "Steer into the running turn", exact: true });
   await send.dispatchEvent("contextmenu");
-  await page.getByRole("menuitemradio", { name: /Queue after run finishes/ }).click();
-  await expect(
-    page.getByRole("button", { name: "Queue until the current turn finishes" }),
-  ).toHaveCount(1);
-  await field.press("Enter");
-  await expect(queue).toContainText("Swap");
-  expect(sent.at(-1)).toEqual({ content: "Swap", steer: false });
-  // The choice is the owner's, saved on the server, not in this browser.
-  expect(preferenceWrites).toEqual([{ busySend: "queue" }]);
-  expect(
-    await page.evaluate(() => Object.keys(localStorage).filter((key) => /busy/i.test(key))),
-  ).toEqual([]);
+  await expect(page.getByRole("menuitemradio")).toHaveCount(0);
+  await field.fill("");
+  expect(preferenceWrites).toEqual([]);
 
   // Escape twice stops the run; once does not.
   await field.press("Escape");

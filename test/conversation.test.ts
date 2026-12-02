@@ -7,6 +7,8 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Snapshot, Live } from "../src/transcript";
+import { documentBlock } from "../src/document-block";
+import { queueInput } from "./queue-input";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -81,8 +83,9 @@ it("promotes the original queued input atomically without duplication or crossin
   try {
     const first = await send("Work on this");
     await expect.poll(() => model.mock.calls.length).toBeGreaterThan(0);
-    const queued = await send("Actually, use pnpm");
-    const later = await send("Then run tests");
+    // Queued as an older web app queued the owner's messages: the owner's sends no longer queue.
+    const queued = await queueInput(id, "Actually, use pnpm", "followUp", true);
+    const later = await queueInput(id, "Then run tests", "followUp", true);
 
     expect((await steer(other, queued)).status).toBe(409);
     expect((await steer(id, first)).status).toBe(409);
@@ -187,11 +190,11 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
   const id = await create();
   const other = await create();
 
-  const send = async (content: string, steer?: boolean) => {
+  const send = async (content: string) => {
     const response = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ content, requestId: crypto.randomUUID(), steer }),
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
     });
 
     expect(response.status).toBe(202);
@@ -217,11 +220,12 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     const first = await send("Work on this");
     await expect.poll(() => requests.length).toBe(1);
 
-    const a = await send("A: first queued");
-    const b = await send("B: second queued");
-    const dropped = await send("Never mind this one");
-    const edited = await send("Fix the typo");
-    const steered = await send("Use pnpm", true);
+    // Queued as an older web app queued the owner's messages: the owner's sends no longer queue.
+    const a = await queueInput(id, "A: first queued", "followUp", true);
+    const b = await queueInput(id, "B: second queued", "followUp", true);
+    const dropped = await queueInput(id, "Never mind this one", "followUp", true);
+    const edited = await queueInput(id, "Fix the typo", "followUp", true);
+    const steered = await queueInput(id, "Use pnpm", "steer", true);
 
     // Another sender's message (a handoff, a schedule) is queued but not the owner's to edit.
     const foreign = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
@@ -273,19 +277,18 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     expect((await queue(id, `/${edited}/edit`, "POST")).status).toBe(409);
 
     // A message with an attached PDF can't go back into a draft: refused, and still queued.
-    const attached = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        content: "",
-        requestId: crypto.randomUUID(),
-        documents: [
-          { name: "a.pdf", mimeType: "application/pdf", pages: 1, data: btoa("%PDF-1.7\nbody") },
-        ],
-      }),
-    });
-
-    const pdf = (await attached.json<{ submissionId: number }>()).submissionId;
+    const pdf = await queueInput(
+      id,
+      [
+        documentBlock({
+          name: "a.pdf",
+          pages: 1,
+          reference: `r2://documents/pdf/${"a".repeat(64)}`,
+        }),
+      ],
+      "followUp",
+      true,
+    );
 
     expect((await queue(id, `/${pdf}/edit`, "POST")).status).toBe(409);
     expect((await queue(id, `/${pdf}`, "DELETE")).status).toBe(200);
