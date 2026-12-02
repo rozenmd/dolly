@@ -1017,6 +1017,96 @@ test("starts a new Claude Code process when a request needs different options", 
   assert.doesNotMatch(JSON.stringify(requests[1]?.body.messages), /\[Your previous reply\]/);
 });
 
+test("offers a session the client's redeployed tools and system prompt on its next turn", async () => {
+  // Version A: retitle_session takes no arguments. Version B, after a deploy, adds `title`.
+  const before = {
+    name: "retitle_session",
+    description: "Regenerate this session's title.",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
+  };
+
+  const after = {
+    name: "retitle_session",
+    description: "Set or regenerate this session's title.",
+    input_schema: {
+      type: "object",
+      properties: { title: { anyOf: [{ type: "string" }, { type: "null" }] } },
+    },
+  };
+
+  // A turn on version A that calls a tool: Claude Code records the prompt it offered then.
+  const first = [{ role: "user" as const, content: "Rename this session" }];
+
+  replies.push(
+    {
+      content: [
+        { type: "tool_use", id: "toolu_retitle", name: "mcp__dolly__retitle_session", input: {} },
+      ],
+      stop: "tool_use",
+    },
+    { content: [{ type: "text", text: "Renamed." }], stop: "end_turn" },
+  );
+
+  await events(
+    await send(
+      { system: "Prompt of build A.", tools: [shellTool, before], messages: first },
+      "conversation-redeploy",
+    ),
+  );
+
+  const answered = [
+    ...first,
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "tool_use" as const, id: "toolu_retitle", name: "retitle_session", input: {} },
+      ],
+    },
+    {
+      role: "user" as const,
+      content: [{ type: "tool_result" as const, tool_use_id: "toolu_retitle", content: "Done" }],
+    },
+  ];
+
+  await events(
+    await send(
+      { system: "Prompt of build A.", tools: [shellTool, before], messages: answered },
+      "conversation-redeploy",
+    ),
+  );
+
+  // The deploy: the session's next turn comes with build B's prompt and tools.
+  replies.push({ content: [{ type: "text", text: "Two" }], stop: "end_turn" });
+  await events(
+    await send(
+      {
+        system: "Prompt of build B.",
+        tools: [shellTool, after],
+        messages: [
+          ...answered,
+          { role: "assistant", content: [{ type: "text", text: "Renamed." }] },
+          { role: "user", content: "Call it Dolly" },
+        ],
+      },
+      "conversation-redeploy",
+    ),
+  );
+
+  assert.equal(requests.length, 3);
+
+  const offered = (index: number) =>
+    requests[index]?.body.tools?.find((tool) => tool.name === "mcp__dolly__retitle_session");
+
+  assert.deepEqual(Object.keys(offered(1)?.input_schema.properties ?? {}), []);
+  assert.deepEqual(Object.keys(offered(2)?.input_schema.properties ?? {}), ["title"]);
+  assert.match(JSON.stringify(offered(2)), /Set or regenerate/);
+  assert.match(JSON.stringify(requests[2]?.body.system), /Prompt of build B/);
+  assert.doesNotMatch(JSON.stringify(requests[2]?.body.system), /Prompt of build A/);
+  // The session itself carries on: the new process resumes it rather than replaying it.
+  assert.doesNotMatch(JSON.stringify(requests[2]?.body.messages), /\[Your previous reply\]/);
+  assert.match(JSON.stringify(requests[2]?.body.messages), /Call it Dolly/);
+});
+
 test("answers on a fresh process when the waiting one has exited", linux, async () => {
   const conversation = [{ role: "user" as const, content: "Before the crash" }];
 

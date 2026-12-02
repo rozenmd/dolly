@@ -22,7 +22,8 @@
  *  - Only the current user turn's images and PDFs reach the SDK, as structured content.
  *  - A session's Claude Code process stays running between its requests (streaming input), so a
  *    follow-up skips the CLI's start-up, which takes seconds on a container's CPU. A request that
- *    needs other options, or finds the process gone, starts a new one that resumes the session.
+ *    needs other options (different tools after a deploy), or finds the process gone, starts a
+ *    new one that resumes the session with that request's tools and system prompt.
  *
  * Known approximations, as in Open Session: no token-level streaming (a streamed response opens at
  * once, pings while the SDK works, then replays the finished message as Anthropic SSE events),
@@ -511,8 +512,9 @@ export function createBridge(options: BridgeOptions) {
       if (process.env[name]) env[name] = process.env[name];
     Object.assign(env, cliPassthroughEnv(contextWindow, body.max_tokens ?? 0));
 
-    // Not the system prompt: a resumed SDK session keeps the one it started with, so a new process
-    // would answer with the same prompt the waiting one has.
+    // Not the system prompt: Dolly's changes whenever a section does (a workspace attached mid-turn),
+    // and restarting for that would cut a tool loop short and replay it as text. A new process,
+    // started for any other reason, picks up the current prompt (see `snapshot: false` below).
     const fingerprint = JSON.stringify([
       body.model,
       body.tools,
@@ -610,7 +612,12 @@ export function createBridge(options: BridgeOptions) {
           // Stream events say when a model call has finished, so its tool calls are all known.
           includePartialMessages: true,
           ...thinkingOptions(body),
-          systemPrompt: systemText(body.system) || " ",
+          // Never recorded: by default Claude Code records the first request's system prompt and
+          // tool definitions in the SDK session (a `prompt_snapshot`) and a resumed session sends
+          // that record instead of this process's, so a session kept the tools and prompt it
+          // started with across every Dolly deploy. Unrecorded, each process sends what the client
+          // sent; the prefix is just as stable while the client's prompt and tools don't change.
+          systemPrompt: { type: "custom", prompt: systemText(body.system) || " ", snapshot: false },
           settingSources: [],
           mcpServers,
           strictMcpConfig: true,
