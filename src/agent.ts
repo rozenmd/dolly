@@ -84,6 +84,7 @@ import {
 } from "./workspace";
 import {
   PUBLIC_WRITE_RULE,
+  type Visibility,
   privacyRefusal,
   privateMentions,
   privateNames,
@@ -198,7 +199,7 @@ import {
   commitAttributionPrompt,
   githubNoreplyIdentity,
 } from "./git-identity";
-import { exceptionDetails, OAUTH_FIELD, redact } from "./diagnostics";
+import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
   Papercuts,
   PapercutRequest,
@@ -262,7 +263,7 @@ import { attachDocuments, storeDocuments, type PromptDocument } from "./document
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
-import { TranscriptIndex } from "./transcript-index";
+import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import { SessionsFeed } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -276,6 +277,7 @@ import {
   SelfQueryToolInput,
   type SessionTail,
   type TranscriptMessage,
+  type TranscriptWindow,
 } from "./self-query";
 import { SlackThreads } from "./slack-inbox";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -4537,8 +4539,54 @@ export class Agent extends DurableObject<Env> {
     return {
       usage: (refresh: boolean) => this.usage(refresh),
       sessions: () => this.sessions(),
-      sessionTail: (session: string, limit: number) => this.sessionTail(session, limit),
-      canReadSessions: () => this.startedFromWeb(caller).catch(() => false),
+      sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
+      conversationIds: () => this.sessionConversations(),
+      attachedRepositories: async (conversations: readonly number[]) => {
+        const attached = new Map<number, string[]>();
+
+        for (let start = 0; start < conversations.length; start += 16)
+          await Promise.all(
+            conversations.slice(start, start + 16).map(async (id) => {
+              // SAFETY: these come from the session index's conversation IDs.
+              const conversationId = id as ConversationId;
+
+              const state = await this.harness
+                .snapshot(ConversationWorkspace, conversationId, BACKGROUND_CONTEXT)
+                .catch(() => undefined);
+
+              const repositories = (state?.attached ?? []).map((config) => config.repository);
+
+              if (repositories.length) attached.set(id, repositories);
+            }),
+          );
+
+        return attached;
+      },
+      search: async (filter: SearchFilter) => {
+        const secrets = await this.transcripts.secrets();
+        const result = this.transcripts.search(filter);
+
+        return {
+          ...result,
+          // Saved redacted, but a secret added since may be in it. Check the whole text, not the
+          // snippet: highlight marks or the snippet's cut can split a secret so it won't match.
+          hits: result.hits.map(({ text, ...hit }) =>
+            redact(text, secrets) === text ? hit : { ...hit, snippet: SNIPPET_WITHHELD },
+          ),
+          indexedThrough: this.transcripts.indexedThrough(),
+          backfillComplete: await this.transcripts.backfillComplete(),
+        };
+      },
+      visibilities: (repositories: readonly string[]) => this.repositoryVisibilities(repositories),
+      callerRepository: async () => {
+        const state = await this.harness
+          .snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+
+        return state ? activeWorkspace(state, String(caller))?.config.repository : undefined;
+      },
+      // Web-started sessions, and automatic pull request reviews (read-only by design).
+      canReadSessions: () => this.mayReadSessions(caller).catch(() => false),
       lastUsageRefresh: () => this.ctx.storage.get<number>("self-query:usage-refresh"),
       markUsageRefresh: (at: number) => this.ctx.storage.put("self-query:usage-refresh", at),
       now: () => Date.now(),
@@ -4582,7 +4630,7 @@ export class Agent extends DurableObject<Env> {
     conversationId: ConversationId,
   ): Promise<
     | { kind: "web" }
-    | { kind: "github" }
+    | { kind: "github"; review: boolean }
     | { kind: "slack"; thread: { channel: string; threadTs: string } }
     | undefined
   > {
@@ -4613,18 +4661,75 @@ export class Agent extends DurableObject<Env> {
       };
     }
 
-    if (Object.values(github?.threads ?? {}).some((value) => value.id === root))
-      return { kind: "github" };
+    const githubThread = Object.entries(github?.threads ?? {}).find(
+      ([, value]) => value.id === root,
+    );
+
+    // Automatic reviews are keyed review:owner/repo#number@sha (github-inbox.ts reviewThreadKey).
+    if (githubThread) return { kind: "github", review: githubThread[0].startsWith("review:") };
 
     return { kind: "web" };
+  }
+
+  /**
+   * Whether a session may read other sessions' history (the `dolly` tool's session actions):
+   * one started from the web app, or an automatic pull request review, which is read-only and
+   * whose thread no one else writes in. Fails closed.
+   */
+  private async mayReadSessions(conversationId: ConversationId) {
+    const origin = await this.sessionOrigin(conversationId);
+
+    return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+  }
+
+  /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */
+  private async repositoryVisibilities(
+    repositories: readonly string[],
+  ): Promise<Record<string, Visibility>> {
+    if (!repositories.length) return {};
+
+    return Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.visibilities(repositories)).pipe(
+        Effect.provide(this.services),
+      ),
+    ).catch(() => ({}));
+  }
+
+  /** Each listed session's conversation ID, by its session (public or conversation) ID. */
+  private async sessionConversations() {
+    const ids = new Map<string, number>();
+    let start: string | undefined;
+
+    do {
+      const page = await this.ctx.storage.list<ConversationId>({
+        prefix: "session:",
+        startAfter: start,
+        limit: 1000,
+      });
+
+      for (const [key, id] of page) ids.set(key.slice("session:".length), id);
+      start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+    } while (start);
+
+    for (const session of await this.sessions())
+      if (!ids.has(session.id) && /^\d+$/.test(session.id)) ids.set(session.id, Number(session.id));
+
+    return ids;
   }
 
   private async startedFromWeb(conversationId: ConversationId) {
     return (await this.sessionOrigin(conversationId))?.kind === "web";
   }
 
-  /** One session's metadata and newest transcript messages, redacted, for the `dolly` tool. */
-  private async sessionTail(id: string, limit: number): Promise<SessionTail | undefined> {
+  /**
+   * One session's metadata and a window of its transcript, redacted, for the `dolly` tool: the
+   * newest messages, or those around, after or before an entry. Whole entries only, so an entry
+   * id is always a clean cursor.
+   */
+  private async sessionTail(
+    id: string,
+    window: TranscriptWindow,
+  ): Promise<SessionTail | undefined> {
     const conversation = Option.getOrUndefined(await Effect.runPromise(this.conversation(id)));
 
     if (!conversation) return undefined;
@@ -4644,34 +4749,115 @@ export class Agent extends DurableObject<Env> {
         updatedAt: 0,
       };
 
-    const messages: TranscriptMessage[] = [];
-    let cursor: Cursor | undefined;
-    let scanned = 0;
+    /** Messages of whole entries from `bound` on in `order`, until `want` or a bounded scan. */
+    const collect = async (
+      order: "ascending" | "descending",
+      bound: { minEntryId?: EntryId; maxEntryId?: EntryId },
+      want: number,
+    ) => {
+      const entries: TranscriptMessage[][] = [];
+      let count = 0;
+      let cursor: Cursor | undefined;
+      let scanned = 0;
+      let more = false;
 
-    // Newest first, until enough messages or a bounded number of entries.
-    do {
-      const page = await conversation.entries(
-        { order: "descending" },
-        50,
-        cursor,
-        BACKGROUND_CONTEXT,
-      );
+      if (want <= 0) {
+        const probe = await conversation.entries(
+          { order, ...bound },
+          1,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
 
-      for (const entry of page.items)
-        for (const message of [...(entry.model ?? [])].reverse()) {
-          const shown = transcriptMessage(message, secrets);
+        return { entries, more: probe.items.length > 0 };
+      }
 
-          if (shown) messages.push(shown);
+      scan: do {
+        const page = await conversation.entries(
+          { order, ...bound },
+          50,
+          cursor,
+          BACKGROUND_CONTEXT,
+        );
+
+        for (const [index, entry] of page.items.entries()) {
+          if (count >= want) {
+            more = true;
+            break scan;
+          }
+
+          const shown = (entry.model ?? []).flatMap((message) => {
+            const item = transcriptMessage(entry.id, message, secrets, window.full);
+
+            return item ? [item] : [];
+          });
+
+          scanned += 1;
+
+          if (!shown.length) continue;
+
+          entries.push(shown);
+          count += shown.length;
+
+          if (count >= want && (index < page.items.length - 1 || page.next)) {
+            more = true;
+            break scan;
+          }
         }
 
-      scanned += page.items.length;
-      cursor = page.next;
-    } while (cursor && messages.length <= limit && scanned < 500);
+        cursor = page.next;
+      } while (cursor && scanned < 500);
+
+      return { entries, more: more || cursor !== undefined };
+    };
+
+    const flat = (entries: TranscriptMessage[][]) => entries.flat();
+
+    // SAFETY: entry IDs are integers, so the one before or after an ID bounds a scan.
+    const entryId = (value: number) => value as EntryId;
+
+    if (window.after !== undefined) {
+      const forward = await collect(
+        "ascending",
+        { minEntryId: entryId(window.after + 1) },
+        window.limit,
+      );
+
+      return { session, messages: flat(forward.entries), more: true, newer: forward.more };
+    }
+
+    if (window.around !== undefined) {
+      const older = await collect(
+        "descending",
+        { maxEntryId: entryId(window.around) },
+        Math.ceil(window.limit / 2),
+      );
+
+      const newer = await collect(
+        "ascending",
+        { minEntryId: entryId(window.around + 1) },
+        Math.floor(window.limit / 2),
+      );
+
+      return {
+        session,
+        messages: [...flat(older.entries.reverse()), ...flat(newer.entries)],
+        more: older.more,
+        newer: newer.more,
+      };
+    }
+
+    const backward = await collect(
+      "descending",
+      window.before === undefined ? {} : { maxEntryId: entryId(window.before - 1) },
+      window.limit,
+    );
 
     return {
       session,
-      messages: messages.slice(0, limit).reverse(),
-      more: messages.length > limit || cursor !== undefined,
+      messages: flat(backward.entries.reverse()),
+      more: backward.more,
+      newer: window.before !== undefined,
     };
   }
 
@@ -5611,17 +5797,30 @@ function withInterruptNote(content: QueuedInput["content"]) {
 
 /** A transcript message for read_session: visible text and tool names, no reasoning or output. */
 function transcriptMessage(
+  entry: number,
   message: PiMessage,
   secrets: readonly string[],
+  full = false,
 ): TranscriptMessage | undefined {
   const at = "timestamp" in message ? message.timestamp : undefined;
 
-  if (message.role === "toolResult")
+  if (message.role === "toolResult") {
+    const output = full
+      ? message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n\n")
+      : "";
+
     return {
+      entry,
       role: "toolResult",
       at,
-      toolResult: { tool: message.toolName, isError: message.isError },
+      toolResult: {
+        tool: message.toolName,
+        isError: message.isError,
+        // A serialized result (shell's JSON) is redacted value by value.
+        ...(output.trim() && { text: redactText(output, secrets) }),
+      },
     };
+  }
 
   if (message.role !== "user" && message.role !== "assistant") return undefined;
 
@@ -5631,12 +5830,21 @@ function transcriptMessage(
     ? message.content
     : blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n\n");
 
-  const tools = blocks.flatMap((block) => (block.type === "toolCall" ? [block.name] : []));
+  const calls = blocks.flatMap((block) => (block.type === "toolCall" ? [block] : []));
 
   return {
+    entry,
     role: message.role,
     at,
     text: text.trim() ? redact(text, secrets) : undefined,
-    tools: tools.length ? tools : undefined,
+    tools: calls.length ? calls.map((call) => call.name) : undefined,
+    toolCalls:
+      full && calls.length
+        ? calls.map((call) => ({
+            tool: call.name,
+            // Each value is redacted before JSON escaping could hide a quoted secret.
+            arguments: redactedJson(call.arguments ?? {}, secrets),
+          }))
+        : undefined,
   };
 }

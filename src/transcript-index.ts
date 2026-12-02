@@ -339,8 +339,159 @@ export class TranscriptIndex {
     }
   }
 
+  /** Search the index; bad FTS5 syntax is retried with every word quoted. */
+  search(filter: SearchFilter) {
+    try {
+      return { ...searchIndex(this.sql, filter), quoted: false };
+    } catch (error) {
+      if (!/fts5|syntax|no such column|unterminated/i.test(String(error))) throw error;
+
+      return {
+        ...searchIndex(this.sql, { ...filter, query: quoteQuery(filter.query) }),
+        quoted: true,
+      };
+    }
+  }
+
+  /** The owner's current secrets, to redact snippets again on the way out. */
+  secrets() {
+    return this.deps.secrets();
+  }
+
+  indexedThrough() {
+    return indexedThrough(this.sql);
+  }
+
   /** Whether the backfill of existing conversations has completed. */
   async backfillComplete() {
     return Boolean(await this.deps.storage.get(BACKFILL_DONE_KEY));
   }
+}
+
+/** The roles a search can ask for; `tool` is tool calls and their results. */
+export const SEARCH_ROLES = ["user", "assistant", "tool", "compaction"] as const;
+
+export type SearchRole = (typeof SEARCH_ROLES)[number];
+
+export type SearchFilter = {
+  query: string;
+  /** Only these conversations; undefined for all. */
+  conversations?: readonly number[];
+  since?: number;
+  until?: number;
+  roles: readonly SearchRole[];
+  limit: number;
+  offset: number;
+};
+
+export type IndexHit = {
+  conversationId: number;
+  entry: number;
+  role: "user" | "assistant" | "toolCall" | "toolResult" | "compaction";
+  tool?: string;
+  at?: number;
+  snippet: string;
+  /** The whole indexed text, to check against the current secrets before the snippet goes out. */
+  text: string;
+};
+
+/** A hit's snippet when its text holds a secret configured after it was indexed. */
+export const SNIPPET_WITHHELD =
+  "[snippet withheld: this text holds a secret added after it was indexed; read_session shows it redacted]";
+
+/** Characters of context a snippet keeps; FTS5 counts tokens, so it is clipped after too. */
+export const SNIPPET_CHARS = 300;
+
+const ROLE_CLAUSES: Record<SearchRole, string> = {
+  user: "t.role = 'user'",
+  assistant: "(t.role = 'assistant' AND t.kind = 'text')",
+  tool: "t.kind IN ('toolCall', 'toolResult')",
+  compaction: "t.role = 'compaction'",
+};
+
+/** Every word quoted as an FTS5 string, so punctuation and operators match literally. */
+export const quoteQuery = (query: string) =>
+  query
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => `"${word.replace(/"/g, '""')}"`)
+    .join(" ");
+
+type HitRow = {
+  conversation_id: number;
+  entry_id: number;
+  role: string;
+  kind: string;
+  tool: string | null;
+  at: number | null;
+  snippet: string;
+  text: string;
+};
+
+/** Ranked full-text search of the index (bm25, then newest first). Throws on bad FTS syntax. */
+export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
+  const where = ["app_transcript_fts MATCH ?"];
+  const args: (string | number)[] = [filter.query];
+
+  if (filter.conversations) {
+    where.push("t.conversation_id IN (SELECT value FROM json_each(?))");
+    args.push(JSON.stringify(filter.conversations));
+  }
+
+  if (filter.since !== undefined) {
+    where.push("t.at >= ?");
+    args.push(filter.since);
+  }
+
+  if (filter.until !== undefined) {
+    where.push("t.at <= ?");
+    args.push(filter.until);
+  }
+
+  where.push(`(${filter.roles.map((role) => ROLE_CLAUSES[role]).join(" OR ")})`);
+
+  const from = `FROM app_transcript_fts JOIN app_transcript_text t ON t.id = app_transcript_fts.rowid
+    WHERE ${where.join(" AND ")}`;
+
+  const total =
+    sql.exec<{ total: number }>(`SELECT count(*) AS total ${from}`, ...args).toArray()[0]?.total ??
+    0;
+
+  const rows = sql
+    .exec<HitRow>(
+      `SELECT t.conversation_id, t.entry_id, t.role, t.kind, t.tool, t.at, t.text,
+        snippet(app_transcript_fts, 0, '«', '»', '…', 48) AS snippet
+       ${from}
+       ORDER BY bm25(app_transcript_fts), t.at DESC, t.id DESC
+       LIMIT ? OFFSET ?`,
+      ...args,
+      filter.limit,
+      filter.offset,
+    )
+    .toArray();
+
+  const hits: IndexHit[] = rows.map((row) => ({
+    conversationId: row.conversation_id,
+    entry: row.entry_id,
+    role:
+      row.kind === "toolCall"
+        ? "toolCall"
+        : row.role === "toolResult" || row.role === "compaction" || row.role === "user"
+          ? row.role
+          : "assistant",
+    tool: row.tool ?? undefined,
+    at: row.at ?? undefined,
+    snippet: clip(row.snippet, SNIPPET_CHARS),
+    text: row.text,
+  }));
+
+  return { total, hits };
+}
+
+/** When the newest indexed message was written; undefined for an empty index. */
+export function indexedThrough(sql: SqlStorage) {
+  return (
+    sql.exec<{ at: number | null }>(`SELECT max(at) AS at FROM app_transcript_text`).toArray()[0]
+      ?.at ?? undefined
+  );
 }
