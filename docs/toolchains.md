@@ -1,7 +1,7 @@
 # Toolchains in sandboxes
 
 Every Dolly session that works on a repository gets its own Linux sandbox. The image is a
-small Debian (trixie) base with Node.js, npm, Bun, Python 3, git, curl, ripgrep and zstd.
+small Debian (trixie) base with Node.js, npm, Bun, Python 3, git, curl, ripgrep, jq, file and zstd.
 Everything else a repository needs is installed during **workspace setup**, from what the
 repository itself declares, so the image stays small and a repository gets the versions it
 pins rather than whatever the image happens to ship.

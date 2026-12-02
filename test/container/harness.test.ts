@@ -468,6 +468,11 @@ ln -s dirty.txt dirty-link`);
       exitCode: 0,
       stdout: expect.stringContaining("ripgrep"),
     });
+    // jq for JSON and file for identifying files; without them agents fall back to Python.
+    expect(await sandbox.run("jq --version && file --version")).toMatchObject({
+      exitCode: 0,
+      stdout: expect.stringMatching(/^jq-1\.[\s\S]*file-5\./),
+    });
     // They also run `python` (not only python3) and `ss` for listening ports.
     expect(await sandbox.run("python --version && ss -V")).toMatchObject({
       exitCode: 0,
