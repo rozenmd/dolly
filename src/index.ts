@@ -21,6 +21,7 @@ import { AnthropicSetup, AnthropicProbe } from "./anthropic";
 import { ClaudeTransportSetting } from "./claude-code";
 import { LoginCallback } from "./chatgpt-login";
 import type { Env } from "./env";
+import { MAX_DOCUMENTS, PromptDocument } from "./documents";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
 import { SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
@@ -48,18 +49,22 @@ const Message = Schema.Struct({
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
-/** Text may be empty when screenshots are attached: the images are the message. */
+/** Text may be empty when screenshots or PDFs are attached: the attachments are the message. */
 const PromptMessage = Schema.Struct({
   content: Schema.Trim.check(Schema.isMaxLength(32_768)),
   requestId: Message.fields.requestId,
   images: Schema.optional(Schema.Array(PromptImage).check(Schema.isMaxLength(MAX_IMAGES))),
+  /** PDFs as the text the browser extracted from them. */
+  documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
   /** While a run is working: join it at its next step boundary instead of queueing for the next turn. */
   steer: Schema.optional(Schema.Boolean),
 }).check(
   Schema.makeFilter((message) =>
-    message.content.length > 0 || (message.images?.length ?? 0) > 0
+    message.content.length > 0 ||
+    (message.images?.length ?? 0) > 0 ||
+    (message.documents?.length ?? 0) > 0
       ? undefined
-      : "Expected content or at least one image",
+      : "Expected content or at least one attachment",
   ),
 );
 
@@ -747,7 +752,7 @@ app.post("/api/sessions/:id/messages", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected content or images, a UUID requestId and at most 4 PNG, JPEG, GIF or WebP images under 5 MB each",
+                "Expected content or attachments, a UUID requestId, at most 4 PNG, JPEG, GIF or WebP images under 5 MB each and at most 4 PDFs' text of up to 100,000 characters each",
             }),
         ),
       );
@@ -760,6 +765,7 @@ app.post("/api/sessions/:id/messages", (c) =>
         parsed.requestId,
         parsed.images,
         parsed.steer,
+        parsed.documents,
       );
 
       if (!result) return c.json({ error: "Session not found" }, 404);

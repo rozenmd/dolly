@@ -7,6 +7,7 @@ import type {
   EntryId,
   EntryRecord,
 } from "@earendil-works/pi-durable";
+import { parseDocumentBlock } from "./documents";
 
 /** Pi's default window size: a fresh view holds the newest 50 entries. */
 const DEFAULT_ENTRIES = 50;
@@ -98,6 +99,7 @@ export type IndexedPrompt = {
   text: string;
   at?: number;
   images?: number;
+  documents?: number;
   reply?: string;
 };
 
@@ -106,7 +108,12 @@ type IndexMessage = NonNullable<EntryRecord["model"]>[number];
 function blockText(content: IndexMessage["content"]) {
   if (Predicate.isString(content)) return content;
 
-  return content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n\n");
+  // An attached PDF's text is not the owner's words: the index counts it instead.
+  return content
+    .flatMap((block) =>
+      block.type === "text" && !parseDocumentBlock(block.text) ? [block.text] : [],
+    )
+    .join("\n\n");
 }
 
 /**
@@ -160,6 +167,14 @@ export async function promptIndex(
           };
 
           if (images) prompt.images = images;
+
+          const documents = Predicate.isString(message.content)
+            ? 0
+            : message.content.filter(
+                (block) => block.type === "text" && parseDocumentBlock(block.text),
+              ).length;
+
+          if (documents) prompt.documents = documents;
           prompts.push(prompt);
           open = prompt;
           continue;

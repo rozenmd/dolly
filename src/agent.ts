@@ -257,6 +257,7 @@ import {
 import { attempt, rpc, OperationError, toolError } from "./operations";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
+import { documentBlock, type PromptDocument } from "./documents";
 import { resolveImages, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
@@ -4659,6 +4660,7 @@ export class Agent extends DurableObject<Env> {
     requestId: string,
     images: readonly PromptImage[] = [],
     steer = false,
+    documents: readonly PromptDocument[] = [],
   ) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -4694,10 +4696,16 @@ export class Agent extends DurableObject<Env> {
             const id = await target.submit(tx, {
               type: "input",
               // Persist only R2 references; beforeRequest hydrates image bytes transiently.
-              // Screenshot-only prompts carry no text block: providers reject empty text.
-              content: imageBlocks.length
-                ? [...(content ? [{ type: "text" as const, text: content }] : []), ...imageBlocks]
-                : content,
+              // Attachment-only prompts carry no empty text block: providers reject empty text.
+              // The owner's words lead, so titles and previews start with them.
+              content:
+                imageBlocks.length || documents.length
+                  ? [
+                      ...(content ? [{ type: "text" as const, text: content }] : []),
+                      ...documents.map(documentBlock),
+                      ...imageBlocks,
+                    ]
+                  : content,
               requestId,
               whenBusy: steer ? "steer" : "followUp",
             });

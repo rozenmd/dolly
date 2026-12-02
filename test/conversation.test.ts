@@ -508,6 +508,105 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
   },
 );
 
+it.each(["gpt-6-luna", "claude-haiku-5-5"])(
+  "sends attached PDFs' text to %s after the owner's words and keeps it out of the prompt index",
+  async (model) => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+    });
+    const requests: string[] = [];
+
+    mockFetch(async (_, init) => {
+      requests.push(await new Response(init?.body).text());
+
+      return Response.json({ error: { message: "Model unavailable" } }, { status: 400 });
+    });
+
+    const created = await SELF.fetch("https://worker/api/sessions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model }),
+    });
+
+    const { id } = await created.json<{ id: string }>();
+
+    type DocumentBody = {
+      name: string;
+      mimeType: string;
+      pages: number;
+      text: string;
+      truncated?: boolean;
+    };
+
+    const send = (body: { content: string; documents: DocumentBody[] }) =>
+      SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ requestId: crypto.randomUUID(), ...body }),
+      });
+
+    const pdf = (text: string, extra: Partial<DocumentBody> = {}): DocumentBody => ({
+      name: 'Q3 "report".pdf',
+      mimeType: "application/pdf",
+      pages: 2,
+      text,
+      ...extra,
+    });
+
+    // Rejected before reaching the model: wrong type, no text, too much text, too many PDFs.
+    for (const documents of [
+      [pdf("x", { mimeType: "text/plain" })],
+      [pdf("")],
+      [pdf("x".repeat(100_001))],
+      Array.from({ length: 5 }, () => pdf("x")),
+    ])
+      expect((await send({ content: "Summarize", documents })).status).toBe(400);
+    expect(requests).toHaveLength(0);
+
+    const accepted = await send({
+      content: "Summarize the revenue section",
+      documents: [pdf("[Page 1]\nRevenue grew 42% quarter over quarter.", { truncated: true })],
+    });
+
+    expect(accepted.status).toBe(202);
+    await expect.poll(() => requests.length).toBe(1);
+
+    const request = requests[0];
+    const words = request.indexOf("Summarize the revenue section");
+
+    // The name's quotes can't close its attribute early.
+    const header = request.indexOf(
+      String.raw`<document name=\"Q3 _report_.pdf\" type=\"application/pdf\" pages=\"2\" truncated=\"true\">`,
+    );
+
+    expect(words).toBeGreaterThanOrEqual(0);
+    expect(header).toBeGreaterThan(words);
+    expect(request).toContain("Revenue grew 42% quarter over quarter.");
+    expect(request).toContain("[Text truncated: only the first 100,000 characters");
+
+    // The rail's index shows the owner's words and counts the PDF instead of including its text.
+    const index = await (
+      await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
+    ).json<{ prompts: { text: string; documents?: number }[] }>();
+
+    expect(index.prompts).toEqual([
+      expect.objectContaining({ text: "Summarize the revenue section", documents: 1 }),
+    ]);
+
+    // A PDF alone is a whole prompt, with no empty text block for the provider to reject.
+    await expect
+      .poll(
+        async () =>
+          await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text(),
+      )
+      .toContain("model_error");
+    expect((await send({ content: "  ", documents: [pdf("Only the PDF")] })).status).toBe(202);
+    await expect.poll(() => requests.length).toBe(2);
+    expect(requests[1]).toContain("Only the PDF");
+    expect(requests[1]).not.toMatch(/"text":\s*""/);
+  },
+);
+
 it("pushes an initial snapshot and redacted live updates over an authenticated WebSocket", async () => {
   mockFetch(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),

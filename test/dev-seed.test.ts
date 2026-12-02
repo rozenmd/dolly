@@ -55,5 +55,7 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
     "pi.assistant",
     "pi.tool-result",
     "pi.assistant",
+    "pi.user",
+    "pi.assistant",
   ]);
 });

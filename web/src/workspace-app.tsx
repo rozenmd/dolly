@@ -46,7 +46,7 @@ import { ago } from "./lib/time";
 import { watchSession, watchSessions } from "./lib/session-stream";
 import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
-import { imagesBody, type Attachment } from "./lib/images";
+import { attachmentsBody, type Attachment } from "./lib/images";
 import { sessionList } from "./lib/session-list";
 import { automated, rootSession, sessionThreads, sidebarSessions } from "./lib/session-threads";
 import { SessionSummaryCard, SessionSummaryToggle } from "./components/session-summary";
@@ -773,7 +773,7 @@ export function WorkspaceApp() {
       await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
         content,
         requestId,
-        ...imagesBody(attachments),
+        ...attachmentsBody(attachments),
         steer,
       });
       updateSessions((current) =>

@@ -1,7 +1,14 @@
+import { DocumentTextIcon as DocumentIcon } from "@heroicons/react/24/outline";
 import { useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { MAX_IMAGES, readAttachments, type Attachment } from "../lib/images";
+import {
+  ACCEPTED_TYPES,
+  attachmentsFull,
+  isAcceptedFile,
+  readAttachments,
+  type Attachment,
+} from "../lib/images";
 
-/** Paste, drop and file-picker handlers that append screenshots to a composer. */
+/** Paste, drop and file-picker handlers that append screenshots and PDFs to a composer. */
 export function useAttachmentInput(
   attachments: readonly Attachment[],
   onChange: (next: Attachment[]) => void,
@@ -15,7 +22,7 @@ export function useAttachmentInput(
     if (disabled) return;
 
     if (busy.current) {
-      onError("Wait for the current screenshots to finish loading.");
+      onError("Wait for the current attachments to finish loading.");
 
       return;
     }
@@ -24,12 +31,12 @@ export function useAttachmentInput(
     setReading(true);
 
     try {
-      const { attachments: added, error } = await readAttachments(files, attachments.length);
+      const { attachments: added, error } = await readAttachments(files, attachments);
       onError(error);
 
       if (added.length) onChange([...attachments, ...added]);
     } catch {
-      onError("Could not read screenshot. Please try again.");
+      onError("Could not read the attachment. Please try again.");
     } finally {
       busy.current = false;
       setReading(false);
@@ -40,9 +47,7 @@ export function useAttachmentInput(
     add,
     reading,
     onPaste(event: ClipboardEvent) {
-      const files = Array.from(event.clipboardData.files).filter((file) =>
-        file.type.startsWith("image/"),
-      );
+      const files = Array.from(event.clipboardData.files).filter(isAcceptedFile);
 
       if (!files.length) return;
       event.preventDefault();
@@ -61,11 +66,11 @@ export function useAttachmentInput(
 
 export function AttachButton({
   disabled,
-  count,
+  attachments,
   onFiles,
 }: {
   disabled?: boolean;
-  count: number;
+  attachments: readonly Attachment[];
   onFiles: (files: File[]) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -75,7 +80,7 @@ export function AttachButton({
       <input
         ref={input}
         type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp"
+        accept={ACCEPTED_TYPES}
         multiple
         hidden
         onChange={(event) => {
@@ -86,9 +91,9 @@ export function AttachButton({
       <button
         type="button"
         className="attach-button"
-        aria-label="Attach screenshot"
-        title="Attach screenshot (or paste / drop an image)"
-        disabled={disabled || count >= MAX_IMAGES}
+        aria-label="Attach screenshot or PDF"
+        title="Attach screenshots or PDFs (or paste / drop them)"
+        disabled={disabled || attachmentsFull(attachments)}
         onClick={() => input.current?.click()}
       >
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
@@ -118,10 +123,17 @@ export function AttachmentTray({
   if (!attachments.length) return null;
 
   return (
-    <ul className="attachment-tray" aria-label="Attached screenshots">
+    <ul className="attachment-tray" aria-label="Attachments">
       {attachments.map((item) => (
-        <li key={item.id} className="attachment">
-          <img src={item.preview} alt={item.name} />
+        <li
+          key={item.id}
+          className={item.kind === "document" ? "attachment attachment-document" : "attachment"}
+        >
+          {item.kind === "image" ? (
+            <img src={item.preview} alt={item.name} />
+          ) : (
+            <DocumentChip name={item.name} pages={item.pages} truncated={item.truncated} />
+          )}
           <button
             type="button"
             aria-label={`Remove ${item.name}`}
@@ -133,5 +145,29 @@ export function AttachmentTray({
         </li>
       ))}
     </ul>
+  );
+}
+
+/** An attached PDF: its name and length, standing in for the text sent with the prompt. */
+export function DocumentChip({
+  name,
+  pages,
+  truncated,
+}: {
+  name: string;
+  pages: number;
+  truncated?: boolean;
+}) {
+  return (
+    <span className="document-chip" title={truncated ? `${name}: text truncated` : name}>
+      <DocumentIcon className="document-chip-icon" aria-hidden="true" />
+      <span className="document-chip-text">
+        <span className="document-chip-name">{name}</span>
+        <span className="document-chip-meta">
+          PDF · {pages} page{pages === 1 ? "" : "s"}
+          {truncated ? " · truncated" : ""}
+        </span>
+      </span>
+    </span>
   );
 }

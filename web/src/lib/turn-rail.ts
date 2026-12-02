@@ -147,8 +147,8 @@ function sessionMessagePreview(message: SessionMessage) {
   return `${message.failed ? "Failed" : "Report"}: ${message.text}`;
 }
 
-/** A prompt as the rail's one line: what it was about, or its screenshots when it has no words. */
-function promptPreview(raw: string, images = 0) {
+/** A prompt as the rail's one line: what it was about, or its attachments when it has no words. */
+function promptPreview(raw: string, images = 0, documents = 0) {
   // The server's prompt index carries an interrupting message's delivery note; the rail shows its words.
   const text = stripInterruptNote(raw);
   // A scheduled prompt previews as what it asks, a wake-up as its outcome and a session's message as its words, not their labels.
@@ -161,7 +161,11 @@ function promptPreview(raw: string, images = 0) {
 
   const line = clamp(flatten(dropLeadingQuote(body)), MAX_PREVIEW);
 
-  return line || (images === 1 ? "Screenshot" : images ? `${images} screenshots` : "");
+  return (
+    line ||
+    (images === 1 ? "Screenshot" : images ? `${images} screenshots` : "") ||
+    (documents === 1 ? "PDF" : documents ? `${documents} PDFs` : "")
+  );
 }
 
 function replyPreview(text: string) {
@@ -177,7 +181,7 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
 
     const preview = delivered
       ? promptPreview(sessionMessagePreview(delivered))
-      : promptPreview(turn.prompt.text, turn.prompt.images);
+      : promptPreview(turn.prompt.text, turn.prompt.images, turn.prompt.documents?.length);
 
     if (!preview) return [];
 
@@ -198,7 +202,7 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
 /** Rail marks for prompts the server indexed, for turns the browser hasn't loaded yet. */
 export function indexedMarks(prompts: (typeof PromptIndex.Type)["prompts"]): RailMark[] {
   return prompts.flatMap((prompt) => {
-    const preview = promptPreview(prompt.text, prompt.images);
+    const preview = promptPreview(prompt.text, prompt.images, prompt.documents);
 
     if (!preview) return [];
 
