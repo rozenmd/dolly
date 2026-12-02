@@ -3,7 +3,7 @@ import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:tes
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CompactionEntry, type ConversationId, type EntryDraft } from "@earendil-works/pi-durable";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { headers, signIn } from "./session";
 import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
@@ -21,6 +21,8 @@ const leaks = {
   jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.c2lnbmF0dXJldGVzdHZhbHVl",
   pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKjtestpemblockbodyQQ\n-----END RSA PRIVATE KEY-----",
   assignment: "DB_PASSWORD=hunter2zebra",
+  /** Quoted with spaces: JSON escaping its quotes must not hide it from redaction. */
+  quoted: 'export DB_PASSWORD="dollar test password"',
 };
 
 type CodexOutput =
@@ -320,6 +322,7 @@ it("never writes a known secret or a credential shape into the index", async () 
     `AWS ${leaks.aws}, GitHub ${leaks.github}, OpenAI ${leaks.openai}, JWT ${leaks.jwt}`,
     leaks.pem,
     `export ${leaks.assignment}`,
+    leaks.quoted,
   ].join("\n");
 
   model([callTool("schedule_prompt", { prompt, in_minutes: 60 }), answer(`Echo: ${prompt}`)]);
@@ -328,6 +331,33 @@ it("never writes a known secret or a credential shape into the index", async () 
 
   // The final answer is redacted too, so wait for the row that starts with it.
   await indexed(conversationId, (row) => row.text.startsWith("Echo:"));
+
+  // A tool result serialized as JSON, as shell's is, with a quoted credential in its output.
+  await runInDurableObject(agent(), async (instance) => {
+    const result: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: "call_shell",
+      toolName: "shell",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            exitCode: 0,
+            stdout: `${leaks.quoted}\nAPI_TOKEN='zanzibar marmalade'\n`,
+          }),
+        },
+      ],
+      isError: false,
+      timestamp: Date.now(),
+    };
+
+    await instance["harness"].commit(
+      (tx) => tx.appendEntry(conversationId, { kind: "pi.tool-result", model: [result] }),
+      BACKGROUND_CONTEXT,
+    );
+    await instance["transcripts"].index(conversationId);
+  });
+  await indexed(conversationId, (row) => row.tool === "shell");
 
   const text = JSON.stringify(await rows());
   const terms = await vocabulary();
@@ -341,6 +371,8 @@ it("never writes a known secret or a credential shape into the index", async () 
     leaks.jwt,
     "testpemblockbodyqq",
     "hunter2zebra",
+    "dollar test password",
+    "zanzibar marmalade",
   ];
 
   expect(text).toContain("[redacted");
@@ -353,6 +385,8 @@ it("never writes a known secret or a credential shape into the index", async () 
   }
 
   expect(terms).not.toContain("hunter2zebra");
+  expect(terms).not.toContain("dollar");
+  expect(terms).not.toContain("zanzibar");
   expect(terms).not.toContain(leaks.aws.toLowerCase());
 });
 

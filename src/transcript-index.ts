@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import * as Predicate from "effect/Predicate";
-import { redact } from "./diagnostics";
+import { redact, redactedJson, redactText } from "./diagnostics";
 
 /**
  * Transcript search index: a derived, redacted copy of every session's searchable text, kept in
@@ -89,9 +89,9 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
   const compaction = entry.kind === CompactionEntry.kind;
   let seq = 0;
 
-  // Redact before clipping: a secret cut at the limit would no longer match.
-  const add = (part: Omit<TranscriptPart, "seq" | "text">, text: string, limit: number) => {
-    const safe = clip(redact(text, secrets).trim(), limit);
+  // Callers redact first and this clips after: a secret cut at the limit would no longer match.
+  const add = (part: Omit<TranscriptPart, "seq" | "text">, redacted: string, limit: number) => {
+    const safe = clip(redacted.trim(), limit);
 
     seq += 1;
 
@@ -106,23 +106,29 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
         .replace(SUMMARY_PREFIX, "")
         .replace(SUMMARY_SUFFIX, "");
 
-      add({ role: "compaction", kind: "summary", at }, summary, TEXT_CHARS);
+      add({ role: "compaction", kind: "summary", at }, redact(summary, secrets), TEXT_CHARS);
     } else if (message.role === "user") {
-      add({ role: "user", kind: "text", at }, textOf(message.content), TEXT_CHARS);
+      add({ role: "user", kind: "text", at }, redact(textOf(message.content), secrets), TEXT_CHARS);
     } else if (message.role === "assistant") {
-      add({ role: "assistant", kind: "text", at }, textOf(message.content), TEXT_CHARS);
+      add(
+        { role: "assistant", kind: "text", at },
+        redact(textOf(message.content), secrets),
+        TEXT_CHARS,
+      );
 
       for (const block of message.content)
         if (block.type === "toolCall" && !UNINDEXED_TOOLS.has(block.name))
           add(
             { role: "assistant", kind: "toolCall", tool: block.name, at },
-            `${block.name} ${JSON.stringify(block.arguments ?? {})}`,
+            // Each argument is redacted before JSON escaping could hide a quoted secret.
+            `${block.name} ${redactedJson(block.arguments ?? {}, secrets)}`,
             TOOL_TEXT_CHARS,
           );
     } else if (message.role === "toolResult" && !UNINDEXED_TOOLS.has(message.toolName)) {
       add(
         { role: "toolResult", kind: "toolResult", tool: message.toolName, at },
-        textOf(message.content),
+        // A serialized result (shell's JSON) is redacted value by value, like arguments.
+        redactText(textOf(message.content), secrets),
         TOOL_TEXT_CHARS,
       );
     }
