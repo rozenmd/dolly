@@ -68,7 +68,11 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
         steering: input.value.mode === "steer",
         editable:
           owned.has(input.value.id) &&
-          (Schema.is(Schema.String)(content) || content.every((block) => block.type === "text")),
+          // Screenshots and PDFs can't go back into a draft.
+          (Schema.is(Schema.String)(content) ||
+            content.every(
+              (block) => block.type === "text" && !(block.text && parseDocumentBlock(block.text)),
+            )),
       },
     ];
   });

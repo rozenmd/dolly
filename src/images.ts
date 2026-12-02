@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 import * as Schema from "effect/Schema";
+import { MAX_DOCUMENTS, MAX_DOCUMENT_JSON_BYTES } from "./documents";
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGES = 4;
@@ -11,8 +12,12 @@ export const ScreenshotReference = Schema.String.check(
 
 const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 
-/** Allow four maximum-sized images plus text and JSON overhead, only on the prompt route. */
-export const MAX_PROMPT_BYTES = MAX_IMAGES * MAX_BASE64_LENGTH + 256 * 1024;
+/**
+ * Allow four maximum-sized images and four maximum-sized PDFs' text plus text and JSON overhead,
+ * only on the prompt route.
+ */
+export const MAX_PROMPT_BYTES =
+  MAX_IMAGES * MAX_BASE64_LENGTH + MAX_DOCUMENTS * MAX_DOCUMENT_JSON_BYTES + 256 * 1024;
 
 export const PromptImage = Schema.Struct({
   mimeType: Schema.Literals(["image/png", "image/jpeg", "image/gif", "image/webp"]),

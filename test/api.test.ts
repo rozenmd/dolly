@@ -1,7 +1,8 @@
 import { SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import { headers, signIn } from "./session";
-import { MAX_PROMPT_BYTES } from "../src/images";
+import { MAX_DOCUMENT_CHARS, MAX_DOCUMENTS } from "../src/documents";
+import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PROMPT_BYTES } from "../src/images";
 import { env } from "cloudflare:workers";
 
 beforeEach(signIn);
@@ -184,6 +185,31 @@ describe("Hono Worker in workerd", () => {
         })
       ).status,
     ).toBe(413);
+  });
+  it("admits the largest prompt the composer allows: four maximum images and four maximum PDFs", async () => {
+    const image = { mimeType: "image/png", data: btoa("x".repeat(MAX_IMAGE_BYTES)) };
+
+    const document = {
+      name: "報告書.pdf",
+      mimeType: "application/pdf",
+      pages: 100,
+      // Three UTF-8 bytes per character, and a quote JSON escapes.
+      text: '日"'.repeat(MAX_DOCUMENT_CHARS / 2),
+    };
+
+    const response = await SELF.fetch("https://worker/api/sessions/missing/messages", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: "x".repeat(32_768),
+        requestId: crypto.randomUUID(),
+        images: Array.from({ length: MAX_IMAGES }, () => image),
+        documents: Array.from({ length: MAX_DOCUMENTS }, () => document),
+      }),
+    });
+
+    // Past the size limit and validation: only the session is missing.
+    expect(response.status).toBe(404);
   });
   it("retains the 64 KiB limit on other API routes", async () => {
     const response = await SELF.fetch("https://worker/api/sessions", {

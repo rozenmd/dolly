@@ -25,7 +25,11 @@ export async function extractPdfText(file: Blob, name: string): Promise<Extracte
 
   pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
 
-  const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(await file.arrayBuffer()),
+    // Served by web/vite.config.ts; the worker fetches them, so the URL must be absolute.
+    cMapUrl: new URL("/assets/pdfjs-cmaps/", location.href).href,
+  });
 
   try {
     const pdf = await task.promise.catch((cause: unknown) => {

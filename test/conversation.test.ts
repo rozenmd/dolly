@@ -272,6 +272,22 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     expect(await taken.json()).toEqual({ content: "Fix the typo" });
     expect((await queue(id, `/${edited}/edit`, "POST")).status).toBe(409);
 
+    // A message with an attached PDF can't go back into a draft: refused, and still queued.
+    const attached = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: "",
+        requestId: crypto.randomUUID(),
+        documents: [{ name: "a.pdf", mimeType: "application/pdf", pages: 1, text: "PDF text" }],
+      }),
+    });
+
+    const pdf = (await attached.json<{ submissionId: number }>()).submissionId;
+
+    expect((await queue(id, `/${pdf}/edit`, "POST")).status).toBe(409);
+    expect((await queue(id, `/${pdf}`, "DELETE")).status).toBe(200);
+
     // Reordering must name exactly the queued follow-ups; steers keep their place.
     expect((await reorder([b, a])).status).toBe(409);
     expect((await reorder([b, a, foreign, steered])).status).toBe(409);

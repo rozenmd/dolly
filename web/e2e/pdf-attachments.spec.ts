@@ -1,5 +1,5 @@
 import { expect, test } from "./browser";
-import { pdf } from "./pdf";
+import { japanesePdf, pdf } from "./pdf";
 
 type Prompt = {
   content: string;
@@ -128,7 +128,16 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
   await expect(page.getByText("scan.pdf has no selectable text", { exact: false })).toBeVisible();
   await expect(composer.locator(".document-chip")).toHaveCount(0);
 
-  // A dropped PDF whose type the platform left empty is still read; alone, it is the message.
+  // Text in a font using one of Adobe's predefined CMaps (common in Japanese PDFs) needs the
+  // CMaps the app serves; without them pdf.js reads nothing and the PDF looks scanned.
+  await composer.locator('input[type="file"]').setInputFiles({
+    name: "japanese.pdf",
+    mimeType: "application/pdf",
+    buffer: japanesePdf("日本語の報告書"),
+  });
+  await expect(composer.getByText("japanese.pdf")).toBeVisible();
+
+  // A dropped PDF whose type the platform left empty is still read; with no words, they are the message.
   await composer.evaluate((element, data) => {
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(
@@ -141,6 +150,10 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
   await expect(composer.locator(".document-chip")).toHaveCount(0);
 
   expect(sent[1].content).toBe("");
-  expect(sent[1].documents?.[0]).toMatchObject({ name: "Dropped.PDF", pages: 2 });
-  expect(sent[1].documents?.[0].text).toContain("Churn fell to 3%");
+  expect(sent[1].documents?.map(({ name, pages }) => ({ name, pages }))).toEqual([
+    { name: "japanese.pdf", pages: 1 },
+    { name: "Dropped.PDF", pages: 2 },
+  ]);
+  expect(sent[1].documents?.[0].text).toBe("[Page 1]\n日本語の報告書");
+  expect(sent[1].documents?.[1].text).toContain("Churn fell to 3%");
 });

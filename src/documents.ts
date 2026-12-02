@@ -12,6 +12,12 @@ export const MAX_DOCUMENTS = 4;
 /** Extracted text kept per document; the browser truncates longer text and says so. */
 export const MAX_DOCUMENT_CHARS = 100_000;
 
+/**
+ * The most one document adds to a prompt's JSON body: JSON escapes a control character as six
+ * bytes (`\u0000`), more than any other character takes, plus its name and other fields.
+ */
+export const MAX_DOCUMENT_JSON_BYTES = 6 * MAX_DOCUMENT_CHARS + 4 * 1024;
+
 export const PromptDocument = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
   mimeType: Schema.Literal("application/pdf"),
