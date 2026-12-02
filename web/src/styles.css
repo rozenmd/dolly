@@ -2867,6 +2867,50 @@ code.summary-label {
   font-size: 0.85em;
   opacity: 0.7;
 }
+.document-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 240px;
+  height: 64px;
+  padding: 0 12px 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgb(127 127 127 / 30%);
+  background: rgb(127 127 127 / 8%);
+}
+.document-chip-icon {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  color: #e5484d;
+}
+.document-chip-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.document-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9em;
+}
+.document-chip-meta {
+  font-size: 0.78em;
+  opacity: 0.65;
+}
+.prompt-documents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.prompt-documents .document-chip {
+  height: 44px;
+}
 
 .settings-page {
   display: flex;

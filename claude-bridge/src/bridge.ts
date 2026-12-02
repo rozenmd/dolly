@@ -19,7 +19,7 @@
  *    tail; a diverged or compacted history starts a fresh session with a full flat-text replay. A
  *    process lost mid-turn (or a turn the client abandoned) resumes at the last finished turn and
  *    replays the rounds since as text.
- *  - Only the current user turn's images reach the SDK, as structured content.
+ *  - Only the current user turn's images and PDFs reach the SDK, as structured content.
  *  - A session's Claude Code process stays running between its requests (streaming input), so a
  *    follow-up skips the CLI's start-up, which takes seconds on a container's CPU. A request that
  *    needs other options, or finds the process gone, starts a new one that resumes the session.
@@ -91,7 +91,7 @@ export const DISALLOWED_BUILTINS = [
   "Workflow",
 ];
 
-/** Anthropic's own Messages API request limit: Dolly's four 5 MiB images fit, base64 and all. */
+/** Anthropic's own Messages API request limit: Dolly's 20 MiB of attachments fit, base64 and all. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_SESSIONS = 500;
 const HEARTBEAT_MS = 15_000;
@@ -922,7 +922,7 @@ export function createBridge(options: BridgeOptions) {
     const extra = rest.length > 0 ? sdkTurn(rest) : undefined;
 
     const message =
-      extra && (extra.current.trim() || extra.images.length > 0)
+      extra && (extra.current.trim() || extra.images.length > 0 || extra.documents.length > 0)
         ? userMessage(sdkTurnContent(extra) ?? sdkTurnText(extra))
         : undefined;
 

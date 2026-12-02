@@ -45,7 +45,7 @@ import { formatToolOutput, oneLine } from "../lib/tool-output";
 import { IconButton, Textarea } from "./ui";
 import { TurnRail } from "./turn-rail";
 import { markEntry, railMarks, wholeRail, type RailMark } from "../lib/turn-rail";
-import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
+import { AttachButton, AttachmentTray, DocumentChip, useAttachmentInput } from "./attachments";
 import { ScheduleButton } from "./schedule";
 import { CiWaitStrip } from "./ci-wait";
 import { MessageQueue } from "./queue";
@@ -496,6 +496,15 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
                 <p className="prompt-images">
                   📎 {turn.prompt.images} screenshot{turn.prompt.images === 1 ? "" : "s"} attached
                 </p>
+              )}
+              {turn.prompt.documents && (
+                <ul className="prompt-documents" aria-label="Attached PDFs">
+                  {turn.prompt.documents.map((document, index) => (
+                    <li key={index}>
+                      <DocumentChip name={document.name} pages={document.pages} />
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           </article>
@@ -1323,7 +1332,7 @@ export function Composer({
           <div className="composer-toolbar">
             <AttachButton
               disabled={pending || input.reading}
-              count={attachments.length}
+              attachments={attachments}
               onFiles={(files) => void input.add(files)}
             />
             <ScheduleButton
@@ -1333,7 +1342,7 @@ export function Composer({
               activity={activity}
               unavailable={
                 attachments.length
-                  ? "Screenshots can't be sent later; remove them first"
+                  ? "Attachments can't be sent later; remove them first"
                   : undefined
               }
               onScheduled={() => setDrafts((values) => ({ ...values, [draftKey]: "" }))}

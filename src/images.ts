@@ -1,6 +1,14 @@
 import { Buffer } from "node:buffer";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 import * as Schema from "effect/Schema";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_DOCUMENT_PAGES,
+  decodeBase64,
+  missingDocument,
+  omittedDocument,
+  parseDocumentBlock,
+} from "./documents";
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGES = 4;
@@ -11,22 +19,17 @@ export const ScreenshotReference = Schema.String.check(
 
 const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 
-/** Allow four maximum-sized images plus text and JSON overhead, only on the prompt route. */
-export const MAX_PROMPT_BYTES = MAX_IMAGES * MAX_BASE64_LENGTH + 256 * 1024;
+/**
+ * A prompt's attachments together (screenshots and PDFs) as base64, plus text and JSON overhead,
+ * only on the prompt route.
+ */
+export const MAX_PROMPT_BYTES = 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3) + 256 * 1024;
 
 export const PromptImage = Schema.Struct({
   mimeType: Schema.Literals(["image/png", "image/jpeg", "image/gif", "image/webp"]),
   data: Schema.String.check(
     Schema.isMaxLength(MAX_BASE64_LENGTH),
-    Schema.makeFilter((data) => {
-      if (!data.length || data.length > MAX_BASE64_LENGTH || data.length % 4 !== 0) return false;
-
-      const bytes = Buffer.from(data, "base64");
-
-      return (
-        bytes.length > 0 && bytes.length <= MAX_IMAGE_BYTES && bytes.toString("base64") === data
-      );
-    }),
+    Schema.makeFilter((data) => decodeBase64(data, MAX_IMAGE_BYTES) !== undefined),
   ),
 });
 
@@ -66,26 +69,63 @@ export const omittedImage = (reference: string) =>
 
 type Block = TextContent | ImageContent;
 
+const DEFAULT_BUDGET = {
+  bytes: MAX_HYDRATED_IMAGE_BYTES,
+  images: MAX_HYDRATED_IMAGES,
+  total: MAX_ATTACHMENT_BYTES,
+  pages: MAX_DOCUMENT_PAGES,
+};
+
 /**
  * Request-only hydration: never write base64 back into Pi entries, submissions or task state.
- * The newest user prompt's own attachments are always hydrated: prompt admission already bounds
- * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`), and the model must see what the owner just sent. They
- * are debited from the budget first; other images are hydrated newest first within what is left of `MAX_HYDRATED_IMAGE_BYTES` and
- * `MAX_HYDRATED_IMAGES`, one at a time; older ones become a text note naming their reference,
- * which the history keeps.
+ * The newest user prompt's own attachments are always included: prompt admission already bounds
+ * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`, `MAX_DOCUMENT_PAGES` pages, `MAX_ATTACHMENT_BYTES` in
+ * all), and the model must see what the owner just sent. They are debited from the budget first;
+ * other attachments follow newest first within what is left, one at a time, and older ones become a
+ * text note, which the history keeps.
+ *
+ * Images are hydrated here, within `MAX_HYDRATED_IMAGE_BYTES` and `MAX_HYDRATED_IMAGES`. PDFs stay
+ * document blocks for `attachDocuments` to swap in once the provider payload exists (Pi messages
+ * can't hold a PDF); they only spend the budget. Everything together stays within
+ * `MAX_ATTACHMENT_BYTES` and `MAX_DOCUMENT_PAGES`, so the request fits the providers' limits.
  */
-export async function resolveImages(
+export async function resolveAttachments(
   bucket: R2Bucket,
   messages: readonly Message[],
-  budget = { bytes: MAX_HYDRATED_IMAGE_BYTES, images: MAX_HYDRATED_IMAGES },
+  budget: Partial<typeof DEFAULT_BUDGET> = {},
 ): Promise<Message[]> {
-  let bytes = budget.bytes;
-  let images = budget.images;
-  // Once one image is left out, every older one is too, so a request never skips back in time.
+  let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...budget };
+  // Once one attachment is left out, every older one is too, so a request never skips back in time.
   let full = false;
 
-  const hydrate = async (block: Block, required: boolean): Promise<Block> => {
-    if (block.type !== "image" || !block.data.startsWith("r2://")) return block;
+  const document = async (block: TextContent, required: boolean): Promise<Block> => {
+    const attached = parseDocumentBlock(block.text);
+
+    if (!attached) return block;
+
+    if (!required && full) return { type: "text", text: omittedDocument(attached.name) };
+
+    // The size only: attachDocuments reads the PDF once the provider payload is built.
+    const head = await bucket.head(attached.reference.slice(5));
+
+    if (!head) return { type: "text", text: missingDocument(attached.name) };
+
+    if (!required && (head.size > total || attached.pages > pages)) {
+      full = true;
+
+      return { type: "text", text: omittedDocument(attached.name) };
+    }
+
+    total -= head.size;
+    pages -= attached.pages;
+
+    return block;
+  };
+
+  const hydrate = async (block: Block, required: boolean, user: boolean): Promise<Block> => {
+    if (block.type === "text") return user ? await document(block, required) : block;
+
+    if (!block.data.startsWith("r2://")) return block;
 
     if (!Schema.is(ScreenshotReference)(block.data))
       throw new Error("Invalid screenshot reference");
@@ -102,7 +142,7 @@ export async function resolveImages(
 
     if (!head) throw new Error("Screenshot is missing from R2");
 
-    if (!required && head.size > bytes) {
+    if (!required && head.size > Math.min(bytes, total)) {
       full = true;
 
       return { type: "text", text: omittedImage(block.data) };
@@ -113,6 +153,7 @@ export async function resolveImages(
     if (!object) throw new Error("Screenshot is missing from R2");
 
     bytes -= head.size;
+    total -= head.size;
     images -= 1;
 
     return { ...block, data: Buffer.from(await object.arrayBuffer()).toString("base64") };
@@ -133,7 +174,7 @@ export async function resolveImages(
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block], required));
+      content.unshift(await hydrate(message.content[block], required, message.role === "user"));
 
     // Per role, so each keeps its own message type without an assertion.
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };

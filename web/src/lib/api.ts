@@ -68,7 +68,11 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
         steering: input.value.mode === "steer",
         editable:
           owned.has(input.value.id) &&
-          (Schema.is(Schema.String)(content) || content.every((block) => block.type === "text")),
+          // Screenshots and PDFs can't go back into a draft.
+          (Schema.is(Schema.String)(content) ||
+            content.every(
+              (block) => block.type === "text" && !(block.text && parseDocumentBlock(block.text)),
+            )),
       },
     ];
   });
@@ -86,6 +90,7 @@ export const Session = Schema.Struct({
 export { SavedSession, SessionUpdateResult } from "../../../src/session-contracts";
 
 import { SavedSession } from "../../../src/session-contracts";
+import { parseDocumentBlock, type DocumentSummary } from "./documents";
 
 const WorkspaceSelection = Schema.Struct({
   repository: Schema.String,
@@ -172,6 +177,8 @@ export type Turn = {
     text: string;
     at?: number;
     images?: number;
+    /** Attached PDFs, shown as chips. */
+    documents?: DocumentSummary[];
     /** Delivered by a schedule rather than typed: shown as a notice, not the owner's bubble. */
     scheduled?: { id: string; at: number };
     /** A wait's wake-up (CI or another session's turn), written for the model: shown as a notice of its outcome. */
@@ -204,14 +211,37 @@ function queuedText(content: typeof QueuedInput.Type.content) {
   if (text || Schema.is(Schema.String)(content)) return text;
 
   const images = content.filter((block) => block.type === "image").length;
+  const documents = messageDocuments(content).length;
 
-  return images ? `📎 ${images} screenshot${images === 1 ? "" : "s"}` : text;
+  const labels = [
+    ...(images ? [`${images} screenshot${images === 1 ? "" : "s"}`] : []),
+    ...(documents ? [`${documents} PDF${documents === 1 ? "" : "s"}`] : []),
+  ];
+
+  return labels.length ? `📎 ${labels.join(", ")}` : text;
 }
 
+/** Text of a message's text blocks; an attached PDF's block is a chip, not its text. */
 function messageText(message: typeof Message.Type) {
   return Schema.is(Schema.String)(message.content)
     ? message.content
-    : message.content.flatMap((block) => (block.text ? [block.text] : [])).join("\n\n");
+    : message.content
+        .flatMap((block) =>
+          block.text && (message.role !== "user" || !parseDocumentBlock(block.text))
+            ? [block.text]
+            : [],
+        )
+        .join("\n\n");
+}
+
+function messageDocuments(content: (typeof Message.Type)["content"]) {
+  return Schema.is(Schema.String)(content)
+    ? []
+    : content.flatMap((block) => {
+        const document = block.type === "text" && block.text && parseDocumentBlock(block.text);
+
+        return document ? [document] : [];
+      });
 }
 
 /** Groups a flat Pi transcript into prompt/response turns, folding tool calls into steps. */
@@ -299,6 +329,10 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         : message.content.filter((block) => block.type === "image").length;
 
       if (images) prompt.images = images;
+
+      const documents = messageDocuments(message.content);
+
+      if (documents.length) prompt.documents = documents;
 
       turns.push({
         id,
@@ -507,6 +541,8 @@ export type ApiBody = {
   /** When a scheduled message is sent, as ISO 8601. */
   at?: string;
   images?: readonly { mimeType: string; data: string }[];
+  /** Attached PDFs, sent to the model as the files themselves. */
+  documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
   /** While a run works: join it at its next step instead of queueing for the next turn. */
   steer?: boolean;
   /** The sidebar's section of workspaces the chief of staff started is open (preferences). */

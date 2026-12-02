@@ -5,7 +5,8 @@
  * Ported from Open Session's anthropic-bridge.ts (MIT, see third_party/opensession/LICENSE):
  * history replays as flat text, tool results unwrap to their labelled output so the model reads
  * them as the outcome of the call before them, and only the current user turn's images reach the
- * SDK as real content blocks. Earlier images leave a placeholder and are never re-sent.
+ * SDK as real content blocks; earlier ones leave a placeholder and are never re-sent. PDFs in a
+ * replay are re-sent too: the Worker bounds which ones a request carries.
  */
 import { z } from "zod";
 
@@ -37,6 +38,17 @@ const Image = z.object({
   ]),
 });
 
+/** An attached PDF, as Dolly sends one (src/documents.ts). */
+const Document = z.object({
+  type: z.literal("document"),
+  source: z.object({
+    type: z.literal("base64"),
+    media_type: z.literal("application/pdf"),
+    data: z.string(),
+  }),
+  title: z.string().optional(),
+});
+
 const ToolUse = z.object({
   type: z.literal("tool_use"),
   id: z.string(),
@@ -59,11 +71,13 @@ export type ToolResultBlock = z.infer<typeof ToolResult>;
  */
 const Other = z.object({ type: z.string() }).transform(() => ({ type: "other" as const }));
 
-export const ContentBlock = z.union([Text, Image, ToolUse, ToolResult, Other]);
+export const ContentBlock = z.union([Text, Image, Document, ToolUse, ToolResult, Other]);
 
 export type ContentBlock = z.infer<typeof ContentBlock>;
 
 export type ImageBlock = z.infer<typeof Image>;
+
+export type DocumentBlock = z.infer<typeof Document>;
 
 export const Message = z.object({
   role: z.enum(["user", "assistant"]),
@@ -141,8 +155,18 @@ export function systemText(system: MessagesRequest["system"]) {
 /** What a replay leaves where an earlier turn carried an image. */
 export const PRIOR_IMAGE_PLACEHOLDER = "[image previously attached]";
 
+/**
+ * What a replay leaves where an earlier turn carried a PDF. Unlike images, the PDF itself still
+ * goes with the turn (`sdkTurn`): the Worker already budgets which PDFs a request carries.
+ */
+export const priorDocumentPlaceholder = (title = "document") =>
+  `[PDF attached earlier: ${title}, included with this message]`;
+
 /** Text for a current turn whose only content is an image: an empty prompt reads as no turn. */
 export const IMAGE_ONLY_PROMPT = "(see the attached image)";
+
+/** Text for a current turn whose only content is attachments, PDFs among them. */
+export const ATTACHMENTS_ONLY_PROMPT = "(see the attachments)";
 
 /** What a replay puts before a tool call's output. */
 export const TOOL_RESULT_LABEL = "[tool result]";
@@ -159,6 +183,8 @@ export function flattenMessageText(content: Message["content"], markImages = fal
   for (const block of content) {
     if (block.type === "text" && block.text) parts.push(block.text);
     else if (block.type === "image" && markImages) parts.push(PRIOR_IMAGE_PLACEHOLDER);
+    else if (block.type === "document" && markImages)
+      parts.push(priorDocumentPlaceholder(block.title));
     else if (block.type === "tool_use")
       parts.push(`[called tool ${block.name} with ${JSON.stringify(block.input ?? {})}]`);
     else if (block.type === "tool_result") {
@@ -219,6 +245,17 @@ export function turnImages(messages: readonly Message[]) {
   return images.slice(-MAX_TURN_IMAGES);
 }
 
+/** PDFs in user messages, all of them: Dolly bounds them by pages and bytes before sending. */
+export function turnDocuments(messages: readonly Message[]) {
+  const documents: DocumentBlock[] = [];
+
+  for (const message of messages)
+    if (message.role === "user" && Array.isArray(message.content))
+      for (const block of message.content) if (block.type === "document") documents.push(block);
+
+  return documents;
+}
+
 /** One SDK turn built from a delivered slice of the conversation. */
 export type SdkTurn = {
   /** Replayed history before the current turn, images as placeholders. */
@@ -227,6 +264,8 @@ export type SdkTurn = {
   current: string;
   /** The current user turn's images, delivered as real content blocks. */
   images: ImageBlock[];
+  /** PDFs in everything the SDK session hasn't seen, replayed history included, as real blocks. */
+  documents: DocumentBlock[];
 };
 
 /**
@@ -242,6 +281,7 @@ export function sdkTurn(messages: readonly Message[], seen = 0): SdkTurn {
     history: replayConversation(delivered.slice(0, from), true),
     current: replayConversation(current),
     images: turnImages(current),
+    documents: turnDocuments(delivered),
   };
 }
 
@@ -250,13 +290,17 @@ export function sdkTurnText(turn: SdkTurn) {
   return [turn.history, turn.current].filter(Boolean).join("\n\n");
 }
 
-/** Structured user content for a turn carrying images, or null for a plain-text turn. */
+/** Structured user content for a turn carrying images or PDFs, or null for a plain-text turn. */
 export function sdkTurnContent(turn: SdkTurn) {
-  if (turn.images.length === 0) return null;
-  const content: Array<z.infer<typeof Text> | ImageBlock> = [];
+  if (turn.images.length === 0 && turn.documents.length === 0) return null;
+  const content: Array<z.infer<typeof Text> | ImageBlock | DocumentBlock> = [];
+  const empty = turn.documents.length ? ATTACHMENTS_ONLY_PROMPT : IMAGE_ONLY_PROMPT;
 
   if (turn.history) content.push({ type: "text", text: turn.history });
-  content.push(...turn.images, { type: "text", text: turn.current.trim() || IMAGE_ONLY_PROMPT });
+  content.push(...turn.documents, ...turn.images, {
+    type: "text",
+    text: turn.current.trim() || empty,
+  });
 
   return content;
 }

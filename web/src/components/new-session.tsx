@@ -13,7 +13,7 @@ import { ArrowUturnLeftIcon } from "@heroicons/react/16/solid";
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
 import { RepositoryPicker } from "./repositories";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
-import { imagesBody, type Attachment } from "../lib/images";
+import { attachmentsBody, type Attachment } from "../lib/images";
 
 /** Create the conversation only on submit; retries reuse both its ID and prompt receipt. */
 export function NewSessionComposer({
@@ -134,7 +134,7 @@ export function NewSessionComposer({
       await request(`/sessions/${encodeURIComponent(session.id)}/messages`, {
         content: content.trim(),
         requestId: requestId.current,
-        ...imagesBody(attachments),
+        ...attachmentsBody(attachments),
       });
       onCreated(session);
     } catch (cause) {
@@ -207,7 +207,7 @@ export function NewSessionComposer({
           <div className="composer-tools">
             <AttachButton
               disabled={pending || input.reading || Boolean(created)}
-              count={attachments.length}
+              attachments={attachments}
               onFiles={(files) => void input.add(files)}
             />
             <button type="button" className="ghost-button" disabled={pending} onClick={onImport}>

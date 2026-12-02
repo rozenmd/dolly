@@ -5,6 +5,7 @@ import {
   UserEntry,
   type EntryDraft,
 } from "@earendil-works/pi-durable";
+import { documentBlock } from "./document-block";
 import type { Env } from "./env";
 
 /**
@@ -41,7 +42,10 @@ const assistant = (content: AssistantMessage["content"], timestamp: number): Ass
   timestamp,
 });
 
-/** The seeded transcript: a prompt, a shell call and its output, and an answer. */
+/**
+ * The seeded transcript: a prompt, a shell call and its output, and an answer, then a prompt with
+ * an attached PDF and its answer.
+ */
 export function devTranscript(now: number): EntryDraft[] {
   return [
     {
@@ -85,6 +89,32 @@ export function devTranscript(now: number): EntryDraft[] {
             },
           ],
           now + 3_000,
+        ),
+      ],
+    },
+    {
+      kind: UserEntry.kind,
+      model: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Does the README match this design doc?" },
+            documentBlock({
+              name: "design-doc.pdf",
+              pages: 3,
+              reference: `r2://documents/pdf/${"0".repeat(64)}`,
+            }),
+          ],
+          timestamp: now + 4_000,
+        },
+      ],
+    },
+    {
+      kind: AssistantEntry.kind,
+      model: [
+        assistant(
+          [{ type: "text", text: "Yes: both describe Dolly as coding agents on Cloudflare." }],
+          now + 5_000,
         ),
       ],
     },

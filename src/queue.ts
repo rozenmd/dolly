@@ -8,20 +8,28 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { parseDocumentBlock } from "./document-block";
 
 /** The kind of `OwnerInputDoc`, sent with a non-empty queue so the browser knows which messages it may edit. */
 export const OWNER_INPUTS_DOC = "app.owner-inputs";
 
+/** Text the owner typed: an attached PDF's text block can't go back into a draft either. */
 const EditableContent = Schema.Union([
   Schema.String,
-  Schema.Array(Schema.Struct({ type: Schema.Literal("text"), text: Schema.String })),
+  Schema.Array(
+    Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }).check(
+      Schema.makeFilter((block) =>
+        parseDocumentBlock(block.text) ? "An attached PDF can't be edited" : undefined,
+      ),
+    ),
+  ),
 ]);
 
 const QueuedItems = Schema.Struct({ items: Schema.Array(Schema.Unknown) });
 
 /**
  * The text of a queued input that can go back into the composer: plain text, or text blocks only.
- * A screenshot can't be restored into a draft, so a message carrying one has none.
+ * A screenshot or PDF can't be restored into a draft, so a message carrying one has none.
  */
 export function editableText(item: Extract<InboxItem, { mode: "followUp" | "steer" }>) {
   return Option.getOrUndefined(

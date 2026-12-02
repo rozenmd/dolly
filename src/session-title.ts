@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { Cursor, Harness } from "@earendil-works/pi-durable";
+import { parseDocumentBlock } from "./document-block";
 
 /**
  * Generated session titles, ported from opensession's `generated-titles.ts`: a short 3–6 word
@@ -29,7 +30,16 @@ export function messageText(message: Message) {
 
   return Schema.is(Schema.String)(message.content)
     ? message.content
-    : message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+    : message.content
+        .flatMap((block) => {
+          if (block.type !== "text") return [];
+
+          // An attached PDF names itself; its whole text would crowd out the owner's words.
+          const document = parseDocumentBlock(block.text);
+
+          return [document ? `[Attached PDF: ${document.name}]` : block.text];
+        })
+        .join("\n");
 }
 
 /** The one-shot prompt: opensession's naming instructions, judged against the latest request. */

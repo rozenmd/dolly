@@ -44,15 +44,27 @@ describe("queued messages", () => {
                   { type: "image", data: "r2://screenshots/png/abc", mimeType: "image/png" },
                 ],
               },
+              {
+                id: 5,
+                mode: "followUp",
+                content: [
+                  { type: "text", text: "With a PDF" },
+                  {
+                    type: "text",
+                    text: '<document name="a.pdf" type="application/pdf" pages="1" ref="r2://documents/pdf/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />',
+                  },
+                ],
+              },
             ],
           },
-          "app.owner-inputs": { submissions: [2, 4] },
+          "app.owner-inputs": { submissions: [2, 4, 5] },
         },
-      }).map(({ id, editable }) => ({ id, editable })),
+      }).map(({ id, text, editable }) => ({ id, text, editable })),
     ).toEqual([
-      { id: 2, editable: true },
-      { id: 3, editable: false },
-      { id: 4, editable: false },
+      { id: 2, text: "Typed", editable: true },
+      { id: 3, text: "Review feedback", editable: false },
+      { id: 4, text: "With a screenshot", editable: false },
+      { id: 5, text: "With a PDF", editable: false },
     ]);
   });
 
