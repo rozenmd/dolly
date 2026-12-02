@@ -82,6 +82,13 @@ export function WorkspaceApp() {
   const [setupError, setSetupError] = useState("");
   const [sessions, setSessions] = useState<readonly SavedSession[]>([]);
   const sessionListRef = useRef(sessions);
+
+  // Titles saving now, by session: shown over the list until the server answers, never cached.
+  const [pendingTitles, setPendingTitles] = useState<
+    Readonly<Record<string, { title: string; attempt: number }>>
+  >({});
+
+  const renameAttempts = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
@@ -123,6 +130,10 @@ export function WorkspaceApp() {
   const indexing = useRef<string>(undefined);
   const before = snapshot?.before;
   const connected = Boolean(auth?.user);
+
+  const shownTitle = (item: { id: string; title: string }) =>
+    pendingTitles[item.id]?.title ?? item.title;
+
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
   const summaryShown = Boolean(session && !feed && summary.open);
@@ -140,7 +151,7 @@ export function WorkspaceApp() {
   const rows = connected
     ? sessions.map((item) => ({
         id: item.id,
-        title: item.title || "Untitled session",
+        title: shownTitle(item) || "Untitled session",
         repository: item.repository,
         updatedAt: item.updatedAt,
         archived: item.archived,
@@ -662,27 +673,29 @@ export function WorkspaceApp() {
   }
 
   /**
-   * Renames a session: the new title shows at once and is rolled back if the server refuses it.
-   * Resolves to the refusal for the editor to show inline, or undefined once saved.
+   * Renames a session: the new title shows at once and goes away if the server refuses it.
+   * Resolves to the refusal for the editor to show inline, or undefined once saved or superseded.
    */
   async function renameSession(id: string, title: string) {
-    const previous = sessionListRef.current.find((item) => item.id === id)?.title;
+    const confirmed = sessionListRef.current.find((item) => item.id === id)?.title;
 
-    if (previous === undefined) return "Session not found";
+    if (confirmed === undefined) return "Session not found";
 
     // Shown trimmed, as the server saves it; the server alone decides what is allowed.
     const shown = title.trim();
+    const attempt = ++renameAttempts.current;
 
-    if (shown === previous) return undefined;
+    // Shown from memory only: the cached list (localStorage) gets the server's redacted title.
+    setPendingTitles((current) => ({ ...current, [id]: { title: shown, attempt } }));
 
-    const show = (from: string, to: string) =>
-      updateSessions((current) =>
-        current.some((item) => item.id === id && item.title === from)
-          ? current.map((item) => (item.id === id ? { ...item, title: to } : item))
-          : current,
-      );
+    // Only the latest rename of a session settles what it shows; an earlier one just saves.
+    const settle = () =>
+      setPendingTitles((current) => {
+        if (current[id]?.attempt !== attempt) return current;
+        const { [id]: _settled, ...rest } = current;
 
-    show(previous, shown);
+        return rest;
+      });
 
     try {
       const saved = decodeRename(
@@ -690,11 +703,15 @@ export function WorkspaceApp() {
       );
 
       // The saved title can differ, with a secret redacted.
-      show(shown, saved.title);
+      updateSessions((current) =>
+        current.map((item) => (item.id === id ? { ...item, title: saved.title } : item)),
+      );
+      settle();
 
       return undefined;
     } catch (cause) {
-      show(shown, previous);
+      // Back to whatever the server last confirmed, never to another pending draft.
+      settle();
 
       return cause instanceof Error ? cause.message : "Could not rename the session.";
     }
@@ -1052,10 +1069,10 @@ export function WorkspaceApp() {
                 <button
                   type="button"
                   className="breadcrumb-parent"
-                  title={`Spawned by ${parent.title || "Untitled session"}`}
+                  title={`Spawned by ${shownTitle(parent) || "Untitled session"}`}
                   onClick={() => select(parent.id)}
                 >
-                  {parent.title || "Untitled session"}
+                  {shownTitle(parent) || "Untitled session"}
                 </button>
                 <ChevronRightIcon className="breadcrumb-chevron" />
               </>
@@ -1071,7 +1088,9 @@ export function WorkspaceApp() {
                 onCancel={headerRename.cancel}
               />
             ) : (
-              <h1>{feed ? "Feed" : session ? session.title || "Untitled session" : "dolly"}</h1>
+              <h1>
+                {feed ? "Feed" : session ? shownTitle(session) || "Untitled session" : "dolly"}
+              </h1>
             )}
           </div>
           <div className="header-actions">
@@ -1082,7 +1101,7 @@ export function WorkspaceApp() {
                 label="Rename session"
                 onClick={() => {
                   renaming.current = session.id;
-                  headerRename.start(session.title);
+                  headerRename.start(shownTitle(session));
                 }}
               >
                 <PencilSquareIcon />

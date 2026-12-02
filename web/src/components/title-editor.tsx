@@ -75,7 +75,8 @@ export function TitleEditor({
 /**
  * The state of one rename: closed, or open on a draft with the error that reopened it. Saving
  * closes the editor at once (the caller shows the new title optimistically); a refusal reopens it
- * on the refused text with the server's message. Closing returns focus to `returnFocus`.
+ * on the refused text with the server's message, unless the editor was opened again meanwhile
+ * (for another session, from the header). Closing returns focus to `returnFocus`.
  */
 export function useTitleEdit(
   save: (title: string) => Promise<string | undefined>,
@@ -83,6 +84,8 @@ export function useTitleEdit(
 ) {
   const [editing, setEditing] = useState<{ draft: string; error?: string } | null>(null);
   const refocus = useRef(false);
+  // Each opening is an attempt; a refusal reopens the editor only for the latest one.
+  const attempt = useRef(0);
 
   useEffect(() => {
     if (editing || !refocus.current) return;
@@ -97,13 +100,18 @@ export function useTitleEdit(
 
   return {
     editing,
-    start: (title: string) => setEditing({ draft: title }),
+    start(title: string) {
+      attempt.current++;
+      setEditing({ draft: title });
+    },
     cancel: close,
     async commit(title: string) {
+      const current = attempt.current;
+
       close();
       const error = await save(title);
 
-      if (error) setEditing({ draft: title, error });
+      if (error && attempt.current === current) setEditing({ draft: title, error });
     },
   };
 }
