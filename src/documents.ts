@@ -1,60 +1,162 @@
+import { Buffer } from "node:buffer";
 import type { TextContent } from "@earendil-works/pi-ai";
 import * as Schema from "effect/Schema";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_DOCUMENT_PAGES,
+  PDF_TYPE,
+  documentBlock,
+  parseDocumentBlock,
+} from "./document-block";
+
+export {
+  MAX_ATTACHMENT_BYTES,
+  MAX_DOCUMENT_PAGES,
+  MAX_DOCUMENTS,
+  PDF_TYPE,
+  documentBlock,
+  parseDocumentBlock,
+} from "./document-block";
 
 /**
- * Documents (PDFs) attached to a prompt. Pi's model messages carry only text and images, and the
- * Claude Code bridge flattens history to text, so the browser extracts a PDF's text and the prompt
- * carries it as one delimited text block per document: every provider reads it, and it needs no
- * parser in the Worker or a sandbox to read the file.
+ * PDFs attached to a prompt reach the model as the file itself, the way opencode sends them: an
+ * Anthropic `document` block or a Responses `input_file` part. Pi's messages carry only text and
+ * images, so the prompt keeps each PDF as a one-line `<document … ref="r2://documents/pdf/…" />`
+ * text block naming its R2 copy; `resolveAttachments` (images.ts) budgets them for each request and
+ * `attachDocuments` swaps each one for the provider's native block just before the request is sent.
+ * The bytes never enter Pi's storage.
  */
-export const MAX_DOCUMENTS = 4;
+export const DocumentReference = Schema.String.check(
+  Schema.isPattern(/^r2:\/\/documents\/pdf\/[a-f0-9]{64}$/),
+);
 
-/** Extracted text kept per document; the browser truncates longer text and says so. */
-export const MAX_DOCUMENT_CHARS = 100_000;
+/** Bytes of canonical, non-empty base64 of at most `maxBytes`, or undefined when it isn't. */
+export function decodeBase64(data: string, maxBytes: number) {
+  if (!data.length || data.length > 4 * Math.ceil(maxBytes / 3) || data.length % 4 !== 0)
+    return undefined;
 
-/**
- * The most one document adds to a prompt's JSON body: JSON escapes a control character as six
- * bytes (`\u0000`), more than any other character takes, plus its name and other fields.
- */
-export const MAX_DOCUMENT_JSON_BYTES = 6 * MAX_DOCUMENT_CHARS + 4 * 1024;
+  const bytes = Buffer.from(data, "base64");
+
+  return bytes.length > 0 && bytes.length <= maxBytes && bytes.toString("base64") === data
+    ? bytes
+    : undefined;
+}
+
+/** What canonical base64 decodes to, in bytes, without decoding it. */
+export const base64Size = (data: string) =>
+  (data.length / 4) * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+
+const PDF_MAGIC = Buffer.from("%PDF-");
 
 export const PromptDocument = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
-  mimeType: Schema.Literal("application/pdf"),
-  pages: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(100_000)),
-  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_DOCUMENT_CHARS)),
-  /** The PDF had more text than `MAX_DOCUMENT_CHARS`, so `text` is its beginning. */
-  truncated: Schema.optional(Schema.Boolean),
+  mimeType: Schema.Literal(PDF_TYPE),
+  /** Counted by the browser, which opens the PDF first: requests are bounded by pages. */
+  pages: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_DOCUMENT_PAGES)),
+  data: Schema.String.check(
+    Schema.makeFilter((data) => {
+      const bytes = decodeBase64(data, MAX_ATTACHMENT_BYTES);
+
+      return bytes !== undefined && bytes.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC);
+    }),
+  ),
 });
 
 export type PromptDocument = typeof PromptDocument.Type;
 
-/** Every document block starts with this; the web app and titles recognise it by its first line. */
-export const DOCUMENT_OPEN = "<document ";
-export const DOCUMENT_CLOSE = "</document>";
+/** Content-addressed like screenshots: retries are immutable and identical uploads deduplicate. */
+export async function storeDocuments(bucket: R2Bucket, documents: readonly PromptDocument[]) {
+  const blocks: TextContent[] = [];
 
-/** Attribute values stay on one line and inside their quotes. */
-const attribute = (value: string) => value.replace(/[\p{Cc}"<>]/gu, "_").trim() || "document";
+  for (const document of documents) {
+    const bytes = Buffer.from(document.data, "base64");
+    const hash = Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+    const key = `documents/pdf/${hash}`;
 
-/** The text block a document becomes in the owner's prompt. */
-export function documentBlock(document: PromptDocument): TextContent {
-  const truncated = document.truncated ? ' truncated="true"' : "";
+    await bucket.put(key, bytes, { httpMetadata: { contentType: PDF_TYPE } });
+    blocks.push(documentBlock({ ...document, reference: `r2://${key}` }));
+  }
 
-  const note = document.truncated
-    ? `\n[Text truncated: only the first ${MAX_DOCUMENT_CHARS.toLocaleString("en-US")} characters of this PDF are included.]`
-    : "";
-
-  return {
-    type: "text",
-    text: `${DOCUMENT_OPEN}name="${attribute(document.name)}" type="${document.mimeType}" pages="${document.pages}"${truncated}>\n${document.text}${note}\n${DOCUMENT_CLOSE}`,
-  };
+  return blocks;
 }
 
-/** The attached document a text block stands for, when it is a document block. */
-export function parseDocumentBlock(text: string) {
-  const match = text.startsWith(DOCUMENT_OPEN)
-    ? /^<document name="([^"\n]*)" type="application\/pdf" pages="(\d+)"/.exec(text)
-    : null;
+/** Stands in, for one request, for an older PDF past the request's attachment budget. */
+export const omittedDocument = (name: string) =>
+  `[Earlier PDF omitted from this request to keep it within the size limit: ${name}]`;
 
-  return match ? { name: match[1], pages: Number(match[2]) } : undefined;
+/** Stands in for a PDF whose stored copy is gone. */
+export const missingDocument = (name: string) => `[Attached PDF no longer available: ${name}]`;
+
+/** Pi hands provider hooks the request body untyped: JSON objects all the way down. */
+const Item = Schema.Record(Schema.String, Schema.Unknown);
+const Items = Schema.Array(Item);
+
+type Item = typeof Item.Type;
+
+/** APIs whose user messages sit in `input` as `input_text` parts. */
+const RESPONSES_APIS = new Set([
+  "openai-responses",
+  "openai-codex-responses",
+  "azure-openai-responses",
+]);
+
+/**
+ * Swap each document block left in a provider payload's user messages for the PDF itself: an
+ * Anthropic `document` block (which the Claude Code bridge forwards too) or a Responses
+ * `input_file` part. Returns the new payload, or undefined when it holds no document block. A PDF
+ * whose stored copy is gone becomes a note, so the request still goes out.
+ */
+export async function attachDocuments(bucket: R2Bucket, api: string, payload: Item) {
+  const anthropic = api === "anthropic-messages";
+  const field = anthropic ? "messages" : RESPONSES_APIS.has(api) ? "input" : undefined;
+  const items = field === undefined ? undefined : payload[field];
+
+  if (field === undefined || !Schema.is(Items)(items)) return undefined;
+
+  const textType = anthropic ? "text" : "input_text";
+  let found = false;
+
+  const native = async (block: Item): Promise<Item> => {
+    const text = Schema.is(Schema.String)(block.text) ? block.text : "";
+    const document = block.type === textType ? parseDocumentBlock(text) : undefined;
+
+    if (!document) return block;
+    found = true;
+
+    const object = await bucket.get(document.reference.slice(5));
+
+    if (!object) return { ...block, text: missingDocument(document.name) };
+
+    const data = Buffer.from(await object.arrayBuffer()).toString("base64");
+
+    if (!anthropic)
+      return {
+        type: "input_file",
+        filename: document.name,
+        file_data: `data:${PDF_TYPE};base64,${data}`,
+      };
+
+    const source = { type: "base64", media_type: PDF_TYPE, data };
+
+    // Pi marks the last block of the conversation for prompt caching; the PDF keeps the mark.
+    return block.cache_control === undefined
+      ? { type: "document", source, title: document.name }
+      : { type: "document", source, title: document.name, cache_control: block.cache_control };
+  };
+
+  const next: Item[] = [];
+
+  for (const item of items) {
+    if (item.role !== "user" || !Schema.is(Items)(item.content)) {
+      next.push(item);
+      continue;
+    }
+
+    const content: Item[] = [];
+
+    for (const block of item.content) content.push(await native(block));
+    next.push({ ...item, content });
+  }
+
+  return found ? { ...payload, [field]: next } : undefined;
 }

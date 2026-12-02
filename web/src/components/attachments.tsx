@@ -132,7 +132,7 @@ export function AttachmentTray({
           {item.kind === "image" ? (
             <img src={item.preview} alt={item.name} />
           ) : (
-            <DocumentChip name={item.name} pages={item.pages} truncated={item.truncated} />
+            <DocumentChip name={item.name} pages={item.pages} />
           )}
           <button
             type="button"
@@ -148,24 +148,15 @@ export function AttachmentTray({
   );
 }
 
-/** An attached PDF: its name and length, standing in for the text sent with the prompt. */
-export function DocumentChip({
-  name,
-  pages,
-  truncated,
-}: {
-  name: string;
-  pages: number;
-  truncated?: boolean;
-}) {
+/** An attached PDF: its name and length. */
+export function DocumentChip({ name, pages }: { name: string; pages: number }) {
   return (
-    <span className="document-chip" title={truncated ? `${name}: text truncated` : name}>
+    <span className="document-chip" title={name}>
       <DocumentIcon className="document-chip-icon" aria-hidden="true" />
       <span className="document-chip-text">
         <span className="document-chip-name">{name}</span>
         <span className="document-chip-meta">
           PDF · {pages} page{pages === 1 ? "" : "s"}
-          {truncated ? " · truncated" : ""}
         </span>
       </span>
     </span>

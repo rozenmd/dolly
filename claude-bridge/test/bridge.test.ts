@@ -1254,6 +1254,45 @@ test("accepts a prompt with images past 10 MiB, as Dolly allows", async () => {
   assert.deepEqual((await response.json()).content, [{ type: "text", text: "Two images" }]);
 });
 
+test("delivers an attached PDF to Anthropic as a document block", async () => {
+  replies.push({ content: [{ type: "text", text: "Revenue grew" }], stop: "end_turn" });
+
+  const data = Buffer.from(`%PDF-1.7\n${"report ".repeat(2000)}`).toString("base64");
+
+  const document = {
+    type: "document" as const,
+    source: { type: "base64" as const, media_type: "application/pdf" as const, data },
+    title: "report.pdf",
+  };
+
+  const response = await send(
+    {
+      stream: false,
+      messages: [{ role: "user", content: [{ type: "text", text: "Summarize" }, document] }],
+    },
+    "conversation-pdf",
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).content, [{ type: "text", text: "Revenue grew" }]);
+
+  // Claude Code may add its own messages (its environment notes) after the user's.
+  const delivered = requests
+    .at(-1)
+    ?.body.messages.find((message) => message.role === "user")?.content;
+
+  assert.ok(Array.isArray(delivered));
+  assert.deepEqual(
+    delivered.find((block) => block.type === "document"),
+    {
+      type: "document",
+      source: { type: "base64", media_type: "application/pdf", data },
+      title: "report.pdf",
+    },
+  );
+  assert.ok(delivered.some((block) => block.type === "text" && block.text?.includes("Summarize")));
+});
+
 test("refuses a body past Anthropic's request limit", async () => {
   const response = await send(
     { messages: [{ role: "user", content: "x".repeat(33 * 1024 * 1024) }] },

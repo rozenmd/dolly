@@ -279,7 +279,9 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
       body: JSON.stringify({
         content: "",
         requestId: crypto.randomUUID(),
-        documents: [{ name: "a.pdf", mimeType: "application/pdf", pages: 1, text: "PDF text" }],
+        documents: [
+          { name: "a.pdf", mimeType: "application/pdf", pages: 1, data: btoa("%PDF-1.7\nbody") },
+        ],
       }),
     });
 
@@ -525,7 +527,7 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
 );
 
 it.each(["gpt-6-luna", "claude-haiku-5-5"])(
-  "sends attached PDFs' text to %s after the owner's words and keeps it out of the prompt index",
+  "sends attached PDFs to %s as the files themselves, after restart too, without persisting their bytes in Pi",
   async (model) => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
@@ -546,61 +548,81 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
 
     const { id } = await created.json<{ id: string }>();
 
-    type DocumentBody = {
-      name: string;
-      mimeType: string;
-      pages: number;
-      text: string;
-      truncated?: boolean;
-    };
+    type DocumentBody = { name: string; mimeType: string; pages: number; data: string };
 
-    const send = (body: { content: string; documents: DocumentBody[] }) =>
+    const send = (body: {
+      content: string;
+      documents: DocumentBody[];
+      images?: { mimeType: string; data: string }[];
+    }) =>
       SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
         method: "POST",
         headers,
         body: JSON.stringify({ requestId: crypto.randomUUID(), ...body }),
       });
 
-    const pdf = (text: string, extra: Partial<DocumentBody> = {}): DocumentBody => ({
+    const read = async () =>
+      await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text();
+
+    const data = btoa(`%PDF-1.7\n${"quarterly revenue ".repeat(4000)}`);
+
+    const pdf = (extra: Partial<DocumentBody> = {}): DocumentBody => ({
       name: 'Q3 "report".pdf',
       mimeType: "application/pdf",
       pages: 2,
-      text,
+      data,
       ...extra,
     });
 
-    // Rejected before reaching the model: wrong type, no text, too much text, too many PDFs.
-    for (const documents of [
-      [pdf("x", { mimeType: "text/plain" })],
-      [pdf("")],
-      [pdf("x".repeat(100_001))],
-      Array.from({ length: 5 }, () => pdf("x")),
+    // Rejected before reaching the model: wrong type, not a PDF, broken base64, too many PDFs,
+    // too many pages in all, and attachments past 20 MB together.
+    for (const body of [
+      { documents: [pdf({ mimeType: "text/plain" })] },
+      { documents: [pdf({ data: btoa("not a PDF") })] },
+      { documents: [pdf({ data: "%PDF" })] },
+      { documents: Array.from({ length: 5 }, () => pdf()) },
+      { documents: [pdf({ pages: 60 }), pdf({ pages: 41 })] },
+      {
+        documents: [pdf({ data: btoa(`%PDF-1.7\n${"x".repeat(100_000)}`) })],
+        images: Array.from({ length: 4 }, () => ({
+          mimeType: "image/png",
+          data: btoa("x".repeat(5 * 1024 * 1024)),
+        })),
+      },
     ])
-      expect((await send({ content: "Summarize", documents })).status).toBe(400);
+      expect((await send({ content: "Summarize", ...body })).status).toBe(400);
     expect(requests).toHaveLength(0);
 
-    const accepted = await send({
-      content: "Summarize the revenue section",
-      documents: [pdf("[Page 1]\nRevenue grew 42% quarter over quarter.", { truncated: true })],
-    });
-
-    expect(accepted.status).toBe(202);
+    expect(
+      (await send({ content: "Summarize the revenue section", documents: [pdf()] })).status,
+    ).toBe(202);
     await expect.poll(() => requests.length).toBe(1);
 
-    const request = requests[0];
-    const words = request.indexOf("Summarize the revenue section");
+    // The provider's own PDF block, after the owner's words; the name can't break out of JSON or
+    // the stored block's attribute.
+    const native =
+      model === "gpt-6-luna"
+        ? /"type":\s*"input_file",\s*"filename":\s*"Q3 _report_.pdf",\s*"file_data":\s*"data:application\/pdf;base64,/
+        : /"type":\s*"document",\s*"source":\s*\{\s*"type":\s*"base64",\s*"media_type":\s*"application\/pdf",\s*"data":/;
 
-    // The name's quotes can't close its attribute early.
-    const header = request.indexOf(
-      String.raw`<document name=\"Q3 _report_.pdf\" type=\"application/pdf\" pages=\"2\" truncated=\"true\">`,
+    const expectNative = (request: string) => {
+      expect(request).toMatch(native);
+      expect(request).toContain(data);
+      expect(request).not.toContain('<document name="');
+    };
+
+    expectNative(requests[0]);
+    expect(requests[0].indexOf("Summarize the revenue section")).toBeLessThan(
+      requests[0].search(native),
     );
 
-    expect(words).toBeGreaterThanOrEqual(0);
-    expect(header).toBeGreaterThan(words);
-    expect(request).toContain("Revenue grew 42% quarter over quarter.");
-    expect(request).toContain("[Text truncated: only the first 100,000 characters");
+    const stored = await env.SCREENSHOTS.list({ prefix: "documents/pdf/" });
 
-    // The rail's index shows the owner's words and counts the PDF instead of including its text.
+    expect(stored.objects).toHaveLength(1);
+    expect(await read()).toContain(`ref=\\"r2://${stored.objects[0].key}\\"`);
+    expect(await read()).not.toContain(data);
+
+    // The rail's index shows the owner's words and counts the PDF.
     const index = await (
       await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
     ).json<{ prompts: { text: string; documents?: number }[] }>();
@@ -609,17 +631,35 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
       expect.objectContaining({ text: "Summarize the revenue section", documents: 1 }),
     ]);
 
-    // A PDF alone is a whole prompt, with no empty text block for the provider to reject.
-    await expect
-      .poll(
-        async () =>
-          await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text(),
-      )
-      .toContain("model_error");
-    expect((await send({ content: "  ", documents: [pdf("Only the PDF")] })).status).toBe(202);
+    // A later turn, after a restart, still carries the PDF: it is read back from R2.
+    await expect.poll(read).toContain("model_error");
+    await abortAllDurableObjects();
+
+    const next = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: "Look again", requestId: crypto.randomUUID() }),
+    });
+
+    expect(next.status).toBe(202);
     await expect.poll(() => requests.length).toBe(2);
-    expect(requests[1]).toContain("Only the PDF");
-    expect(requests[1]).not.toMatch(/"text":\s*""/);
+    expectNative(requests[1]);
+
+    // A PDF alone is a whole prompt, with no empty text block for the provider to reject.
+    expect((await send({ content: "  ", documents: [pdf({ name: "only.pdf" })] })).status).toBe(
+      202,
+    );
+    await expect.poll(() => requests.length).toBe(3);
+    expect(requests[2]).toContain("only.pdf");
+    expect(requests[2]).not.toMatch(/"text":\s*""/);
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      for (const table of ["entries", "submissions", "tasks", "documents", "document_revisions"]) {
+        const rows = [...state.storage.sql.exec(`SELECT * FROM ${table}`)];
+
+        expect(JSON.stringify(rows)).not.toContain(data);
+      }
+    });
   },
 );
 

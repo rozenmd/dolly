@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { parseDocumentBlock } from "./documents";
+import { parseDocumentBlock } from "./document-block";
 
 /** The kind of `OwnerInputDoc`, sent with a non-empty queue so the browser knows which messages it may edit. */
 export const OWNER_INPUTS_DOC = "app.owner-inputs";

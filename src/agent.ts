@@ -257,8 +257,8 @@ import {
 import { attempt, rpc, OperationError, toolError } from "./operations";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
-import { documentBlock, type PromptDocument } from "./documents";
-import { resolveImages, storeImages, type PromptImage } from "./images";
+import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
+import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { SessionsFeed } from "./sessions-feed";
@@ -1318,23 +1318,37 @@ export class Agent extends DurableObject<Env> {
 
             // Sessions that declared a tool before its schema was fixed still replay the old one.
             return {
-              messages: await resolveImages(this.env.SCREENSHOTS, repairToolDeclarations(messages)),
+              messages: await resolveAttachments(
+                this.env.SCREENSHOTS,
+                repairToolDeclarations(messages),
+              ),
             };
           },
           beforeProviderRequest: async ({ model, payload }, api) => {
+            const body = Option.getOrUndefined(Schema.decodeUnknownOption(RequestBody)(payload));
+
+            if (!body) return undefined;
+
+            // Attached PDFs go to the model as the files themselves (documents.ts).
+            const attached = await attachDocuments(this.env.SCREENSHOTS, model.api, body);
+            const next = attached ?? body;
+
             // A fast session asks ChatGPT for a faster service tier (model-capabilities.ts).
             const metadata = await this.ctx.storage.get<SessionMetadata>(
               sessionMetadataKey(api.conversationId),
             );
 
-            if (!metadata?.speed || metadata.speed === "standard") return undefined;
+            const speed = metadata?.speed;
+            const plan = speed === "ultrafast" ? await this.chatgptPlan() : undefined;
 
-            const body = Option.getOrUndefined(Schema.decodeUnknownOption(RequestBody)(payload));
-            const plan = metadata.speed === "ultrafast" ? await this.chatgptPlan() : undefined;
+            const tiered =
+              speed && speed !== "standard"
+                ? withServiceTier(next, model.api, model.id, speed, plan)
+                : undefined;
 
-            const tiered = body && withServiceTier(body, model.api, model.id, metadata.speed, plan);
+            const result = tiered ?? attached;
 
-            return tiered ? { payload: tiered } : undefined;
+            return result ? { payload: result } : undefined;
           },
           afterResponse: async (message, api) => {
             if (message.stopReason !== "error") return;
@@ -4687,6 +4701,10 @@ export class Agent extends DurableObject<Env> {
           storeImages(this.env.SCREENSHOTS, images),
         );
 
+        const documentBlocks = yield* attempt("documents.store", () =>
+          storeDocuments(this.env.SCREENSHOTS, documents),
+        );
+
         const target = conversation.value;
 
         // Recorded with the input as the owner's own, in one commit: only a turn this input
@@ -4695,14 +4713,15 @@ export class Agent extends DurableObject<Env> {
           target.commit(async (tx) => {
             const id = await target.submit(tx, {
               type: "input",
-              // Persist only R2 references; beforeRequest hydrates image bytes transiently.
+              // Persist only R2 references: beforeRequest hydrates images and beforeProviderRequest
+              // swaps in PDFs, transiently.
               // Attachment-only prompts carry no empty text block: providers reject empty text.
               // The owner's words lead, so titles and previews start with them.
               content:
-                imageBlocks.length || documents.length
+                imageBlocks.length || documentBlocks.length
                   ? [
                       ...(content ? [{ type: "text" as const, text: content }] : []),
-                      ...documents.map(documentBlock),
+                      ...documentBlocks,
                       ...imageBlocks,
                     ]
                   : content,

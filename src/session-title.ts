@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { Cursor, Harness } from "@earendil-works/pi-durable";
-import { parseDocumentBlock } from "./documents";
+import { parseDocumentBlock } from "./document-block";
 
 /**
  * Generated session titles, ported from opensession's `generated-titles.ts`: a short 3–6 word

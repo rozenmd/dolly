@@ -51,7 +51,7 @@ describe("queued messages", () => {
                   { type: "text", text: "With a PDF" },
                   {
                     type: "text",
-                    text: '<document name="a.pdf" type="application/pdf" pages="1">\nPDF text\n</document>',
+                    text: '<document name="a.pdf" type="application/pdf" pages="1" ref="r2://documents/pdf/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />',
                   },
                 ],
               },

@@ -9,7 +9,7 @@ import {
 } from "../src/browser-preview";
 import { GuidanceError } from "../src/guidance";
 import { PREVIEW_SOCKET_ERROR_BINDING, previewSocketShim } from "../src/preview-socket";
-import { resolveImages } from "../src/images";
+import { resolveAttachments } from "../src/images";
 
 class BrowserSocket extends EventTarget {
   commands: { id: number; method: string; params: CdpParams; sessionId?: string }[] = [];
@@ -120,7 +120,7 @@ it("routes the browser privately, captures at the requested viewport, and persis
   expect(image?.data).toMatch(/^r2:\/\/screenshots\/png\/[a-f0-9]{64}$/);
   expect(JSON.stringify(result)).not.toContain(btoa("png bytes"));
 
-  const [message] = await resolveImages(bindings.SCREENSHOTS, [
+  const [message] = await resolveAttachments(bindings.SCREENSHOTS, [
     {
       role: "toolResult",
       toolCallId: "capture",

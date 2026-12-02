@@ -177,7 +177,7 @@ export type Turn = {
     text: string;
     at?: number;
     images?: number;
-    /** Attached PDFs, shown as chips instead of their extracted text. */
+    /** Attached PDFs, shown as chips. */
     documents?: DocumentSummary[];
     /** Delivered by a schedule rather than typed: shown as a notice, not the owner's bubble. */
     scheduled?: { id: string; at: number };
@@ -541,14 +541,8 @@ export type ApiBody = {
   /** When a scheduled message is sent, as ISO 8601. */
   at?: string;
   images?: readonly { mimeType: string; data: string }[];
-  /** Attached PDFs, as the text the browser extracted from them. */
-  documents?: readonly {
-    name: string;
-    mimeType: string;
-    pages: number;
-    text: string;
-    truncated?: boolean;
-  }[];
+  /** Attached PDFs, sent to the model as the files themselves. */
+  documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
   /** While a run works: join it at its next step instead of queueing for the next turn. */
   steer?: boolean;
   /** The sidebar's section of workspaces the chief of staff started is open (preferences). */

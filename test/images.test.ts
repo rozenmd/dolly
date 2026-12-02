@@ -7,9 +7,15 @@ import {
   MAX_IMAGE_BYTES,
   omittedImage,
   PromptImage,
-  resolveImages,
+  resolveAttachments,
   storeImages,
 } from "../src/images";
+import {
+  missingDocument,
+  omittedDocument,
+  parseDocumentBlock,
+  storeDocuments,
+} from "../src/documents";
 
 beforeEach(reset);
 
@@ -25,7 +31,7 @@ it("stores binary screenshots in private R2 and resolves references without muta
 
   expect(await object?.text()).toBe("screenshot bytes");
   expect(object?.httpMetadata?.contentType).toBe("image/png");
-  expect(await resolveImages(env.SCREENSHOTS, messages)).toEqual([
+  expect(await resolveAttachments(env.SCREENSHOTS, messages)).toEqual([
     { role: "user", timestamp: 1, content: [{ type: "image", ...image }] },
   ]);
   expect(messages[0].content[0].data).toBe(block.data);
@@ -43,13 +49,13 @@ it("leaves text-only and legacy inline-image prompts unchanged", async () => {
     },
   ];
 
-  expect(await resolveImages(env.SCREENSHOTS, messages)).toEqual(messages);
+  expect(await resolveAttachments(env.SCREENSHOTS, messages)).toEqual(messages);
 });
 
 it("fails closed for invalid or missing R2 references", async () => {
   for (const data of ["r2://other/key", `r2://screenshots/png/${"a".repeat(64)}`]) {
     await expect(
-      resolveImages(env.SCREENSHOTS, [
+      resolveAttachments(env.SCREENSHOTS, [
         {
           role: "user",
           content: [{ type: "image", mimeType: "image/png", data }],
@@ -88,7 +94,7 @@ it("hydrates only the newest images within the budget and names the older ones",
 
   // 650 bytes fit the newest (400) and the next (200); the 300-byte one does not, so it and
   // everything older is left out even though the oldest (100) would still fit.
-  const resolved = await resolveImages(env.SCREENSHOTS, messages, { bytes: 650, images: 20 });
+  const resolved = await resolveAttachments(env.SCREENSHOTS, messages, { bytes: 650, images: 20 });
 
   const image = (index: number) => ({
     type: "image",
@@ -107,7 +113,7 @@ it("hydrates only the newest images within the budget and names the older ones",
   expect(messages).toEqual(before);
 
   // The count is a budget too.
-  const counted = await resolveImages(env.SCREENSHOTS, messages, { bytes: 10_000, images: 1 });
+  const counted = await resolveAttachments(env.SCREENSHOTS, messages, { bytes: 10_000, images: 1 });
 
   expect(counted.at(-1)?.content).toEqual([image(3)]);
   expect(counted[1].content).toEqual([
@@ -128,7 +134,7 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
   );
 
   // A fresh prompt with two attachments larger together than the budget: both reach the model.
-  const fresh = await resolveImages(
+  const fresh = await resolveAttachments(
     env.SCREENSHOTS,
     [
       {
@@ -144,7 +150,7 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
 
   // Later in the run the prompt's attachments use the budget first: a newer tool screenshot only
   // gets what is left, and older images are left out.
-  const run = await resolveImages(
+  const run = await resolveAttachments(
     env.SCREENSHOTS,
     [
       { role: "user", content: older, timestamp: 1 },
@@ -168,7 +174,7 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
   ]);
 
   // With room left after the prompt, the newer screenshot is hydrated too.
-  const roomy = await resolveImages(
+  const roomy = await resolveAttachments(
     env.SCREENSHOTS,
     [
       { role: "user", content: [...first], timestamp: 2 },
@@ -194,4 +200,55 @@ it("accepts the exact decoded size limit but rejects the next byte", () => {
   expect(Schema.is(PromptImage)({ ...image, data: btoa("x".repeat(MAX_IMAGE_BYTES + 1)) })).toBe(
     false,
   );
+});
+
+it("budgets PDFs with screenshots by bytes and pages, keeps the prompt's, and leaves them as blocks", async () => {
+  const pdf = (text: string, pages: number) => ({
+    name: `${text}.pdf`,
+    mimeType: "application/pdf" as const,
+    pages,
+    data: btoa(`%PDF-${text.repeat(100)}`),
+  });
+
+  // Oldest first: a 60-page PDF, a screenshot, a 30-page PDF, then the prompt's 50-page PDF.
+  const [old] = await storeDocuments(env.SCREENSHOTS, [pdf("old", 60)]);
+  const [shot] = await storeImages(env.SCREENSHOTS, [{ mimeType: "image/png", data: btoa("s") }]);
+  const [recent] = await storeDocuments(env.SCREENSHOTS, [pdf("recent", 30)]);
+  const [prompt] = await storeDocuments(env.SCREENSHOTS, [pdf("prompt", 50)]);
+
+  const messages: Message[] = [
+    { role: "user", content: [old], timestamp: 1 },
+    { role: "user", content: [shot, recent], timestamp: 2 },
+    { role: "user", content: [{ type: "text", text: "Compare" }, prompt], timestamp: 3 },
+  ];
+
+  // 100 pages: the prompt's 50 and the recent 30 fit, the old 60 does not.
+  const paged = await resolveAttachments(env.SCREENSHOTS, messages);
+
+  expect(paged.map((message) => message.content)).toEqual([
+    [{ type: "text", text: omittedDocument("old.pdf") }],
+    [{ type: "image", mimeType: "image/png", data: btoa("s") }, recent],
+    [{ type: "text", text: "Compare" }, prompt],
+  ]);
+
+  // Bytes are shared with screenshots: past the recent PDF nothing older fits, the screenshot
+  // included, and the prompt's PDF stays even when it alone is past the budget.
+  const sized = await resolveAttachments(env.SCREENSHOTS, messages, { total: 10 });
+
+  expect(sized.map((message) => message.content)).toEqual([
+    [{ type: "text", text: omittedDocument("old.pdf") }],
+    [
+      { type: "text", text: omittedImage(shot.data) },
+      { type: "text", text: omittedDocument("recent.pdf") },
+    ],
+    [{ type: "text", text: "Compare" }, prompt],
+  ]);
+
+  // A PDF whose stored copy is gone becomes a note instead of failing every request.
+  await env.SCREENSHOTS.delete(parseDocumentBlock(recent.text)!.reference.slice(5));
+
+  expect((await resolveAttachments(env.SCREENSHOTS, messages))[1].content[1]).toEqual({
+    type: "text",
+    text: missingDocument("recent.pdf"),
+  });
 });

@@ -5,7 +5,7 @@ import {
   UserEntry,
   type EntryDraft,
 } from "@earendil-works/pi-durable";
-import { documentBlock } from "./documents";
+import { documentBlock } from "./document-block";
 import type { Env } from "./env";
 
 /**
@@ -101,9 +101,8 @@ export function devTranscript(now: number): EntryDraft[] {
             { type: "text", text: "Does the README match this design doc?" },
             documentBlock({
               name: "design-doc.pdf",
-              mimeType: "application/pdf",
               pages: 3,
-              text: "[Page 1]\nDolly runs coding agents on Cloudflare.",
+              reference: `r2://documents/pdf/${"0".repeat(64)}`,
             }),
           ],
           timestamp: now + 4_000,

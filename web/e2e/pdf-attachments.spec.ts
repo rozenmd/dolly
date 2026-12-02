@@ -1,5 +1,6 @@
+import { Buffer } from "node:buffer";
 import { expect, test } from "./browser";
-import { japanesePdf, pdf } from "./pdf";
+import { pdf } from "./pdf";
 
 type Prompt = {
   content: string;
@@ -15,7 +16,7 @@ type Prompt = {
 
 const report = pdf(["Quarterly revenue grew 42%", "Churn fell to 3%"]);
 
-test("extracts attached PDFs' text in both composers and shows sent PDFs as chips", async ({
+test("sends attached PDFs themselves from both composers, turns away unreadable ones, and shows sent PDFs as chips", async ({
   page,
 }) => {
   const sent: Prompt[] = [];
@@ -34,7 +35,7 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
                   { type: "text", text: "What changed this quarter?" },
                   {
                     type: "text",
-                    text: '<document name="board-deck.pdf" type="application/pdf" pages="12">\n[Page 1]\nThe whole deck body\n</document>',
+                    text: '<document name="board-deck.pdf" type="application/pdf" pages="12" ref="r2://documents/pdf/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" />',
                   },
                 ],
               },
@@ -86,7 +87,7 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
 
   await page.goto("/", { waitUntil: "networkidle" });
 
-  // New session: the PDF's text, page by page, goes with the task; the file itself does not.
+  // New session: the PDF itself goes with the task, with the page count pdf.js read.
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Summarize the report");
   await dialog.locator('input[type="file"]').setInputFiles({
@@ -99,43 +100,40 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
   await expect(dialog).toHaveCount(0);
 
   expect(sent[0].content).toBe("Summarize the report");
-  expect(sent[0].documents).toHaveLength(1);
-  expect(sent[0].documents?.[0]).toMatchObject({
-    name: "report.pdf",
-    mimeType: "application/pdf",
-    pages: 2,
-  });
-  expect(sent[0].documents?.[0].truncated).toBeUndefined();
-  expect(sent[0].documents?.[0].text).toMatch(
-    /^\[Page 1\]\nQuarterly revenue grew 42%\n\n\[Page 2\]\nChurn fell to 3%$/,
-  );
-  expect(JSON.stringify(sent[0])).not.toContain(report.toString("base64").slice(0, 40));
+  expect(sent[0].documents).toEqual([
+    { name: "report.pdf", mimeType: "application/pdf", pages: 2, data: report.toString("base64") },
+  ]);
 
-  // The transcript shows a sent PDF as a chip, never its text.
+  // The transcript shows a sent PDF as a chip, never its block.
   const bubble = page.locator(".prompt-bubble");
   await expect(bubble).toContainText("What changed this quarter?");
   await expect(bubble.getByText("board-deck.pdf")).toBeVisible();
   await expect(bubble.getByText("PDF · 12 pages")).toBeVisible();
-  await expect(page.getByText("The whole deck body")).toHaveCount(0);
+  await expect(page.getByText("r2://documents", { exact: false })).toHaveCount(0);
 
-  // A scanned PDF has no text to send; the owner is told why.
+  // A file pdf.js can't open, and one past the page limit, are turned away with the reason.
   const composer = page.locator("form.composer");
-  await composer.locator('input[type="file"]').setInputFiles({
-    name: "scan.pdf",
+  const picker = composer.locator('input[type="file"]');
+
+  await picker.setInputFiles({
+    name: "broken.pdf",
     mimeType: "application/pdf",
-    buffer: pdf([""]),
+    buffer: Buffer.from("not really a PDF"),
   });
-  await expect(page.getByText("scan.pdf has no selectable text", { exact: false })).toBeVisible();
+  await expect(page.getByText("broken.pdf could not be read as a PDF.")).toBeVisible();
+  await picker.setInputFiles({
+    name: "long.pdf",
+    mimeType: "application/pdf",
+    buffer: pdf(Array.from({ length: 101 }, (_, index) => `Page ${index + 1}`)),
+  });
+  await expect(page.getByText("long.pdf has 101 pages", { exact: false })).toBeVisible();
   await expect(composer.locator(".document-chip")).toHaveCount(0);
 
-  // Text in a font using one of Adobe's predefined CMaps (common in Japanese PDFs) needs the
-  // CMaps the app serves; without them pdf.js reads nothing and the PDF looks scanned.
-  await composer.locator('input[type="file"]').setInputFiles({
-    name: "japanese.pdf",
-    mimeType: "application/pdf",
-    buffer: japanesePdf("日本語の報告書"),
-  });
-  await expect(composer.getByText("japanese.pdf")).toBeVisible();
+  // A scanned PDF, with no text at all, is fine: the model reads the pages themselves.
+  const scan = pdf([""]);
+
+  await picker.setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: scan });
+  await expect(composer.getByText("PDF · 1 page")).toBeVisible();
 
   // A dropped PDF whose type the platform left empty is still read; with no words, they are the message.
   await composer.evaluate((element, data) => {
@@ -150,10 +148,13 @@ test("extracts attached PDFs' text in both composers and shows sent PDFs as chip
   await expect(composer.locator(".document-chip")).toHaveCount(0);
 
   expect(sent[1].content).toBe("");
-  expect(sent[1].documents?.map(({ name, pages }) => ({ name, pages }))).toEqual([
-    { name: "japanese.pdf", pages: 1 },
-    { name: "Dropped.PDF", pages: 2 },
+  expect(sent[1].documents).toEqual([
+    { name: "scan.pdf", mimeType: "application/pdf", pages: 1, data: scan.toString("base64") },
+    {
+      name: "Dropped.PDF",
+      mimeType: "application/pdf",
+      pages: 2,
+      data: report.toString("base64"),
+    },
   ]);
-  expect(sent[1].documents?.[0].text).toBe("[Page 1]\n日本語の報告書");
-  expect(sent[1].documents?.[1].text).toContain("Churn fell to 3%");
 });

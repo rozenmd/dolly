@@ -21,7 +21,13 @@ import { AnthropicSetup, AnthropicProbe } from "./anthropic";
 import { ClaudeTransportSetting } from "./claude-code";
 import { LoginCallback } from "./chatgpt-login";
 import type { Env } from "./env";
-import { MAX_DOCUMENTS, PromptDocument } from "./documents";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_DOCUMENT_PAGES,
+  MAX_DOCUMENTS,
+  PromptDocument,
+  base64Size,
+} from "./documents";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
 import { SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
@@ -54,7 +60,7 @@ const PromptMessage = Schema.Struct({
   content: Schema.Trim.check(Schema.isMaxLength(32_768)),
   requestId: Message.fields.requestId,
   images: Schema.optional(Schema.Array(PromptImage).check(Schema.isMaxLength(MAX_IMAGES))),
-  /** PDFs as the text the browser extracted from them. */
+  /** PDFs, sent to the model as the files themselves. */
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
   /** While a run is working: join it at its next step boundary instead of queueing for the next turn. */
   steer: Schema.optional(Schema.Boolean),
@@ -65,6 +71,21 @@ const PromptMessage = Schema.Struct({
     (message.documents?.length ?? 0) > 0
       ? undefined
       : "Expected content or at least one attachment",
+  ),
+  // One request carries them all: within the providers' request and page limits.
+  Schema.makeFilter((message) =>
+    [...(message.images ?? []), ...(message.documents ?? [])].reduce(
+      (sum, item) => sum + base64Size(item.data),
+      0,
+    ) <= MAX_ATTACHMENT_BYTES
+      ? undefined
+      : "Attachments must total at most 20 MB",
+  ),
+  Schema.makeFilter((message) =>
+    (message.documents ?? []).reduce((sum, document) => sum + document.pages, 0) <=
+    MAX_DOCUMENT_PAGES
+      ? undefined
+      : "PDFs must total at most 100 pages",
   ),
 );
 
@@ -752,7 +773,7 @@ app.post("/api/sessions/:id/messages", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected content or attachments, a UUID requestId, at most 4 PNG, JPEG, GIF or WebP images under 5 MB each and at most 4 PDFs' text of up to 100,000 characters each",
+                "Expected content or attachments, a UUID requestId, at most 4 PNG, JPEG, GIF or WebP images under 5 MB each and at most 4 PDFs of 100 pages in all, with attachments totalling at most 20 MB",
             }),
         ),
       );

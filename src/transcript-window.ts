@@ -7,7 +7,7 @@ import type {
   EntryId,
   EntryRecord,
 } from "@earendil-works/pi-durable";
-import { parseDocumentBlock } from "./documents";
+import { parseDocumentBlock } from "./document-block";
 
 /** Pi's default window size: a fresh view holds the newest 50 entries. */
 const DEFAULT_ENTRIES = 50;

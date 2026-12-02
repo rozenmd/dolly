@@ -1,8 +1,8 @@
 import { SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import { headers, signIn } from "./session";
-import { MAX_DOCUMENT_CHARS, MAX_DOCUMENTS } from "../src/documents";
-import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PROMPT_BYTES } from "../src/images";
+import { MAX_ATTACHMENT_BYTES, MAX_DOCUMENT_PAGES, MAX_DOCUMENTS } from "../src/documents";
+import { MAX_IMAGE_BYTES, MAX_PROMPT_BYTES } from "../src/images";
 import { env } from "cloudflare:workers";
 
 beforeEach(signIn);
@@ -186,24 +186,25 @@ describe("Hono Worker in workerd", () => {
       ).status,
     ).toBe(413);
   });
-  it("admits the largest prompt the composer allows: four maximum images and four maximum PDFs", async () => {
+  it("admits the largest prompt the composer allows: 20 MB of screenshots and PDFs together", async () => {
     const image = { mimeType: "image/png", data: btoa("x".repeat(MAX_IMAGE_BYTES)) };
+    const pdfBytes = (MAX_ATTACHMENT_BYTES - 2 * MAX_IMAGE_BYTES) / MAX_DOCUMENTS;
 
     const document = {
-      name: "報告書.pdf",
+      // Six bytes each once JSON escapes them, the most any character takes.
+      name: "\u0001".repeat(255),
       mimeType: "application/pdf",
-      pages: 100,
-      // Three UTF-8 bytes per character, and a quote JSON escapes.
-      text: '日"'.repeat(MAX_DOCUMENT_CHARS / 2),
+      pages: MAX_DOCUMENT_PAGES / MAX_DOCUMENTS,
+      data: btoa(`%PDF-${"x".repeat(pdfBytes - 5)}`),
     };
 
     const response = await SELF.fetch("https://worker/api/sessions/missing/messages", {
       method: "POST",
       headers,
       body: JSON.stringify({
-        content: "x".repeat(32_768),
+        content: "\u0001".repeat(32_768),
         requestId: crypto.randomUUID(),
-        images: Array.from({ length: MAX_IMAGES }, () => image),
+        images: [image, image],
         documents: Array.from({ length: MAX_DOCUMENTS }, () => document),
       }),
     });
