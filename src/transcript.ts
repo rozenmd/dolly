@@ -81,6 +81,8 @@ export const PromptIndex = Schema.Struct({
       images: Schema.optional(Schema.Number),
       /** Attached PDFs, whose text `text` leaves out. */
       documents: Schema.optional(Schema.Number),
+      /** Other attached files, whose note `text` leaves out. */
+      files: Schema.optional(Schema.Number),
       reply: Schema.optional(Schema.String),
     }),
   ),

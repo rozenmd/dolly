@@ -1,14 +1,11 @@
-import { DocumentTextIcon as DocumentIcon } from "@heroicons/react/24/outline";
-import { useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import {
-  ACCEPTED_TYPES,
-  attachmentsFull,
-  isAcceptedFile,
-  readAttachments,
-  type Attachment,
-} from "../lib/images";
+  DocumentTextIcon as DocumentIcon,
+  PaperClipIcon as FileIcon,
+} from "@heroicons/react/24/outline";
+import { useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { attachmentsFull, formatSize, readAttachments, type Attachment } from "../lib/images";
 
-/** Paste, drop and file-picker handlers that append screenshots and PDFs to a composer. */
+/** Paste, drop and file-picker handlers that append files of any kind to a composer. */
 export function useAttachmentInput(
   attachments: readonly Attachment[],
   onChange: (next: Attachment[]) => void,
@@ -47,7 +44,8 @@ export function useAttachmentInput(
     add,
     reading,
     onPaste(event: ClipboardEvent) {
-      const files = Array.from(event.clipboardData.files).filter(isAcceptedFile);
+      // Pasted text stays text; only pasted files are attached.
+      const files = Array.from(event.clipboardData.files);
 
       if (!files.length) return;
       event.preventDefault();
@@ -80,7 +78,6 @@ export function AttachButton({
       <input
         ref={input}
         type="file"
-        accept={ACCEPTED_TYPES}
         multiple
         hidden
         onChange={(event) => {
@@ -91,8 +88,8 @@ export function AttachButton({
       <button
         type="button"
         className="attach-button"
-        aria-label="Attach screenshot or PDF"
-        title="Attach screenshots or PDFs (or paste / drop them)"
+        aria-label="Attach files"
+        title="Attach files (or paste / drop them)"
         disabled={disabled || attachmentsFull(attachments)}
         onClick={() => input.current?.click()}
       >
@@ -127,13 +124,9 @@ export function AttachmentTray({
       {attachments.map((item) => (
         <li
           key={item.id}
-          className={item.kind === "document" ? "attachment attachment-document" : "attachment"}
+          className={item.kind === "image" ? "attachment" : "attachment attachment-document"}
         >
-          {item.kind === "image" ? (
-            <img src={item.preview} alt={item.name} />
-          ) : (
-            <DocumentChip name={item.name} pages={item.pages} />
-          )}
+          <AttachmentPreview item={item} />
           <button
             type="button"
             aria-label={`Remove ${item.name}`}
@@ -148,6 +141,18 @@ export function AttachmentTray({
   );
 }
 
+/** A composer attachment: a screenshot's thumbnail, or a chip naming the file. */
+function AttachmentPreview({ item }: { item: Attachment }) {
+  switch (item.kind) {
+    case "image":
+      return <img src={item.preview} alt={item.name} />;
+    case "document":
+      return <DocumentChip name={item.name} pages={item.pages} />;
+    case "file":
+      return <FileChip name={item.name} size={item.size} />;
+  }
+}
+
 /** An attached PDF: its name and length. */
 export function DocumentChip({ name, pages }: { name: string; pages: number }) {
   return (
@@ -157,6 +162,29 @@ export function DocumentChip({ name, pages }: { name: string; pages: number }) {
         <span className="document-chip-name">{name}</span>
         <span className="document-chip-meta">
           PDF · {pages} page{pages === 1 ? "" : "s"}
+        </span>
+      </span>
+    </span>
+  );
+}
+
+/** What kind of file a name says it is, for a chip: its extension, or "File". */
+function fileKind(name: string) {
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot + 1) : "";
+
+  return /^[\p{L}\p{N}]{1,8}$/u.test(extension) ? extension.toUpperCase() : "File";
+}
+
+/** An attached file the agent reads from the sandbox: its name, kind and size. */
+export function FileChip({ name, size, path }: { name: string; size: number; path?: string }) {
+  return (
+    <span className="document-chip file-chip" title={path ? `${name}\n${path}` : name}>
+      <FileIcon className="document-chip-icon file-chip-icon" aria-hidden="true" />
+      <span className="document-chip-text">
+        <span className="document-chip-name">{name}</span>
+        <span className="document-chip-meta">
+          {fileKind(name)} · {formatSize(size)}
         </span>
       </span>
     </span>

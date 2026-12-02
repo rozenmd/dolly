@@ -415,3 +415,134 @@ it("repairs a tool schema an existing session declared before the fix", async ()
 
   expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
 });
+
+/** A system message as Pi sends Anthropic a tool change: blocks that add or redefine tools. */
+const ToolChangeMessage = Schema.Struct({
+  role: Schema.Literal("system"),
+  content: Schema.Array(
+    Schema.Struct({
+      type: Schema.String,
+      tool: Schema.optional(
+        Schema.Struct({
+          definition: Schema.Struct({
+            name: Schema.String,
+            description: Schema.String,
+            input_schema: Schema.Struct({
+              properties: Schema.Record(Schema.String, Schema.Unknown),
+            }),
+          }),
+        }),
+      ),
+    }),
+  ),
+});
+
+/**
+ * A session keeps the tool declarations its transcript saved, and a deploy that changes a tool
+ * (retitle_session gaining `title`) must reach that session's next turn. Rewrite the saved
+ * declaration to the version before the deploy and check what Claude is offered next.
+ */
+it("offers an existing Claude session the deployed tool definitions on its next turn", async () => {
+  const requests: { tools?: AnthropicTool[]; messages: unknown[] }[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (request.url.includes("/v1/messages")) requests.push(await request.json());
+
+    return endTurn();
+  });
+
+  const saved = await SELF.fetch("https://worker/api/auth/anthropic", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ token }),
+  });
+
+  expect(saved.status).toBe(200);
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: "claude-haiku-5-5" }),
+  });
+
+  const { id } = await created.json<{ id: string }>();
+
+  const send = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  const turns = () => requests.filter((request) => (request.tools?.length ?? 0) > 0);
+
+  expect((await send("First")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(1);
+
+  const old = "Regenerate this session's title (old build).";
+
+  // The declaration as the build before the deploy saved it: no arguments, the old description.
+  const previous = (value: Json): Json => {
+    if (Array.isArray(value)) return value.map(previous);
+
+    if (!Schema.is(JsonObject)(value)) return value;
+
+    const entries = Object.entries(value);
+
+    if (value.name === "retitle_session" && "parameters" in value)
+      return Object.fromEntries([
+        ...entries,
+        ["description", old],
+        ["parameters", { type: "object", properties: {}, additionalProperties: false }],
+      ]);
+
+    return Object.fromEntries(entries.map(([key, item]) => [key, previous(item)]));
+  };
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const rows = state.storage.sql
+      .exec<{ id: number; record: string }>(
+        "SELECT id, record FROM entries WHERE record LIKE '%retitle_session%'",
+      )
+      .toArray();
+
+    expect(rows.length).toBeGreaterThan(0);
+
+    for (const row of rows)
+      state.storage.sql.exec(
+        "UPDATE entries SET record = ? WHERE id = ?",
+        JSON.stringify(previous(Schema.decodeUnknownSync(Schema.Json)(JSON.parse(row.record)))),
+        row.id,
+      );
+  });
+
+  // A deploy restarts the Durable Object.
+  await abortAllDurableObjects();
+
+  expect((await send("Second")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(2);
+
+  const next = turns()[1];
+
+  // The request-level tool list stays as the session first declared it, so its cached prefix
+  // survives; the deployed definition follows as an inline redefinition, which supersedes it.
+  expect(next?.tools?.filter((tool) => tool.name === "retitle_session")).toMatchObject([
+    { description: old },
+  ]);
+
+  const redefined = (next?.messages ?? []).flatMap((message) =>
+    Option.match(Schema.decodeUnknownOption(ToolChangeMessage)(message), {
+      onNone: () => [],
+      onSome: ({ content }) =>
+        content.flatMap((block) =>
+          block.tool?.definition.name === "retitle_session" ? [block.tool.definition] : [],
+        ),
+    }),
+  );
+
+  expect(redefined).toHaveLength(1);
+  expect(redefined[0]?.description).toContain("pass it as title");
+  expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).toEqual(["title"]);
+});

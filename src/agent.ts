@@ -263,6 +263,7 @@ import { attempt, rpc, OperationError, toolError } from "./operations";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
+import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
@@ -5079,6 +5080,7 @@ export class Agent extends DurableObject<Env> {
     requestId: string,
     images: readonly PromptImage[] = [],
     documents: readonly PromptDocument[] = [],
+    files: readonly PromptFile[] = [],
   ) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -5111,6 +5113,14 @@ export class Agent extends DurableObject<Env> {
 
         const target = conversation.value;
 
+        const stored = yield* attempt("files.store", () => storeFiles(this.env.SCREENSHOTS, files));
+
+        // Staged before the prompt is submitted, so its turn's first sandbox tool finds them.
+        if (stored.staged.length)
+          yield* attempt("files.stage", () => this.stageFiles(target.id, stored.staged));
+
+        const noteBlocks = stored.listed.length ? [filesNote(stored.listed)] : [];
+
         // Recorded with the input as the owner's own, in one commit: only a turn this input
         // starts may use tools that act for the owner alone (see ownerTurn).
         const submission = yield* attempt("pi.submit", () =>
@@ -5121,10 +5131,12 @@ export class Agent extends DurableObject<Env> {
               // swaps in PDFs, transiently.
               // Attachment-only prompts carry no empty text block: providers reject empty text.
               // The owner's words lead, so titles and previews start with them.
+              // Other files are only a note of where the sandbox has them (files.ts).
               content:
-                imageBlocks.length || documentBlocks.length
+                imageBlocks.length || documentBlocks.length || noteBlocks.length
                   ? [
                       ...(content ? [{ type: "text" as const, text: content }] : []),
+                      ...noteBlocks,
                       ...documentBlocks,
                       ...imageBlocks,
                     ]
@@ -5171,6 +5183,27 @@ export class Agent extends DurableObject<Env> {
 
         return { submissionId: submission.id };
       }),
+    );
+  }
+
+  /**
+   * Stage attached files in every sandbox this conversation works in: the active one (or, with no
+   * repository, the conversation's own scratch sandbox) and each checkout's. Only records them;
+   * each sandbox writes them before its next command or file operation (Sandbox.syncAttachments),
+   * so a stopped container is not started just for them.
+   */
+  private async stageFiles(id: ConversationId, files: readonly StagedFile[]) {
+    const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+
+    const sandboxes = new Set([
+      activeWorkspace(state, String(id))?.sandboxId ?? String(id),
+      ...workspaceSandboxes(state, String(id)),
+    ]);
+
+    await Promise.all(
+      [...sandboxes].map((sandboxId) =>
+        this.env.SANDBOX.getByName(sandboxId).stageAttachments(files),
+      ),
     );
   }
 

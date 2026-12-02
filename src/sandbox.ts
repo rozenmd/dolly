@@ -34,6 +34,8 @@ import {
   SHELL_TIMEOUT_MAX_SECONDS,
 } from "./shell-output";
 import type { Env } from "./env";
+import { ATTACHMENT_PATH } from "./attachment-files";
+import { FILE_KEY, type StagedFile } from "./files";
 import {
   BROWSER_PORT_HEADER,
   isWebSocketUpgrade,
@@ -85,6 +87,23 @@ const JOB_RECORD_PREFIX = "shell-job:";
 
 /** Finished job records kept for shell_jobs list; older ones are forgotten. */
 const JOB_RECORDS_KEPT = 30;
+
+/** Files attached to prompts that this sandbox writes (see syncAttachments). */
+const ATTACHMENTS_KEY = "attachments:staged";
+
+/**
+ * The newest staged attachments kept (about 150 bytes each). A file older than this that a
+ * container has never written is not written later; that takes this many newer files staged in
+ * the same sandbox first.
+ */
+const MAX_STAGED_FILES = 1000;
+
+const isStagedFile = (file: StagedFile) =>
+  FILE_KEY.test(file.key) &&
+  ATTACHMENT_PATH.test(file.path) &&
+  Number.isSafeInteger(file.size) &&
+  file.size > 0;
+
 const CA_BUNDLE = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 
 /** The environment of an agent command: its own variables, then fixed git and TLS settings. */
@@ -517,6 +536,13 @@ export class Sandbox extends DurableObject<Env> {
   private jobSupervisorInstalled = false;
   /** Supervisors of commands moved to the background, so their handles outlive the call. */
   private readonly jobProcesses = new Map<string, ExecProcess>();
+  /**
+   * Whether every staged attachment is known to be on this container's disk, in memory only: a new
+   * container, a newly staged file or an evicted object checks again (see syncAttachments).
+   */
+  private attachmentsSynced = false;
+  /** Bumped on each stage, so a sync that read an older list never marks a newer one synced. */
+  private attachmentsGeneration = 0;
 
   constructor(ctx: SandboxState, env: Env) {
     super(ctx, env);
@@ -667,6 +693,7 @@ export class Sandbox extends DurableObject<Env> {
           );
           this.initialized = false;
           this.prepared = false;
+          this.attachmentsSynced = false;
           this.jobSupervisorInstalled = false;
           this.jobProcesses.clear();
 
@@ -1551,6 +1578,8 @@ export class Sandbox extends DurableObject<Env> {
           yield* this.markUnsaved();
         }
 
+        yield* this.syncAttachments();
+
         return yield* run(workspace ? "/workspace/repo" : "/workspace", streamed);
       }),
     );
@@ -2046,6 +2075,8 @@ export class Sandbox extends DurableObject<Env> {
 
           if (workspace && writes) yield* this.markUnsaved();
 
+          yield* this.syncAttachments();
+
           const files = yield* this.files();
 
           return yield* operation(files).pipe(Effect.timeout("60 seconds"));
@@ -2053,6 +2084,123 @@ export class Sandbox extends DurableObject<Env> {
       ),
     );
   }
+
+  /**
+   * Record files attached to a prompt for this sandbox to write (files.ts). Never starts the
+   * container: they are written before the next command or file operation.
+   */
+  async stageAttachments(files: readonly StagedFile[]) {
+    const valid = files.filter((file) => isStagedFile(file));
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const staged = (await tx.get<StagedFile[]>(ATTACHMENTS_KEY)) ?? [];
+      const paths = new Set(valid.map((file) => file.path));
+
+      await tx.put(
+        ATTACHMENTS_KEY,
+        [...staged.filter((file) => !paths.has(file.path)), ...valid].slice(-MAX_STAGED_FILES),
+      );
+    });
+    this.attachmentsGeneration += 1;
+    this.attachmentsSynced = false;
+
+    return { staged: valid.length };
+  }
+
+  /**
+   * Write each staged attachment that this container doesn't have yet (missing, or not its size),
+   * streaming it from R2. Runs under the permit before commands and file operations, so a file
+   * attached while the container was stopped is there when the agent first looks. The container is
+   * initialized first: a replacement one clears `attachmentsSynced`, so it is checked again.
+   * Failures are logged, not thrown, and one file's failure doesn't stop the others: the owner's
+   * command still runs, and the next one tries again.
+   */
+  private syncAttachments() {
+    return Effect.gen({ self: this }, function* () {
+      // Before the read, so a file staged at any point after it (even while a stopped container
+      // starts below) keeps the sandbox from being marked synced with this older list.
+      const generation = this.attachmentsGeneration;
+
+      const staged = yield* attempt("sandbox.attachments.read", () =>
+        this.ctx.storage.get<StagedFile[]>(ATTACHMENTS_KEY),
+      );
+
+      if (!staged?.length) return;
+
+      const files = yield* this.files();
+
+      if (this.attachmentsSynced) return;
+
+      let complete = true;
+
+      for (const file of staged) {
+        if (!isStagedFile(file)) continue;
+
+        const written = yield* this.writeAttachment(files, file).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning({
+              event: "sandbox_attachment_failed",
+              sandboxId: String(this.ctx.id),
+              path: file.path,
+              error: redact(exceptionDetails(error).message),
+            }).pipe(Effect.as(false)),
+          ),
+        );
+
+        complete &&= written;
+      }
+
+      // A file staged meanwhile was not in this list: leave it for the next operation.
+      if (complete && generation === this.attachmentsGeneration) this.attachmentsSynced = true;
+    }).pipe(
+      Effect.timeout("120 seconds"),
+      // Errors only: a cancelled command's interruption still stops it.
+      Effect.catch((error) =>
+        Effect.logWarning({
+          event: "sandbox_attachments_failed",
+          sandboxId: String(this.ctx.id),
+          error: redact(exceptionDetails(error).message),
+        }),
+      ),
+    );
+  }
+
+  /** Write one staged attachment unless it is already there; false when it can't be. */
+  private writeAttachment = Effect.fn("Sandbox.writeAttachment")(function* (
+    this: Sandbox,
+    files: FileSystem,
+    file: StagedFile,
+  ) {
+    const written = yield* attempt("sandbox.attachments.stat", (signal) =>
+      statIfPresent(files, file.path, signal),
+    );
+
+    if (written?.type === "file" && written.size === BigInt(file.size)) return true;
+
+    const object = yield* attempt("sandbox.attachments.get", () =>
+      this.env.SCREENSHOTS.get(file.key),
+    );
+
+    // Stored copies expire with the bucket's lifecycle; a snapshot may still hold the file.
+    if (!object) {
+      yield* Effect.logWarning({
+        event: "sandbox_attachment_missing",
+        sandboxId: String(this.ctx.id),
+        path: file.path,
+      });
+
+      return true;
+    }
+
+    yield* attempt("sandbox.attachments.mkdir", (signal) =>
+      files.mkdir(file.path.slice(0, file.path.lastIndexOf("/")), { recursive: true, signal }),
+    );
+    yield* attempt("sandbox.attachments.write", (signal) =>
+      files.writeFile(file.path, object.body, { signal }),
+    );
+
+    return true;
+  });
 
   /** Read a line window (default: the first 2,000 lines or 50 KiB), noting how to continue. */
   readFile(path: string, range: FileRange = {}) {
@@ -2628,6 +2776,7 @@ export class Sandbox extends DurableObject<Env> {
             yield* attempt("workspace.restart", () => this.ctx.container!.destroy());
           this.initialized = false;
           this.prepared = false;
+          this.attachmentsSynced = false;
           this.jobSupervisorInstalled = false;
           this.jobProcesses.clear();
           this.dependencySetup = undefined;

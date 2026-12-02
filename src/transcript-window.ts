@@ -7,6 +7,7 @@ import type {
   EntryId,
   EntryRecord,
 } from "@earendil-works/pi-durable";
+import { parseFilesNote } from "./attachment-files";
 import { parseDocumentBlock } from "./document-block";
 
 /** Pi's default window size: a fresh view holds the newest 50 entries. */
@@ -100,6 +101,7 @@ export type IndexedPrompt = {
   at?: number;
   images?: number;
   documents?: number;
+  files?: number;
   reply?: string;
 };
 
@@ -108,10 +110,12 @@ type IndexMessage = NonNullable<EntryRecord["model"]>[number];
 function blockText(content: IndexMessage["content"]) {
   if (Predicate.isString(content)) return content;
 
-  // An attached PDF's text is not the owner's words: the index counts it instead.
+  // An attached PDF's or file's text block is not the owner's words: the index counts it instead.
   return content
     .flatMap((block) =>
-      block.type === "text" && !parseDocumentBlock(block.text) ? [block.text] : [],
+      block.type === "text" && !parseDocumentBlock(block.text) && !parseFilesNote(block.text)
+        ? [block.text]
+        : [],
     )
     .join("\n\n");
 }
@@ -175,6 +179,16 @@ export async function promptIndex(
               ).length;
 
           if (documents) prompt.documents = documents;
+
+          const files = Predicate.isString(message.content)
+            ? 0
+            : message.content.reduce(
+                (sum, block) =>
+                  sum + (block.type === "text" ? (parseFilesNote(block.text)?.length ?? 0) : 0),
+                0,
+              );
+
+          if (files) prompt.files = files;
           prompts.push(prompt);
           open = prompt;
           continue;

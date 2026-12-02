@@ -44,7 +44,13 @@ import { formatToolOutput, oneLine } from "../lib/tool-output";
 import { IconButton, Textarea } from "./ui";
 import { TurnRail } from "./turn-rail";
 import { markEntry, railMarks, wholeRail, type RailMark } from "../lib/turn-rail";
-import { AttachButton, AttachmentTray, DocumentChip, useAttachmentInput } from "./attachments";
+import {
+  AttachButton,
+  AttachmentTray,
+  DocumentChip,
+  FileChip,
+  useAttachmentInput,
+} from "./attachments";
 import { ScheduleButton } from "./schedule";
 import { CiWaitStrip } from "./ci-wait";
 import { MessageQueue } from "./queue";
@@ -507,6 +513,15 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
                   {turn.prompt.documents.map((document, index) => (
                     <li key={index}>
                       <DocumentChip name={document.name} pages={document.pages} />
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {turn.prompt.files && (
+                <ul className="prompt-documents" aria-label="Attached files">
+                  {turn.prompt.files.map((file, index) => (
+                    <li key={index}>
+                      <FileChip name={file.name} size={file.size} path={file.path} />
                     </li>
                   ))}
                 </ul>

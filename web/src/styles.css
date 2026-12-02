@@ -2906,6 +2906,10 @@ code.summary-label {
   height: 24px;
   color: #e5484d;
 }
+.file-chip-icon {
+  color: inherit;
+  opacity: 0.75;
+}
 .document-chip-text {
   display: flex;
   flex-direction: column;
