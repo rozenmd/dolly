@@ -160,6 +160,7 @@ import {
   RETITLE_TOOL_NAME,
   RetitleToolInput,
   completionText,
+  exactTitle,
   promptBounds,
   retitleDescription,
   sanitizeTitle,
@@ -1074,10 +1075,15 @@ export class Agent extends DurableObject<Env> {
       name: RETITLE_TOOL_NAME,
       description: retitleDescription,
       parameters: toolParameters(RetitleToolInput),
-      // Re-running only asks for another title and overwrites the last one.
+      // Re-running only sets the same title again, or asks for another and overwrites the last one.
       replay: "safe",
-      execute: async (_input: typeof RetitleToolInput.Type, api) => {
-        const result = await this.retitleSession(api.conversationId);
+      execute: async (input: typeof RetitleToolInput.Type, api) => {
+        const { title } = Schema.decodeUnknownSync(RetitleToolInput)(input);
+
+        const result =
+          title === undefined || title === null
+            ? await this.retitleSession(api.conversationId)
+            : await this.nameSession(api.conversationId, title);
 
         return { output: [{ type: "text", text: JSON.stringify(result) }] };
       },
@@ -2013,6 +2019,39 @@ export class Agent extends DurableObject<Env> {
     } catch (error) {
       console.warn("session.autotitle", error);
     }
+  }
+
+  /**
+   * Set a session's title to exactly what the agent was asked for (retitle_session with title),
+   * with no model call; saved and broadcast like a generated title.
+   */
+  private async nameSession(conversationId: ConversationId, input: string) {
+    const exact = exactTitle(input);
+
+    if ("error" in exact) return exact;
+
+    // The sidebar shows the chief of staff by its configured name, never by a saved title.
+    if ((await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === conversationId)
+      return {
+        error:
+          "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
+      };
+
+    // As the transcript index redacts: model credentials and stored MCP secrets.
+    const secrets = [
+      ...(await Effect.runPromise(this.credentials.secrets)),
+      ...(await this.mcp.secrets()),
+    ];
+
+    const title = redact(exact.title, secrets);
+
+    const previous = (
+      await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId))
+    )?.title;
+
+    await Effect.runPromise(this.patchSessionMetadata(conversationId, { title }));
+
+    return { title, ...(previous && { previous }) };
   }
 
   /**

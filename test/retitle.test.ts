@@ -6,6 +6,8 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { AutomationRunDoc } from "../src/automations";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import type { RetitleToolInput } from "../src/session-title";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
 
@@ -18,7 +20,7 @@ type ClaudeRequest = {
 };
 
 /** A Claude SSE response with one text or tool_use block. */
-function claude(block: { text: string } | { tool: string }) {
+function claude(block: { text: string } | { tool: string; input?: typeof RetitleToolInput.Type }) {
   const content =
     "text" in block
       ? [
@@ -38,7 +40,7 @@ function claude(block: { text: string } | { tool: string }) {
           {
             type: "content_block_delta",
             index: 0,
-            delta: { type: "input_json_delta", partial_json: "{}" },
+            delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input ?? {}) },
           },
         ];
 
@@ -388,4 +390,185 @@ it("keeps an explicit retitle made while the automatic title was still generatin
   expect((await sessions()).find((session) => session.id === id)?.title).toBe(
     "Write the rollback plan",
   );
+});
+
+/** Give a session a title, as retitle_session does, so its automatic title leaves it alone. */
+async function nameByHand(id: string, title: string) {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const key = sessionMetadataKey(await conversationOf(id, state.storage));
+
+    await state.storage.put(key, { ...(await state.storage.get<SessionMetadata>(key)), title });
+  });
+}
+
+/**
+ * Claude calls retitle_session with `input` on each prompt, then answers its result; the tool
+ * results and any title requests are recorded.
+ */
+function retitleCall(input: typeof RetitleToolInput.Type) {
+  const titleRequests: ClaudeRequest[] = [];
+  const results: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (request, init) => {
+    const sent = new Request(request, init);
+
+    if (!sent.url.includes("/v1/messages")) return new Response("{}");
+
+    const body = await sent.json<ClaudeRequest>();
+
+    if (text(body).includes("short title")) {
+      titleRequests.push(body);
+
+      return claude({ text: "Generated title" });
+    }
+
+    const messages = text(body);
+
+    // The tool's result continues the turn (without the tools again): record it and answer.
+    if (messages.includes("tool_result")) {
+      results.push(messages);
+
+      return claude({ text: "Renamed" });
+    }
+
+    if (!body.tools?.length) return claude({ text: "Done" });
+
+    return claude({ tool: "retitle_session", input });
+  });
+
+  return { titleRequests, results };
+}
+
+it("sets an exact title without asking a model", async () => {
+  const { titleRequests, results } = retitleCall({ title: "  Dolly  " });
+
+  await connectClaude();
+  const id = await newSession();
+
+  await nameByHand(id, "Old name");
+
+  await runOnce(id, "Rename this session to just: Dolly");
+  await settle();
+
+  expect((await sessions()).find((session) => session.id === id)?.title).toBe("Dolly");
+  expect(titleRequests).toHaveLength(0);
+  expect(results).toHaveLength(1);
+  expect(results[0]).toContain('\\"title\\":\\"Dolly\\"');
+  expect(results[0]).toContain('\\"previous\\":\\"Old name\\"');
+});
+
+it("rejects an empty exact title and keeps the current one", async () => {
+  const { titleRequests, results } = retitleCall({ title: "   " });
+
+  await connectClaude();
+  const id = await newSession();
+
+  await nameByHand(id, "Keep this name");
+
+  await runOnce(id, "Rename this session to nothing");
+  await settle();
+
+  expect((await sessions()).find((session) => session.id === id)?.title).toBe("Keep this name");
+  expect(titleRequests).toHaveLength(0);
+  expect(results).toHaveLength(1);
+  expect(results[0]).toContain("The title is empty");
+});
+
+it("rejects an exact title with a line break or over the length cap", async () => {
+  for (const [title, error] of [
+    ["Two\nlines", "control characters or line breaks"],
+    ["x".repeat(61), "longer than 60 characters"],
+  ]) {
+    vi.restoreAllMocks();
+    const { titleRequests, results } = retitleCall({ title });
+
+    await connectClaude();
+    const id = await newSession();
+
+    await nameByHand(id, "Keep this name");
+
+    await runOnce(id, "Rename this session");
+    await settle();
+
+    expect(results[0]).toContain(error);
+    expect(titleRequests).toHaveLength(0);
+    expect((await sessions()).find((session) => session.id === id)?.title).toBe("Keep this name");
+  }
+});
+
+it("redacts a stored MCP header value from an exact title", async () => {
+  const secret = "plainsecret123456";
+  const { results } = retitleCall({ title: `Use ${secret} here` });
+
+  await connectClaude();
+
+  const added = await SELF.fetch("https://worker/api/connections/mcp", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "keyed",
+      url: "https://keyed.example/mcp",
+      headers: { "X-Secret-Key": secret },
+    }),
+  });
+
+  expect(added.status).toBe(200);
+
+  const id = await newSession();
+  await nameByHand(id, "Old name");
+  await runOnce(id, "Rename this session");
+  await settle();
+
+  const title = (await sessions()).find((session) => session.id === id)?.title;
+
+  expect(title).not.toContain(secret);
+  expect(title).toMatch(/^Use .+ here$/);
+  expect(results[0]).not.toContain(secret);
+});
+
+it("refuses an exact title for the chief of staff, which is titled by its name", async () => {
+  const { titleRequests, results } = retitleCall({ title: "Dolly" });
+
+  await connectClaude();
+  const id = await newSession();
+  await nameByHand(id, "Old name");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(CHIEF_KEY, {
+      session: id,
+      conversation: await conversationOf(id, state.storage),
+    } satisfies ChiefRecord);
+  });
+
+  await runOnce(id, "Rename this session to just: Dolly");
+  await settle();
+
+  expect(results[0]).toContain("The chief of staff is always titled by its name");
+  expect(titleRequests).toHaveLength(0);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const key = sessionMetadataKey(await conversationOf(id, state.storage));
+
+    expect((await state.storage.get<SessionMetadata>(key))?.title).toBe("Old name");
+  });
+});
+
+it("still regenerates the title when no title is passed", async () => {
+  const { titleRequests, results } = retitleCall({ title: null });
+
+  await connectClaude();
+  const id = await newSession();
+
+  await nameByHand(id, "Old name");
+
+  await runOnce(id, "Work on something new now");
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === id)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Generated title");
+
+  expect(titleRequests).toHaveLength(1);
+  expect(titleRequests[0]?.model).toBe("claude-haiku-5-5");
+  expect(results[0]).toContain("claude-haiku-5-5");
 });

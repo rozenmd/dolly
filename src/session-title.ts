@@ -19,10 +19,35 @@ const TITLE_CHARS = 60;
 
 export const RETITLE_TOOL_NAME = "retitle_session";
 
-export const retitleDescription =
-  "Regenerate this session's title: a cheap one-shot call on the cheapest model of the owner's default model provider (Claude Haiku or GPT-6 Luna) names the work from the first and latest prompts as a 3–6 word imperative, like a PR title. Use it when the conversation has moved on to different work than its title says. It replaces the title shown in the sidebar and returns it; an unusable answer keeps the current title.";
+export const retitleDescription = `Set or regenerate this session's title. When the owner asks for a specific title, pass it as title: it is trimmed and saved exactly (1–${TITLE_CHARS} characters, no control characters or line breaks), with no model call. Without title, a cheap one-shot call on the cheapest model of the owner's default model provider (Claude Haiku or GPT-6 Luna) names the work from the first and latest prompts as a 3–6 word imperative, like a PR title; use that when the conversation has moved on to different work than its title says. Either way it replaces the title shown in the sidebar and returns it; an invalid title or an unusable generated answer keeps the current title.`;
 
-export const RetitleToolInput = Schema.Struct({});
+/** `title` absent or null regenerates; a string is set exactly (see `exactTitle`). */
+export const RetitleToolInput = Schema.Struct({
+  title: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+// oxlint-disable-next-line no-control-regex -- rejecting control characters is the point.
+const CONTROL = /\p{Cc}/u;
+
+/** An exact title the agent was asked to set, trimmed, or why it can't be one. */
+export function exactTitle(input: string): { title: string } | { error: string } {
+  const title = input.trim();
+  const length = [...title].length;
+
+  if (length === 0) return { error: "The title is empty; the current title is unchanged" };
+
+  if (length > TITLE_CHARS)
+    return {
+      error: `The title is longer than ${TITLE_CHARS} characters; the current title is unchanged`,
+    };
+
+  if (CONTROL.test(title))
+    return {
+      error: "The title contains control characters or line breaks; the current title is unchanged",
+    };
+
+  return { title };
+}
 
 /** Text of a user message's text blocks. */
 export function messageText(message: Message) {
