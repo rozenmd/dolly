@@ -76,4 +76,43 @@ describe("workspaces", () => {
         .sort(),
     ).toEqual(["chief", "delegated", "legacy", "work"]);
   });
+
+  it("lists a workspace's spawned sessions under its row, each after its parent", () => {
+    const tree = [
+      session("orch", { workspaceId: "w", createdAt: 1 }),
+      session("b", { parentId: "orch", workspaceId: "w", createdAt: 3, running: true }),
+      session("a", { parentId: "orch", workspaceId: "w", createdAt: 2 }),
+      session("a1", { parentId: "a", workspaceId: "w", createdAt: 4 }),
+      session("gone", { parentId: "orch", workspaceId: "w", createdAt: 5, archived: true }),
+      session("kept", { parentId: "orch", workspaceId: "w", createdAt: 6, kept: true }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    // Archived ones are left out, and a kept one is a tab instead.
+    expect(row?.children.map((child) => [child.id, child.depth, child.running])).toEqual([
+      ["a", 0, false],
+      ["a1", 1, false],
+      ["b", 0, true],
+    ]);
+  });
+
+  it("keeps an archived worker's live children, and names the tab other workers came from", () => {
+    const tree = [
+      session("main", { workspaceId: "w", createdAt: 1 }),
+      session("second", { workspaceId: "w", createdAt: 2, title: "Write the migration" }),
+      session("worker", { parentId: "main", workspaceId: "w", createdAt: 3, archived: true }),
+      session("logs", { parentId: "worker", workspaceId: "w", createdAt: 4, running: true }),
+      session("deep", { parentId: "logs", workspaceId: "w", createdAt: 5 }),
+      session("migrate", { parentId: "second", workspaceId: "w", createdAt: 6 }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    expect(row?.children.map((child) => [child.id, child.depth, child.tab?.title])).toEqual([
+      ["logs", 0, undefined],
+      ["deep", 1, undefined],
+      ["migrate", 0, "Write the migration"],
+    ]);
+  });
 });

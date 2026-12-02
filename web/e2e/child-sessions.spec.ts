@@ -283,7 +283,7 @@ test.beforeEach(async ({ page }) => {
 
 const shots = process.env.SCREENSHOT_DIR;
 
-test("keeps spawned sessions out of the sidebar and shows them with their parent", async ({
+test("lists spawned sessions under their workspace and shows them with their parent", async ({
   page,
 }) => {
   const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
@@ -297,9 +297,14 @@ test("keeps spawned sessions out of the sidebar and shows them with their parent
   await expect(workspaces).toContainText("Coordinate the release");
   await expect(workspaces).not.toContainText("Fix the docs");
   await expect(workspaces).toContainText("Polish the settings page");
-  await expect(workspaces).not.toContainText("Investigate the flaky test");
-  await expect(workspaces).not.toContainText("Bump the SDK");
-  await expect(workspaces).not.toContainText("Read the CI logs");
+
+  // Spawned sessions are listed under their workspace's row, each after its parent, oldest first.
+  const spawned = workspaces.getByRole("list", { name: "Spawned in Coordinate the release" });
+  const children = spawned.locator(".workspace-child");
+  await expect(children).toHaveCount(3);
+  await expect(children.nth(0)).toHaveText(/Bump the SDK/);
+  await expect(children.nth(1)).toHaveText(/Investigate the flaky test/);
+  await expect(children.nth(2)).toHaveText(/Read the CI logs/);
 
   // The workspace's tabs are its sessions plus the spawned one the owner kept.
   const tabs = page.getByRole("navigation", { name: "Workspace sessions", exact: true });
@@ -381,11 +386,15 @@ test("keeps spawned sessions out of the sidebar and shows them with their parent
   await cards.first().click();
   await peek.getByRole("button", { name: "Open as its own page", exact: true }).click();
 
-  // Opening a child keeps its root lit in the sidebar, with the parent as a breadcrumb.
+  // Opening a child lights it in the sidebar, with the parent as a breadcrumb.
   await expect(
     page.getByRole("heading", { name: "Investigate the flaky test", exact: true }),
   ).toBeVisible();
-  await expect(workspaces.locator(".workspace-row.active")).toHaveText(/Coordinate the release/);
+  // The open child is lit under its workspace's row, in place of the row itself.
+  await expect(workspaces.locator(".workspace-child.active")).toHaveText(
+    /Investigate the flaky test/,
+  );
+  await expect(workspaces.locator(".workspace-row.active")).toHaveCount(0);
   await expect(workspaces.locator(".workspace-row")).toHaveCount(2);
   await expect(tabs.locator(".workspace-tab.active")).toHaveText("Coordinate the release");
   await expect(
@@ -455,7 +464,7 @@ test("shows a child's report as a card that opens the child", async ({ page }) =
   await expect(page.getByRole("heading", { name: "Bump the SDK", exact: true })).toBeVisible();
 });
 
-test("hides spawned sessions from the mobile sidebar too", async ({ page }) => {
+test("lists spawned sessions under their workspace in the mobile sidebar too", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
   await expect(
@@ -468,7 +477,8 @@ test("hides spawned sessions from the mobile sidebar too", async ({ page }) => {
   if (shots) await page.screenshot({ path: `${shots}/mobile-sidebar.png` });
 
   await expect(workspaces.locator(".workspace-row")).toHaveCount(2);
-  await expect(workspaces).not.toContainText("Investigate the flaky test");
+  await workspaces.locator(".workspace-child").filter({ hasText: "Read the CI logs" }).click();
+  await expect(page.getByRole("heading", { name: "Read the CI logs", exact: true })).toBeVisible();
 });
 
 test("opens a thread as its own page on a phone", async ({ page }) => {

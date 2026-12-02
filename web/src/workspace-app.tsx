@@ -945,10 +945,12 @@ export function WorkspaceApp() {
       <Sidebar
         rows={sidebarRows}
         selected={workspace}
+        session={selected}
         connected={connected}
         open={mobileOpen}
         feed={feed}
         onSelect={openWorkspace}
+        onOpen={select}
         onArchive={(id) => void toggleArchiveWorkspace(id)}
         onPin={(id) => void togglePinWorkspace(id)}
         onNew={() => newSession()}

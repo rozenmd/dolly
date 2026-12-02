@@ -127,6 +127,71 @@ type Row = Member & {
   pullRequest?: unknown;
 };
 
+/** A spawned session listed under its workspace's row, `depth` spawns below the nearest tab. */
+export type WorkspaceChild<P = unknown> = {
+  id: string;
+  title: string;
+  running: boolean;
+  depth: number;
+  updatedAt: number;
+  pullRequest?: P;
+  /** The tab it was spawned under, when that isn't the workspace's main one. */
+  tab?: { id: string; title: string };
+};
+
+/**
+ * The spawned sessions a workspace keeps out of its tabs, each after its parent, oldest first,
+ * so an orchestrator's workers show under it. Archived ones are left out, but not their live
+ * descendants, which take their place. Workers of a tab other than the first name it in `tab`.
+ */
+function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly T[]) {
+  const tabIds = new Set(tabs.map((tab) => tab.id));
+  const age = (session: Member) => session.createdAt ?? session.updatedAt;
+  const kids = new Map<string, T[]>();
+
+  for (const session of members) {
+    if (tabIds.has(session.id) || !session.parentId) continue;
+    kids.set(session.parentId, [...(kids.get(session.parentId) ?? []), session]);
+  }
+
+  const out: WorkspaceChild<T["pullRequest"]>[] = [];
+  const seen = new Set<string>();
+
+  const walk = (id: string, depth: number, tab?: WorkspaceChild["tab"]) => {
+    const list = [...(kids.get(id) ?? [])].sort(
+      (a, b) => age(a) - age(b) || a.id.localeCompare(b.id),
+    );
+
+    for (const child of list) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+
+      // An archived worker is skipped, but the walk goes on to its children at its depth.
+      if (child.archived) {
+        walk(child.id, depth, tab);
+
+        continue;
+      }
+
+      out.push({
+        id: child.id,
+        title: child.title,
+        running: Boolean(child.running),
+        depth,
+        updatedAt: child.updatedAt,
+        ...(child.pullRequest !== undefined && { pullRequest: child.pullRequest }),
+        ...(tab && { tab }),
+      });
+      walk(child.id, depth + 1, tab);
+    }
+  };
+
+  for (const [index, tab] of tabs.entries())
+    walk(tab.id, 0, index === 0 ? undefined : { id: tab.id, title: tab.title });
+
+  return out;
+}
+
 /** The chief of staff that spawned a workspace's first session, for the row's marker. */
 function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
   return spawnedByChief(sessions, main)
@@ -139,7 +204,7 @@ function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
  * its latest tab, busy while any of its sessions is, and archived only when all its tabs are
  * (automatic reviews aside, once other work was started in the workspace). It is pinned while
  * any of its tabs is, from the earliest pin. A workspace the chief of staff started says so in
- * `from`, its name.
+ * `from`, its name. Its spawned sessions that aren't tabs are listed in `children`.
  */
 export function workspaceRows<T extends Row>(sessions: readonly T[]) {
   const ids = new Set(
@@ -178,6 +243,7 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
         ...(pins.length > 0 && { pinnedAt: Math.min(...pins) }),
         running: members.some((session) => session.running),
         pullRequest: newest.find((session) => session.pullRequest)?.pullRequest,
+        children: workspaceChildren(members, tabs),
         ...(chief && { from: chief.title }),
       },
     ];
