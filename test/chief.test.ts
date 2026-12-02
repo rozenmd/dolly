@@ -258,6 +258,8 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
     "or `scratch` when it needs no repository or uses connected MCP servers",
   );
   expect(bodies[0]).not.toContain("mode `ask` for investigation. ");
+  // A `scratch` worker takes no `repo`: spawn_task would resolve it first and could refuse.
+  expect(bodies[0]).toContain("a `scratch` worker gets no `repo`");
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("`scratch` for anything that uses a connected MCP server");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
