@@ -517,6 +517,7 @@ it.each(phases)(
 
 it("steers the owner's message mid-response ahead of queued follow-ups", async () => {
   const requests: string[] = [];
+  let thinking!: ReturnType<typeof openStream>;
   const finished = deferred();
 
   mockFetch(async (url, init) => {
@@ -526,9 +527,11 @@ it("steers the owner's message mid-response ahead of queued follow-ups", async (
     if (requests.length > 1) return answer(`Answer ${requests.length}`);
 
     const stream = openStream();
+    thinking = stream;
     stream.write(thinkingStart("resp_thinking", "Planning"));
 
     void finished.promise.then(() => {
+      if (stream.cancelled) return;
       stream.write([completed("resp_thinking", [])]);
       stream.close();
     });
@@ -546,10 +549,13 @@ it("steers the owner's message mid-response ahead of queued follow-ups", async (
     await conversation.queue("Scheduled: then run tests");
     await conversation.queue("CI: checks passed");
     await conversation.send("Actually, use pnpm");
+
+    // The follow-ups don't stop it cutting the thinking response short: it was placed ahead.
+    await expect.poll(() => thinking.cancelled).toBe(true);
     finished.resolve();
 
-    // The owner's message is answered next. This response ended the turn, and Pi's final boundary
-    // places the waiting steer with the next follow-up, the steer first; the rest follow in order.
+    // The owner's message is answered next. The cut response ended the turn, and Pi's final
+    // boundary places the waiting steer with the next follow-up, the steer first; the rest follow.
     await expect.poll(() => requests.length).toBe(3);
     const steered = requests[1]!;
 

@@ -5014,7 +5014,9 @@ export class Agent extends DurableObject<Env> {
               if (item) inbox.items.splice(first, 0, copyInboxItem(item));
             }
 
-            return { id, interrupts: steerInterrupts(inbox) };
+            // Placed ahead of the follow-ups, it may cut a thinking response short even with
+            // follow-ups queued: the boundary that ends the turn places it first.
+            return { id, interrupts: steerQueued(inbox) };
           }, BACKGROUND_CONTEXT),
         );
 
