@@ -68,10 +68,10 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
         steering: input.value.mode === "steer",
         editable:
           owned.has(input.value.id) &&
-          // Screenshots and PDFs can't go back into a draft.
+          // Screenshots, PDFs and other files can't go back into a draft.
           (Schema.is(Schema.String)(content) ||
             content.every(
-              (block) => block.type === "text" && !(block.text && parseDocumentBlock(block.text)),
+              (block) => block.type === "text" && !(block.text && attached(block.text)),
             )),
       },
     ];
@@ -91,6 +91,10 @@ export { SavedSession, SessionUpdateResult } from "../../../src/session-contract
 
 import { SavedSession } from "../../../src/session-contracts";
 import { parseDocumentBlock, type DocumentSummary } from "./documents";
+import { parseFilesNote, type AttachedFile } from "../../../src/attachment-files";
+
+/** Whether a user text block stands for an attachment (a PDF or other files), not the owner's words. */
+const attached = (text: string) => Boolean(parseDocumentBlock(text) || parseFilesNote(text));
 
 const WorkspaceSelection = Schema.Struct({
   repository: Schema.String,
@@ -179,6 +183,8 @@ export type Turn = {
     images?: number;
     /** Attached PDFs, shown as chips. */
     documents?: DocumentSummary[];
+    /** Other attached files, written into the sandbox and shown as chips. */
+    files?: AttachedFile[];
     /** Delivered by a schedule rather than typed: shown as a notice, not the owner's bubble. */
     scheduled?: { id: string; at: number };
     /** A wait's wake-up (CI or another session's turn), written for the model: shown as a notice of its outcome. */
@@ -212,26 +218,34 @@ function queuedText(content: typeof QueuedInput.Type.content) {
 
   const images = content.filter((block) => block.type === "image").length;
   const documents = messageDocuments(content).length;
+  const files = messageFiles(content).length;
 
   const labels = [
     ...(images ? [`${images} screenshot${images === 1 ? "" : "s"}`] : []),
     ...(documents ? [`${documents} PDF${documents === 1 ? "" : "s"}`] : []),
+    ...(files ? [`${files} file${files === 1 ? "" : "s"}`] : []),
   ];
 
   return labels.length ? `📎 ${labels.join(", ")}` : text;
 }
 
-/** Text of a message's text blocks; an attached PDF's block is a chip, not its text. */
+/** Text of a message's text blocks; an attached PDF's or file's block is a chip, not its text. */
 function messageText(message: typeof Message.Type) {
   return Schema.is(Schema.String)(message.content)
     ? message.content
     : message.content
         .flatMap((block) =>
-          block.text && (message.role !== "user" || !parseDocumentBlock(block.text))
-            ? [block.text]
-            : [],
+          block.text && (message.role !== "user" || !attached(block.text)) ? [block.text] : [],
         )
         .join("\n\n");
+}
+
+function messageFiles(content: (typeof Message.Type)["content"]) {
+  return Schema.is(Schema.String)(content)
+    ? []
+    : content.flatMap((block) =>
+        block.type === "text" && block.text ? (parseFilesNote(block.text) ?? []) : [],
+      );
 }
 
 function messageDocuments(content: (typeof Message.Type)["content"]) {
@@ -333,6 +347,10 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
       const documents = messageDocuments(message.content);
 
       if (documents.length) prompt.documents = documents;
+
+      const files = messageFiles(message.content);
+
+      if (files.length) prompt.files = files;
 
       turns.push({
         id,
@@ -543,6 +561,8 @@ export type ApiBody = {
   images?: readonly { mimeType: string; data: string }[];
   /** Attached PDFs, sent to the model as the files themselves. */
   documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
+  /** Other files, written into the session's sandbox for the agent to read. */
+  files?: readonly { name: string; data: string }[];
   /** While a run works: join it at its next step instead of queueing for the next turn. */
   steer?: boolean;
   /** Start a new session as an orchestrator, listed under the chief of staff. */

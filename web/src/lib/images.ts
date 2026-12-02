@@ -5,6 +5,7 @@ import {
   PDF_TYPE,
   countPdfPages,
 } from "./documents";
+import { MAX_FILE_BYTES, MAX_FILES } from "../../../src/attachment-files";
 
 /** A screenshot attached to a prompt, sent as base64 alongside its text. */
 export type ImageAttachment = {
@@ -28,23 +29,32 @@ export type DocumentAttachment = {
   readonly pages: number;
 };
 
-export type Attachment = ImageAttachment | DocumentAttachment;
+/**
+ * Any other file (CSV, logs, archives, office documents, media): sent as base64, written into the
+ * session's sandbox for the agent to read, and never sent to the model (`src/files.ts`).
+ */
+export type FileAttachment = {
+  readonly kind: "file";
+  readonly id: string;
+  readonly name: string;
+  readonly data: string;
+  readonly size: number;
+};
+
+export type Attachment = ImageAttachment | DocumentAttachment | FileAttachment;
 
 export const MAX_IMAGES = 4;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
-/** What the file picker offers and paste accepts. */
-export const ACCEPTED_TYPES = [...TYPES, PDF_TYPE].join(",");
-
-export const isAcceptedFile = (file: File) => TYPES.has(file.type) || isPdf(file);
-
 /** Some platforms leave a dropped PDF's type empty; its extension still says what it is. */
 const isPdf = (file: File) => file.type === PDF_TYPE || (!file.type && /\.pdf$/i.test(file.name));
 
-/** No more attachments fit once both kinds are at their limits. */
+/** No more attachments fit once every kind is at its limit. */
 export const attachmentsFull = (attachments: readonly Attachment[]) =>
-  count(attachments, "image") >= MAX_IMAGES && count(attachments, "document") >= MAX_DOCUMENTS;
+  count(attachments, "image") >= MAX_IMAGES &&
+  count(attachments, "document") >= MAX_DOCUMENTS &&
+  count(attachments, "file") >= MAX_FILES;
 
 const count = (attachments: readonly Attachment[], kind: Attachment["kind"]) =>
   attachments.filter((item) => item.kind === kind).length;
@@ -58,7 +68,22 @@ function base64(file: Blob) {
   });
 }
 
-/** Reads image and PDF files, returning accepted attachments and a message for any rejected ones. */
+/** "1.5 MB", "12 KB" or "300 bytes": how big a file is, for chips and limit messages. */
+export function formatSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} byte${bytes === 1 ? "" : "s"}`;
+
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+const MAX_FILE_MB = MAX_FILE_BYTES / 1024 / 1024;
+const MAX_TOTAL_MB = MAX_ATTACHMENT_BYTES / 1024 / 1024;
+
+/**
+ * Reads attached files: screenshots and PDFs for the model to read natively, and any other file for
+ * the sandbox. Returns the accepted attachments and a message for any rejected ones.
+ */
 export async function readAttachments(
   files: Iterable<File>,
   existing: readonly Attachment[],
@@ -113,7 +138,35 @@ export async function readAttachments(
     }
 
     if (!TYPES.has(file.type)) {
-      error = "Only PNG, JPEG, GIF and WebP images and PDFs can be attached.";
+      const name = file.name || "file";
+
+      if (!file.size) {
+        error = `${name} is empty.`;
+        continue;
+      }
+
+      if (file.size > MAX_FILE_BYTES) {
+        error = `${name} is too large: files can be at most ${MAX_FILE_MB} MB.`;
+        continue;
+      }
+
+      if (count(all, "file") >= MAX_FILES) {
+        error = `You can attach up to ${MAX_FILES} files besides screenshots and PDFs.`;
+        continue;
+      }
+
+      if (bytes + file.size > MAX_ATTACHMENT_BYTES) {
+        error = `${name} doesn't fit: attachments can total at most ${MAX_TOTAL_MB} MB.`;
+        continue;
+      }
+
+      attachments.push({
+        kind: "file",
+        id: crypto.randomUUID(),
+        name,
+        data: await base64(file),
+        size: file.size,
+      });
       continue;
     }
 
@@ -154,15 +207,17 @@ type PromptDocumentBody = { name: string; mimeType: string; pages: number; data:
 type AttachmentsBody = {
   images?: { mimeType: string; data: string }[];
   documents?: PromptDocumentBody[];
+  files?: { name: string; data: string }[];
 };
 
-/** The prompt body's `images` and `documents`, omitting either when there are none. */
+/** The prompt body's `images`, `documents` and `files`, omitting each when there are none. */
 export function attachmentsBody(attachments: readonly Attachment[]) {
   const body: AttachmentsBody = {};
 
   for (const item of attachments)
     if (item.kind === "image")
       (body.images ??= []).push({ mimeType: item.mimeType, data: item.data });
+    else if (item.kind === "file") (body.files ??= []).push({ name: item.name, data: item.data });
     else
       (body.documents ??= []).push({
         name: item.name,

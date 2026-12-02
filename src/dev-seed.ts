@@ -5,6 +5,7 @@ import {
   UserEntry,
   type EntryDraft,
 } from "@earendil-works/pi-durable";
+import { attachmentPath, filesNote } from "./attachment-files";
 import { documentBlock } from "./document-block";
 import type { Env } from "./env";
 
@@ -104,6 +105,18 @@ export function devTranscript(now: number): EntryDraft[] {
               pages: 3,
               reference: `r2://documents/pdf/${"0".repeat(64)}`,
             }),
+            filesNote([
+              {
+                name: "usage.csv",
+                size: 18_432,
+                path: attachmentPath("1".repeat(64), "usage.csv"),
+              },
+              {
+                name: "server-logs.tar.gz",
+                size: 2_621_440,
+                path: attachmentPath("2".repeat(64), "server-logs.tar.gz"),
+              },
+            ]),
           ],
           timestamp: now + 4_000,
         },
