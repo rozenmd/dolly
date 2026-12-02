@@ -222,7 +222,7 @@ export type RunOptions = {
 };
 
 /** A foreground shell command that `Sandbox.detach` can move to the background. */
-type Detachable = { started: boolean; readonly detach: AbortController };
+type Detachable = { readonly detach: AbortController };
 
 /** Resolves with no result once `signal` aborts; never otherwise. */
 function whenDetached(signal: AbortSignal) {
@@ -1484,7 +1484,7 @@ export class Sandbox extends DurableObject<Env> {
   ): Promise<ShellOutcome | RunCancelled> {
     const timeout = commandTimeout(options.timeout ?? 60);
     const { executionId } = options;
-    const detachable: Detachable = { started: false, detach: new AbortController() };
+    const detachable: Detachable = { detach: new AbortController() };
 
     if (executionId && !options.background) this.detachable.set(executionId, detachable);
 
@@ -1500,22 +1500,27 @@ export class Sandbox extends DurableObject<Env> {
 
   /**
    * Move a foreground {@link shell} command started with this `executionId` to the background
-   * now, as if it had reached its timeout: it keeps running and the call returns its job. A
-   * command that has not started yet is cancelled instead, so it never starts. Returns whether a
-   * running command was moved.
+   * now, as if it had reached its timeout: it keeps running and the call returns its job. One
+   * still starting moves as soon as it starts. Nothing moves while {@link SHELL_JOB_LIMIT}
+   * commands already run in the background: the command keeps running in the foreground. Returns
+   * whether it will move.
    */
-  detach(executionId: string) {
+  detach(executionId: string): Promise<boolean> {
     const command = this.detachable.get(executionId);
 
-    if (command?.started) {
-      command.detach.abort();
+    if (!command) return Promise.resolve(false);
 
-      return true;
-    }
+    return Effect.runPromise(
+      this.runningJobs().pipe(
+        Effect.map((jobs) => {
+          if (jobs >= SHELL_JOB_LIMIT) return false;
+          command.detach.abort();
 
-    this.cancel(executionId);
-
-    return false;
+          return true;
+        }),
+        Effect.orElseSucceed(() => false),
+      ),
+    );
   }
 
   /** Run a command under the permit in the prepared workspace, stoppable through {@link cancel}. */
@@ -1694,8 +1699,6 @@ export class Sandbox extends DurableObject<Env> {
       this.spawnJob(container, id, command, cwd, env, false),
       (process) =>
         Effect.gen({ self: this }, function* () {
-          if (detachable) detachable.started = true;
-
           const running = Effect.raceFirst(
             Effect.all(
               {
@@ -1734,7 +1737,7 @@ export class Sandbox extends DurableObject<Env> {
               ...sofar,
               exitCode: SHELL_TIMEOUT_EXIT_CODE,
               timedOut: true as const,
-              note: `${detachable?.detach.signal.aborted ? "Stopped when the user interrupted" : "Stopped at its timeout"}: ${SHELL_JOB_LIMIT} commands already run in the background (shell_jobs list).`,
+              note: `Stopped at its timeout: ${SHELL_JOB_LIMIT} commands already run in the background (shell_jobs list).`,
             };
 
           detached = true;

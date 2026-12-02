@@ -10,7 +10,7 @@ export const PREFERENCES_KEY = "settings:preferences";
 
 /**
  * Retired: what sending did while a run worked ("queue" held the message until the run finished).
- * The owner's message now always interrupts a working run at once, whatever is saved here; the
+ * The owner's message now always steers a working run (never queues), whatever is saved here; the
  * value is still read and written so a saved "queue" and older web apps that write it stay
  * harmless.
  */

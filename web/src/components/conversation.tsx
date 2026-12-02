@@ -1063,7 +1063,7 @@ export function Composer({
   onReorderQueue,
   activity,
 }: {
-  /** Sends now; while a run works, the message interrupts it and is answered next. */
+  /** Sends now; while a run works, the message joins it at its next step (it never queues). */
   onSend: (
     content: string,
     requestId: string,
@@ -1224,7 +1224,7 @@ export function Composer({
             name="prompt"
             ref={field}
             rows={1}
-            placeholder={running ? "Steer the agent now…" : "Ask dolly…"}
+            placeholder={running ? "Steer the running turn…" : "Ask dolly…"}
             value={content}
             maxLength={32768}
             disabled={pending}
@@ -1282,10 +1282,10 @@ export function Composer({
                 type="submit"
                 className="round-button send"
                 disabled={!hasDraft || pending || input.reading}
-                aria-label={running ? "Send now, interrupting the agent" : "Send message"}
+                aria-label={running ? "Steer into the running turn" : "Send message"}
                 title={
                   running
-                    ? "Send now (↵). Interrupts the running turn; running commands keep going"
+                    ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
                     : "Send (↵)"
                 }
               >

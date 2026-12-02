@@ -63,7 +63,7 @@ const PromptMessage = Schema.Struct({
   /** PDFs, sent to the model as the files themselves. */
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
   /**
-   * Ignored: the owner's message always cuts into a working run at once. Older web apps still
+   * Ignored: the owner's message always steers a working run, never queues. Older web apps still
    * send it, and one set to queue (false) must not hold the message back.
    */
   steer: Schema.optional(Schema.Boolean),

@@ -644,7 +644,7 @@ export async function chiefSettings(name?: string) {
 export const Preferences = Schema.Struct({
   /** Whether the sidebar's section of workspaces the chief of staff started is expanded. */
   chiefWorkspacesOpen: Schema.Boolean,
-  /** Retired: sending while the agent works always interrupts it, whatever is saved here. */
+  /** Retired: sending while the agent works always steers it, whatever is saved here. */
   busySend: Schema.Literals(["steer", "queue"]),
 });
 

@@ -764,7 +764,7 @@ export function WorkspaceApp() {
     setModal(chatgpt === false && !anthropic ? "chatgpt" : "new");
   }
 
-  /** Sends now: while a run works, the server interrupts it and answers this message next. */
+  /** Sends now: while a run works, the message joins it at its next step (it never queues). */
   async function send(content: string, requestId: string, attachments: readonly Attachment[]) {
     setPending(true);
     setError("");

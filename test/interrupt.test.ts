@@ -335,35 +335,34 @@ it(
 );
 
 it(
-  "answers the owner's message at once mid-command, moving the command to the background",
+  "steers the owner's message into the turn mid-command, moving the command to the background",
   { timeout: 45_000 },
   async () => {
     const { id, container, requests } = await start();
 
-    // An older web app set to queue sends steer: false; it cuts in all the same.
+    // An older web app set to queue sends steer: false; it steers all the same.
     await send(id, "Actually, use port 3000", false);
 
-    // The turn was interrupted at once rather than at the command's end, and the message is next.
+    // The command moved to the background rather than holding the step boundary, and was not
+    // stopped: its supervisor got SIGUSR1, not TERM.
     await expect.poll(() => requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
-    expect(requests[1]).toContain("Actually, use port 3000");
-    expect(requests[1]).toContain(INTERRUPT_NOTE.slice(0, 60));
-
-    // The command was not stopped: its supervisor was told to keep it in the background, and the
-    // model reads that in the call's result.
     expect(container.kills).toEqual([{ command: "serve", signal: SIGUSR1 }]);
-    expect(requests[1]).toMatch(/moved to the background as job job-/);
 
-    const texts = await userTexts(id);
-    expect(texts.map(stripInterruptNote)).toEqual(["Start the server", "Actually, use port 3000"]);
+    // The same turn went on: the call returned its background job, and the message joined it.
+    expect(requests[1]).toContain("Actually, use port 3000");
+    expect(requests[1]).toContain("moved to the background to let you read it now");
+    expect(requests[1]).toMatch(/job-[0-9a-f]+/);
+    expect(requests[1]).not.toContain("was aborted");
+    expect(requests[1]).not.toContain(INTERRUPT_NOTE.slice(0, 60));
+
+    expect(await userTexts(id)).toEqual(["Start the server", "Actually, use port 3000"]);
     await expect.poll(() => queued(id)).toBe(0);
-
-    // Cutting in is not a tool failure.
     expect(await toolPapercuts(id)).toEqual([]);
   },
 );
 
 it(
-  "answers the owner's message ahead of queued follow-ups, which run after it",
+  "steers the owner's message ahead of queued follow-ups, which run after it",
   { timeout: 45_000 },
   async () => {
     const { id, requests } = await start();
@@ -375,7 +374,6 @@ it(
 
     await expect.poll(() => requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
     expect(requests[1]).toContain("Actually, use port 3000");
-    expect(requests[1]).toContain(INTERRUPT_NOTE.slice(0, 60));
     expect(requests[1]).not.toContain("back up the database");
     expect(requests[1]).not.toContain("checks passed");
 
@@ -388,43 +386,32 @@ it(
 );
 
 it(
-  "answers each message sent while the agent works next, in order, ahead of follow-ups",
+  "steers each message sent while the agent works into the turn, in order, ahead of follow-ups",
   { timeout: 45_000 },
   async () => {
-    // The first message's own turn runs a long command too, so the second interrupts it.
+    // The first message's turn runs a long command too, so the second must move it as well.
     const { id, container } = await start({}, (index) =>
       index === 1 ? { command: "serve" } : { text: `Answer ${index}` },
     );
 
     await send(id, "Actually, use port 3000");
     await expect
-      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
-      .toContain("Actually, use port 3000");
-    await expect
       .poll(async () => (await liveRun(id))?.tools?.length ?? 0, { timeout: 15_000 })
       .toBe(1);
+    await expect.poll(() => container.kills.length, { timeout: 15_000 }).toBe(1);
     await queueInput(id, "Scheduled: back up the database", "followUp");
-    // Interrupts the turn the first message started.
     await send(id, "And bind 0.0.0.0");
 
     await expect
-      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
-      .toEqual(expect.arrayContaining(["Actually, use port 3000", "And bind 0.0.0.0"]));
+      .poll(() => userTexts(id), { timeout: 15_000 })
+      .toEqual([
+        "Start the server",
+        "Actually, use port 3000",
+        "And bind 0.0.0.0",
+        "Scheduled: back up the database",
+      ]);
     await expect.poll(() => queued(id), { timeout: 15_000 }).toBe(0);
 
-    const texts = (await userTexts(id)).map(stripInterruptNote);
-
-    // Both owner messages come before the follow-up, in the order they were sent.
-    expect(texts.indexOf("Actually, use port 3000")).toBeLessThan(
-      texts.indexOf("And bind 0.0.0.0"),
-    );
-    await expect
-      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
-      .toContain("Scheduled: back up the database");
-    const final = (await userTexts(id)).map(stripInterruptNote);
-    expect(final.indexOf("And bind 0.0.0.0")).toBeLessThan(
-      final.indexOf("Scheduled: back up the database"),
-    );
     // Neither command was stopped: both moved to the background.
     expect(container.kills).toEqual([
       { command: "serve", signal: SIGUSR1 },
@@ -434,25 +421,22 @@ it(
 );
 
 it(
-  "answers two messages sent at the same moment, both ahead of queued follow-ups",
+  "steers two messages sent at the same moment into the same step, ahead of queued follow-ups",
   { timeout: 45_000 },
   async () => {
-    const { id, container } = await start();
+    const { id, container, requests } = await start();
 
     await queueInput(id, "Scheduled: back up the database", "followUp");
-    // The second finds the first's interrupt in flight, waits for it, then interrupts in turn.
     await Promise.all([send(id, "Use port 3000"), send(id, "Bind 0.0.0.0")]);
 
+    await expect.poll(() => requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+    expect(requests[1]).toContain("Use port 3000");
+    expect(requests[1]).toContain("Bind 0.0.0.0");
+    expect(requests[1]).not.toContain("back up the database");
+
     await expect
-      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
-      .toContain("Scheduled: back up the database");
-    await expect.poll(() => queued(id), { timeout: 15_000 }).toBe(0);
-
-    const texts = (await userTexts(id)).map(stripInterruptNote);
-
-    expect(texts.slice(0, 2)).toEqual(["Start the server", expect.any(String)]);
-    expect(new Set(texts.slice(1, 3))).toEqual(new Set(["Use port 3000", "Bind 0.0.0.0"]));
-    expect(texts[3]).toBe("Scheduled: back up the database");
+      .poll(async () => (await userTexts(id)).at(-1), { timeout: 15_000 })
+      .toBe("Scheduled: back up the database");
     expect(container.kills).toEqual([{ command: "serve", signal: SIGUSR1 }]);
   },
 );

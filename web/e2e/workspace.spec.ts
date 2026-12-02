@@ -258,7 +258,7 @@ test("sends at once while running, even before preferences load, and promotes a 
   await field.fill("Also check the logs");
   // Nothing waits for the saved preference: Enter sends at once, interrupting the turn.
   await expect(
-    page.getByRole("button", { name: "Send now, interrupting the agent", exact: true }),
+    page.getByRole("button", { name: "Steer into the running turn", exact: true }),
   ).not.toBeDisabled();
   await field.press("Enter");
   await expect.poll(() => submissions).toBe(1);
@@ -492,7 +492,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
 
   // The send button has no queue option any more: no menu opens and nothing is saved.
   await field.fill("Swap");
-  const send = page.getByRole("button", { name: "Send now, interrupting the agent", exact: true });
+  const send = page.getByRole("button", { name: "Steer into the running turn", exact: true });
   await send.dispatchEvent("contextmenu");
   await expect(page.getByRole("menuitemradio")).toHaveCount(0);
   await field.fill("");
