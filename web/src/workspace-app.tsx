@@ -92,6 +92,8 @@ export function WorkspaceApp() {
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
   // The workspace a new session joins; undefined starts a new workspace.
   const [joining, setJoining] = useState<string>();
+  // The new session dialog opens as "New orchestrator" from the sidebar's Orchestrators section.
+  const [newOrchestrator, setNewOrchestrator] = useState(false);
   const navigate = useNavigate();
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [anthropic, setAnthropic] = useState(false);
@@ -755,9 +757,10 @@ export function WorkspaceApp() {
   }
 
   /** Starts a session in a new workspace, or in `workspace` when given. */
-  function newSession(workspace?: string) {
+  function newSession(workspace?: string, orchestrator = false) {
     setMobileOpen(false);
     setJoining(workspace);
+    setNewOrchestrator(orchestrator);
     setModal(chatgpt === false && !anthropic ? "chatgpt" : "new");
   }
 
@@ -955,6 +958,7 @@ export function WorkspaceApp() {
         onArchive={(id) => void toggleArchiveWorkspace(id)}
         onPin={(id) => void togglePinWorkspace(id)}
         onNew={() => newSession()}
+        onNewOrchestrator={() => newSession(undefined, true)}
         onSettings={() => {
           setMobileOpen(false);
           void navigate({ to: "/settings" });
@@ -1198,6 +1202,7 @@ export function WorkspaceApp() {
       {modal === "new" && (
         <NewSessionComposer
           initial={session ? sessionBody(session, snapshot) : {}}
+          orchestrator={newOrchestrator}
           workspace={
             joining
               ? {

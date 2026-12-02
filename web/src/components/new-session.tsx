@@ -18,6 +18,7 @@ import { attachmentsBody, type Attachment } from "../lib/images";
 /** Create the conversation only on submit; retries reuse both its ID and prompt receipt. */
 export function NewSessionComposer({
   initial,
+  orchestrator: startAsOrchestrator = false,
   workspace,
   onClose,
   onImport,
@@ -25,6 +26,8 @@ export function NewSessionComposer({
   onCreated,
 }: {
   initial: ApiBody;
+  /** Open with the Orchestrator toggle on, as the sidebar's Orchestrators section does. */
+  orchestrator?: boolean;
   /** The workspace the session joins; without one it starts a new workspace. */
   workspace?: { id: string; title: string } | undefined;
   onClose: () => void;
@@ -42,7 +45,7 @@ export function NewSessionComposer({
   const [chosenSpeed, setSpeed] = useState<Speed | null>(null);
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
   // An orchestrator owns an area and delegates it (src/orchestrator.ts); it starts its own workspace.
-  const [orchestrator, setOrchestrator] = useState(false);
+  const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
 
   // Shown and sent as the model accepts it: an unsupported level becomes High.
   const effort = normalizeEffort(

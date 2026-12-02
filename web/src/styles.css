@@ -437,15 +437,6 @@ select.input {
 .chief-list {
   margin-top: 12px;
 }
-/* Orchestrators hang under the chief of staff, like the workers under each of them. */
-.orchestrator-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-left: 17px;
-  padding-left: 8px;
-  border-left: 1px solid var(--line);
-}
 .orchestrator-toggle[aria-pressed="true"] {
   background: var(--surface-hover);
   color: var(--text);

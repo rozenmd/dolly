@@ -270,7 +270,7 @@ test("lists each session the chief spawns as a workspace of its repository, mark
   await expect(fromChief).toContainText("Fix the sidebar grouping");
 });
 
-test("lists orchestrators under the chief of staff with their workers, and starts one", async ({
+test("lists orchestrators in their own section below the chief of staff, and starts one", async ({
   page,
 }) => {
   extra = [
@@ -298,7 +298,9 @@ test("lists orchestrators under the chief of staff with their workers, and start
   await page.goto("/");
 
   const chiefList = page.getByRole("navigation", { name: "Chief of staff", exact: true });
-  const orchestrators = chiefList.getByRole("group", { name: "Orchestrators", exact: true });
+  const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+  // The chief of staff stays on its own.
+  await expect(chiefList.locator(".workspace-row")).toHaveCount(1);
   await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
   await expect(orchestrators.locator(".workspace-child")).toHaveText(/Add rate limit headers/);
 
@@ -321,14 +323,14 @@ test("lists orchestrators under the chief of staff with their workers, and start
   await expect(page.getByText("No matching workspaces.")).toHaveCount(0);
   await page.getByRole("searchbox", { name: "Search workspaces" }).press("Escape");
 
-  // The new session dialog starts one.
-  await page
-    .getByRole("complementary", { name: "Workspace navigation" })
-    .getByRole("button", { name: "New session", exact: true })
-    .click();
+  // The section's + opens the new session dialog as a new orchestrator.
+  await page.getByRole("button", { name: "New orchestrator", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
   await expect(dialog).toContainText("New orchestrator");
+  await expect(dialog.getByRole("button", { name: "Orchestrator", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
   await dialog.getByRole("textbox", { name: "Task" }).fill("Own the billing service");
   await dialog.getByRole("button", { name: /Create/ }).click();
   await expect.poll(() => created.length).toBe(1);
