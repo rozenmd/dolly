@@ -72,12 +72,14 @@ pnpm exec cf auth whoami
 
 ## 4. Deploy the Workers
 
-1. Make sure that Docker is running.
+1. Make sure that Docker is running, and that Wrangler can reach your account: run `pnpm exec wrangler login`, or set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 2. Deploy the main Worker:
 
    ```sh
    pnpm run deploy
    ```
+
+   The deploy tags each container image with a hash of its inputs (`Dockerfile` and `container/` for the sandbox, `claude-bridge/` for Claude Code, listed in `scripts/container-images.ts`). It builds and pushes an image to your account's registry only when that tag isn't there yet, then deploys the Worker referencing the tags, so a deploy that changes neither image skips Docker. To rebuild both anyway, for example to pick up patched base images, bump `revision` in that file.
 
 3. Deploy the ingress Worker. It receives events from GitHub and Slack, and carries the WebSockets of pages that the `preview` tool screenshots. Deploy it again whenever you update Dolly, after the main Worker.
 
@@ -97,6 +99,8 @@ To redeploy on every push to `main`, connect both Workers to the repository in W
 | --------------- | ------------- | ------------------------------- |
 | `dolly`         | (empty)       | `pnpm run deploy`               |
 | `dolly-ingress` | (empty)       | `pnpm --dir ingress run deploy` |
+
+The build's own API token already has the Containers access the deploy needs, so it needs no extra secret. The first build after an image's inputs change builds and pushes it (about a minute per image); later builds find the tag in the registry and skip both.
 
 `infra/access.generated.json` is never committed, so give the `dolly` build the values from that file as build variables: `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` and, if set, `PR_SCREENSHOTS_URL`. A Workers Builds deploy without them fails instead of deploying with Access unconfigured.
 
