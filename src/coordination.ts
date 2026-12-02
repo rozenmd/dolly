@@ -212,6 +212,15 @@ export async function subtreeOf(harness: Harness, id: ConversationId, context: C
   return ids;
 }
 
+/** The sessions `id` spawned directly, oldest first. */
+export async function childrenOf(harness: Harness, id: ConversationId, context: Context) {
+  const state = await harness.snapshot(Children, id, context);
+
+  return Object.values(state?.children ?? {})
+    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    .map((child) => child.id);
+}
+
 /** The first of `ids` that is working, if any. Task reads: before the commit's first table write. */
 export async function workingIn(tx: Tx, ids: readonly ConversationId[]) {
   for (const id of ids) if (await isWorking(tx, id)) return id;

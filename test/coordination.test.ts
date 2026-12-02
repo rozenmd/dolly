@@ -493,6 +493,96 @@ it("wakes a session_turn wait at once for an idle session and refuses unreachabl
   expect(seen[1]).toBe('{"error":"No task/session with id `stranger`."}');
 });
 
+it("wakes a session_turn wait with no session_id when the first working child finishes", async () => {
+  const go = { fast: false, slow: false };
+  let seen: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Fast job")) {
+      await expect.poll(() => go.fast, { timeout: 8000 }).toBe(true);
+
+      return answer("Fast result");
+    }
+
+    if (request.first.includes("Slow job")) {
+      await expect.poll(() => go.slow, { timeout: 12000 }).toBe(true);
+
+      return answer("Slow result");
+    }
+
+    seen = request.outputs;
+
+    if (request.last.includes("[Session wait")) return answer("Ack");
+
+    const list = /WAIT_LIST=(\w+)/.exec(request.last)?.[1];
+
+    if (!list && !request.last.includes("WAIT_ANY")) return answer("Hi");
+
+    if (request.recent.length) return answer("Waiting");
+
+    if (list)
+      return sse({
+        type: "function_call",
+        id: `fc_list_${seen.length}`,
+        call_id: `call_list_${seen.length}`,
+        name: "wait_for",
+        arguments: JSON.stringify({ kind: "session_turn", session_ids: [list] }),
+      });
+
+    return toolCall("wait_for", { kind: "session_turn" }, `wait_${seen.length}`);
+  });
+
+  const parent = await root();
+  const fast = await spawn(parent, "Fast job");
+  const slow = await spawn(parent, "Slow job");
+
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(1);
+  expect(seen[0]).toContain('"now":"when the first of 2 sessions finishes its turn');
+
+  // The fast child finishing wakes the parent, which hears the slow one is still at work.
+  go.fast = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(1);
+  const [first] = await sessionWakes(parent);
+  expect(first?.headline).toBe(`Session \`${fast.id}\` ("Fast job") is idle (turn finished).`);
+  expect(first?.trigger).toContain("Fast result");
+  expect(first?.trigger).toContain(`The same wait also watched: \`${slow.id}\` still working.`);
+
+  // Registered again, it skips the idle child and wakes for the slow one.
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(2);
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(2);
+  expect(seen[1]).toContain(`"waiting_on":"session ${slow.id}'s turn"`);
+  expect(seen[1]).toContain(`"idle":["${fast.id}"]`);
+
+  go.slow = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(2);
+  expect((await sessionWakes(parent))[1]?.headline).toBe(
+    `Session \`${slow.id}\` ("Slow job") is idle (turn finished).`,
+  );
+
+  // With every child idle, registering again sets up nothing rather than replaying a result.
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(4);
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(3);
+  expect(seen[2]).toContain('"waiting_on":"nothing"');
+  expect(seen[2]).toContain(`"idle":["${fast.id}","${slow.id}"]`);
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(5);
+  expect(await sessionWakes(parent)).toHaveLength(2);
+
+  // A list of one idle session is still a list: nothing to wait for, not an immediate wake.
+  await post(`${parent}/messages`, {
+    content: `WAIT_LIST=${slow.id}`,
+    requestId: crypto.randomUUID(),
+  });
+  await expect.poll(() => seen.length, { timeout: 4000 }).toBe(4);
+  expect(seen[3]).toContain('"waiting_on":"nothing"');
+  await expect.poll(async () => (await userMessages(parent)).length).toBe(6);
+  expect(await sessionWakes(parent)).toHaveLength(2);
+}, 30000);
+
 it("tells the parent once when a worker's run dies without reporting back", async () => {
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
