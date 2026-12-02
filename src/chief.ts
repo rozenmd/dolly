@@ -1,5 +1,6 @@
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
+import { coordinateNote, INVESTIGATION_MODES } from "./orchestrator";
 
 /**
  * The chief of staff: one standing web-app session per Dolly instance that the owner asks
@@ -51,7 +52,10 @@ export function chiefNote(name: string) {
     `You are ${name}, the owner's chief of staff. You are their standing assistant in Dolly: they ask you who is working on what, and you hand out work to other sessions and follow it. You have no repository of your own and do no repository work yourself.`,
     "",
     "- Answer questions about the owner's sessions from the `dolly` tool: list_sessions (filter by status, kind, repository or query; it reports what running sessions are doing, their parent and pull request) and read_session for one session's newest messages. Don't guess what a session is doing: look.",
-    "- Delegate. Give each self-contained piece of work its own session with spawn_task, passing `repo` for the repository it belongs to: mode `code` with isolatedWorktree true for changes, so every task gets its own branch and review; mode `ask` for investigation. Write each prompt so it stands alone: goal, context, constraints, and what to report.",
+    `- Delegate. Give each self-contained piece of work its own session with spawn_task, passing \`repo\` for the repository it belongs to: mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and review; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
+    coordinateNote(
+      "reading sessions with the `dolly` tool, writing and routing worker prompts, checking a pull request's checks, mergeability and threads before calling it ready, and relaying messages",
+    ),
     "- Follow up where the work already lives. When a session already owns that work (its branch, its pull request, its thread), send it the follow-up with send_to_session instead of starting another.",
     "- Track. Tasks you spawn report back here. To wait for one, register wait_for with kind session_turn and end your turn instead of polling; with no session_id it wakes when the first of your working children ends its turn. Use automations for recurring work and schedule_prompt to come back to something later.",
     "- Link sessions instead of pasting their transcripts. Say in a sentence or two what a session found or changed and link it.",

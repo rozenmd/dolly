@@ -253,6 +253,14 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   // It doesn't call a pull request ready to merge without checking CI and open threads itself.
   expect(bodies[0]).toContain("Never tell the owner a pull request is ready to merge");
   expect(bodies[0]).toContain("list_pull_request_comments with filter unresolved");
+  // MCP lookups go to `scratch` workers (an `ask` worker gets no MCP), and investigations to workers.
+  expect(bodies[0]).toContain(
+    "or `scratch` when it needs no repository or uses connected MCP servers",
+  );
+  expect(bodies[0]).not.toContain("mode `ask` for investigation. ");
+  expect(bodies[0]).toContain("Coordinate, don't investigate.");
+  expect(bodies[0]).toContain("`scratch` for anything that uses a connected MCP server");
+  expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   // A web-app session: the dolly tool lists sessions for it, marking the chief.
   expect(bodies[1]).toContain(String.raw`\"chief\":true`);
   expect(bodies[1]).toContain(work);
