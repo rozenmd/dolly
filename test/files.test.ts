@@ -228,7 +228,7 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   const blocks = await promptBlocks(id);
 
   expect(blocks[0]).toBe("Which region grew most?");
-  expect(parseFilesNote(blocks[1])).toEqual([
+  expect(parseFilesNote(blocks[1] ?? "")).toEqual([
     { name: "usage.csv", size: csv.length, path: csvPath },
     { name: "logs.zip", size: zip.length, path: zipPath },
   ]);
@@ -294,7 +294,7 @@ it("names files safely: traversal, hidden, option-like and control-character nam
   expect(response.status).toBe(202);
 
   const [note] = await promptBlocks(id);
-  const files = parseFilesNote(note);
+  const files = parseFilesNote(note ?? "");
 
   expect(files?.map((file) => file.path.split("/").at(-1))).toEqual([
     "passwd",
