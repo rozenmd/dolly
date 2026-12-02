@@ -6,6 +6,8 @@ import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
 import { STEER_TOOL_SKIP } from "../src/steer-interrupt";
+import { INTERRUPT_NOTE, stripInterruptNote } from "../src/interrupt-message";
+import { queueInput } from "./queue-input";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -141,11 +143,12 @@ async function session() {
   const response = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
   const id = (await response.json<{ id: string }>()).id;
 
-  const send = async (content: string, steer?: boolean) => {
+  /** The owner's message from the composer. */
+  const send = async (content: string) => {
     const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ content, requestId: crypto.randomUUID(), steer }),
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
     });
 
     expect(sent.status).toBe(202);
@@ -174,64 +177,59 @@ async function session() {
   const abort = () =>
     SELF.fetch(`https://worker/api/sessions/${id}/abort`, { method: "POST", headers });
 
-  return { send, steer, messages, live, abort };
+  /** A follow-up queued as a schedule or CI wake queues one. */
+  const queue = (content: string) => queueInput(id, content, "followUp");
+
+  return { send, queue, steer, messages, live, abort };
 }
 
-it.each(["queued and promoted", "steered from the composer"])(
-  "cuts a thinking-only response short and answers the steer next (%s)",
-  async (how) => {
-    const requests: string[] = [];
-    let thinking!: ReturnType<typeof openStream>;
+it("cuts a thinking-only response short and answers a promoted queued message next", async () => {
+  const requests: string[] = [];
+  let thinking!: ReturnType<typeof openStream>;
 
-    mockFetch(async (url, init) => {
-      if (!String(url).includes("/v1/responses")) return Response.json({}, { status: 404 });
-      requests.push(await bodyOf(init));
+  mockFetch(async (url, init) => {
+    if (!String(url).includes("/v1/responses")) return Response.json({}, { status: 404 });
+    requests.push(await bodyOf(init));
 
-      if (requests.length > 1) return answer("Using pnpm.");
+    if (requests.length > 1) return answer("Using pnpm.");
 
-      thinking = openStream();
-      thinking.write(
-        thinkingStart("resp_thinking", "Planning how to install dependencies with npm"),
-      );
+    thinking = openStream();
+    thinking.write(thinkingStart("resp_thinking", "Planning how to install dependencies with npm"));
 
-      return thinking.response;
-    });
+    return thinking.response;
+  });
 
-    const conversation = await session();
+  const conversation = await session();
 
-    try {
-      await conversation.send("Work on this");
-      await expect.poll(async () => streaming(await conversation.live(), "thinking")).toBe(true);
+  try {
+    await conversation.send("Work on this");
+    await expect.poll(async () => streaming(await conversation.live(), "thinking")).toBe(true);
 
-      if (how === "steered from the composer") await conversation.send("Actually, use pnpm", true);
-      else {
-        const queued = await conversation.send("Actually, use pnpm");
-        expect((await conversation.steer(queued)).status).toBe(202);
-      }
+    const queued = await conversation.queue("Actually, use pnpm");
+    expect((await conversation.steer(queued)).status).toBe(202);
 
-      // The upstream response is cancelled, and the next request carries the steer.
-      await expect.poll(() => requests.length).toBe(2);
-      expect(thinking.cancelled).toBe(true);
-      expect(requests[1]).toContain("Actually, use pnpm");
+    // The upstream response is cancelled, and the next request carries the steer.
+    await expect.poll(() => requests.length).toBe(2);
+    expect(thinking.cancelled).toBe(true);
+    expect(requests[1]).toContain("Actually, use pnpm");
 
-      await expect
-        .poll(async () => (await conversation.messages()).at(-1)?.content)
-        .toEqual([expect.objectContaining({ type: "text", text: "Using pnpm." })]);
+    await expect
+      .poll(async () => (await conversation.messages()).at(-1)?.content)
+      .toEqual([expect.objectContaining({ type: "text", text: "Using pnpm." })]);
 
-      const messages = await conversation.messages();
-      const users = messages.filter((message) => message.role === "user").map((m) => m.content);
-      expect(users).toEqual(["Work on this", "Actually, use pnpm"]);
+    const messages = await conversation.messages();
+    const users = messages.filter((message) => message.role === "user").map((m) => m.content);
+    expect(users).toEqual(["Work on this", "Actually, use pnpm"]);
 
-      // The superseded thinking leaves no partial, failure or error behind.
-      const assistants = messages.filter((message) => message.role === "assistant");
-      expect(assistants.map((message) => message.stopReason)).toEqual(["stop", "stop"]);
-      expect(assistants[0]!.content).toEqual([]);
-      expect((await conversation.live()).runFailure).toBeUndefined();
-    } finally {
-      await conversation.abort();
-    }
-  },
-);
+    // The superseded thinking leaves no partial, failure or error behind.
+    const assistants = messages.filter((message) => message.role === "assistant");
+    expect(assistants.map((message) => message.stopReason)).toEqual(["stop", "stop"]);
+    expect(assistants[0]!.content).toEqual([]);
+    expect((await conversation.live()).runFailure).toBeUndefined();
+  } finally {
+    await conversation.abort();
+  }
+});
 
 it("lets a response with a tool call finish, then skips its unstarted calls for the steer", async () => {
   const requests: string[] = [];
@@ -272,7 +270,7 @@ it("lets a response with a tool call finish, then skips its unstarted calls for 
     await conversation.send("Work on this");
     await expect.poll(async () => streaming(await conversation.live(), "toolCall")).toBe(true);
 
-    const queued = await conversation.send("Actually, use pnpm");
+    const queued = await conversation.queue("Actually, use pnpm");
     expect((await conversation.steer(queued)).status).toBe(202);
 
     // The response already called a tool, so the steer does not cut it short.
@@ -354,8 +352,8 @@ it("leaves a thinking response running when the steer is queued behind a follow-
     await conversation.send("Work on this");
     await expect.poll(async () => streaming(await conversation.live(), "thinking")).toBe(true);
 
-    await conversation.send("Then run tests");
-    const queued = await conversation.send("Actually, use pnpm");
+    await conversation.queue("Then run tests");
+    const queued = await conversation.queue("Actually, use pnpm");
     expect((await conversation.steer(queued)).status).toBe(202);
     finished.resolve();
 
@@ -376,6 +374,131 @@ it("leaves a thinking response running when the steer is queued behind a follow-
       .toEqual(["Work on this", "Actually, use pnpm", "Then run tests"]);
   } finally {
     finished.resolve();
+    await conversation.abort();
+  }
+});
+
+/** The opening events of a response that is writing its answer. */
+const writingStart = (id: string, delta: string): SseEvent[] => [
+  { type: "response.created", response: { id, status: "in_progress" } },
+  {
+    type: "response.output_item.added",
+    output_index: 0,
+    item: {
+      type: "message",
+      id: "msg_writing",
+      role: "assistant",
+      status: "in_progress",
+      content: [],
+    },
+  },
+  {
+    type: "response.content_part.added",
+    output_index: 0,
+    item: { type: "output_text", text: "", annotations: [] },
+  },
+  { type: "response.output_text.delta", output_index: 0, delta },
+];
+
+/** The opening events of a response that is calling a tool. */
+const callingStart = (id: string): SseEvent[] => [
+  { type: "response.created", response: { id, status: "in_progress" } },
+  { type: "response.output_item.added", output_index: 0, item: { ...call(1), arguments: "" } },
+];
+
+const phases = [
+  { phase: "thinking", block: "thinking", events: () => thinkingStart("resp_1", "Planning npm") },
+  {
+    phase: "writing its answer",
+    block: "text",
+    events: () => writingStart("resp_1", "I will use npm"),
+  },
+  { phase: "calling a tool", block: "toolCall", events: () => callingStart("resp_1") },
+] as const;
+
+it.each(phases)(
+  "answers the owner's message at once while the model is $phase, cutting the response short",
+  async ({ block, events }) => {
+    const requests: string[] = [];
+    let first!: ReturnType<typeof openStream>;
+
+    mockFetch(async (url, init) => {
+      if (!String(url).includes("/v1/responses")) return Response.json({}, { status: 404 });
+      requests.push(await bodyOf(init));
+
+      if (requests.length > 1) return answer("Using pnpm.");
+
+      // Never finishes on its own: only cutting it short ends it.
+      first = openStream();
+      first.write(events());
+
+      return first.response;
+    });
+
+    const conversation = await session();
+
+    try {
+      await conversation.send("Work on this");
+      await expect.poll(async () => streaming(await conversation.live(), block)).toBe(true);
+
+      await conversation.send("Actually, use pnpm");
+
+      // The response in progress was cancelled, and the next request carries the message.
+      await expect.poll(() => requests.length).toBe(2);
+      expect(first.cancelled).toBe(true);
+      expect(requests[1]).toContain("Actually, use pnpm");
+      expect(requests[1]).toContain(INTERRUPT_NOTE.slice(0, 60));
+
+      await expect
+        .poll(async () => (await conversation.messages()).at(-1)?.content)
+        .toEqual([expect.objectContaining({ type: "text", text: "Using pnpm." })]);
+
+      const users = (await conversation.messages())
+        .filter((message) => message.role === "user")
+        .map((message) => (Schema.is(Schema.String)(message.content) ? message.content : ""));
+
+      expect(users.map(stripInterruptNote)).toEqual(["Work on this", "Actually, use pnpm"]);
+      expect((await conversation.live()).runFailure).toBeUndefined();
+    } finally {
+      await conversation.abort();
+    }
+  },
+);
+
+it("answers the owner's message at once mid-response, ahead of queued follow-ups", async () => {
+  const requests: string[] = [];
+  let thinking!: ReturnType<typeof openStream>;
+
+  mockFetch(async (url, init) => {
+    if (!String(url).includes("/v1/responses")) return Response.json({}, { status: 404 });
+    requests.push(await bodyOf(init));
+
+    if (requests.length > 1) return answer(`Answer ${requests.length}`);
+
+    thinking = openStream();
+    thinking.write(thinkingStart("resp_thinking", "Planning"));
+
+    return thinking.response;
+  });
+
+  const conversation = await session();
+
+  try {
+    await conversation.send("Work on this");
+    await expect.poll(async () => streaming(await conversation.live(), "thinking")).toBe(true);
+
+    // A schedule and a CI wake queued behind the run; before, they held a steer at the boundary.
+    await conversation.queue("Scheduled: then run tests");
+    await conversation.queue("CI: checks passed");
+    await conversation.send("Actually, use pnpm");
+
+    await expect.poll(() => requests.length).toBe(4);
+    expect(thinking.cancelled).toBe(true);
+    expect(requests[1]).toContain("Actually, use pnpm");
+    expect(requests[1]).not.toContain("then run tests");
+    expect(requests[2]).toContain("Scheduled: then run tests");
+    expect(requests[3]).toContain("CI: checks passed");
+  } finally {
     await conversation.abort();
   }
 });

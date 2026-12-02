@@ -644,7 +644,7 @@ export async function chiefSettings(name?: string) {
 export const Preferences = Schema.Struct({
   /** Whether the sidebar's section of workspaces the chief of staff started is expanded. */
   chiefWorkspacesOpen: Schema.Boolean,
-  /** What Enter does with a new message while the agent is working; ⌘/Ctrl+Enter does the other. */
+  /** Retired: sending while the agent works always interrupts it, whatever is saved here. */
   busySend: Schema.Literals(["steer", "queue"]),
 });
 

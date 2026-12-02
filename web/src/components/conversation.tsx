@@ -12,7 +12,6 @@ import {
   type SyntheticEvent,
 } from "react";
 import {
-  ArrowTurnDownLeftIcon,
   ArrowUpIcon,
   ArrowsRightLeftIcon,
   BoltIcon,
@@ -49,14 +48,6 @@ import { AttachButton, AttachmentTray, DocumentChip, useAttachmentInput } from "
 import { ScheduleButton } from "./schedule";
 import { CiWaitStrip } from "./ci-wait";
 import { MessageQueue } from "./queue";
-import {
-  modEnterGlyph,
-  onBusySendChanged,
-  otherBusySend,
-  readBusySend,
-  saveBusySend,
-  type BusySend,
-} from "../lib/busy-send";
 
 import type { Attachment } from "../lib/images";
 import { spawnedThreadId } from "../lib/session-threads";
@@ -64,9 +55,6 @@ import { ThreadCards, type ThreadSession } from "./threads";
 
 /** How long the first Escape of a run stays armed waiting for the second. */
 const ESC_STOP_WINDOW_MS = 1500;
-
-/** How long a touch holds the send button to open its options. */
-const LONG_PRESS_MS = 800;
 
 type ThreadLookup = {
   thread?: (id: string) => ThreadSession | undefined;
@@ -1075,11 +1063,11 @@ export function Composer({
   onReorderQueue,
   activity,
 }: {
+  /** Sends now; while a run works, the message interrupts it and is answered next. */
   onSend: (
     content: string,
     requestId: string,
     attachments: readonly Attachment[],
-    steer: boolean,
   ) => Promise<boolean>;
   onStop: () => void;
   pending: boolean;
@@ -1120,71 +1108,6 @@ export function Composer({
     setImages((values) => ({ ...values, [draftKey]: next }));
 
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
-
-  // While a run works, Enter (and the send button) does the chosen action and ⌘/Ctrl+Enter the other.
-  // Null until the owner's saved choice loads: sends to a running turn wait for it.
-  const [busySend, setBusySend] = useState<BusySend | null>(readBusySend);
-  const [busySendError, setBusySendError] = useState("");
-  const [modifierHeld, setModifierHeld] = useState(false);
-  const [sendMenu, setSendMenu] = useState(false);
-  const sendRoot = useRef<HTMLDivElement>(null);
-  const longPress = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const pressedLong = useRef(false);
-
-  useEffect(() => onBusySendChanged(setBusySend), []);
-
-  useEffect(() => {
-    const sync = (event: KeyboardEvent) => setModifierHeld(event.metaKey || event.ctrlKey);
-    const clear = () => setModifierHeld(false);
-    window.addEventListener("keydown", sync);
-    window.addEventListener("keyup", sync);
-    window.addEventListener("blur", clear);
-
-    return () => {
-      window.removeEventListener("keydown", sync);
-      window.removeEventListener("keyup", sync);
-      window.removeEventListener("blur", clear);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!sendMenu) return;
-
-    const onPointer = (event: PointerEvent) => {
-      if (!(event.target instanceof Node) || !sendRoot.current?.contains(event.target))
-        setSendMenu(false);
-    };
-
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSendMenu(false);
-    };
-
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKey);
-
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [sendMenu]);
-
-  /** Whether a send made now, with or without the modifier, steers the running turn. */
-  const steers = (modifier: boolean) =>
-    running && busySend !== null && (modifier ? otherBusySend(busySend) : busySend) === "steer";
-
-  /** Whether a send now must wait: a run works and the owner's choice hasn't loaded yet. */
-  const busyUnknown = running && busySend === null;
-
-  const steerSend = steers(modifierHeld);
-  const modGlyph = modEnterGlyph();
-
-  function pickBusySend(value: BusySend) {
-    setBusySendError("");
-    setSendMenu(false);
-    saveBusySend(value).catch(() =>
-      setBusySendError("Could not save what Enter does while the agent works. Try again."),
-    );
-  }
 
   // Escape twice while a run works stops it: the first press arms, a second within the window stops.
   const escArmed = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -1242,8 +1165,8 @@ export function Composer({
     );
   }
 
-  async function submit(steer: boolean) {
-    if ((!content.trim() && !attachments.length) || pending || input.reading || busyUnknown) return;
+  async function submit() {
+    if ((!content.trim() && !attachments.length) || pending || input.reading) return;
 
     const requestId =
       retry?.content === content &&
@@ -1253,11 +1176,11 @@ export function Composer({
         ? retry.requestId
         : crypto.randomUUID();
 
-    // A retry of the same draft reuses its request ID even if queue/steer changed meanwhile (the run
-    // ended, or another key was used), so a send the server already took is never taken twice.
+    // A retry of the same draft reuses its request ID even if the run ended meanwhile, so a send
+    // the server already took is never taken twice.
     setRetry({ content, requestId, session: draftKey, attachments });
 
-    if (await onSend(content, requestId, attachments, steer)) {
+    if (await onSend(content, requestId, attachments)) {
       setDrafts((values) => ({ ...values, [draftKey]: "" }));
       setImages((values) => ({ ...values, [draftKey]: [] }));
       setAttachError("");
@@ -1283,7 +1206,7 @@ export function Composer({
           className="composer"
           onSubmit={(event) => {
             event.preventDefault();
-            void submit(steerSend);
+            void submit();
           }}
           onDragOver={input.onDragOver}
           onDrop={input.onDrop}
@@ -1301,13 +1224,7 @@ export function Composer({
             name="prompt"
             ref={field}
             rows={1}
-            placeholder={
-              running
-                ? busySend === "queue"
-                  ? "Queue for when it finishes…"
-                  : "Steer the running turn…"
-                : "Ask dolly…"
-            }
+            placeholder={running ? "Steer the agent now…" : "Ask dolly…"}
             value={content}
             maxLength={32768}
             disabled={pending}
@@ -1325,7 +1242,7 @@ export function Composer({
 
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
-                void submit(steers(event.metaKey || event.ctrlKey));
+                void submit();
               }
             }}
           />
@@ -1361,87 +1278,19 @@ export function Composer({
               </button>
             )}
             {(!running || hasDraft) && (
-              <div className="send-control" ref={sendRoot}>
-                <button
-                  type="submit"
-                  className={`round-button send${running ? (steerSend ? " steer" : " queue") : ""}`}
-                  disabled={!hasDraft || pending || input.reading || busyUnknown}
-                  aria-label={
-                    busyUnknown
-                      ? "Loading what Enter does while the agent works"
-                      : running
-                        ? steerSend
-                          ? "Steer into the running turn"
-                          : "Queue until the current turn finishes"
-                        : "Send message"
-                  }
-                  title={
-                    running
-                      ? `${steerSend ? "Steer message" : "Queue message"} (${
-                          modifierHeld ? modGlyph : "↵"
-                        }). Right-click or hold for options`
-                      : "Send (↵). Right-click or hold for options"
-                  }
-                  aria-haspopup="menu"
-                  aria-expanded={sendMenu}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    setSendMenu(true);
-                  }}
-                  onPointerDown={(event) => {
-                    if (event.pointerType === "mouse") return;
-                    pressedLong.current = false;
-                    clearTimeout(longPress.current);
-                    longPress.current = setTimeout(() => {
-                      pressedLong.current = true;
-                      setSendMenu(true);
-                    }, LONG_PRESS_MS);
-                  }}
-                  onPointerUp={() => clearTimeout(longPress.current)}
-                  onPointerLeave={() => clearTimeout(longPress.current)}
-                  onClick={(event) => {
-                    // A long press opened the menu; it doesn't also send.
-                    if (pressedLong.current) {
-                      event.preventDefault();
-                      pressedLong.current = false;
-                    }
-                  }}
-                >
-                  {running && !steerSend ? <ArrowTurnDownLeftIcon /> : <ArrowUpIcon />}
-                </button>
-                {sendMenu && (
-                  <div className="send-menu" role="menu" aria-label="While the agent is working">
-                    <p className="schedule-heading">While the agent is working</p>
-                    {(["queue", "steer"] as const).map((value) => (
-                      <button
-                        key={value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={busySend === value}
-                        className="picker-action"
-                        onClick={() => pickBusySend(value)}
-                      >
-                        {value === "queue" ? (
-                          <ArrowTurnDownLeftIcon className="picker-icon" aria-hidden="true" />
-                        ) : (
-                          <ArrowUpIcon className="picker-icon" aria-hidden="true" />
-                        )}
-                        <span className="picker-label">
-                          {value === "queue"
-                            ? "Queue after run finishes"
-                            : "Steer into running turn"}
-                        </span>
-                        <span className="picker-hint">{busySend === value ? "↵" : modGlyph}</span>
-                        <CheckIcon
-                          className="picker-check"
-                          aria-hidden="true"
-                          style={{ visibility: busySend === value ? "visible" : "hidden" }}
-                        />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <button
+                type="submit"
+                className="round-button send"
+                disabled={!hasDraft || pending || input.reading}
+                aria-label={running ? "Send now, interrupting the agent" : "Send message"}
+                title={
+                  running
+                    ? "Send now (↵). Interrupts the running turn; running commands keep going"
+                    : "Send (↵)"
+                }
+              >
+                <ArrowUpIcon />
+              </button>
             )}
           </div>
         </form>
@@ -1449,11 +1298,6 @@ export function Composer({
       {attachError && (
         <p role="alert" className="error-text">
           {attachError}
-        </p>
-      )}
-      {busySendError && (
-        <p role="alert" className="error-text">
-          {busySendError}
         </p>
       )}
     </div>

@@ -319,6 +319,17 @@ const STREAM_TAG = "stream";
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
+/** How many interrupts in a row one owner's message waits behind before it settles for a steer. */
+const CUT_IN_TRIES = 5;
+
+/** How long a cut-in shell call's result waits for the Sandbox to report the command's job. */
+const DETACH_WAIT_MS = 5_000;
+
+/** What the model reads on a shell call an owner's message cut short (see detachedShellResult). */
+function detachedShellNote(job: string) {
+  return `The user's new message interrupted this call. The command was not stopped: it moved to the background as job ${job} and keeps running. ${SHELL_BACKGROUND_INSTRUCTION}`;
+}
+
 /** Stored on each session stream socket so a woken instance can resume its watch. */
 const StreamAttachment = Schema.Struct({ session: Schema.String });
 
@@ -427,6 +438,16 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly steerInterrupts = new SteerInterrupts();
+  /**
+   * Conversations whose run an owner's message is interrupting right now. Their running shell
+   * commands move to the background instead of being stopped (Sandbox.detach), so a message never
+   * costs a long build or test run. In memory only: a restart has already cut its commands off.
+   */
+  private readonly steerCutIns = new Set<string>();
+  /** Shell calls in flight, by call ID, settling with the background job they moved to, if any. */
+  private readonly shellJobs = new Map<string, Promise<string | undefined>>();
+  /** Interrupts this instance is finishing, by conversation, so a later message can wait its turn. */
+  private readonly finishingInterrupts = new Map<string, Promise<void>>();
   /**
    * Running turns whose checkouts are kept from idling out (Sandbox.keepAlive), by conversation:
    * every live checkout is touched each minute while the turn works, including while one of its
@@ -649,8 +670,22 @@ export class Agent extends DurableObject<Env> {
 
             const env = await this.agentGitEnv();
 
+            // The command's background job, if it ends up in one; read by detachedShellResult.
+            const moved = Promise.withResolvers<string | undefined>();
+
+            this.shellJobs.set(api.callId, moved.promise);
+
+            // Stopped by an owner's message cutting in: keep the command running in the
+            // background rather than lose it (the call's result says so; see detachedShellNote).
+            const stopper = {
+              cancel: (executionId: string) =>
+                this.steerCutIns.has(String(api.conversationId))
+                  ? sandbox.detach(executionId)
+                  : sandbox.cancel(executionId),
+            };
+
             const result = await runCancellable(
-              sandbox,
+              stopper,
               context.abortSignal,
               async (executionId) =>
                 await sandbox.shell(command, env, {
@@ -664,6 +699,17 @@ export class Agent extends DurableObject<Env> {
                     } catch {}
                   },
                 }),
+            ).then(
+              (outcome) => {
+                moved.resolve("background" in outcome ? outcome.background.id : undefined);
+
+                return outcome;
+              },
+              (cause: unknown) => {
+                moved.resolve(undefined);
+
+                throw cause;
+              },
             );
 
             if ("background" in result)
@@ -1419,6 +1465,8 @@ export class Agent extends DurableObject<Env> {
               api.conversationId,
               context.abortSignal?.aborted === true,
             );
+
+            return await this.detachedShellResult(call, result, api.conversationId);
           },
         }),
       ],
@@ -2103,6 +2151,41 @@ export class Agent extends DurableObject<Env> {
    * labels the calls it cuts off itself.
    */
   private readonly stops = new Map<string, { at: number; calls: Set<string> }>();
+
+  /**
+   * The result of a shell call an owner's message cut short, when its command moved to the
+   * background: the aborted result, plus a note that the command keeps running and how its end
+   * is reported. Other results stay as they are (undefined).
+   */
+  private async detachedShellResult(
+    call: { readonly id?: string; readonly name: string },
+    result: ToolExecutionResult,
+    conversationId: ConversationId,
+  ) {
+    if (call.name !== "shell" || call.id === undefined) return undefined;
+    const moved = this.shellJobs.get(call.id);
+    const cuttingIn = this.steerCutIns.has(String(conversationId));
+    const aborted = harnessInterruption(result) === "aborted";
+
+    // While a cut-in stops the run, the call's own result (discarded) can come before the abort's.
+    if (!cuttingIn || aborted) this.shellJobs.delete(call.id);
+
+    // Only a call cut short while an owner's message cuts in had its command detached.
+    if (moved === undefined || !cuttingIn || !aborted) return undefined;
+
+    // The Sandbox answers a detach at once; a lost answer must not hold up the abort.
+    const job = await Promise.race([
+      moved,
+      new Promise<undefined>((resolve) => setTimeout(resolve, DETACH_WAIT_MS)),
+    ]);
+
+    if (job === undefined) return undefined;
+
+    return {
+      ...result,
+      output: [...(result.output ?? []), { type: "text" as const, text: detachedShellNote(job) }],
+    };
+  }
 
   /** Record the tool calls running in `conversationId` before its run is stopped. Never throws. */
   private async noteStop(conversationId: ConversationId) {
@@ -4885,15 +4968,15 @@ export class Agent extends DurableObject<Env> {
   });
 
   /**
-   * Send the owner's message. While a run is working it queues for the next turn, or with `steer`
-   * joins the running turn at its next step boundary (at once while the model is only thinking).
+   * Send the owner's message. It never waits: while a run is working the message cuts in at once,
+   * as "Interrupt and send now" does (`cutIn`), even mid-response, mid-tool-call or behind queued
+   * follow-ups; with no run it starts one.
    */
   prompt(
     id: string,
     content: string,
     requestId: string,
     images: readonly PromptImage[] = [],
-    steer = false,
     documents: readonly PromptDocument[] = [],
   ) {
     return Effect.runPromise(
@@ -4946,7 +5029,8 @@ export class Agent extends DurableObject<Env> {
                     ]
                   : content,
               requestId,
-              whenBusy: steer ? "steer" : "followUp",
+              // A steer until it cuts in below, so no follow-up behind it is answered first.
+              whenBusy: "steer",
             });
 
             // Every queued message stays the owner's until its run: a follow-up queued behind a
@@ -4956,14 +5040,12 @@ export class Agent extends DurableObject<Env> {
             if (!owner.submissions.includes(id)) owner.submissions.push(id);
             owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
 
-            const inbox = await tx.doc(InboxDoc, target.id);
-
-            return { id, interrupts: steer && steerInterrupts(inbox) };
+            return { id };
           }, BACKGROUND_CONTEXT),
         );
 
-        // A response still only thinking is cut short so the steer is answered now.
-        if (submission.interrupts) this.steerInterrupts.interrupt(String(target.id));
+        // A working run is stopped and the message answered next, now rather than at a boundary.
+        yield* attempt("pi.interrupt", () => this.cutIn(target.id, submission.id));
 
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));
@@ -5031,58 +5113,122 @@ export class Agent extends DurableObject<Env> {
         if (Option.isNone(conversation)) return undefined;
 
         const target = conversation.value;
-        const marker = interruptKey(target.id);
 
         yield* this.arm({ active: true });
-        yield* attempt("interrupt.mark", () => this.ctx.storage.put(marker, true));
 
         const taken = yield* attempt("pi.queue.interrupt", () =>
-          target.commit(async (tx) => {
-            const live = await tx.doc(LiveDoc, target.id);
-            const inbox = await tx.doc(InboxDoc, target.id);
-            const pending = await tx.doc(InterruptDoc, target.id);
-            const index = inbox.items.findIndex((candidate) => candidate.id === submissionId);
-            const item = inbox.items[index];
-
-            if (pending.item !== undefined) return "interrupting" as const;
-
-            // The boundary may already have consumed it; a queued write is not the owner's.
-            if (!item || item.mode === "write") return "gone" as const;
-
-            // Nothing to interrupt: steering places it as soon as the conversation can.
-            if (!live.run) return "idle" as const;
-
-            pending.item = copyInboxItem(item);
-            pending.run = { task: live.run.taskId };
-
-            if (live.run.first !== undefined) pending.run.first = live.run.first;
-            inbox.items.splice(index, 1);
-
-            return "taken" as const;
-          }, BACKGROUND_CONTEXT),
+          this.takeForInterrupt(target, submissionId),
         );
 
-        if (taken !== "taken") {
-          // An interrupt already in progress keeps its marker.
-          if (taken !== "interrupting")
-            yield* attempt("interrupt.unmark", () => this.ctx.storage.delete(marker));
+        if (taken === "idle")
+          return yield* Effect.promise(() => this.steerQueued(id, submissionId));
 
-          if (taken === "idle")
-            return yield* Effect.promise(() => this.steerQueued(id, submissionId));
-
+        if (taken !== "taken")
           return {
             error:
               taken === "interrupting"
                 ? "Already interrupting the agent"
                 : "This message is no longer queued",
           };
-        }
 
-        yield* attempt("pi.interrupt", () => this.finishInterrupt(target.id));
+        yield* attempt("pi.interrupt", () => this.finishing(target.id));
 
         return { state: "interrupted" as const };
       }),
     );
+  }
+
+  /**
+   * Cut an owner's just-submitted message into the working run at once (see `interruptQueued`).
+   * When another interrupt is still being finished here, the message waits only for that one,
+   * then interrupts the turn it started: each message the owner sends is answered next, in order.
+   * A message a boundary already placed, or with no run to interrupt, is already being answered.
+   */
+  private async cutIn(conversationId: ConversationId, submissionId: number) {
+    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+
+    if (!conversation) return;
+
+    for (let tries = 0; tries < CUT_IN_TRIES; tries++) {
+      const taken = await this.takeForInterrupt(conversation, submissionId);
+
+      if (taken === "taken") return await this.finishing(conversationId, true);
+
+      const earlier = this.finishingInterrupts.get(String(conversationId));
+
+      // Placed, idle (it starts the next run itself), or an interrupt a restart is finishing.
+      if (taken !== "interrupting" || earlier === undefined) return;
+      await earlier.catch(() => undefined);
+    }
+  }
+
+  /**
+   * Take a queued input aside for an interrupt, recording it with the run it stops (see
+   * `interruptQueued`): "taken", or why not.
+   */
+  private async takeForInterrupt(
+    target: NonNullable<Awaited<ReturnType<Harness["conversation"]>>>,
+    submissionId: number,
+  ) {
+    const marker = interruptKey(target.id);
+
+    await this.ctx.storage.put(marker, true);
+
+    const taken = await target.commit(async (tx) => {
+      const live = await tx.doc(LiveDoc, target.id);
+      const inbox = await tx.doc(InboxDoc, target.id);
+      const pending = await tx.doc(InterruptDoc, target.id);
+      const index = inbox.items.findIndex((candidate) => candidate.id === submissionId);
+      const item = inbox.items[index];
+
+      if (pending.item !== undefined) return "interrupting" as const;
+
+      // The boundary may already have consumed it; a queued write is not the owner's.
+      if (!item || item.mode === "write") return "gone" as const;
+
+      // Nothing to interrupt: steering places it as soon as the conversation can.
+      if (!live.run) return "idle" as const;
+
+      pending.item = copyInboxItem(item);
+      pending.run = { task: live.run.taskId };
+
+      if (live.run.first !== undefined) pending.run.first = live.run.first;
+      inbox.items.splice(index, 1);
+
+      return "taken" as const;
+    }, BACKGROUND_CONTEXT);
+
+    // An interrupt already in progress keeps its marker.
+    if (taken !== "taken" && taken !== "interrupting") await this.ctx.storage.delete(marker);
+
+    return taken;
+  }
+
+  /**
+   * Finish an interrupt, known to later messages until it is done. With `keepCommands` (an owner's
+   * message cutting in) the run's shell commands move to the background rather than stop.
+   */
+  private finishing(conversationId: ConversationId, keepCommands = false) {
+    const key = String(conversationId);
+
+    const done = (async () => {
+      if (keepCommands) this.steerCutIns.add(key);
+
+      try {
+        await this.finishInterrupt(conversationId);
+      } finally {
+        this.steerCutIns.delete(key);
+      }
+    })();
+
+    this.finishingInterrupts.set(key, done);
+    void done
+      .finally(() => {
+        if (this.finishingInterrupts.get(key) === done) this.finishingInterrupts.delete(key);
+      })
+      .catch(() => undefined);
+
+    return done;
   }
 
   /**

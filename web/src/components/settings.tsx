@@ -22,7 +22,6 @@ import {
   type DefaultModel,
   type DefaultModelChange,
 } from "../lib/api";
-import { onBusySendChanged, readBusySend, saveBusySend, type BusySend } from "../lib/busy-send";
 import { AnthropicConnection } from "./anthropic";
 import { ChatGPTLogin } from "./chatgpt-login";
 import { ingressHook } from "./github";
@@ -195,7 +194,6 @@ export function AccountSettings() {
       </div>
       {alert}
       <ChiefName />
-      <BusySendSetting />
     </Section>
   );
 }
@@ -259,50 +257,6 @@ function ChiefName() {
           Save
         </button>
       </form>
-      {alert}
-    </>
-  );
-}
-
-const BUSY_SEND_OPTIONS: { value: BusySend; label: string }[] = [
-  { value: "steer", label: "Steer into running turn" },
-  { value: "queue", label: "Queue after run finishes" },
-];
-
-/** Saved on the server; the send button's menu changes the same choice. */
-function BusySendSetting() {
-  const [value, setValue] = useState<BusySend | null>(readBusySend);
-  const { pending, run, alert } = useAction();
-
-  useEffect(() => onBusySendChanged(setValue), []);
-
-  return (
-    <>
-      <div className="connection-row">
-        <span className="connection-label">
-          While the agent is working
-          <span className="muted">
-            What Enter does with a new message during a run; ⌘/Ctrl+Enter does the other
-          </span>
-        </span>
-        <Picker
-          id="busy-send"
-          label="While the agent is working"
-          className="model-picker"
-          align="end"
-          value={value ?? ""}
-          options={BUSY_SEND_OPTIONS}
-          disabled={!value || pending}
-          onChange={(next) => {
-            const choice = BUSY_SEND_OPTIONS.find((option) => option.value === next);
-
-            if (choice) void run(() => saveBusySend(choice.value), "Could not save this choice.");
-          }}
-          trigger={
-            <span>{BUSY_SEND_OPTIONS.find((option) => option.value === value)?.label ?? "…"}</span>
-          }
-        />
-      </div>
       {alert}
     </>
   );

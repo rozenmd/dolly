@@ -764,12 +764,8 @@ export function WorkspaceApp() {
     setModal(chatgpt === false && !anthropic ? "chatgpt" : "new");
   }
 
-  async function send(
-    content: string,
-    requestId: string,
-    attachments: readonly Attachment[],
-    steer: boolean,
-  ) {
+  /** Sends now: while a run works, the server interrupts it and answers this message next. */
+  async function send(content: string, requestId: string, attachments: readonly Attachment[]) {
     setPending(true);
     setError("");
 
@@ -778,7 +774,6 @@ export function WorkspaceApp() {
         content,
         requestId,
         ...attachmentsBody(attachments),
-        steer,
       });
       updateSessions((current) =>
         current.map((item) =>

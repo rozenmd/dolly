@@ -12,6 +12,7 @@ import { OwnerInputDoc } from "../src/automation-tool";
 import { InterruptDoc } from "../src/queue";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
+import { queueInput } from "./queue-input";
 
 /**
  * "Interrupt and send now" through the HTTP API, the Agent Durable Object, Pi and the Sandbox
@@ -22,11 +23,24 @@ import { mockFetch } from "./titles";
 
 type Script = (stopped: Promise<number>) => Promise<number>;
 
-/** A process that exits 0 at once without output. */
-function finishedProcess() {
-  const empty = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+const SIGUSR1 = 10;
 
-  return { stdout: empty(), stderr: empty(), exitCode: Promise.resolve(0), kill: () => {} };
+/** A process that exits 0 at once, printing `stdout`. */
+function finishedProcess(stdout = "") {
+  const stream = (text: string) =>
+    new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        if (text) controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+
+  return {
+    stdout: stream(stdout),
+    stderr: stream(""),
+    exitCode: Promise.resolve(0),
+    kill: () => {},
+  };
 }
 
 /** A container whose commands are scripts that end when they are stopped. */
@@ -37,11 +51,13 @@ function fakeContainer(scripts: Record<string, Script>) {
     kills,
     running: true,
     // The command travels in DOLLY_COMMAND; argv carries only the fixed wrapper script.
-    exec: async (_argv: string[], options: { env?: Record<string, string> }) => {
+    exec: async (argv: string[], options: { env?: Record<string, string> }) => {
       const command = options.env?.["DOLLY_COMMAND"];
 
-      // The Sandbox's own housekeeping, such as installing the background job supervisor.
-      if (command === undefined) return finishedProcess();
+      // The Sandbox's own housekeeping, such as installing the background job supervisor. A
+      // background job's status reads as just started (running), so no finish notice arrives.
+      if (command === undefined)
+        return finishedProcess(argv[3] === "status" ? JSON.stringify({ state: "missing" }) : "");
       const script = scripts[command];
 
       if (!script) throw new Error(`Unexpected command: ${command}`);
@@ -67,7 +83,9 @@ function fakeContainer(scripts: Record<string, Script>) {
         exitCode,
         kill: (signal: number) => {
           kills.push({ command, signal });
-          stop.resolve(signal);
+
+          // SIGUSR1 tells the job supervisor to keep the command running in the background.
+          if (signal !== SIGUSR1) stop.resolve(signal);
         },
       };
     },
@@ -160,12 +178,14 @@ const queued = async (id: string) =>
     (await snapshot(id)).docs["pi.inbox"] ?? { items: [] },
   ).items.length;
 
-async function send(id: string, content: string, steer = false) {
-  const sent = await post(`/api/sessions/${id}/messages`, {
-    content,
-    requestId: crypto.randomUUID(),
-    steer,
-  });
+/** Send the owner's message from the composer; `steer` is what an older web app sent. */
+async function send(id: string, content: string, steer?: boolean) {
+  const path = `/api/sessions/${id}/messages`;
+  const requestId = crypto.randomUUID();
+
+  const sent = await (steer === undefined
+    ? post(path, { content, requestId })
+    : post(path, { content, requestId, steer }));
 
   expect(sent.status).toBe(202);
 
@@ -192,7 +212,10 @@ async function start(
   });
 
   await runInDurableObject(env.SANDBOX.getByName(String(conversation)), async (instance) => {
-    Object.assign(instance, { container: () => Effect.succeed(container) });
+    Object.assign(instance, {
+      container: () => Effect.succeed(container),
+      liveContainer: () => container,
+    });
   });
 
   const requests: string[] = [];
@@ -241,10 +264,11 @@ it(
   async () => {
     const { id, container, requests } = await start();
 
-    const later = await send(id, "Then run the tests");
-    const first = await send(id, "Back up the database");
-    const steer = await send(id, "Actually, use port 3000", true);
-    const other = await send(id, "Also check the logs", true);
+    // Queued as an older web app queued the owner's messages.
+    const later = await queueInput(id, "Then run the tests", "followUp", true);
+    const first = await queueInput(id, "Back up the database", "followUp", true);
+    const steer = await queueInput(id, "Actually, use port 3000", "steer", true);
+    const other = await queueInput(id, "Also check the logs", "steer", true);
 
     // The owner moved the backup ahead of the tests.
     const reordered = await SELF.fetch(`https://worker/api/sessions/${id}/queue`, {
@@ -311,6 +335,129 @@ it(
 );
 
 it(
+  "answers the owner's message at once mid-command, moving the command to the background",
+  { timeout: 45_000 },
+  async () => {
+    const { id, container, requests } = await start();
+
+    // An older web app set to queue sends steer: false; it cuts in all the same.
+    await send(id, "Actually, use port 3000", false);
+
+    // The turn was interrupted at once rather than at the command's end, and the message is next.
+    await expect.poll(() => requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+    expect(requests[1]).toContain("Actually, use port 3000");
+    expect(requests[1]).toContain(INTERRUPT_NOTE.slice(0, 60));
+
+    // The command was not stopped: its supervisor was told to keep it in the background, and the
+    // model reads that in the call's result.
+    expect(container.kills).toEqual([{ command: "serve", signal: SIGUSR1 }]);
+    expect(requests[1]).toMatch(/moved to the background as job job-/);
+
+    const texts = await userTexts(id);
+    expect(texts.map(stripInterruptNote)).toEqual(["Start the server", "Actually, use port 3000"]);
+    await expect.poll(() => queued(id)).toBe(0);
+
+    // Cutting in is not a tool failure.
+    expect(await toolPapercuts(id)).toEqual([]);
+  },
+);
+
+it(
+  "answers the owner's message ahead of queued follow-ups, which run after it",
+  { timeout: 45_000 },
+  async () => {
+    const { id, requests } = await start();
+
+    // A scheduled prompt and a CI wake queued behind the running turn.
+    await queueInput(id, "Scheduled: back up the database", "followUp");
+    await queueInput(id, "CI: checks passed", "followUp");
+    await send(id, "Actually, use port 3000");
+
+    await expect.poll(() => requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+    expect(requests[1]).toContain("Actually, use port 3000");
+    expect(requests[1]).toContain(INTERRUPT_NOTE.slice(0, 60));
+    expect(requests[1]).not.toContain("back up the database");
+    expect(requests[1]).not.toContain("checks passed");
+
+    // The follow-ups keep their order and run after it.
+    await expect.poll(() => requests.length, { timeout: 15_000 }).toBe(4);
+    await expect.poll(() => queued(id)).toBe(0);
+    expect(requests[2]).toContain("Scheduled: back up the database");
+    expect(requests[3]).toContain("CI: checks passed");
+  },
+);
+
+it(
+  "answers each message sent while the agent works next, in order, ahead of follow-ups",
+  { timeout: 45_000 },
+  async () => {
+    // The first message's own turn runs a long command too, so the second interrupts it.
+    const { id, container } = await start({}, (index) =>
+      index === 1 ? { command: "serve" } : { text: `Answer ${index}` },
+    );
+
+    await send(id, "Actually, use port 3000");
+    await expect
+      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
+      .toContain("Actually, use port 3000");
+    await expect
+      .poll(async () => (await liveRun(id))?.tools?.length ?? 0, { timeout: 15_000 })
+      .toBe(1);
+    await queueInput(id, "Scheduled: back up the database", "followUp");
+    // Interrupts the turn the first message started.
+    await send(id, "And bind 0.0.0.0");
+
+    await expect
+      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
+      .toEqual(expect.arrayContaining(["Actually, use port 3000", "And bind 0.0.0.0"]));
+    await expect.poll(() => queued(id), { timeout: 15_000 }).toBe(0);
+
+    const texts = (await userTexts(id)).map(stripInterruptNote);
+
+    // Both owner messages come before the follow-up, in the order they were sent.
+    expect(texts.indexOf("Actually, use port 3000")).toBeLessThan(
+      texts.indexOf("And bind 0.0.0.0"),
+    );
+    await expect
+      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
+      .toContain("Scheduled: back up the database");
+    const final = (await userTexts(id)).map(stripInterruptNote);
+    expect(final.indexOf("And bind 0.0.0.0")).toBeLessThan(
+      final.indexOf("Scheduled: back up the database"),
+    );
+    // Neither command was stopped: both moved to the background.
+    expect(container.kills).toEqual([
+      { command: "serve", signal: SIGUSR1 },
+      { command: "serve", signal: SIGUSR1 },
+    ]);
+  },
+);
+
+it(
+  "answers two messages sent at the same moment, both ahead of queued follow-ups",
+  { timeout: 45_000 },
+  async () => {
+    const { id, container } = await start();
+
+    await queueInput(id, "Scheduled: back up the database", "followUp");
+    // The second finds the first's interrupt in flight, waits for it, then interrupts in turn.
+    await Promise.all([send(id, "Use port 3000"), send(id, "Bind 0.0.0.0")]);
+
+    await expect
+      .poll(async () => (await userTexts(id)).map(stripInterruptNote), { timeout: 15_000 })
+      .toContain("Scheduled: back up the database");
+    await expect.poll(() => queued(id), { timeout: 15_000 }).toBe(0);
+
+    const texts = (await userTexts(id)).map(stripInterruptNote);
+
+    expect(texts.slice(0, 2)).toEqual(["Start the server", expect.any(String)]);
+    expect(new Set(texts.slice(1, 3))).toEqual(new Set(["Use port 3000", "Bind 0.0.0.0"]));
+    expect(texts[3]).toBe("Scheduled: back up the database");
+    expect(container.kills).toEqual([{ command: "serve", signal: SIGUSR1 }]);
+  },
+);
+
+it(
   "still logs a failure of the run that replaced the interrupted one",
   { timeout: 45_000 },
   async () => {
@@ -319,7 +466,7 @@ it(
       index === 1 ? { command: "selfkill" } : { text: `Answer ${index}` },
     );
 
-    const steer = await send(id, "Actually, restart it", true);
+    const steer = await queueInput(id, "Actually, restart it", "steer", true);
     expect((await post(`/api/sessions/${id}/queue/${steer}/interrupt`)).status).toBe(202);
     await expect.poll(() => requests.length, { timeout: 15_000 }).toBe(3);
 
@@ -337,7 +484,7 @@ it(
   { timeout: 45_000 },
   async () => {
     const { id, requests } = await start();
-    const steer = await send(id, "Actually, use port 3000", true);
+    const steer = await queueInput(id, "Actually, use port 3000", "steer", true);
 
     expect((await post(`/api/sessions/${id}/queue/${steer}/interrupt`)).status).toBe(202);
     await expect.poll(() => requests.length, { timeout: 15_000 }).toBe(2);
@@ -351,7 +498,7 @@ it(
 
 it("finishes an interrupt a restart cut short", { timeout: 45_000 }, async () => {
   const { id, requests } = await start();
-  const steer = await send(id, "Actually, use port 3000", true);
+  const steer = await queueInput(id, "Actually, use port 3000", "steer", true);
 
   // The process stopped right after taking the message aside, before aborting the turn.
   await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
@@ -400,7 +547,7 @@ it("leaves a running turn alone when a restart finds no interrupt pending", asyn
 
     await state.storage.put(`interrupt:${conversationId}`, true);
   });
-  const queuedId = await send(id, "Then run the tests");
+  const queuedId = await queueInput(id, "Then run the tests", "followUp", true);
 
   await abortAllDurableObjects();
 
