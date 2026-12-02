@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import type { TextContent } from "@earendil-works/pi-ai";
 import { OwnerInputDoc } from "../src/automation-tool";
 
 /**
@@ -12,7 +13,7 @@ import { OwnerInputDoc } from "../src/automation-tool";
  */
 export function queueInput(
   id: string,
-  content: string,
+  content: string | TextContent[],
   whenBusy: "followUp" | "steer",
   owner = false,
 ) {
