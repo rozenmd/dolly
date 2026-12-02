@@ -261,6 +261,7 @@ import { attachDocuments, storeDocuments, type PromptDocument } from "./document
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
+import { TranscriptIndex } from "./transcript-index";
 import { SessionsFeed } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -353,6 +354,7 @@ export class Agent extends DurableObject<Env> {
   private readonly credentials: Credentials;
   private readonly papercuts: Papercuts;
   private readonly webPages: WebPages;
+  private readonly transcripts: TranscriptIndex;
   private readonly mcp: McpConnections;
   private readonly services: Layer.Layer<Account | ChatGPTProtocol | GitHub | GitHubAuth>;
   private readonly slackServices: Layer.Layer<SlackHostService>;
@@ -533,6 +535,14 @@ export class Agent extends DurableObject<Env> {
     this.credentials = new Credentials(ctx.storage);
     this.papercuts = new Papercuts(ctx.storage.sql);
     this.webPages = new WebPages(ctx.storage.sql);
+    this.transcripts = new TranscriptIndex(ctx.storage.sql, {
+      harness: () => this.harness,
+      storage: ctx.storage,
+      secrets: async () => [
+        ...(await Effect.runPromise(this.credentials.secrets)),
+        ...(await this.mcp.secrets()),
+      ],
+    });
     this.mcp = new McpConnections(ctx.storage);
     this.sessionsFeed = new SessionsFeed(ctx, () => this.harness);
     this.services = Layer.mergeAll(
@@ -554,6 +564,11 @@ export class Agent extends DurableObject<Env> {
 
         // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
         ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
+
+        // Index sessions from before transcript search, a slice at a time; resumes after eviction.
+        ctx.waitUntil(
+          this.transcripts.backfill().catch((error) => console.warn("transcripts.backfill", error)),
+        );
 
         return this.resumeStreams();
       });
@@ -1289,6 +1304,12 @@ export class Agent extends DurableObject<Env> {
             this.ctx.waitUntil(this.autoTitle(api.conversationId, isReadOnly(state)));
             // Also outside the run: a status line for listings, from state Dolly already keeps.
             this.ctx.waitUntil(this.recordStatus(api.conversationId));
+            // And the run's new entries into transcript search, from the conversation's watermark.
+            this.ctx.waitUntil(
+              this.transcripts
+                .index(api.conversationId)
+                .catch((error) => console.warn("transcripts.index", error)),
+            );
 
             const sandboxes = workspaceSandboxes(state, String(api.conversationId));
 
