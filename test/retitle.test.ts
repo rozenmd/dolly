@@ -389,3 +389,146 @@ it("keeps an explicit retitle made while the automatic title was still generatin
     "Write the rollback plan",
   );
 });
+
+/** Spawn a child of `parent` over HTTP, as the web app and spawn_task do. */
+async function spawnChild(parent: string, content: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+  });
+
+  expect(response.status).toBe(202);
+
+  return (await response.json<{ id: string }>()).id;
+}
+
+const SPAWN_PROMPT =
+  "Repository: octo/app (PUBLIC). Goal: make chat links open in a new browser tab instead of replacing the app.\nKeep the change focused and add tests.";
+
+/** Whether a title request is the spawned-task one (session-title.ts spawnTitlePrompt). */
+const spawnTitle = (request: ClaudeRequest) => text(request).includes("narrow sidebar");
+
+it("names a spawned session from its task at once, without its boilerplate, while its first run works", async () => {
+  const titleRequests: ClaudeRequest[] = [];
+  let released = false;
+  let turns = 0;
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (!request.url.includes("/v1/messages")) return new Response("{}");
+
+    const body = await request.json<ClaudeRequest>();
+
+    if (text(body).includes("short title")) {
+      titleRequests.push(body);
+
+      return claude({ text: 'Title: "Open chat links in new tabs."' });
+    }
+
+    if (!body.tools?.length) return claude({ text: "ok" });
+
+    // The child's own first run holds until the title has landed: titling never waits for it.
+    turns++;
+
+    while (!released) await new Promise((resolve) => setTimeout(resolve, 20));
+
+    return claude({ text: "Done" });
+  });
+
+  await connectClaude();
+  const parent = await newSession();
+  const child = await spawnChild(parent, SPAWN_PROMPT);
+
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === child)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Open chat links in new tabs");
+  expect(turns).toBe(1);
+  expect((await sessions()).find((session) => session.id === child)?.running).toBe(true);
+
+  expect(titleRequests).toHaveLength(1);
+  const [request] = titleRequests;
+  expect(spawnTitle(request!)).toBe(true);
+  expect(request?.model).toBe("claude-haiku-5-5");
+  // The task without its lead-ins or the worker briefing appended to the child's prompt.
+  const task = text(request!).split("Task:").at(-1) ?? "";
+  expect(task).toContain('\\"\\"\\"\\nmake chat links open in a new browser tab');
+  expect(task).not.toContain("octo/app");
+  expect(task).not.toContain("Goal:");
+  expect(task).not.toContain("worker session");
+
+  released = true;
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === child)?.running, {
+      timeout: 10_000,
+    })
+    .toBe(false);
+  await settle();
+
+  // Titled already, so the automatic title after the first run makes no second call.
+  expect(titleRequests).toHaveLength(1);
+  expect((await sessions()).find((session) => session.id === child)?.title).toBe(
+    "Open chat links in new tabs",
+  );
+});
+
+it("falls back quietly to the first-run title when the spawned title is unusable", async () => {
+  const titleRequests: ClaudeRequest[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (!request.url.includes("/v1/messages")) return new Response("{}");
+
+    const body = await request.json<ClaudeRequest>();
+
+    if (text(body).includes("short title")) {
+      titleRequests.push(body);
+
+      // The spawn-time answer is prose, not a title; the after-first-run one is usable.
+      return claude({
+        text: spawnTitle(body)
+          ? "I think this task is about links. It needs a title."
+          : "Open links in new tabs",
+      });
+    }
+
+    return claude({ text: "Done" });
+  });
+
+  await connectClaude();
+  const parent = await newSession();
+  const child = await spawnChild(parent, SPAWN_PROMPT);
+
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === child)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Open links in new tabs");
+  expect(titleRequests.map(spawnTitle)).toEqual([true, false]);
+});
+
+it("keeps a spawned session's first line when every title call fails", async () => {
+  const titleRequests = titledModel(() =>
+    Response.json(
+      { type: "error", error: { type: "invalid_request_error", message: "No titles today" } },
+      { status: 400 },
+    ),
+  );
+
+  await connectClaude();
+  const parent = await newSession();
+  const child = await spawnChild(parent, SPAWN_PROMPT);
+
+  // The spawn-time title and the automatic one after the first run, each tried once.
+  await expect.poll(() => titleRequests.length, { timeout: 10_000 }).toBe(2);
+  await settle();
+
+  const listed = (await sessions()).find((session) => session.id === child);
+  expect(listed?.running).toBe(false);
+  // The first line, as session-list.ts shows an untitled session.
+  expect(listed?.title).toBe(SPAWN_PROMPT.split("\n")[0]?.slice(0, 80));
+});

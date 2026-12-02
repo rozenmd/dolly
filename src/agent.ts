@@ -162,7 +162,9 @@ import {
   completionText,
   promptBounds,
   retitleDescription,
+  sanitizeSpawnTitle,
   sanitizeTitle,
+  spawnTitlePrompt,
   titlePrompt,
 } from "./session-title";
 import {
@@ -526,6 +528,8 @@ export class Agent extends DurableObject<Env> {
       if (metadata?.createdAt === undefined)
         await this.ctx.storage.put(key, { ...metadata, createdAt } satisfies SessionMetadata);
     },
+    // Outside spawn_task: one cheap title call beside the child's first run, never delaying it.
+    titled: (id, prompt) => this.ctx.waitUntil(this.titleSpawned(id, prompt)),
   });
   private readonly checkpointTask = workspaceCheckpoint(
     (sandboxId, turnId) => this.env.SANDBOX.getByName(sandboxId).checkpoint(turnId),
@@ -2016,11 +2020,50 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Name a session from its first and latest prompts with one tool-less call on the cheapest
-   * model of the owner's default model provider (opensession's generated titles). Never touches
-   * the session's own model or transcript.
+   * Name a session another session just spawned from its task, at once and beside its first run:
+   * the sidebar shows a glanceable name instead of the prompt's boilerplate first line. Best
+   * effort and quiet: on any failure the first-line title stays and the automatic title after the
+   * first run (autoTitle) still applies. Read-only sessions keep their first line, as there.
    */
-  private async retitleSession(conversationId: ConversationId, automatic = false) {
+  private async titleSpawned(conversationId: ConversationId, prompt: string) {
+    try {
+      const workspace = await this.harness.snapshot(
+        ConversationWorkspace,
+        conversationId,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (isReadOnly(workspace)) return;
+
+      const generated = await this.generateTitle(spawnTitlePrompt(prompt), sanitizeSpawnTitle);
+
+      if ("error" in generated) {
+        console.warn("session.spawn-title", generated.error);
+
+        return;
+      }
+
+      // A title saved meanwhile (retitle_session, the automatic title) stays.
+      await Effect.runPromise(
+        this.patchSessionMetadata(
+          conversationId,
+          { title: generated.title },
+          (current) => !current?.title,
+        ),
+      );
+    } catch (error) {
+      console.warn("session.spawn-title", error);
+    }
+  }
+
+  /**
+   * One tool-less title call on the cheapest model of the owner's default model provider, with
+   * `prompt` redacted, its answer cleaned by `sanitize` and redacted. Never touches a session.
+   */
+  private async generateTitle(
+    prompt: string,
+    sanitize: (raw: string) => string,
+  ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
     const { openai, anthropic, stored, secrets } = await Effect.runPromise(
       Effect.all({
         openai: this.credentials.get("openai"),
@@ -2044,26 +2087,12 @@ export class Agent extends DurableObject<Env> {
 
     if (!model) return { error: `${modelId} is not in the ${provider} model catalog` };
 
-    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
-    const prompts = conversation && (await promptBounds(conversation));
-
-    if (!prompts) return { error: "This session has no prompt to name yet" };
-
-    const key = sessionMetadataKey(conversationId);
-    const previous = (await this.ctx.storage.get<SessionMetadata>(key))?.title;
-
     const answer = await this.models.completeSimple(
       model,
       {
         systemPrompt:
           "This is a tool-less one-shot text transformation. Return only the requested answer.",
-        messages: [
-          {
-            role: "user",
-            content: redact(titlePrompt({ ...prompts, current: previous }), secrets),
-            timestamp: Date.now(),
-          },
-        ],
+        messages: [{ role: "user", content: redact(prompt, secrets), timestamp: Date.now() }],
       },
       { transport: "sse", timeoutMs: 60_000, cacheRetention: "none", disableContinuation: true },
     );
@@ -2072,13 +2101,39 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in completion) return { error: completion.error, model: modelId };
 
-    const title = redact(sanitizeTitle(completion.text), secrets);
+    const title = redact(sanitize(completion.text), secrets);
 
     if (!title)
       return {
         error: "The model did not answer with a usable title; the current title is unchanged",
         model: modelId,
       };
+
+    return { title, model: modelId };
+  }
+
+  /**
+   * Name a session from its first and latest prompts with one tool-less call on the cheapest
+   * model of the owner's default model provider (opensession's generated titles). Never touches
+   * the session's own model or transcript.
+   */
+  private async retitleSession(conversationId: ConversationId, automatic = false) {
+    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+    const prompts = conversation && (await promptBounds(conversation));
+
+    if (!prompts) return { error: "This session has no prompt to name yet" };
+
+    const key = sessionMetadataKey(conversationId);
+    const previous = (await this.ctx.storage.get<SessionMetadata>(key))?.title;
+
+    const generated = await this.generateTitle(
+      titlePrompt({ ...prompts, current: previous }),
+      sanitizeTitle,
+    );
+
+    if ("error" in generated) return generated;
+
+    const { title, model: modelId } = generated;
 
     // An automatic title loses to one saved while it was generated (retitle_session); checked in
     // the same transaction as the write. An explicit retitle always replaces the title.

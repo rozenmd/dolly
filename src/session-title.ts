@@ -64,6 +64,54 @@ export function titlePrompt(input: { first: string; latest?: string; current?: s
   ].join("\n");
 }
 
+/**
+ * Lead-ins a delegating session's prompt opens with that say nothing about the task itself: a
+ * `Repository: owner/repo (PUBLIC).` line and labels such as `Goal:` or `Task:`.
+ */
+const SPAWN_LEAD_INS = [
+  /^repo(?:sitory)?\s*:\s*[\w.-]+\/[\w.-]+?(?:\s*\([^)\n]*\))?[.,;]?(?:\s+|$)/i,
+  /^(?:goal|task|objective|request|summary)\s*:\s*/i,
+];
+
+/** A spawned task's prompt without the boilerplate it opens with, so it starts with the task. */
+export function taskSubject(prompt: string) {
+  let text = prompt.trim();
+
+  for (let stripped = true; stripped;) {
+    stripped = false;
+
+    for (const lead of SPAWN_LEAD_INS) {
+      const next = text.replace(lead, "").trimStart();
+
+      if (next !== text) {
+        text = next;
+        stripped = true;
+      }
+    }
+  }
+
+  return text || prompt.trim();
+}
+
+/**
+ * The one-shot prompt for a session another session spawned (spawn_task): named straight away from
+ * its task, for a narrow sidebar the owner scans at a glance, so shorter than `titlePrompt`'s.
+ */
+export function spawnTitlePrompt(prompt: string) {
+  return [
+    `Name this task for a narrow sidebar as a short title of 2 to 5 words that can be understood at a glance. Start with the action or the subject (e.g. "Exact titles for retitle_session", "Open chat links in new tabs", "Always steer immediately"). Leave out repository and owner names, labels such as "Task:" or "Goal:", and instructions about how to work, verify or report. Sentence case, no trailing punctuation, no quotes. Always name the task, even when it is a question or an investigation — never comment on the task itself.`,
+    "Output ONLY the title, nothing else.",
+    "",
+    "Task:",
+    `"""\n${taskSubject(prompt).slice(0, SOURCE_CHARS)}\n"""`,
+  ].join("\n");
+}
+
+/** A spawned task's title from a raw model answer: `sanitizeTitle`, without a leading label. */
+export function sanitizeSpawnTitle(raw: string) {
+  return sanitizeTitle(raw.trim().replace(/^(?:title|task|goal)\s*:\s*/i, ""));
+}
+
 /** Trim a raw model output into a clean short title, or "" if unusable (opensession's rules). */
 export function sanitizeTitle(raw: string) {
   const line = (raw.trim().split("\n")[0] ?? "")
@@ -86,7 +134,7 @@ export function sanitizeTitle(raw: string) {
 }
 
 /** The assistant text of a completed one-shot, or the reason there is none. */
-export function completionText(message: AssistantMessage) {
+export function completionText(message: AssistantMessage): { error: string } | { text: string } {
   if (message.stopReason === "error" || message.stopReason === "aborted")
     return { error: message.errorMessage ?? "Title model request failed" };
 

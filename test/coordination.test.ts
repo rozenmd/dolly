@@ -443,7 +443,8 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
   // The wait woke once the child's turn ended, carrying its last message.
   const [wake] = await sessionWakes(parent);
   expect(wake).toMatchObject({ outcome: "finished" });
-  expect(wake?.headline).toBe(`Session \`${child}\` ("Child job") is idle (turn finished).`);
+  // Named from its task as it was spawned (agent.ts titleSpawned), so the wake says so.
+  expect(wake?.headline).toBe(`Session \`${child}\` ("${TEST_TITLE}") is idle (turn finished).`);
   expect(wake?.trigger).toContain("Last assistant message (tail):\nChild finished");
   expect(wake?.trigger).toContain(`Use task_status with id \`${child}\``);
   // The wake carries the server's facts too, so waiting alone is enough.
@@ -546,7 +547,7 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   go.fast = true;
   await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(1);
   const [first] = await sessionWakes(parent);
-  expect(first?.headline).toBe(`Session \`${fast.id}\` ("Fast job") is idle (turn finished).`);
+  expect(first?.headline).toBe(`Session \`${fast.id}\` ("${TEST_TITLE}") is idle (turn finished).`);
   expect(first?.trigger).toContain("Fast result");
   expect(first?.trigger).toContain(`The same wait also watched: \`${slow.id}\` still working.`);
 
@@ -560,7 +561,7 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   go.slow = true;
   await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(2);
   expect((await sessionWakes(parent))[1]?.headline).toBe(
-    `Session \`${slow.id}\` ("Slow job") is idle (turn finished).`,
+    `Session \`${slow.id}\` ("${TEST_TITLE}") is idle (turn finished).`,
   );
 
   // With every child idle, registering again sets up nothing rather than replaying a result.

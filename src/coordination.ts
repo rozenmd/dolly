@@ -362,6 +362,11 @@ export type CoordinationDeps = {
   alias?: (id: string) => Promise<ConversationId | undefined>;
   /** Record a child just spawned at `createdAt` beside the owner's sessions (its metadata). */
   spawned?: (id: ConversationId, createdAt: number) => Promise<void>;
+  /**
+   * Name a child just spawned from its task, in the background: called without waiting, after its
+   * metadata is recorded, while its first run starts. It must not throw.
+   */
+  titled?: (id: ConversationId, prompt: string) => void;
   now?: () => number;
 };
 
@@ -662,6 +667,8 @@ export class Coordination {
 
       yield* Effect.promise(() => record(child, created.createdAt).catch(() => undefined));
     }
+
+    if (child !== undefined) this.deps.titled?.(child, input.prompt);
 
     const url = yield* Effect.promise(() => this.link(created.taskId));
 
