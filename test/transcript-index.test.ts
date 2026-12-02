@@ -343,7 +343,7 @@ it("never writes a known secret or a credential shape into the index", async () 
           type: "text",
           text: JSON.stringify({
             exitCode: 0,
-            stdout: `${leaks.quoted}\nAPI_TOKEN='zanzibar marmalade'\n`,
+            stdout: `${leaks.quoted}\nAPI_TOKEN='zanzibar marmalade'\nEnvironment="DB_PASSWORD=opaque-unit-value"\n`,
           }),
         },
       ],
@@ -351,13 +351,27 @@ it("never writes a known secret or a credential shape into the index", async () 
       timestamp: Date.now(),
     };
 
+    // A structured MCP result: an opaque token known only by its field name.
+    const structured: ToolResultMessage = {
+      ...result,
+      toolCallId: "call_mcp",
+      toolName: "mcp",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ access_token: "opaque-quokka-value", expires_in: 3600 }),
+        },
+      ],
+    };
+
     await instance["harness"].commit(
-      (tx) => tx.appendEntry(conversationId, { kind: "pi.tool-result", model: [result] }),
+      (tx) =>
+        tx.appendEntry(conversationId, { kind: "pi.tool-result", model: [result, structured] }),
       BACKGROUND_CONTEXT,
     );
     await instance["transcripts"].index(conversationId);
   });
-  await indexed(conversationId, (row) => row.tool === "shell");
+  await indexed(conversationId, (row) => row.tool === "mcp");
 
   const text = JSON.stringify(await rows());
   const terms = await vocabulary();
@@ -373,6 +387,8 @@ it("never writes a known secret or a credential shape into the index", async () 
     "hunter2zebra",
     "dollar test password",
     "zanzibar marmalade",
+    "opaque-unit-value",
+    "opaque-quokka-value",
   ];
 
   expect(text).toContain("[redacted");
@@ -387,6 +403,7 @@ it("never writes a known secret or a credential shape into the index", async () 
   expect(terms).not.toContain("hunter2zebra");
   expect(terms).not.toContain("dollar");
   expect(terms).not.toContain("zanzibar");
+  expect(terms).not.toContain("quokka");
   expect(terms).not.toContain(leaks.aws.toLowerCase());
 });
 

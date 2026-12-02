@@ -197,7 +197,7 @@ import {
   commitAttributionPrompt,
   githubNoreplyIdentity,
 } from "./git-identity";
-import { exceptionDetails, redact } from "./diagnostics";
+import { exceptionDetails, OAUTH_FIELD, redact } from "./diagnostics";
 import {
   Papercuts,
   PapercutRequest,
@@ -5131,12 +5131,7 @@ export class Agent extends DurableObject<Env> {
         return JSON.stringify(value, (key, item) => {
           if (!Predicate.isString(item)) return item;
 
-          if (
-            /^(?:access_token|refresh_token|id_token|code_verifier|device_auth_id|user_code|authorization_code)$/i.test(
-              key,
-            )
-          )
-            return "[redacted]";
+          if (OAUTH_FIELD.test(key)) return "[redacted]";
 
           return redact(item, secrets);
         });
