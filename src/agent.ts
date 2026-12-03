@@ -557,6 +557,12 @@ export class Agent extends DurableObject<Env> {
     retiresSettledChildren: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
     workerModel: (id) => this.workerModel(id),
+    modelUnavailable: (model) =>
+      Effect.runPromise(
+        this.modelAccess.pipe(
+          Effect.map(({ connected, goModels }) => modelUnavailable(model, connected, goModels)),
+        ),
+      ),
     spawned: async (id, createdAt) => {
       const key = sessionMetadataKey(id);
       const metadata = await this.ctx.storage.get<SessionMetadata>(key);

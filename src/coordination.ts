@@ -363,6 +363,11 @@ export type CoordinationDeps = {
    * setting, if it is usable now. Undefined means they inherit the parent's model.
    */
   workerModel?: (id: ConversationId) => Promise<string | undefined>;
+  /**
+   * Why a child can't run on `model` now (its subscription isn't connected, or the account's
+   * OpenCode Go list doesn't allow it), or undefined when it can.
+   */
+  modelUnavailable?: (model: string) => Promise<string | undefined>;
   /** The conversation a web app session's public id names, as list_sessions reports it. */
   alias?: (id: string) => Promise<ConversationId | undefined>;
   /** Record a child just spawned at `createdAt` beside the owner's sessions (its metadata). */
@@ -519,6 +524,14 @@ export class Coordination {
     const model = yield* Schema.decodeUnknownEffect(SessionModel)(
       input.model ?? workerModel ?? agent.model?.modelId,
     ).pipe(Effect.orDie);
+
+    const unavailable = this.deps.modelUnavailable;
+
+    const refused = unavailable
+      ? yield* attempt("child.model", () => unavailable(model))
+      : undefined;
+
+    if (refused) return { ok: false, error: refused } satisfies SpawnResult;
 
     const parentWorkspace = yield* attempt("parent.workspace", () =>
       this.harness.snapshot(ConversationWorkspace, parent, context),

@@ -711,3 +711,36 @@ it("accepts a Go worker model only while the account's list allows it", async ()
       .status,
   ).toBe(409);
 }, 20_000);
+
+it("refuses a spawn_task model the account's Go list doesn't allow", async () => {
+  await saveKey(["kimi-k3.1-pro"]);
+  const bodies: string[] = [];
+
+  mockFetch(async (input, init) => {
+    bodies.push(Schema.is(Schema.String)(init?.body) ? init.body : "");
+
+    return bodies.length === 1
+      ? completion({
+          tool: "spawn_task",
+          args: { prompt: "Worker job", model: "opencode-go/glm-5.3" },
+        })
+      : completion({ text: "Could not spawn." });
+  });
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "opencode-go/kimi-k3.1-pro" })
+  ).json<{ id: string }>();
+
+  await call(`/sessions/${id}/messages`, "POST", {
+    content: "Delegate to GLM",
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect
+    .poll(async () => JSON.stringify(await read(id)), { timeout: 6000 })
+    .toContain("Could not spawn.");
+
+  // The tool answered with the refusal, and no child was started.
+  expect(bodies[1]).toContain("isn't in your OpenCode Go models");
+  expect(bodies[1]).not.toContain("Spawned task");
+});
