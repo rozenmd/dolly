@@ -3,6 +3,7 @@ import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { Bars3Icon, ChevronRightIcon, LinkIcon } from "@heroicons/react/16/solid";
+import { setGoModels } from "./lib/opencode-go-models";
 import {
   ArchiveBoxIcon,
   ArrowUturnLeftIcon,
@@ -44,6 +45,7 @@ import {
   turnsFromSnapshot,
   sessionBody,
   anthropicStatus,
+  opencodeGoStatus,
   defaultModel,
   type DefaultModel,
 } from "./lib/api";
@@ -120,6 +122,9 @@ export function WorkspaceApp() {
   const navigate = useNavigate();
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [anthropic, setAnthropic] = useState(false);
+  // An OpenCode Go key (saved in Settings > Models) is a connected model too.
+  const [opencodeGo, setOpenCodeGo] = useState(false);
+  const otherModel = anthropic || opencodeGo;
   const [defaults, setDefaults] = useState<DefaultModel | null>(null);
   const [showClaude, setShowClaude] = useState(false);
   const [error, setError] = useState("");
@@ -253,10 +258,13 @@ export function WorkspaceApp() {
     void Promise.all([
       chatgptLogin().catch(() => null),
       anthropicStatus().catch(() => ({ connected: false })),
-    ]).then(([status, claude]) => {
+      opencodeGoStatus().catch(() => ({ connected: false })),
+    ]).then(([status, claude, go]) => {
       if (!active) return;
       setChatGPT(status?.state === "connected");
       setAnthropic(claude.connected);
+      setOpenCodeGo(go.connected);
+      setGoModels(go);
     });
 
     return () => {
@@ -270,9 +278,10 @@ export function WorkspaceApp() {
 
     // Never replace a dialog the user opened while startup was in flight.
     setModal(
-      (current) => current ?? (!chatgpt && !anthropic ? "chatgpt" : sessions.length ? null : "new"),
+      (current) =>
+        current ?? (!chatgpt && !otherModel ? "chatgpt" : sessions.length ? null : "new"),
     );
-  }, [connected, sessionsReady, chatgpt, anthropic, sessions.length]);
+  }, [connected, sessionsReady, chatgpt, otherModel, sessions.length]);
 
   useEffect(() => {
     if (!connected) return;
@@ -757,7 +766,7 @@ export function WorkspaceApp() {
     return () => {
       active = false;
     };
-  }, [chatgpt, anthropic]);
+  }, [chatgpt, anthropic, opencodeGo]);
 
   /** Changes the open session's model settings; they apply from the next model request. */
   async function configure(settings: SessionChange) {
@@ -874,7 +883,7 @@ export function WorkspaceApp() {
     setMobileOpen(false);
     setJoining(workspace);
     setNewOrchestrator(orchestrator);
-    setModal(chatgpt === false && !anthropic ? "chatgpt" : "new");
+    setModal(chatgpt === false && !otherModel ? "chatgpt" : "new");
   }
 
   /** Sends now: while a run works, the message joins it at its next step (it never queues). */
@@ -1295,7 +1304,7 @@ export function WorkspaceApp() {
             ) : (
               <GetStarted
                 // An unknown model state (still loading, or unreadable) does not nag.
-                modelConnected={chatgpt !== false || anthropic}
+                modelConnected={chatgpt !== false || otherModel}
                 installUrl={auth.github.connected ? auth.github.installUrl : ""}
                 settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}
                 onConnectModel={() => setModal("chatgpt")}
@@ -1306,12 +1315,12 @@ export function WorkspaceApp() {
                       D
                     </span>
                     <h2>
-                      {chatgpt === false && !anthropic
+                      {chatgpt === false && !otherModel
                         ? "Connect a model"
                         : "No workspace selected"}
                     </h2>
                     <button type="button" className="primary-button" onClick={() => newSession()}>
-                      {chatgpt === false && !anthropic ? "Connect a model" : "New session"}
+                      {chatgpt === false && !otherModel ? "Connect a model" : "New session"}
                     </button>
                   </div>
                 }

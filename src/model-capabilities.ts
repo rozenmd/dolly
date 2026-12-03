@@ -15,8 +15,40 @@ const OPENAI_REASONING_EFFORTS: readonly Effort[] = ["low", "medium", "high", "x
 const CLAUDE_EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const ALL_EFFORTS: readonly Effort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/**
+ * What Dolly knows about each OpenCode Go model it can run: Dolly's prefixed id, the name Go gives
+ * it, its efforts (Pi's `getSupportedThinkingLevels`), its fallback tier and whether a turn that
+ * falls back onto it keeps attached PDFs and images. The Worker registers Pi's whole catalog
+ * (opencode-go-catalog.ts); the web app registers the models the account's list allows, as the
+ * status endpoint reports them. Which of these an account may use is decided elsewhere.
+ */
+export type GoModelInfo = {
+  id: string;
+  name: string;
+  efforts: readonly Effort[];
+  tier: number;
+  /** Pi's price in USD per million tokens, for picking the cheapest model and the strongest. */
+  cost: { input: number; output: number };
+  /** On the Anthropic Messages or Responses API and accepts images: PDFs and images survive. */
+  keepsFiles: boolean;
+};
+
+const GO_MODELS = new Map<string, GoModelInfo>();
+
+/** Remember Go models' capabilities; later registrations of the same id replace earlier ones. */
+export function registerGoModels(models: Iterable<GoModelInfo>) {
+  for (const model of models) GO_MODELS.set(model.id, model);
+}
+
+/** A registered Go model, by Dolly's prefixed id. */
+export const goModelInfo = (model: string) => GO_MODELS.get(model);
+
 /** The efforts a model accepts, in order. Unknown models accept every Pi level. */
 export function modelEfforts(model: string): readonly Effort[] {
+  const go = GO_MODELS.get(model)?.efforts;
+
+  if (go) return go;
+
   if (/^gpt-6\.2-(?:astra|sol)$/.test(model)) return OPENAI_REASONING_EFFORTS;
 
   if (/^(?:gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-sol|gpt-6-luna)$/.test(model))
@@ -119,7 +151,8 @@ const FALLBACK_TIER = new Map<string, number>(
   }),
 );
 
-export const fallbackTier = (model: string) => FALLBACK_TIER.get(model) ?? 1;
+export const fallbackTier = (model: string) =>
+  FALLBACK_TIER.get(model) ?? GO_MODELS.get(model)?.tier ?? 1;
 
 /**
  * Fallback destinations, most desirable first. Fable is never one: its weekly credit pool is
@@ -136,6 +169,18 @@ const FALLBACK_DESTINATIONS = [
 ];
 
 /**
+ * Go models a session may fall onto, after every ChatGPT and Claude model, strongest and then
+ * most expensive first. Only those that keep attached PDFs and images (Anthropic Messages or
+ * Responses, with image input): Chat Completions models would get only a PDF's name. Which
+ * of them an account may use is up to `usable`.
+ */
+const goDestinations = () =>
+  [...GO_MODELS.values()]
+    .filter((model) => model.keepsFiles)
+    .sort((a, b) => b.tier - a.tier || b.cost.output - a.cost.output || a.id.localeCompare(b.id))
+    .map((model) => model.id);
+
+/**
  * The model to continue on after `current` ran out, or undefined. Candidates are the destination
  * list minus models `usable` rejects (an exhausted or unconnected subscription), ordered by tier
  * and then destination order, as opensession orders them. opensession's configured fallback
@@ -145,9 +190,9 @@ const FALLBACK_DESTINATIONS = [
 export function nextFallbackModel(current: string, usable: (model: string) => boolean) {
   const tier = fallbackTier(current);
 
-  const candidates = FALLBACK_DESTINATIONS.filter((model) => model !== current && usable(model));
-
-  const rank = (model: string) => FALLBACK_DESTINATIONS.indexOf(model);
+  const destinations = [...FALLBACK_DESTINATIONS, ...goDestinations()];
+  const candidates = destinations.filter((model) => model !== current && usable(model));
+  const rank = (model: string) => destinations.indexOf(model);
 
   const [next] = candidates
     .filter((model) => fallbackTier(model) >= tier)
@@ -162,20 +207,36 @@ export function nextFallbackModel(current: string, usable: (model: string) => bo
  * `isCodexUsageLimitError`). Claude also reports credit-metered models (Fable) running out of
  * usage credits, and a lapsed or disabled subscription, which no retry fixes.
  */
-export function usageExhausted(provider: "openai" | "anthropic", errorMessage: string) {
+export function usageExhausted(
+  provider: "openai" | "anthropic" | "opencode-go",
+  errorMessage: string,
+) {
   const s = errorMessage.toLowerCase();
 
-  if (provider === "openai")
+  // OpenCode Go answers 429 once its 5-hour, weekly or monthly limit is used up (the usage
+  // endpoint calls that "rate-limited"), and 403 EntitlementError without an active Go plan.
+  if (provider === "opencode-go")
     return (
-      s.includes("rate limit") ||
-      s.includes("rate_limit") ||
-      s.includes("429") ||
-      s.includes("usage limit") ||
-      (s.includes("limit") && s.includes("reached")) ||
-      s.includes("too many requests")
+      openaiUsageLimit(s) ||
+      s.includes("rate-limited") ||
+      s.includes("entitlementerror") ||
+      s.includes("subscription required")
     );
 
+  if (provider === "openai") return openaiUsageLimit(s);
+
   return claudeUsageLimit(s) || claudeSubscriptionError(s);
+}
+
+function openaiUsageLimit(s: string) {
+  return (
+    s.includes("rate limit") ||
+    s.includes("rate_limit") ||
+    s.includes("429") ||
+    s.includes("usage limit") ||
+    (s.includes("limit") && s.includes("reached")) ||
+    s.includes("too many requests")
+  );
 }
 
 function claudeUsageLimit(s: string) {

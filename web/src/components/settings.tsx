@@ -24,6 +24,8 @@ import {
 } from "../lib/api";
 import { AnthropicConnection } from "./anthropic";
 import { ChatGPTLogin } from "./chatgpt-login";
+import { OpenCodeGoConnection } from "./opencode-go";
+import { useGoModels } from "../lib/opencode-go-models";
 import { ingressHook } from "./github";
 import { AppHealth, useOnboarding } from "./get-started";
 import { RepositoryPicker } from "./repositories";
@@ -265,6 +267,8 @@ function ChiefName() {
 export function ModelsSettings() {
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [claude, setClaude] = useState<boolean | null>(null);
+  const [go, setGo] = useState<boolean | null>(null);
+  const goList = useGoModels();
   const [signingIn, setSigningIn] = useState(false);
   const { pending, run, alert } = useAction();
 
@@ -318,9 +322,12 @@ export function ModelsSettings() {
         />
       )}
       <AnthropicConnection variant="row" onConnection={setClaude} />
+      <OpenCodeGoConnection onConnection={setGo} />
       {alert}
-      <DefaultModelSetting key={`${String(chatgpt)}:${String(claude)}`} />
-      <UsageLimits key={String(chatgpt)} />
+      <DefaultModelSetting
+        key={`${String(chatgpt)}:${String(claude)}:${String(go)}:${goList.map((model) => model.id).join()}`}
+      />
+      <UsageLimits key={`${String(chatgpt)}:${String(go)}`} />
     </Section>
   );
 }
@@ -395,7 +402,7 @@ function DefaultModelSetting() {
         <span className="connection-label">
           Default speed
           <span className="muted">
-            Faster ChatGPT service tiers; Claude models always run at standard speed
+            Faster ChatGPT service tiers; other models always run at standard speed
           </span>
         </span>
         <Picker

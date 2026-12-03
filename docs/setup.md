@@ -222,3 +222,24 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 - Each reply arrives in one piece, not token by token. Extended thinking isn't carried between turns, and temperature is ignored.
 
 **Check:** with **Claude Code** selected, choose **Test**. The result says the request went through Claude Code.
+
+## 8. Optional: use OpenCode Go
+
+[OpenCode Go](https://opencode.ai/docs/console/go) is a monthly subscription to open coding models. Dolly connects to it with a Console API key.
+
+1. In the [OpenCode Console](https://opencode.ai/console), subscribe the workspace to Go, then create an API key.
+2. In Dolly, go to **Settings > Models** and choose **Connect** next to OpenCode Go.
+3. Paste the key into **OpenCode API key**. Choose **Save key**. Dolly reads Go's usage meters with the key before saving it, which costs no usage: a wrong key or a workspace without Go is refused there.
+4. Dolly then reads the models the key's workspace may use (`GET /inference/go/v1/models`) and lists them under OpenCode Go. Choose **Refresh models** after changing the workspace's models; Dolly also reads the list again by itself once it is a day old.
+5. To make Go the default, set **Default model** to an OpenCode Go model. With only Go connected, new sessions use the strongest model on the list.
+
+Dolly offers the models on your list that Pi's OpenCode Go catalog describes, so it knows their API, inputs and limits. Ids it doesn't know yet, and Gemini (whose API Dolly doesn't send through Go), are listed as not offered. A saved default or automation model that drops off the list gives way to the built-in default, as for a disconnected subscription; a session on it asks you to pick another model.
+
+If Dolly has never read the list for the key saved now (for example because Go was down when you saved it), it offers **DeepSeek V4.1 Flash** alone and says so in Settings. DeepSeek serves only once the workspace allows it: in the OpenCode Console, open **Privacy > Regions** and enable **Global**. Once a list has been read, a failed refresh keeps the last list and shows the error.
+
+Session titles use the cheapest model on the list when Go is the default, by Pi's prices, unless another connected subscription's title model costs less. Requests name Dolly in their User-Agent and send each conversation's id in `x-opencode-session`, as Go asks of third-party clients. **Usage limits** shows Go's 5-hour, weekly and monthly meters.
+
+- Images reach the models whose catalog entry takes images; text-only models get a placeholder.
+- Attached PDFs reach models Go serves on the Anthropic Messages or Responses APIs. Models on Chat Completions, which has no file input, see only the PDF's name. Automatic fallback onto Go only picks models that keep PDFs and images.
+
+**Check:** **Settings > Models** shows OpenCode Go as **Connected** with your models listed. Choose **Test**. The result shows a live answer from the cheapest model on the list.

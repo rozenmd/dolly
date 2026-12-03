@@ -10,6 +10,7 @@ import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import type { Credentials } from "./credentials";
+import { MODEL_PROVIDERS, type ModelProvider } from "./models";
 
 /** One rolling subscription limit, e.g. Claude's 5-hour or weekly window. */
 export type UsageWindow = {
@@ -22,7 +23,7 @@ export type UsageWindow = {
 };
 
 export type ProviderUsage = {
-  providerId: "openai" | "anthropic";
+  providerId: ModelProvider;
   windows: UsageWindow[];
   /** When these numbers were observed (live fetch or last inference response). */
   observedAt: number;
@@ -36,7 +37,6 @@ export type UsageReport = {
   error?: string;
 };
 
-const PROVIDERS = ["openai", "anthropic"] as const;
 const key = (providerId: string) => `usage:${providerId}`;
 
 const clamp = (value: number) => Math.min(100, Math.max(0, value));
@@ -116,6 +116,92 @@ export function anthropicUsageWindows(body: typeof AnthropicUsage.Type): UsageWi
   return sortWindows(windows);
 }
 
+/** OpenCode Go's gateway: every Go API and its usage endpoint live under it. */
+export const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go";
+
+/**
+ * Go asks third-party clients to name themselves rather than send a generic SDK User-Agent
+ * (opencode.ai/docs/console/go, "Where can I use it?").
+ */
+export const OPENCODE_GO_USER_AGENT = "dolly/1.0 (+https://github.com/rozenmd/dolly)";
+
+const GoMeter = Schema.Struct({
+  status: Schema.optional(Schema.String),
+  percent: Schema.Finite,
+  resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+/** GET /inference/go/v1/usage: one meter per limit. */
+export const OpenCodeGoUsage = Schema.Struct({
+  usage: Schema.Struct({
+    rolling: Schema.optional(GoMeter),
+    weekly: Schema.optional(GoMeter),
+    monthly: Schema.optional(GoMeter),
+  }),
+});
+
+/** Go's meters as windows: `rolling` is the 5-hour limit, then the weekly and monthly ones. */
+export function openCodeGoUsageWindows(body: typeof OpenCodeGoUsage.Type): UsageWindow[] {
+  const meters = [
+    ["5h", body.usage.rolling],
+    ["7d", body.usage.weekly],
+    ["Monthly", body.usage.monthly],
+  ] as const;
+
+  return meters.flatMap(([label, meter]) => {
+    if (!meter) return [];
+    const resetsAt = Date.parse(meter.resetsAt ?? "");
+
+    return [
+      {
+        label,
+        usedPercent: clamp(meter.percent),
+        resetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
+      },
+    ];
+  });
+}
+
+/** Why Go refused a key: 401 for an invalid key, 403 (EntitlementError) for one Go doesn't cover. */
+export class OpenCodeGoUsageError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const GoError = Schema.Struct({
+  error: Schema.Struct({ message: Schema.String }),
+});
+
+/** Read Go's usage meters with `key`. Free: it is not an inference request. */
+export async function fetchOpenCodeGoUsage(key: string, signal?: AbortSignal) {
+  const response = await fetch(`${OPENCODE_GO_BASE_URL}/v1/usage`, {
+    headers: { authorization: `Bearer ${key}`, "user-agent": OPENCODE_GO_USER_AGENT },
+    redirect: "manual",
+    signal: signal ?? AbortSignal.timeout(10_000),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) {
+    const reason = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Schema.fromJsonString(GoError))(text),
+    )?.error.message;
+
+    throw new OpenCodeGoUsageError(
+      response.status,
+      `OpenCode Go usage returned HTTP ${response.status}${reason ? `: ${reason}` : ""}`,
+    );
+  }
+
+  return openCodeGoUsageWindows(
+    Schema.decodeUnknownSync(Schema.fromJsonString(OpenCodeGoUsage))(text),
+  );
+}
+
 /** Shortest windows first, so 5h precedes 7d and model-specific weekly limits come last. */
 function sortWindows(windows: UsageWindow[]) {
   const rank = (label: string) =>
@@ -154,7 +240,7 @@ export async function recordUsageHeaders(
   await storage.put(key(providerId), usage);
 }
 
-async function fetchLive(token: string): Promise<UsageWindow[]> {
+async function fetchAnthropicUsage(token: string): Promise<UsageWindow[]> {
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: { authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" },
     redirect: "manual",
@@ -179,7 +265,7 @@ export async function usageReport(
 ): Promise<UsageReport[]> {
   const reports: UsageReport[] = [];
 
-  for (const providerId of PROVIDERS) {
+  for (const providerId of MODEL_PROVIDERS) {
     const credential = Option.getOrUndefined(await Effect.runPromise(credentials.get(providerId)));
 
     if (!credential) {
@@ -198,18 +284,48 @@ export async function usageReport(
         : (credential.key ?? null);
 
     // ChatGPT has no usage endpoint for connected apps; its limits live in ChatGPT's settings.
-    if (!refresh || !token || providerId !== "anthropic") {
+    if (!refresh || !token || providerId === "openai") {
       reports.push({ providerId, connected: true, usage: stored });
       continue;
     }
 
     try {
-      const windows = await fetchLive(token);
+      const windows =
+        providerId === "anthropic"
+          ? await fetchAnthropicUsage(token)
+          : await fetchOpenCodeGoUsage(token);
 
       if (windows.length === 0) throw new Error("No usage limits reported");
       const usage: ProviderUsage = { providerId, windows, observedAt: now, source: "live" };
-      await credentials.storage.put(key(providerId), usage);
-      reports.push({ providerId, connected: true, usage });
+
+      // The owner may have replaced or removed the credential while the request was out: then
+      // these numbers belong to the old one and are dropped, keeping whatever the new one stored.
+      const kept = await Effect.runPromise(
+        credentials.locked(
+          Effect.gen(function* () {
+            const current = Option.getOrUndefined(yield* credentials.get(providerId));
+
+            const same =
+              current?.type === "oauth" ? current.access === token : current?.key === token;
+
+            if (same) yield* Effect.promise(() => credentials.storage.put(key(providerId), usage));
+
+            return { same, connected: current !== undefined };
+          }),
+        ),
+      );
+
+      reports.push(
+        kept.same
+          ? { providerId, connected: true, usage }
+          : {
+              providerId,
+              connected: kept.connected,
+              usage: kept.connected
+                ? ((await credentials.storage.get<ProviderUsage>(key(providerId))) ?? null)
+                : null,
+            },
+      );
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Usage request failed";
       reports.push({
@@ -222,6 +338,11 @@ export async function usageReport(
   }
 
   return reports;
+}
+
+/** Keep limits read elsewhere (a key check) as the provider's latest report. */
+export async function rememberUsage(storage: DurableObjectStorage, usage: ProviderUsage) {
+  await storage.put(key(usage.providerId), usage);
 }
 
 export async function forgetUsage(storage: DurableObjectStorage, providerId: string) {

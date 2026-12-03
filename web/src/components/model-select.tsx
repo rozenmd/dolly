@@ -13,13 +13,16 @@ import {
   SPEEDS,
   effectiveSpeed as speedOn,
   fastSupported,
+  goModelInfo,
   modelEfforts,
   ultrafastSupported,
   type Speed,
 } from "../../../src/model-capabilities";
+import { useGoModels } from "../lib/opencode-go-models";
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
+const OPENCODE_GO = "OpenCode Go";
 
 const word = (part: string) =>
   /^(gpt|o\d)$/i.test(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1);
@@ -29,6 +32,13 @@ const word = (part: string) =>
  * "claude-opus-5-5" → "Claude Opus 5.5". Unknown IDs are prettified, never hidden.
  */
 export function modelName(id: string) {
+  // OpenCode Go ids carry an `opencode-go/` prefix because Go also serves Claude and GPT ids.
+  const go = goModelInfo(id)?.name;
+
+  if (go) return go;
+
+  if (id.startsWith("opencode-go/")) return modelName(id.slice("opencode-go/".length));
+
   const gpt = /^gpt-([\d.]+)(?:-(.+))?$/i.exec(id);
 
   if (gpt) return [`GPT-${gpt[1]}`, ...(gpt[2]?.split("-").map(word) ?? [])].join(" ");
@@ -43,7 +53,7 @@ export function modelName(id: string) {
 /** The compact name a pill has room for: "Claude Opus 5.5" → "Opus 5.5". */
 export const shortModelName = (id: string) => modelName(id).replace(/^Claude /, "");
 
-export const MODELS: PickerOption[] = [
+const SUBSCRIPTION_MODELS: PickerOption[] = [
   { value: "", label: "Default" },
   ...["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map((value) => ({
     value,
@@ -54,6 +64,19 @@ export const MODELS: PickerOption[] = [
     (value) => ({ value, label: modelName(value), group: CLAUDE }),
   ),
 ];
+
+/**
+ * Every model a picker offers: ChatGPT's and Claude's, then the OpenCode Go models the account's
+ * own list allows (lib/opencode-go-models.ts), named as Pi's catalog names them.
+ */
+export function useModels(): PickerOption[] {
+  const go = useGoModels();
+
+  return [
+    ...SUBSCRIPTION_MODELS,
+    ...go.map((model) => ({ value: model.id, label: model.name, group: OPENCODE_GO })),
+  ];
+}
 
 /** Pi thinking levels. Providers clamp levels a model doesn't support to the nearest one. */
 export const EFFORTS: PickerOption[] = [
@@ -92,7 +115,7 @@ export function ModelPicker({
   triggerLabel?: string;
   onChange: (model: string) => void;
 }) {
-  const options = MODELS.map((model) =>
+  const options = useModels().map((model) =>
     model.value === "" ? { ...model, label: defaultLabel } : model,
   );
 
@@ -210,9 +233,10 @@ export function ModelControl({
   const resolved = model || defaultModel || "";
   const modelLabel = resolved ? shortModelName(resolved) : "Default";
   const effectiveSpeed = speedOn(speed, resolved, ultrafastAvailable);
+  const all = useModels();
 
   const models = offersDefault
-    ? MODELS.map((option) =>
+    ? all.map((option) =>
         option.value === ""
           ? {
               ...option,
@@ -221,7 +245,7 @@ export function ModelControl({
             }
           : option,
       )
-    : MODELS.filter((option) => option.value !== "");
+    : all.filter((option) => option.value !== "");
 
   // Like opensession, a speed the model or plan can't use isn't offered.
   const speedHints: Record<Speed, string | undefined> = {

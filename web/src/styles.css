@@ -2906,6 +2906,20 @@ code.summary-label {
   display: grid;
   gap: 4px;
 }
+.go-models {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  padding: 4px 0 16px;
+}
+.go-models p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.go-models .modal-actions {
+  padding-top: 4px;
+  justify-content: flex-start;
+}
 
 .attach-button {
   display: inline-flex;

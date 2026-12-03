@@ -215,6 +215,7 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
         source: "headers",
         limits: [{ name: "5h", usedPercent: 30, remainingPercent: 70 }],
       },
+      { provider: "opencode-go", connected: false, limits: [] },
     ],
   });
   expect(refreshed).toMatchObject({
@@ -222,6 +223,7 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
     providers: [
       { provider: "openai", connected: true, limits: [] },
       { provider: "anthropic", source: "live", limits: [{ name: "5h", usedPercent: 42 }] },
+      { provider: "opencode-go", connected: false, limits: [] },
     ],
   });
   expect(refreshed).not.toHaveProperty("refreshSkipped");
