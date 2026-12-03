@@ -30,6 +30,18 @@ const launched = (npx, directory) => {
   ];
 };
 
+function assertInstall(output, expected, root) {
+  const actual = JSON.parse(readFileSync(output, "utf8"));
+
+  if (expected.includes("pnpm")) {
+    const guard = actual.indexOf(root) + 1;
+    assert.deepEqual(actual.splice(guard, 3), ["sh", "-c", ': > "$0" && exec "$@"']);
+    assert.match(actual.splice(guard, 1)[0], /\/started$/);
+  }
+
+  assert.deepEqual(actual, launched(expected, root));
+}
+
 for (const [manager, lockfile, expected] of [
   [
     "pnpm@12.16.0",
@@ -81,7 +93,7 @@ fs.writeFileSync(process.env.SETUP_RESULT, JSON.stringify(process.argv.slice(2))
     });
 
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), launched(expected, root));
+    assertInstall(output, expected, root);
 
     // Later shells run the same pinned release through the PATH shim.
     const name = manager.split("@")[0];
@@ -324,7 +336,7 @@ else require("node:fs").writeFileSync(process.env.SETUP_RESULT, JSON.stringify(p
     });
 
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), launched(expected, root));
+    assertInstall(output, expected, root);
   });
 }
 
@@ -387,4 +399,132 @@ test("keeps the checkout's .npmrc for npm, out of reach of its devEngines", (t) 
     assert.equal(registry.status, 0, registry.stderr);
     assert.equal(registry.stdout, "http://registry.invalid/\n");
   }
+});
+
+/** An npx that fails `times` calls (printing `error` when it does) and then behaves normally. */
+function failingNpx(root, times, error) {
+  writeFileSync(
+    join(root, "npx"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const count = Number(fs.existsSync(process.env.SETUP_ROOT + "/npx-calls")
+  ? fs.readFileSync(process.env.SETUP_ROOT + "/npx-calls", "utf8")
+  : 0) + 1;
+fs.writeFileSync(process.env.SETUP_ROOT + "/npx-calls", String(count));
+if (count <= ${times}) {
+  ${error ? `console.error(${JSON.stringify(error)});` : ""}
+  process.exit(1);
+}
+if (process.argv.at(-1) === "--version") console.log("12.16.0");
+else fs.writeFileSync(process.env.SETUP_RESULT, JSON.stringify(process.argv.slice(2)));
+`,
+    { mode: 0o755 },
+  );
+}
+
+/** A pnpm checkout whose install would run `--frozen-lockfile`, as setup builds it. */
+function pnpmCheckout(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "dolly-setup-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@12.16.0" }));
+  writeFileSync(join(root, "pnpm-lock.yaml"), "");
+  const shims = join(root, "shims");
+  mkdirSync(shims);
+
+  return { root, shims, output: join(root, "install.json") };
+}
+
+test("retries once without npx's cache when a fetch fails, keeping the real error", (t) => {
+  const { root, shims, output } = pnpmCheckout(t);
+  // A fetch that failed leaves a half-written entry behind, which the retry must not reuse.
+  mkdirSync(join(root, "npm-cache", "_npx", "half-written"), { recursive: true });
+  writeFileSync(join(root, ".npmrc"), `cache=${join(root, "npm-cache")}\n`);
+  failingNpx(root, 1, "npm error code EJSONPARSE\nnpm error Unexpected end of JSON input");
+
+  const result = spawnSync("python3", [script], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PATH: `${root}:${process.env.PATH}`,
+      HOME: root,
+      npm_config_cache: "",
+      SETUP_ROOT: root,
+      SETUP_RESULT: output,
+      DOLLY_SHIM_DIR: shims,
+    },
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(root, "npx-calls"), "utf8"), "2");
+  assertInstall(
+    output,
+    ["--yes", "--package=pnpm@12.16.0", "--", "pnpm", "install", "--frozen-lockfile"],
+    root,
+  );
+  assert.match(result.stderr, /npm error code EJSONPARSE/);
+  assert.match(result.stderr, /clearing npx cache and retrying once/);
+  assert.throws(() => statSync(join(root, "npm-cache", "_npx")));
+});
+
+for (const manager of ["pnpm@12.16.0", "yarn@1.22.22"]) {
+  test(`does not replay a failing ${manager} repository install`, (t) => {
+    const { root, shims } = pnpmCheckout(t);
+    const name = manager.split("@")[0];
+    writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: manager }));
+    writeFileSync(
+      join(root, "npx"),
+      '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(root, name),
+      "#!/bin/sh\necho install >> calls\necho lifecycle-failed >&2\nexit 7\n",
+      { mode: 0o755 },
+    );
+
+    const result = spawnSync("python3", [script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        HOME: root,
+        npm_config_cache: join(root, "npm-cache"),
+        PATH: `${root}:${process.env.PATH}`,
+        DOLLY_SHIM_DIR: shims,
+      },
+      encoding: "utf8",
+    });
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /exited 7: lifecycle-failed/);
+    assert.doesNotMatch(result.stderr, /retrying/);
+    assert.equal(readFileSync(join(root, "calls"), "utf8"), "install\n");
+  });
+}
+
+test("reports both bootstrap failures and npm's tarball error", (t) => {
+  const { root, shims } = pnpmCheckout(t);
+  failingNpx(root, 9, "EAI_AGAIN (fake npx)");
+  writeFileSync(join(root, ".npmrc"), "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+
+  const result = spawnSync("python3", [script], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOME: root,
+      XDG_CACHE_HOME: join(root, "cache"),
+      npm_config_cache: join(root, "npm-cache"),
+      PATH: `${root}:${process.env.PATH}`,
+      SETUP_ROOT: root,
+      DOLLY_SHIM_DIR: shims,
+    },
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /pnpm bootstrap exited 1: EAI_AGAIN/);
+  assert.match(result.stderr, /pnpm bootstrap retry exited 1: EAI_AGAIN/);
+  assert.match(result.stderr, /pnpm tarball exited 1:/);
+  assert.match(result.stderr, /ECONNREFUSED/);
+  assert.match(result.stderr, /127\.0\.0\.1:1\/pnpm\/-\/pnpm-12\.16\.0\.tgz/);
 });
