@@ -5,12 +5,13 @@ import type { SavedSession } from "../src/lib/api";
 // The needs-attention dot (src/attention.ts) on workspace, worker and orchestrator rows, against
 // fixture sessions: the server decides attention; the sidebar rolls it up and clears it on open.
 
-const Update = Schema.Struct({ seen: Schema.optional(Schema.Literal(true)) });
+const Update = Schema.Struct({ seen: Schema.optional(Schema.Number) });
 
 const now = Date.now();
 const shots = process.env.SCREENSHOT_DIR;
 const base = { model: "gpt-6-sol", repository: "octocat/project", archived: false };
 const seenRequests: string[] = [];
+const seenAt = new Map<string, number>();
 
 const fixtures = (): SavedSession[] => [
   {
@@ -78,6 +79,7 @@ let sessions = fixtures();
 test.beforeEach(async ({ page }) => {
   sessions = fixtures();
   seenRequests.length = 0;
+  seenAt.clear();
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.route("**/api/**", async (route) => {
@@ -91,8 +93,9 @@ test.beforeEach(async ({ page }) => {
       const { seen } = Schema.decodeUnknownSync(Update)(request.postDataJSON());
 
       // As the server does: seen clears that session's attention only, not its workers'.
-      if (seen) {
+      if (seen !== undefined) {
         seenRequests.push(id);
+        seenAt.set(id, seen);
         sessions = sessions.map((item) => {
           if (item.id !== id) return item;
           const { attention: _seen, ...rest } = item;
@@ -170,6 +173,8 @@ test("shows the needs-attention dot on workspace, worker and orchestrator rows, 
   await expect(rate.getByLabel(/^Needs you/)).toHaveCount(0);
   await expect(api.getByLabel("Agent working", { exact: true })).toHaveCount(1);
   expect(seenRequests).toEqual(["rate"]);
+  // It acknowledges the attention it showed, so a newer one the list hadn't fetched would stay.
+  expect(seenAt.get("rate")).toBe(now - 20_000);
 
   // Opening an orchestrator sees only its own: its failed worker still needs the owner.
   await billing.click();

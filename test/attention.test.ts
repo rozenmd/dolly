@@ -146,11 +146,12 @@ async function prompt(id: string, content: string) {
 const settled = (id: string, check: (session: SavedSession | undefined) => boolean) =>
   expect.poll(async () => check(await listed(id)), { timeout: 8000 }).toBe(true);
 
-function open(id: string) {
+/** The owner opening a session that showed attention from `at`, as the web app reports it. */
+function open(id: string, at: number) {
   return SELF.fetch(`https://worker/api/sessions/${id}`, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ seen: true }),
+    body: JSON.stringify({ seen: at }),
   });
 }
 
@@ -180,16 +181,25 @@ it("lights a question only for the run that asked, until the owner opens or prom
   expect((await listed(id))?.status?.waitingOn).toBe("owner");
 
   // Opening the session sees it, for every tab: the server keeps it seen after eviction.
-  const seen = await open(id);
+  const first = (await listed(id))?.attention?.at ?? 0;
+  const seen = await open(id, first);
   expect(seen.status).toBe(200);
-  expect(await seen.json()).toEqual({ seen: true });
+  expect(await seen.json()).toEqual({ seen: first });
   expect((await listed(id))?.attention).toBeUndefined();
   await abortAllDurableObjects();
   expect((await listed(id))?.attention).toBeUndefined();
 
   // Asking again lights it again; the owner's next prompt (a run that doesn't ask) clears it.
   await prompt(id, "Pick a database");
-  await settled(id, (session) => session?.attention?.reason === "question");
+  await settled(
+    id,
+    (session) => session?.attention?.reason === "question" && session.attention.at > first,
+  );
+
+  // A browser still showing the first question acknowledges only that one, not the newer one.
+  await open(id, first);
+  expect((await listed(id))?.attention?.reason).toBe("question");
+
   await prompt(id, "SQLite");
   await settled(
     id,

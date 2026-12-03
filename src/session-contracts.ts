@@ -133,8 +133,11 @@ export const SessionUpdate = Schema.Struct({
   archived: Schema.optional(Schema.Boolean),
   kept: Schema.optional(Schema.Boolean),
   pinned: Schema.optional(Schema.Boolean),
-  /** The owner opened the session: what needed their attention so far is seen (attention.ts). */
-  seen: Schema.optional(Schema.Literal(true)),
+  /**
+   * The owner opened the session while it showed attention from this time (`attention.at`):
+   * reasons up to then are seen (attention.ts); newer ones stay.
+   */
+  seen: Schema.optional(Schema.Number),
 }).check(
   Schema.makeFilter((update) =>
     Object.values(update).some((value) => value !== undefined)
@@ -161,5 +164,5 @@ export const SessionUpdateResult = Schema.Struct({
   kept: Schema.optional(Schema.Boolean),
   pinned: Schema.optional(Schema.Boolean),
   pinnedAt: Schema.optional(Schema.Number),
-  seen: Schema.optional(Schema.Boolean),
+  seen: Schema.optional(Schema.Number),
 });

@@ -350,6 +350,9 @@ type CachedPullSummary = {
 /** What the pull summary cache needs to name and re-read a pull request. */
 type PullRef = Pick<SessionPull, "repository" | "number">;
 
+/** How old a pull request's last successful read may be for the sidebar to call it ready. */
+const READY_FRESH_MS = 5 * 60_000;
+
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
 
@@ -4756,7 +4759,15 @@ export class Agent extends DurableObject<Env> {
     if (!pulls.length || this.pullSummaryRefresh) return;
     const queue = pulls.values();
 
+    // Ready waits for the automatic review of the head while it is enabled (attention.ts).
+    const reviewer = this.automations
+      .forEvent("pull_request")
+      .then((automation) => automation !== undefined)
+      .catch(() => true);
+
     const sweep = async () => {
+      const automaticReview = await reviewer;
+
       for (const [key, pull] of queue) {
         const summary = await Effect.runPromise(
           Effect.flatMap(GitHub, (github) =>
@@ -4772,7 +4783,7 @@ export class Agent extends DurableObject<Env> {
           const now = Date.now();
           const head = summary.readiness.head;
 
-          const ready = pullReady(summary.readiness)
+          const ready = pullReady(summary.readiness, automaticReview)
             ? {
                 head,
                 since: previous?.ready?.head === head ? previous.ready.since : now,
@@ -4909,8 +4920,15 @@ export class Agent extends DurableObject<Env> {
       secrets,
       (id) => this.pendingWork(id),
       chief?.session,
-      async (pull) =>
-        (await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull)))?.ready?.since,
+      async (pull) => {
+        const cached = await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull));
+
+        // Only a recent, successful read says it is ready: a webhook marks the entry stale
+        // (checked: 0) and a failed refresh leaves it so, and a new head must not inherit it.
+        return cached?.ready && cached.checked > 0 && Date.now() - cached.checked <= READY_FRESH_MS
+          ? cached.ready.since
+          : undefined;
+      },
     );
 
     const sessions = listed.map((session) =>
@@ -4977,7 +4995,7 @@ export class Agent extends DurableObject<Env> {
    */
   async updateSession(
     id: string,
-    patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: true },
+    patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
   ) {
     const conversation = await Effect.runPromise(this.conversation(id));
 
@@ -5001,7 +5019,10 @@ export class Agent extends DurableObject<Env> {
       else if (pinned === false) delete next.pinnedAt;
 
       // Opening a session sees what needed the owner's attention so far (attention.ts).
-      if (seen) next.attentionSeenAt = Math.max(next.attentionSeenAt ?? 0, Date.now());
+      // Up to the attention the owner's browser showed, never past now: a newer reason the
+      // browser hadn't fetched yet stays (attention.ts).
+      if (seen !== undefined)
+        next.attentionSeenAt = Math.max(next.attentionSeenAt ?? 0, Math.min(seen, Date.now()));
 
       await tx.put(key, next);
 
@@ -5011,7 +5032,7 @@ export class Agent extends DurableObject<Env> {
         ...(pinned !== undefined && { pinned }),
         // The client orders Pinned by the server's clock, not its own.
         ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
-        ...(seen && { seen: true }),
+        ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
       };
     });
 

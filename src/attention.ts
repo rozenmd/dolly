@@ -46,14 +46,17 @@ export type PullReadiness = {
   trustedThreads: number;
   /** Whether every review thread was read; an unread page could hold an open one. */
   threadsComplete: boolean;
+  /** Whether this App's automatic review of the head has posted. */
+  automaticReviewOnHead: boolean;
 };
 
 /**
  * Ready to merge: open, not a draft, mergeable, at least one check passed on the head with none
- * pending, failed or otherwise unsettled, and no unresolved trusted review thread. A PR with no
- * checks at all is not ready: nothing verified it.
+ * pending, failed or otherwise unsettled, no unresolved trusted review thread and, while the
+ * automatic review is enabled, its review of the head posted. A PR with no checks at all is not
+ * ready: nothing verified it.
  */
-export function pullReady(read: PullReadiness) {
+export function pullReady(read: PullReadiness, automaticReview: boolean) {
   const live = read.checks.filter((row) => row.count > 0);
 
   return (
@@ -65,7 +68,8 @@ export function pullReady(read: PullReadiness) {
       (row) => PASSED.has(row.state.toUpperCase()) || NEUTRAL.has(row.state.toUpperCase()),
     ) &&
     read.threadsComplete &&
-    read.trustedThreads === 0
+    read.trustedThreads === 0 &&
+    (!automaticReview || read.automaticReviewOnHead)
   );
 }
 

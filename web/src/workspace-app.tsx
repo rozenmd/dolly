@@ -423,9 +423,13 @@ export function WorkspaceApp() {
         return rest;
       }),
     );
-    request(`/sessions/${encodeURIComponent(selected)}`, { seen: true }, undefined, "PUT").catch(
-      () => undefined,
-    );
+    // The time of the attention shown, not now: a newer one the list hasn't fetched yet stays.
+    request(
+      `/sessions/${encodeURIComponent(selected)}`,
+      { seen: attentionAt },
+      undefined,
+      "PUT",
+    ).catch(() => undefined);
   }, [selected, connected, feed, attentionAt]);
 
   function save(next: readonly SavedSession[]) {

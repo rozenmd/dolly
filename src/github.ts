@@ -444,6 +444,17 @@ const PullSummaryResponse = Schema.Struct({
                   }),
                 ),
               }),
+              reviews: Schema.Struct({
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    author: Schema.NullOr(
+                      Schema.Struct({ login: Schema.String, __typename: Schema.String }),
+                    ),
+                    body: Schema.String,
+                    commit: Schema.NullOr(Schema.Struct({ oid: Schema.String })),
+                  }),
+                ),
+              }),
               reviewThreads: Schema.Struct({
                 pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
                 nodes: Schema.Array(
@@ -493,6 +504,7 @@ const PULL_SUMMARY_QUERY = `query($owner: String!, $name: String!, $number: Int!
           }
         }
       }
+      reviews(last: 30) { nodes { author { login __typename } body commit { oid } } }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage }
         nodes {
@@ -3522,6 +3534,19 @@ function makeGitHub(
           !thread.isResolved && !thread.isOutdated && trusted(thread.comments.nodes[0]?.author),
       ).length,
       threadsComplete: !pull.reviewThreads.pageInfo.hasNextPage,
+      // As reviewFacts decides it (ci-wait.ts): this App's stamped review of the current head.
+      automaticReviewOnHead: pull.reviews.nodes.some((review) => {
+        const login = review.author?.login ?? "";
+
+        const author =
+          review.author?.__typename === "Bot" && !login.endsWith("[bot]") ? `${login}[bot]` : login;
+
+        return (
+          author === self &&
+          review.commit?.oid === pull.headRefOid &&
+          isAutomaticReview(review.body)
+        );
+      }),
     };
 
     return { summary, readiness };

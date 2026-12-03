@@ -134,6 +134,7 @@ it("persists session PR creation without a transcript and retains it after failu
               headRefOid: "a".repeat(40),
               mergeable: "UNKNOWN",
               commits: { nodes: [] },
+              reviews: { nodes: [] },
               reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
             },
           },
