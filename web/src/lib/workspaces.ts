@@ -122,6 +122,13 @@ export function workspaceMain<T extends Member>(sessions: readonly T[], workspac
   return workspaceTabs(sessions, workspaceId)[0];
 }
 
+/** Why the owner must act on a session (the server's attention.ts). */
+export type RowAttention = {
+  reason: "question" | "pr_ready" | "failed";
+  at: number;
+  detail?: string | undefined;
+};
+
 type Row = Member & {
   title: string;
   repository: string;
@@ -129,7 +136,21 @@ type Row = Member & {
   pinnedAt?: number;
   running?: boolean;
   pullRequest?: unknown;
+  attention?: RowAttention | undefined;
 };
+
+/**
+ * What needs the owner across `sessions`: the newest attention of one that isn't running or
+ * archived. A running session's own attention never shows (its run may settle it), but a row
+ * that rolls up several shows a worker's even while another member works.
+ */
+export function attentionOf(sessions: readonly Row[]): RowAttention | undefined {
+  return sessions
+    .flatMap((session) =>
+      !session.running && !session.archived && session.attention ? [session.attention] : [],
+    )
+    .sort((a, b) => b.at - a.at)[0];
+}
 
 /** A spawned session listed under its workspace's row, `depth` spawns below the nearest tab. */
 export type WorkspaceChild<P = unknown> = {
@@ -141,6 +162,8 @@ export type WorkspaceChild<P = unknown> = {
   /** When the owner last prompted it, or else when it was spawned (lib/sidebar-order). */
   promptedAt: number;
   pullRequest?: P;
+  /** Why the owner must act on it, while it isn't running (attentionOf). */
+  attention?: RowAttention;
   /** The tab it was spawned under, when that isn't the workspace's main one. */
   tab?: { id: string; title: string };
 };
@@ -186,6 +209,7 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
         updatedAt: child.updatedAt,
         promptedAt: ownerPromptAt(child),
         ...(child.pullRequest !== undefined && { pullRequest: child.pullRequest }),
+        ...(!child.running && child.attention && { attention: child.attention }),
         ...(tab && { tab }),
       });
       walk(child.id, depth + 1, tab);
@@ -276,6 +300,8 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
         archived: live.length === 0,
         ...(pins.length > 0 && { pinnedAt: Math.min(...pins) }),
         running: members.some((session) => session.running),
+        // Rolled up like running, but it wins over working on the row (sidebar RowStatus).
+        attention: attentionOf(members),
         pullRequest: newest.find((session) => session.pullRequest)?.pullRequest,
         children: workspaceChildren(members, tabs),
         archivedChildren: archivedChildren(members, tabs),

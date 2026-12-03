@@ -91,7 +91,7 @@ import {
 } from "./repository-privacy";
 import { gitRoute, checkedPush, pushRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
-import { pullRequestChange, WebhookProfile, WebhookSetup } from "./github-webhook";
+import { pullRequestChanges, WebhookProfile, WebhookSetup } from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
 import {
   copyInboxItem,
@@ -288,6 +288,7 @@ import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
+import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import { SessionsFeed } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
@@ -336,10 +337,21 @@ function placeholderModel(stored: string | null) {
 
 type SessionPull = NonNullable<SavedSession["pullRequest"]>;
 
-type CachedPullSummary = { summary: PullRequestSummary; checked: number };
+/**
+ * A pull request's cached summary. `ready` is set while it is ready to merge (attention.ts):
+ * `since` is when a read first found it ready on `head`, so a new head starts over.
+ */
+type CachedPullSummary = {
+  summary: PullRequestSummary;
+  checked: number;
+  ready?: { head: string; since: number };
+};
 
 /** What the pull summary cache needs to name and re-read a pull request. */
 type PullRef = Pick<SessionPull, "repository" | "number">;
+
+/** How old a pull request's last successful read may be for the sidebar to call it ready. */
+const READY_FRESH_MS = 5 * 60_000;
 
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
@@ -1172,6 +1184,20 @@ export class Agent extends DurableObject<Env> {
       },
     } satisfies ToolRegistration;
 
+    // Flags a top-level session as needing the owner (attention.ts); afterRun reads it back.
+    const askOwnerTool = {
+      name: ASK_OWNER_TOOL_NAME,
+      description: askOwnerDescription,
+      parameters: toolParameters(AskOwnerInput),
+      replay: "safe",
+      execute: async (input: typeof AskOwnerInput.Type, api) => {
+        const { question } = Schema.decodeUnknownSync(AskOwnerInput)(input);
+        const result = await this.askOwner(api.conversationId, question);
+
+        return { output: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    } satisfies ToolRegistration;
+
     // Remote MCP servers from Settings > Connections; calls run here with the stored credentials.
     const mcpTool = {
       name: MCP_TOOL_NAME,
@@ -1275,6 +1301,7 @@ export class Agent extends DurableObject<Env> {
       webFetchTool,
       selfQueryTool,
       retitleTool,
+      askOwnerTool,
       mcpTool,
       automationTool,
       connectionsTool,
@@ -1395,7 +1422,7 @@ export class Agent extends DurableObject<Env> {
             // Outside the run: a title costs one cheap model call and must never delay or fail it.
             this.ctx.waitUntil(this.autoTitle(api.conversationId, isReadOnly(state)));
             // Also outside the run: a status line for listings, from state Dolly already keeps.
-            this.ctx.waitUntil(this.recordStatus(api.conversationId));
+            this.ctx.waitUntil(this.recordStatus(api.conversationId, run));
             // And the run's new entries into transcript search, from the conversation's watermark.
             this.ctx.waitUntil(
               this.transcripts
@@ -2000,6 +2027,38 @@ export class Agent extends DurableObject<Env> {
           .then(() => this.ctx.storage.put("migration:connections-tool", true)),
       );
 
+    // Sessions saved with an explicit tool list get ask_owner too; only top-level ones use it.
+    if (
+      !(yield* attempt("ask-owner.migration.read", () =>
+        this.ctx.storage.get("migration:ask-owner-tool"),
+      ))
+    )
+      yield* attempt("ask-owner.tools.update", () =>
+        this.harness
+          .commit(async (tx) => {
+            let cursor: Cursor | undefined;
+
+            do {
+              const page = await tx.scanConversations({}, 100, cursor);
+
+              for (const conversation of page.items) {
+                if (conversation.owner) continue;
+                const agent = await tx.doc(AgentDoc, conversation.id);
+
+                // Read-only sessions keep their allowlist, which has no write_file.
+                if (!Array.isArray(agent.tools) || !agent.tools.includes(writeFile.name)) continue;
+
+                for (const names of [agent.tools, agent.modelTools])
+                  if (Array.isArray(names) && !names.includes(askOwnerTool.name))
+                    names.push(askOwnerTool.name);
+              }
+
+              cursor = page.next;
+            } while (cursor);
+          }, BACKGROUND_CONTEXT)
+          .then(() => this.ctx.storage.put("migration:ask-owner-tool", true)),
+      );
+
     this.automations = new Automations({
       harness: () => this.harness,
       agent: (automation) => this.automationAgent(automation),
@@ -2066,14 +2125,57 @@ export class Agent extends DurableObject<Env> {
    * Save the session's one-line status (session-status.ts) when a run ends: its final reply's
    * first sentence. Best effort: a failure leaves the previous status.
    */
-  private async recordStatus(conversationId: ConversationId) {
+  private async recordStatus(
+    conversationId: ConversationId,
+    run?: { first: EntryId; last: EntryId },
+  ) {
     try {
       const secrets = await Effect.runPromise(this.credentials.secrets);
 
-      await recordSessionStatus(this.harness, this.ctx.storage, conversationId, secrets);
+      await recordSessionStatus(
+        this.harness,
+        this.ctx.storage,
+        conversationId,
+        secrets,
+        Date.now(),
+        run,
+      );
+      // The status may carry a new question for the owner (attention.ts), or clear one.
+      this.sessionsFeed.changed();
     } catch (error) {
       console.warn("session.status", error);
     }
+  }
+
+  /**
+   * ask_owner: only a top-level session (one the owner started, or the chief's delegation, which
+   * starts a workspace of its own) flags the owner; a spawned worker's decisions go to its parent.
+   */
+  private async askOwner(conversationId: ConversationId, question: string) {
+    const text = question.trim();
+
+    if (!text) return { ok: false, error: "question is empty: say what the owner must decide" };
+
+    const [parent, chief] = await Promise.all([
+      this.harness.commit(
+        async (tx) => (await tx.conversation(conversationId))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      ),
+      this.ctx.storage.get<ChiefRecord>(CHIEF_KEY),
+    ]);
+
+    if (parent !== undefined && parent !== chief?.conversation)
+      return {
+        ok: false,
+        error:
+          "This is a spawned session: hand the question to your parent session with send_to_session instead.",
+      };
+
+    return {
+      ok: true,
+      question: text,
+      note: "End your turn now with the question in your reply; the sidebar marks this session for the owner.",
+    };
   }
 
   /**
@@ -2922,12 +3024,14 @@ export class Agent extends DurableObject<Env> {
         // 202 and 204 both mean the signature checked out.
         const changed =
           verified.status === 202 || verified.status === 204
-            ? pullRequestChange(event, new TextDecoder().decode(body))
-            : undefined;
+            ? pullRequestChanges(event, new TextDecoder().decode(body))
+            : [];
 
         // Best effort: the sidebar still catches up when the cached summary expires.
-        if (changed)
-          yield* attempt("pull-summary.invalidate", () => this.pullChanged(changed)).pipe(
+        if (changed.length)
+          yield* attempt("pull-summary.invalidate", () =>
+            Promise.all(changed.map((pull) => this.pullChanged(pull))),
+          ).pipe(
             Effect.catchTag("OperationError", (error) =>
               Effect.logWarning({
                 event: "pull_summary_invalidate_failed",
@@ -4655,7 +4759,20 @@ export class Agent extends DurableObject<Env> {
     if (!pulls.length || this.pullSummaryRefresh) return;
     const queue = pulls.values();
 
+    // Ready waits for the automatic review of the head where one will post (attention.ts): it is
+    // enabled, and the repository is enrolled, as GitHub.verify requires before reviewing.
+    const reviewed = Promise.all([
+      this.automations.forEvent("pull_request").then((automation) => automation !== undefined),
+      Effect.runPromise(
+        Effect.flatMap(GitHub, (github) => github.enrolledRepositories).pipe(
+          Effect.provide(this.services),
+        ),
+      ).then((repos) => new Set(repos.map((repo) => repo.fullName.toLowerCase()))),
+    ]).catch(() => undefined);
+
     const sweep = async () => {
+      const review = await reviewed;
+
       for (const [key, pull] of queue) {
         const summary = await Effect.runPromise(
           Effect.flatMap(GitHub, (github) =>
@@ -4668,14 +4785,32 @@ export class Agent extends DurableObject<Env> {
 
         if (summary) {
           const previous = await this.ctx.storage.get<CachedPullSummary>(key);
+          const now = Date.now();
+          const head = summary.readiness.head;
+
+          // Unknown (a failed read) still waits for the review: never ready too early.
+          const automaticReview =
+            !review || (review[0] && review[1].has(pull.repository.toLowerCase()));
+
+          const ready = pullReady(summary.readiness, automaticReview)
+            ? {
+                head,
+                since: previous?.ready?.head === head ? previous.ready.since : now,
+              }
+            : undefined;
+
           await this.ctx.storage.put(key, {
-            summary,
-            checked: Date.now(),
+            summary: summary.summary,
+            checked: now,
+            ...(ready && { ready }),
           } satisfies CachedPullSummary);
           this.pullSummaryRetryAfter.delete(key);
 
           // Only real changes: every list request may start a refresh, so pinging on a no-op would loop.
-          if (JSON.stringify(previous?.summary) !== JSON.stringify(summary))
+          if (
+            JSON.stringify(previous?.summary) !== JSON.stringify(summary.summary) ||
+            previous?.ready?.since !== ready?.since
+          )
             this.sessionsFeed.changed();
         } else this.pullSummaryRetryAfter.set(key, Date.now() + 300_000);
       }
@@ -4794,6 +4929,15 @@ export class Agent extends DurableObject<Env> {
       secrets,
       (id) => this.pendingWork(id),
       chief?.session,
+      async (pull) => {
+        const cached = await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull));
+
+        // Only a recent, successful read says it is ready: a webhook marks the entry stale
+        // (checked: 0) and a failed refresh leaves it so, and a new head must not inherit it.
+        return cached?.ready && cached.checked > 0 && Date.now() - cached.checked <= READY_FRESH_MS
+          ? cached.ready.since
+          : undefined;
+      },
     );
 
     const sessions = listed.map((session) =>
@@ -4858,12 +5002,15 @@ export class Agent extends DurableObject<Env> {
    * whether its workspace is pinned. Pinning again keeps the original pin time, so a pinned
    * workspace holds its place in the Pinned list.
    */
-  async updateSession(id: string, patch: { archived?: boolean; kept?: boolean; pinned?: boolean }) {
+  async updateSession(
+    id: string,
+    patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
+  ) {
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return undefined;
     const key = `session-meta:${conversation.value.id}`;
-    const { pinned, ...choices } = patch;
+    const { pinned, seen, ...choices } = patch;
 
     if (patch.archived) {
       const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
@@ -4880,6 +5027,12 @@ export class Agent extends DurableObject<Env> {
       if (pinned) next.pinnedAt ??= Date.now();
       else if (pinned === false) delete next.pinnedAt;
 
+      // Opening a session sees what needed the owner's attention so far (attention.ts).
+      // Up to the attention the owner's browser showed, never past now: a newer reason the
+      // browser hadn't fetched yet stays (attention.ts).
+      if (seen !== undefined)
+        next.attentionSeenAt = Math.max(next.attentionSeenAt ?? 0, Math.min(seen, Date.now()));
+
       await tx.put(key, next);
 
       return {
@@ -4888,6 +5041,7 @@ export class Agent extends DurableObject<Env> {
         ...(pinned !== undefined && { pinned }),
         // The client orders Pinned by the server's clock, not its own.
         ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
+        ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
       };
     });
 

@@ -53,6 +53,7 @@ import {
   type Visibility,
 } from "./repository-privacy";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
+import type { PullReadiness } from "./attention";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 
@@ -158,17 +159,6 @@ const TREE_ENTRIES_PER_PAGE = 200;
 
 const CommitResponse = Schema.Struct({ commit: Schema.Struct({ sha: Sha }) });
 const PullResponse = Schema.Struct({ number: Schema.Number, html_url: Schema.String });
-
-const PullStateResponse = Schema.Struct({
-  state: Schema.String,
-  draft: Schema.optional(Schema.Boolean),
-  merged: Schema.optional(Schema.Boolean),
-  merged_at: Schema.optional(Schema.NullOr(Schema.String)),
-  title: Schema.optional(Schema.String),
-  additions: Schema.optional(Schema.Number),
-  deletions: Schema.optional(Schema.Number),
-  changed_files: Schema.optional(Schema.Number),
-});
 
 const FILES_PER_PAGE = 30;
 
@@ -416,6 +406,111 @@ const CHECK_COUNTS_QUERY = `query($owner: String!, $name: String!, $number: Int!
               }
             }
           }
+        }
+      }
+    }
+  }
+}`;
+
+/** A pull request's state, size, mergeability, head checks and review threads in one read. */
+const PullSummaryResponse = Schema.Struct({
+  data: Schema.NullOr(
+    Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({
+          pullRequest: Schema.NullOr(
+            Schema.Struct({
+              state: Schema.String,
+              isDraft: Schema.Boolean,
+              title: Schema.String,
+              additions: Schema.Number,
+              deletions: Schema.Number,
+              changedFiles: Schema.Number,
+              headRefOid: Schema.String,
+              mergeable: Schema.optional(Schema.String),
+              commits: Schema.Struct({
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    commit: Schema.Struct({
+                      statusCheckRollup: Schema.NullOr(
+                        Schema.Struct({
+                          contexts: Schema.Struct({
+                            checkRunCountsByState: StateCounts,
+                            statusContextCountsByState: StateCounts,
+                          }),
+                        }),
+                      ),
+                    }),
+                  }),
+                ),
+              }),
+              reviews: Schema.Struct({
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    author: Schema.NullOr(
+                      Schema.Struct({ login: Schema.String, __typename: Schema.String }),
+                    ),
+                    body: Schema.String,
+                    commit: Schema.NullOr(Schema.Struct({ oid: Schema.String })),
+                  }),
+                ),
+              }),
+              reviewThreads: Schema.Struct({
+                pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    isResolved: Schema.Boolean,
+                    isOutdated: Schema.Boolean,
+                    comments: Schema.Struct({
+                      nodes: Schema.Array(
+                        Schema.Struct({
+                          author: Schema.NullOr(
+                            Schema.Struct({ login: Schema.String, __typename: Schema.String }),
+                          ),
+                        }),
+                      ),
+                    }),
+                  }),
+                ),
+              }),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+});
+
+const PULL_SUMMARY_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state
+      isDraft
+      title
+      additions
+      deletions
+      changedFiles
+      headRefOid
+      mergeable
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 1) {
+                checkRunCountsByState { state count }
+                statusContextCountsByState { state count }
+              }
+            }
+          }
+        }
+      }
+      reviews(last: 30) { nodes { author { login __typename } body commit { oid } } }
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          isResolved
+          isOutdated
+          comments(first: 1) { nodes { author { login __typename } } }
         }
       }
     }
@@ -3371,36 +3466,90 @@ function makeGitHub(
     return { token, defaultBranch: info.default_branch };
   });
 
-  /** One read of a pull request: its state plus what the session summary shows. */
+  /**
+   * One read of a pull request: its state plus what the session summary shows, and whether it is
+   * ready to merge on its head (attention.ts): mergeability, the head's check counts and the
+   * unresolved review threads a trusted author started (this App, another App, an allowed sender).
+   */
   const pullRequestSummary = Effect.fn("GitHub.pullRequestSummary")(function* (
     repository: string,
     number: number,
   ) {
     const connected = yield* read();
     const token = yield* tokenFor(connected, repository, "read");
+    const { senders } = yield* webhookAccess;
+    const [owner = "", name = ""] = repository.split("/");
+    const self = `${connected.app.slug}[bot]`;
+    const allowed = new Set(senders.map((login) => login.toLowerCase()));
 
-    const pull = yield* api(`/repos/${repository}/pulls/${number}`, token).pipe(
-      Effect.flatMap(decode(PullStateResponse)),
-    );
+    const response = yield* api("/graphql", token, {
+      query: PULL_SUMMARY_QUERY,
+      variables: { owner, name, number },
+    }).pipe(Effect.flatMap(decode(PullSummaryResponse)));
+
+    const pull = response.data?.repository?.pullRequest;
+
+    if (!pull)
+      return yield* new OperationError({
+        operation: "github.graphql",
+        message: `GitHub returned no pull request ${repository}#${number}`,
+        details: null,
+      });
+
+    const open = pull.state === "OPEN";
 
     const state: PullRequestState =
-      pull.merged || pull.merged_at
-        ? "merged"
-        : pull.state === "closed"
-          ? "closed"
-          : pull.draft
-            ? "draft"
-            : "open";
+      pull.state === "MERGED" ? "merged" : !open ? "closed" : pull.isDraft ? "draft" : "open";
 
     const summary: PullRequestSummary = {
       state,
       title: pull.title,
       additions: pull.additions,
       deletions: pull.deletions,
-      changedFiles: pull.changed_files,
+      changedFiles: pull.changedFiles,
     };
 
-    return summary;
+    // As pullReview decides trust: GraphQL names an App by its slug alone.
+    const trusted = (actor: { login: string; __typename: string } | null | undefined) => {
+      if (!actor) return false;
+      const bot = actor.__typename === "Bot";
+      const login = bot && !actor.login.endsWith("[bot]") ? `${actor.login}[bot]` : actor.login;
+
+      return login === self || bot || allowed.has(login.toLowerCase());
+    };
+
+    const contexts = pull.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+
+    const readiness: PullReadiness & { head: string } = {
+      head: pull.headRefOid,
+      open,
+      draft: pull.isDraft,
+      mergeable: pull.mergeable,
+      checks: [
+        ...(contexts?.checkRunCountsByState ?? []),
+        ...(contexts?.statusContextCountsByState ?? []),
+      ],
+      trustedThreads: pull.reviewThreads.nodes.filter(
+        (thread) =>
+          !thread.isResolved && !thread.isOutdated && trusted(thread.comments.nodes[0]?.author),
+      ).length,
+      threadsComplete: !pull.reviewThreads.pageInfo.hasNextPage,
+      // As reviewFacts decides it (ci-wait.ts): this App's stamped review of the current head.
+      automaticReviewOnHead: pull.reviews.nodes.some((review) => {
+        const login = review.author?.login ?? "";
+
+        const author =
+          review.author?.__typename === "Bot" && !login.endsWith("[bot]") ? `${login}[bot]` : login;
+
+        return (
+          author === self &&
+          review.commit?.oid === pull.headRefOid &&
+          isAutomaticReview(review.body)
+        );
+      }),
+    };
+
+    return { summary, readiness };
   });
 
   /**

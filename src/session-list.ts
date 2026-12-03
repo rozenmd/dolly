@@ -1,12 +1,14 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Schema from "effect/Schema";
-import type {
-  ConversationId,
-  Cursor,
-  EntryId,
-  EntryRecord,
-  Harness,
+import {
+  LiveDoc,
+  type ConversationId,
+  type Cursor,
+  type EntryId,
+  type EntryRecord,
+  type Harness,
 } from "@earendil-works/pi-durable";
+import { sessionAttention } from "./attention";
 import { ConversationWorkspace, isReadOnly } from "./workspace";
 import { redact } from "./diagnostics";
 import type { SavedSession } from "./session-contracts";
@@ -219,6 +221,53 @@ async function summarizeTranscript(
   return summary;
 }
 
+/** Run failures that are the owner's to see: not a stop, a reset or a continue with nothing to do. */
+const OWNER_FAILURES = new Set([
+  "model_error",
+  "no_model",
+  "faulted",
+  "orphaned",
+  "interrupted",
+  "restart_limit",
+  "turn_limit",
+]);
+
+/** Where the cut-off detail of a failed run's attention ends. */
+const FAILURE_CHARS = 200;
+
+/** When a listing first saw a session's run failure (Pi's runFailure has no time of its own). */
+const runFailureKey = (conversationId: ConversationId) => `session-run-failure:${conversationId}`;
+
+type SeenFailure = { task: string; at: number };
+
+/**
+ * Why the session's newest run ended without an answer, from Pi's `pi.live.runFailure`, which a
+ * later run's start removes. Only failures the owner should see count (OWNER_FAILURES).
+ */
+async function runFailure(
+  harness: Harness,
+  storage: DurableObjectStorage,
+  conversationId: ConversationId,
+  secrets: readonly string[],
+) {
+  const failure = (await harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT))?.runFailure;
+
+  if (!failure || !OWNER_FAILURES.has(failure.reason)) return undefined;
+  const key = runFailureKey(conversationId);
+  const saved = await storage.get<SeenFailure>(key);
+  const task = String(failure.taskId);
+  let at = saved?.task === task ? saved.at : undefined;
+
+  if (at === undefined) {
+    at = Date.now();
+    await storage.put(key, { task, at } satisfies SeenFailure);
+  }
+
+  const error = redact(`${failure.reason}${failure.detail ? `: ${failure.detail}` : ""}`, secrets);
+
+  return { at, error: error.slice(0, FAILURE_CHARS) };
+}
+
 /** Discover history, not just sessions created after this feature was deployed. */
 export async function listSessions(
   harness: Harness,
@@ -228,6 +277,8 @@ export async function listSessions(
   pending: (conversationId: ConversationId) => Promise<PendingWork>,
   /** The chief of staff's session id: the sessions it spawns start workspaces of their own. */
   chief?: string,
+  /** When a pull request was first seen ready to merge on its current head (attention.ts). */
+  pullReadySince?: (pull: PullRequestRef) => Promise<number | undefined>,
 ): Promise<SavedSession[]> {
   const aliases = new Map<ConversationId, string>();
   let start: string | undefined;
@@ -322,7 +373,26 @@ export async function listSessions(
           ]);
 
           // Read now, not when the run ended: waits and schedules end without an answered run too.
-          const waits = status && waitingOn(await pending(record.id));
+          const waits = (status || createdPull) && waitingOn(await pending(record.id));
+
+          // Needs attention (attention.ts): never while running, nor for what the owner has seen.
+          const attention = live
+            ? undefined
+            : sessionAttention({
+                running: false,
+                failed: await runFailure(harness, storage, record.id, secrets),
+                question: status?.ask
+                  ? { at: status.at, text: redact(status.ask, secrets) }
+                  : undefined,
+                // Only a PR it opened, once it no longer waits on CI or another session: a
+                // pr_checks wait settles only after the automatic review has posted.
+                pullReadySince:
+                  createdPull && (waits === "owner" || waits === "schedule")
+                    ? await pullReadySince?.(createdPull)
+                    : undefined,
+                // Opening the session, or the owner prompting it (promptedAt), sees it.
+                seenAt: Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0),
+              });
 
           const run = automation?.run;
 
@@ -377,6 +447,7 @@ export async function listSessions(
                 status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
               }),
             pullRequest: createdPull ?? transcript?.pullRequest,
+            ...(attention && { attention }),
           } satisfies SavedSession;
         }),
       );

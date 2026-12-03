@@ -18,7 +18,7 @@ import { useChiefSectionOpen } from "../lib/chief-section";
 import { IconButton, Input, RepoBadge } from "./ui";
 import { TitleEditor, useTitleEdit } from "./title-editor";
 import type { SavedSession } from "../lib/api";
-import type { WorkspaceChild } from "../lib/workspaces";
+import type { RowAttention, WorkspaceChild } from "../lib/workspaces";
 
 export type WorkspaceRow = {
   id: string;
@@ -32,6 +32,8 @@ export type WorkspaceRow = {
   /** When the workspace was pinned to the top of the sidebar; absent if it isn't. */
   pinnedAt?: number;
   pullRequest?: SavedSession["pullRequest"];
+  /** Why the owner must act on a session in it, rolled up (lib/workspaces attentionOf). */
+  attention?: RowAttention | undefined;
   /** The automation whose run started this workspace. */
   automationRun?: string;
   /** The name of the chief of staff, when it spawned the session that started this workspace. */
@@ -58,13 +60,38 @@ const PULL_LABELS = {
   closed: "Pull request closed",
 } as const;
 
+const ATTENTION_LABELS = {
+  question: "Needs you: question",
+  pr_ready: "Needs you: pull request ready to merge",
+  failed: "Needs you: run failed",
+} as const;
+
+/** The needs-attention dot: what the owner must act on, with the question or error as its tooltip. */
+function AttentionDot({ attention }: { attention: RowAttention }) {
+  const label = ATTENTION_LABELS[attention.reason];
+
+  return (
+    <span
+      className="status-dot attention"
+      data-reason={attention.reason}
+      role="img"
+      aria-label={label}
+      title={attention.detail ? `${label}. ${attention.detail}` : label}
+    />
+  );
+}
+
 /**
- * One status glyph per row: activity wins, then pull request state, then plain branch. An
+ * One status glyph per row: needing the owner wins, then activity, then pull request state, then
+ * plain branch. Attention is rolled up from the row's sessions that aren't running, so a worker's
+ * ready pull request shows on its workspace or orchestrator even while another session works. An
  * orchestrator is only working or idle: the pull requests it handles (its workers', or ones it
  * read or linked) show on its workers' rows, not its own. Like any workspace row, it is working
  * while any session in it is, so an orchestrator waiting on a running worker reads as working.
  */
 function RowStatus({ row }: { row: WorkspaceRow }) {
+  if (row.attention) return <AttentionDot attention={row.attention} />;
+
   if (row.running) return <span className="status-dot working pulse" aria-label="Agent working" />;
 
   if (row.orchestrator) return <span className="status-dot" aria-label="Idle" />;
@@ -153,7 +180,7 @@ function ChildRow({
         aria-current={active ? "page" : undefined}
         onClick={() => onOpen(child.id)}
       >
-        {child.running || child.pullRequest ? (
+        {child.attention || child.running || child.pullRequest ? (
           <RowStatus row={{ ...child, repository: "" }} />
         ) : (
           <span className="status-dot" aria-label="Idle" />

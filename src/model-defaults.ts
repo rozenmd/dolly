@@ -231,6 +231,11 @@ export type SessionMetadata = {
   promptedAt?: number;
   /** The model spawn_task gives new children when it names none; absent inherits this session's. */
   workerModel?: string;
+  /**
+   * When the owner last opened this session: needs-attention reasons (attention.ts) from before
+   * then, or before `promptedAt`, are seen and no longer shown.
+   */
+  attentionSeenAt?: number;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */

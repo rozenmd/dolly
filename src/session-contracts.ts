@@ -81,6 +81,20 @@ export const SavedSession = Schema.Struct({
     }),
   ),
   /**
+   * Why the owner must act on this session (attention.ts), when they haven't seen it yet: its
+   * latest answered run asked them a question (`question`, top-level sessions only), a pull
+   * request it opened is verified ready to merge (`pr_ready`), or its latest run failed on a
+   * model or harness error (`failed`). `at` is when that happened; `detail` the question or
+   * error, redacted. Absent while the session runs, and once the owner opens or prompts it.
+   */
+  attention: Schema.optional(
+    Schema.Struct({
+      reason: Schema.Literals(["question", "pr_ready", "failed"]),
+      at: Schema.Number,
+      detail: Schema.optional(Schema.String),
+    }),
+  ),
+  /**
    * The latest pull request this session opened. GitHub's state, title and diff
    * size are added when known; the session summary card shows them.
    */
@@ -119,11 +133,16 @@ export const SessionUpdate = Schema.Struct({
   archived: Schema.optional(Schema.Boolean),
   kept: Schema.optional(Schema.Boolean),
   pinned: Schema.optional(Schema.Boolean),
+  /**
+   * The owner opened the session while it showed attention from this time (`attention.at`):
+   * reasons up to then are seen (attention.ts); newer ones stay.
+   */
+  seen: Schema.optional(Schema.Number),
 }).check(
   Schema.makeFilter((update) =>
     Object.values(update).some((value) => value !== undefined)
       ? undefined
-      : "Expected archived, kept or pinned",
+      : "Expected archived, kept, pinned or seen",
   ),
 );
 
@@ -145,4 +164,5 @@ export const SessionUpdateResult = Schema.Struct({
   kept: Schema.optional(Schema.Boolean),
   pinned: Schema.optional(Schema.Boolean),
   pinnedAt: Schema.optional(Schema.Number),
+  seen: Schema.optional(Schema.Number),
 });
