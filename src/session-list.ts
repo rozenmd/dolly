@@ -330,11 +330,11 @@ export async function listSessions(
           const parentId = parent && (aliases.get(parent) ?? String(parent));
           const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
 
-          // Workers are listed by creation until the owner prompts one, so only roots (the
-          // chief's included) keep the order they had.
+          // Workers are listed by creation until the owner prompts one, so only the sessions a
+          // workspace ordered by (roots, the chief's, and workers kept as tabs) keep their order.
           const promptedAt =
             metadata?.promptedAt ??
-            (backfill && (!parentId || parentId === chief) && updatedAt
+            (backfill && (!parentId || parentId === chief || metadata?.kept) && updatedAt
               ? await backfillPromptedAt(storage, record.id, updatedAt)
               : undefined);
 

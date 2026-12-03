@@ -108,10 +108,11 @@ async function root() {
   return id;
 }
 
-async function prompt(id: string, content: string) {
-  expect((await post(`${id}/messages`, { content, requestId: crypto.randomUUID() })).status).toBe(
-    202,
-  );
+async function prompt(id: string, content: string, requestId: string = crypto.randomUUID()) {
+  const response = await post(`${id}/messages`, { content, requestId });
+  expect(response.status).toBe(202);
+
+  return response.json<{ promptedAt?: number }>();
 }
 
 async function listed(id: string) {
@@ -244,21 +245,26 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   // The owner's next message does, and so does the owner's message to a worker.
   shiftClock(40);
   const again = Date.now();
-  await prompt(parent, "Ship it");
+  const shipIt = crypto.randomUUID();
+  expect((await prompt(parent, "Ship it", shipIt)).promptedAt).toBe(again);
   expect((await settledAfter(parent, scheduled.updatedAt)).promptedAt).toBe(again);
+
+  // A retry of the same request (a lost response) is not a new prompt: it reports the same time.
+  shiftClock(42);
+  expect((await prompt(parent, "Ship it", shipIt)).promptedAt).toBe(again);
+  expect((await listed(parent)).promptedAt).toBe(again);
 
   shiftClock(45);
   const followUp = Date.now();
 
-  expect(
-    (
-      await post(`${parent}/children/${child}/messages`, {
-        content: "One more thing",
-        requestId: crypto.randomUUID(),
-      })
-    ).status,
-  ).toBe(202);
+  const oneMore = { content: "One more thing", requestId: crypto.randomUUID() };
+  expect((await post(`${parent}/children/${child}/messages`, oneMore)).status).toBe(202);
 
   await expect.poll(async () => (await listed(child)).promptedAt).toBe(followUp);
   expect((await listed(parent)).promptedAt).toBe(again);
+
+  // Retrying that message is delivered once, and doesn't move the worker either.
+  shiftClock(50);
+  expect((await post(`${parent}/children/${child}/messages`, oneMore)).status).toBe(202);
+  expect((await listed(child)).promptedAt).toBe(followUp);
 }, 30_000);

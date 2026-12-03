@@ -23,6 +23,14 @@ export const ownerPromptAt = (row: Ordered) => row.promptedAt ?? row.createdAt ?
 export const byOwnerPrompt = (a: Ordered, b: Ordered) =>
   ownerPromptAt(b) - ownerPromptAt(a) || a.id.localeCompare(b.id);
 
+/**
+ * The session to open when none is chosen: the one the owner prompted last. Ones never prompted
+ * (an automation run, say) are only a fallback, however recently they were created.
+ */
+export const lastPrompted = <T extends Ordered>(rows: readonly T[]) =>
+  rows.filter((row) => row.promptedAt !== undefined).sort(byOwnerPrompt)[0] ??
+  [...rows].sort(byOwnerPrompt)[0];
+
 /** In the order they were pinned, so a pinned workspace holds its place. */
 export const byPinTime = (a: Ordered, b: Ordered) =>
   (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0) || a.id.localeCompare(b.id);

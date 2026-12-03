@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { SessionIndex } from "../src/coordination";
+import { Anchor, SessionIndex } from "../src/coordination";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import type { SavedSession } from "../src/session-contracts";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -32,6 +32,8 @@ async function seed() {
     );
 
     await state.storage.put("session:legacy-id", conversation.id);
+    // Sessions from before metadata was recorded at creation have none.
+    await state.storage.delete(`session-meta:${conversation.id}`);
     await harness.commit(async (tx) => {
       const workspace = await tx.doc(ConversationWorkspace, conversation.id);
       workspace.config = workspaceConfig(
@@ -85,9 +87,45 @@ it("discovers legacy sessions without browser storage and retains their public I
 
 it("freezes the owner prompt time of sessions from before it was recorded, once", async () => {
   await seed();
-  expect((await list())[0]?.promptedAt).toBe(259);
+
+  // A worker the owner kept as a tab counts toward its workspace's order, so it is frozen too.
+  const kept = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const harness = agent["harness"];
+    const parent = (await state.storage.get<ConversationId>("session:legacy-id"))!;
+
+    // Owned through an anchor task, as spawn_task creates its workers.
+    const worker = await harness.commit(async (tx) => {
+      const anchor = await tx.createTask(Anchor, null, {
+        ownership: { kind: "conversation" },
+        conversationId: parent,
+        background: true,
+      });
+
+      const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
+      await tx.appendEntry(child.id, {
+        kind: "pi.input",
+        model: [{ role: "user", content: "Kept tab", timestamp: 400 }],
+      });
+
+      return child.id;
+    }, BACKGROUND_CONTEXT);
+
+    await state.storage.put(`session-meta:${worker}`, { kept: true });
+
+    return String(worker);
+  });
+
+  const first = await list();
+  expect(first.find((session) => session.id === "legacy-id")?.promptedAt).toBe(259);
+  expect(first.find((session) => session.id === kept)).toMatchObject({
+    parentId: "legacy-id",
+    kept: true,
+    promptedAt: 400,
+  });
 
   // A later message that isn't the owner's (a schedule, a CI wake, a worker's report) leaves it.
+  const before = Date.now();
+
   const later = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const harness = agent["harness"];
     const id = (await state.storage.get<ConversationId>("session:legacy-id"))!;
@@ -99,20 +137,27 @@ it("freezes the owner prompt time of sessions from before it was recorded, once"
       });
     }, BACKGROUND_CONTEXT);
 
-    // A session created after the backfill gets none until the owner prompts it.
+    // A session created after the backfill, as Slack or GitHub intake creates one, gets no
+    // prompt time until the owner prompts it, but its creation is recorded.
     const fresh = await harness.createConversation(
       { ownership: { kind: "ownerless" } },
       BACKGROUND_CONTEXT,
     );
 
-    await harness.commit(async (tx) => {
-      await tx.appendEntry(fresh.id, {
+    return fresh.id;
+  });
+
+  const created = (await list()).find((session) => session.id === String(later))?.createdAt ?? 0;
+  expect(created).toBeGreaterThanOrEqual(before);
+
+  // A teammate's later reply moves its activity, not its creation, which orders it.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      await tx.appendEntry(later, {
         kind: "pi.input",
-        model: [{ role: "user", content: "Spawned work", timestamp: 1000 }],
+        model: [{ role: "user", content: "Teammate reply", timestamp: created + 60_000 }],
       });
     }, BACKGROUND_CONTEXT);
-
-    return String(fresh.id);
   });
 
   const sessions = await list();
@@ -121,8 +166,8 @@ it("freezes the owner prompt time of sessions from before it was recorded, once"
     promptedAt: 259,
   });
 
-  const fresh = sessions.find((session) => session.id === later);
-  expect(fresh?.updatedAt).toBe(1000);
+  const fresh = sessions.find((session) => session.id === String(later));
+  expect(fresh).toMatchObject({ createdAt: created, updatedAt: created + 60_000 });
   expect(fresh?.promptedAt).toBeUndefined();
 });
 
@@ -167,6 +212,9 @@ it("reuses saved transcript summaries for 35 active and 85 archived sessions aft
         });
       }
     }, BACKGROUND_CONTEXT);
+
+    // Like sessions from before metadata was recorded at creation, only archive choices.
+    for (const id of ids.slice(0, 35)) await state.storage.delete(`session-meta:${id}`);
 
     for (const id of ids.slice(35))
       await state.storage.put(`session-meta:${id}`, { archived: true });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { readSessions } from "./api";
 import { sessionList } from "./session-list";
+import { lastPrompted } from "./sidebar-order";
 
 describe("session list", () => {
   const now = 30 * 24 * 60 * 60 * 1000;
@@ -65,6 +66,18 @@ describe("session list", () => {
       "woken",
     ]);
     expect(lists.pinned.map((row) => row.id)).toEqual(["pinned-early", "pinned-late"]);
+  });
+
+  it("opens the session the owner prompted last, not a newer unprompted automation run", () => {
+    const rows = [
+      { id: "prompted", updatedAt: 10, promptedAt: 10 },
+      { id: "automation", updatedAt: 20, createdAt: 20 },
+    ];
+
+    expect(lastPrompted(rows)?.id).toBe("prompted");
+    // With nothing prompted yet, the newest is still opened.
+    expect(lastPrompted(rows.slice(1))?.id).toBe("automation");
+    expect(lastPrompted([])).toBeUndefined();
   });
 
   it("preserves archive state in browser storage and accepts existing saved sessions", () => {

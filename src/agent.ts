@@ -1570,6 +1570,7 @@ export class Agent extends DurableObject<Env> {
           },
           conversationCreated: async (tx, conversation) => {
             await indexSession(tx, conversation.id);
+            await this.recordCreation(conversation.id);
             await inheritAutomationRun(tx, conversation);
             const defaults = await readDefaults(this.ctx.storage);
             const modelId = placeholderModel(defaults.model);
@@ -3871,16 +3872,39 @@ export class Agent extends DurableObject<Env> {
     ).pipe(Effect.tap(() => Effect.sync(() => this.sessionsFeed.changed())));
 
   /**
+   * Every conversation's creation time, however it started (Slack and GitHub intake included),
+   * so a session the owner never prompted is ordered by it, not by later deliveries. Paths that
+   * write their own metadata keep or replace it with the same moment.
+   */
+  private async recordCreation(conversationId: ConversationId) {
+    const key = sessionMetadataKey(conversationId);
+    const metadata = await this.ctx.storage.get<SessionMetadata>(key);
+
+    if (metadata?.createdAt === undefined)
+      await this.ctx.storage.put(key, {
+        ...metadata,
+        createdAt: Date.now(),
+      } satisfies SessionMetadata);
+  }
+
+  /**
    * Record that the owner just sent `conversationId` a message: the sidebar orders sessions by it.
    * Only owner paths call this; inputs from schedules, waits and other sessions never do.
    */
-  private ownerPrompted = (conversationId: ConversationId) =>
-    this.patchSessionMetadata(conversationId, { promptedAt: Date.now() }).pipe(
+  private ownerPrompted = (conversationId: ConversationId) => {
+    const promptedAt = Date.now();
+
+    return this.patchSessionMetadata(conversationId, { promptedAt }).pipe(
+      Effect.as(promptedAt),
       // The message is already in: a failed write only leaves the sidebar's order as it was.
       Effect.catch((error) =>
-        Effect.logWarning({ event: "owner_prompt_record_failed", error: exceptionDetails(error) }),
+        Effect.logWarning({
+          event: "owner_prompt_record_failed",
+          error: exceptionDetails(error),
+        }).pipe(Effect.as(undefined)),
       ),
     );
+  };
 
   configureSession(id: string, settings: typeof SessionSettings.Type) {
     return Effect.runPromise(
@@ -5173,8 +5197,10 @@ export class Agent extends DurableObject<Env> {
             // Every queued message stays the owner's until its run: a follow-up queued behind a
             // run never revokes that run's own messages.
             const owner = await tx.doc(OwnerInputDoc, target.id);
+            // A retry with the same requestId gets the original submission back: not a new prompt.
+            const fresh = !owner.submissions.includes(id);
 
-            if (!owner.submissions.includes(id)) owner.submissions.push(id);
+            if (fresh) owner.submissions.push(id);
             owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
 
             const inbox = await tx.doc(InboxDoc, target.id);
@@ -5192,7 +5218,7 @@ export class Agent extends DurableObject<Env> {
 
             // Placed ahead of the follow-ups, it may cut a thinking response short even with
             // follow-ups queued: the boundary that ends the turn places it first.
-            return { id, interrupts: steerQueued(inbox) };
+            return { id, fresh, interrupts: steerQueued(inbox) };
           }, BACKGROUND_CONTEXT),
         );
 
@@ -5204,12 +5230,17 @@ export class Agent extends DurableObject<Env> {
         this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
         // Only the owner's own messages move a session up the sidebar (SavedSession.promptedAt).
-        yield* this.ownerPrompted(target.id);
+        // A retry reports the time already recorded, so its receipt matches the original.
+        const promptedAt = submission.fresh
+          ? yield* this.ownerPrompted(target.id)
+          : (yield* attempt("session.metadata.read", () =>
+              this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
+            ))?.promptedAt;
 
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));
 
-        return { submissionId: submission.id };
+        return { submissionId: submission.id, ...(promptedAt !== undefined && { promptedAt }) };
       }),
     );
   }
@@ -5880,6 +5911,19 @@ export class Agent extends DurableObject<Env> {
           };
         yield* this.arm({ active: true });
 
+        const target = yield* this.conversation(childId);
+
+        // A retry with the same requestId is delivered once (Coordination.send): not a new prompt.
+        const retry =
+          Option.isSome(target) &&
+          (yield* attempt("pi.submission.read", () =>
+            this.harness.commit(
+              (tx) =>
+                tx.submissionByRequest(target.value.id, `session-message:${parsed.requestId}`),
+              BACKGROUND_CONTEXT,
+            ),
+          )) !== undefined;
+
         const sent = yield* this.coordination.send(parent.value.id, {
           id: childId,
           message: parsed.content,
@@ -5887,11 +5931,7 @@ export class Agent extends DurableObject<Env> {
         });
 
         // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
-        if (sent.ok) {
-          const child = yield* this.conversation(childId);
-
-          if (Option.isSome(child)) yield* this.ownerPrompted(child.value.id);
-        }
+        if (sent.ok && !retry && Option.isSome(target)) yield* this.ownerPrompted(target.value.id);
 
         return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
       }),

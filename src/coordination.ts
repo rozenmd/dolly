@@ -108,7 +108,7 @@ const Children = defineDoc<{ children: Record<string, Child> }>({
 type ChildrenState = { children: Record<string, Child> };
 
 // A completed background anchor retains the child ownership edge without keeping the parent busy.
-const Anchor = defineTask<null, { phase: "done" }, null>({
+export const Anchor = defineTask<null, { phase: "done" }, null>({
   name: "app.child-anchor",
   version: 1,
   initial: () => ({ phase: "done" }),
