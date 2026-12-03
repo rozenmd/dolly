@@ -360,8 +360,8 @@ export const saveOpenCodeGo = (
         ),
     );
 
-    const models = yield* refreshOpenCodeGoModels(credentials);
-
+    // The key's first usage report is written before the model list's network wait, so a key
+    // saved meanwhile in another tab can't have its meters overwritten by this one's.
     if (checked.windows.length > 0)
       yield* Effect.promise(() =>
         onUsage({
@@ -371,6 +371,8 @@ export const saveOpenCodeGo = (
           source: "live",
         }).catch(() => {}),
       );
+
+    const models = yield* refreshOpenCodeGoModels(credentials);
 
     return { connected: true, ...(models?.error && { modelsError: models.error }) };
   });
