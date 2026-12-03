@@ -16,6 +16,11 @@ export const SavedSession = Schema.Struct({
   chief: Schema.optional(Schema.Boolean),
   /** Started as an orchestrator (orchestrator.ts): the sidebar lists it under the chief of staff. */
   orchestrator: Schema.optional(Schema.Boolean),
+  /**
+   * An orchestrator's area: the first line of the owner's first message, which its briefing says
+   * defines what it owns. Unlike the title, renaming the session doesn't change it.
+   */
+  area: Schema.optional(Schema.String),
   updatedAt: Schema.Number,
   archived: Schema.optional(Schema.Boolean),
   /**
