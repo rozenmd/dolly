@@ -7,6 +7,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   RocketLaunchIcon,
+  UsersIcon,
 } from "@heroicons/react/16/solid";
 import { Picker, type PickerOption } from "./picker";
 import {
@@ -19,6 +20,14 @@ import {
   type Speed,
 } from "../../../src/model-capabilities";
 import { useGoModels } from "../lib/opencode-go-models";
+import {
+  WORKER_RESET,
+  resolveWorkers,
+  workerModelChange,
+  type Connected,
+  type WorkerChange,
+  type WorkerSettings,
+} from "../lib/worker-settings";
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
@@ -157,18 +166,67 @@ export const effortsFor = (model: string) =>
 
 type List = "model" | "effort" | "speed";
 
-type View = "root" | List;
+/** The worker lists: the same choices as the session's, for its new workers. */
+type WorkerList = `workers-${List}`;
+
+/** The root menu, the Workers view, or one list open in place. */
+type View = "root" | "workers" | List | WorkerList;
 
 type Row =
-  | { key: List; kind: "list"; label: string; value: string }
   | {
-      key: "fallback";
+      key: string;
+      kind: "list";
+      label: string;
+      value: string;
+      /** The view it opens: a list of choices, or the Workers menu. */
+      target: View;
+      popup: "listbox" | "menu";
+      separated?: boolean;
+    }
+  | {
+      key: string;
       kind: "toggle";
       label: string;
       hint: string;
       checked: boolean;
+      toggle: () => void;
     }
-  | { key: "set-default" | "reset"; kind: "action"; label: string; disabled: boolean };
+  | {
+      key: string;
+      kind: "action";
+      label: string;
+      disabled: boolean;
+      icon: "check" | "undo";
+      run: () => void;
+    };
+
+/** One list's choices, where its back row returns to, and what choosing does. */
+type ListView = {
+  options: (PickerOption & { disabled?: boolean })[];
+  selected: string;
+  /** The back row's text and the listbox's name. */
+  label: string;
+  name: string;
+  choose: (value: string) => void;
+};
+
+/** The worker settings an orchestrator's (or the chief of staff's) control also offers. */
+export type WorkersControl = {
+  settings: WorkerSettings;
+  /** The model "Inherit" resolves to now: the session's own; "" when not known yet. */
+  inherited: string;
+  /** The owner's default effort for new sessions, which workers get when none is set. */
+  defaultEffort?: string;
+  defaultAutoFallback?: boolean;
+  /** Which subscriptions are connected, to tell whether the worker model is usable now. */
+  connected?: Connected;
+  onChange: (change: WorkerChange) => void;
+};
+
+const FALLBACK_HINT = "Switch subscriptions when usage runs out";
+
+const parentOf = (view: View): View | null =>
+  view === "root" ? null : view.startsWith("workers-") ? "workers" : "root";
 
 /**
  * One control for everything about the model a session runs on. The pill reads
@@ -181,9 +239,10 @@ type Row =
  * as in the new-session composer. Speed, auto-fallback and the default actions
  * appear only when their handlers are given.
  *
- * `name` reuses it for settings other than the session's own, such as the model its workers
- * start on: the pill and menus are prefixed with it, and `inheritLabel` names the empty choice
- * (shown on the pill too) where it means "as before" rather than the owner's default.
+ * With `workers` (orchestrators and the chief of staff), the menu also has a Workers row
+ * opening the same choices for the new workers the session spawns, with Inherit and Reset to
+ * inherit; once any is saved, the pill adds a muted "· Workers: Sonnet 5.5 High" segment, a
+ * users icon on narrow screens.
  */
 export function ModelControl({
   id,
@@ -203,10 +262,7 @@ export function ModelControl({
   onAutoFallback,
   onSetDefault,
   onReset,
-  name,
-  inheritLabel,
-  resetLabel = "Reset to default",
-  effortModel,
+  workers,
 }: {
   id?: string;
   model: string;
@@ -229,16 +285,8 @@ export function ModelControl({
   onAutoFallback?: (enabled: boolean) => void;
   onSetDefault?: () => void;
   onReset?: () => void;
-  /** Whose settings these are, such as "Workers": prefixes the pill and the menu's name. */
-  name?: string;
-  /** The empty model choice's name, shown on the pill when chosen; "Default" otherwise. */
-  inheritLabel?: string;
-  resetLabel?: string;
-  /**
-   * The model whose efforts and speeds the lists offer, when not the chosen one: workers whose
-   * chosen model can't run now get another.
-   */
-  effortModel?: string;
+  /** The session's worker settings, for orchestrators and the chief of staff. */
+  workers?: WorkersControl;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [active, setActive] = useState(0);
@@ -248,23 +296,18 @@ export function ModelControl({
   const menuId = useId();
   const open = view !== null;
   const offersDefault = defaultModel !== undefined;
-  const chosen = model || defaultModel || "";
-  // What the Effort and Speed lists, and the speed shown, follow.
-  const resolved = effortModel || chosen;
-  const defaultLabel = inheritLabel ?? "Default";
-
-  const modelLabel =
-    inheritLabel && !model ? inheritLabel : chosen ? shortModelName(chosen) : "Default";
-
+  const resolved = model || defaultModel || "";
+  const modelLabel = resolved ? shortModelName(resolved) : "Default";
   const effectiveSpeed = speedOn(speed, resolved, ultrafastAvailable);
   const all = useModels();
+  const go = useGoModels();
 
   const models = offersDefault
     ? all.map((option) =>
         option.value === ""
           ? {
               ...option,
-              label: defaultLabel,
+              label: "Default",
               hint: defaultModel ? modelName(defaultModel) : undefined,
             }
           : option,
@@ -272,25 +315,49 @@ export function ModelControl({
     : all.filter((option) => option.value !== "");
 
   // Like opensession, a speed the model or plan can't use isn't offered.
-  const speedHints: Record<Speed, string | undefined> = {
-    standard: fastSupported(resolved) ? undefined : "The only speed for this model",
-    fast: "Priority, uses more of your limit",
-    ultrafast: "ChatGPT Pro only",
+  const speedsFor = (target: string): PickerOption[] => {
+    const hints: Record<Speed, string | undefined> = {
+      standard: fastSupported(target) ? undefined : "The only speed for this model",
+      fast: "Priority, uses more of your limit",
+      ultrafast: "ChatGPT Pro only",
+    };
+
+    const offered: Record<Speed, boolean> = {
+      standard: true,
+      fast: fastSupported(target),
+      ultrafast: ultrafastSupported(target) && ultrafastAvailable,
+    };
+
+    return SPEEDS.filter((value) => offered[value]).map((value) => ({
+      value,
+      label: speedName(value),
+      hint: hints[value],
+    }));
   };
 
-  const speedOffered: Record<Speed, boolean> = {
-    standard: true,
-    fast: fastSupported(resolved),
-    ultrafast: ultrafastSupported(resolved) && ultrafastAvailable,
+  // What new workers get now, as at spawn (lib/worker-settings.ts).
+  const connected = workers?.connected ?? { openai: null, anthropic: true };
+
+  const worker = workers && {
+    ...resolveWorkers(
+      workers.settings,
+      workers.inherited,
+      workers.defaultEffort ?? DEFAULT_EFFORT,
+      connected,
+      go,
+    ),
+    autoFallback: workers.settings.workerAutoFallback ?? workers.defaultAutoFallback ?? true,
   };
 
-  const speeds: PickerOption[] = SPEEDS.filter((value) => speedOffered[value]).map((value) => ({
-    value,
-    label: speedName(value),
-    hint: speedHints[value],
-  }));
+  const workerSpeed =
+    worker && speedOn(workers?.settings.workerSpeed, worker.resolved, ultrafastAvailable);
 
-  const rows: Row[] = [
+  // "Sonnet 5.5 High", or "Inherit High" when only effort, speed or auto-fallback is saved.
+  const workerSummary =
+    worker &&
+    `${worker.model ? shortModelName(worker.model) : "Inherit"} ${effortName(worker.effort)}`;
+
+  const rootRows: Row[] = [
     {
       key: "model",
       kind: "list",
@@ -298,12 +365,30 @@ export function ModelControl({
       value: model
         ? modelName(model)
         : defaultModel
-          ? `${defaultLabel} · ${modelName(defaultModel)}`
-          : defaultLabel,
+          ? `Default · ${modelName(defaultModel)}`
+          : "Default",
+      target: "model",
+      popup: "listbox",
     },
-    { key: "effort", kind: "list", label: "Effort", value: effortName(effort) },
+    {
+      key: "effort",
+      kind: "list",
+      label: "Effort",
+      value: effortName(effort),
+      target: "effort",
+      popup: "listbox",
+    },
     ...(onSpeed
-      ? [{ key: "speed", kind: "list", label: "Speed", value: speedName(effectiveSpeed) } as const]
+      ? [
+          {
+            key: "speed",
+            kind: "list",
+            label: "Speed",
+            value: speedName(effectiveSpeed),
+            target: "speed",
+            popup: "listbox",
+          } as const,
+        ]
       : []),
     ...(onAutoFallback
       ? [
@@ -311,8 +396,22 @@ export function ModelControl({
             key: "fallback",
             kind: "toggle",
             label: "Auto-fallback",
-            hint: "Switch subscriptions when usage runs out",
+            hint: FALLBACK_HINT,
             checked: autoFallback,
+            toggle: () => onAutoFallback(!autoFallback),
+          } as const,
+        ]
+      : []),
+    ...(worker
+      ? [
+          {
+            key: "workers",
+            kind: "list",
+            label: "Workers",
+            value: worker.unset ? "Inherit" : (workerSummary ?? "Inherit"),
+            target: "workers",
+            popup: "menu",
+            separated: true,
           } as const,
         ]
       : []),
@@ -323,28 +422,152 @@ export function ModelControl({
             kind: "action",
             label: "Set as default",
             disabled: isDefault,
+            icon: "check",
+            run: onSetDefault,
           } as const,
         ]
       : []),
     ...(onReset
-      ? [{ key: "reset", kind: "action", label: resetLabel, disabled: atDefault } as const]
+      ? [
+          {
+            key: "reset",
+            kind: "action",
+            label: "Reset to default",
+            disabled: atDefault,
+            icon: "undo",
+            run: onReset,
+          } as const,
+        ]
       : []),
   ];
 
-  const lists: Record<List, (PickerOption & { disabled?: boolean })[]> = {
-    model: models,
-    effort: effortsFor(resolved),
-    speed: speeds,
+  const workerRows: Row[] =
+    worker && workers && workerSpeed
+      ? [
+          {
+            key: "workers-model",
+            kind: "list",
+            label: "Model",
+            value: worker.model
+              ? modelName(worker.model)
+              : workers.inherited
+                ? `Inherit · ${modelName(workers.inherited)}`
+                : "Inherit",
+            target: "workers-model",
+            popup: "listbox",
+          },
+          {
+            key: "workers-effort",
+            kind: "list",
+            label: "Effort",
+            value: effortName(worker.effort),
+            target: "workers-effort",
+            popup: "listbox",
+          },
+          {
+            key: "workers-speed",
+            kind: "list",
+            label: "Speed",
+            value: speedName(workerSpeed),
+            target: "workers-speed",
+            popup: "listbox",
+          },
+          {
+            key: "workers-fallback",
+            kind: "toggle",
+            label: "Auto-fallback",
+            hint: FALLBACK_HINT,
+            checked: worker.autoFallback,
+            toggle: () => workers.onChange({ workerAutoFallback: !worker.autoFallback }),
+          },
+          {
+            key: "workers-reset",
+            kind: "action",
+            label: "Reset to inherit",
+            disabled: worker.unset,
+            icon: "undo",
+            run: () => workers.onChange(WORKER_RESET),
+          },
+        ]
+      : [];
+
+  const chooseSpeed = (value: string, set?: (speed: Speed) => void) => {
+    const next = SPEEDS.find((item) => item === value);
+
+    if (next) set?.(next);
   };
 
-  const choices = (list: List) => lists[list];
-  const selectedIn = (list: List) => ({ model, effort, speed: effectiveSpeed })[list];
+  function listFor(list: List | WorkerList): ListView {
+    if (list === "model")
+      return { options: models, selected: model, label: "Model", name: "Model", choose: onModel };
 
-  const options = view && view !== "root" ? choices(view) : [];
-  const selected = view && view !== "root" ? selectedIn(view) : "";
-  // In a list, index 0 is the back row and choices follow.
-  const count = view === "root" ? rows.length : options.length + 1;
-  const listLabel = { model: "Model", effort: "Effort", speed: "Speed" } as const;
+    if (list === "effort")
+      return {
+        options: effortsFor(resolved),
+        selected: effort,
+        label: "Effort",
+        name: "Thinking effort",
+        choose: onEffort,
+      };
+
+    if (list === "speed")
+      return {
+        options: speedsFor(resolved),
+        selected: effectiveSpeed,
+        label: "Speed",
+        name: "Speed",
+        choose: (value) => chooseSpeed(value, onSpeed),
+      };
+
+    const target = worker?.resolved ?? "";
+    const change = workers?.onChange ?? (() => {});
+
+    if (list === "workers-model")
+      return {
+        // The empty choice is Inherit: the session's own model.
+        options: all.map((option) =>
+          option.value === ""
+            ? {
+                ...option,
+                label: "Inherit",
+                hint: workers?.inherited ? modelName(workers.inherited) : undefined,
+              }
+            : option,
+        ),
+        selected: worker?.model ?? "",
+        label: "Workers model",
+        name: "Workers model",
+        choose: (value) =>
+          workers &&
+          change(workerModelChange(value, workers.settings, workers.inherited, connected, go)),
+      };
+
+    if (list === "workers-effort")
+      return {
+        options: effortsFor(target),
+        selected: worker?.effort ?? "",
+        label: "Workers effort",
+        name: "Workers thinking effort",
+        choose: (value) => change({ workerThinkingLevel: value }),
+      };
+
+    return {
+      options: speedsFor(target),
+      selected: workerSpeed ?? "standard",
+      label: "Workers speed",
+      name: "Workers speed",
+      choose: (value) => chooseSpeed(value, (next) => change({ workerSpeed: next })),
+    };
+  }
+
+  const list = view && view !== "root" && view !== "workers" ? listFor(view) : undefined;
+
+  // The rows of the open menu: the root's from index 0; in the Workers view index 0 is its back
+  // row, as it is in a list, whose choices aren't rows.
+  const menuRows = { root: rootRows, workers: workerRows }[view === "workers" ? view : "root"];
+  const offset = view === "root" ? 0 : 1;
+  const count = (list ? list.options.length : menuRows.length) + offset;
+  const activeRow: Row | undefined = list ? undefined : menuRows[active - offset];
 
   useEffect(() => {
     if (!open) return;
@@ -362,15 +585,33 @@ export function ModelControl({
     if (open) panel.current?.focus();
   }, [open, view]);
 
-  function show(next: View, from?: List) {
-    if (next === "root") setActive(from ? rows.findIndex((row) => row.key === from) : 0);
+  /** Open `next`; coming back from `from`, the row that opened it is active again. */
+  function show(next: View, from?: View) {
+    if (next === "root")
+      setActive(Math.max(0, from ? rootRows.findIndex((row) => row.key === from) : 0));
+    else if (next === "workers")
+      setActive(
+        from
+          ? Math.max(
+              0,
+              workerRows.findIndex((row) => row.key === from),
+            ) + 1
+          : 1,
+      );
     else {
-      const index = choices(next).findIndex((option) => option.value === selectedIn(next));
+      const opened = listFor(next);
+      const index = opened.options.findIndex((option) => option.value === opened.selected);
 
       setActive(Math.max(0, index) + 1);
     }
 
     setView(next);
+  }
+
+  function back() {
+    const parent = view && parentOf(view);
+
+    if (view && parent) show(parent, view);
   }
 
   function close() {
@@ -379,33 +620,26 @@ export function ModelControl({
   }
 
   function choose(option: PickerOption & { disabled?: boolean }) {
-    if (option.disabled) return;
+    if (option.disabled || !list) return;
 
-    if (view === "model") onModel(option.value);
-    else if (view === "effort") onEffort(option.value);
-    else if (view === "speed") {
-      const speed = SPEEDS.find((value) => value === option.value);
-
-      if (speed) onSpeed?.(speed);
-    }
-
+    list.choose(option.value);
     close();
   }
 
   function activateRow(row: Row) {
-    if (row.kind === "list") show(row.key);
-    else if (row.kind === "toggle") onAutoFallback?.(!row.checked);
+    if (row.kind === "list") show(row.target);
+    else if (row.kind === "toggle") row.toggle();
     else if (!row.disabled) {
-      if (row.key === "set-default") onSetDefault?.();
-      else onReset?.();
+      row.run();
       close();
     }
   }
 
   function activate(index: number) {
-    if (view === "root") activateRow(rows[index]);
-    else if (view && index === 0) show("root", view);
-    else choose(options[index - 1]);
+    if (view === "root") activateRow(rootRows[index]);
+    else if (index === 0) back();
+    else if (view === "workers") activateRow(workerRows[index - 1]);
+    else if (list) choose(list.options[index - 1]);
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -426,13 +660,14 @@ export function ModelControl({
     } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       activate(active);
-    } else if (event.key === "ArrowRight" && view === "root" && rows[active]?.kind === "list") {
+    } else if (event.key === "ArrowRight" && activeRow?.kind === "list") {
       event.preventDefault();
       activate(active);
     } else if ((event.key === "ArrowLeft" || event.key === "Escape") && view && view !== "root") {
+      // One level back: a worker list to the Workers view, either to the root.
       event.preventDefault();
       event.stopPropagation();
-      show("root", view);
+      back();
     } else if (event.key === "Escape") {
       // Don't let the surrounding dialog close too.
       event.preventDefault();
@@ -441,6 +676,97 @@ export function ModelControl({
     } else if (event.key === "Tab") {
       setView(null);
     }
+  }
+
+  const speedSuffix = (value: Speed) =>
+    value === "standard" ? "" : `, ${speedName(value).toLowerCase()}`;
+
+  const ownLabel = `Model: ${modelName(resolved || "Default")}, effort: ${effortName(effort)}${speedSuffix(effectiveSpeed)}`;
+
+  const workersLabel =
+    worker &&
+    (worker.unset
+      ? "Workers: inherit"
+      : `Workers: ${worker.model ? modelName(worker.model) : "inherit"}, effort: ${effortName(worker.effort)}${speedSuffix(workerSpeed ?? "standard")}`);
+
+  function renderRow(row: Row, index: number, previous: Row | undefined) {
+    const className = `picker-option model-control-row${index === active ? " active" : ""}`;
+
+    const separated =
+      (row.kind === "list" && row.separated) ||
+      (row.kind === "action" && previous !== undefined && previous.kind !== "action");
+
+    return (
+      <div key={row.key} role="presentation">
+        {separated && <div className="model-control-separator" role="separator" />}
+        {row.kind === "list" && (
+          <div
+            id={`${menuId}-${index}`}
+            role="menuitem"
+            aria-haspopup={row.popup}
+            data-row={row.key}
+            className={className}
+            onPointerMove={() => setActive(index)}
+            onClick={() => activateRow(row)}
+          >
+            <span className="picker-label">{row.label}</span>
+            <span className="model-control-value">{row.value}</span>
+            <ChevronRightIcon className="model-control-arrow" aria-hidden="true" />
+          </div>
+        )}
+        {row.kind === "toggle" && (
+          <div
+            id={`${menuId}-${index}`}
+            role="menuitemcheckbox"
+            aria-checked={row.checked}
+            data-row={row.key}
+            className={`${className} model-control-toggle`}
+            onPointerMove={() => setActive(index)}
+            onClick={() => activateRow(row)}
+          >
+            <span className="model-control-text">
+              <span className="picker-label">{row.label}</span>
+              <span className="model-control-hint">{row.hint}</span>
+            </span>
+            <CheckIcon className="model-control-check" aria-hidden="true" />
+          </div>
+        )}
+        {row.kind === "action" && (
+          <div
+            id={`${menuId}-${index}`}
+            role="menuitem"
+            aria-disabled={row.disabled}
+            data-row={row.key}
+            className={`${className} model-control-action`}
+            onPointerMove={() => setActive(index)}
+            onClick={() => activateRow(row)}
+          >
+            <span className="picker-label">{row.label}</span>
+            {row.icon === "check" ? (
+              row.disabled && <CheckIcon className="model-control-arrow" aria-hidden="true" />
+            ) : (
+              <ArrowUturnLeftIcon className="model-control-arrow" aria-hidden="true" />
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function backRow(label: string, role: "menuitem" | "option") {
+    return (
+      <div
+        id={`${menuId}-0`}
+        role={role}
+        {...(role === "option" && { "aria-selected": false })}
+        className={`picker-option model-control-back${active === 0 ? " active" : ""}`}
+        onPointerMove={() => setActive(0)}
+        onClick={() => activate(0)}
+      >
+        <ChevronLeftIcon className="model-control-arrow" aria-hidden="true" />
+        <span className="picker-label">{label}</span>
+      </div>
+    );
   }
 
   let previousGroup: string | undefined;
@@ -452,19 +778,19 @@ export function ModelControl({
         id={id}
         type="button"
         className="picker-trigger"
-        aria-label={`${name ? `${name} ` : ""}Model: ${
-          inheritLabel && !model
-            ? `${inheritLabel} (${modelName(chosen)})`
-            : modelName(chosen || "Default")
-        }, effort: ${effortName(effort)}${
-          effectiveSpeed === "standard" ? "" : `, ${speedName(effectiveSpeed).toLowerCase()}`
-        }`}
+        aria-label={workersLabel ? `${ownLabel}. ${workersLabel}` : ownLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         data-model={model}
         data-effort={effort}
         data-speed={effectiveSpeed}
+        {...(worker &&
+          !worker.unset && {
+            "data-workers-model": worker.model,
+            "data-workers-effort": worker.effort,
+            "data-workers-speed": workerSpeed,
+          })}
         disabled={disabled}
         onClick={() => (open ? setView(null) : show("root"))}
         onKeyDown={(event) => {
@@ -480,107 +806,62 @@ export function ModelControl({
         {effectiveSpeed === "ultrafast" && (
           <RocketLaunchIcon className="model-control-fast" aria-hidden="true" />
         )}
-        {name && <span className="model-control-name">{name}:</span>}
         <span className="model-control-model">{modelLabel}</span>
         <span className="model-control-effort">{effortName(effort)}</span>
+        {worker && !worker.unset && (
+          <>
+            <span className="model-control-workers" aria-hidden="true">
+              · Workers: {workerSummary}
+            </span>
+            <UsersIcon className="model-control-workers-icon" aria-hidden="true" />
+          </>
+        )}
         <ChevronDownIcon className="picker-chevron" aria-hidden="true" />
       </button>
       {open && (
         <div className="picker-menu align-end model-control-menu">
-          {view === "root" ? (
+          {view === "root" && (
             <div
               ref={panel}
               id={menuId}
               role="menu"
-              aria-label={name ? `${name} model settings` : "Model settings"}
+              aria-label="Model settings"
               tabIndex={-1}
               aria-activedescendant={`${menuId}-${active}`}
               onKeyDown={onKeyDown}
             >
-              {rows.map((row, index) => {
-                const className = `picker-option model-control-row${index === active ? " active" : ""}`;
-
-                const startsGroup =
-                  row.kind === "action" && rows[index - 1]?.kind !== "action" && index > 0;
-
-                return (
-                  <div key={row.key} role="presentation">
-                    {startsGroup && <div className="model-control-separator" role="separator" />}
-                    {row.kind === "list" && (
-                      <div
-                        id={`${menuId}-${index}`}
-                        role="menuitem"
-                        aria-haspopup="listbox"
-                        className={className}
-                        onPointerMove={() => setActive(index)}
-                        onClick={() => activateRow(row)}
-                      >
-                        <span className="picker-label">{row.label}</span>
-                        <span className="model-control-value">{row.value}</span>
-                        <ChevronRightIcon className="model-control-arrow" aria-hidden="true" />
-                      </div>
-                    )}
-                    {row.kind === "toggle" && (
-                      <div
-                        id={`${menuId}-${index}`}
-                        role="menuitemcheckbox"
-                        aria-checked={row.checked}
-                        className={`${className} model-control-toggle`}
-                        onPointerMove={() => setActive(index)}
-                        onClick={() => activateRow(row)}
-                      >
-                        <span className="model-control-text">
-                          <span className="picker-label">{row.label}</span>
-                          <span className="model-control-hint">{row.hint}</span>
-                        </span>
-                        <CheckIcon className="model-control-check" aria-hidden="true" />
-                      </div>
-                    )}
-                    {row.kind === "action" && (
-                      <div
-                        id={`${menuId}-${index}`}
-                        role="menuitem"
-                        aria-disabled={row.disabled}
-                        className={`${className} model-control-action`}
-                        onPointerMove={() => setActive(index)}
-                        onClick={() => activateRow(row)}
-                      >
-                        <span className="picker-label">{row.label}</span>
-                        {row.key === "set-default" ? (
-                          row.disabled && (
-                            <CheckIcon className="model-control-arrow" aria-hidden="true" />
-                          )
-                        ) : (
-                          <ArrowUturnLeftIcon className="model-control-arrow" aria-hidden="true" />
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {rootRows.map((row, index) => renderRow(row, index, rootRows[index - 1]))}
             </div>
-          ) : (
+          )}
+          {view === "workers" && (
+            <div
+              ref={panel}
+              id={menuId}
+              role="menu"
+              aria-label="Workers model settings"
+              tabIndex={-1}
+              aria-activedescendant={`${menuId}-${active}`}
+              onKeyDown={onKeyDown}
+            >
+              {backRow("Workers", "menuitem")}
+              <div className="model-control-note" role="presentation">
+                New workers start on these. Running workers keep theirs.
+              </div>
+              {workerRows.map((row, index) => renderRow(row, index + 1, workerRows[index - 1]))}
+            </div>
+          )}
+          {list && (
             <div
               ref={panel}
               id={menuId}
               role="listbox"
-              aria-label={view === "effort" ? "Thinking effort" : listLabel[view]}
+              aria-label={list.name}
               tabIndex={-1}
               aria-activedescendant={`${menuId}-${active}`}
               onKeyDown={onKeyDown}
             >
-              <div
-                id={`${menuId}-0`}
-                role="option"
-                aria-selected={false}
-                className={`picker-option model-control-back${active === 0 ? " active" : ""}`}
-                onPointerMove={() => setActive(0)}
-                onClick={() => activate(0)}
-              >
-                <ChevronLeftIcon className="model-control-arrow" aria-hidden="true" />
-                <span className="picker-label">{listLabel[view]}</span>
-              </div>
-              {options.map((option, offset) => {
+              {backRow(list.label, "option")}
+              {list.options.map((option, offset) => {
                 const index = offset + 1;
 
                 const heading =
@@ -598,7 +879,7 @@ export function ModelControl({
                     <div
                       id={`${menuId}-${index}`}
                       role="option"
-                      aria-selected={option.value === selected}
+                      aria-selected={option.value === list.selected}
                       aria-disabled={option.disabled || undefined}
                       className={`picker-option${index === active ? " active" : ""}`}
                       onPointerMove={() => setActive(index)}

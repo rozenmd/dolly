@@ -25,7 +25,7 @@ import {
   normalizeEffort,
   type Speed,
 } from "./components/model-select";
-import { WorkerModelControl, type WorkerChange } from "./components/worker-model";
+import type { WorkerChange } from "./lib/worker-settings";
 import { AnthropicConnection } from "./components/anthropic";
 import {
   authState,
@@ -859,7 +859,10 @@ export function WorkspaceApp() {
     }
   }
 
-  /** The composer's model pill for the open session, with its defaults actions. */
+  /**
+   * The composer's model pill for the open session, with its defaults actions; on orchestrators
+   * and the chief of staff, also the settings for the new workers it spawns.
+   */
   function sessionModelControl(current: SavedSession) {
     const settings = {
       model: current.model,
@@ -877,6 +880,7 @@ export function WorkspaceApp() {
 
     return (
       <ModelControl
+        id="session-model"
         model={settings.model}
         effort={settings.thinkingLevel}
         speed={settings.speed}
@@ -908,6 +912,18 @@ export function WorkspaceApp() {
                 })
             : undefined
         }
+        {...((current.orchestrator || current.chief) && {
+          workers: {
+            settings: current,
+            inherited: current.model,
+            ...(defaults && {
+              defaultEffort: defaults.thinkingLevel,
+              defaultAutoFallback: defaults.autoFallback,
+            }),
+            connected: { openai: chatgpt, anthropic },
+            onChange: (change) => void configure(change),
+          },
+        })}
       />
     );
   }
@@ -1318,25 +1334,7 @@ export function WorkspaceApp() {
                   onDeleteQueued={(id) => void deleteQueued(id)}
                   onReorderQueue={reorderQueue}
                   activity={snapshot?.entries.at(-1)?.id ?? 0}
-                  modelControl={
-                    session.orchestrator || session.chief ? (
-                      <>
-                        <WorkerModelControl
-                          id="worker-model"
-                          settings={session}
-                          inherited={session.model}
-                          defaultEffort={defaults?.thinkingLevel}
-                          defaultAutoFallback={defaults?.autoFallback}
-                          ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
-                          connected={{ openai: chatgpt, anthropic }}
-                          onChange={(change) => void configure(change)}
-                        />
-                        {sessionModelControl(session)}
-                      </>
-                    ) : (
-                      sessionModelControl(session)
-                    )
-                  }
+                  modelControl={sessionModelControl(session)}
                 />
               </>
             ) : (
