@@ -445,9 +445,6 @@ function seekingEntry(seeking: string | undefined) {
 function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number } & ThreadLookup) {
   const started = turn.prompt?.at ?? turn.startedAt;
 
-  const silent =
-    !turn.running && !turn.answer && !turn.failure && !turn.interrupted && turn.items.length > 0;
-
   // Threads this turn started stay visible as cards even when the work log is folded.
   const spawned = turn.items.flatMap((item) =>
     item.kind === "steps"
@@ -537,13 +534,8 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
         <Answer id={turn.answer.id} text={turn.answer.text} at={turn.endedAt} now={now} />
       )}
       {turn.interrupted && (
-        <p className="run-notice interrupted" role="status">
+        <p className="interrupted-notice" role="status">
           Interrupted to send your next message.
-        </p>
-      )}
-      {silent && (
-        <p className="run-notice" role="status">
-          The agent finished without a final reply. Its last messages are in the work log above.
         </p>
       )}
       {turn.failure && (
@@ -803,9 +795,8 @@ function useDisclosure(id: string, initial: boolean) {
 }
 
 function WorkLog({ turn, now }: { turn: Turn; now: number }) {
-  // The work log is opened once when it appears (if running, failed, or
-  // finished without a final reply, so nothing the agent wrote is hidden) and
-  // is otherwise left entirely to the user.
+  // The work log is opened once when it appears (if running, failed, or with no answer yet, so
+  // nothing the agent wrote is hidden) and is otherwise left entirely to the user.
   const [open, setOpen] = useState(() => turn.running || Boolean(turn.failure) || !turn.answer);
 
   const disclosure = {

@@ -288,9 +288,9 @@ test("sends at once while running, even before preferences load, and promotes a 
   const prompts = page.getByRole("article", { name: "user message" });
   await expect(prompts.last()).toContainText("Use pnpm instead");
   await expect(prompts.last()).not.toContainText("Delivery note");
-  // The turn it cut short reads as interrupted, not as finished without a reply.
+  // The turn it cut short reads as interrupted, not as a failure.
   await expect(page.getByText("Interrupted to send your next message.")).toBeVisible();
-  await expect(page.getByText("The agent finished without a final reply")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("edits, deletes, reorders and steers queued messages, and stops on Escape twice", async ({
