@@ -469,6 +469,7 @@ select.input {
   transform: translateY(-50%);
   pointer-events: none;
 }
+.workspace-rename,
 .workspace-pin,
 .workspace-archive {
   opacity: 0;
@@ -482,16 +483,17 @@ select.input {
 @media (hover: hover) {
   .workspace-item:has(.workspace-actions):hover .workspace-row,
   .workspace-item:has(.workspace-actions):focus-within .workspace-row {
-    padding-right: 64px;
+    padding-right: 94px;
   }
 }
-.workspace-item:hover :is(.workspace-pin, .workspace-archive),
-.workspace-item:focus-within :is(.workspace-pin, .workspace-archive) {
+.workspace-item:hover :is(.workspace-rename, .workspace-pin, .workspace-archive),
+.workspace-item:focus-within :is(.workspace-rename, .workspace-pin, .workspace-archive) {
   opacity: 1;
   pointer-events: auto;
 }
-/* Touch screens keep archive in reach and pin from the header, so titles keep their room. */
+/* Touch screens keep archive in reach, and pin and rename from the header, so titles keep their room. */
 @media (hover: none) {
+  .workspace-rename,
   .workspace-pin {
     display: none;
   }
@@ -502,6 +504,50 @@ select.input {
   .workspace-item:has(.workspace-actions) .workspace-time {
     opacity: 0;
   }
+}
+/* Renaming in place (title-editor.tsx): the field takes the title's place in the row. */
+.title-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.title-editor-input {
+  padding: 3px 7px;
+  border-radius: 6px;
+  font: inherit;
+}
+.title-editor-input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+.title-editor-error {
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.workspace-row-editing {
+  align-items: flex-start;
+}
+.workspace-row-editing > :not(.title-editor) {
+  margin-top: 5px;
+}
+/* The header keeps its height: the message hangs below the field. */
+.header-title-editor {
+  position: relative;
+  max-width: 420px;
+}
+.header-title-editor .title-editor-error {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: min(420px, 80vw);
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
 }
 .sidebar-empty {
   padding: 8px;

@@ -87,7 +87,11 @@ export const Session = Schema.Struct({
   autoFallback: Schema.optional(Schema.Boolean),
 });
 
-export { SavedSession, SessionUpdateResult } from "../../../src/session-contracts";
+export {
+  SavedSession,
+  SessionRenameResult,
+  SessionUpdateResult,
+} from "../../../src/session-contracts";
 
 import { SavedSession } from "../../../src/session-contracts";
 import { parseDocumentBlock, type DocumentSummary } from "./documents";
@@ -554,6 +558,8 @@ export type ApiBody = {
   archived?: boolean;
   kept?: boolean;
   pinned?: boolean;
+  /** A session's new title, as the owner typed it; the server trims and checks it. */
+  title?: string;
   content?: string;
   requestId?: string;
   /** When a scheduled message is sent, as ISO 8601. */

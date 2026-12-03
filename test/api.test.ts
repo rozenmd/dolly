@@ -26,6 +26,7 @@ describe("Hono Worker in workerd", () => {
       ["sessions", "GET"],
       ["sessions/missing", "PUT"],
       ["sessions/missing", "GET"],
+      ["sessions/missing/title", "PUT"],
       ["sessions/missing/events", "GET"],
       ["events", "GET"],
       ["sessions/missing/messages", "POST"],

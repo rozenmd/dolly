@@ -1,4 +1,4 @@
-import { useState, type SVGProps } from "react";
+import { useRef, useState, type SVGProps } from "react";
 import { Link } from "@tanstack/react-router";
 import { ChevronDownIcon, ChevronRightIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import {
@@ -6,6 +6,7 @@ import {
   BoltIcon,
   CodeBracketIcon,
   MagnifyingGlassIcon,
+  PencilSquareIcon,
   SparklesIcon,
   PlusIcon,
   SignalIcon,
@@ -14,6 +15,7 @@ import { ago } from "../lib/time";
 import { sessionList } from "../lib/session-list";
 import { useChiefSectionOpen } from "../lib/chief-section";
 import { IconButton, Input, RepoBadge } from "./ui";
+import { TitleEditor, useTitleEdit } from "./title-editor";
 import type { SavedSession } from "../lib/api";
 import type { WorkspaceChild } from "../lib/workspaces";
 
@@ -151,6 +153,7 @@ function SidebarRow({
   onOpen,
   onArchive,
   onPin,
+  onRename,
 }: {
   row: WorkspaceRow;
   active: boolean;
@@ -161,46 +164,71 @@ function SidebarRow({
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
   onPin: (id: string) => void;
+  onRename: SidebarRename;
 }) {
   const pinned = Boolean(row.pinnedAt);
   const children = row.archived ? [] : (row.children ?? []);
+  const rowButton = useRef<HTMLButtonElement>(null);
+  const rename = useTitleEdit((title) => onRename(row.id, title), rowButton);
 
   return (
     <>
       <div className="workspace-item">
-        <button
-          type="button"
-          className={`workspace-row ${active ? "active" : ""}`}
-          aria-current={active ? "page" : undefined}
-          onClick={() => onSelect(row.id)}
-        >
-          <RowStatus row={row} />
-          <RepoBadge repository={row.repository} />
-          <span className="workspace-title">{row.title}</span>
-          {row.automationRun && (
-            <span
-              className="workspace-automation"
-              role="img"
-              aria-label={`Started by automation ${row.automationRun}`}
-              title={`Started by automation ${row.automationRun}`}
-            >
-              <BoltIcon />
-            </span>
-          )}
-          {row.from && (
-            <span
-              className="workspace-automation workspace-from"
-              role="img"
-              aria-label={`Started by ${row.from}`}
-              title={`Started by ${row.from}`}
-            >
-              <SparklesIcon />
-            </span>
-          )}
-          <span className="workspace-time">{ago(row.updatedAt, now)}</span>
-        </button>
-        {!row.archived && (
+        {rename.editing ? (
+          <div className="workspace-row workspace-row-editing">
+            <RowStatus row={row} />
+            <RepoBadge repository={row.repository} />
+            <TitleEditor
+              draft={rename.editing.draft}
+              error={rename.editing.error}
+              label={`Rename workspace: ${row.title}`}
+              onSave={(title) => void rename.commit(title)}
+              onCancel={rename.cancel}
+            />
+          </div>
+        ) : (
+          <button
+            ref={rowButton}
+            type="button"
+            className={`workspace-row ${active ? "active" : ""}`}
+            aria-current={active ? "page" : undefined}
+            onClick={() => onSelect(row.id)}
+          >
+            <RowStatus row={row} />
+            <RepoBadge repository={row.repository} />
+            <span className="workspace-title">{row.title}</span>
+            {row.automationRun && (
+              <span
+                className="workspace-automation"
+                role="img"
+                aria-label={`Started by automation ${row.automationRun}`}
+                title={`Started by automation ${row.automationRun}`}
+              >
+                <BoltIcon />
+              </span>
+            )}
+            {row.from && (
+              <span
+                className="workspace-automation workspace-from"
+                role="img"
+                aria-label={`Started by ${row.from}`}
+                title={`Started by ${row.from}`}
+              >
+                <SparklesIcon />
+              </span>
+            )}
+            <span className="workspace-time">{ago(row.updatedAt, now)}</span>
+          </button>
+        )}
+        {!row.archived && !rename.editing && (
           <div className="workspace-actions">
+            <IconButton
+              label={`Rename workspace: ${row.title}`}
+              className="workspace-rename"
+              onClick={() => rename.start(row.title)}
+            >
+              <PencilSquareIcon />
+            </IconButton>
             {/* Orchestrators keep their place under the chief of staff, so they can't be pinned. */}
             {!row.orchestrator && (
               <IconButton
@@ -247,7 +275,13 @@ function SidebarRow({
   );
 }
 
-/** The chief of staff, above every workspace: no repository, pin or archive control. */
+/**
+ * Rename the session a workspace row is named after; resolves to the server's refusal, if any.
+ * The chief of staff has no Rename: its name is set in Settings > Account.
+ */
+export type SidebarRename = (id: string, title: string) => Promise<string | undefined>;
+
+/** The chief of staff, above every workspace: no repository, pin, archive or rename control. */
 function ChiefRow({
   row,
   active,
@@ -290,6 +324,7 @@ export function Sidebar({
   onOpen,
   onArchive,
   onPin,
+  onRename,
   onNew,
   onNewOrchestrator,
   onSettings,
@@ -307,6 +342,7 @@ export function Sidebar({
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
   onPin: (id: string) => void;
+  onRename: SidebarRename;
   onNew: () => void;
   onNewOrchestrator: () => void;
   onSettings: () => void;
@@ -375,6 +411,7 @@ export function Sidebar({
       onOpen={onOpen}
       onArchive={onArchive}
       onPin={onPin}
+      onRename={onRename}
     />
   );
 

@@ -162,7 +162,11 @@ test("archives sidebar sessions on hover or keyboard focus without opening them"
   });
 
   await expect(selectedArchive).toHaveCSS("opacity", "1");
-  // Pin comes before archive in the row's actions.
+  // Rename, then pin, then archive in the row's actions.
+  await page.keyboard.press("Tab");
+  await expect(
+    selectedRow.getByRole("button", { name: "Rename workspace: Task 7", exact: true }),
+  ).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(
     selectedRow.getByRole("button", { name: "Pin workspace: Task 7", exact: true }),

@@ -139,13 +139,16 @@ test("shows the chief of staff first, above pinned workspaces, with no archive c
 
   expect(order).toBe(true);
 
-  // No archive or pin control for it, in the sidebar or the header once it is open.
+  // No archive, pin or rename control for it, in the sidebar or the header once it is open: its
+  // name is set in Settings > Account.
   await expect(page.getByRole("button", { name: "Archive workspace: Dolly" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Pin workspace: Dolly" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Rename workspace: Dolly" })).toHaveCount(0);
   await chiefList.locator(".workspace-row").click();
   await expect(page.getByRole("heading", { name: "Dolly", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Archive session", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Pin workspace", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Rename session", exact: true })).toHaveCount(0);
   expect(updates).toEqual([]);
 
   // Other workspaces keep theirs.
