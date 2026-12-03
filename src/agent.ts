@@ -6043,11 +6043,25 @@ export class Agent extends DurableObject<Env> {
         const children = yield* this.coordination.list(parent.value.id);
         const child = children.children.find((candidate) => candidate.id === childId);
 
-        // Coordination.send checks the model the child is on now, as for send_to_session.
         if (!child) return { error: "Not a direct child of this session" };
-        yield* this.arm({ active: true });
 
         const target = yield* this.conversation(childId);
+
+        // The model the child is on now, as Coordination.send (and so send_to_session) judges it.
+        // Refused here, before the alarm is armed, so a refusal moves no one else's wakeup.
+        const current = Option.isSome(target)
+          ? (yield* attempt("child.model", () => target.value.agent(BACKGROUND_CONTEXT))).model
+              ?.modelId
+          : undefined;
+
+        if (current) {
+          const { connected, goModels } = yield* this.modelAccess;
+          const unavailable = modelUnavailable(current, connected, goModels);
+
+          if (unavailable) return { error: unavailable };
+        }
+
+        yield* this.arm({ active: true });
 
         // A retry with the same requestId is delivered once (Coordination.send): not a new prompt.
         const retry =

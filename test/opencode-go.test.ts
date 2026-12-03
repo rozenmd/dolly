@@ -843,7 +843,16 @@ it("checks a follow-up to a child against the model it's on now, not the one it 
   ).toBe(200);
   await saveKey(["kimi-k3.1-pro"]);
 
+  // Another session's wakeup is due soon; the refusal must not move it.
+  const due = Date.now() + 15_000;
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.setAlarm(due);
+  });
+
   const refused = await followUp();
   expect(refused.status).toBe(409);
   expect(await refused.text()).toContain("isn't in your OpenCode Go models");
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    expect(await state.storage.getAlarm()).toBe(due);
+  });
 }, 20_000);
