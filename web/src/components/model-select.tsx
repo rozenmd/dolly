@@ -20,6 +20,19 @@ import {
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
+const OPENCODE_GO = "OpenCode Go";
+
+/**
+ * The OpenCode Go models Dolly offers (src/models.ts), named as OpenCode's console names them.
+ * Their ids carry an `opencode-go/` prefix because Go also serves models with Claude and GPT ids.
+ */
+const OPENCODE_GO_MODELS = new Map([
+  ["opencode-go/kimi-k3.1-pro", "Kimi K3.1 Pro"],
+  ["opencode-go/glm-5.3", "GLM-5.3"],
+  ["opencode-go/qwen3.8-max", "Qwen3.8 Max"],
+  ["opencode-go/minimax-m3", "MiniMax M3"],
+  ["opencode-go/qwen3.8-flash", "Qwen3.8 Flash"],
+]);
 
 const word = (part: string) =>
   /^(gpt|o\d)$/i.test(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1);
@@ -29,6 +42,12 @@ const word = (part: string) =>
  * "claude-opus-5-5" → "Claude Opus 5.5". Unknown IDs are prettified, never hidden.
  */
 export function modelName(id: string) {
+  const go = OPENCODE_GO_MODELS.get(id);
+
+  if (go) return go;
+
+  if (id.startsWith("opencode-go/")) return modelName(id.slice("opencode-go/".length));
+
   const gpt = /^gpt-([\d.]+)(?:-(.+))?$/i.exec(id);
 
   if (gpt) return [`GPT-${gpt[1]}`, ...(gpt[2]?.split("-").map(word) ?? [])].join(" ");
@@ -53,6 +72,11 @@ export const MODELS: PickerOption[] = [
   ...["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"].map(
     (value) => ({ value, label: modelName(value), group: CLAUDE }),
   ),
+  ...[...OPENCODE_GO_MODELS].map(([value, label]) => ({
+    value,
+    label,
+    group: OPENCODE_GO,
+  })),
 ];
 
 /** Pi thinking levels. Providers clamp levels a model doesn't support to the nearest one. */

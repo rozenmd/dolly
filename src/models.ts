@@ -32,22 +32,73 @@ const anthropicIds = [
 
 export const AnthropicModel = Schema.Literals(anthropicIds);
 
-export const SessionModel = Schema.Union([OpenAIModel, AnthropicModel]);
+/**
+ * OpenCode Go: Pi's `opencode-go` catalog, served by opencode.ai/inference/go with a Console API
+ * key. Its ids overlap Dolly's own (`claude-haiku-5-5`, `gpt-6-luna`), so Dolly names each one
+ * `opencode-go/<catalog id>`; opencode-go.ts sends the bare catalog id on the wire. Only a
+ * curated few are offered: a strong coding model or two, a mid-size one and a cheap one. Models
+ * that need an opt-in under the workspace's privacy settings (DeepSeek: Global region) are left
+ * out so a fresh Go subscription runs every model offered.
+ */
+export const OPENCODE_GO_PREFIX = "opencode-go/";
+
+export const opencodeGoCatalogIds = [
+  "kimi-k3.1-pro",
+  "glm-5.3",
+  "qwen3.8-max",
+  "minimax-m3",
+  "qwen3.8-flash",
+] as const;
+
+export const opencodeGoIds = opencodeGoCatalogIds.map((id) => `${OPENCODE_GO_PREFIX}${id}`);
+
+export const OpenCodeGoModel = Schema.Literals(opencodeGoIds);
+
+export const SessionModel = Schema.Union([OpenAIModel, AnthropicModel, OpenCodeGoModel]);
 export const DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5";
 export const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
+export const DEFAULT_OPENCODE_GO_MODEL = "opencode-go/kimi-k3.1-pro";
+
+/** The model subscriptions Dolly connects, by Pi provider id (and `credential:<id>` key). */
+export const MODEL_PROVIDERS = ["openai", "anthropic", "opencode-go"] as const;
+
+export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
+
+/** Which subscriptions are connected. */
+export type Connected = Record<ModelProvider, boolean>;
 
 /**
  * Each provider's cheapest catalog model, for tool-less one-shots such as session titles.
- * opensession runs those on Haiku and crosses to GPT-6 Luna, its OpenAI peer.
+ * opensession runs those on Haiku and crosses to GPT-6 Luna, its OpenAI peer. On OpenCode Go,
+ * Qwen3.8 Flash is the cheapest model offered.
  */
 export const CHEAPEST_MODEL = {
   anthropic: "claude-haiku-5-5",
   openai: "gpt-6-luna",
-} as const satisfies Record<"anthropic" | "openai", string>;
+  "opencode-go": "opencode-go/qwen3.8-flash",
+} as const satisfies Record<ModelProvider, string>;
 
-/** Call only after validating against SessionModel. */
-export const modelProvider = (model: string) =>
-  model.startsWith("claude-") ? "anthropic" : "openai";
+/**
+ * Call only after validating against SessionModel. OpenCode Go ids carry their prefix; every
+ * other id keeps its original routing, so saved sessions and settings read as before.
+ */
+export const modelProvider = (model: string): ModelProvider =>
+  model.startsWith(OPENCODE_GO_PREFIX)
+    ? "opencode-go"
+    : model.startsWith("claude-")
+      ? "anthropic"
+      : "openai";
+
+/** The subscription's name, for messages such as "Connect … first". */
+export const PROVIDER_NAMES = {
+  openai: "ChatGPT",
+  anthropic: "your Claude subscription",
+  "opencode-go": "OpenCode Go",
+} as const satisfies Record<ModelProvider, string>;
+
+/** What a request on an unconnected subscription answers. */
+export const connectFirst = (provider: ModelProvider) =>
+  `Connect ${PROVIDER_NAMES[provider]} first`;
 
 /** Pi's thinking levels; providers clamp unsupported levels to the nearest supported one. */
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;

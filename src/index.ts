@@ -18,6 +18,7 @@ import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
 import { AnthropicSetup, AnthropicProbe } from "./anthropic";
+import { OpenCodeGoSetup, OpenCodeGoProbe } from "./opencode-go";
 import { ClaudeTransportSetting } from "./claude-code";
 import { LoginCallback } from "./chatgpt-login";
 import type { Env } from "./env";
@@ -410,6 +411,62 @@ app.delete("/api/auth/anthropic", (c) =>
     Effect.gen(function* () {
       return c.json(yield* rpc("anthropic.logout", async () => await owner(c).anthropicLogout()));
     }),
+  ),
+);
+
+app.get("/api/auth/opencode-go", (c) =>
+  handle(
+    c,
+    rpc("opencode-go.status", async () => c.json(await owner(c).opencodeGoStatus())),
+  ),
+);
+
+app.put("/api/auth/opencode-go", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(OpenCodeGoSetup)),
+        Effect.mapError(() => new InvalidInput({ message: "Expected an OpenCode API key" })),
+      );
+
+      const result = yield* rpc(
+        "opencode-go.save",
+        async () => await owner(c).opencodeGoSave(input),
+      );
+
+      return c.json(result, "error" in result ? 400 : 200);
+    }),
+  ),
+);
+
+app.post("/api/auth/opencode-go/test", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.text()).pipe(
+        Effect.flatMap((body) =>
+          Schema.decodeUnknownEffect(Schema.fromJsonString(OpenCodeGoProbe))(body || "{}"),
+        ),
+        Effect.mapError(
+          () => new InvalidInput({ message: "Expected an optional OpenCode Go model" }),
+        ),
+      );
+
+      const result = yield* rpc(
+        "opencode-go.test",
+        async () => await owner(c).opencodeGoTest(input),
+      );
+
+      return c.json(result, "error" in result ? 409 : 200);
+    }),
+  ),
+);
+
+app.delete("/api/auth/opencode-go", (c) =>
+  handle(
+    c,
+    rpc("opencode-go.logout", async () => c.json(await owner(c).opencodeGoLogout())),
   ),
 );
 

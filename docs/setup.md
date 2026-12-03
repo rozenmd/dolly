@@ -222,3 +222,19 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 - Each reply arrives in one piece, not token by token. Extended thinking isn't carried between turns, and temperature is ignored.
 
 **Check:** with **Claude Code** selected, choose **Test**. The result says the request went through Claude Code.
+
+## 8. Optional: use OpenCode Go
+
+[OpenCode Go](https://opencode.ai/docs/console/go) is a monthly subscription to open coding models. Dolly connects to it with a Console API key.
+
+1. In the [OpenCode Console](https://opencode.ai/console), subscribe the workspace to Go, then create an API key.
+2. In Dolly, go to **Settings > Models** and choose **Connect** next to OpenCode Go.
+3. Paste the key into **OpenCode API key**. Choose **Save key**. Dolly reads Go's usage meters with the key before saving it, which costs no usage: a wrong key or a workspace without Go is refused there.
+4. To make Go the default, set **Default model** to an OpenCode Go model. With only Go connected, new sessions use Kimi K3.1 Pro.
+
+Dolly offers Kimi K3.1 Pro, GLM-5.3, Qwen3.8 Max, MiniMax M3 and Qwen3.8 Flash. Session titles use Qwen3.8 Flash when Go is the default. Requests name Dolly in their User-Agent and send each conversation's id in `x-opencode-session`, as Go asks of third-party clients. **Usage limits** shows Go's 5-hour, weekly and monthly meters.
+
+- Images reach every Go model except GLM-5.3, which reads text only.
+- Attached PDFs reach Qwen3.8 Max, MiniMax M3 and Qwen3.8 Flash, which Go serves on the Anthropic Messages API. Kimi K3.1 Pro and GLM-5.3 use Chat Completions, which has no file input: they see only the PDF's name.
+
+**Check:** **Settings > Models** shows OpenCode Go as **Connected**. Choose **Test**. The result shows a live answer from Qwen3.8 Flash.

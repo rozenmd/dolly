@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { attempt } from "./operations";
+import { MODEL_PROVIDERS, type Connected } from "./models";
 
 /** The same permit protects login, logout, and Pi's rotating-token refresh. */
 export class Account extends Context.Service<
@@ -43,7 +44,7 @@ export class Credentials implements CredentialStore {
       Effect.gen({ self: this }, function* () {
         const entries: { providerId: string; type: Credential["type"] }[] = [];
 
-        for (const providerId of ["openai", "anthropic"]) {
+        for (const providerId of MODEL_PROVIDERS) {
           const credential = yield* this.get(providerId);
 
           if (Option.isSome(credential)) entries.push({ providerId, type: credential.value.type });
@@ -57,7 +58,7 @@ export class Credentials implements CredentialStore {
   secrets = Effect.gen({ self: this }, function* () {
     const secrets: string[] = [];
 
-    for (const providerId of ["openai", "anthropic"]) {
+    for (const providerId of MODEL_PROVIDERS) {
       const credential = Option.getOrUndefined(yield* this.get(providerId));
 
       if (credential?.type === "oauth") secrets.push(credential.access, credential.refresh);
@@ -65,6 +66,16 @@ export class Credentials implements CredentialStore {
     }
 
     return secrets;
+  });
+
+  /** Which model subscriptions have a saved credential. */
+  connected = Effect.gen({ self: this }, function* () {
+    const connected: Connected = { openai: false, anthropic: false, "opencode-go": false };
+
+    for (const providerId of MODEL_PROVIDERS)
+      connected[providerId] = Option.isSome(yield* this.get(providerId));
+
+    return connected;
   });
 
   modify(

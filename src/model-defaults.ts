@@ -7,6 +7,7 @@ import {
   DEFAULT_AUTO_FALLBACK,
   DEFAULT_CLAUDE_MODEL,
   DEFAULT_OPENAI_MODEL,
+  DEFAULT_OPENCODE_GO_MODEL,
   DEFAULT_SPEED,
   DEFAULT_THINKING_LEVEL,
   DefaultModelSetting,
@@ -14,6 +15,8 @@ import {
   Speed,
   ThinkingLevel,
   modelProvider,
+  type Connected,
+  type ModelProvider,
 } from "./models";
 import { nextFallbackModel, serviceTier, usageExhausted, type Effort } from "./model-capabilities";
 
@@ -82,29 +85,32 @@ export async function writeDefaults(
 
 /**
  * The owner's default applies while its subscription is connected; otherwise new
- * conversations use the built-in default for whichever subscription is connected.
+ * conversations use the built-in default for whichever subscription is connected, ChatGPT
+ * first, then Claude, then OpenCode Go.
  */
-export function effectiveDefaultModel(stored: string | null, chatgpt: boolean, claude: boolean) {
-  if (stored && (modelProvider(stored) === "anthropic" ? claude : chatgpt)) return stored;
+export function effectiveDefaultModel(stored: string | null, connected: Connected) {
+  if (stored && connected[modelProvider(stored)]) return stored;
 
-  if (chatgpt) return DEFAULT_OPENAI_MODEL;
+  if (connected.openai) return DEFAULT_OPENAI_MODEL;
 
-  if (claude) return DEFAULT_CLAUDE_MODEL;
+  if (connected.anthropic) return DEFAULT_CLAUDE_MODEL;
+
+  if (connected["opencode-go"]) return DEFAULT_OPENCODE_GO_MODEL;
 
   return stored ?? DEFAULT_OPENAI_MODEL;
 }
 
 /** The model and effort GitHub and Slack intake give a session they start. */
 export type IntakeAgent = {
-  model: { provider: "openai" | "anthropic"; modelId: string };
+  model: { provider: ModelProvider; modelId: string };
   thinkingLevel: Effort;
 };
 
 /** What `GET /api/settings/model` reports: saved choices and what a new session uses now. */
-export function defaultsView(stored: StoredDefaults, chatgpt: boolean, claude: boolean) {
+export function defaultsView(stored: StoredDefaults, connected: Connected) {
   return {
     model: stored.model,
-    effective: effectiveDefaultModel(stored.model, chatgpt, claude),
+    effective: effectiveDefaultModel(stored.model, connected),
     thinkingLevel: stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
     speed: stored.speed ?? DEFAULT_SPEED,
     autoFallback: stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
@@ -151,7 +157,7 @@ export const quotaExhausted = (message: AssistantMessage) =>
  * has one account per subscription, so a model running out exhausts its whole subscription;
  * candidates are on the other, connected one. Undefined when nothing qualifies.
  */
-export const fallbackModel = (from: string, connected: { openai: boolean; anthropic: boolean }) =>
+export const fallbackModel = (from: string, connected: Connected) =>
   nextFallbackModel(
     from,
     (model) =>

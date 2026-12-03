@@ -578,6 +578,8 @@ export type ApiBody = {
   /** The queued follow-ups' submission IDs, in their new order. */
   order?: readonly number[];
   model?: string | null;
+  /** An OpenCode Console API key, saved after OpenCode Go accepts it. */
+  key?: string;
   thinkingLevel?: string | null;
   speed?: Speed | null;
   autoFallback?: boolean | null;
@@ -697,6 +699,13 @@ export async function anthropicStatus() {
       Schema.Struct({ connected: Schema.Boolean, transport: Schema.optional(ClaudeTransport) }),
     ),
   )(await request("/auth/anthropic"));
+}
+
+/** Whether an OpenCode Go API key is saved. */
+export async function opencodeGoStatus() {
+  return Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ connected: Schema.Boolean })),
+  )(await request("/auth/opencode-go"));
 }
 
 /** Saves how Claude requests go out; the next request of every session uses it. */
@@ -873,7 +882,7 @@ const UsageWindow = Schema.Struct({
 });
 
 const UsageReport = Schema.Struct({
-  providerId: Schema.Literals(["openai", "anthropic"]),
+  providerId: Schema.Literals(["openai", "anthropic", "opencode-go"]),
   connected: Schema.Boolean,
   usage: Schema.NullOr(
     Schema.Struct({

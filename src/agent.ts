@@ -155,6 +155,9 @@ import {
   SessionSettings,
   DefaultModelSetting,
   CHEAPEST_MODEL,
+  PROVIDER_NAMES,
+  connectFirst,
+  type Connected,
 } from "./models";
 import {
   RETITLE_TOOL_NAME,
@@ -185,7 +188,22 @@ import {
   DEFAULT_CLAUDE_TRANSPORT,
 } from "./claude-code";
 import { Account, Credentials } from "./credentials";
-import { recordUsageHeaders, usageReport, forgetUsage, type ProviderUsage } from "./usage";
+import {
+  recordUsageHeaders,
+  rememberUsage,
+  usageReport,
+  forgetUsage,
+  type ProviderUsage,
+} from "./usage";
+import {
+  OPENCODE_GO,
+  OpenCodeGoProbe,
+  OpenCodeGoSetup,
+  opencodeGoProvider,
+  opencodeGoStatus,
+  saveOpenCodeGo,
+  testOpenCodeGo,
+} from "./opencode-go";
 import {
   ChatGPTProtocol,
   LoginCallback,
@@ -623,6 +641,9 @@ export class Agent extends DurableObject<Env> {
         (fn) => this.steerInterrupts.wrap(fn),
         this.claudeCode,
       ),
+    );
+    models.setProvider(
+      opencodeGoProvider(this.usageObserver(OPENCODE_GO), (fn) => this.steerInterrupts.wrap(fn)),
     );
 
     const shellParameters = obj({
@@ -2168,23 +2189,16 @@ export class Agent extends DurableObject<Env> {
     prompt: (clean: (text: string) => string) => string,
     sanitize: (raw: string) => string,
   ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
-    const { openai, anthropic, stored } = await Effect.runPromise(
-      Effect.all({
-        openai: this.credentials.get("openai"),
-        anthropic: this.credentials.get("anthropic"),
-        stored: this.storedDefaults(),
-      }),
+    const { connected, stored } = await Effect.runPromise(
+      Effect.all({ connected: this.credentials.connected, stored: this.storedDefaults() }),
     );
 
     const secrets = await this.titleSecrets();
+    const provider = modelProvider(effectiveDefaultModel(stored.model, connected));
 
-    const provider = modelProvider(
-      effectiveDefaultModel(stored.model, Option.isSome(openai), Option.isSome(anthropic)),
-    );
-
-    if (Option.isNone(provider === "openai" ? openai : anthropic))
+    if (!connected[provider])
       return {
-        error: `Connect ${provider === "openai" ? "ChatGPT" : "Claude"} to generate titles`,
+        error: `Connect ${provider === "anthropic" ? "Claude" : PROVIDER_NAMES[provider]} to generate titles`,
       };
 
     const modelId = CHEAPEST_MODEL[provider];
@@ -2208,7 +2222,14 @@ export class Agent extends DurableObject<Env> {
           },
         ],
       },
-      { transport: "sse", timeoutMs: 60_000, cacheRetention: "none", disableContinuation: true },
+      {
+        transport: "sse",
+        timeoutMs: 60_000,
+        cacheRetention: "none",
+        disableContinuation: true,
+        // OpenCode Go asks for a session id on every request; a one-shot is its own session.
+        ...(provider === OPENCODE_GO && { sessionId: crypto.randomUUID() }),
+      },
     );
 
     const completion = completionText(answer);
@@ -2905,17 +2926,16 @@ export class Agent extends DurableObject<Env> {
           return { status: 202 as const };
         }
 
-        const chatgpt = yield* this.credentials.get("openai");
-        const claude = yield* this.credentials.get("anthropic");
+        const connected = yield* this.credentials.connected;
 
-        if (Option.isNone(chatgpt) && Option.isNone(claude)) return { status: 503 as const };
+        if (!Object.values(connected).some(Boolean)) return { status: 503 as const };
 
         const review = verified.kind === "review" ? verified.review : undefined;
         const automation = review && reviewer;
 
         const agent = automation
           ? yield* attempt("github.review.agent", () => this.automationAgent(automation))
-          : yield* this.intakeAgent(Option.isSome(chatgpt), Option.isSome(claude));
+          : yield* this.intakeAgent(connected);
 
         if ("error" in agent) return { status: 503 as const };
 
@@ -3116,12 +3136,11 @@ export class Agent extends DurableObject<Env> {
         )
           return { status: 200 as const };
 
-        const chatgpt = yield* this.credentials.get("openai");
-        const claude = yield* this.credentials.get("anthropic");
+        const connected = yield* this.credentials.connected;
 
-        if (Option.isNone(chatgpt) && Option.isNone(claude)) return { status: 503 as const };
+        if (!Object.values(connected).some(Boolean)) return { status: 503 as const };
 
-        const agent = yield* this.intakeAgent(Option.isSome(chatgpt), Option.isSome(claude));
+        const agent = yield* this.intakeAgent(connected);
 
         const text = slackPromptText(event.text ?? "", profile.botUserId);
 
@@ -3690,6 +3709,30 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(testAnthropic(this.credentials, input, this.claudeCode));
   }
 
+  opencodeGoStatus() {
+    return Effect.runPromise(opencodeGoStatus(this.credentials));
+  }
+
+  /** Save a Console API key after Go's usage endpoint accepts it (opencode-go.ts). */
+  opencodeGoSave(input: typeof OpenCodeGoSetup.Type) {
+    return Effect.runPromise(
+      saveOpenCodeGo(this.credentials, input, (usage) => rememberUsage(this.ctx.storage, usage)),
+    );
+  }
+
+  opencodeGoTest(input: typeof OpenCodeGoProbe.Type) {
+    return Effect.runPromise(testOpenCodeGo(this.credentials, input));
+  }
+
+  opencodeGoLogout() {
+    return Effect.runPromise(
+      this.credentials
+        .locked(this.credentials.remove(OPENCODE_GO))
+        .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, OPENCODE_GO))))
+        .pipe(Effect.as({ connected: false })),
+    );
+  }
+
   anthropicLogout() {
     return Effect.runPromise(
       this.credentials
@@ -3706,10 +3749,10 @@ export class Agent extends DurableObject<Env> {
    * Model and effort for a session GitHub or Slack starts: the owner's effective defaults. An
    * automatic review runs on its automation's model instead (automationAgent).
    */
-  private intakeAgent = (chatgpt: boolean, claude: boolean) =>
+  private intakeAgent = (connected: Connected) =>
     this.storedDefaults().pipe(
       Effect.map((stored): IntakeAgent => {
-        const modelId = effectiveDefaultModel(stored.model, chatgpt, claude);
+        const modelId = effectiveDefaultModel(stored.model, connected);
 
         return {
           model: { provider: modelProvider(modelId), modelId },
@@ -3719,12 +3762,11 @@ export class Agent extends DurableObject<Env> {
     );
 
   private defaultsView = Effect.fn("Agent.defaultsView")(function* (this: Agent) {
-    const chatgpt = yield* this.credentials.get("openai");
-    const claude = yield* this.credentials.get("anthropic");
+    const connected = yield* this.credentials.connected;
     const stored = yield* this.storedDefaults();
 
     return {
-      ...defaultsView(stored, Option.isSome(chatgpt), Option.isSome(claude)),
+      ...defaultsView(stored, connected),
       ultrafastAvailable: ultrafastPlan(yield* Effect.promise(() => this.chatgptPlan())),
     };
   });
@@ -3753,7 +3795,7 @@ export class Agent extends DurableObject<Env> {
                 operation: "settings.model",
                 message: "Unknown model setting",
                 details:
-                  "Select a model from the pinned OpenAI or Anthropic catalog, a thinking level, a speed, auto-fallback or a review model",
+                  "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog, a thinking level, a speed, auto-fallback or a review model",
               }),
           ),
         );
@@ -3781,10 +3823,7 @@ export class Agent extends DurableObject<Env> {
 
       if (!enabled || metadata?.fellBackTo === message.model) return false;
 
-      const to = fallbackModel(message.model, {
-        openai: Option.isSome(yield* this.credentials.get("openai")),
-        anthropic: Option.isSome(yield* this.credentials.get("anthropic")),
-      });
+      const to = fallbackModel(message.model, yield* this.credentials.connected);
 
       if (!to) return false;
 
@@ -3883,13 +3922,7 @@ export class Agent extends DurableObject<Env> {
           const provider = modelProvider(model);
           const credential = yield* this.credentials.get(provider);
 
-          if (Option.isNone(credential))
-            return {
-              error:
-                provider === "anthropic"
-                  ? "Connect your Claude subscription first"
-                  : "Connect ChatGPT first",
-            };
+          if (Option.isNone(credential)) return { error: connectFirst(provider) };
         }
 
         // Effort follows what the (new) model accepts: unsupported levels become High.
@@ -3958,15 +3991,9 @@ export class Agent extends DurableObject<Env> {
         // A session started in a workspace works on its repository unless told otherwise.
         const workspace = input.workspace ?? joined?.workspace;
         const workspaceId = input.workspaceId ?? crypto.randomUUID();
-        const chatgpt = yield* this.credentials.get("openai");
-        const claude = yield* this.credentials.get("anthropic");
+        const connected = yield* this.credentials.connected;
         const defaults = yield* this.storedDefaults();
-
-        const defaultModel = effectiveDefaultModel(
-          defaults.model,
-          Option.isSome(chatgpt),
-          Option.isSome(claude),
-        );
+        const defaultModel = effectiveDefaultModel(defaults.model, connected);
 
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
         const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
@@ -3977,7 +4004,7 @@ export class Agent extends DurableObject<Env> {
               new OperationError({
                 operation: "session.model",
                 message: "Unknown model",
-                details: "Select a model from the pinned OpenAI or Anthropic catalog",
+                details: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog",
               }),
           ),
         );
@@ -3989,13 +4016,7 @@ export class Agent extends DurableObject<Env> {
           input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
         );
 
-        if (Option.isNone(provider === "anthropic" ? claude : chatgpt))
-          return {
-            error:
-              provider === "anthropic"
-                ? "Connect your Claude subscription first"
-                : "Connect ChatGPT first",
-          };
+        if (!connected[provider]) return { error: connectFirst(provider) };
 
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
@@ -4066,26 +4087,19 @@ export class Agent extends DurableObject<Env> {
 
   /** The model a run starts on: the automation's own while its subscription is connected. */
   private async automationAgent(automation: Automation): Promise<IntakeAgent | { error: string }> {
-    const { chatgpt, claude, stored } = await Effect.runPromise(
-      Effect.all({
-        chatgpt: this.credentials.get("openai"),
-        claude: this.credentials.get("anthropic"),
-        stored: this.storedDefaults(),
-      }),
+    const { connected, stored } = await Effect.runPromise(
+      Effect.all({ connected: this.credentials.connected, stored: this.storedDefaults() }),
     );
 
-    const openai = Option.isSome(chatgpt);
-    const anthropic = Option.isSome(claude);
-
-    if (!openai && !anthropic)
-      return { error: "Connect ChatGPT or your Claude subscription to run automations" };
+    if (!Object.values(connected).some(Boolean))
+      return {
+        error: "Connect ChatGPT, your Claude subscription or OpenCode Go to run automations",
+      };
 
     const own = automation.model;
 
     const modelId =
-      own && (modelProvider(own) === "anthropic" ? anthropic : openai)
-        ? own
-        : effectiveDefaultModel(stored.model, openai, anthropic);
+      own && connected[modelProvider(own)] ? own : effectiveDefaultModel(stored.model, connected);
 
     return {
       model: { provider: modelProvider(modelId), modelId },
@@ -5105,15 +5119,10 @@ export class Agent extends DurableObject<Env> {
           conversation.value.agent(BACKGROUND_CONTEXT),
         );
 
-        const provider = agent.model?.provider ?? "openai";
+        const provider = agent.model ? modelProvider(agent.model.modelId) : "openai";
 
         if (Option.isNone(yield* this.credentials.get(provider)))
-          return {
-            error:
-              provider === "anthropic"
-                ? "Connect your Claude subscription first"
-                : "Connect ChatGPT first",
-          };
+          return { error: connectFirst(provider) };
         yield* this.arm({ active: true });
 
         const imageBlocks = yield* attempt("screenshots.store", () =>
@@ -5810,12 +5819,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (Option.isNone(yield* this.credentials.get(provider)))
-          return {
-            error:
-              provider === "anthropic"
-                ? "Connect your Claude subscription first"
-                : "Connect ChatGPT first",
-          };
+          return { error: connectFirst(provider) };
         yield* this.arm({ active: true });
 
         const result = yield* this.coordination.spawn(parent.value.id, {
@@ -5857,12 +5861,7 @@ export class Agent extends DurableObject<Env> {
         const provider = modelProvider(child.model);
 
         if (Option.isNone(yield* this.credentials.get(provider)))
-          return {
-            error:
-              provider === "anthropic"
-                ? "Connect your Claude subscription first"
-                : "Connect ChatGPT first",
-          };
+          return { error: connectFirst(provider) };
         yield* this.arm({ active: true });
 
         const sent = yield* this.coordination.send(parent.value.id, {
