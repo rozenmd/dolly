@@ -95,8 +95,8 @@ const LISTED_THREADS = 10;
 /** Review items remembered per target, so long-lived PRs don't grow the doc without bound. */
 const MAX_SEEN_REVIEW_ITEMS = 500;
 
-/** Conflicted heads remembered per target. */
-const MAX_SEEN_CONFLICTS = 50;
+/** Heads remembered per target for each once-per-head notice. */
+const MAX_SEEN_HEADS = 50;
 
 export type CiTarget =
   | { kind: "pr_checks"; repository: string; number: number }
@@ -220,10 +220,18 @@ type CiCurrentWait = {
   poll?: PollState;
 };
 
+type ReportedChecks = {
+  key: string;
+  signature: string;
+  at: number;
+  /** Empty-check signatures are just head SHAs. Remember them even after other checks report. */
+  emptyHeads?: string[];
+};
+
 /** One wait per conversation, plus what the last wake reported so a re-armed wait won't repeat it. */
 const CiWaits = defineDoc<{
   current?: CurrentWait;
-  reported?: { key: string; signature: string; at: number };
+  reported?: ReportedChecks;
   /**
    * Review items (`review:<id>`, `thread:<first comment id>`) a wake already named for a target,
    * and how many wakes named new ones, so a re-armed wait never wakes twice for the same review.
@@ -394,8 +402,9 @@ function decideChecks(
     return {
       kind: "deliver",
       outcome: "finished",
-      headline: `${pr} has no checks`,
-      detail: `${pr} reported no checks on ${short(pull.headSha)} for ${Math.round((now - since) / 1000)}s.`,
+      headline: `${pr}: no checks have appeared on ${short(pull.headSha)} after ${Math.floor((now - since) / MINUTE)} minutes`,
+      detail:
+        "No checks have passed or failed. This is expected if the repository has no CI for this PR. Ask the owner whether checks are expected before calling it ready; if they are, check the workflow triggers and re-arm the wait.",
       signature,
     };
 
@@ -745,7 +754,7 @@ function decideChecksAndReviews(
 
     // Passing checks still awaiting the automatic review aren't settled: this wake mustn't record
     // them as reported, or a re-armed wait would never reach the review fallback for them.
-    const settles = ci.kind === "deliver" && (ci.outcome === "failed" || !awaited);
+    const settles = ci.kind === "deliver" && (ci.outcome !== "passed" || !awaited);
 
     return {
       kind: "deliver",
@@ -759,7 +768,7 @@ function decideChecksAndReviews(
 
   if (ci.kind !== "deliver") return ci;
 
-  if (awaited && ci.outcome !== "failed") {
+  if (awaited && ci.outcome === "passed") {
     const since = state.reviewWait?.headSha === head ? state.reviewWait.since : now;
 
     if (now - since < REVIEW_WAIT_MS) {
@@ -994,7 +1003,7 @@ async function poll(
   reads: CiReads,
   input: WaitInput,
   state: PollState,
-  reported: string | undefined,
+  reported: ReportedChecks | undefined,
   now: number,
   seen: { items: readonly string[]; rounds: number } = { items: [], rounds: 0 },
   conflicts: readonly string[] = [],
@@ -1016,14 +1025,19 @@ async function poll(
         readReviews(reads, target, seen),
       ]);
 
-      return decidePr({ ...input, target }, state, pull, reported, now, review, conflicts);
+      const signature =
+        !pull.checks.length && reported?.emptyHeads?.includes(pull.headSha)
+          ? pull.headSha
+          : reported?.signature;
+
+      return decidePr({ ...input, target }, state, pull, signature, now, review, conflicts);
     }
 
     return decideRun(
       input,
       state,
       await reads.workflowRun(target.repository, runTarget(target, input.createdAt)),
-      reported,
+      reported?.signature,
       now,
     );
   } catch (error) {
@@ -1057,7 +1071,7 @@ function ciWaitTask(reads: () => CiReads) {
 
         const reported =
           before?.reported?.key === key && runtime.now() - before.reported.at <= REPORT_TTL_MS
-            ? before.reported.signature
+            ? before.reported
             : undefined;
 
         const seen =
@@ -1109,8 +1123,22 @@ function ciWaitTask(reads: () => CiReads) {
           delete waits.current;
           delete index.waits[String(task.id)];
 
-          if (decision.signature !== undefined)
-            waits.reported = { key, signature: decision.signature, at: runtime.now() };
+          if (decision.signature !== undefined) {
+            // Only a neutral empty-check result reports a PR signature without passing or failing.
+            const emptyHeads =
+              task.input.target.kind === "pr_checks" && decision.outcome === "finished"
+                ? [...new Set([...(reported?.emptyHeads ?? []), decision.signature])].slice(
+                    -MAX_SEEN_HEADS,
+                  )
+                : reported?.emptyHeads;
+
+            waits.reported = {
+              key,
+              signature: decision.signature,
+              at: runtime.now(),
+              ...(emptyHeads && { emptyHeads }),
+            };
+          }
 
           if (decision.reviewItems?.length) {
             const prior = waits.reviewsSeen?.key === key ? waits.reviewsSeen : undefined;
@@ -1130,7 +1158,7 @@ function ciWaitTask(reads: () => CiReads) {
 
             waits.conflictsSeen = {
               key,
-              heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_CONFLICTS),
+              heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_HEADS),
               at: runtime.now(),
             };
           }
@@ -1687,7 +1715,7 @@ export class CiWaiter {
       now: status,
       timeout: iso(now + minutes * MINUTE),
       replaced: replaced.previous !== undefined,
-      note: "You'll be woken in this session when there's something to act on: a check fails, new review feedback lands, the PR conflicts with its base, everything settles (checks done and, where the automatic review is enabled, its review of the head posted), the PR closes, or the wait times out. End your turn now; don't sleep or poll. One wait per session; calling wait_for again replaces it.",
+      note: `You'll be woken in this session when there's something to act on: a check fails, new review feedback lands, no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, the PR conflicts with its base, everything settles (checks done and, where the automatic review is enabled, its review of the head posted), the PR closes, or the wait times out. End your turn now; don't sleep or poll. One wait per session; calling wait_for again replaces it.`,
     };
   }
 
@@ -1824,7 +1852,7 @@ export class CiWaiter {
     return [
       defineTool({
         name: "wait_for",
-        description: `End this turn cleanly and wake this same session later without sleeping in a tool call: register the wait, write the owner a normal status message and end your turn. A session_turn wait wakes when ANOTHER session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message, so use it after spawn_task or send_to_session instead of guessing a delay (session_id: a task you spawned, your parent, or in sessions started from the web app any session). To watch several, pass session_ids, or no session_id at all to watch every child you spawned: it wakes when the first working one ends its turn, says where the others stand, and skips ones already idle (listed as idle in the result); register it again for the next. An already idle target wakes you right away. For CI, use it instead of sleep or polling after pushing: kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref (branch, tag or commit sha), so it can be registered right after a push or tag before the run exists. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait, so just end your turn. CI waits only in sessions started from the web app.`,
+        description: `End this turn cleanly and wake this same session later without sleeping in a tool call: register the wait, write the owner a normal status message and end your turn. A session_turn wait wakes when ANOTHER session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message, so use it after spawn_task or send_to_session instead of guessing a delay (session_id: a task you spawned, your parent, or in sessions started from the web app any session). To watch several, pass session_ids, or no session_id at all to watch every child you spawned: it wakes when the first working one ends its turn, says where the others stand, and skips ones already idle (listed as idle in the result); register it again for the next. An already idle target wakes you right away. For CI, use it instead of sleep or polling after pushing: kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref (branch, tag or commit sha), so it can be registered right after a push or tag before the run exists. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait, so just end your turn. CI waits only in sessions started from the web app.`,
         parameters: obj({
           kind: oneOf(["pr_checks", "workflow_run", "session_turn"]),
           repository: opt(str({ description: "owner/name, for pr_checks and workflow_run" })),

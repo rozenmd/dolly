@@ -960,6 +960,73 @@ it("passing checks wake anyway when mergeability stays unknown", async () => {
   expect(wakes[0]).toContain("GitHub hasn't yet computed whether aaaaaaa merges cleanly into main");
 });
 
+it("reports missing checks once per head without waiting for the automatic review", async () => {
+  const created = await SELF.fetch("https://worker/api/automations", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Review pull requests",
+      prompt: "Review it.",
+      event: "pull_request",
+    }),
+  });
+
+  expect(created.status).toBe(201);
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+  const id = await root();
+
+  const arm = async (prior: number) => {
+    if (prior) await expect.poll(() => transcript(id)).toContain(`Woken ${prior}`);
+    await prompt(id, "Wait for CI");
+    await expect
+      .poll(async () => (await transcript(id)).split("Registered: ").length)
+      .toBe(prior + 2);
+  };
+
+  await arm(0);
+
+  for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
+  expect(wakes).toHaveLength(0);
+  await at(160_000);
+  await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
+  expect(wakes[0]).toContain(
+    "finished · PR #8: no checks have appeared on aaaaaaa after 2 minutes",
+  );
+  expect(wakes[0]).toContain("Ask the owner whether checks are expected");
+  expect(wakes[0]).toContain("automatic review hasn't posted");
+
+  await arm(1);
+
+  for (const ms of [200_000, 350_000, 500_000]) await at(ms);
+  expect(wakes).toHaveLength(1);
+  github.reviews = [automaticReview(60, head, "Safe to merge.")];
+  await at(650_000);
+  await expect.poll(() => wakes.length).toBe(2);
+  expect(wakes[1]).toContain("new review feedback on aaaaaaa");
+
+  await arm(2);
+  github.checks = [done("lint", "success")];
+
+  for (const ms of [700_000, 760_000]) await at(ms);
+  await expect.poll(() => wakes.length).toBe(3);
+  expect(wakes[2]).toContain("passed · PR #8: checks passed");
+
+  github.pull.sha = "b".repeat(40);
+  github.checks = [];
+  await arm(3);
+
+  for (const ms of [800_000, 930_000]) await at(ms);
+  await expect.poll(() => wakes.length).toBe(4);
+  expect(wakes[3]).toContain("no checks have appeared on bbbbbbb after 2 minutes");
+
+  // Even if the branch returns to an earlier head, its missing-check notice isn't new.
+  github.pull.sha = head;
+  await arm(4);
+
+  for (const ms of [980_000, 1_120_000, 1_260_000]) await at(ms);
+  expect(wakes).toHaveLength(4);
+}, 30_000);
+
 it("passing checks wait for the automatic review of their head, up to a timeout", async () => {
   const created = await SELF.fetch("https://worker/api/automations", {
     method: "POST",
