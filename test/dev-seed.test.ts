@@ -1,16 +1,11 @@
 import api from "../src/index";
 import { env } from "cloudflare:workers";
-import { beforeEach, expect, it } from "vite-plus/test";
-import { resetStorage } from "./storage";
+import { expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { DEV_SESSION_TITLE } from "../src/dev-seed";
 import { Snapshot } from "../src/transcript";
 
 const dev = { ...env, DEV_SIGNED_IN: "true" };
-
-beforeEach(async () => {
-  await resetStorage();
-});
 
 it("signs in without a cookie and serves a seeded transcript only with both dev bindings", async () => {
   // Without DEV_SIGNED_IN, or without the local Access bypass, nothing is seeded or signed in.
