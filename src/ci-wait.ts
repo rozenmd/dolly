@@ -222,7 +222,7 @@ type CiCurrentWait = {
 
 type ReportedChecks = {
   key: string;
-  signature: string;
+  signature?: string;
   at: number;
   /** Empty-check signatures are just head SHAs. Remember them even after other checks report. */
   emptyHeads?: string[];
@@ -313,6 +313,8 @@ type Decision =
       headline: string;
       detail: string;
       signature?: string;
+      /** This wake includes the missing-check notice, even if it cannot settle CI. */
+      emptyHead?: string;
       /** New review items this wake names, remembered so they never wake the session again. */
       reviewItems?: string[];
       /** The conflicted head this wake reports, remembered so it never wakes for it again. */
@@ -406,6 +408,7 @@ function decideChecks(
       detail:
         "No checks have passed or failed. This is expected if the repository has no CI for this PR. Ask the owner whether checks are expected before calling it ready; if they are, check the workflow triggers and re-arm the wait.",
       signature,
+      emptyHead: pull.headSha,
     };
 
   if (failed.length && !settled)
@@ -628,7 +631,7 @@ export function decidePr(
 
   const checks =
     decision.kind === "deliver"
-      ? decision.detail
+      ? [decision.emptyHead && decision.headline, decision.detail].filter(Boolean).join("\n")
       : `Checks: ${decision.state.lastSummary ?? "not read yet"}.`;
 
   const notice = `${input.target.repository}#${input.target.number}'s head ${short(head)} conflicts with ${base}. GitHub doesn't run pull_request workflows while a PR conflicts with its base, so CI won't run on it, and it can't merge, until the conflict is resolved. To resolve it: ${CONFLICT_STEPS}`;
@@ -647,6 +650,7 @@ export function decidePr(
     outcome: "failed",
     headline: `${what} on ${short(head)}`,
     detail: `${notice}\n${checks}`,
+    ...(decision.kind === "deliver" && decision.emptyHead && { emptyHead: decision.emptyHead }),
     conflictHead: head,
   };
 }
@@ -762,6 +766,7 @@ function decideChecksAndReviews(
       headline: ci.kind === "deliver" ? `${ci.headline}; ${what}` : `${pr}: ${what}`,
       detail: [checks, reviewDetail(facts, head), pendingNote, cap].filter(Boolean).join("\n"),
       ...(settles && ci.signature !== undefined && { signature: ci.signature }),
+      ...(ci.kind === "deliver" && ci.emptyHead && { emptyHead: ci.emptyHead }),
       reviewItems: fresh,
     };
   }
@@ -1123,20 +1128,17 @@ function ciWaitTask(reads: () => CiReads) {
           delete waits.current;
           delete index.waits[String(task.id)];
 
-          if (decision.signature !== undefined) {
-            // Only a neutral empty-check result reports a PR signature without passing or failing.
-            const emptyHeads =
-              task.input.target.kind === "pr_checks" && decision.outcome === "finished"
-                ? [...new Set([...(reported?.emptyHeads ?? []), decision.signature])].slice(
-                    -MAX_SEEN_HEADS,
-                  )
-                : reported?.emptyHeads;
-
+          if (decision.signature !== undefined || decision.emptyHead !== undefined) {
             waits.reported = {
+              ...reported,
               key,
-              signature: decision.signature,
               at: runtime.now(),
-              ...(emptyHeads && { emptyHeads }),
+              ...(decision.signature !== undefined && { signature: decision.signature }),
+              ...(decision.emptyHead !== undefined && {
+                emptyHeads: [
+                  ...new Set([...(reported?.emptyHeads ?? []), decision.emptyHead]),
+                ].slice(-MAX_SEEN_HEADS),
+              }),
             };
           }
 

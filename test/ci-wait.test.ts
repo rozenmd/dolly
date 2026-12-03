@@ -960,6 +960,45 @@ it("passing checks wake anyway when mergeability stays unknown", async () => {
   expect(wakes[0]).toContain("GitHub hasn't yet computed whether aaaaaaa merges cleanly into main");
 });
 
+it.each(["unknown with review", "conflict with review", "conflict alone"] as const)(
+  "remembers a missing-check notice delivered alongside %s",
+  async (scenario) => {
+    const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+    const id = await root();
+    await prompt(id, "Wait for CI");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+
+    for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
+    expect(wakes).toHaveLength(0);
+    const unknown = scenario === "unknown with review";
+    github.pull.mergeable = unknown ? null : false;
+    github.pull.mergeableState = unknown ? "unknown" : "dirty";
+
+    if (scenario !== "conflict alone") github.threads = [thread(601)];
+    await at(160_000);
+    await expect.poll(() => wakes.length).toBe(1);
+    expect(wakes[0]).toContain(unknown ? "finished · PR #8" : "failed · PR #8 conflicts with main");
+    expect(wakes[0]).toContain("no checks have appeared on aaaaaaa after 2 minutes");
+    expect(wakes[0]).toContain("No checks have passed or failed.");
+
+    if (scenario !== "conflict alone") expect(wakes[0]).toContain("comment 601");
+    await expect.poll(() => transcript(id)).toContain("Woken 1");
+
+    github.pull.mergeable = true;
+    github.pull.mergeableState = "clean";
+    await prompt(id, "Wait again");
+    await expect.poll(async () => (await transcript(id)).split("Registered: ").length).toBe(3);
+
+    for (const ms of [200_000, 350_000, 500_000]) await at(ms);
+    expect(wakes).toHaveLength(1);
+    github.checks = [done("lint", "success")];
+
+    for (const ms of [650_000, 710_000]) await at(ms);
+    await expect.poll(() => wakes.length).toBe(2);
+    expect(wakes[1]).toContain("passed · PR #8: checks passed");
+  },
+);
+
 it("reports missing checks once per head without waiting for the automatic review", async () => {
   const created = await SELF.fetch("https://worker/api/automations", {
     method: "POST",
