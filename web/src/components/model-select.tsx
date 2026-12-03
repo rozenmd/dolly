@@ -13,26 +13,16 @@ import {
   SPEEDS,
   effectiveSpeed as speedOn,
   fastSupported,
+  goModelInfo,
   modelEfforts,
   ultrafastSupported,
   type Speed,
 } from "../../../src/model-capabilities";
+import { useGoModels } from "../lib/opencode-go-models";
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
 const OPENCODE_GO = "OpenCode Go";
-
-/**
- * The OpenCode Go models Dolly offers (src/models.ts), named as OpenCode's console names them.
- * Their ids carry an `opencode-go/` prefix because Go also serves models with Claude and GPT ids.
- */
-const OPENCODE_GO_MODELS = new Map([
-  ["opencode-go/kimi-k3.1-pro", "Kimi K3.1 Pro"],
-  ["opencode-go/glm-5.3", "GLM-5.3"],
-  ["opencode-go/qwen3.8-max", "Qwen3.8 Max"],
-  ["opencode-go/minimax-m3", "MiniMax M3"],
-  ["opencode-go/qwen3.8-flash", "Qwen3.8 Flash"],
-]);
 
 const word = (part: string) =>
   /^(gpt|o\d)$/i.test(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1);
@@ -42,7 +32,8 @@ const word = (part: string) =>
  * "claude-opus-5-5" → "Claude Opus 5.5". Unknown IDs are prettified, never hidden.
  */
 export function modelName(id: string) {
-  const go = OPENCODE_GO_MODELS.get(id);
+  // OpenCode Go ids carry an `opencode-go/` prefix because Go also serves Claude and GPT ids.
+  const go = goModelInfo(id)?.name;
 
   if (go) return go;
 
@@ -62,7 +53,7 @@ export function modelName(id: string) {
 /** The compact name a pill has room for: "Claude Opus 5.5" → "Opus 5.5". */
 export const shortModelName = (id: string) => modelName(id).replace(/^Claude /, "");
 
-export const MODELS: PickerOption[] = [
+const SUBSCRIPTION_MODELS: PickerOption[] = [
   { value: "", label: "Default" },
   ...["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map((value) => ({
     value,
@@ -72,12 +63,20 @@ export const MODELS: PickerOption[] = [
   ...["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"].map(
     (value) => ({ value, label: modelName(value), group: CLAUDE }),
   ),
-  ...[...OPENCODE_GO_MODELS].map(([value, label]) => ({
-    value,
-    label,
-    group: OPENCODE_GO,
-  })),
 ];
+
+/**
+ * Every model a picker offers: ChatGPT's and Claude's, then the OpenCode Go models the account's
+ * own list allows (lib/opencode-go-models.ts), named as Pi's catalog names them.
+ */
+export function useModels(): PickerOption[] {
+  const go = useGoModels();
+
+  return [
+    ...SUBSCRIPTION_MODELS,
+    ...go.map((model) => ({ value: model.id, label: model.name, group: OPENCODE_GO })),
+  ];
+}
 
 /** Pi thinking levels. Providers clamp levels a model doesn't support to the nearest one. */
 export const EFFORTS: PickerOption[] = [
@@ -110,7 +109,7 @@ export function ModelPicker({
   defaultLabel?: string;
   onChange: (model: string) => void;
 }) {
-  const options = MODELS.map((model) =>
+  const options = useModels().map((model) =>
     model.value === "" ? { ...model, label: defaultLabel } : model,
   );
 
@@ -228,9 +227,10 @@ export function ModelControl({
   const resolved = model || defaultModel || "";
   const modelLabel = resolved ? shortModelName(resolved) : "Default";
   const effectiveSpeed = speedOn(speed, resolved, ultrafastAvailable);
+  const all = useModels();
 
   const models = offersDefault
-    ? MODELS.map((option) =>
+    ? all.map((option) =>
         option.value === ""
           ? {
               ...option,
@@ -239,7 +239,7 @@ export function ModelControl({
             }
           : option,
       )
-    : MODELS.filter((option) => option.value !== "");
+    : all.filter((option) => option.value !== "");
 
   // Like opensession, a speed the model or plan can't use isn't offered.
   const speedHints: Record<Speed, string | undefined> = {

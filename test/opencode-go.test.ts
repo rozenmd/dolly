@@ -2,16 +2,17 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
-import { OPENCODE_GO_MODELS } from "@earendil-works/pi-ai/providers/opencode-go.models";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { isTitleRequest, mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
-import { modelEfforts } from "../src/model-capabilities";
-import { opencodeGoCatalogIds } from "../src/models";
+import { fallbackTier, modelEfforts } from "../src/model-capabilities";
+import { titleModel } from "../src/model-defaults";
+import { GO_CATALOG } from "../src/opencode-go-catalog";
 
 const key = `oc_sk_${"k".repeat(40)}`;
 const USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
+const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 const COMPLETIONS_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 const MESSAGES_URL = "https://opencode.ai/inference/go/anthropic/v1/messages";
 
@@ -52,6 +53,31 @@ const usage = (rolling = 30) =>
       monthly: { status: "ok", percent: 50, resetsAt: "2027-01-01T00:00:00.000Z" },
     },
   });
+
+/** The models these tests' account allows: five Pi knows, one it doesn't. */
+const LISTED = ["kimi-k3.1-pro", "glm-5.3", "qwen3.8-max", "minimax-m3", "qwen3.8-flash"];
+
+/** GET /inference/go/v1/models, in the OpenAI list shape opencode.ai/docs/console/api/models gives. */
+const modelList = (ids: readonly string[]) =>
+  Response.json({
+    object: "list",
+    data: ids.map((id) => ({ id, object: "model", created: 1, owned_by: "opencode" })),
+  });
+
+/** What Settings reads about Go: whether it's connected and the models the key may use. */
+const GoStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  models: Schema.optional(Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String }))),
+  source: Schema.optional(Schema.String),
+  fetchedAt: Schema.optional(Schema.NullOr(Schema.Number)),
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  hidden: Schema.optional(Schema.Array(Schema.String)),
+});
+
+const goStatus = async (path = "/auth/opencode-go", method = "GET") =>
+  Schema.decodeUnknownSync(GoStatus)(await (await call(path, method)).json());
+
+const ids = (status: typeof GoStatus.Type) => status.models?.map((model) => model.id);
 
 /** A Chat Completions stream: text, or one tool call. */
 function completion(reply: { text: string } | { tool: string; args: object }) {
@@ -139,9 +165,13 @@ const sent = (input: RequestInfo | URL, init?: RequestInit): Sent => ({
   ),
 });
 
-const saveKey = () =>
+/** Saves the key with a list read just now, so no background read of the list starts. */
+const saveKey = (listed: readonly string[] | null = [...LISTED, "not-in-pi-yet"]) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:opencode-go", { type: "api_key", key });
+
+    if (listed)
+      await state.storage.put("opencode-go:models", { ids: listed, fetchedAt: Date.now() });
   });
 
 beforeEach(async () => {
@@ -154,6 +184,7 @@ beforeEach(async () => {
     }
 
     await state.storage.delete("settings:default-model");
+    await state.storage.delete("opencode-go:models");
   });
 });
 
@@ -203,7 +234,9 @@ it("checks an OpenCode Go key with the usage endpoint before saving it, and forg
   expect(await uncovered.text()).toContain("OpenCode Go subscription required.");
   expect(await (await call("/auth/opencode-go")).json()).toEqual({ connected: false });
 
+  // Saving reads the key's usage, then its model list.
   fetch.mockImplementationOnce(async () => usage());
+  fetch.mockImplementationOnce(async () => modelList(LISTED));
   const saved = await call("/auth/opencode-go", "PUT", { key: ` ${key}\n` });
   expect(await saved.json()).toEqual({ connected: true });
 
@@ -211,12 +244,21 @@ it("checks an OpenCode Go key with the usage endpoint before saving it, and forg
   expect(check.url).toBe(USAGE_URL);
   expect(check.headers.get("authorization")).toBe(`Bearer ${key}`);
   expect(check.headers.get("user-agent")).toMatch(/^dolly\//);
-  expect(fetch).toHaveBeenCalledTimes(3);
+  const list = sent(fetch.mock.calls[3]![0], fetch.mock.calls[3]![1]);
+  expect(list.url).toBe(MODELS_URL);
+  expect(list.headers.get("authorization")).toBe(`Bearer ${key}`);
+  expect(list.headers.get("user-agent")).toMatch(/^dolly\//);
+  expect(fetch).toHaveBeenCalledTimes(4);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     expect(await state.storage.get("credential:opencode-go")).toEqual({ type: "api_key", key });
   });
-  expect(await (await call("/auth/opencode-go")).json()).toEqual({ connected: true });
+  expect(await goStatus()).toMatchObject({
+    connected: true,
+    source: "live",
+    error: null,
+    models: LISTED.map((id) => ({ id: `opencode-go/${id}` })),
+  });
 
   // The check's meters are the first report: rolling, weekly and monthly as 5h, 7d and Monthly.
   expect(await goReport()).toMatchObject({
@@ -234,7 +276,7 @@ it("checks an OpenCode Go key with the usage endpoint before saving it, and forg
   // A refresh reads the usage endpoint again.
   fetch.mockImplementationOnce(async () => usage(64));
   expect((await goReport(true))?.usage?.windows[0]).toMatchObject({ label: "5h", usedPercent: 64 });
-  expect(String(fetch.mock.calls[3]![0])).toBe(USAGE_URL);
+  expect(String(fetch.mock.calls[4]![0])).toBe(USAGE_URL);
 
   // A failed refresh keeps the last numbers and redacts the key from the error.
   fetch.mockImplementationOnce(async () => new Response(`down ${key}`, { status: 502 }));
@@ -247,6 +289,7 @@ it("checks an OpenCode Go key with the usage endpoint before saving it, and forg
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     expect(await state.storage.get("credential:opencode-go")).toBeUndefined();
     expect(await state.storage.get("usage:opencode-go")).toBeUndefined();
+    expect(await state.storage.get("opencode-go:models")).toBeUndefined();
   });
   expect(await goReport()).toEqual({ providerId: "opencode-go", connected: false, usage: null });
 });
@@ -374,8 +417,17 @@ it("routes prefixed ids to OpenCode Go and keeps existing ids on their own subsc
   const luna = await call("/sessions", "POST", { model: "gpt-6-luna" });
   expect(luna.status).toBe(409);
   expect(await luna.json()).toEqual({ error: "Connect ChatGPT first" });
-  // Only the curated Go models are offered.
-  expect((await call("/sessions", "POST", { model: "opencode-go/gpt-6-luna" })).status).toBe(400);
+  // Go's own GPT-6 Luna is a model Dolly can run, but this account's list doesn't allow it.
+  const unlisted = await call("/sessions", "POST", { model: "opencode-go/gpt-6-luna" });
+  expect(unlisted.status).toBe(409);
+  expect(await unlisted.text()).toContain("isn't in your OpenCode Go models");
+  // Ids Pi doesn't know, and Gemini (its model is in the URL), aren't models at all.
+  expect((await call("/sessions", "POST", { model: "opencode-go/not-in-pi-yet" })).status).toBe(
+    400,
+  );
+  expect((await call("/sessions", "POST", { model: "opencode-go/gemini-4-argon" })).status).toBe(
+    400,
+  );
 
   // A Go default applies while Go is connected, and gives way once it isn't.
   expect(
@@ -444,6 +496,7 @@ it("drops a usage refresh that finishes after the key was replaced", async () =>
     return usage(96);
   });
   fetch.mockImplementationOnce(async () => usage(3));
+  fetch.mockImplementationOnce(async () => modelList(LISTED));
 
   const refresh = goReport(true);
   await expect.poll(() => fetch.mock.calls.length).toBe(1);
@@ -457,9 +510,163 @@ it("drops a usage refresh that finishes after the key was replaced", async () =>
   expect((await goReport())?.usage?.windows[0]).toMatchObject({ label: "5h", usedPercent: 3 });
 });
 
-it("offers each Go model the efforts Pi's catalog gives it", () => {
-  for (const id of opencodeGoCatalogIds)
-    expect(modelEfforts(`opencode-go/${id}`)).toEqual(
-      getSupportedThinkingLevels(OPENCODE_GO_MODELS[id]),
-    );
+it("offers each Go model the efforts Pi's catalog gives it, and a tier from its price", () => {
+  for (const [id, model] of GO_CATALOG)
+    expect(modelEfforts(`opencode-go/${id}`)).toEqual(getSupportedThinkingLevels(model));
+
+  // The tiers fallback routing used for the first curated models still come out the same.
+  expect(LISTED.map((id) => [id, fallbackTier(`opencode-go/${id}`)])).toEqual([
+    ["kimi-k3.1-pro", 2],
+    ["glm-5.3", 2],
+    ["qwen3.8-max", 2],
+    ["minimax-m3", 1],
+    ["qwen3.8-flash", 0],
+  ]);
+  expect(fallbackTier("opencode-go/deepseek-v4.1-flash")).toBe(0);
+  expect(GO_CATALOG.has("gemini-4-argon")).toBe(false);
+});
+
+it("titles on the account's cheapest Go model, unless another subscription's is cheaper", () => {
+  const prices = new Map([
+    ["claude-haiku-5-5", 0.6],
+    ["gpt-6-luna", 0.6],
+    ["opencode-go/deepseek-v4.1-flash", 0.75],
+    ["opencode-go/qwen3.8-flash", 0.62],
+    ["opencode-go/kimi-k3.1-pro", 12],
+  ]);
+
+  const cost = (id: string) => prices.get(id);
+  const only = { openai: false, anthropic: false, "opencode-go": true };
+  const withClaude = { ...only, anthropic: true };
+
+  expect(
+    titleModel(
+      "opencode-go",
+      only,
+      ["opencode-go/kimi-k3.1-pro", "opencode-go/qwen3.8-flash"],
+      cost,
+    ),
+  ).toBe("opencode-go/qwen3.8-flash");
+  // DeepSeek alone runs titles while Go is the only subscription...
+  expect(titleModel("opencode-go", only, ["opencode-go/deepseek-v4.1-flash"], cost)).toBe(
+    "opencode-go/deepseek-v4.1-flash",
+  );
+  // ...and gives way to Haiku, which Pi prices lower, once Claude is connected too.
+  expect(titleModel("opencode-go", withClaude, ["opencode-go/deepseek-v4.1-flash"], cost)).toBe(
+    "claude-haiku-5-5",
+  );
+  expect(titleModel("anthropic", withClaude, [], cost)).toBe("claude-haiku-5-5");
+});
+
+it("offers DeepSeek alone until the account's list has been read, and says why", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  fetch.mockImplementationOnce(async () => usage());
+  fetch.mockImplementationOnce(async () => new Response(`upstream down ${key}`, { status: 502 }));
+
+  // The key still saves: the list failing doesn't make the key wrong.
+  const saved = await (
+    await call("/auth/opencode-go", "PUT", { key })
+  ).json<{
+    connected: boolean;
+    modelsError?: string;
+  }>();
+
+  expect(saved.connected).toBe(true);
+  expect(saved.modelsError).toContain("HTTP 502");
+  expect(saved.modelsError).not.toContain(key);
+
+  const status = await goStatus();
+  expect(status).toMatchObject({ connected: true, source: "fallback", fetchedAt: null });
+  expect(ids(status)).toEqual(["opencode-go/deepseek-v4.1-flash"]);
+  expect(status.error).toContain("HTTP 502");
+
+  // New sessions start on DeepSeek; a model the account may have but Dolly hasn't seen is refused.
+  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
+    model: "opencode-go/deepseek-v4.1-flash",
+  });
+  expect((await call("/sessions", "POST", { model: "opencode-go/glm-5.3" })).status).toBe(409);
+
+  // Refresh models reads the list again; ids Pi doesn't know are hidden and named.
+  fetch.mockImplementationOnce(async () =>
+    modelList(["glm-5.3", "gemini-4-argon", "not-in-pi-yet", "glm-5.3"]),
+  );
+  const refreshed = await goStatus("/auth/opencode-go/models", "POST");
+  expect(refreshed).toMatchObject({ source: "live", error: null });
+  expect(ids(refreshed)).toEqual(["opencode-go/glm-5.3"]);
+  expect(refreshed.hidden).toEqual(["gemini-4-argon", "not-in-pi-yet"]);
+});
+
+it("keeps the last list that worked when a refresh fails", async () => {
+  await saveKey(["glm-5.3", "qwen3.8-flash"]);
+  const fetch = vi.spyOn(globalThis, "fetch");
+  fetch.mockImplementationOnce(async () => Response.json({ error: "nope" }, { status: 500 }));
+
+  const failed = await goStatus("/auth/opencode-go/models", "POST");
+  expect(failed).toMatchObject({ source: "live" });
+  expect(ids(failed)).toEqual(["opencode-go/glm-5.3", "opencode-go/qwen3.8-flash"]);
+  expect(failed.error).toContain("HTTP 500");
+
+  // A list Dolly can't read is a failure too, and still keeps the last one.
+  fetch.mockImplementationOnce(async () => Response.json({ models: ["glm-5.3"] }));
+  const unreadable = await goStatus("/auth/opencode-go/models", "POST");
+  expect(ids(unreadable)).toEqual(["opencode-go/glm-5.3", "opencode-go/qwen3.8-flash"]);
+  expect(unreadable.error).toContain("can't read");
+});
+
+it("reads a day-old list again in the background without holding up the request", async () => {
+  await saveKey(["glm-5.3"]);
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("opencode-go:models", {
+      ids: ["glm-5.3"],
+      fetchedAt: Date.now() - 2 * 24 * 60 * 60 * 1000,
+    });
+  });
+
+  const fetch = vi.spyOn(globalThis, "fetch");
+  fetch.mockImplementationOnce(async () => modelList(["glm-5.3", "minimax-m3"]));
+
+  // This read answers with the stored list; the next one has the new list.
+  expect(ids(await goStatus())).toEqual(["opencode-go/glm-5.3"]);
+  await expect
+    .poll(async () => ids(await goStatus()))
+    .toEqual(["opencode-go/glm-5.3", "opencode-go/minimax-m3"]);
+  expect(String(fetch.mock.calls[0]![0])).toBe(MODELS_URL);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("falls back from a saved Go model the account's list no longer allows", async () => {
+  await saveKey(["glm-5.3", "qwen3.8-max", "qwen3.8-flash"]);
+
+  expect(
+    await (await call("/settings/model", "PUT", { model: "opencode-go/glm-5.3" })).json(),
+  ).toMatchObject({ effective: "opencode-go/glm-5.3" });
+  const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
+
+  const fetch = vi.spyOn(globalThis, "fetch");
+  fetch.mockImplementationOnce(async () => modelList(["qwen3.8-max", "qwen3.8-flash"]));
+  await goStatus("/auth/opencode-go/models", "POST");
+
+  // The default gives way to the strongest model still allowed, as for a disconnected one.
+  expect(await (await call("/settings/model")).json()).toMatchObject({
+    model: "opencode-go/glm-5.3",
+    effective: "opencode-go/qwen3.8-max",
+  });
+  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
+    model: "opencode-go/qwen3.8-max",
+  });
+
+  // A session already on GLM is told to pick another model rather than failing upstream.
+  const sent = await call(`/sessions/${id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(409);
+  expect(await sent.text()).toContain("isn't in your OpenCode Go models");
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Switching it to an allowed model works.
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { model: "opencode-go/qwen3.8-flash" })).status,
+  ).toBe(200);
 });

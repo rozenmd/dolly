@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import * as Schema from "effect/Schema";
-import { opencodeGoStatus, request } from "../lib/api";
+import {
+  opencodeGoStatus,
+  refreshOpenCodeGoModels,
+  request,
+  type OpenCodeGoStatus,
+} from "../lib/api";
+import { setGoModels } from "../lib/opencode-go-models";
 import { Input } from "./ui";
 
 const Probe = Schema.Struct({
@@ -13,7 +19,7 @@ const Probe = Schema.Struct({
 
 /**
  * The OpenCode Go row in Settings > Models: paste a Console API key (checked against Go before
- * it is saved), run a live test, or disconnect.
+ * it is saved), see and refresh the models the account allows, run a live test, or disconnect.
  */
 export function OpenCodeGoConnection({
   onConnection,
@@ -27,17 +33,24 @@ export function OpenCodeGoConnection({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [probe, setProbe] = useState<typeof Probe.Type | null>(null);
+  const [status, setStatus] = useState<OpenCodeGoStatus | null>(null);
   const notify = useRef(onConnection);
   notify.current = onConnection;
+
+  function show(next: OpenCodeGoStatus) {
+    setStatus(next);
+    setConnected(next.connected);
+    setGoModels(next);
+    notify.current(next.connected);
+  }
 
   useEffect(() => {
     let active = true;
     opencodeGoStatus().then(
       (status) => {
         if (!active) return;
-        setConnected(status.connected);
+        show(status);
         setLoaded(true);
-        notify.current(status.connected);
       },
       (cause: unknown) => {
         if (active)
@@ -68,10 +81,9 @@ export function OpenCodeGoConnection({
     void run(async () => {
       await request("/auth/opencode-go", { key }, undefined, "PUT");
       setKey("");
-      setConnected(true);
       setProbe(null);
       setExpanded(false);
-      notify.current(true);
+      show(await opencodeGoStatus());
     });
   }
 
@@ -80,10 +92,13 @@ export function OpenCodeGoConnection({
 
     void run(async () => {
       await request("/auth/opencode-go", undefined, undefined, "DELETE");
-      setConnected(false);
       setProbe(null);
-      notify.current(false);
+      show({ connected: false });
     });
+  }
+
+  function refresh() {
+    void run(async () => show(await refreshOpenCodeGoModels()));
   }
 
   function test() {
@@ -159,6 +174,7 @@ export function OpenCodeGoConnection({
           </div>
         </div>
       )}
+      {connected && status && <GoModelList status={status} pending={pending} onRefresh={refresh} />}
       {probe && (
         <div
           role={probe.ok ? "status" : "alert"}
@@ -179,5 +195,55 @@ export function OpenCodeGoConnection({
         </p>
       )}
     </>
+  );
+}
+
+/**
+ * The models the saved key may use. While Dolly has no list from the account it offers DeepSeek
+ * alone, which serves only once the Go workspace allows it, so the card says how to enable it.
+ */
+function GoModelList({
+  status,
+  pending,
+  onRefresh,
+}: {
+  status: OpenCodeGoStatus;
+  pending: boolean;
+  onRefresh: () => void;
+}) {
+  const names = (status.models ?? []).map((model) => model.name).join(", ");
+  const hidden = status.hidden ?? [];
+
+  return (
+    <div className="go-models field-help" aria-label="OpenCode Go models">
+      {status.source === "fallback" ? (
+        <p role="alert">
+          {status.fetchedAt == null
+            ? "Couldn't load your models"
+            : "None of your models are ones Dolly can run"}
+          ; showing {names || "DeepSeek"}. Enable it in OpenCode Console &gt; Privacy &gt; Regions
+          if requests fail.
+        </p>
+      ) : (
+        <p>
+          Your models: {names}
+          {status.fetchedAt != null && ` · updated ${new Date(status.fetchedAt).toLocaleString()}`}
+        </p>
+      )}
+      {hidden.length > 0 && (
+        <p>Not offered (Dolly doesn't know how to call them yet): {hidden.join(", ")}</p>
+      )}
+      {status.error && (
+        <p className="error-text">
+          {status.source === "live" ? "Last refresh failed, keeping this list: " : ""}
+          {status.error}
+        </p>
+      )}
+      <div className="modal-actions">
+        <button type="button" className="secondary-button" disabled={pending} onClick={onRefresh}>
+          Refresh models
+        </button>
+      </div>
+    </div>
   );
 }

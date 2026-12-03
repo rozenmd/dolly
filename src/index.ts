@@ -463,6 +463,14 @@ app.post("/api/auth/opencode-go/test", (c) =>
   ),
 );
 
+/** Settings' Refresh models: read the account's Go model list now and answer with the status. */
+app.post("/api/auth/opencode-go/models", (c) =>
+  handle(
+    c,
+    rpc("opencode-go.models.refresh", async () => c.json(await owner(c).opencodeGoRefreshModels())),
+  ),
+);
+
 app.delete("/api/auth/opencode-go", (c) =>
   handle(
     c,

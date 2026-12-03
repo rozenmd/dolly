@@ -16,20 +16,36 @@ const CLAUDE_EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "ma
 const ALL_EFFORTS: readonly Effort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
- * OpenCode Go models' levels: what Pi's `getSupportedThinkingLevels` reports for their catalog
- * entries (opencode-go.models.js). test/opencode-go.test.ts checks they still match.
+ * What Dolly knows about each OpenCode Go model it can run: Dolly's prefixed id, the name Go gives
+ * it, its efforts (Pi's `getSupportedThinkingLevels`), its fallback tier and whether a turn that
+ * falls back onto it keeps attached PDFs and images. The Worker registers Pi's whole catalog
+ * (opencode-go-catalog.ts); the web app registers the models the account's list allows, as the
+ * status endpoint reports them. Which of these an account may use is decided elsewhere.
  */
-const OPENCODE_GO_EFFORTS = new Map<string, readonly Effort[]>([
-  ["opencode-go/kimi-k3.1-pro", ["low", "high", "max"]],
-  ["opencode-go/glm-5.3", ["low", "high", "max"]],
-  ["opencode-go/qwen3.8-max", ["off", "minimal", "low", "medium", "high"]],
-  ["opencode-go/minimax-m3", ["off", "minimal", "low", "medium", "high"]],
-  ["opencode-go/qwen3.8-flash", ["off", "minimal", "low", "medium", "high"]],
-]);
+export type GoModelInfo = {
+  id: string;
+  name: string;
+  efforts: readonly Effort[];
+  tier: number;
+  /** Pi's price in USD per million tokens, for picking the cheapest model and the strongest. */
+  cost: { input: number; output: number };
+  /** On the Anthropic Messages or Responses API and accepts images: PDFs and images survive. */
+  keepsFiles: boolean;
+};
+
+const GO_MODELS = new Map<string, GoModelInfo>();
+
+/** Remember Go models' capabilities; later registrations of the same id replace earlier ones. */
+export function registerGoModels(models: Iterable<GoModelInfo>) {
+  for (const model of models) GO_MODELS.set(model.id, model);
+}
+
+/** A registered Go model, by Dolly's prefixed id. */
+export const goModelInfo = (model: string) => GO_MODELS.get(model);
 
 /** The efforts a model accepts, in order. Unknown models accept every Pi level. */
 export function modelEfforts(model: string): readonly Effort[] {
-  const go = OPENCODE_GO_EFFORTS.get(model);
+  const go = GO_MODELS.get(model)?.efforts;
 
   if (go) return go;
 
@@ -132,17 +148,11 @@ const FALLBACK_TIER = new Map<string, number>(
     "gpt-5.5": 2,
     "claude-sonnet-5-5": 1,
     "claude-haiku-5-5": 0,
-    // OpenCode Go's open models rank below the subscriptions' flagships: a session never falls
-    // from Opus or a GPT-6 model onto them, but Sonnet or GPT-5.5 may move up to Kimi or GLM.
-    "opencode-go/kimi-k3.1-pro": 2,
-    "opencode-go/glm-5.3": 2,
-    "opencode-go/qwen3.8-max": 2,
-    "opencode-go/minimax-m3": 1,
-    "opencode-go/qwen3.8-flash": 0,
   }),
 );
 
-export const fallbackTier = (model: string) => FALLBACK_TIER.get(model) ?? 1;
+export const fallbackTier = (model: string) =>
+  FALLBACK_TIER.get(model) ?? GO_MODELS.get(model)?.tier ?? 1;
 
 /**
  * Fallback destinations, most desirable first. Fable is never one: its weekly credit pool is
@@ -156,13 +166,19 @@ const FALLBACK_DESTINATIONS = [
   "gpt-6-luna",
   "claude-sonnet-5-5",
   "claude-haiku-5-5",
-  // Last within each tier, so they're chosen only when no ChatGPT or Claude model qualifies.
-  // Only Go's Anthropic Messages models: a turn that falls back keeps its attached PDFs (and
-  // images) there, while Kimi and GLM, on Chat Completions, would get only a PDF's name.
-  "opencode-go/qwen3.8-max",
-  "opencode-go/minimax-m3",
-  "opencode-go/qwen3.8-flash",
 ];
+
+/**
+ * Go models a session may fall onto, after every ChatGPT and Claude model, strongest and then
+ * most expensive first. Only those that keep attached PDFs and images (Anthropic Messages or
+ * Responses, with image input): Chat Completions models would get only a PDF's name. Which
+ * of them an account may use is up to `usable`.
+ */
+const goDestinations = () =>
+  [...GO_MODELS.values()]
+    .filter((model) => model.keepsFiles)
+    .sort((a, b) => b.tier - a.tier || b.cost.output - a.cost.output || a.id.localeCompare(b.id))
+    .map((model) => model.id);
 
 /**
  * The model to continue on after `current` ran out, or undefined. Candidates are the destination
@@ -174,9 +190,9 @@ const FALLBACK_DESTINATIONS = [
 export function nextFallbackModel(current: string, usable: (model: string) => boolean) {
   const tier = fallbackTier(current);
 
-  const candidates = FALLBACK_DESTINATIONS.filter((model) => model !== current && usable(model));
-
-  const rank = (model: string) => FALLBACK_DESTINATIONS.indexOf(model);
+  const destinations = [...FALLBACK_DESTINATIONS, ...goDestinations()];
+  const candidates = destinations.filter((model) => model !== current && usable(model));
+  const rank = (model: string) => destinations.indexOf(model);
 
   const [next] = candidates
     .filter((model) => fallbackTier(model) >= tier)

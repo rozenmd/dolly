@@ -154,9 +154,7 @@ import {
   NewSession,
   SessionSettings,
   DefaultModelSetting,
-  CHEAPEST_MODEL,
   PROVIDER_NAMES,
-  connectFirst,
   type Connected,
 } from "./models";
 import {
@@ -197,10 +195,15 @@ import {
 } from "./usage";
 import {
   OPENCODE_GO,
+  OPENCODE_GO_MODELS_KEY,
   OpenCodeGoProbe,
   OpenCodeGoSetup,
+  goModelList,
+  goModelsDue,
+  readGoModels,
   opencodeGoProvider,
   opencodeGoStatus,
+  refreshOpenCodeGoModels,
   saveOpenCodeGo,
   testOpenCodeGo,
 } from "./opencode-go";
@@ -309,6 +312,9 @@ import {
   defaultsView,
   effectiveDefaultModel,
   fallbackModel,
+  modelAvailable,
+  modelUnavailable,
+  titleModel,
   withServiceTier,
   chatgptPlan,
   quotaExhausted,
@@ -2189,19 +2195,26 @@ export class Agent extends DurableObject<Env> {
     prompt: (clean: (text: string) => string) => string,
     sanitize: (raw: string) => string,
   ): Promise<{ title: string; model: string } | { error: string; model?: string }> {
-    const { connected, stored } = await Effect.runPromise(
-      Effect.all({ connected: this.credentials.connected, stored: this.storedDefaults() }),
+    const { access, stored } = await Effect.runPromise(
+      Effect.all({ access: this.modelAccess, stored: this.storedDefaults() }),
     );
 
+    const { connected, goModels } = access;
     const secrets = await this.titleSecrets();
-    const provider = modelProvider(effectiveDefaultModel(stored.model, connected));
+    const defaultProvider = modelProvider(effectiveDefaultModel(stored.model, connected, goModels));
 
-    if (!connected[provider])
+    if (!connected[defaultProvider])
       return {
-        error: `Connect ${provider === "anthropic" ? "Claude" : PROVIDER_NAMES[provider]} to generate titles`,
+        error: `Connect ${defaultProvider === "anthropic" ? "Claude" : PROVIDER_NAMES[defaultProvider]} to generate titles`,
       };
 
-    const modelId = CHEAPEST_MODEL[provider];
+    const modelId = titleModel(defaultProvider, connected, goModels, (id) => {
+      const cost = this.models.getModel(modelProvider(id), id)?.cost;
+
+      return cost && cost.input + cost.output;
+    });
+
+    const provider = modelProvider(modelId);
     const model = this.models.getModel(provider, modelId);
 
     if (!model) return { error: `${modelId} is not in the ${provider} model catalog` };
@@ -2926,16 +2939,16 @@ export class Agent extends DurableObject<Env> {
           return { status: 202 as const };
         }
 
-        const connected = yield* this.credentials.connected;
+        const access = yield* this.modelAccess;
 
-        if (!Object.values(connected).some(Boolean)) return { status: 503 as const };
+        if (!Object.values(access.connected).some(Boolean)) return { status: 503 as const };
 
         const review = verified.kind === "review" ? verified.review : undefined;
         const automation = review && reviewer;
 
         const agent = automation
           ? yield* attempt("github.review.agent", () => this.automationAgent(automation))
-          : yield* this.intakeAgent(connected);
+          : yield* this.intakeAgent(access);
 
         if ("error" in agent) return { status: 503 as const };
 
@@ -3136,11 +3149,11 @@ export class Agent extends DurableObject<Env> {
         )
           return { status: 200 as const };
 
-        const connected = yield* this.credentials.connected;
+        const access = yield* this.modelAccess;
 
-        if (!Object.values(connected).some(Boolean)) return { status: 503 as const };
+        if (!Object.values(access.connected).some(Boolean)) return { status: 503 as const };
 
-        const agent = yield* this.intakeAgent(connected);
+        const agent = yield* this.intakeAgent(access);
 
         const text = slackPromptText(event.text ?? "", profile.botUserId);
 
@@ -3710,7 +3723,18 @@ export class Agent extends DurableObject<Env> {
   }
 
   opencodeGoStatus() {
-    return Effect.runPromise(opencodeGoStatus(this.credentials));
+    return Effect.runPromise(
+      this.modelAccess.pipe(Effect.andThen(opencodeGoStatus(this.credentials))),
+    );
+  }
+
+  /** Read the account's Go model list now (Settings' Refresh models), then report the status. */
+  opencodeGoRefreshModels() {
+    return Effect.runPromise(
+      refreshOpenCodeGoModels(this.credentials).pipe(
+        Effect.andThen(opencodeGoStatus(this.credentials)),
+      ),
+    );
   }
 
   /** Save a Console API key after Go's usage endpoint accepts it (opencode-go.ts). */
@@ -3727,7 +3751,17 @@ export class Agent extends DurableObject<Env> {
   opencodeGoLogout() {
     return Effect.runPromise(
       this.credentials
-        .locked(this.credentials.remove(OPENCODE_GO))
+        .locked(
+          this.credentials
+            .remove(OPENCODE_GO)
+            .pipe(
+              Effect.andThen(
+                attempt("opencode-go.models.clear", () =>
+                  this.ctx.storage.delete(OPENCODE_GO_MODELS_KEY),
+                ),
+              ),
+            ),
+        )
         .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, OPENCODE_GO))))
         .pipe(Effect.as({ connected: false })),
     );
@@ -3745,14 +3779,47 @@ export class Agent extends DurableObject<Env> {
   private storedDefaults = () =>
     attempt("settings.model.read", () => readDefaults(this.ctx.storage));
 
+  /** Set while a background read of the Go model list runs, so uses don't start another. */
+  private goModelsRefreshing = false;
+
+  /**
+   * Which subscriptions are connected and which Go models the account allows (opencode-go.ts
+   * `goModelList`). A stale or missing list is read again in the background: this use goes on
+   * with the list stored now.
+   */
+  private modelAccess = Effect.gen({ self: this }, function* () {
+    const connected = yield* this.credentials.connected;
+    const stored = yield* readGoModels(this.ctx.storage);
+
+    if (connected[OPENCODE_GO] && !this.goModelsRefreshing && goModelsDue(stored)) {
+      this.goModelsRefreshing = true;
+      this.ctx.waitUntil(
+        Effect.runPromise(
+          refreshOpenCodeGoModels(this.credentials).pipe(
+            Effect.ignore,
+            Effect.ensuring(Effect.sync(() => (this.goModelsRefreshing = false))),
+          ),
+        ),
+      );
+    }
+
+    return { connected, goModels: goModelList(stored).models };
+  });
+
   /**
    * Model and effort for a session GitHub or Slack starts: the owner's effective defaults. An
    * automatic review runs on its automation's model instead (automationAgent).
    */
-  private intakeAgent = (connected: Connected) =>
+  private intakeAgent = ({
+    connected,
+    goModels,
+  }: {
+    connected: Connected;
+    goModels: readonly string[];
+  }) =>
     this.storedDefaults().pipe(
       Effect.map((stored): IntakeAgent => {
-        const modelId = effectiveDefaultModel(stored.model, connected);
+        const modelId = effectiveDefaultModel(stored.model, connected, goModels);
 
         return {
           model: { provider: modelProvider(modelId), modelId },
@@ -3762,11 +3829,11 @@ export class Agent extends DurableObject<Env> {
     );
 
   private defaultsView = Effect.fn("Agent.defaultsView")(function* (this: Agent) {
-    const connected = yield* this.credentials.connected;
+    const { connected, goModels } = yield* this.modelAccess;
     const stored = yield* this.storedDefaults();
 
     return {
-      ...defaultsView(stored, connected),
+      ...defaultsView(stored, connected, goModels),
       ultrafastAvailable: ultrafastPlan(yield* Effect.promise(() => this.chatgptPlan())),
     };
   });
@@ -3823,7 +3890,8 @@ export class Agent extends DurableObject<Env> {
 
       if (!enabled || metadata?.fellBackTo === message.model) return false;
 
-      const to = fallbackModel(message.model, yield* this.credentials.connected);
+      const { connected, goModels } = yield* this.modelAccess;
+      const to = fallbackModel(message.model, connected, goModels);
 
       if (!to) return false;
 
@@ -3919,10 +3987,10 @@ export class Agent extends DurableObject<Env> {
         const { model, thinkingLevel, speed, autoFallback } = settings;
 
         if (model !== undefined) {
-          const provider = modelProvider(model);
-          const credential = yield* this.credentials.get(provider);
+          const { connected, goModels } = yield* this.modelAccess;
+          const unavailable = modelUnavailable(model, connected, goModels);
 
-          if (Option.isNone(credential)) return { error: connectFirst(provider) };
+          if (unavailable) return { error: unavailable };
         }
 
         // Effort follows what the (new) model accepts: unsupported levels become High.
@@ -3991,9 +4059,9 @@ export class Agent extends DurableObject<Env> {
         // A session started in a workspace works on its repository unless told otherwise.
         const workspace = input.workspace ?? joined?.workspace;
         const workspaceId = input.workspaceId ?? crypto.randomUUID();
-        const connected = yield* this.credentials.connected;
+        const { connected, goModels } = yield* this.modelAccess;
         const defaults = yield* this.storedDefaults();
-        const defaultModel = effectiveDefaultModel(defaults.model, connected);
+        const defaultModel = effectiveDefaultModel(defaults.model, connected, goModels);
 
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
         const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
@@ -4016,7 +4084,9 @@ export class Agent extends DurableObject<Env> {
           input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
         );
 
-        if (!connected[provider]) return { error: connectFirst(provider) };
+        const unavailable = modelUnavailable(modelId, connected, goModels);
+
+        if (unavailable) return { error: unavailable };
 
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
@@ -4087,9 +4157,11 @@ export class Agent extends DurableObject<Env> {
 
   /** The model a run starts on: the automation's own while its subscription is connected. */
   private async automationAgent(automation: Automation): Promise<IntakeAgent | { error: string }> {
-    const { connected, stored } = await Effect.runPromise(
-      Effect.all({ connected: this.credentials.connected, stored: this.storedDefaults() }),
+    const { access, stored } = await Effect.runPromise(
+      Effect.all({ access: this.modelAccess, stored: this.storedDefaults() }),
     );
+
+    const { connected, goModels } = access;
 
     if (!Object.values(connected).some(Boolean))
       return {
@@ -4099,7 +4171,9 @@ export class Agent extends DurableObject<Env> {
     const own = automation.model;
 
     const modelId =
-      own && connected[modelProvider(own)] ? own : effectiveDefaultModel(stored.model, connected);
+      own && modelAvailable(own, connected, goModels)
+        ? own
+        : effectiveDefaultModel(stored.model, connected, goModels);
 
     return {
       model: { provider: modelProvider(modelId), modelId },
@@ -5119,10 +5193,15 @@ export class Agent extends DurableObject<Env> {
           conversation.value.agent(BACKGROUND_CONTEXT),
         );
 
-        const provider = agent.model ? modelProvider(agent.model.modelId) : "openai";
+        const { connected, goModels } = yield* this.modelAccess;
 
-        if (Option.isNone(yield* this.credentials.get(provider)))
-          return { error: connectFirst(provider) };
+        const unavailable = modelUnavailable(
+          agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+          connected,
+          goModels,
+        );
+
+        if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
         const imageBlocks = yield* attempt("screenshots.store", () =>
@@ -5814,12 +5893,15 @@ export class Agent extends DurableObject<Env> {
 
         const agent = yield* attempt("parent.model", () => parent.value.agent(BACKGROUND_CONTEXT));
 
-        const provider = modelProvider(
+        const { connected, goModels } = yield* this.modelAccess;
+
+        const unavailable = modelUnavailable(
           parsed.model ?? agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+          connected,
+          goModels,
         );
 
-        if (Option.isNone(yield* this.credentials.get(provider)))
-          return { error: connectFirst(provider) };
+        if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
         const result = yield* this.coordination.spawn(parent.value.id, {
@@ -5858,10 +5940,10 @@ export class Agent extends DurableObject<Env> {
         const child = children.children.find((candidate) => candidate.id === childId);
 
         if (!child) return { error: "Not a direct child of this session" };
-        const provider = modelProvider(child.model);
+        const { connected, goModels } = yield* this.modelAccess;
+        const unavailable = modelUnavailable(child.model, connected, goModels);
 
-        if (Option.isNone(yield* this.credentials.get(provider)))
-          return { error: connectFirst(provider) };
+        if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
         const sent = yield* this.coordination.send(parent.value.id, {

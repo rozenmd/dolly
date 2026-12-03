@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { WorkspaceInput } from "./workspace";
 import { SPEEDS } from "./model-capabilities";
+import { GO_CATALOG, OPENCODE_GO_FALLBACK_ID, OPENCODE_GO_PREFIX } from "./opencode-go-catalog";
 
 /**
  * Models that Sign in with ChatGPT tokens may call on api.openai.com. Pi's OpenAI catalog owns
@@ -35,20 +36,13 @@ export const AnthropicModel = Schema.Literals(anthropicIds);
 /**
  * OpenCode Go: Pi's `opencode-go` catalog, served by opencode.ai/inference/go with a Console API
  * key. Its ids overlap Dolly's own (`claude-haiku-5-5`, `gpt-6-luna`), so Dolly names each one
- * `opencode-go/<catalog id>`; opencode-go.ts sends the bare catalog id on the wire. Only a
- * curated few are offered: a strong coding model or two, a mid-size one and a cheap one. Models
- * that need an opt-in under the workspace's privacy settings (DeepSeek: Global region) are left
- * out so a fresh Go subscription runs every model offered.
+ * `opencode-go/<catalog id>`; opencode-go.ts sends the bare catalog id on the wire. Every model
+ * Dolly can run is a valid id here; which ones an account may use comes from its own model list
+ * (opencode-go.ts `goModelList`), checked where a model is chosen or run.
  */
-export const OPENCODE_GO_PREFIX = "opencode-go/";
+export { OPENCODE_GO_PREFIX };
 
-export const opencodeGoCatalogIds = [
-  "kimi-k3.1-pro",
-  "glm-5.3",
-  "qwen3.8-max",
-  "minimax-m3",
-  "qwen3.8-flash",
-] as const;
+export const opencodeGoCatalogIds = [...GO_CATALOG.keys()];
 
 export const opencodeGoIds = opencodeGoCatalogIds.map((id) => `${OPENCODE_GO_PREFIX}${id}`);
 
@@ -57,7 +51,12 @@ export const OpenCodeGoModel = Schema.Literals(opencodeGoIds);
 export const SessionModel = Schema.Union([OpenAIModel, AnthropicModel, OpenCodeGoModel]);
 export const DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5";
 export const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
-export const DEFAULT_OPENCODE_GO_MODEL = "opencode-go/kimi-k3.1-pro";
+
+/** The Go model offered while the account's list hasn't been read (opencode-go-catalog.ts). */
+export const DEFAULT_OPENCODE_GO_MODEL = `${OPENCODE_GO_PREFIX}${OPENCODE_GO_FALLBACK_ID}`;
+
+/** The Go models offered while the account's list hasn't been read: DeepSeek only. */
+export const OPENCODE_GO_FALLBACK_MODELS: readonly string[] = [DEFAULT_OPENCODE_GO_MODEL];
 
 /** The model subscriptions Dolly connects, by Pi provider id (and `credential:<id>` key). */
 export const MODEL_PROVIDERS = ["openai", "anthropic", "opencode-go"] as const;
@@ -69,13 +68,13 @@ export type Connected = Record<ModelProvider, boolean>;
 
 /**
  * Each provider's cheapest catalog model, for tool-less one-shots such as session titles.
- * opensession runs those on Haiku and crosses to GPT-6 Luna, its OpenAI peer. On OpenCode Go,
- * Qwen3.8 Flash is the cheapest model offered.
+ * opensession runs those on Haiku and crosses to GPT-6 Luna, its OpenAI peer. OpenCode Go's
+ * depends on the account's list (model-defaults.ts `titleModel`); this is the no-list fallback.
  */
 export const CHEAPEST_MODEL = {
   anthropic: "claude-haiku-5-5",
   openai: "gpt-6-luna",
-  "opencode-go": "opencode-go/qwen3.8-flash",
+  "opencode-go": DEFAULT_OPENCODE_GO_MODEL,
 } as const satisfies Record<ModelProvider, string>;
 
 /**

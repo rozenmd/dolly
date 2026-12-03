@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { Bars3Icon, ChevronRightIcon, LinkIcon } from "@heroicons/react/16/solid";
+import { setGoModels } from "./lib/opencode-go-models";
 import {
   ArchiveBoxIcon,
   ArrowUturnLeftIcon,
@@ -253,6 +254,7 @@ export function WorkspaceApp() {
       setChatGPT(status?.state === "connected");
       setAnthropic(claude.connected);
       setOpenCodeGo(go.connected);
+      setGoModels(go);
     });
 
     return () => {

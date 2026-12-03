@@ -14,12 +14,53 @@ const github = {
 const KeyChange = Schema.Struct({ key: Schema.String });
 const goodKey = `oc_sk_${"g".repeat(40)}`;
 
+/** A Go model as the Worker's status describes it. */
+const goModel = (id: string, name: string, tier: number, output: number) => ({
+  id: `opencode-go/${id}`,
+  name,
+  efforts: ["low", "high", "max"],
+  tier,
+  cost: { input: output / 5, output },
+  keepsFiles: false,
+});
+
+const DEEPSEEK = goModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 0, 0.6);
+
+const LISTED = [
+  goModel("kimi-k3.1-pro", "Kimi K3.1 Pro", 2, 10),
+  goModel("glm-5.3", "GLM-5.3", 2, 4.4),
+];
+
 test("connects OpenCode Go with an API key, shows its usage and models, and disconnects", async ({
   page,
 }) => {
   let connected = false;
+  // The account's list can't be read until Refresh models: DeepSeek alone until then.
+  let listed = false;
   const saved: string[] = [];
   let deleted = 0;
+  let refreshes = 0;
+
+  const status = () =>
+    connected
+      ? listed
+        ? {
+            connected,
+            models: LISTED,
+            source: "live",
+            fetchedAt: Date.now(),
+            error: null,
+            hidden: ["mystery-1"],
+          }
+        : {
+            connected,
+            models: [DEEPSEEK],
+            source: "fallback",
+            fetchedAt: null,
+            error: "OpenCode Go models returned HTTP 502: upstream down",
+            hidden: [],
+          }
+      : { connected };
 
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -58,13 +99,24 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
       return route.fulfill({ json: { connected } });
     }
 
-    if (path === "/api/auth/opencode-go") return route.fulfill({ json: { connected } });
+    if (path === "/api/auth/opencode-go/models" && method === "POST") {
+      refreshes += 1;
+      listed = true;
+
+      return route.fulfill({ json: status() });
+    }
+
+    if (path === "/api/auth/opencode-go") return route.fulfill({ json: status() });
 
     if (path === "/api/settings/model")
       return route.fulfill({
         json: {
           model: null,
-          effective: connected ? "opencode-go/kimi-k3.1-pro" : "gpt-6-luna",
+          effective: !connected
+            ? "gpt-6-luna"
+            : listed
+              ? "opencode-go/kimi-k3.1-pro"
+              : "opencode-go/deepseek-v4.1-flash",
           thinkingLevel: "medium",
           speed: "standard",
           autoFallback: true,
@@ -119,8 +171,29 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   await expect(page.getByLabel("OpenCode API key")).toHaveCount(0);
   expect(saved).toEqual(["oc_sk_wrong-key-for-this-test", goodKey]);
 
-  // Its limits join the usage list, and new sessions default to its model.
+  // Its limits join the usage list. Its model list couldn't be read: DeepSeek alone, and why.
   await expect(page.getByText("Monthly")).toBeVisible();
+  const models = page.getByLabel("OpenCode Go models");
+  await expect(models).toContainText(
+    "Couldn't load your models; showing DeepSeek V4.1 Flash. Enable it in OpenCode Console > Privacy > Regions if requests fail.",
+  );
+  await expect(models).toContainText("HTTP 502");
+  await expect(
+    page.getByText("New sessions use DeepSeek V4.1 Flash unless you pick another"),
+  ).toBeVisible();
+  await page.locator("#default-model").click();
+  await expect(page.getByRole("option", { name: "DeepSeek V4.1 Flash" })).toBeVisible();
+  await expect(page.getByRole("option", { name: "Kimi K3.1 Pro" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // Refresh models reads the account's own list, which replaces DeepSeek in the pickers.
+  await row.getByRole("button", { name: "Refresh models" }).click();
+  await expect(models).toContainText("Your models: Kimi K3.1 Pro, GLM-5.3");
+  await expect(models).toContainText(
+    "Not offered (Dolly doesn't know how to call them yet): mystery-1",
+  );
+  await expect(models).not.toContainText("HTTP 502");
+  expect(refreshes).toBe(1);
   await expect(
     page.getByText("New sessions use Kimi K3.1 Pro unless you pick another"),
   ).toBeVisible();
@@ -128,7 +201,8 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   await page.locator("#default-model").click();
   await expect(page.getByText("OpenCode Go", { exact: true }).last()).toBeVisible();
   await expect(page.getByRole("option", { name: "Kimi K3.1 Pro" })).toBeVisible();
-  await expect(page.getByRole("option", { name: "Qwen3.8 Flash" })).toBeVisible();
+  await expect(page.getByRole("option", { name: "GLM-5.3" })).toBeVisible();
+  await expect(page.getByRole("option", { name: "DeepSeek V4.1 Flash" })).toHaveCount(0);
   await page.keyboard.press("Escape");
 
   await page.evaluate(() => {

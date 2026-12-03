@@ -7,18 +7,27 @@ import {
   DEFAULT_AUTO_FALLBACK,
   DEFAULT_CLAUDE_MODEL,
   DEFAULT_OPENAI_MODEL,
-  DEFAULT_OPENCODE_GO_MODEL,
+  CHEAPEST_MODEL,
+  MODEL_PROVIDERS,
+  OPENCODE_GO_FALLBACK_MODELS,
   DEFAULT_SPEED,
   DEFAULT_THINKING_LEVEL,
   DefaultModelSetting,
   SessionModel,
   Speed,
   ThinkingLevel,
+  connectFirst,
   modelProvider,
   type Connected,
   type ModelProvider,
 } from "./models";
-import { nextFallbackModel, serviceTier, usageExhausted, type Effort } from "./model-capabilities";
+import {
+  goModelInfo,
+  nextFallbackModel,
+  serviceTier,
+  usageExhausted,
+  type Effort,
+} from "./model-capabilities";
 
 /** Owner defaults for new sessions, one storage key per setting so each can be reset alone. */
 const KEYS = {
@@ -84,20 +93,93 @@ export async function writeDefaults(
 }
 
 /**
- * The owner's default applies while its subscription is connected; otherwise new
- * conversations use the built-in default for whichever subscription is connected, ChatGPT
- * first, then Claude, then OpenCode Go.
+ * Whether a session may run on `model` now: its subscription is connected and, on OpenCode Go,
+ * the account's model list (`goModels`, Dolly's prefixed ids) includes it. Without a list
+ * Dolly offers only DeepSeek (OPENCODE_GO_FALLBACK_MODELS).
  */
-export function effectiveDefaultModel(stored: string | null, connected: Connected) {
-  if (stored && connected[modelProvider(stored)]) return stored;
+export const modelAvailable = (
+  model: string,
+  connected: Connected,
+  goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
+) =>
+  connected[modelProvider(model)] &&
+  (modelProvider(model) !== "opencode-go" || goModels.includes(model));
+
+/** Why a session can't run on `model`, or undefined when it can. */
+export function modelUnavailable(
+  model: string,
+  connected: Connected,
+  goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
+) {
+  const provider = modelProvider(model);
+
+  if (!connected[provider]) return connectFirst(provider);
+
+  return modelAvailable(model, connected, goModels)
+    ? undefined
+    : `${model} isn't in your OpenCode Go models. Choose another model, or refresh the list in Settings > Models.`;
+}
+
+/**
+ * The Go model new conversations default to: the strongest the account allows (fallback tier,
+ * then Pi's output price as a proxy for capability), so DeepSeek while there is no list.
+ */
+export const defaultGoModel = (goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS) =>
+  [...goModels].sort(
+    (a, b) =>
+      (goModelInfo(b)?.tier ?? 0) - (goModelInfo(a)?.tier ?? 0) ||
+      (goModelInfo(b)?.cost.output ?? 0) - (goModelInfo(a)?.cost.output ?? 0) ||
+      a.localeCompare(b),
+  )[0];
+
+/**
+ * The owner's default applies while its subscription is connected (and, on Go, the account's
+ * list allows it); otherwise new conversations use the built-in default for whichever
+ * subscription is connected, ChatGPT first, then Claude, then OpenCode Go.
+ */
+export function effectiveDefaultModel(
+  stored: string | null,
+  connected: Connected,
+  goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
+) {
+  if (stored && modelAvailable(stored, connected, goModels)) return stored;
 
   if (connected.openai) return DEFAULT_OPENAI_MODEL;
 
   if (connected.anthropic) return DEFAULT_CLAUDE_MODEL;
 
-  if (connected["opencode-go"]) return DEFAULT_OPENCODE_GO_MODEL;
+  const go = connected["opencode-go"] ? defaultGoModel(goModels) : undefined;
+
+  if (go) return go;
 
   return stored ?? DEFAULT_OPENAI_MODEL;
+}
+
+/**
+ * The model for a tool-less one-shot (a session title) on `provider`: its cheapest model. On
+ * OpenCode Go that is the cheapest model the account allows by Pi's price (input plus output
+ * per million tokens), unless another connected subscription's cheapest model costs less by
+ * the same measure, as Haiku and GPT-6 Luna do against DeepSeek V4.1 Flash. `cost` gives Pi's
+ * price for a model id, undefined when the catalog has none.
+ */
+export function titleModel(
+  provider: ModelProvider,
+  connected: Connected,
+  goModels: readonly string[],
+  cost: (model: string) => number | undefined,
+) {
+  if (provider !== "opencode-go") return CHEAPEST_MODEL[provider];
+
+  const price = (model: string) => cost(model) ?? Number.POSITIVE_INFINITY;
+  const go = [...goModels].sort((a, b) => price(a) - price(b) || a.localeCompare(b))[0];
+
+  const others = MODEL_PROVIDERS.filter((other) => other !== "opencode-go" && connected[other]).map(
+    (other) => CHEAPEST_MODEL[other],
+  );
+
+  const [cheapest] = [...(go ? [go] : []), ...others].sort((a, b) => price(a) - price(b));
+
+  return cheapest ?? CHEAPEST_MODEL["opencode-go"];
 }
 
 /** The model and effort GitHub and Slack intake give a session they start. */
@@ -107,10 +189,14 @@ export type IntakeAgent = {
 };
 
 /** What `GET /api/settings/model` reports: saved choices and what a new session uses now. */
-export function defaultsView(stored: StoredDefaults, connected: Connected) {
+export function defaultsView(
+  stored: StoredDefaults,
+  connected: Connected,
+  goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
+) {
   return {
     model: stored.model,
-    effective: effectiveDefaultModel(stored.model, connected),
+    effective: effectiveDefaultModel(stored.model, connected, goModels),
     thinkingLevel: stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
     speed: stored.speed ?? DEFAULT_SPEED,
     autoFallback: stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
@@ -155,15 +241,20 @@ export const quotaExhausted = (message: AssistantMessage) =>
 /**
  * The model a session moves to when `from` runs out (opensession's fallback routing). Dolly
  * has one account per subscription, so a model running out exhausts its whole subscription;
- * candidates are on the other, connected one. Undefined when nothing qualifies.
+ * candidates are on the other, connected one, and on Go only models the account allows.
+ * Undefined when nothing qualifies.
  */
-export const fallbackModel = (from: string, connected: Connected) =>
+export const fallbackModel = (
+  from: string,
+  connected: Connected,
+  goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
+) =>
   nextFallbackModel(
     from,
     (model) =>
       Schema.is(SessionModel)(model) &&
       modelProvider(model) !== modelProvider(from) &&
-      connected[modelProvider(model)],
+      modelAvailable(model, connected, goModels),
   );
 
 /** Pi hands provider hooks the request body untyped; Responses API bodies are JSON objects. */

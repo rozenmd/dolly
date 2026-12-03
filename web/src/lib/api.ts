@@ -701,11 +701,44 @@ export async function anthropicStatus() {
   )(await request("/auth/anthropic"));
 }
 
-/** Whether an OpenCode Go API key is saved. */
+const Effort = Schema.Literals(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** One Go model the account may use, as the Worker describes it (model-capabilities.ts). */
+export const GoModel = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  efforts: Schema.Array(Effort),
+  tier: Schema.Number,
+  cost: Schema.Struct({ input: Schema.Number, output: Schema.Number }),
+  keepsFiles: Schema.Boolean,
+});
+
+/**
+ * Whether an OpenCode Go API key is saved and, if so, the models it may use: the account's own
+ * list (`live`), or DeepSeek alone while Dolly has none (`fallback`), with the last read's error.
+ */
+export const OpenCodeGoStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  models: Schema.optional(Schema.Array(GoModel)),
+  source: Schema.optional(Schema.Literals(["live", "fallback"])),
+  fetchedAt: Schema.optional(Schema.NullOr(Schema.Number)),
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  hidden: Schema.optional(Schema.Array(Schema.String)),
+});
+
+export type OpenCodeGoStatus = typeof OpenCodeGoStatus.Type;
+
 export async function opencodeGoStatus() {
-  return Schema.decodeUnknownSync(
-    Schema.fromJsonString(Schema.Struct({ connected: Schema.Boolean })),
-  )(await request("/auth/opencode-go"));
+  return Schema.decodeUnknownSync(Schema.fromJsonString(OpenCodeGoStatus))(
+    await request("/auth/opencode-go"),
+  );
+}
+
+/** Reads the account's Go model list now and answers with the new status. */
+export async function refreshOpenCodeGoModels() {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(OpenCodeGoStatus))(
+    await request("/auth/opencode-go/models", {}),
+  );
 }
 
 /** Saves how Claude requests go out; the next request of every session uses it. */
