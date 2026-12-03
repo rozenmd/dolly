@@ -8,7 +8,6 @@ import {
   runInDurableObject,
   abortAllDurableObjects,
 } from "cloudflare:test";
-import { resetStorage } from "./storage";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -685,7 +684,6 @@ let roots: string[] = [];
 let reviewAutomation = "";
 
 beforeEach(async () => {
-  await resetStorage();
   await signIn();
   roots = [];
   github.number = 8;

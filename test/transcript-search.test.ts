@@ -5,7 +5,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
-import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
 import { Snapshot } from "../src/transcript";
 import { GitHubThreads } from "../src/github-inbox";
@@ -205,7 +204,6 @@ async function visibilities(known: Record<string, "public" | "private">) {
 }
 
 beforeEach(async () => {
-  await resetStorage();
   await signIn();
   await runInDurableObject(agent(), async (_, state) => {
     await state.storage.put("credential:openai", {

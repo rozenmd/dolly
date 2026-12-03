@@ -271,6 +271,10 @@ it("lists and reads other web sessions, redacting credentials", async () => {
 });
 
 it("lists orchestrators by their area, however many newer sessions there are", async () => {
+  // sessions() creates the chief of staff on first use. Open the list before this test's sessions,
+  // so the newest session is the orchestrator's work session and not a freshly created chief.
+  expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBe(200);
+
   model([
     () => answer("On it"),
     () => call({ action: "list_sessions", limit: 1 }),

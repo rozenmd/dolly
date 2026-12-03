@@ -30,6 +30,7 @@ export default defineConfig({
     }),
   ],
   test: {
+    isolate: false,
     include: [
       process.env.WEB_TEST_ACCESS === "required"
         ? "test/worker/access.test.ts"

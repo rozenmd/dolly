@@ -7,7 +7,6 @@ import {
   runInDurableObject,
   abortAllDurableObjects,
 } from "cloudflare:test";
-import { resetStorage } from "./storage";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
@@ -98,8 +97,6 @@ const open = Harness.open;
 let harnesses: Harness[] = [];
 
 beforeEach(async () => {
-  // Before the spy: waking objects to reset them opens their harnesses.
-  await resetStorage();
   harnesses = [];
   vi.spyOn(Harness, "open").mockImplementation(async (...args) => {
     const harness = await open(...args);
@@ -559,7 +556,7 @@ const pullRequest = {
   },
 };
 
-/** Delete every automation mid-test (each test starts with none: see resetStorage). */
+/** Delete every automation mid-test (each test starts with none: see test/setup.ts). */
 async function clearAutomations() {
   const listed = await SELF.fetch("https://worker/api/automations", { headers });
 

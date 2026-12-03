@@ -7,7 +7,6 @@ import {
   runDurableObjectAlarm,
   abortAllDurableObjects,
 } from "cloudflare:test";
-import { resetStorage } from "./storage";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -569,7 +568,6 @@ const alarm = () =>
   runInDurableObject(env.AGENT.getByName("owner"), (_, state) => state.storage.getAlarm());
 
 beforeEach(async () => {
-  await resetStorage();
   await signIn();
   roots = [];
   started.at = realNow();

@@ -504,8 +504,9 @@ async function storeMcpSecret(secret = MCP_SECRET) {
     method: "POST",
     headers,
     body: JSON.stringify({
-      // Unique per test: stored servers outlive the per-test reset.
-      name: `keyed-${crypto.randomUUID().slice(0, 8)}`,
+      // A fixed name: test/setup.ts clears stored servers before each test, so a rerun never
+      // finds one already there. If it did, adding it would fail with "already exists".
+      name: "keyed",
       url: "https://keyed.example/mcp",
       headers: { "X-Secret-Key": secret },
     }),

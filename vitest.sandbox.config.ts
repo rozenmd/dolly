@@ -16,6 +16,7 @@ export default defineConfig(async () => ({
     }),
   ],
   test: {
+    isolate: false,
     sequence: { sequencer: TimingSequencer },
     include: ["test/container/*.test.ts"],
     testTimeout: 300_000,

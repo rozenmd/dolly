@@ -182,7 +182,6 @@ async function connect() {
 }
 
 beforeEach(async () => {
-  await resetStorage();
   sessionIds.length = 0;
   await connect();
 });

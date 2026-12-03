@@ -5,7 +5,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CompactionEntry, type ConversationId, type EntryDraft } from "@earendil-works/pi-durable";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { headers, signIn } from "./session";
-import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -166,7 +165,6 @@ async function vocabulary() {
 }
 
 beforeEach(async () => {
-  await resetStorage();
   await signIn();
   await runInDurableObject(agent(), async (_, state) => {
     await state.storage.put("credential:openai", {
