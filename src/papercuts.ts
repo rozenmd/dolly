@@ -171,6 +171,9 @@ const DAY = 86_400_000;
 /** Repeats of one signature in one conversation this close together are one occurrence. */
 export const DUPLICATE_WINDOW_MS = 10_000;
 
+/** Compare distinct words of four or more characters, ignoring numbers and punctuation. */
+const reportWords = (message: string) => new Set(message.toLowerCase().match(/\p{L}{4,}/gu) ?? []);
+
 /**
  * The version of {@link papercutSignature}. Raising it recomputes the signatures of open entries
  * once, at the next start, so groups made by an older algorithm merge or split as the new one says.
@@ -353,6 +356,9 @@ export class Papercuts {
 
     sql.exec(`CREATE INDEX IF NOT EXISTS app_papercuts_signature ON app_papercuts(signature)`);
 
+    sql.exec(`CREATE INDEX IF NOT EXISTS app_papercuts_agent_scope ON app_papercuts(repository, area, signature)
+      WHERE source = 'agent'`);
+
     // Failed tool calls, counted rather than stored one by one: one row per UTC day, signature,
     // session and repository ('' for none), so distinct sessions and repositories can be counted
     // over any window, and a session that switches repositories keeps each one's failures apart.
@@ -428,7 +434,8 @@ export class Papercuts {
 
     for (const row of this.sql
       .exec<{ id: string; source: string; message: string; signature: string | null }>(
-        "SELECT id, source, message, signature FROM app_papercuts WHERE resolved_at IS NULL",
+        // Agent group keys are assigned across reports, not derived from individual messages.
+        "SELECT id, source, message, signature FROM app_papercuts WHERE resolved_at IS NULL AND source != 'agent'",
       )
       .toArray()) {
       const signature = papercutSignature(row.source, row.message);
@@ -444,6 +451,59 @@ export class Papercuts {
     );
   }
 
+  private signatureOf(
+    input: { source: string; repository?: string; area?: PapercutArea },
+    message: string,
+  ) {
+    if (input.source !== "agent") return papercutSignature(input.source, message);
+    const repository = input.repository?.toLowerCase() ?? null;
+    const area = input.area ?? null;
+    // Exact repeats keep their signature even after resolution (recurrence) or outside the window.
+    const scope = "source = 'agent' AND repository IS ? AND area IS ?";
+
+    const exact = this.sql
+      .exec<{ signature: string }>(
+        `SELECT signature FROM app_papercuts WHERE ${scope} AND message = ? ORDER BY rowid DESC LIMIT 1`,
+        repository,
+        area,
+        message,
+      )
+      .toArray()[0];
+
+    if (exact) return exact.signature;
+
+    // Compare the first report of each of the 200 most recently logged open groups. Matching
+    // against later paraphrases would let a chain of small changes drift into another issue.
+    const anchors = this.sql.exec<{ signature: string; message: string }>(
+      `SELECT signature, message FROM app_papercuts WHERE rowid IN (
+         SELECT MIN(rowid) FROM app_papercuts WHERE ${scope} GROUP BY signature
+         HAVING COUNT(*) > COUNT(resolved_at) ORDER BY MAX(rowid) DESC LIMIT 200
+       ) ORDER BY rowid`,
+      repository,
+      area,
+    );
+
+    const words = reportWords(message);
+    let best = 0;
+    let signature: string | undefined;
+
+    for (const anchor of anchors) {
+      const other = reportWords(anchor.message);
+      const shared = [...words].filter((word) => other.has(word)).length;
+
+      if (shared < 3) continue;
+      // Jaccard similarity: at least half of all distinct words must be shared. Oldest wins ties.
+      const score = shared / (words.size + other.size - shared);
+
+      if (score >= 0.5 && score > best) {
+        best = score;
+        signature = anchor.signature;
+      }
+    }
+
+    return signature ?? `agent:${crypto.randomUUID()}`;
+  }
+
   log(input: {
     conversationId?: string;
     repository?: string;
@@ -455,7 +515,7 @@ export class Papercuts {
     const message = input.message.trim().slice(0, 4000);
 
     if (!message) throw new Error("Papercut message is empty");
-    const signature = papercutSignature(input.source, message);
+    const signature = this.signatureOf(input, message);
     const now = Date.now();
 
     // A failure in Dolly's own infrastructure keeps one open entry per signature, wherever it
@@ -478,13 +538,22 @@ export class Papercuts {
 
     // The same failure reported twice in a burst (parallel calls, a retried hook) is one entry.
     if (input.conversationId !== undefined) {
+      // An agent signature identifies a group, not a message. Only an exact retry in the same
+      // scope is a duplicate (legacy signatures can be shared across scopes).
+      const agent = input.source === "agent";
+
+      const match = agent
+        ? "AND source = 'agent' AND repository IS ? AND area IS ? AND message = ?"
+        : "";
+
       const duplicate = this.sql
         .exec<{ id: string }>(
           `SELECT id FROM app_papercuts WHERE signature = ? AND conversation_id = ?
-           AND resolved_at IS NULL AND created_at > ? ORDER BY created_at DESC LIMIT 1`,
+           AND resolved_at IS NULL AND created_at > ? ${match} ORDER BY created_at DESC LIMIT 1`,
           signature,
           input.conversationId,
           now - DUPLICATE_WINDOW_MS,
+          ...(agent ? [input.repository?.toLowerCase() ?? null, input.area ?? null, message] : []),
         )
         .toArray()[0];
 

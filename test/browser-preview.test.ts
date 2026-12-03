@@ -7,6 +7,7 @@ import {
   type CdpParams,
   type CdpResult,
 } from "../src/browser-preview";
+import { DESKTOP_POINTER_SHIM } from "../src/desktop-pointer";
 import { GuidanceError } from "../src/guidance";
 import { PREVIEW_SOCKET_ERROR_BINDING, previewSocketShim } from "../src/preview-socket";
 import { resolveAttachments } from "../src/images";
@@ -138,6 +139,47 @@ it("routes the browser privately, captures at the requested viewport, and persis
   });
   expect(socket.close).toHaveBeenCalledOnce();
   expect(browser.closeSession).toHaveBeenCalledWith("session");
+});
+
+it("reports a mouse for desktop screenshots, and nothing for a phone-width one", async () => {
+  const { socket, bindings } = fixture();
+
+  // SAFETY: Only identity is tested; the mocked BrowserRun never calls this Fetcher.
+  const outbound = {} as Fetcher;
+  await capturePreview(bindings, outbound, "one.test", {
+    action: "screenshot",
+    width: 761,
+    height: 900,
+  });
+
+  const pointer = (commands: { method: string; params: CdpParams }[]) =>
+    commands.filter(
+      (command) =>
+        command.method === "Page.addScriptToEvaluateOnNewDocument" &&
+        command.params.source?.includes("matchMedia"),
+    );
+
+  const [desktop] = pointer(socket.commands);
+  expect(desktop?.params.source).toBe(DESKTOP_POINTER_SHIM);
+
+  // It runs before the page does, or a stylesheet would load with the touch answer.
+  const shimAt = socket.commands.findIndex(
+    (command) => command.method === "Page.addScriptToEvaluateOnNewDocument",
+  );
+
+  const navigateAt = socket.commands.findIndex((command) => command.method === "Page.navigate");
+
+  expect(shimAt).toBeLessThan(navigateAt);
+
+  const phone = fixture();
+  await capturePreview(phone.bindings, outbound, "one.test", {
+    action: "screenshot",
+    width: 760,
+    scale: 2,
+    height: 844,
+  });
+  // Browser Run already answers a phone the way a touch device does.
+  expect(pointer(phone.socket.commands)).toHaveLength(0);
 });
 
 it("closes the browser even when screenshot capture fails", async () => {

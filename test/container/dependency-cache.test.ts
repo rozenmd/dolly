@@ -47,8 +47,11 @@ npx --yes --package=pnpm@12.18.0 -- pnpm install --lockfile-only
 grep -q 'get-caller-file:' pnpm-lock.yaml
 ${setup}
 node -e 'if(!require("is-number")(42) || typeof require("get-caller-file") !== "function" || require("@cache/helper") !== 42) process.exit(1)'
-printf '#!/bin/sh\\nfor last; do :; done\\nif [ "$last" = "--version" ]; then exec %s "$@"; fi\\nexit 87\\n' "$(command -v npx)" > /workspace/no-install/npx
-chmod +x /workspace/no-install/npx
+# A restore needs version/config queries, never an installer. Block the pnpm tarball fallback too.
+for tool in npx npm; do
+  printf '#!/bin/sh\\nfor last; do :; done\\nif [ "$last" = "--version" ] || [ "$1" = config ]; then exec %s "$@"; fi\\nexit 87\\n' "$(command -v "$tool")" > "/workspace/no-install/$tool"
+  chmod +x "/workspace/no-install/$tool"
+done
 cp pnpm-lock.yaml original-lock.yaml
 python3 -c 'import shutil; shutil.rmtree("node_modules")'
 PATH="/workspace/no-install:$PATH" ${setup}
@@ -67,7 +70,7 @@ PATH="/workspace/no-install:$PATH" ${setup}`);
 
     expect(invalidated.exitCode).not.toBe(0);
     expect(invalidated.stdout).toContain("dependency_cache: miss");
-    expect(invalidated.stderr).toContain("87");
+    expect(invalidated.stderr).toContain("pnpm tarball exited 87");
 
     const localReferences = await sandbox.run(`set -eu
 cd /workspace/repo

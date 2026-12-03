@@ -10,15 +10,16 @@
  * - BROWSER_EXECUTABLE: a local Chrome or Chromium binary, launched headless.
  *
  * Every request the page makes is served from Node, so a remote browser needs no route
- * to the local Worker. Set E2E_BASE_URL to reuse an already running server.
+ * to the local Worker. Set E2E_BASE_URL to reuse a running server; otherwise the kernel
+ * assigns the test Worker its own port, independently of any running dev preview.
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserWebSocket } from "./cdp";
-import { sleep } from "./page";
+import { preview } from "vite";
 
 /** Report a fine pointer that can hover, as on a desktop; headless Chrome otherwise matches (hover: none). */
 export const HOVER_FLAG =
@@ -29,22 +30,22 @@ const BROKER = "browser.workspace";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 
-async function waitFor(url: string, server: ChildProcess) {
-  const deadline = Date.now() + 120_000;
+/** Start the built test Worker and use the port it actually bound; no probe-then-bind race. */
+export async function startTestWorker() {
+  const server = await preview({
+    root,
+    configFile: join(root, "test/worker/vite.config.ts"),
+    preview: { host: "127.0.0.1", port: 0 },
+  });
 
-  while (Date.now() < deadline) {
-    if (server.exitCode !== null) throw new Error(`Test server exited with ${server.exitCode}`);
+  const url = server.resolvedUrls?.local[0];
 
-    try {
-      await fetch(url);
-
-      return;
-    } catch {
-      await sleep(250);
-    }
+  if (!url) {
+    await server.close();
+    throw new Error("Vite did not report a local URL for the test Worker");
   }
 
-  throw new Error(`Test server did not start at ${url}`);
+  return { url, stop: () => server.close() };
 }
 
 async function launch(executable: string) {
@@ -96,33 +97,9 @@ export default async function setup() {
   const stops: (() => Promise<void> | void)[] = [];
 
   if (!process.env.E2E_BASE_URL) {
-    const url = "http://127.0.0.1:8787";
-
-    // The test Worker built by `pnpm test:integration:worker`.
-    const server = spawn(
-      "pnpm",
-      [
-        "exec",
-        "vp",
-        "-C",
-        ".",
-        "preview",
-        "--config",
-        "test/worker/vite.config.ts",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8787",
-        "--strictPort",
-      ],
-      { cwd: root, stdio: "inherit", detached: true },
-    );
-
-    stops.push(() => {
-      if (server.pid) process.kill(-server.pid);
-    });
-    await waitFor(url, server);
-    process.env.E2E_BASE_URL = url;
+    const worker = await startTestWorker();
+    stops.push(worker.stop);
+    process.env.E2E_BASE_URL = worker.url;
   }
 
   if (process.env.BROWSER_CDP_URL && new URL(process.env.BROWSER_CDP_URL).hostname === BROKER) {

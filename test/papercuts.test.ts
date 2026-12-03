@@ -78,6 +78,143 @@ it("stores each occurrence across conversations, filters and resolves without de
   });
 });
 
+it("groups paraphrases across sessions without resolving identical reports in another scope", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+
+    const log = (
+      message: string,
+      area: "preview" | "github" = "preview",
+      repository = "org/project",
+    ) =>
+      store.log({
+        conversationId: crypto.randomUUID(),
+        repository,
+        area,
+        source: "agent",
+        kind: "improvement",
+        message,
+      });
+
+    const original = "Desktop preview screenshots omit the rename control on hover";
+    const first = log(original);
+    const second = log("The rename control is missing from desktop preview screenshots on hover");
+    const third = log("Hover should reveal the rename control in desktop preview screenshots");
+    log(original, "github");
+    log(original, "preview", "org/other");
+    log("Desktop preview screenshots crop the footer on narrow displays");
+
+    const signature = store.read(first.id).signature;
+    // A later system-signature migration must not rederive these keys from individual messages.
+    state.storage.sql.exec("DELETE FROM app_papercuts_meta WHERE key = 'signature_version'");
+    new Papercuts(state.storage.sql);
+    expect(store.groups().total).toBe(4);
+    expect(
+      store
+        .list({ signature })
+        .entries.map((row) => row.id)
+        .sort(),
+    ).toEqual([first.id, second.id, third.id].sort());
+    expect(store.groups({ signature }).groups).toMatchObject([{ sessions: 3, count: 3 }]);
+    expect(store.resolve({ signature })).toEqual({ resolved: 3 });
+    vi.spyOn(Date, "now").mockReturnValueOnce(Date.now() + 1);
+    log(original);
+    expect(store.groups({ signature }).groups).toMatchObject([
+      { count: 1, recurred_after_resolve: true },
+    ]);
+    expect(store.list({ status: "fixed", signature }).entries).toHaveLength(3);
+  });
+});
+
+it("keeps distinct reports in a session burst, deduplicating only exact scoped agent retries", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+    const original = "Desktop preview screenshots omit the rename control on hover";
+    const paraphrase = "The rename control is missing from desktop preview screenshots on hover";
+    const signature = "agent||desktop preview screenshots omit the rename control on hover";
+
+    // Older groups could share a signature across repositories and areas.
+    for (const [repo, area] of [
+      ["org/a", "preview"],
+      ["org/b", "preview"],
+      ["org/a", "github"],
+    ])
+      state.storage.sql.exec(
+        `INSERT INTO app_papercuts (id, repository, area, kind, source, message, signature, created_at)
+         VALUES (?, ?, ?, 'improvement', 'agent', ?, ?, 1)`,
+        crypto.randomUUID(),
+        repo,
+        area,
+        original,
+        signature,
+      );
+
+    const log = (message: string, repository = "Org/A", area: "preview" | "github" = "preview") =>
+      store.log({
+        conversationId: "one-session",
+        source: "agent",
+        kind: "improvement",
+        repository,
+        area,
+        message,
+      });
+
+    vi.spyOn(Date, "now").mockReturnValue(100_000);
+    const first = log(original);
+    const second = log(paraphrase);
+    expect(second.id).not.toBe(first.id);
+    expect(log(original)).toEqual({ id: first.id, duplicate: true });
+    expect(log(paraphrase)).toEqual({ id: second.id, duplicate: true });
+    const otherRepo = log(original, "org/b");
+    const otherArea = log(original, "org/a", "github");
+
+    const burst = store
+      .list({ signature })
+      .entries.filter((row) => row.conversation_id === "one-session");
+
+    expect(burst).toHaveLength(4);
+    expect(burst.map((row) => row.id).sort()).toEqual(
+      [first.id, second.id, otherRepo.id, otherArea.id].sort(),
+    );
+  });
+});
+
+it("favors the closest original report, retaining its historical group without chaining paraphrases", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const original = "Registry cache restore drops package metadata";
+    const legacy = "agent||registry cache restore drops package metadata";
+    state.storage.sql.exec(
+      `INSERT INTO app_papercuts (id, kind, source, message, signature, created_at)
+       VALUES ('original', 'improvement', 'agent', ?, ?, 1)`,
+      original,
+      legacy,
+    );
+    const store = new Papercuts(state.storage.sql);
+
+    const log = (message: string) =>
+      store.log({ kind: "improvement", source: "agent", message }).id;
+
+    const permissions = log("Registry cache drops archive permissions");
+    const both = log("Registry cache restore drops package metadata and archive permissions");
+    // Shares vocabulary with the combined report, but not enough with either original.
+    const distinct = log("Registry archive permissions missing after package restore");
+    expect(
+      store
+        .list({ signature: legacy })
+        .entries.map((row) => row.id)
+        .sort(),
+    ).toEqual(["original", both].sort());
+    expect(store.groups().total).toBe(3);
+    expect(store.resolve({ signature: legacy })).toEqual({ resolved: 2 });
+    expect(
+      store
+        .list()
+        .entries.map((row) => row.id)
+        .sort(),
+    ).toEqual([permissions, distinct].sort());
+  });
+});
+
 it("recognizes exceptions, diagnostics, JSON failures and shell exit codes without matching successful text", () => {
   const text = (value: string) => ({ output: [{ type: "text" as const, text: value }] });
   expect(toolFailure({ ...text("denied"), isError: true })).toBe("denied");
@@ -277,6 +414,7 @@ it("adds signatures to entries stored before signatures existed", async () => {
     const sql = state.storage.sql;
     // The Agent already created the current table; put it back in its pre-signature shape.
     new Papercuts(sql);
+    sql.exec("DROP INDEX app_papercuts_agent_scope");
     sql.exec("DROP INDEX app_papercuts_signature");
     sql.exec("ALTER TABLE app_papercuts DROP COLUMN signature");
     sql.exec(
@@ -393,7 +531,7 @@ it("groups entries by signature and flags a problem that came back after it was 
         last_resolution_reason: "fixed",
         recurred_after_resolve: true,
       },
-      { signature: "agent||docs are missing", count: 1, sessions: 0, repositories: [] },
+      { sample_message: "Docs are missing", count: 1, sessions: 0, repositories: [] },
     ]);
     expect(groups[0].sample_ids).toHaveLength(2);
     expect(groups[1]).not.toHaveProperty("last_resolved_at");
@@ -402,7 +540,7 @@ it("groups entries by signature and flags a problem that came back after it was 
     expect(page).toMatchObject({ more: true, groups: [{ count: 2 }] });
     expect(store.groups({ limit: 1, cursor: page.nextCursor })).toMatchObject({
       more: false,
-      groups: [{ signature: "agent||docs are missing" }],
+      groups: [{ sample_message: "Docs are missing" }],
     });
     expect(store.groups({ repository: "org/b" }).groups).toMatchObject([
       { count: 1, repositories: ["org/b"] },
@@ -729,7 +867,10 @@ it("registers the papercuts tool and captures failed tool results through the re
                 { action: "status" },
                 {
                   action: "resolve",
-                  signature: "agent||setup instructions omit [redacted]",
+                  signature:
+                    index === 2
+                      ? (await entries()).find((row) => row.source === "agent")?.signature
+                      : undefined,
                   before: new Date(Date.now() + 60_000).toISOString(),
                   reason: "wontfix",
                   note: "Documented elsewhere",

@@ -3,8 +3,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 from node_runtime import npm_root
 
@@ -156,6 +159,97 @@ def pinned(command):
     if not VERSION.fullmatch(version):
         return command
     return command[:2] + ["--package=" + package.rpartition("@")[0] + "@" + version] + command[3:]
+
+
+def run_install(command, env=None):
+    """Stream install output normally; return a diagnostic with bounded stderr on failure."""
+    tail = b""
+    with subprocess.Popen(command, env=env, stderr=subprocess.PIPE) as child:
+        while True:
+            exited = child.poll() is not None
+            # A lifecycle script's background process can retain stderr forever.
+            # After installer exit, read only the already-buffered pipe (up to 1 MiB).
+            if select.select([child.stderr], [], [], 0 if exited else 0.25)[0]:
+                chunk = child.stderr.read1(1024 * 1024 if exited else 8192)
+                if not chunk:
+                    break
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+                tail = (tail + chunk)[-2048:]
+            if exited:
+                break
+        status = child.wait()
+    if status:
+        detail = tail.decode("utf-8", "replace").strip() or "no stderr"
+        return f"exited {status}: {detail}"
+
+
+def install(manager, base, command):
+    """Retry pnpm bootstrap only. Never replay a repository install or lifecycle script."""
+    if manager != "pnpm" or base[:1] != [NPX]:
+        if problem := run_install(command):
+            raise RuntimeError(f"{shlex.join(command)} {problem}")
+        return None
+    args = command[len(base):]
+    spec = base[2].removeprefix("--package=pnpm@")
+    with tempfile.TemporaryDirectory() as work:
+        started = Path(work) / "started"
+        # Only the child of a successful npx bootstrap can create this marker.
+        guarded = base[:-1] + ["sh", "-c", ': > "$0" && exec "$@"', str(started)] + ["pnpm", *args]
+        for label in ("pnpm bootstrap", "pnpm bootstrap retry"):
+            problem = run_install(guarded)
+            if not problem:
+                return None
+            if started.exists():
+                raise RuntimeError(f"pnpm install {problem}")
+            print(f"{label} {problem}", file=sys.stderr, flush=True)
+            if label == "pnpm bootstrap":
+                print("package_manager: clearing npx cache and retrying once", file=sys.stderr, flush=True)
+                try:
+                    # npx reads both project .npmrc and env; clear only the cache it selected.
+                    cache = Path(subprocess.check_output([NPX, "--npm", "config", "get", "cache"],
+                                                         text=True, timeout=30).strip())
+                    if cache.is_absolute():
+                        shutil.rmtree(cache / "_npx")
+                except FileNotFoundError:
+                    pass
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(f"package_manager: could not clear npx cache: {error}", file=sys.stderr)
+
+    # Don't trust release metadata as a path or assume a bin layout. npm installs
+    # the correct platform's optional executable and creates the bin link itself.
+    version = spec if VERSION.fullmatch(spec) else newest("pnpm", spec)
+    if not version or not VERSION.fullmatch(version):
+        raise RuntimeError("No valid pnpm release matches " + spec)
+    registry = subprocess.check_output([NPX, "--npm", "config", "get", "registry"], text=True).strip()
+    if not registry.startswith(("http://", "https://")):
+        raise RuntimeError("pnpm tarball requires an HTTP(S) npm registry")
+    url = registry.rstrip("/") + "/pnpm/-/pnpm-" + version + ".tgz"
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dolly-pnpm"
+    cache.mkdir(parents=True, exist_ok=True)
+    prefix = Path(tempfile.mkdtemp(dir=cache.resolve()))
+    try:
+        # npm --prefix reads the prefix's project config, not our launcher's.
+        config = prefix / ".npmrc"
+        if Path(".npmrc").is_file():
+            config.symlink_to(Path(".npmrc").resolve())
+        print(f"package_manager: installing pnpm@{version} from its tarball", file=sys.stderr, flush=True)
+        if problem := run_install([NPX, "--npm", "install", "--prefix", str(prefix), "--ignore-scripts",
+                                   "--no-audit", "--no-fund", "--include=optional", "--bin-links", url]):
+            raise RuntimeError(f"pnpm tarball {problem}")
+        config.unlink(missing_ok=True)
+        bins = prefix / "node_modules/.bin"
+        binary = [str(bins / "pnpm")]
+        # Lifecycle scripts must find this release before the still npx-backed shim.
+        env = {**os.environ, "PATH": str(bins) + os.pathsep + os.environ["PATH"]}
+        # pnpm 12 ships a shebang-less shell launcher. As in the PATH shim,
+        # let sh exec it (and handle ENOEXEC), rather than Python execve.
+        if problem := run_install(["sh", "-c", 'exec "$@"', "pnpm"] + binary + args, env):
+            raise RuntimeError(f"pnpm install {problem}")
+        return binary  # Keep the private prefix for the shim used by later shells.
+    except BaseException:
+        shutil.rmtree(prefix)
+        raise
 
 
 def install_shim(name, command, directory=None):

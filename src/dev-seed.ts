@@ -21,6 +21,17 @@ export const devSignedIn = (env: Env) =>
 
 export const DEV_OWNER = { id: 1, login: "octocat" } as const;
 
+/** Presentation-only GitHub status for the local seed. Never stored as an App or credentials. */
+export const DEV_GITHUB_APP = {
+  connected: true,
+  owner: DEV_OWNER.login,
+  appSlug: "dolly-dev",
+  installUrl: "https://example.invalid/dolly-dev/install",
+  settingsUrl: "https://example.invalid/dolly-dev/settings",
+  ingress: null,
+  senders: [],
+} as const;
+
 export const DEV_SESSION_TITLE = "Seeded dev session";
 
 const usage: AssistantMessage["usage"] = {

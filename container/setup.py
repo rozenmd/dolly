@@ -1,13 +1,12 @@
 """Best-effort repository setup, adapted to the sandbox's ordinary local checkout."""
 import os
-import shlex
 from pathlib import Path
 import subprocess
 import sys
 import fcntl
 from dependency_cache import eligible_key, publish, restore
 from node_runtime import prepare as prepare_node
-from package_manager import selected_manager, install_command, install_shim
+from package_manager import install, install_command, install_shim, selected_manager
 import toolchains
 
 # The DO may be evicted while its container remains alive. Join the original
@@ -104,11 +103,24 @@ if selected:
     # A failed hook still leaves the declared dependencies to install.
     key = None if custom_setup else eligible_key()
     if key is None or not restore(key):
-        code = subprocess.run(command).returncode
-        if code:
-            failed(f"{shlex.join(command)} exited {code}")
-        elif key is not None:
-            publish(key)
+        try:
+            # A failed pnpm bootstrap can recover through its registry tarball.
+            fallback = install(manager, executable, command)
+        except Exception as error:
+            failed(f"package_manager: {error}")
+        else:
+            if fallback:
+                # Later shells must run the same release, which npx could not fetch.
+                try:
+                    install_shim(manager, fallback)
+                except OSError as error:
+                    print(
+                        f"package_manager: could not add {manager} to PATH: {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if key is not None:
+                publish(key)
 
 # Toolchain dependencies whose download is cheap, standard and leaves the checkout
 # untouched (Go modules go to the module cache, not the repository).

@@ -12,7 +12,7 @@ import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
 import { authorizeAccess } from "./access";
-import { devSignedIn } from "./dev-seed";
+import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
@@ -228,6 +228,11 @@ app.get("/api/auth", async (c) => {
   ]);
 
   if ("error" in state) return c.json(state, 502);
+
+  // Settings requires a connected App. Supply its display state only for the local fixture;
+  // GitHub operations continue to read the real connection from the owner's storage.
+  if (devSignedIn(c.env) && !state.github.connected)
+    return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user });
 
   return c.json({ ...state, user });
 });

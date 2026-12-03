@@ -1,3 +1,4 @@
+import { DESKTOP_MIN_WIDTH, DESKTOP_POINTER_SHIM } from "./desktop-pointer";
 import { Buffer } from "node:buffer";
 import { MAX_IMAGE_BYTES, storeImages } from "./images";
 import type { Env } from "./env";
@@ -618,12 +619,22 @@ export async function capturePreview(
     await cdp.send("Page.enable");
 
     if (sockets) routed = await routeSockets(cdp, socket, hostname, sockets.key);
+    const width = input.width ?? 1280;
+    const height = input.height ?? 800;
+
     await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: input.width ?? 1280,
-      height: input.height ?? 800,
+      width,
+      height,
       deviceScaleFactor: input.scale ?? 1,
       mobile: false,
     });
+
+    // Desktop screenshots report a mouse, which this browser has none of (DESKTOP_POINTER_SHIM).
+    if (width >= DESKTOP_MIN_WIDTH)
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: DESKTOP_POINTER_SHIM,
+      });
+
     const url = `http://${hostname}${input.path ?? "/"}`;
 
     try {
@@ -665,8 +676,8 @@ export async function capturePreview(
           type: "text" as const,
           text: JSON.stringify({
             path: input.path ?? "/",
-            width: input.width ?? 1280,
-            height: input.height ?? 800,
+            width,
+            height,
             scale: input.scale ?? 1,
             actions: input.actions?.length ?? 0,
             image: images[0].data,

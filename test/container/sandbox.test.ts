@@ -633,6 +633,18 @@ it("stops failed preview commands and retains bounded failure logs", async () =>
       logs: expect.stringContaining("deliberate-preview-failure"),
       message: expect.stringContaining("The last preview start on port 3000 failed at"),
     });
+
+    // The current supervisor bounds the file itself, but status must also handle a longer
+    // on-disk log, including one left behind by an older server after it exited.
+    const written = await sandbox.run(
+      "printf 'startup%65536sBearer fixture-only\\nlast error' '' > /workspace/.dolly-preview/preview.log",
+    );
+
+    expect(written.exitCode).toBe(0);
+    const { logs } = await sandbox.previewStatus();
+    expect(logs).not.toContain("startup");
+    expect(logs).toContain("bytes omitted]");
+    expect(logs.endsWith("Bearer [redacted]\nlast error")).toBe(true);
   } finally {
     await sandbox.restart();
   }
