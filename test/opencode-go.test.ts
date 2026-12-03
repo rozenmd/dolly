@@ -744,3 +744,54 @@ it("refuses a spawn_task model the account's Go list doesn't allow", async () =>
   expect(bodies[1]).toContain("isn't in your OpenCode Go models");
   expect(bodies[1]).not.toContain("Spawned task");
 });
+
+it("refuses a send_to_session follow-up to a child on a Go model the list no longer allows", async () => {
+  await saveKey(["kimi-k3.1-pro", "glm-5.3"]);
+  const bodies: string[] = [];
+  let child = "";
+
+  mockFetch(async (_, init) => {
+    const body = Schema.is(Schema.String)(init?.body) ? init.body : "";
+    bodies.push(body);
+
+    if (body.includes("Follow up with the worker"))
+      return body.includes("tool_call_id") || body.includes('"role":"tool"')
+        ? completion({ text: "Follow-up done." })
+        : completion({ tool: "send_to_session", args: { id: child, message: "More work" } });
+
+    return completion({ text: "Done." });
+  });
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "opencode-go/kimi-k3.1-pro" })
+  ).json<{ id: string }>();
+
+  const spawned = await call(`/sessions/${id}/children`, "POST", {
+    content: "Worker job",
+    requestId: crypto.randomUUID(),
+    model: "opencode-go/glm-5.3",
+  });
+
+  expect(spawned.status).toBe(202);
+  child = (await spawned.json<{ id: string }>()).id;
+
+  // GLM leaves the list; the parent asks its child for more through the tool.
+  await saveKey(["kimi-k3.1-pro"]);
+  const before = bodies.length;
+
+  await call(`/sessions/${id}/messages`, "POST", {
+    content: "Follow up with the worker",
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect
+    .poll(async () => JSON.stringify(await read(id)), { timeout: 8000 })
+    .toContain("Follow-up done.");
+
+  const sent = bodies.slice(before).join("\n");
+  expect(sent).toContain("isn't in your OpenCode Go models");
+  // The child never ran on GLM with the follow-up.
+  expect(
+    bodies.some((body) => body.includes('"model":"glm-5.3"') && body.includes("More work")),
+  ).toBe(false);
+}, 20_000);

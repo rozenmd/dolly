@@ -729,6 +729,22 @@ export class Coordination {
 
     if (!conversation) return { ok: false as const, error: `No session with id \`${input.id}\`.` };
 
+    // A message would run the target on its model, so one it can't use now (a disconnected
+    // subscription, or a Go model off the account's list) is refused, as the HTTP follow-up is.
+    // A worker's report to its own parent is always delivered, so no report is lost.
+    const unavailable = this.deps.modelUnavailable;
+
+    if (unavailable && !reached.parent) {
+      const agent = yield* attempt("target.model", () => conversation.agent(context));
+      const model = agent.model?.modelId;
+
+      const refused = model
+        ? yield* attempt("target.model.check", () => unavailable(model))
+        : undefined;
+
+      if (refused) return { ok: false as const, error: refused };
+    }
+
     // The facts are snapshotted at send time, so a redelivery repeats what the worker sent.
     const content = reached.parent
       ? workerReportMessage({
