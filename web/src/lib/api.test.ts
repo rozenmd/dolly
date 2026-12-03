@@ -562,6 +562,56 @@ describe("session transcript", () => {
     expect(interrupted?.ownerQuestion).toBeUndefined();
   });
 
+  it("does not bring a stopped turn's question back after the next prompt", () => {
+    const question = "Postgres or SQLite for the cache?";
+    const prompt = { id: 1, kind: "pi.user", model: [{ role: "user", content: "Pick one" }] };
+
+    const asked = {
+      id: 2,
+      kind: "pi.message",
+      model: [
+        {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [{ type: "toolCall", id: "call-1", name: "ask_owner", arguments: { question } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "call-1",
+          toolName: "ask_owner",
+          content: [{ type: "text", text: JSON.stringify({ ok: true, question }) }],
+        },
+      ],
+    };
+
+    // Stopped before a reply: the abort lives in the live run failure, with no aborted message.
+    const stopped = turnsFromSnapshot(
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [prompt, asked],
+        docs: { "pi.live": { runFailure: { first: 1, reason: "aborted" } } },
+      }),
+    )[0];
+
+    expect(stopped?.failure?.reason).toBe("aborted");
+    expect(stopped?.ownerQuestion).toBeUndefined();
+
+    // The next prompt clears the run failure; the old turn must not claim its question now.
+    const turns = turnsFromSnapshot(
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [
+          prompt,
+          asked,
+          { id: 3, kind: "pi.user", model: [{ role: "user", content: "Skip staging for now." }] },
+        ],
+        docs: {},
+      }),
+    );
+
+    expect(turns[0]?.failure).toBeUndefined();
+    expect(turns[0]?.ownerQuestion).toBeUndefined();
+    expect(turns[1]?.prompt?.text).toBe("Skip staging for now.");
+  });
+
   it("groups each prompt with its tool steps and final answer", () => {
     const snapshot = Schema.decodeUnknownSync(Snapshot)({
       entries: [

@@ -162,6 +162,28 @@ test("a refused ask_owner shows no question", async ({ page }) => {
   await expect(page.locator("details.work-log")).toHaveJSProperty("open", true);
 });
 
+test("a stopped ask_owner turn does not come back as a question after the next prompt", async ({
+  page,
+}) => {
+  const entries = [
+    user(1, "Pick a database", 0),
+    asked(2, QUESTION, { ok: true, question: QUESTION }),
+  ];
+
+  const push = await open(page, entries, { runFailure: { first: 1, reason: "aborted" } });
+
+  // Stopped before a reply: the turn shows its stop, not its question.
+  await expect(page.getByText("Agent stopped")).toBeVisible();
+  await expect(page.getByRole("article", { name: "question for you" })).toHaveCount(0);
+
+  // The owner moves on. The next prompt clears the live run failure, but the old turn's question
+  // must not come back: nothing durable tells that stop apart from a turn that ended after its call.
+  push([...entries, user(3, "Skip staging for now.", 1)], {});
+
+  await expect(page.getByText("Skip staging for now.")).toBeVisible();
+  await expect(page.getByRole("article", { name: "question for you" })).toHaveCount(0);
+});
+
 test("a stopped or failed turn shows its own message, not the question it asked", async ({
   page,
 }) => {

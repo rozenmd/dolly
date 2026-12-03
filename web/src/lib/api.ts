@@ -607,7 +607,15 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
 
     // A settled turn whose last tool call left no reply still leaves the owner the question it
     // asked: not a stopped or failed turn, and never instead of a reply that is already there.
-    if (!turn.running && !turn.failure && !turn.interrupted && !turn.answer) {
+    // Only the newest turn: a stop lives in the live run failure, which the next prompt clears, so
+    // an older stopped turn can't be told from one that ended after its call.
+    if (
+      turn === turns.at(-1) &&
+      !turn.running &&
+      !turn.failure &&
+      !turn.interrupted &&
+      !turn.answer
+    ) {
       const ownerQuestion = lastQuestion(turn, asked);
 
       if (ownerQuestion) turn.ownerQuestion = ownerQuestion;
