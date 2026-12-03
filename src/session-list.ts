@@ -319,6 +319,7 @@ export async function listSessions(
             ...(parentId && { parentId }),
             ...(parent && metadata?.kept && { kept: true }),
             ...(metadata?.orchestrator && { orchestrator: true }),
+            ...(metadata?.orchestrator && transcript?.title && { area: transcript.title }),
             ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
             // Automatic reviews (github-inbox.ts admitGitHub) are the read-only sessions that no
             // automation run started; read-only automation runs stay in the sidebar, and so do

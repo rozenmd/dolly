@@ -265,7 +265,9 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   // Work in an orchestrator's area goes to that orchestrator, found by list_sessions' flag.
   expect(bodies[0]).toContain("Route to orchestrators first.");
-  expect(bodies[0]).toContain("list_sessions marks it `orchestrator: true`");
+  expect(bodies[0]).toContain("list them with list_sessions `orchestrator: true`");
+  // Requests match an orchestrator's area, not a title the owner may rename.
+  expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
   // A web-app session: the dolly tool lists sessions for it, marking the chief.

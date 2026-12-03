@@ -268,8 +268,13 @@ it("lists and reads other web sessions, redacting credentials", async () => {
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining("no-such-session") });
 });
 
-it("flags orchestrators in list_sessions, so the chief can route work to them", async () => {
-  model([() => call({ action: "list_sessions" }), () => answer("Done")]);
+it("lists orchestrators by their area, however many newer sessions there are", async () => {
+  model([
+    () => answer("On it"),
+    () => call({ action: "list_sessions", limit: 1 }),
+    () => call({ action: "list_sessions", orchestrator: true, limit: 1 }),
+    () => answer("Done"),
+  ]);
 
   const started = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
@@ -279,13 +284,31 @@ it("flags orchestrators in list_sessions, so the chief can route work to them", 
 
   expect(started.status).toBe(201);
   const lead = (await started.json<{ id: string }>()).id;
+  await run(lead, "Own the public API in api/\nStart with pagination.");
+
+  // The owner renames it: the title changes, its area doesn't.
+  const renamed = await SELF.fetch(`https://worker/api/sessions/${lead}/title`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ title: "Ada" }),
+  });
+
+  expect(renamed.status).toBe(200);
+
   const work = await session();
   await run(work, "Who owns the API?");
-  const [listed] = await dollyResults(work);
+  const [newest, orchestrators] = await dollyResults(work);
 
-  expect(listed).toMatchObject({
+  // The newer session fills the limit and hides the orchestrator; the filter applies first.
+  expect(newest).toMatchObject({ sessions: [{ id: work }] });
+  expect(newest).toMatchObject({
+    sessions: [expect.not.objectContaining({ area: expect.anything() })],
+  });
+
+  expect(orchestrators).toMatchObject({
     ok: true,
-    sessions: expect.arrayContaining([expect.objectContaining({ id: lead, orchestrator: true })]),
+    total: 1,
+    sessions: [{ id: lead, title: "Ada", orchestrator: true, area: "Own the public API in api/" }],
   });
 
   // Other sessions carry no flag.
@@ -295,7 +318,7 @@ it("flags orchestrators in list_sessions, so the chief can route work to them", 
         Schema.Struct({ id: Schema.String, orchestrator: Schema.optional(Schema.Boolean) }),
       ),
     }),
-  )(listed);
+  )(newest);
 
   expect(sessions.find((entry) => entry.id === work)).not.toHaveProperty("orchestrator");
 });
