@@ -16,7 +16,19 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
   ).toBe(503);
 
   const auth = await api.request("https://worker/api/auth", {}, dev);
-  expect(await auth.json()).toMatchObject({ user: { login: "octocat" } });
+  // Settings gets a display-only App. The following non-seeded request reads the same owner
+  // storage and must not find a connected App.
+  expect(await auth.json()).toMatchObject({
+    user: { login: "octocat" },
+    github: { connected: true, owner: "octocat", appSlug: "dolly-dev" },
+    ownerClaimed: true,
+  });
+
+  // Without DEV_SIGNED_IN the real status stands: no App, so /settings sends the browser home.
+  expect(await (await api.request("https://worker/api/auth", {}, env)).json()).toMatchObject({
+    user: null,
+    github: { connected: false },
+  });
 
   const list = await api.request("https://worker/api/sessions", {}, dev);
   expect(list.status).toBe(200);
