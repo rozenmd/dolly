@@ -399,6 +399,27 @@ test("shows an orchestrator's status, not a pull request, while its workers keep
       running: true,
     },
     {
+      id: "search",
+      title: "Own search",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 180_000,
+      createdAt: now - 3 * 86_400_000,
+      archived: false,
+    },
+    {
+      id: "ranking",
+      parentId: "search",
+      title: "Tune the ranking",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 20_000,
+      archived: false,
+      running: true,
+      pullRequest: pull(45),
+    },
+    {
       id: "docs",
       title: "Fix the docs",
       model: "gpt-6-sol",
@@ -417,6 +438,10 @@ test("shows an orchestrator's status, not a pull request, while its workers keep
 
   const billing = orchestrators.locator(".workspace-row").filter({ hasText: "Own billing" });
   await expect(billing.getByLabel("Agent working", { exact: true })).toHaveCount(1);
+
+  // Waiting on a running worker, an orchestrator reads as working, like any workspace.
+  const search = orchestrators.locator(".workspace-row").filter({ hasText: "Own search" });
+  await expect(search.getByLabel("Agent working", { exact: true })).toHaveCount(1);
 
   // Its worker, and a workspace outside the section, still show their pull requests.
   await expect(
