@@ -56,10 +56,10 @@ change does not authorize an additional bot or account.
 
 ## Rollout and measurement
 
-`pull_request_target` uses the workflow on `main`. This PR's automatic checks
-therefore still use the old three-job topology until merged. A manual run on the
-feature ref can exercise the new topology if GitHub permits dispatch before the
-workflow change reaches `main`.
+`pull_request` uses the workflow from the PR merge commit. The jobs explicitly
+check out the PR head for planning and testing. Enforce the actor allowlist for
+`.github/workflows/check.yml` in Settings → Actions → Policies so a PR cannot
+change who is allowed to trigger this workflow.
 
 Baseline after the sandbox mock fix: unit **1m33s**, Worker **1m41s**, sandbox +
 serial packaging **2m37s** (`43827818831`). New hosted timing must be measured:

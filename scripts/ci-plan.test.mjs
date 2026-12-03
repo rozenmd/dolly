@@ -26,7 +26,7 @@ function fixture(t) {
     git("commit", "-m", path);
   };
 
-  const plan = (event = "pull_request_target", ref = base) =>
+  const plan = (event = "pull_request", ref = base) =>
     JSON.parse(
       execFileSync(process.execPath, [script], {
         cwd,
@@ -52,7 +52,7 @@ test("CI planner uses a real merge base and selects frontend import-graph tests"
   change("src/new-on-main.ts");
   const newerBase = git("rev-parse", "HEAD");
   git("switch", "pr");
-  const result = plan("pull_request_target", newerBase);
+  const result = plan("pull_request", newerBase);
   assert.equal(result.base, base);
   assert.equal(result.full, false);
   assert.equal(result.matrix.include.find((job) => job.suite === "web").mode, "changed");
@@ -104,7 +104,7 @@ test("CI planner fails safe for missing history, main and merge queue", (t) => {
   for (const [event, base] of [
     ["push", "missing"],
     ["merge_group", "missing"],
-    ["pull_request_target", "missing"],
+    ["pull_request", "missing"],
   ]) {
     const result = plan(event, base);
     assert.equal(result.full, true);
@@ -119,10 +119,10 @@ test("CI planner includes both sides of renames and deleted non-imported inputs"
   mkdirSync(join(cwd, "web/src/lib"), { recursive: true });
   git("mv", "config.json", "web/src/lib/api.ts");
   git("commit", "-m", "rename");
-  assert.equal(plan("pull_request_target", base).full, true);
+  assert.equal(plan("pull_request", base).full, true);
   git("rm", "web/src/lib/api.ts");
   git("commit", "-m", "delete");
-  assert.equal(plan("pull_request_target", base).full, true);
+  assert.equal(plan("pull_request", base).full, true);
 });
 
 test("CI runner executes only Vitest tests reachable from a real committed diff", (t) => {

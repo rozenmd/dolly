@@ -2,7 +2,7 @@ name: Check
 on:
   push:
     branches: [main]
-  pull_request_target:
+  pull_request:
   merge_group:
   workflow_dispatch:
 permissions:
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   plan:
-    # Evaluate the PR gate from the base branch, before checking out PR code.
+    # Enforce the actor allowlist in repository Actions policies as well: PRs can edit this file.
     # Allow the owner, Dolly, and Cloudflare Autofix only when the same account triggered the run.
     if: github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]"]'), github.actor)
     runs-on: ubuntu-latest

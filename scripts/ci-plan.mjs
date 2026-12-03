@@ -7,7 +7,7 @@ const git = (...args) =>
 const base = process.env.CI_BASE;
 let mergeBase = "";
 let changes = [];
-let full = process.env.GITHUB_EVENT_NAME !== "pull_request_target";
+let full = process.env.GITHUB_EVENT_NAME !== "pull_request";
 
 if (!full) {
   try {
