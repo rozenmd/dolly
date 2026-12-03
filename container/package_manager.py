@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -160,14 +161,23 @@ def pinned(command):
     return command[:2] + ["--package=" + package.rpartition("@")[0] + "@" + version] + command[3:]
 
 
-def run_install(command):
+def run_install(command, env=None):
     """Stream install output normally; return a diagnostic with bounded stderr on failure."""
     tail = b""
-    with subprocess.Popen(command, stderr=subprocess.PIPE) as child:
-        while chunk := child.stderr.read1(8192):
-            sys.stderr.buffer.write(chunk)
-            sys.stderr.buffer.flush()
-            tail = (tail + chunk)[-2048:]
+    with subprocess.Popen(command, env=env, stderr=subprocess.PIPE) as child:
+        while True:
+            exited = child.poll() is not None
+            # A lifecycle script's background process can retain stderr forever.
+            # After installer exit, read only the already-buffered pipe (up to 1 MiB).
+            if select.select([child.stderr], [], [], 0 if exited else 0.25)[0]:
+                chunk = child.stderr.read1(1024 * 1024 if exited else 8192)
+                if not chunk:
+                    break
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+                tail = (tail + chunk)[-2048:]
+            if exited:
+                break
         status = child.wait()
     if status:
         detail = tail.decode("utf-8", "replace").strip() or "no stderr"
@@ -228,10 +238,13 @@ def install(manager, base, command):
                                    "--no-audit", "--no-fund", "--include=optional", "--bin-links", url]):
             raise RuntimeError(f"pnpm tarball {problem}")
         config.unlink(missing_ok=True)
-        binary = [str(prefix / "node_modules/.bin/pnpm")]
+        bins = prefix / "node_modules/.bin"
+        binary = [str(bins / "pnpm")]
+        # Lifecycle scripts must find this release before the still npx-backed shim.
+        env = {**os.environ, "PATH": str(bins) + os.pathsep + os.environ["PATH"]}
         # pnpm 12 ships a shebang-less shell launcher. As in the PATH shim,
         # let sh exec it (and handle ENOEXEC), rather than Python execve.
-        if problem := run_install(["sh", "-c", 'exec "$@"', "pnpm"] + binary + args):
+        if problem := run_install(["sh", "-c", 'exec "$@"', "pnpm"] + binary + args, env):
             raise RuntimeError(f"pnpm install {problem}")
         return binary  # Keep the private prefix for the shim used by later shells.
     except BaseException:

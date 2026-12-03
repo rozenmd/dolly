@@ -528,3 +528,38 @@ test("reports both bootstrap failures and npm's tarball error", (t) => {
   assert.match(result.stderr, /ECONNREFUSED/);
   assert.match(result.stderr, /127\.0\.0\.1:1\/pnpm\/-\/pnpm-12\.16\.0\.tgz/);
 });
+
+test("returns the installer's status while a background child still holds stderr", (t) => {
+  const { root, shims } = pnpmCheckout(t);
+  writeFileSync(join(root, "package.json"), "{}");
+  rmSync(join(root, "pnpm-lock.yaml"));
+  // Block the descendant on a private FIFO, not a race against a short sleep.
+  // Its stdout must not keep the test runner's spawnSync pipe open either.
+  assert.equal(spawnSync("mkfifo", [join(root, "hold")]).status, 0);
+  writeFileSync(
+    join(root, "npm"),
+    "#!/bin/sh\ncat hold >/dev/null &\necho $! > child.pid\necho install-failed >&2\nexit 9\n",
+    { mode: 0o755 },
+  );
+
+  try {
+    const result = spawnSync("python3", [script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PATH: `${root}:${process.env.PATH}`,
+        HOME: root,
+        DOLLY_SHIM_DIR: shims,
+      },
+      timeout: 5000,
+      encoding: "utf8",
+    });
+
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /exited 9: install-failed/);
+    process.kill(Number(readFileSync(join(root, "child.pid"), "utf8")), 0);
+  } finally {
+    process.kill(Number(readFileSync(join(root, "child.pid"), "utf8")), "SIGTERM");
+  }
+});
