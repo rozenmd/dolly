@@ -12,7 +12,7 @@ import { Modal, Textarea } from "./ui";
 import { ArrowUturnLeftIcon } from "@heroicons/react/16/solid";
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
 import { RepositoryPicker } from "./repositories";
-import { WorkerModelControl, type WorkerSettings } from "./worker-model";
+import type { WorkerSettings } from "../lib/worker-settings";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
 import { attachmentsBody, type Attachment } from "../lib/images";
 
@@ -252,25 +252,6 @@ export function NewSessionComposer({
               </button>
             )}
           </div>
-          {orchestrator && !workspace && (
-            <WorkerModelControl
-              id="new-session-worker-model"
-              settings={worker}
-              inherited={model || defaults?.effective || ""}
-              defaultEffort={defaults?.thinkingLevel}
-              defaultAutoFallback={defaults?.autoFallback}
-              ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
-              disabled={pending || Boolean(created)}
-              onChange={(change) =>
-                setWorker((current) => ({
-                  ...current,
-                  ...Object.fromEntries(
-                    Object.entries(change).map(([field, value]) => [field, value ?? undefined]),
-                  ),
-                }))
-              }
-            />
-          )}
           <ModelControl
             id="new-session-model"
             model={model}
@@ -287,6 +268,25 @@ export function NewSessionComposer({
             onSpeed={setSpeed}
             ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
             onAutoFallback={setAutoFallback}
+            // A new orchestrator also chooses what its workers start on; only what is chosen is sent.
+            {...(orchestrator &&
+              !workspace && {
+                workers: {
+                  settings: worker,
+                  inherited: model || defaults?.effective || "",
+                  ...(defaults && {
+                    defaultEffort: defaults.thinkingLevel,
+                    defaultAutoFallback: defaults.autoFallback,
+                  }),
+                  onChange: (change) =>
+                    setWorker((current) => ({
+                      ...current,
+                      ...Object.fromEntries(
+                        Object.entries(change).map(([field, value]) => [field, value ?? undefined]),
+                      ),
+                    })),
+                },
+              })}
             onSetDefault={() =>
               void defaultModel({
                 // "Default" keeps following the saved default model.

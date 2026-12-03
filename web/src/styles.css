@@ -2246,11 +2246,47 @@ code.summary-label {
   color: var(--muted);
   font-weight: 400;
 }
-/* Whose settings a reused control holds, such as "Workers", ahead of the model. */
-.model-control .model-control-name {
-  flex-shrink: 0;
+/* Orchestrators: what their new workers start on, after the session's own. Phones show an icon. */
+.model-control .model-control-workers {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--muted);
   font-weight: 400;
+}
+.model-control .model-control-workers-icon {
+  display: none;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .model-control .model-control-workers {
+    display: none;
+  }
+  .model-control .model-control-workers-icon {
+    display: block;
+  }
+  /* A conversation's menu hangs from the composer, as Send later does, so the pill's place in
+     the toolbar (Stop and Send beside it on a running session) can't push it off a phone. */
+  .composer .picker.model-control {
+    position: static;
+  }
+  .composer .model-control .picker-menu {
+    left: 8px;
+    right: 8px;
+    min-width: 0;
+    max-width: none;
+  }
+}
+/* The Workers view's one-line explanation, under its back row. */
+.model-control-note {
+  padding: 2px 10px 6px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .picker-menu.model-control-menu {
   min-width: 280px;
@@ -4107,26 +4143,4 @@ label.connection-row {
 .chief-name-input {
   width: 160px;
   flex-shrink: 0;
-}
-
-/* An orchestrator's worker model, beside its own model in the composer: its menu opens upward. */
-.worker-model .picker-menu {
-  top: auto;
-  bottom: calc(100% + 6px);
-}
-/* Phones have no room for a second model pill: it takes its own row above the composer's tools. */
-@media (max-width: 760px) {
-  .composer-toolbar:has(> .worker-model) {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-  .composer-toolbar > .worker-model {
-    display: flex;
-    flex: 1 0 100%;
-    order: -1;
-  }
-  .composer-toolbar > .worker-model .picker-menu {
-    left: 0;
-    right: auto;
-  }
 }
