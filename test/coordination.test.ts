@@ -1104,3 +1104,154 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
 
   expect(invalid.status).toBe(400);
 });
+
+/** Change a session's settings, as the composer does. */
+function configure(id: string, body: { model?: string; workerModel?: string | number | null }) {
+  return SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+/** A session's model and worker model, as the session list reports them. */
+async function listed(id: string) {
+  const sessions = await (
+    await SELF.fetch("https://worker/api/sessions", { headers })
+  ).json<{ id: string; model: string; workerModel?: string }[]>();
+
+  const session = sessions.find((candidate) => candidate.id === id);
+
+  return { model: session?.model, workerModel: session?.workerModel };
+}
+
+it("spawns children on the session's worker model unless spawn_task names one, for new spawns only", async () => {
+  mockFetch(async () => answer());
+  const parent = await root();
+  const own = (await listed(parent)).model;
+  expect(own).toBe("gpt-6-luna");
+
+  // Unset: a child inherits its parent's model, as before.
+  expect((await listed(parent)).workerModel).toBeUndefined();
+  const inherited = await spawn(parent, "Inherits");
+  expect(inherited.model).toBe(own);
+
+  const set = await configure(parent, { workerModel: "gpt-6-sol" });
+  expect(set.status).toBe(200);
+  expect(await set.json()).toEqual({ workerModel: "gpt-6-sol" });
+  expect(await listed(parent)).toEqual({ model: own, workerModel: "gpt-6-sol" });
+
+  const worker = await spawn(parent, "Uses the worker model");
+  expect(worker.model).toBe("gpt-6-sol");
+  expect((await listed(worker.id)).model).toBe("gpt-6-sol");
+
+  // An explicit model wins over the setting.
+  const explicit = await spawn(parent, "Explicit", "gpt-5.5");
+  expect(explicit.model).toBe("gpt-5.5");
+
+  // Changing the setting leaves running and idle workers, and follow-ups to them, on their model.
+  expect((await configure(parent, { workerModel: "gpt-6.2-astra" })).status).toBe(200);
+  await idle(parent, worker.id);
+
+  const followUp = await post(`${parent}/children/${worker.id}/messages`, {
+    content: "More",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(followUp.status).toBe(202);
+  await idle(parent, worker.id);
+  expect((await listed(worker.id)).model).toBe("gpt-6-sol");
+  expect((await listed(inherited.id)).model).toBe(own);
+  expect((await spawn(parent, "Next")).model).toBe("gpt-6.2-astra");
+
+  // The orchestrator's own model is still its own to switch.
+  expect((await configure(parent, { model: "gpt-6.1-terra" })).status).toBe(200);
+  expect(await listed(parent)).toEqual({ model: "gpt-6.1-terra", workerModel: "gpt-6.2-astra" });
+
+  // null clears it: children inherit the parent's model again.
+  const cleared = await configure(parent, { workerModel: null });
+  expect(await cleared.json()).toEqual({ workerModel: null });
+  expect((await listed(parent)).workerModel).toBeUndefined();
+  expect((await spawn(parent, "Inherits again")).model).toBe("gpt-6.1-terra");
+}, 20000);
+
+it("gives spawn_task's children the worker model when the model passes none", async () => {
+  const models: string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Worker job")) {
+      models.push(request.model);
+
+      return answer("Worker done");
+    }
+
+    return spawned(request.outputs)
+      ? answer("Spawned")
+      : toolCall("spawn_task", { prompt: "Worker job" }, "spawn");
+  });
+
+  const parent = await root();
+  expect((await configure(parent, { workerModel: "gpt-6-sol" })).status).toBe(200);
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Delegate",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The child's own model requests run on the worker model, not the parent's.
+  await expect.poll(() => models, { timeout: 8000 }).toEqual(["gpt-6-sol"]);
+}, 20000);
+
+it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {
+  mockFetch(async () => answer());
+  const parent = await root();
+
+  // Not a catalog model, or the wrong type: refused as invalid input.
+  expect((await configure(parent, { workerModel: "unknown" })).status).toBe(400);
+  expect((await configure(parent, { workerModel: 5 })).status).toBe(400);
+
+  // A model whose subscription isn't connected is refused, like the session's own model.
+  const disconnected = await configure(parent, { workerModel: "claude-opus-5-5" });
+  expect(disconnected.status).toBe(409);
+  expect(await disconnected.json()).toEqual({ error: "Connect your Claude subscription first" });
+  expect((await listed(parent)).workerModel).toBeUndefined();
+
+  const refused = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true, workerModel: "claude-opus-5-5" }),
+  });
+
+  expect(refused.status).toBe(409);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  // A new orchestrator can start with a worker model.
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true, workerModel: "claude-sonnet-5-5" }),
+  });
+
+  expect(created.status).toBe(201);
+  const orchestrator = (await created.json<{ id: string; workerModel?: string }>()).id;
+  roots.push(orchestrator);
+  expect((await listed(orchestrator)).workerModel).toBe("claude-sonnet-5-5");
+
+  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+
+  // The subscription is disconnected later: the spawn still succeeds, on the parent's model.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+  expect((await spawn(parent, "Falls back")).model).toBe((await listed(parent)).model);
+  expect((await spawn(orchestrator, "Falls back too")).model).toBe(
+    (await listed(orchestrator)).model,
+  );
+}, 20000);

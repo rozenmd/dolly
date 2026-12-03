@@ -10,6 +10,8 @@ export const SavedSession = Schema.Struct({
   speed: Schema.optional(Schema.Literals(SPEEDS)),
   /** Switch subscriptions when this one runs out; absent follows the owner's default. */
   autoFallback: Schema.optional(Schema.Boolean),
+  /** The model new children spawn on when spawn_task names none; absent inherits `model`. */
+  workerModel: Schema.optional(Schema.String),
   title: Schema.String,
   repository: Schema.String,
   /** The chief of staff (chief.ts): one per instance, titled by its name, never archived. */

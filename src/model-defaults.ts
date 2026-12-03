@@ -130,6 +130,8 @@ export type SessionMetadata = {
   autoTitled?: boolean;
   /** Started as an orchestrator (orchestrator.ts): its system prompt carries the briefing. */
   orchestrator?: boolean;
+  /** The model spawn_task gives new children when it names none; absent inherits this session's. */
+  workerModel?: string;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */

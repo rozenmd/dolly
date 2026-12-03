@@ -12,6 +12,7 @@ import { Modal, Textarea } from "./ui";
 import { ArrowUturnLeftIcon } from "@heroicons/react/16/solid";
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
 import { RepositoryPicker } from "./repositories";
+import { WorkerModelPicker } from "./worker-model";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
 import { attachmentsBody, type Attachment } from "../lib/images";
 
@@ -46,6 +47,8 @@ export function NewSessionComposer({
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
   // An orchestrator owns an area and delegates it (src/orchestrator.ts); it starts its own workspace.
   const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
+  // The model an orchestrator's new workers run on; "" inherits its own model.
+  const [workerModel, setWorkerModel] = useState("");
 
   // Shown and sent as the model accepts it: an unsupported level becomes High.
   const effort = normalizeEffort(
@@ -103,7 +106,11 @@ export function NewSessionComposer({
         const body: ApiBody = {};
 
         if (workspace) body.workspaceId = workspace.id;
-        else if (orchestrator) body.orchestrator = true;
+        else if (orchestrator) {
+          body.orchestrator = true;
+
+          if (workerModel) body.workerModel = workerModel;
+        }
 
         if (model) body.model = model;
         body.thinkingLevel = effort;
@@ -243,6 +250,15 @@ export function NewSessionComposer({
               </button>
             )}
           </div>
+          {orchestrator && !workspace && (
+            <WorkerModelPicker
+              id="new-session-worker-model"
+              value={workerModel}
+              inherited={model || defaults?.effective || ""}
+              disabled={pending || Boolean(created)}
+              onChange={setWorkerModel}
+            />
+          )}
           <ModelControl
             id="new-session-model"
             model={model}
