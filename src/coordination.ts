@@ -1082,7 +1082,7 @@ export class Coordination {
       defineTool({
         name: "send_to_session",
         description:
-          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. Use this to redirect or follow up on a child without opening it. To wait for the reply, register wait_for kind=session_turn with that session's id and end your turn; do not schedule a timer and guess. A report to your own parent gets a server-computed evidence block appended.",
+          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. Use this to redirect or follow up on a child without opening it. If you asked for a callback, no wait is needed. Use wait_for kind=session_turn only to observe a turn ending, which may be an interim status. A report to your own parent gets a server-computed evidence block appended.",
         parameters: obj({
           id: str({ description: "The target session's id." }),
           message: str({

@@ -270,6 +270,9 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
+  expect(bodies[0]).toContain("without registering a session_turn wait on the orchestrator");
+  expect(bodies[0]).toContain("arm a deadline check with schedule_prompt");
+  expect(bodies[0]).toContain("cancel it with cancel_scheduled_prompt when the callback arrives");
   // A web-app session: the dolly tool lists sessions for it, marking the chief.
   expect(bodies[1]).toContain(String.raw`\"chief\":true`);
   expect(bodies[1]).toContain(work);
@@ -485,6 +488,8 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   await send(lead, "Own the public API in api/");
   await expect.poll(() => bodies.length).toBe(1);
   expect(bodies[0]).toContain("You are an orchestrator");
+  expect(bodies[0]).toContain("Use send_to_session to that sender only for a decision");
+  expect(bodies[0]).toContain("one consolidated final result with links");
   expect(bodies[0]).not.toContain("chief of staff");
   // Investigations go to workers, never into the orchestrator's own turn.
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
