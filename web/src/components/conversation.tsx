@@ -533,6 +533,15 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
       {turn.answer && (
         <Answer id={turn.answer.id} text={turn.answer.text} at={turn.endedAt} now={now} />
       )}
+      {turn.ownerQuestion && (
+        <Answer
+          id={turn.ownerQuestion.id}
+          text={turn.ownerQuestion.text}
+          at={turn.endedAt}
+          now={now}
+          question
+        />
+      )}
       {turn.interrupted && (
         <p className="interrupted-notice" role="status">
           Interrupted to send your next message.
@@ -1040,7 +1049,23 @@ function stepPlaceholder(status: Step["status"]) {
   }
 }
 
-function Answer({ id, text, at, now }: { id: string; text: string; at?: number; now: number }) {
+/**
+ * A turn's reply, and also the question an answerless turn put to the owner: the same text and
+ * actions, labelled so the owner knows the turn is waiting on them rather than finished.
+ */
+function Answer({
+  id,
+  text,
+  at,
+  now,
+  question = false,
+}: {
+  id: string;
+  text: string;
+  at?: number;
+  now: number;
+  question?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
 
@@ -1055,7 +1080,12 @@ function Answer({ id, text, at, now }: { id: string; text: string; at?: number; 
   }
 
   return (
-    <article className="answer" aria-label="assistant message" data-message={id}>
+    <article
+      className="answer"
+      aria-label={question ? "question for you" : "assistant message"}
+      data-message={id}
+    >
+      {question && <p className="answer-label">Question for you</p>}
       <Prose text={text} />
       <div className="answer-actions">
         {at !== undefined && <time dateTime={new Date(at).toISOString()}>{ago(at, now)}</time>}

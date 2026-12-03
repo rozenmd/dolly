@@ -3,8 +3,12 @@ import * as Schema from "effect/Schema";
 import type { Live } from "../../../src/transcript";
 import { sessionNoticeMessage, workerReportMessage } from "../../../src/child-report-message";
 import { sessionWaitMessage } from "../../../src/ci-wait-message";
+import { INTERRUPT_NOTE_BLOCK } from "../../../src/interrupt-message";
 import { readSessions, Snapshot, turnsFromSnapshot, sessionBody, queueFromSnapshot } from "./api";
 import { spawnedThreadId } from "./session-threads";
+
+/** What ask_owner returns in these fixtures (src/session-status.ts's AskResult). */
+type AskResult = { ok: boolean; question?: string; error?: string };
 
 describe("queued messages", () => {
   it("reads durable inputs in order, including steering state, but not queued writes", () => {
@@ -386,6 +390,176 @@ describe("session transcript", () => {
     expect(turns[0]?.failure?.detail).toBe("Failed first task");
     expect(turns[1]?.failure).toBeUndefined();
     expect(turns[1]?.running).toBe(true);
+  });
+
+  it("shows a settled turn's last successful ask_owner question when it has no reply of its own", () => {
+    const call = (id: string, question: string) => ({
+      type: "toolCall",
+      id,
+      name: "ask_owner",
+      arguments: { question },
+    });
+
+    const result = (id: string, value: AskResult) => ({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: "ask_owner",
+      content: [{ type: "text", text: JSON.stringify(value) }],
+    });
+
+    const [turn] = turnsFromSnapshot(
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [
+          { id: 1, kind: "pi.input", model: [{ role: "user", content: "Check the cache" }] },
+          {
+            id: 2,
+            kind: "pi.message",
+            model: [
+              {
+                role: "assistant",
+                stopReason: "toolUse",
+                content: [call("call-1", "Postgres or SQLite for the cache?")],
+              },
+              result("call-1", { ok: true, question: "Postgres or SQLite for the cache?" }),
+              {
+                role: "assistant",
+                stopReason: "toolUse",
+                content: [call("call-2", "  Ship it today, or wait for the review?  ")],
+              },
+              result("call-2", { ok: true, question: "Ship it today, or wait for the review?" }),
+            ],
+          },
+        ],
+        docs: {},
+      }),
+    );
+
+    // The last successful call wins, trimmed; nothing before it is promoted to the answer.
+    expect(turn?.answer).toBeUndefined();
+    expect(turn?.ownerQuestion).toEqual({
+      id: "call-2",
+      text: "Ship it today, or wait for the review?",
+    });
+  });
+
+  it("keeps a reply after ask_owner as the answer instead of showing the question twice", () => {
+    const question = "Postgres or SQLite for the cache?";
+
+    const [turn] = turnsFromSnapshot(
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [
+          { id: 1, kind: "pi.input", model: [{ role: "user", content: "Pick a database" }] },
+          {
+            id: 2,
+            kind: "pi.message",
+            model: [
+              {
+                role: "assistant",
+                stopReason: "toolUse",
+                content: [
+                  { type: "toolCall", id: "call-1", name: "ask_owner", arguments: { question } },
+                ],
+              },
+              {
+                role: "toolResult",
+                toolCallId: "call-1",
+                toolName: "ask_owner",
+                content: [{ type: "text", text: JSON.stringify({ ok: true, question }) }],
+              },
+              {
+                role: "assistant",
+                stopReason: "stop",
+                content: [{ type: "text", text: `I need a decision: ${question}` }],
+              },
+            ],
+          },
+        ],
+        docs: {},
+      }),
+    );
+
+    expect(turn?.answer?.text).toBe(`I need a decision: ${question}`);
+    expect(turn?.ownerQuestion).toBeUndefined();
+  });
+
+  it("only shows a question from a successful, settled ask_owner call", () => {
+    const question = "Postgres or SQLite for the cache?";
+
+    const call = {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "call-1", name: "ask_owner", arguments: { question } }],
+    };
+
+    const result = (value: AskResult, isError = false) => ({
+      role: "toolResult",
+      toolCallId: "call-1",
+      toolName: "ask_owner",
+      isError,
+      content: [{ type: "text", text: JSON.stringify(value) }],
+    });
+
+    const prompt = { id: 1, kind: "pi.user", model: [{ role: "user", content: "Pick one" }] };
+
+    const snapshot = (entries: object[], live: typeof Live.Type = {}) =>
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [prompt, { id: 2, kind: "pi.message", model: entries }],
+        docs: { "pi.live": live },
+      });
+
+    const ok = result({ ok: true, question });
+
+    // A spawned session's refused call still answers normally, with `ok: false`.
+    const refused = turnsFromSnapshot(
+      snapshot([call, result({ ok: false, error: "Hand it to your parent session instead." })]),
+    )[0];
+
+    expect(refused?.ownerQuestion).toBeUndefined();
+
+    // A tool error doesn't count, even if its output looks successful.
+    const errored = turnsFromSnapshot(snapshot([call, result({ ok: true, question }, true)]))[0];
+    expect(errored?.ownerQuestion).toBeUndefined();
+
+    // The run is still going: the question waits until it settles.
+    const running = turnsFromSnapshot(snapshot([call, ok], { run: {} }))[0];
+    expect(running?.running).toBe(true);
+    expect(running?.ownerQuestion).toBeUndefined();
+
+    const failed = turnsFromSnapshot(
+      snapshot([
+        call,
+        ok,
+        { role: "assistant", content: [], stopReason: "error", errorMessage: "Model unavailable" },
+      ]),
+    )[0];
+
+    expect(failed?.failure?.reason).toBe("model_error");
+    expect(failed?.ownerQuestion).toBeUndefined();
+
+    const stopped = turnsFromSnapshot(
+      snapshot([call, ok, { role: "assistant", content: [], stopReason: "aborted" }]),
+    )[0];
+
+    expect(stopped?.failure?.reason).toBe("aborted");
+    expect(stopped?.ownerQuestion).toBeUndefined();
+
+    const interrupted = turnsFromSnapshot(
+      Schema.decodeUnknownSync(Snapshot)({
+        entries: [
+          prompt,
+          { id: 2, kind: "pi.message", model: [call, ok] },
+          {
+            id: 3,
+            kind: "pi.user",
+            model: [{ role: "user", content: `Stop that\n\n${INTERRUPT_NOTE_BLOCK}` }],
+          },
+        ],
+        docs: {},
+      }),
+    )[0];
+
+    expect(interrupted?.interrupted).toBe(true);
+    expect(interrupted?.ownerQuestion).toBeUndefined();
   });
 
   it("groups each prompt with its tool steps and final answer", () => {

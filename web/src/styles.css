@@ -1078,6 +1078,12 @@ select.input {
 .answer {
   margin-top: 20px;
 }
+.answer-label {
+  margin: 0 0 6px;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 500;
+}
 .answer-actions {
   display: flex;
   align-items: center;
