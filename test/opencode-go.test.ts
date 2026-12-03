@@ -408,7 +408,7 @@ it("moves a Claude session that ran out of usage onto OpenCode Go when only Go i
           },
           { status: 429 },
         )
-      : completion({ text: "Finished on Go" });
+      : messages("Finished on Go");
   });
 
   const { id } = await (
@@ -425,10 +425,37 @@ it("moves a Claude session that ran out of usage onto OpenCode Go when only Go i
     .toContain("Finished on Go");
 
   const note = (await read(id)).entries.find((entry) => entry.kind === "dolly.fallback");
-  // Sonnet's tier moves up to Go's strongest model; Claude was the only other subscription.
-  expect(note?.data).toMatchObject({ from: "claude-sonnet-5-5", to: "opencode-go/kimi-k3.1-pro" });
-  expect(urls.at(-1)).toBe(COMPLETIONS_URL);
+  // Sonnet's tier moves up to Go's strongest Anthropic Messages model, where attached PDFs and
+  // images still reach it; Claude was the only other subscription.
+  expect(note?.data).toMatchObject({ from: "claude-sonnet-5-5", to: "opencode-go/qwen3.8-max" });
+  expect(urls.at(-1)?.startsWith(MESSAGES_URL)).toBe(true);
 }, 40_000);
+
+it("drops a usage refresh that finishes after the key was replaced", async () => {
+  await saveKey();
+  const fetch = vi.spyOn(globalThis, "fetch");
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+
+  // Key A's refresh is held until key B has been saved with its own first report.
+  fetch.mockImplementationOnce(async () => {
+    await held;
+
+    return usage(96);
+  });
+  fetch.mockImplementationOnce(async () => usage(3));
+
+  const refresh = goReport(true);
+  await expect.poll(() => fetch.mock.calls.length).toBe(1);
+  const other = `oc_sk_${"b".repeat(40)}`;
+  expect(await (await call("/auth/opencode-go", "PUT", { key: other })).json()).toEqual({
+    connected: true,
+  });
+  release();
+
+  expect((await refresh)?.usage?.windows[0]).toMatchObject({ label: "5h", usedPercent: 3 });
+  expect((await goReport())?.usage?.windows[0]).toMatchObject({ label: "5h", usedPercent: 3 });
+});
 
 it("offers each Go model the efforts Pi's catalog gives it", () => {
   for (const id of opencodeGoCatalogIds)

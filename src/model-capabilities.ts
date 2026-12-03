@@ -157,8 +157,8 @@ const FALLBACK_DESTINATIONS = [
   "claude-sonnet-5-5",
   "claude-haiku-5-5",
   // Last within each tier, so they're chosen only when no ChatGPT or Claude model qualifies.
-  "opencode-go/kimi-k3.1-pro",
-  "opencode-go/glm-5.3",
+  // Only Go's Anthropic Messages models: a turn that falls back keeps its attached PDFs (and
+  // images) there, while Kimi and GLM, on Chat Completions, would get only a PDF's name.
   "opencode-go/qwen3.8-max",
   "opencode-go/minimax-m3",
   "opencode-go/qwen3.8-flash",

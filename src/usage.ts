@@ -297,8 +297,35 @@ export async function usageReport(
 
       if (windows.length === 0) throw new Error("No usage limits reported");
       const usage: ProviderUsage = { providerId, windows, observedAt: now, source: "live" };
-      await credentials.storage.put(key(providerId), usage);
-      reports.push({ providerId, connected: true, usage });
+
+      // The owner may have replaced or removed the credential while the request was out: then
+      // these numbers belong to the old one and are dropped, keeping whatever the new one stored.
+      const kept = await Effect.runPromise(
+        credentials.locked(
+          Effect.gen(function* () {
+            const current = Option.getOrUndefined(yield* credentials.get(providerId));
+
+            const same =
+              current?.type === "oauth" ? current.access === token : current?.key === token;
+
+            if (same) yield* Effect.promise(() => credentials.storage.put(key(providerId), usage));
+
+            return { same, connected: current !== undefined };
+          }),
+        ),
+      );
+
+      reports.push(
+        kept.same
+          ? { providerId, connected: true, usage }
+          : {
+              providerId,
+              connected: kept.connected,
+              usage: kept.connected
+                ? ((await credentials.storage.get<ProviderUsage>(key(providerId))) ?? null)
+                : null,
+            },
+      );
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Usage request failed";
       reports.push({
