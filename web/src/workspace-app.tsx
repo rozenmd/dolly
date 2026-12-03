@@ -880,6 +880,8 @@ export function WorkspaceApp() {
 
     return (
       <ModelControl
+        // A new session starts with the menu closed: its view and active row belong to the last one.
+        key={current.id}
         id="session-model"
         model={settings.model}
         effort={settings.thinkingLevel}

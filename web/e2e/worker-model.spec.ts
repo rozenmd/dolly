@@ -32,6 +32,9 @@ let holdClaude: Promise<void> | undefined;
 let claude = false;
 let defaultEffort = "medium";
 
+// Whether the open session's agent is mid-run, so its composer shows Stop beside Send.
+let working = false;
+
 const sessions = () => [
   {
     id: "chief",
@@ -73,6 +76,7 @@ test.beforeEach(async ({ page }) => {
   holdClaude = undefined;
   claude = false;
   defaultEffort = "medium";
+  working = false;
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.route("**/api/**", async (route) => {
@@ -147,7 +151,7 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/*/events", (socket) =>
-    socket.send(JSON.stringify({ entries: [], docs: {} })),
+    socket.send(JSON.stringify({ entries: [], docs: working ? { "pi.live": { run: {} } } : {} })),
   );
   await page.routeWebSocket("**/api/events", (socket) => {
     feeds.push(socket);
@@ -431,4 +435,52 @@ test("shows an unset worker effort as the owner's default a worker really starts
   // A new conversation starts at the owner's default, None, whatever its model accepts, and
   // spawning without a worker effort leaves it there: the segment says so instead of High.
   await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 None/);
+});
+
+test("fits every view of the menu on a 320px phone beside Stop and Send", async ({ page }) => {
+  working = true;
+  saved.orch = { workerModel: "gpt-6.2-astra" };
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto("/session/orch");
+  await expect(page.getByRole("button", { name: "Stop agent" })).toBeVisible();
+  await page.getByLabel("Message your agent").fill("Next, the changelog");
+
+  // The open menu's box, horizontally.
+  const box = () =>
+    page.evaluate(() => {
+      const rect = document.querySelector(".model-control-menu")?.getBoundingClientRect();
+
+      return rect ? { inside: rect.left >= 0 && rect.right <= window.innerWidth } : null;
+    });
+
+  await page.locator("#session-model").click();
+  await expect.poll(box).toEqual({ inside: true });
+  await page.locator("[data-row='workers']").click();
+  await expect(page.getByRole("menu", { name: "Workers model settings" })).toBeVisible();
+  await expect.poll(box).toEqual({ inside: true });
+  await page.locator("[data-row='workers-effort']").click();
+  await expect(page.getByRole("listbox", { name: "Workers thinking effort" })).toBeVisible();
+  await expect.poll(box).toEqual({ inside: true });
+});
+
+test("closes the menu when history moves to another session", async ({ page }) => {
+  await page.goto("/session/plain");
+  await expect(page.locator("#session-model")).toBeVisible();
+
+  // Into the orchestrator without a reload, so the composer stays mounted.
+  await page.evaluate(() => {
+    history.pushState(null, "", "/session/orch");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await page.locator("#session-model").click();
+  await page.locator("[data-row='workers']").click();
+  await expect(page.getByRole("menu", { name: "Workers model settings" })).toBeVisible();
+
+  // Back to the plain session: no Workers view left over from the orchestrator.
+  await page.evaluate(() => history.back());
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the flaky test");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await page.locator("#session-model").click();
+  await expect(page.getByRole("menu", { name: "Model settings" })).toBeVisible();
+  await expect(page.locator("[data-row='workers']")).toHaveCount(0);
 });

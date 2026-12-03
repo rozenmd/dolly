@@ -2270,6 +2270,17 @@ code.summary-label {
   .model-control .model-control-workers-icon {
     display: block;
   }
+  /* A conversation's menu hangs from the composer, as Send later does, so the pill's place in
+     the toolbar (Stop and Send beside it on a running session) can't push it off a phone. */
+  .composer .picker.model-control {
+    position: static;
+  }
+  .composer .model-control .picker-menu {
+    left: 8px;
+    right: 8px;
+    min-width: 0;
+    max-width: none;
+  }
 }
 /* The Workers view's one-line explanation, under its back row. */
 .model-control-note {
