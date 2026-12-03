@@ -202,9 +202,11 @@ function archivedChildren<T extends Row>(members: readonly T[], tabs: readonly T
   return members
     .filter((session) => session.parentId && session.archived && !tabIds.has(session.id))
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .map((session): WorkspaceChild<T["pullRequest"]> => ({
+    .map((session): WorkspaceChild<T["pullRequest"]> & { repository: string } => ({
       id: session.id,
       title: session.title,
+      // A worker can work in another repository than its workspace's.
+      repository: session.repository,
       running: Boolean(session.running),
       depth: 0,
       updatedAt: session.updatedAt,

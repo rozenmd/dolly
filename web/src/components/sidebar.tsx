@@ -41,7 +41,9 @@ export type WorkspaceRow = {
   /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
   /** Those archived on their own, listed among archived workspaces instead. */
-  archivedChildren?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
+  archivedChildren?: readonly (WorkspaceChild<SavedSession["pullRequest"]> & {
+    repository: string;
+  })[];
   /** An archived spawned session listed in Archived: it opens on its own, not as a workspace. */
   worker?: boolean;
 };
@@ -390,7 +392,6 @@ export function Sidebar({
   const archivedWorkers = rows.flatMap((row) =>
     (row.archivedChildren ?? []).map((child): WorkspaceRow => ({
       ...child,
-      repository: row.repository,
       archived: true,
       worker: true,
     })),

@@ -524,9 +524,15 @@ select.input {
   .workspace-children .workspace-child {
     padding-right: 46px;
   }
-  /* As tall as the row, so neighbouring workers' buttons never overlap. */
+}
+@media (max-width: 760px) {
+  /* As tall as the row, so neighbouring workers' buttons never overlap, with or without a pointer. */
   .workspace-children .workspace-archive {
     height: 28px;
+  }
+  .workspace-children .workspace-item:hover .workspace-child,
+  .workspace-children .workspace-item:focus-within .workspace-child {
+    padding-right: 46px;
   }
 }
 /* Renaming in place (title-editor.tsx): the field takes the title's place in the row. */
