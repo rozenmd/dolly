@@ -40,6 +40,33 @@ describe("session list", () => {
     expect(lists.older).toBe(3);
   });
 
+  it("orders by the owner's last prompt, keeping Pinned in pin order", () => {
+    const lists = sessionList(
+      [
+        // A CI wake or a worker's report moved updatedAt; only promptedAt orders.
+        { id: "woken", updatedAt: 90, promptedAt: 10 },
+        { id: "prompted", updatedAt: 50, promptedAt: 50 },
+        // Never prompted by the owner: by when it was created.
+        { id: "automation", updatedAt: 80, createdAt: 30 },
+        { id: "tie-b", updatedAt: 1, promptedAt: 20 },
+        { id: "tie-a", updatedAt: 2, promptedAt: 20 },
+        { id: "pinned-late", updatedAt: 1, promptedAt: 100, pinnedAt: 2 },
+        { id: "pinned-early", updatedAt: 1, promptedAt: 1, pinnedAt: 1 },
+      ],
+      "",
+      now,
+    );
+
+    expect(lists.unpinned.map((row) => row.id)).toEqual([
+      "prompted",
+      "automation",
+      "tie-a",
+      "tie-b",
+      "woken",
+    ]);
+    expect(lists.pinned.map((row) => row.id)).toEqual(["pinned-early", "pinned-late"]);
+  });
+
   it("preserves archive state in browser storage and accepts existing saved sessions", () => {
     const session = { id: "one", title: "Task", model: "gpt-6-sol", repository: "", updatedAt: 1 };
     expect(readSessions(JSON.stringify([session]))).toEqual([session]);

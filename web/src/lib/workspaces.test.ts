@@ -89,12 +89,42 @@ describe("workspaces", () => {
 
     const row = workspaceRows(tree).find((item) => item.id === "w");
 
-    // Archived ones are left out, and a kept one is a tab instead.
+    // Archived ones are left out, a kept one is a tab instead, and the newest spawned is first.
     expect(row?.children.map((child) => [child.id, child.depth, child.running])).toEqual([
+      ["b", 0, true],
       ["a", 0, false],
       ["a1", 1, false],
-      ["b", 0, true],
     ]);
+  });
+
+  it("orders workers by the owner's last prompt to each, not by their parent's messages", () => {
+    const tree = [
+      session("orch", { workspaceId: "w", createdAt: 1, promptedAt: 1 }),
+      // The orchestrator's messages and the workers' reports move updatedAt; they don't count.
+      session("old", { parentId: "orch", workspaceId: "w", createdAt: 2, updatedAt: 50 }),
+      session("prompted", { parentId: "orch", workspaceId: "w", createdAt: 3, promptedAt: 40 }),
+      session("new", { parentId: "orch", workspaceId: "w", createdAt: 4, updatedAt: 60 }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    expect(row?.children.map((child) => [child.id, child.promptedAt])).toEqual([
+      ["prompted", 40],
+      ["new", 4],
+      ["old", 2],
+    ]);
+    // Nor do they move the workspace: only the owner's prompts to its tabs do.
+    expect(row).toMatchObject({ promptedAt: 1, updatedAt: 1 });
+  });
+
+  it("is prompted when the owner last prompted any of its tabs, but not its review", () => {
+    const tree = [
+      session("main", { workspaceId: "w", createdAt: 1, promptedAt: 10 }),
+      session("second", { workspaceId: "w", createdAt: 2, promptedAt: 30 }),
+      session("review", { workspaceId: "w", createdAt: 40, automation: "review" }),
+    ];
+
+    expect(workspaceRows(tree).find((item) => item.id === "w")?.promptedAt).toBe(30);
   });
 
   it("keeps an archived worker's live children, and names the tab other workers came from", () => {

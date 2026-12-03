@@ -157,6 +157,7 @@ export function WorkspaceApp() {
         title: shownTitle(item) || "Untitled session",
         repository: item.repository,
         updatedAt: item.updatedAt,
+        promptedAt: item.promptedAt,
         archived: item.archived,
         pinnedAt: item.pinnedAt,
         // The open session streams live state; others rely on the polled list.
@@ -363,7 +364,8 @@ export function WorkspaceApp() {
         setStreamError("");
         setLoading(false);
 
-        // Only human prompts reorder the sidebar; agent activity would make it jump around.
+        // Keeps the row's activity time current; the sidebar's order follows promptedAt instead,
+        // which schedules, CI wakes and workers' reports in this stream never move.
         const updatedAt = turnsFromSnapshot(value).reduce(
           (latest, turn) => Math.max(latest, turn.prompt?.at ?? 0),
           0,
@@ -860,7 +862,10 @@ export function WorkspaceApp() {
       });
       updateSessions((current) =>
         current.map((item) =>
-          item.id === selected ? { ...item, updatedAt: Date.now(), archived: false } : item,
+          // The owner's prompt is the one thing that moves a session up the sidebar.
+          item.id === selected
+            ? { ...item, updatedAt: Date.now(), promptedAt: Date.now(), archived: false }
+            : item,
         ),
       );
 

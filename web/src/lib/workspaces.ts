@@ -1,3 +1,5 @@
+import { ownerPromptAt, SECTION_ORDER } from "./sidebar-order";
+
 /**
  * Workspaces group the sessions about one piece of work. Each one is a sidebar row, its
  * sessions are tabs in it, and a session's URL is `/workspace/<workspaceId>/session/<id>`.
@@ -14,6 +16,8 @@ type Member = {
   automation?: "review";
   createdAt?: number;
   updatedAt: number;
+  /** When the owner last prompted it (SavedSession.promptedAt). */
+  promptedAt?: number;
 };
 
 /**
@@ -134,19 +138,22 @@ export type WorkspaceChild<P = unknown> = {
   running: boolean;
   depth: number;
   updatedAt: number;
+  /** When the owner last prompted it, or else when it was spawned (lib/sidebar-order). */
+  promptedAt: number;
   pullRequest?: P;
   /** The tab it was spawned under, when that isn't the workspace's main one. */
   tab?: { id: string; title: string };
 };
 
 /**
- * The spawned sessions a workspace keeps out of its tabs, each after its parent, oldest first,
- * so an orchestrator's workers show under it. Archived ones are left out, but not their live
- * descendants, which take their place. Workers of a tab other than the first name it in `tab`.
+ * The spawned sessions a workspace keeps out of its tabs, each after its parent, so an
+ * orchestrator's workers show under it. Siblings come the owner's latest prompt first, else the
+ * newest spawned: parents message their workers far more than the owner does, and those messages
+ * must not reorder them. Archived ones are left out, but not their live descendants, which take
+ * their place. Workers of a tab other than the first name it in `tab`.
  */
 function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly T[]) {
   const tabIds = new Set(tabs.map((tab) => tab.id));
-  const age = (session: Member) => session.createdAt ?? session.updatedAt;
   const kids = new Map<string, T[]>();
 
   for (const session of members) {
@@ -158,9 +165,7 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
   const seen = new Set<string>();
 
   const walk = (id: string, depth: number, tab?: WorkspaceChild["tab"]) => {
-    const list = [...(kids.get(id) ?? [])].sort(
-      (a, b) => age(a) - age(b) || a.id.localeCompare(b.id),
-    );
+    const list = [...(kids.get(id) ?? [])].sort(SECTION_ORDER.workers);
 
     for (const child of list) {
       if (seen.has(child.id)) continue;
@@ -179,6 +184,7 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
         running: Boolean(child.running),
         depth,
         updatedAt: child.updatedAt,
+        promptedAt: ownerPromptAt(child),
         ...(child.pullRequest !== undefined && { pullRequest: child.pullRequest }),
         ...(tab && { tab }),
       });
@@ -210,6 +216,7 @@ function archivedChildren<T extends Row>(members: readonly T[], tabs: readonly T
       running: Boolean(session.running),
       depth: 0,
       updatedAt: session.updatedAt,
+      promptedAt: ownerPromptAt(session),
       ...(session.pullRequest !== undefined && { pullRequest: session.pullRequest }),
     }));
 }
@@ -223,7 +230,8 @@ function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
 
 /**
  * One sidebar row per workspace, named after the session that started it. It is as recent as
- * its latest tab, busy while any of its sessions is, and archived only when all its tabs are
+ * its latest tab, and was prompted when the owner last prompted one of its tabs (not its
+ * workers, and not an automatic review's), busy while any of its sessions is, and archived only when all its tabs are
  * (automatic reviews aside, once other work was started in the workspace). It is pinned while
  * any of its tabs is, from the earliest pin. A workspace the chief of staff started says so in
  * `from`, its name. Its spawned sessions that aren't tabs are listed in `children`, and those
@@ -252,6 +260,8 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
     const newest = [...members].sort((a, b) => b.updatedAt - a.updatedAt);
     // Like the session list, only prompts to its own sessions move a workspace up.
     const updatedAt = Math.max(...tabs.map((session) => session.updatedAt));
+    // Tabs are the owner's own sessions in the workspace; workers are prompted by their parents.
+    const promptedAt = Math.max(...work.map(ownerPromptAt));
     const pins = tabs.flatMap((session) => (session.pinnedAt ? [session.pinnedAt] : []));
     const chief = chiefOf(sessions, main);
 
@@ -262,6 +272,7 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
         main: main.id,
         sessions: tabs,
         updatedAt,
+        promptedAt,
         archived: live.length === 0,
         ...(pins.length > 0 && { pinnedAt: Math.min(...pins) }),
         running: members.some((session) => session.running),

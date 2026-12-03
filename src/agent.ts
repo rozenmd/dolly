@@ -3870,6 +3870,18 @@ export class Agent extends DurableObject<Env> {
       }),
     ).pipe(Effect.tap(() => Effect.sync(() => this.sessionsFeed.changed())));
 
+  /**
+   * Record that the owner just sent `conversationId` a message: the sidebar orders sessions by it.
+   * Only owner paths call this; inputs from schedules, waits and other sessions never do.
+   */
+  private ownerPrompted = (conversationId: ConversationId) =>
+    this.patchSessionMetadata(conversationId, { promptedAt: Date.now() }).pipe(
+      // The message is already in: a failed write only leaves the sidebar's order as it was.
+      Effect.catch((error) =>
+        Effect.logWarning({ event: "owner_prompt_record_failed", error: exceptionDetails(error) }),
+      ),
+    );
+
   configureSession(id: string, settings: typeof SessionSettings.Type) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -5191,6 +5203,9 @@ export class Agent extends DurableObject<Env> {
         // awaited: the message is already in; a failed detach only means the boundary waits.
         this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
+        // Only the owner's own messages move a session up the sidebar (SavedSession.promptedAt).
+        yield* this.ownerPrompted(target.id);
+
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));
 
@@ -5870,6 +5885,13 @@ export class Agent extends DurableObject<Env> {
           message: parsed.content,
           deliveryId: parsed.requestId,
         });
+
+        // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
+        if (sent.ok) {
+          const child = yield* this.conversation(childId);
+
+          if (Option.isSome(child)) yield* this.ownerPrompted(child.value.id);
+        }
 
         return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
       }),

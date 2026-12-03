@@ -71,6 +71,8 @@ it("discovers legacy sessions without browser storage and retains their public I
       repository: "octocat/project",
       ref: "main",
       updatedAt: 259,
+      // Frozen at the time it was ordered by before owner prompts were recorded.
+      promptedAt: 259,
       archived: false,
       running: false,
     },
@@ -79,6 +81,49 @@ it("discovers legacy sessions without browser storage and retains their public I
   expect(await list()).toEqual(expected);
   await abortAllDurableObjects();
   expect(await list()).toEqual(expected);
+});
+
+it("freezes the owner prompt time of sessions from before it was recorded, once", async () => {
+  await seed();
+  expect((await list())[0]?.promptedAt).toBe(259);
+
+  // A later message that isn't the owner's (a schedule, a CI wake, a worker's report) leaves it.
+  const later = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const harness = agent["harness"];
+    const id = (await state.storage.get<ConversationId>("session:legacy-id"))!;
+
+    await harness.commit(async (tx) => {
+      await tx.appendEntry(id, {
+        kind: "pi.input",
+        model: [{ role: "user", content: "[Scheduled prompt]", timestamp: 900 }],
+      });
+    }, BACKGROUND_CONTEXT);
+
+    // A session created after the backfill gets none until the owner prompts it.
+    const fresh = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await harness.commit(async (tx) => {
+      await tx.appendEntry(fresh.id, {
+        kind: "pi.input",
+        model: [{ role: "user", content: "Spawned work", timestamp: 1000 }],
+      });
+    }, BACKGROUND_CONTEXT);
+
+    return String(fresh.id);
+  });
+
+  const sessions = await list();
+  expect(sessions.find((session) => session.id === "legacy-id")).toMatchObject({
+    updatedAt: 900,
+    promptedAt: 259,
+  });
+
+  const fresh = sessions.find((session) => session.id === later);
+  expect(fresh?.updatedAt).toBe(1000);
+  expect(fresh?.promptedAt).toBeUndefined();
 });
 
 it("paginates historical conversations and includes sessions without browser aliases", async () => {

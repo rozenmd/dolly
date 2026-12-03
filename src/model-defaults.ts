@@ -130,6 +130,13 @@ export type SessionMetadata = {
   autoTitled?: boolean;
   /** Started as an orchestrator (orchestrator.ts): its system prompt carries the briefing. */
   orchestrator?: boolean;
+  /**
+   * When the owner last sent this session a message (Agent `prompt`, steers included, or the
+   * owner's follow-up to a worker). Schedules, CI and session wakes, other sessions' messages and
+   * Slack or GitHub items never set it. Sessions from before it was recorded get it once, frozen
+   * at the time the sidebar ordered them by then (session-list.ts).
+   */
+  promptedAt?: number;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */
