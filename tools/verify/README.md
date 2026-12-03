@@ -59,15 +59,17 @@ root) is reused otherwise.
 
 ## Worker test setup
 
-Worker suites under `test/` share one Miniflare instance per file, so storage
-outlives a test unless it is cleared. Start each test with `resetStorage()` from
-`test/storage.ts`, not `reset()` from `cloudflare:test`: `reset()` clears only
-Durable Objects that are live, and an object stopped by `abortAllDurableObjects()`
-(as `afterEach` hooks do) keeps its key-value storage and Pi's SQLite tables
-(documents, document revisions, conversations), so automations, review receipts
-and GitHub threads would carry into the next test. `resetStorage()` wakes every
-object first. Call it before spying on `Harness.open`: waking an Agent opens its
-harness.
+Worker suites under `test/` run without per-file isolation (`isolate: false`), so every
+test file in a worker shares one Miniflare instance and its module graph. `test/setup.ts`
+starts each test with `resetStorage()` from `test/storage.ts`, not `reset()` from
+`cloudflare:test`: `reset()` clears only Durable Objects that are live, and an object
+stopped by `abortAllDurableObjects()` (as `afterEach` hooks do) keeps its key-value
+storage and Pi's SQLite tables (documents, document revisions, conversations), so
+automations, review receipts and GitHub threads would carry into the next test.
+`resetStorage()` wakes every object first. It also empties the R2 buckets the tests read
+back (`SCREENSHOTS`, `PR_SCREENSHOTS`, `DEPENDENCY_CACHE`), which `reset()` never
+touches. A test that spies on `Harness.open` installs its spy in its own `beforeEach`,
+after the setup file's reset: waking an Agent opens its harness.
 
 A Durable Object RPC that rejects is logged by workerd as `uncaught exception;
 source = Uncaught (in promise)` even when the caller handles it. Expected outcomes

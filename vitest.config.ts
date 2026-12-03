@@ -32,6 +32,10 @@ export default defineConfig({
     }),
   ],
   test: {
+    // Files share one worker and its module graph. test/setup.ts clears the Durable Object and R2
+    // storage between tests, which a fresh worker per file used to give for free.
+    isolate: false,
+    setupFiles: ["./test/setup.ts"],
     sequence: { sequencer: TimingSequencer },
     onConsoleLog: (log) => !EXPECTED_FAILURE_LOG.test(log),
     include: ["test/*.test.ts"],
