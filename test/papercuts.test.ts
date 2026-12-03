@@ -126,6 +126,59 @@ it("groups paraphrases across sessions without resolving identical reports in an
   });
 });
 
+it("keeps distinct reports in a session burst, deduplicating only exact scoped agent retries", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+    const original = "Desktop preview screenshots omit the rename control on hover";
+    const paraphrase = "The rename control is missing from desktop preview screenshots on hover";
+    const signature = "agent||desktop preview screenshots omit the rename control on hover";
+
+    // Older groups could share a signature across repositories and areas.
+    for (const [repo, area] of [
+      ["org/a", "preview"],
+      ["org/b", "preview"],
+      ["org/a", "github"],
+    ])
+      state.storage.sql.exec(
+        `INSERT INTO app_papercuts (id, repository, area, kind, source, message, signature, created_at)
+         VALUES (?, ?, ?, 'improvement', 'agent', ?, ?, 1)`,
+        crypto.randomUUID(),
+        repo,
+        area,
+        original,
+        signature,
+      );
+
+    const log = (message: string, repository = "Org/A", area: "preview" | "github" = "preview") =>
+      store.log({
+        conversationId: "one-session",
+        source: "agent",
+        kind: "improvement",
+        repository,
+        area,
+        message,
+      });
+
+    vi.spyOn(Date, "now").mockReturnValue(100_000);
+    const first = log(original);
+    const second = log(paraphrase);
+    expect(second.id).not.toBe(first.id);
+    expect(log(original)).toEqual({ id: first.id, duplicate: true });
+    expect(log(paraphrase)).toEqual({ id: second.id, duplicate: true });
+    const otherRepo = log(original, "org/b");
+    const otherArea = log(original, "org/a", "github");
+
+    const burst = store
+      .list({ signature })
+      .entries.filter((row) => row.conversation_id === "one-session");
+
+    expect(burst).toHaveLength(4);
+    expect(burst.map((row) => row.id).sort()).toEqual(
+      [first.id, second.id, otherRepo.id, otherArea.id].sort(),
+    );
+  });
+});
+
 it("favors the closest original report, retaining its historical group without chaining paraphrases", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const original = "Registry cache restore drops package metadata";

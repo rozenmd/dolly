@@ -538,13 +538,22 @@ export class Papercuts {
 
     // The same failure reported twice in a burst (parallel calls, a retried hook) is one entry.
     if (input.conversationId !== undefined) {
+      // An agent signature identifies a group, not a message. Only an exact retry in the same
+      // scope is a duplicate (legacy signatures can be shared across scopes).
+      const agent = input.source === "agent";
+
+      const match = agent
+        ? "AND source = 'agent' AND repository IS ? AND area IS ? AND message = ?"
+        : "";
+
       const duplicate = this.sql
         .exec<{ id: string }>(
           `SELECT id FROM app_papercuts WHERE signature = ? AND conversation_id = ?
-           AND resolved_at IS NULL AND created_at > ? ORDER BY created_at DESC LIMIT 1`,
+           AND resolved_at IS NULL AND created_at > ? ${match} ORDER BY created_at DESC LIMIT 1`,
           signature,
           input.conversationId,
           now - DUPLICATE_WINDOW_MS,
+          ...(agent ? [input.repository?.toLowerCase() ?? null, input.area ?? null, message] : []),
         )
         .toArray()[0];
 
