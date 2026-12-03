@@ -25,7 +25,7 @@ import {
   normalizeEffort,
   type Speed,
 } from "./components/model-select";
-import { WorkerModelPicker } from "./components/worker-model";
+import { WorkerModelControl, type WorkerChange } from "./components/worker-model";
 import { AnthropicConnection } from "./components/anthropic";
 import {
   authState,
@@ -76,12 +76,17 @@ type SessionChange = {
   thinkingLevel?: string;
   speed?: Speed;
   autoFallback?: boolean;
-  /** The model new workers spawn on; `null` inherits the session's own model. */
-  workerModel?: string | null;
-};
+} & WorkerChange;
 
 /** The model settings new sessions start with. */
-type DefaultSettings = Required<Omit<SessionChange, "workerModel">>;
+type DefaultSettings = Required<Omit<SessionChange, keyof WorkerChange>>;
+
+const WORKER_FIELDS = [
+  "workerModel",
+  "workerThinkingLevel",
+  "workerSpeed",
+  "workerAutoFallback",
+] as const;
 
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -814,10 +819,12 @@ export function WorkspaceApp() {
     const latest = (field: keyof SessionChange) =>
       fields.includes(field) && settingEdits.current.get(`${id}:${field}`) === edit;
 
-    const { workerModel, ...rest } = settings;
-
-    // `null` clears the worker model, which a saved session leaves out.
-    apply({ ...rest, ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }) });
+    // `null` clears a worker setting, which a saved session leaves out.
+    apply(
+      Object.fromEntries(
+        Object.entries(settings).map(([field, value]) => [field, value ?? undefined]),
+      ),
+    );
 
     try {
       await request(`/sessions/${encodeURIComponent(id)}/settings`, settings, undefined, "PUT");
@@ -827,13 +834,15 @@ export function WorkspaceApp() {
         ...(latest("thinkingLevel") && { thinkingLevel: previous.thinkingLevel }),
         ...(latest("speed") && { speed: previous.speed }),
         ...(latest("autoFallback") && { autoFallback: previous.autoFallback }),
-        ...(latest("workerModel") && { workerModel: previous.workerModel }),
+        ...Object.fromEntries(
+          WORKER_FIELDS.flatMap((field) => (latest(field) ? [[field, previous[field]]] : [])),
+        ),
       });
       setError(
         cause instanceof Error
           ? cause.message
-          : "workerModel" in settings
-            ? "Could not change the worker model."
+          : WORKER_FIELDS.some((field) => field in settings)
+            ? "Could not change the worker settings."
             : "model" in settings
               ? "Could not change the model."
               : "Could not change the model settings.",
@@ -1312,11 +1321,15 @@ export function WorkspaceApp() {
                   modelControl={
                     session.orchestrator || session.chief ? (
                       <>
-                        <WorkerModelPicker
+                        <WorkerModelControl
                           id="worker-model"
-                          value={session.workerModel ?? ""}
+                          settings={session}
                           inherited={session.model}
-                          onChange={(model) => void configure({ workerModel: model || null })}
+                          defaultEffort={defaults?.thinkingLevel}
+                          defaultAutoFallback={defaults?.autoFallback}
+                          ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
+                          connected={{ openai: chatgpt, anthropic }}
+                          onChange={(change) => void configure(change)}
                         />
                         {sessionModelControl(session)}
                       </>

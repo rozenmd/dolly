@@ -12,6 +12,10 @@ export const SavedSession = Schema.Struct({
   autoFallback: Schema.optional(Schema.Boolean),
   /** The model new children spawn on when spawn_task names none; absent inherits `model`. */
   workerModel: Schema.optional(Schema.String),
+  /** The effort, speed and auto-fallback new children start with; absent, as without them. */
+  workerThinkingLevel: Schema.optional(Schema.String),
+  workerSpeed: Schema.optional(Schema.Literals(SPEEDS)),
+  workerAutoFallback: Schema.optional(Schema.Boolean),
   title: Schema.String,
   repository: Schema.String,
   /** The chief of staff (chief.ts): one per instance, titled by its name, never archived. */

@@ -24,7 +24,8 @@ import {
   workspaceConfig,
   type WorkspaceState,
 } from "./workspace";
-import { SessionModel, modelProvider } from "./models";
+import { SessionModel, modelProvider, type Speed } from "./models";
+import { normalizeEffort } from "./model-capabilities";
 import { attempt } from "./operations";
 import {
   sessionNoticeMessage,
@@ -126,46 +127,56 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 
 const DELIVERY = "app.child-delivery";
 
+/** The worker speed and auto-fallback a child starts with (CoordinationDeps.workerSettings). */
+export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback">;
+
 /**
  * Admits a child's first message. A conversation created in a commit can't take a submission in
  * that same commit (it must come before the commit's first table write), so this background task
  * admits it in its own. Deliveries from before reports went through send_to_session waited for the
  * answer here; rerun after an upgrade, they are admitted once more under the same request id.
+ *
+ * `start` carries the worker speed and auto-fallback in the task's durable input, and `prepare`
+ * records them beside the child before its prompt goes in, so a restart between the spawn's
+ * commit and its metadata write can't start the child without them. `prepare` must be idempotent.
  */
-const Delivery = defineTask<
-  { childId: ConversationId; content: string },
-  { phase: "deliver" },
-  { status: "delivered" }
->({
-  name: DELIVERY,
-  version: 1,
-  initial: () => ({ phase: "deliver" }),
-  phases: {
-    deliver: async (task, runtime, context) => {
-      const child = await runtime.conversation(task.input.childId, context);
+const deliveryTask = (prepare?: (child: ConversationId, start: ChildStart) => Promise<void>) =>
+  defineTask<
+    { childId: ConversationId; content: string; start?: ChildStart },
+    { phase: "deliver" },
+    { status: "delivered" }
+  >({
+    name: DELIVERY,
+    version: 1,
+    initial: () => ({ phase: "deliver" }),
+    phases: {
+      deliver: async (task, runtime, context) => {
+        const child = await runtime.conversation(task.input.childId, context);
 
-      if (!child) throw new Error("Child conversation missing");
+        if (!child) throw new Error("Child conversation missing");
 
-      await runtime.commit(async (tx) => {
-        await child.submit(tx, {
-          type: "input",
-          content: task.input.content,
-          requestId: `delivery:${task.id}`,
-          whenBusy: "steer",
-        });
+        if (task.input.start && prepare) await prepare(task.input.childId, task.input.start);
 
-        return {
-          status: "terminal",
-          outcome: { status: "completed", result: { status: "delivered" } },
-        };
-      }, context);
+        await runtime.commit(async (tx) => {
+          await child.submit(tx, {
+            type: "input",
+            content: task.input.content,
+            requestId: `delivery:${task.id}`,
+            whenBusy: "steer",
+          });
+
+          return {
+            status: "terminal",
+            outcome: { status: "completed", result: { status: "delivered" } },
+          };
+        }, context);
+      },
     },
-  },
-  abort: (_, runtime, context) =>
-    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
-});
+    abort: (_, runtime, context) =>
+      runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+  });
 
-export const coordinationTasks = [Anchor, Delivery];
+type Delivery = ReturnType<typeof deliveryTask>;
 
 export async function indexSession(tx: Tx, id: ConversationId) {
   (await tx.doc(SessionIndex)).ids[id] = id;
@@ -343,6 +354,14 @@ export type SpawnResult =
   | { ok: true; taskId: string; model: string; url: string; createdAt: number }
   | { ok: false; error: string };
 
+/** What a session's worker settings give its new children; see CoordinationDeps.workerSettings. */
+export type WorkerSettings = {
+  model?: string;
+  thinkingLevel?: string;
+  speed?: Speed;
+  autoFallback?: boolean;
+};
+
 export type CoordinationDeps = {
   /** Resolve a repository name the GitHub App can reach to its canonical owner/name, or throw. */
   repository?: (name: string, context: Context) => Promise<string>;
@@ -360,10 +379,11 @@ export type CoordinationDeps = {
    */
   retiresSettledChildren?: (id: ConversationId) => Promise<boolean>;
   /**
-   * The model a session's new children get when spawn_task names none: the owner's worker model
-   * setting, if it is usable now. Undefined means they inherit the parent's model.
+   * The owner's worker settings for a session's new children (Agent.workerSettings): the model
+   * they get when spawn_task names none, if it is usable now, and their effort, speed and
+   * auto-fallback. Each absent field leaves children as they were before worker settings.
    */
-  workerModel?: (id: ConversationId) => Promise<string | undefined>;
+  workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
   /**
    * Why a child can't run on `model` now (its subscription isn't connected, or the account's
    * OpenCode Go list doesn't allow it), or undefined when it can.
@@ -371,8 +391,16 @@ export type CoordinationDeps = {
   modelUnavailable?: (model: string) => Promise<string | undefined>;
   /** The conversation a web app session's public id names, as list_sessions reports it. */
   alias?: (id: string) => Promise<ConversationId | undefined>;
-  /** Record a child just spawned at `createdAt` beside the owner's sessions (its metadata). */
-  spawned?: (id: ConversationId, createdAt: number) => Promise<void>;
+  /**
+   * Record a child just spawned at `createdAt` beside the owner's sessions (its metadata), with
+   * the worker speed and auto-fallback it starts with.
+   */
+  spawned?: (id: ConversationId, createdAt: number, start: ChildStart) => Promise<void>;
+  /**
+   * Record the worker speed and auto-fallback a child starts with, where its metadata doesn't
+   * have them yet; its first delivery calls it before the prompt goes in, and may call it again.
+   */
+  started?: (id: ConversationId, start: ChildStart) => Promise<void>;
   /**
    * Name a child just spawned from its task, in the background: called without waiting, after its
    * metadata is recorded, while its first run starts. It must not throw.
@@ -385,10 +413,18 @@ const branchName = (branch: string) =>
   /^(?!\/|.*\/\/|.*\.\.|.*@\{|.*\.lock$)[\w./-]{1,200}$/.test(branch);
 
 export class Coordination {
+  private readonly delivery: Delivery;
+
+  /** Pi tasks to register with the harness: the child anchor and the first-message delivery. */
+  readonly tasks: readonly [typeof Anchor, Delivery];
+
   constructor(
     private readonly getHarness: () => Harness,
     private readonly deps: CoordinationDeps = {},
-  ) {}
+  ) {
+    this.delivery = deliveryTask(deps.started);
+    this.tasks = [Anchor, this.delivery];
+  }
 
   private get harness() {
     return this.getHarness();
@@ -515,16 +551,25 @@ export class Coordination {
     const agent = yield* attempt("parent.model", () => conversation.agent(context));
 
     // An explicit model wins, then the parent's worker model setting, then the parent's own model.
-    const savedWorkerModel = this.deps.workerModel;
+    // The worker effort, speed and auto-fallback apply to every new child, whatever its model.
+    const readWorker = this.deps.workerSettings;
 
-    const workerModel =
-      input.model === undefined && savedWorkerModel
-        ? yield* attempt("parent.worker_model", () => savedWorkerModel(parent))
-        : undefined;
+    const worker: WorkerSettings = readWorker
+      ? yield* attempt("parent.worker_settings", () => readWorker(parent))
+      : {};
 
     const model = yield* Schema.decodeUnknownEffect(SessionModel)(
-      input.model ?? workerModel ?? agent.model?.modelId,
+      input.model ?? worker.model ?? agent.model?.modelId,
     ).pipe(Effect.orDie);
+
+    // Picked for one model, the effort may meet another here: normalise it as the composer does.
+    const thinkingLevel =
+      worker.thinkingLevel === undefined ? undefined : normalizeEffort(model, worker.thinkingLevel);
+
+    const start: ChildStart = {
+      ...(worker.speed !== undefined && { speed: worker.speed }),
+      ...(worker.autoFallback !== undefined && { autoFallback: worker.autoFallback }),
+    };
 
     const unavailable = this.deps.modelUnavailable;
 
@@ -640,6 +685,8 @@ export class Coordination {
         const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
         await configure(tx, child.id, {
           model: { provider: modelProvider(model), modelId: model },
+          // Unset, the child keeps the effort every new conversation starts with.
+          ...(thinkingLevel !== undefined && { thinkingLevel }),
         });
 
         const { workspace, checkout } = childWorkspace({
@@ -666,9 +713,10 @@ export class Coordination {
           (await tx.doc(AgentDoc, child.id)).modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
 
         await tx.createTask(
-          Delivery,
+          this.delivery,
           {
             childId: child.id,
+            ...(Object.keys(start).length > 0 && { start }),
             content: buildChildSessionPrompt({
               prompt: input.prompt,
               parentSessionId: String(parent),
@@ -700,7 +748,7 @@ export class Coordination {
     if (child !== undefined && this.deps.spawned) {
       const record = this.deps.spawned;
 
-      yield* Effect.promise(() => record(child, created.createdAt).catch(() => undefined));
+      yield* Effect.promise(() => record(child, created.createdAt, start).catch(() => undefined));
     }
 
     if (child !== undefined) this.deps.titled?.(child, input.prompt);
@@ -1044,7 +1092,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Limits: ${MAX_WORKING} children working at once, ${MAX_CHILDREN} per session. Model: normally omit it. The child then runs on the worker model the owner set for this session, or on your own model when none is set. Pass model only when the owner asks for a specific model for this task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Limits: ${MAX_WORKING} children working at once, ${MAX_CHILDREN} per session. Model: normally omit it. The child then runs on the worker model the owner set for this session, or on your own model when none is set; it also gets the owner's worker effort and speed. Pass model only when the owner asks for a specific model for this task.`,
         parameters: obj({
           prompt: str({
             minLength: 1,
