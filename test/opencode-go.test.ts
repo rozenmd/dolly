@@ -795,3 +795,64 @@ it("refuses a send_to_session follow-up to a child on a Go model the list no lon
     bodies.some((body) => body.includes('"model":"glm-5.3"') && body.includes("More work")),
   ).toBe(false);
 }, 20_000);
+
+it("checks a follow-up to a child against the model it's on now, not the one it was spawned on", async () => {
+  await saveKey(["kimi-k3.1-pro", "glm-5.3"]);
+  mockFetch(async () => completion({ text: "Done." }));
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "opencode-go/kimi-k3.1-pro" })
+  ).json<{ id: string }>();
+
+  const spawned = await call(`/sessions/${id}/children`, "POST", {
+    content: "Worker job",
+    requestId: crypto.randomUUID(),
+    model: "opencode-go/glm-5.3",
+  });
+
+  expect(spawned.status).toBe(202);
+  const child = (await spawned.json<{ id: string }>()).id;
+
+  // The child moves to Kimi, then GLM, the model it was spawned on, leaves the list.
+  expect(
+    (await call(`/sessions/${child}/settings`, "PUT", { model: "opencode-go/kimi-k3.1-pro" }))
+      .status,
+  ).toBe(200);
+  await saveKey(["kimi-k3.1-pro"]);
+
+  const followUp = () =>
+    call(`/sessions/${id}/children/${child}/messages`, "POST", {
+      content: "More work",
+      requestId: crypto.randomUUID(),
+    });
+
+  expect((await followUp()).status).toBe(202);
+
+  // Back on GLM, now off the list: refused, as send_to_session refuses it.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("opencode-go:models", {
+      ids: ["kimi-k3.1-pro", "glm-5.3"],
+      fetchedAt: Date.now(),
+    });
+  });
+  await expect
+    .poll(async () => JSON.stringify(await read(child)), { timeout: 6000 })
+    .toContain("More work");
+  expect(
+    (await call(`/sessions/${child}/settings`, "PUT", { model: "opencode-go/glm-5.3" })).status,
+  ).toBe(200);
+  await saveKey(["kimi-k3.1-pro"]);
+
+  // Another session's wakeup is due soon; the refusal must not move it.
+  const due = Date.now() + 15_000;
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.setAlarm(due);
+  });
+
+  const refused = await followUp();
+  expect(refused.status).toBe(409);
+  expect(await refused.text()).toContain("isn't in your OpenCode Go models");
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    expect(await state.storage.getAlarm()).toBe(due);
+  });
+}, 20_000);
