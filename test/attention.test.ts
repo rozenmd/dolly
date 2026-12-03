@@ -77,6 +77,7 @@ async function modelRequest(init: RequestInit | undefined) {
   const raw = new TextDecoder().decode(
     new Uint8Array(await new Response(init?.body).arrayBuffer()),
   );
+
   const request = Schema.decodeUnknownSync(ModelRequest)(raw);
 
   const at = request.input.findLastIndex((item) => JSON.stringify(item).includes('"role":"user"'));

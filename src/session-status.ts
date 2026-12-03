@@ -84,6 +84,7 @@ async function runQuestion(
         if (message.role !== "toolResult" || message.toolName !== ASK_OWNER_TOOL_NAME) continue;
 
         if (message.isError) continue;
+
         const text = message.content.flatMap((block) =>
           block.type === "text" ? [block.text] : [],
         );

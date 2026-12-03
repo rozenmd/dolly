@@ -1435,6 +1435,8 @@ it("marks a session whose own pull request is ready to merge, until the owner op
 
     if (lastUser.includes("[CI wait ")) return answer("Ready to merge");
 
+    if (lastUser.includes("Thanks")) return answer("You're welcome");
+
     return call("github", openPull);
   };
 
@@ -1455,6 +1457,7 @@ it("marks a session whose own pull request is ready to merge, until the owner op
 
   // The checks pass: the wait settles and wakes the session, which then waits on the owner.
   github.checks = [done("test", "success")];
+
   for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Ready to merge");
 
@@ -1495,7 +1498,24 @@ it("marks a session whose own pull request is ready to merge, until the owner op
     .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
     .toBe("pr_ready");
 
-  // The owner opening the session sees it.
+  // The owner prompting the session sees it (promptedAt), though the PR is unchanged.
+  await prompt(id, "Thanks");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("You're welcome");
+  await expect.poll(async () => (await listed())?.running, { timeout: 4000 }).toBe(false);
+  expect((await listed())?.attention).toBeUndefined();
+
+  // A new head that goes ready later lights it again; the owner opening the session sees it.
+  vi.spyOn(Date, "now").mockImplementation(() => started.at + 200_000);
+  github.pull = { ...github.pull, sha: "b".repeat(40) };
+  await webhook("pull_request", {
+    action: "synchronize",
+    number: 8,
+    pull_request: { merged: false, head: { sha: github.pull.sha } },
+  });
+  await expect
+    .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
+    .toBe("pr_ready");
+
   const seen = await SELF.fetch(`https://worker/api/sessions/${id}`, {
     method: "PUT",
     headers,
