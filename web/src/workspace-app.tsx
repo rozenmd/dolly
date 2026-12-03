@@ -23,6 +23,7 @@ import {
   normalizeEffort,
   type Speed,
 } from "./components/model-select";
+import { WorkerModelPicker } from "./components/worker-model";
 import { AnthropicConnection } from "./components/anthropic";
 import {
   authState,
@@ -71,10 +72,12 @@ type SessionChange = {
   thinkingLevel?: string;
   speed?: Speed;
   autoFallback?: boolean;
+  /** The model new workers spawn on; `null` inherits the session's own model. */
+  workerModel?: string | null;
 };
 
 /** The model settings new sessions start with. */
-type DefaultSettings = Required<SessionChange>;
+type DefaultSettings = Required<Omit<SessionChange, "workerModel">>;
 
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -89,6 +92,10 @@ export function WorkspaceApp() {
   >({});
 
   const renameAttempts = useRef(0);
+  // The latest settings edit of each session field (`<session>:<field>`), so a failed edit rolls
+  // back only the fields no newer edit has changed since.
+  const settingEdits = useRef(new Map<string, number>());
+  const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
@@ -756,23 +763,38 @@ export function WorkspaceApp() {
         current.map((item) => (item.id === id ? { ...item, ...value } : item)),
       );
 
-    apply(settings);
+    const edit = ++settingEditCount.current;
+    const fields = Object.keys(settings);
+
+    for (const field of fields) settingEdits.current.set(`${id}:${field}`, edit);
+
+    // A field this request changed that no later edit has changed again.
+    const latest = (field: keyof SessionChange) =>
+      fields.includes(field) && settingEdits.current.get(`${id}:${field}`) === edit;
+
+    const { workerModel, ...rest } = settings;
+
+    // `null` clears the worker model, which a saved session leaves out.
+    apply({ ...rest, ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }) });
 
     try {
       await request(`/sessions/${encodeURIComponent(id)}/settings`, settings, undefined, "PUT");
     } catch (cause) {
       apply({
-        model: previous.model,
-        thinkingLevel: previous.thinkingLevel,
-        speed: previous.speed,
-        autoFallback: previous.autoFallback,
+        ...(latest("model") && { model: previous.model }),
+        ...(latest("thinkingLevel") && { thinkingLevel: previous.thinkingLevel }),
+        ...(latest("speed") && { speed: previous.speed }),
+        ...(latest("autoFallback") && { autoFallback: previous.autoFallback }),
+        ...(latest("workerModel") && { workerModel: previous.workerModel }),
       });
       setError(
         cause instanceof Error
           ? cause.message
-          : "model" in settings
-            ? "Could not change the model."
-            : "Could not change the model settings.",
+          : "workerModel" in settings
+            ? "Could not change the worker model."
+            : "model" in settings
+              ? "Could not change the model."
+              : "Could not change the model settings.",
       );
     }
   }
@@ -1228,7 +1250,21 @@ export function WorkspaceApp() {
                   onDeleteQueued={(id) => void deleteQueued(id)}
                   onReorderQueue={reorderQueue}
                   activity={snapshot?.entries.at(-1)?.id ?? 0}
-                  modelControl={sessionModelControl(session)}
+                  modelControl={
+                    session.orchestrator || session.chief ? (
+                      <>
+                        <WorkerModelPicker
+                          id="worker-model"
+                          value={session.workerModel ?? ""}
+                          inherited={session.model}
+                          onChange={(model) => void configure({ workerModel: model || null })}
+                        />
+                        {sessionModelControl(session)}
+                      </>
+                    ) : (
+                      sessionModelControl(session)
+                    )
+                  }
                 />
               </>
             ) : (

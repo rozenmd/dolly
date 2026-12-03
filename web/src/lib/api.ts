@@ -85,6 +85,7 @@ export const Session = Schema.Struct({
   thinkingLevel: Schema.optional(Schema.String),
   speed: Schema.optional(Schema.Literals(SPEEDS)),
   autoFallback: Schema.optional(Schema.Boolean),
+  workerModel: Schema.optional(Schema.String),
 });
 
 export {
@@ -581,6 +582,8 @@ export type ApiBody = {
   thinkingLevel?: string | null;
   speed?: Speed | null;
   autoFallback?: boolean | null;
+  /** The model an orchestrator's new workers run on; `null` inherits its own. */
+  workerModel?: string | null;
   /** A session's repository; `null` clears an automation's. */
   workspace?: { repository: string; ref?: string; networkHosts?: readonly string[] } | null;
   repository?: string;

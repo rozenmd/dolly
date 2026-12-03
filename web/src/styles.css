@@ -4083,3 +4083,25 @@ label.connection-row {
   width: 160px;
   flex-shrink: 0;
 }
+
+/* An orchestrator's worker model, beside its own model in the composer: its menu opens upward. */
+.worker-model .picker-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+/* Phones have no room for a second model pill: it takes its own row above the composer's tools. */
+@media (max-width: 760px) {
+  .composer-toolbar:has(> .worker-model) {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .composer-toolbar > .worker-model {
+    display: flex;
+    flex: 1 0 100%;
+    order: -1;
+  }
+  .composer-toolbar > .worker-model .picker-menu {
+    left: 0;
+    right: auto;
+  }
+}

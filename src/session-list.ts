@@ -306,6 +306,7 @@ export async function listSessions(
             thinkingLevel: agent.thinkingLevel,
             ...(metadata?.speed && { speed: metadata.speed }),
             ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
+            ...(metadata?.workerModel && { workerModel: metadata.workerModel }),
             title:
               (metadata?.title && redact(metadata.title, secrets)) ||
               reviews.get(String(record.id)) ||
