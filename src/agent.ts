@@ -6061,6 +6061,11 @@ export class Agent extends DurableObject<Env> {
 
           if (OAUTH_FIELD.test(key)) return "[redacted]";
 
+          // A tool result's text has already been redacted value by value. Redacting its encoded
+          // JSON again would eat the quote after a masked token (`Bearer [redacted]\n`), so redact
+          // its values again instead, which is idempotent; every other string is redacted as text.
+          if (item.includes("[redacted") && /^\s*[[{]/.test(item)) return redactText(item, secrets);
+
           return redact(item, secrets);
         });
       }),

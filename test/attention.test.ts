@@ -212,7 +212,10 @@ it("lights a question only for the run that asked, until the owner opens or prom
 });
 
 it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
-  const question = 'Should I set DB_PASSWORD="example value"?';
+  // A masked token followed by an escaped newline is what a second, text-level redaction eats:
+  // the result must survive both the assignment and the `Bearer` pattern intact.
+  const question =
+    'Should I set DB_PASSWORD="example value" and send Authorization: Bearer\tabc123\n?';
 
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
@@ -249,12 +252,20 @@ it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
     ? content
     : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
 
+  // The note after the question proves a second, text-level redaction did not eat the fields
+  // after the masked token; a shell result would lose its `stderr` and `exitCode` the same way.
   const parsed = Schema.decodeUnknownSync(
-    Schema.fromJsonString(Schema.Struct({ ok: Schema.Boolean, question: Schema.String })),
+    Schema.fromJsonString(
+      Schema.Struct({ ok: Schema.Boolean, question: Schema.String, note: Schema.String }),
+    ),
   )(text);
 
   expect(parsed.ok).toBe(true);
-  expect(parsed.question).toBe("Should I set DB_PASSWORD=[redacted]?");
+  expect(parsed.question).toContain("DB_PASSWORD=[redacted]");
+  expect(parsed.question).toContain("Bearer [redacted]");
+  expect(parsed.question).not.toContain("example value");
+  expect(parsed.question).not.toContain("abc123");
+  expect(parsed.note).toContain("End your turn now with the question in your reply");
 });
 
 it("lights a failed run, not a stopped one, and clears it when the owner prompts", async () => {
