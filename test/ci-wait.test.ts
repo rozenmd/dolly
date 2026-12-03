@@ -1581,6 +1581,13 @@ it("a pull request isn't ready until the automatic review of its head has posted
   github.checks = [done("test", "success")];
   model = ({ lastIsTool }) => (lastIsTool ? answer("Opened") : call("github", openPull));
 
+  // Enrolled, so the automatic review runs here (GitHub.verify reviews enrolled repositories only).
+  await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+    state.storage.put("github:repositories", [
+      { fullName: repository, defaultBranch: "main", private: true, description: null },
+    ]),
+  );
+
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
@@ -1608,6 +1615,41 @@ it("a pull request isn't ready until the automatic review of its head has posted
   expect((await listed())?.attention).toBeUndefined();
 
   github.reviews = [automaticReview(81, github.pull.sha, "Safe.")];
+  await webhook("check_suite", {
+    action: "completed",
+    check_suite: { head_sha: github.pull.sha, pull_requests: [{ number: 8 }] },
+  });
+  await expect
+    .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
+    .toBe("pr_ready");
+});
+
+it("a pull request in a repository the automatic review skips doesn't wait for it", async () => {
+  const created = await SELF.fetch("https://worker/api/automations", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Review pull requests",
+      prompt: "Review it.",
+      event: "pull_request",
+    }),
+  });
+
+  expect(created.status).toBe(201);
+  github.checks = [done("test", "success")];
+  model = ({ lastIsTool }) => (lastIsTool ? answer("Opened") : call("github", openPull));
+
+  // The repository isn't enrolled, so no automatic review will ever post on it.
+  const id = await root();
+  await prompt(id, "Open a PR");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
+  await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
+
+  const listed = async () =>
+    (
+      await (await SELF.fetch("https://worker/api/sessions", { headers })).json<SavedSession[]>()
+    ).find((session) => session.id === id);
+
   await webhook("check_suite", {
     action: "completed",
     check_suite: { head_sha: github.pull.sha, pull_requests: [{ number: 8 }] },

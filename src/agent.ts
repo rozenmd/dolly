@@ -4759,14 +4759,19 @@ export class Agent extends DurableObject<Env> {
     if (!pulls.length || this.pullSummaryRefresh) return;
     const queue = pulls.values();
 
-    // Ready waits for the automatic review of the head while it is enabled (attention.ts).
-    const reviewer = this.automations
-      .forEvent("pull_request")
-      .then((automation) => automation !== undefined)
-      .catch(() => true);
+    // Ready waits for the automatic review of the head where one will post (attention.ts): it is
+    // enabled, and the repository is enrolled, as GitHub.verify requires before reviewing.
+    const reviewed = Promise.all([
+      this.automations.forEvent("pull_request").then((automation) => automation !== undefined),
+      Effect.runPromise(
+        Effect.flatMap(GitHub, (github) => github.enrolledRepositories).pipe(
+          Effect.provide(this.services),
+        ),
+      ).then((repos) => new Set(repos.map((repo) => repo.fullName.toLowerCase()))),
+    ]).catch(() => undefined);
 
     const sweep = async () => {
-      const automaticReview = await reviewer;
+      const review = await reviewed;
 
       for (const [key, pull] of queue) {
         const summary = await Effect.runPromise(
@@ -4782,6 +4787,10 @@ export class Agent extends DurableObject<Env> {
           const previous = await this.ctx.storage.get<CachedPullSummary>(key);
           const now = Date.now();
           const head = summary.readiness.head;
+
+          // Unknown (a failed read) still waits for the review: never ready too early.
+          const automaticReview =
+            !review || (review[0] && review[1].has(pull.repository.toLowerCase()));
 
           const ready = pullReady(summary.readiness, automaticReview)
             ? {
