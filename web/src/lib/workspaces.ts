@@ -192,6 +192,28 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
   return out;
 }
 
+/**
+ * The spawned sessions a workspace keeps out of its tabs that were archived one by one, newest
+ * first: the sidebar lists them among archived workspaces, since their row no longer shows them.
+ */
+function archivedChildren<T extends Row>(members: readonly T[], tabs: readonly T[]) {
+  const tabIds = new Set(tabs.map((tab) => tab.id));
+
+  return members
+    .filter((session) => session.parentId && session.archived && !tabIds.has(session.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((session): WorkspaceChild<T["pullRequest"]> & { repository: string } => ({
+      id: session.id,
+      title: session.title,
+      // A worker can work in another repository than its workspace's.
+      repository: session.repository,
+      running: Boolean(session.running),
+      depth: 0,
+      updatedAt: session.updatedAt,
+      ...(session.pullRequest !== undefined && { pullRequest: session.pullRequest }),
+    }));
+}
+
 /** The chief of staff that spawned a workspace's first session, for the row's marker. */
 function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
   return spawnedByChief(sessions, main)
@@ -204,7 +226,8 @@ function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
  * its latest tab, busy while any of its sessions is, and archived only when all its tabs are
  * (automatic reviews aside, once other work was started in the workspace). It is pinned while
  * any of its tabs is, from the earliest pin. A workspace the chief of staff started says so in
- * `from`, its name. Its spawned sessions that aren't tabs are listed in `children`.
+ * `from`, its name. Its spawned sessions that aren't tabs are listed in `children`, and those
+ * archived on their own in `archivedChildren`.
  */
 export function workspaceRows<T extends Row>(sessions: readonly T[]) {
   const ids = new Set(
@@ -244,6 +267,7 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
         running: members.some((session) => session.running),
         pullRequest: newest.find((session) => session.pullRequest)?.pullRequest,
         children: workspaceChildren(members, tabs),
+        archivedChildren: archivedChildren(members, tabs),
         ...(chief && { from: chief.title }),
       },
     ];

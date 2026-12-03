@@ -505,6 +505,36 @@ select.input {
     opacity: 0;
   }
 }
+/* A worker row has only Archive: it takes the time's place, and the title makes room for it. */
+.workspace-children .workspace-item:hover .workspace-child {
+  background: var(--surface);
+}
+@media (hover: hover) {
+  .workspace-children .workspace-item:hover .workspace-child,
+  .workspace-children .workspace-item:focus-within .workspace-child {
+    padding-right: 36px;
+  }
+}
+@media (hover: none) {
+  .workspace-children .workspace-child {
+    padding-right: 36px;
+  }
+}
+@media (hover: none) and (max-width: 760px) {
+  .workspace-children .workspace-child {
+    padding-right: 46px;
+  }
+}
+@media (max-width: 760px) {
+  /* As tall as the row, so neighbouring workers' buttons never overlap, with or without a pointer. */
+  .workspace-children .workspace-archive {
+    height: 28px;
+  }
+  .workspace-children .workspace-item:hover .workspace-child,
+  .workspace-children .workspace-item:focus-within .workspace-child {
+    padding-right: 46px;
+  }
+}
 /* Renaming in place (title-editor.tsx): the field takes the title's place in the row. */
 .title-editor {
   display: flex;

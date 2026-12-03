@@ -95,6 +95,9 @@ export function WorkspaceApp() {
   const params = useParams({ strict: false });
   const routed = params.sessionId ?? "";
   const [selected, setSelected] = useState(routed);
+  // The open session now, for work that resumes after a request (an archive's fallback).
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   // The feed has its own URL, /feed, so it survives reloads and can be linked to. Read from the
@@ -562,7 +565,8 @@ export function WorkspaceApp() {
       current.map((item) => (item.id === id ? { ...item, archived: !target.archived } : item)),
     );
 
-    if (!target.archived && selected === id) selectAfterArchive([id]);
+    // Only if it is still open: the owner may have moved on while the request was pending.
+    if (!target.archived && selectedRef.current === id) selectAfterArchive([id]);
   }
 
   /** After archiving the open session, stay in its workspace if any of it is left. */
@@ -1030,6 +1034,7 @@ export function WorkspaceApp() {
         onSelect={openWorkspace}
         onOpen={select}
         onArchive={(id) => void toggleArchiveWorkspace(id)}
+        onArchiveSession={(id) => void toggleArchive(id)}
         onPin={(id) => void togglePinWorkspace(id)}
         onRename={renameWorkspace}
         onNew={() => newSession()}
