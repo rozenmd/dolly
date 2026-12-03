@@ -395,6 +395,9 @@ const TURN_KEEPALIVE_MS = 60_000;
 /** A turn keep-alive with no model request for this long stops: past the longest shell timeout. */
 const TURN_KEEPALIVE_MAX_MS = 70 * 60_000;
 
+/** A transcript view with its tool results redacted, and those already-redacted texts. */
+type RedactedView<T> = { value: T; redacted: Set<string> };
+
 export class Agent extends DurableObject<Env> {
   private harness!: Harness;
   private models!: ReturnType<typeof createModels>;
@@ -6017,12 +6020,15 @@ export class Agent extends DurableObject<Env> {
    * A transcript view whose tool results are redacted value by value, so a serialized JSON result
    * stays JSON the web app can read (ask_owner's answer, a file tool's diff). Redacting the
    * encoded string instead can eat the backslash of an escaped quote (a `DB_PASSWORD="…"` in an
-   * answer), leaving the browser with invalid JSON.
+   * answer), leaving the browser with invalid JSON. The texts returned in `redacted` are already
+   * redacted: the serializer passes them through instead of redacting them again as text.
    */
   private redactToolResults<T extends ConversationView | Awaited<ReturnType<typeof historyPage>>>(
     value: T,
     secrets: readonly string[],
-  ): T {
+  ): RedactedView<T> {
+    const redacted = new Set<string>();
+
     const entries = value.entries.map((entry) =>
       entry.model
         ? {
@@ -6031,11 +6037,14 @@ export class Agent extends DurableObject<Env> {
               message.role === "toolResult"
                 ? {
                     ...message,
-                    content: message.content.map((block) =>
-                      block.type === "text"
-                        ? { ...block, text: redactText(block.text, secrets) }
-                        : block,
-                    ),
+                    content: message.content.map((block) => {
+                      if (block.type !== "text") return block;
+
+                      const text = redactText(block.text, secrets);
+                      redacted.add(text);
+
+                      return { ...block, text };
+                    }),
                   }
                 : message,
             ),
@@ -6043,7 +6052,7 @@ export class Agent extends DurableObject<Env> {
         : entry,
     );
 
-    return { ...value, entries };
+    return { value: { ...value, entries }, redacted };
   }
 
   private serializeTranscript(
@@ -6054,17 +6063,20 @@ export class Agent extends DurableObject<Env> {
   ) {
     return this.credentials.secrets.pipe(
       Effect.map((secrets) => {
-        const view = "entries" in value ? this.redactToolResults(value, secrets) : value;
+        const { value: view, redacted } =
+          "entries" in value
+            ? this.redactToolResults(value, secrets)
+            : { value, redacted: new Set<string>() };
 
         return JSON.stringify(view, (key, item) => {
           if (!Predicate.isString(item)) return item;
 
           if (OAUTH_FIELD.test(key)) return "[redacted]";
 
-          // A tool result's text has already been redacted value by value. Redacting its encoded
-          // JSON again would eat the quote after a masked token (`Bearer [redacted]\n`), so redact
-          // its values again instead, which is idempotent; every other string is redacted as text.
-          if (item.includes("[redacted") && /^\s*[[{]/.test(item)) return redactText(item, secrets);
+          // A tool result's text was already redacted value by value; redacting the encoded JSON
+          // again as text would eat the quote after a masked token (`Bearer [redacted]` then an
+          // escaped newline). Every other string, such as a pasted JSON log, stays plain text.
+          if (redacted.has(item)) return item;
 
           return redact(item, secrets);
         });

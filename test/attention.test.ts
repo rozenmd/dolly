@@ -268,6 +268,33 @@ it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
   expect(parsed.note).toContain("End your turn now with the question in your reply");
 });
 
+it("keeps a pasted JSON log out of JSON redaction", async () => {
+  // Parsing and re-encoding this would round `recordId`, and a `[redacted]` in it is just text.
+  const log = '{"recordId":9223372036854775807,"customer":"[redacted]"}';
+
+  mockFetch(async () => answer(log));
+
+  const id = await root();
+  await prompt(id, log);
+  await settled(id, (session) => !session?.running && session?.status?.text !== undefined);
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+  expect(response.status).toBe(200);
+
+  const snapshot = Schema.decodeUnknownSync(Snapshot)(await response.json());
+
+  const texts = snapshot.entries
+    .flatMap((entry) => entry.model ?? [])
+    .flatMap((message) =>
+      Schema.is(Schema.String)(message.content)
+        ? [message.content]
+        : message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+    );
+
+  // The owner's message and the reply, both kept exactly as text.
+  expect(texts.filter((text) => text === log)).toHaveLength(2);
+});
+
 it("lights a failed run, not a stopped one, and clears it when the owner prompts", async () => {
   let fail = true;
 
