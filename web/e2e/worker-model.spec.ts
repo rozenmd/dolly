@@ -28,6 +28,10 @@ let feeds: Feed[] = [];
 // While set, a worker model change to Claude waits for it, then fails as a disconnected one does.
 let holdClaude: Promise<void> | undefined;
 
+// Whether the Claude subscription is connected, and the owner's defaults for new sessions.
+let claude = false;
+let defaultEffort = "medium";
+
 const sessions = () => [
   {
     id: "chief",
@@ -67,6 +71,8 @@ test.beforeEach(async ({ page }) => {
   created = [];
   feeds = [];
   holdClaude = undefined;
+  claude = false;
+  defaultEffort = "medium";
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.route("**/api/**", async (route) => {
@@ -107,6 +113,20 @@ test.beforeEach(async ({ page }) => {
 
     if (path === "/api/sessions") return route.fulfill({ json: sessions() });
 
+    if (path === "/api/auth/anthropic") return route.fulfill({ json: { connected: claude } });
+
+    if (path === "/api/settings/model")
+      return route.fulfill({
+        json: {
+          model: null,
+          effective: "gpt-6-luna",
+          thinkingLevel: defaultEffort,
+          speed: "standard",
+          autoFallback: true,
+          ultrafastAvailable: false,
+        },
+      });
+
     if (path === "/api/auth")
       return route.fulfill({
         json: {
@@ -138,7 +158,12 @@ test.beforeEach(async ({ page }) => {
 async function choose(page: Page, selector: string, list: RegExp, option: string | RegExp) {
   await page.locator(selector).click();
   await page.getByRole("menuitem", { name: list }).click();
-  await page.getByRole("option", { name: option }).click();
+  await page
+    .getByRole(
+      "option",
+      option instanceof RegExp ? { name: option } : { name: option, exact: true },
+    )
+    .click();
 }
 
 test("sets an orchestrator's worker model and effort beside its own model, and they persist", async ({
@@ -287,4 +312,35 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
   await expect(page.getByText("Connect your Claude subscription first")).toBeVisible();
   await expect(workers).toHaveText(/Workers:\s*GPT-6\.1 Terra/);
   expect(saved.orch?.workerModel).toBe("gpt-6.1-terra");
+});
+
+test("offers the efforts of the model workers get now when the saved one can't run", async ({
+  page,
+}) => {
+  // Opus is saved, but Claude isn't connected: workers spawn on the orchestrator's GPT-6 Sol.
+  saved.orch = { workerModel: "claude-opus-5-5" };
+  await page.goto("/session/orch");
+
+  const workers = page.locator("#worker-model");
+  await expect(workers).toHaveText(/Workers:\s*Opus 5\.5/);
+  await workers.click();
+  await page.getByRole("menuitem", { name: /^Effort/ }).click();
+  // GPT-6 Sol accepts None; Opus wouldn't.
+  await expect(page.getByRole("option", { name: "None" })).toBeVisible();
+  await page.getByRole("option", { name: "None" }).click();
+  expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "off" } });
+  await expect(workers).toHaveText(/Workers:\s*Opus 5\.5\s*None/);
+});
+
+test("shows an unset worker effort as the owner's default a worker really starts with", async ({
+  page,
+}) => {
+  claude = true;
+  defaultEffort = "off";
+  saved.orch = { workerModel: "claude-opus-5-5" };
+  await page.goto("/session/orch");
+
+  // A new conversation starts at the owner's default, None, whatever its model accepts, and
+  // spawning without a worker effort leaves it there: the pill says so instead of High.
+  await expect(page.locator("#worker-model")).toHaveText(/Workers:\s*Opus 5\.5\s*None/);
 });

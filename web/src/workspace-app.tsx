@@ -1328,6 +1328,7 @@ export function WorkspaceApp() {
                           defaultEffort={defaults?.thinkingLevel}
                           defaultAutoFallback={defaults?.autoFallback}
                           ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
+                          connected={{ openai: chatgpt, anthropic }}
                           onChange={(change) => void configure(change)}
                         />
                         {sessionModelControl(session)}

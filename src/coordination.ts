@@ -127,46 +127,56 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 
 const DELIVERY = "app.child-delivery";
 
+/** The worker speed and auto-fallback a child starts with (CoordinationDeps.workerSettings). */
+export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback">;
+
 /**
  * Admits a child's first message. A conversation created in a commit can't take a submission in
  * that same commit (it must come before the commit's first table write), so this background task
  * admits it in its own. Deliveries from before reports went through send_to_session waited for the
  * answer here; rerun after an upgrade, they are admitted once more under the same request id.
+ *
+ * `start` carries the worker speed and auto-fallback in the task's durable input, and `prepare`
+ * records them beside the child before its prompt goes in, so a restart between the spawn's
+ * commit and its metadata write can't start the child without them. `prepare` must be idempotent.
  */
-const Delivery = defineTask<
-  { childId: ConversationId; content: string },
-  { phase: "deliver" },
-  { status: "delivered" }
->({
-  name: DELIVERY,
-  version: 1,
-  initial: () => ({ phase: "deliver" }),
-  phases: {
-    deliver: async (task, runtime, context) => {
-      const child = await runtime.conversation(task.input.childId, context);
+const deliveryTask = (prepare?: (child: ConversationId, start: ChildStart) => Promise<void>) =>
+  defineTask<
+    { childId: ConversationId; content: string; start?: ChildStart },
+    { phase: "deliver" },
+    { status: "delivered" }
+  >({
+    name: DELIVERY,
+    version: 1,
+    initial: () => ({ phase: "deliver" }),
+    phases: {
+      deliver: async (task, runtime, context) => {
+        const child = await runtime.conversation(task.input.childId, context);
 
-      if (!child) throw new Error("Child conversation missing");
+        if (!child) throw new Error("Child conversation missing");
 
-      await runtime.commit(async (tx) => {
-        await child.submit(tx, {
-          type: "input",
-          content: task.input.content,
-          requestId: `delivery:${task.id}`,
-          whenBusy: "steer",
-        });
+        if (task.input.start && prepare) await prepare(task.input.childId, task.input.start);
 
-        return {
-          status: "terminal",
-          outcome: { status: "completed", result: { status: "delivered" } },
-        };
-      }, context);
+        await runtime.commit(async (tx) => {
+          await child.submit(tx, {
+            type: "input",
+            content: task.input.content,
+            requestId: `delivery:${task.id}`,
+            whenBusy: "steer",
+          });
+
+          return {
+            status: "terminal",
+            outcome: { status: "completed", result: { status: "delivered" } },
+          };
+        }, context);
+      },
     },
-  },
-  abort: (_, runtime, context) =>
-    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
-});
+    abort: (_, runtime, context) =>
+      runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+  });
 
-export const coordinationTasks = [Anchor, Delivery];
+type Delivery = ReturnType<typeof deliveryTask>;
 
 export async function indexSession(tx: Tx, id: ConversationId) {
   (await tx.doc(SessionIndex)).ids[id] = id;
@@ -385,11 +395,12 @@ export type CoordinationDeps = {
    * Record a child just spawned at `createdAt` beside the owner's sessions (its metadata), with
    * the worker speed and auto-fallback it starts with.
    */
-  spawned?: (
-    id: ConversationId,
-    createdAt: number,
-    settings: Pick<WorkerSettings, "speed" | "autoFallback">,
-  ) => Promise<void>;
+  spawned?: (id: ConversationId, createdAt: number, start: ChildStart) => Promise<void>;
+  /**
+   * Record the worker speed and auto-fallback a child starts with, where its metadata doesn't
+   * have them yet; its first delivery calls it before the prompt goes in, and may call it again.
+   */
+  started?: (id: ConversationId, start: ChildStart) => Promise<void>;
   /**
    * Name a child just spawned from its task, in the background: called without waiting, after its
    * metadata is recorded, while its first run starts. It must not throw.
@@ -402,10 +413,18 @@ const branchName = (branch: string) =>
   /^(?!\/|.*\/\/|.*\.\.|.*@\{|.*\.lock$)[\w./-]{1,200}$/.test(branch);
 
 export class Coordination {
+  private readonly delivery: Delivery;
+
+  /** Pi tasks to register with the harness: the child anchor and the first-message delivery. */
+  readonly tasks: readonly [typeof Anchor, Delivery];
+
   constructor(
     private readonly getHarness: () => Harness,
     private readonly deps: CoordinationDeps = {},
-  ) {}
+  ) {
+    this.delivery = deliveryTask(deps.started);
+    this.tasks = [Anchor, this.delivery];
+  }
 
   private get harness() {
     return this.getHarness();
@@ -546,6 +565,11 @@ export class Coordination {
     // Picked for one model, the effort may meet another here: normalise it as the composer does.
     const thinkingLevel =
       worker.thinkingLevel === undefined ? undefined : normalizeEffort(model, worker.thinkingLevel);
+
+    const start: ChildStart = {
+      ...(worker.speed !== undefined && { speed: worker.speed }),
+      ...(worker.autoFallback !== undefined && { autoFallback: worker.autoFallback }),
+    };
 
     const unavailable = this.deps.modelUnavailable;
 
@@ -689,9 +713,10 @@ export class Coordination {
           (await tx.doc(AgentDoc, child.id)).modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
 
         await tx.createTask(
-          Delivery,
+          this.delivery,
           {
             childId: child.id,
+            ...(Object.keys(start).length > 0 && { start }),
             content: buildChildSessionPrompt({
               prompt: input.prompt,
               parentSessionId: String(parent),
@@ -723,12 +748,7 @@ export class Coordination {
     if (child !== undefined && this.deps.spawned) {
       const record = this.deps.spawned;
 
-      yield* Effect.promise(() =>
-        record(child, created.createdAt, {
-          ...(worker.speed !== undefined && { speed: worker.speed }),
-          ...(worker.autoFallback !== undefined && { autoFallback: worker.autoFallback }),
-        }).catch(() => undefined),
-      );
+      yield* Effect.promise(() => record(child, created.createdAt, start).catch(() => undefined));
     }
 
     if (child !== undefined) this.deps.titled?.(child, input.prompt);

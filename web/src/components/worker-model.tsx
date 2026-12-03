@@ -1,4 +1,22 @@
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
+import { useGoModels } from "../lib/opencode-go-models";
+
+/** Which subscriptions are connected; `null` while not known, which counts as connected. */
+export type Connected = { openai: boolean | null; anthropic: boolean };
+
+/**
+ * Whether new workers can run on `model` now, as the server decides (Agent.workerSettings): its
+ * subscription is connected and, on OpenCode Go, the account's list has it.
+ */
+function usable(model: string, connected: Connected, go: readonly { id: string }[]) {
+  if (go.some((item) => item.id === model)) return true;
+
+  if (model.startsWith("claude-")) return connected.anthropic;
+
+  if (model.startsWith("opencode-go/")) return false;
+
+  return connected.openai !== false;
+}
 
 /** An orchestrator's worker settings as saved; an absent field leaves children as before. */
 export type WorkerSettings = {
@@ -32,6 +50,7 @@ export function WorkerModelControl({
   defaultEffort = DEFAULT_EFFORT,
   defaultAutoFallback = true,
   ultrafastAvailable = false,
+  connected = { openai: null, anthropic: true },
   disabled,
   onChange,
 }: {
@@ -43,12 +62,24 @@ export function WorkerModelControl({
   defaultEffort?: string;
   defaultAutoFallback?: boolean;
   ultrafastAvailable?: boolean;
+  /** Which subscriptions are connected, to tell whether the worker model is usable now. */
+  connected?: Connected;
   disabled?: boolean;
   onChange: (change: WorkerChange) => void;
 }) {
+  const go = useGoModels();
   const model = settings.workerModel ?? "";
-  const resolved = model || inherited;
-  const effort = normalizeEffort(resolved, settings.workerThinkingLevel ?? defaultEffort);
+
+  // The model new workers get now: a saved one whose subscription is gone gives way to the
+  // inherited one, as at spawn, and the Effort and Speed lists follow it.
+  const resolved = model && usable(model, connected, go) ? model : inherited;
+
+  // A chosen effort is normalised for that model, as at spawn. Unset, a worker keeps the owner's
+  // default effort as every new conversation starts with it, so show that as it is.
+  const effort =
+    settings.workerThinkingLevel === undefined
+      ? defaultEffort
+      : normalizeEffort(resolved, settings.workerThinkingLevel);
 
   const unset =
     settings.workerModel === undefined &&
@@ -67,6 +98,7 @@ export function WorkerModelControl({
         inheritLabel="Inherit"
         resetLabel="Reset to inherit"
         model={model}
+        effortModel={resolved}
         defaultModel={inherited || null}
         effort={effort}
         speed={settings.workerSpeed ?? "standard"}
@@ -80,7 +112,10 @@ export function WorkerModelControl({
           const level =
             settings.workerThinkingLevel === undefined
               ? undefined
-              : normalizeEffort(next || inherited, settings.workerThinkingLevel);
+              : normalizeEffort(
+                  next && usable(next, connected, go) ? next : inherited,
+                  settings.workerThinkingLevel,
+                );
 
           onChange({
             workerModel: next || null,

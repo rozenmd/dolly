@@ -254,3 +254,51 @@ it("refuses worker settings that aren't valid choices", async () => {
   expect((await call("/sessions", "POST", { workerThinkingLevel: "turbo" })).status).toBe(400);
   expect(await listed(parent)).not.toHaveProperty("workerThinkingLevel");
 });
+
+it("records the worker speed and auto-fallback before the first prompt, even if the spawn's write is lost", async () => {
+  const parent = await root({ model: "gpt-6-luna" });
+
+  expect((await configure(parent, { workerSpeed: "fast", workerAutoFallback: false })).status).toBe(
+    200,
+  );
+
+  // As if the object restarted between the spawn's commit and its metadata write.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    agent["coordination"]["deps"].spawned = async () => {};
+  });
+
+  const child = await spawn(parent);
+
+  // The child's first delivery recorded them before its prompt went in: it already runs fast.
+  await expect
+    .poll(() => requests.find((request) => request.task === child.task), { timeout: 4000 })
+    .toEqual({ task: child.task, model: "gpt-6-luna", tier: "priority" });
+  expect(await listed(child.id)).toMatchObject({ speed: "fast", autoFallback: false });
+});
+
+it("normalises the worker effort for the model workers get now, not a saved one that can't run", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const parent = await root({ model: "gpt-6-luna" });
+  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+
+  // Claude goes away: workers spawn on GPT-6 Luna, which accepts None, so None is kept.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+
+  expect(await (await configure(parent, { workerThinkingLevel: "off" })).json()).toEqual({
+    workerThinkingLevel: "off",
+  });
+  // The Claude choice stays saved for when it is back.
+  expect(await listed(parent)).toMatchObject({
+    workerModel: "claude-opus-5-5",
+    workerThinkingLevel: "off",
+  });
+  expect(await listed((await spawn(parent)).id)).toMatchObject({
+    model: "gpt-6-luna",
+    thinkingLevel: "off",
+  });
+});

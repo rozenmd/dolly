@@ -38,7 +38,7 @@ import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
 import { compactionSettings } from "./compaction";
-import { Coordination, coordinationTasks, indexSession, type WorkerSettings } from "./coordination";
+import { Coordination, indexSession, type ChildStart, type WorkerSettings } from "./coordination";
 import {
   CHIEF_KEY,
   CHIEF_NAME_KEY,
@@ -575,17 +575,9 @@ export class Agent extends DurableObject<Env> {
           Effect.map(({ connected, goModels }) => modelUnavailable(model, connected, goModels)),
         ),
       ),
-    spawned: async (id, createdAt, settings) => {
-      const key = sessionMetadataKey(id);
-      const metadata = await this.ctx.storage.get<SessionMetadata>(key);
-
-      // Called once, for the call that created the child: a retried spawn doesn't come here.
-      await this.ctx.storage.put(key, {
-        ...metadata,
-        createdAt: metadata?.createdAt ?? createdAt,
-        ...settings,
-      } satisfies SessionMetadata);
-    },
+    spawned: (id, createdAt, start) => this.recordChildStart(id, start, createdAt),
+    // The first delivery records them too, in case the write above was lost to a restart.
+    started: (id, start) => this.recordChildStart(id, start),
     // Outside spawn_task: one cheap title call beside the child's first run, never delaying it.
     // autoTitle waits for it, so a child that finishes first doesn't make a second call.
     titled: (id, prompt) => {
@@ -1406,7 +1398,7 @@ export class Agent extends DurableObject<Env> {
       name: "sandbox",
       tools,
       tasks: [
-        ...coordinationTasks,
+        ...coordination.tasks,
         ...scheduleTasks,
         AutomationRunTask,
         this.ciWaiter.task,
@@ -4129,6 +4121,28 @@ export class Agent extends DurableObject<Env> {
    * so a session the owner never prompted is ordered by it, not by later deliveries. Paths that
    * write their own metadata keep or replace it with the same moment.
    */
+  /**
+   * Record the worker speed and auto-fallback a spawned child starts with (and when it was
+   * created), each only where its metadata has none yet: both the spawn and the child's first
+   * delivery call this, so a repeat changes nothing, nor overrides a choice made since.
+   */
+  private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
+    return this.ctx.storage.transaction(async (tx) => {
+      const key = sessionMetadataKey(id);
+      const metadata = await tx.get<SessionMetadata>(key);
+
+      await tx.put(key, {
+        ...metadata,
+        ...((metadata?.createdAt ?? createdAt) !== undefined && {
+          createdAt: metadata?.createdAt ?? createdAt,
+        }),
+        ...(metadata?.speed === undefined && start.speed !== undefined && { speed: start.speed }),
+        ...(metadata?.autoFallback === undefined &&
+          start.autoFallback !== undefined && { autoFallback: start.autoFallback }),
+      } satisfies SessionMetadata);
+    });
+  }
+
   private async recordCreation(conversationId: ConversationId) {
     const key = sessionMetadataKey(conversationId);
     const metadata = await this.ctx.storage.get<SessionMetadata>(key);
@@ -4222,8 +4236,17 @@ export class Agent extends DurableObject<Env> {
                   conversation.value.agent(BACKGROUND_CONTEXT),
                 );
 
+                // The model new workers get now, as at spawn (workerSettings): a saved worker
+                // model whose subscription is gone gives way to this session's, though it stays
+                // saved for when it is back. One chosen here was checked above.
+                const savedWorker =
+                  saved?.workerModel &&
+                  modelAvailable(saved.workerModel, access.connected, access.goModels)
+                    ? saved.workerModel
+                    : undefined;
+
                 const target =
-                  (workerModel === undefined ? saved?.workerModel : workerModel) ??
+                  (workerModel === undefined ? savedWorker : workerModel) ??
                   model ??
                   agent.model?.modelId ??
                   "";

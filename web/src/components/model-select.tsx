@@ -206,6 +206,7 @@ export function ModelControl({
   name,
   inheritLabel,
   resetLabel = "Reset to default",
+  effortModel,
 }: {
   id?: string;
   model: string;
@@ -233,6 +234,11 @@ export function ModelControl({
   /** The empty model choice's name, shown on the pill when chosen; "Default" otherwise. */
   inheritLabel?: string;
   resetLabel?: string;
+  /**
+   * The model whose efforts and speeds the lists offer, when not the chosen one: workers whose
+   * chosen model can't run now get another.
+   */
+  effortModel?: string;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [active, setActive] = useState(0);
@@ -242,11 +248,13 @@ export function ModelControl({
   const menuId = useId();
   const open = view !== null;
   const offersDefault = defaultModel !== undefined;
-  const resolved = model || defaultModel || "";
+  const chosen = model || defaultModel || "";
+  // What the Effort and Speed lists, and the speed shown, follow.
+  const resolved = effortModel || chosen;
   const defaultLabel = inheritLabel ?? "Default";
 
   const modelLabel =
-    inheritLabel && !model ? inheritLabel : resolved ? shortModelName(resolved) : "Default";
+    inheritLabel && !model ? inheritLabel : chosen ? shortModelName(chosen) : "Default";
 
   const effectiveSpeed = speedOn(speed, resolved, ultrafastAvailable);
   const all = useModels();
@@ -446,8 +454,8 @@ export function ModelControl({
         className="picker-trigger"
         aria-label={`${name ? `${name} ` : ""}Model: ${
           inheritLabel && !model
-            ? `${inheritLabel} (${modelName(resolved)})`
-            : modelName(resolved || "Default")
+            ? `${inheritLabel} (${modelName(chosen)})`
+            : modelName(chosen || "Default")
         }, effort: ${effortName(effort)}${
           effectiveSpeed === "standard" ? "" : `, ${speedName(effectiveSpeed).toLowerCase()}`
         }`}
