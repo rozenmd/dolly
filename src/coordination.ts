@@ -108,7 +108,7 @@ const Children = defineDoc<{ children: Record<string, Child> }>({
 type ChildrenState = { children: Record<string, Child> };
 
 // A completed background anchor retains the child ownership edge without keeping the parent busy.
-const Anchor = defineTask<null, { phase: "done" }, null>({
+export const Anchor = defineTask<null, { phase: "done" }, null>({
   name: "app.child-anchor",
   version: 1,
   initial: () => ({ phase: "done" }),
@@ -358,6 +358,11 @@ export type CoordinationDeps = {
    * chief of staff, which delegates for as long as the instance lives.
    */
   retiresSettledChildren?: (id: ConversationId) => Promise<boolean>;
+  /**
+   * The model a session's new children get when spawn_task names none: the owner's worker model
+   * setting, if it is usable now. Undefined means they inherit the parent's model.
+   */
+  workerModel?: (id: ConversationId) => Promise<string | undefined>;
   /** The conversation a web app session's public id names, as list_sessions reports it. */
   alias?: (id: string) => Promise<ConversationId | undefined>;
   /** Record a child just spawned at `createdAt` beside the owner's sessions (its metadata). */
@@ -503,8 +508,16 @@ export class Coordination {
     if (!conversation) return { ok: false, error: "Session not found" } satisfies SpawnResult;
     const agent = yield* attempt("parent.model", () => conversation.agent(context));
 
+    // An explicit model wins, then the parent's worker model setting, then the parent's own model.
+    const savedWorkerModel = this.deps.workerModel;
+
+    const workerModel =
+      input.model === undefined && savedWorkerModel
+        ? yield* attempt("parent.worker_model", () => savedWorkerModel(parent))
+        : undefined;
+
     const model = yield* Schema.decodeUnknownEffect(SessionModel)(
-      input.model ?? agent.model?.modelId,
+      input.model ?? workerModel ?? agent.model?.modelId,
     ).pipe(Effect.orDie);
 
     const parentWorkspace = yield* attempt("parent.workspace", () =>
@@ -564,7 +577,10 @@ export class Coordination {
         if (Object.hasOwn(state.children, key)) {
           const existing = state.children[key];
 
-          return existing.content === input.prompt && existing.model === model
+          // A retry that names no model gets the child it created, even if the default it
+          // resolved to (the worker model or the parent's model) has changed since.
+          return existing.content === input.prompt &&
+            (input.model === undefined || existing.model === model)
             ? {
                 ok: true,
                 taskId: String(existing.id),
@@ -993,7 +1009,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Limits: ${MAX_WORKING} children working at once, ${MAX_CHILDREN} per session. Inherits your model unless model is supplied.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Limits: ${MAX_WORKING} children working at once, ${MAX_CHILDREN} per session. Model: normally omit it. The child then runs on the worker model the owner set for this session, or on your own model when none is set. Pass model only when the owner asks for a specific model for this task.`,
         parameters: obj({
           prompt: str({
             minLength: 1,
@@ -1020,7 +1036,12 @@ export class Coordination {
                 "Code mode: give the child its own checkout and branch instead of sharing this session's, keeping the child/report-back link. The branch is dolly/session-<child id> unless branch is given.",
             }),
           ),
-          model: opt(str({ description: "Optional model id. Defaults to this session's model." })),
+          model: opt(
+            str({
+              description:
+                "Optional model id; normally omit it. Defaults to the owner's worker model for this session, else this session's model.",
+            }),
+          ),
           mode: opt(
             oneOf(["ask", "code", "scratch"], {
               description:

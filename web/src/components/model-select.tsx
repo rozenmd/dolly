@@ -100,6 +100,8 @@ export function ModelPicker({
   value,
   disabled,
   defaultLabel = "Default",
+  label = "Model",
+  triggerLabel,
   onChange,
 }: {
   id?: string;
@@ -107,6 +109,10 @@ export function ModelPicker({
   disabled?: boolean;
   /** Label for the empty value, e.g. "Default (GPT-6 Luna)". */
   defaultLabel?: string;
+  /** The picker's accessible name. */
+  label?: string;
+  /** What the closed pill reads, when not the chosen option's label. */
+  triggerLabel?: string;
   onChange: (model: string) => void;
 }) {
   const options = useModels().map((model) =>
@@ -118,7 +124,7 @@ export function ModelPicker({
   return (
     <Picker
       id={id}
-      label="Model"
+      label={label}
       className="model-picker"
       align="end"
       value={value}
@@ -128,7 +134,7 @@ export function ModelPicker({
       trigger={
         <>
           <BoltIcon className="model-picker-bolt" aria-hidden="true" />
-          <span>{current?.label ?? modelName(value)}</span>
+          <span>{triggerLabel ?? current?.label ?? modelName(value)}</span>
         </>
       }
     />

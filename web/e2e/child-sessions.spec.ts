@@ -298,13 +298,14 @@ test("lists spawned sessions under their workspace and shows them with their par
   await expect(workspaces).not.toContainText("Fix the docs");
   await expect(workspaces).toContainText("Polish the settings page");
 
-  // Spawned sessions are listed under their workspace's row, each after its parent, oldest first.
+  // Spawned sessions are listed under their workspace's row, each after its parent, the owner's
+  // latest prompt first, else the newest.
   const spawned = workspaces.getByRole("list", { name: "Spawned in Coordinate the release" });
   const children = spawned.locator(".workspace-child");
   await expect(children).toHaveCount(3);
-  await expect(children.nth(0)).toHaveText(/Bump the SDK/);
-  await expect(children.nth(1)).toHaveText(/Investigate the flaky test/);
-  await expect(children.nth(2)).toHaveText(/Read the CI logs/);
+  await expect(children.nth(0)).toHaveText(/Investigate the flaky test/);
+  await expect(children.nth(1)).toHaveText(/Read the CI logs/);
+  await expect(children.nth(2)).toHaveText(/Bump the SDK/);
 
   // The workspace's tabs are its sessions plus the spawned one the owner kept.
   const tabs = page.getByRole("navigation", { name: "Workspace sessions", exact: true });

@@ -6,6 +6,7 @@ const now = Date.now();
 
 const base = { model: "gpt-6-sol", repository: "octocat/project", archived: false };
 
+// The owner prompted each workspace's sessions last when they were updated; the child never.
 const fixture = [
   {
     ...base,
@@ -14,6 +15,7 @@ const fixture = [
     createdAt: now - 60_000,
     title: "Coordinate the release",
     updatedAt: now,
+    promptedAt: now,
   },
   {
     ...base,
@@ -22,6 +24,7 @@ const fixture = [
     createdAt: now - 30_000,
     title: "Write the migration",
     updatedAt: now - 500,
+    promptedAt: now - 500,
   },
   {
     ...base,
@@ -37,6 +40,7 @@ const fixture = [
     createdAt: now - 90_000,
     title: "Polish the settings page",
     updatedAt: now - 2_000,
+    promptedAt: now - 2_000,
   },
 ];
 

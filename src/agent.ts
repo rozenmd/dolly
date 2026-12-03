@@ -556,6 +556,7 @@ export class Agent extends DurableObject<Env> {
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     retiresSettledChildren: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
+    workerModel: (id) => this.workerModel(id),
     spawned: async (id, createdAt) => {
       const key = sessionMetadataKey(id);
       const metadata = await this.ctx.storage.get<SessionMetadata>(key);
@@ -1597,6 +1598,7 @@ export class Agent extends DurableObject<Env> {
           },
           conversationCreated: async (tx, conversation) => {
             await indexSession(tx, conversation.id);
+            await this.recordCreation(conversation.id);
             await inheritAutomationRun(tx, conversation);
             const defaults = await readDefaults(this.ctx.storage);
             const modelId = placeholderModel(defaults.model);
@@ -3952,6 +3954,26 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * The model spawn_task gives a session's new children when the call names none: the session's
+   * saved worker model while its subscription is connected. Otherwise undefined, so the child
+   * inherits the parent's model as it did before worker models, rather than failing the spawn
+   * (as an owner default whose subscription is gone gives way in effectiveDefaultModel).
+   */
+  private workerModel(conversationId: ConversationId) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const saved = (yield* this.sessionMetadata(conversationId))?.workerModel;
+
+        if (!saved || !Schema.is(SessionModel)(saved)) return undefined;
+
+        const { connected, goModels } = yield* this.modelAccess;
+
+        return modelAvailable(saved, connected, goModels) ? saved : undefined;
+      }).pipe(Effect.catch(() => Effect.succeed(undefined))),
+    );
+  }
+
   private sessionMetadata = (conversationId: ConversationId) =>
     attempt("session.metadata.read", () =>
       this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId)),
@@ -3977,6 +3999,41 @@ export class Agent extends DurableObject<Env> {
       }),
     ).pipe(Effect.tap(() => Effect.sync(() => this.sessionsFeed.changed())));
 
+  /**
+   * Every conversation's creation time, however it started (Slack and GitHub intake included),
+   * so a session the owner never prompted is ordered by it, not by later deliveries. Paths that
+   * write their own metadata keep or replace it with the same moment.
+   */
+  private async recordCreation(conversationId: ConversationId) {
+    const key = sessionMetadataKey(conversationId);
+    const metadata = await this.ctx.storage.get<SessionMetadata>(key);
+
+    if (metadata?.createdAt === undefined)
+      await this.ctx.storage.put(key, {
+        ...metadata,
+        createdAt: Date.now(),
+      } satisfies SessionMetadata);
+  }
+
+  /**
+   * Record that the owner just sent `conversationId` a message: the sidebar orders sessions by it.
+   * Only owner paths call this; inputs from schedules, waits and other sessions never do.
+   */
+  private ownerPrompted = (conversationId: ConversationId) => {
+    const promptedAt = Date.now();
+
+    return this.patchSessionMetadata(conversationId, { promptedAt }).pipe(
+      Effect.as(promptedAt),
+      // The message is already in: a failed write only leaves the sidebar's order as it was.
+      Effect.catch((error) =>
+        Effect.logWarning({
+          event: "owner_prompt_record_failed",
+          error: exceptionDetails(error),
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+  };
+
   configureSession(id: string, settings: typeof SessionSettings.Type) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -3984,11 +4041,16 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const { model, thinkingLevel, speed, autoFallback } = settings;
+        const { model, thinkingLevel, speed, autoFallback, workerModel } = settings;
 
-        if (model !== undefined) {
-          const { connected, goModels } = yield* this.modelAccess;
-          const unavailable = modelUnavailable(model, connected, goModels);
+        // A model the session or its new workers switch to must have its subscription connected
+        // and, on OpenCode Go, be on the account's model list.
+        const access = yield* this.modelAccess;
+
+        for (const chosen of [model, workerModel]) {
+          if (chosen === undefined || chosen === null) continue;
+
+          const unavailable = modelUnavailable(chosen, access.connected, access.goModels);
 
           if (unavailable) return { error: unavailable };
         }
@@ -4022,12 +4084,19 @@ export class Agent extends DurableObject<Env> {
             ),
           );
 
-        if (model !== undefined || speed !== undefined || autoFallback !== undefined)
+        if (
+          model !== undefined ||
+          speed !== undefined ||
+          autoFallback !== undefined ||
+          workerModel !== undefined
+        )
           yield* this.patchSessionMetadata(conversation.value.id, {
             ...(speed !== undefined && { speed }),
             ...(autoFallback !== undefined && { autoFallback }),
             // Choosing a model by hand re-arms automatic fallback from it.
             ...(model !== undefined && { fellBackTo: undefined }),
+            // New spawns only: children already started keep the model they were given.
+            ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
           });
 
         return {
@@ -4035,6 +4104,7 @@ export class Agent extends DurableObject<Env> {
           ...(level !== undefined && { thinkingLevel: level }),
           ...(speed !== undefined && { speed }),
           ...(autoFallback !== undefined && { autoFallback }),
+          ...(workerModel !== undefined && { workerModel }),
         };
       }),
     );
@@ -4084,9 +4154,13 @@ export class Agent extends DurableObject<Env> {
           input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
         );
 
-        const unavailable = modelUnavailable(modelId, connected, goModels);
+        // The session's model, and its workers' when chosen, need their subscriptions connected
+        // and, on OpenCode Go, to be on the account's model list.
+        for (const chosen of [modelId, ...(input.workerModel ? [input.workerModel] : [])]) {
+          const unavailable = modelUnavailable(chosen, connected, goModels);
 
-        if (unavailable) return { error: unavailable };
+          if (unavailable) return { error: unavailable };
+        }
 
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
@@ -4124,6 +4198,7 @@ export class Agent extends DurableObject<Env> {
             speed,
             autoFallback,
             ...(input.orchestrator && { orchestrator: true }),
+            ...(input.workerModel && { workerModel: input.workerModel }),
           } satisfies SessionMetadata),
         );
 
@@ -4148,7 +4223,15 @@ export class Agent extends DurableObject<Env> {
 
         this.sessionsFeed.changed();
 
-        return { id, workspaceId, model: modelId, thinkingLevel, speed, autoFallback };
+        return {
+          id,
+          workspaceId,
+          model: modelId,
+          thinkingLevel,
+          speed,
+          autoFallback,
+          ...(input.workerModel && { workerModel: input.workerModel }),
+        };
       }),
     );
   }
@@ -5249,8 +5332,10 @@ export class Agent extends DurableObject<Env> {
             // Every queued message stays the owner's until its run: a follow-up queued behind a
             // run never revokes that run's own messages.
             const owner = await tx.doc(OwnerInputDoc, target.id);
+            // A retry with the same requestId gets the original submission back: not a new prompt.
+            const fresh = !owner.submissions.includes(id);
 
-            if (!owner.submissions.includes(id)) owner.submissions.push(id);
+            if (fresh) owner.submissions.push(id);
             owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
 
             const inbox = await tx.doc(InboxDoc, target.id);
@@ -5268,7 +5353,7 @@ export class Agent extends DurableObject<Env> {
 
             // Placed ahead of the follow-ups, it may cut a thinking response short even with
             // follow-ups queued: the boundary that ends the turn places it first.
-            return { id, interrupts: steerQueued(inbox) };
+            return { id, fresh, interrupts: steerQueued(inbox) };
           }, BACKGROUND_CONTEXT),
         );
 
@@ -5279,10 +5364,18 @@ export class Agent extends DurableObject<Env> {
         // awaited: the message is already in; a failed detach only means the boundary waits.
         this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
+        // Only the owner's own messages move a session up the sidebar (SavedSession.promptedAt).
+        // A retry reports the time already recorded, so its receipt matches the original.
+        const promptedAt = submission.fresh
+          ? yield* this.ownerPrompted(target.id)
+          : (yield* attempt("session.metadata.read", () =>
+              this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
+            ))?.promptedAt;
+
         // Restoring pings the sidebar, which also picks up this prompt's new time.
         yield* attempt("session.restore", () => this.archiveSession(id, false));
 
-        return { submissionId: submission.id };
+        return { submissionId: submission.id, ...(promptedAt !== undefined && { promptedAt }) };
       }),
     );
   }
@@ -5895,8 +5988,13 @@ export class Agent extends DurableObject<Env> {
 
         const { connected, goModels } = yield* this.modelAccess;
 
+        // The model the child will get, as Coordination.spawn resolves it: an explicit one, else
+        // the parent's usable worker model, else the parent's own.
         const unavailable = modelUnavailable(
-          parsed.model ?? agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+          parsed.model ??
+            (yield* Effect.promise(() => this.workerModel(parent.value.id))) ??
+            agent.model?.modelId ??
+            DEFAULT_OPENAI_MODEL,
           connected,
           goModels,
         );
@@ -5946,11 +6044,27 @@ export class Agent extends DurableObject<Env> {
         if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
+        const target = yield* this.conversation(childId);
+
+        // A retry with the same requestId is delivered once (Coordination.send): not a new prompt.
+        const retry =
+          Option.isSome(target) &&
+          (yield* attempt("pi.submission.read", () =>
+            this.harness.commit(
+              (tx) =>
+                tx.submissionByRequest(target.value.id, `session-message:${parsed.requestId}`),
+              BACKGROUND_CONTEXT,
+            ),
+          )) !== undefined;
+
         const sent = yield* this.coordination.send(parent.value.id, {
           id: childId,
           message: parsed.content,
           deliveryId: parsed.requestId,
         });
+
+        // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
+        if (sent.ok && !retry && Option.isSome(target)) yield* this.ownerPrompted(target.value.id);
 
         return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
       }),

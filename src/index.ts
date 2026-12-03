@@ -615,7 +615,7 @@ app.put("/api/sessions/:id/settings", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected a catalog model, thinkingLevel (off, minimal, low, medium, high, xhigh or max), speed (standard or fast) and/or autoFallback",
+                "Expected a catalog model, thinkingLevel (off, minimal, low, medium, high, xhigh or max), speed (standard or fast), autoFallback and/or workerModel (a catalog model, or null to inherit)",
             }),
         ),
       );

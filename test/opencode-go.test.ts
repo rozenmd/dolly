@@ -670,3 +670,44 @@ it("falls back from a saved Go model the account's list no longer allows", async
     (await call(`/sessions/${id}/settings`, "PUT", { model: "opencode-go/qwen3.8-flash" })).status,
   ).toBe(200);
 });
+
+it("accepts a Go worker model only while the account's list allows it", async () => {
+  await saveKey(["glm-5.3", "qwen3.8-max"]);
+  mockFetch(async () => completion({ text: "Done." }));
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "opencode-go/qwen3.8-max" })
+  ).json<{ id: string }>();
+
+  const configure = (workerModel: string | null) =>
+    call(`/sessions/${id}/settings`, "PUT", { workerModel });
+
+  // Go's own GPT-6 Luna isn't on this account's list; GLM-5.3 is.
+  const unlisted = await configure("opencode-go/gpt-6-luna");
+  expect(unlisted.status).toBe(409);
+  expect(await unlisted.text()).toContain("isn't in your OpenCode Go models");
+  expect((await configure("opencode-go/glm-5.3")).status).toBe(200);
+
+  const spawn = async () => {
+    const response = await call(`/sessions/${id}/children`, "POST", {
+      content: "Worker job",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(response.status).toBe(202);
+
+    return (await response.json<{ model: string }>()).model;
+  };
+
+  expect(await spawn()).toBe("opencode-go/glm-5.3");
+
+  // GLM leaves the list: children get the parent's model, as when a subscription is gone.
+  await saveKey(["qwen3.8-max"]);
+  expect(await spawn()).toBe("opencode-go/qwen3.8-max");
+
+  // A new orchestrator can't start with a worker model the list doesn't allow.
+  expect(
+    (await call("/sessions", "POST", { orchestrator: true, workerModel: "opencode-go/glm-5.3" }))
+      .status,
+  ).toBe(409);
+}, 20_000);

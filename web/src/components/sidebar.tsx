@@ -13,6 +13,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { ago } from "../lib/time";
 import { sessionList } from "../lib/session-list";
+import { ownerPromptAt, SECTION_ORDER } from "../lib/sidebar-order";
 import { useChiefSectionOpen } from "../lib/chief-section";
 import { IconButton, Input, RepoBadge } from "./ui";
 import { TitleEditor, useTitleEdit } from "./title-editor";
@@ -24,6 +25,8 @@ export type WorkspaceRow = {
   title: string;
   repository: string;
   updatedAt: number;
+  /** When the owner last prompted one of its tabs: Workspaces are ordered by it. */
+  promptedAt?: number;
   running: boolean;
   archived?: boolean;
   /** When the workspace was pinned to the top of the sidebar; absent if it isn't. */
@@ -55,9 +58,16 @@ const PULL_LABELS = {
   closed: "Pull request closed",
 } as const;
 
-/** One status glyph per row: activity wins, then pull request state, then plain branch. */
+/**
+ * One status glyph per row: activity wins, then pull request state, then plain branch. An
+ * orchestrator is only working or idle: the pull requests it handles (its workers', or ones it
+ * read or linked) show on its workers' rows, not its own. Like any workspace row, it is working
+ * while any session in it is, so an orchestrator waiting on a running worker reads as working.
+ */
 function RowStatus({ row }: { row: WorkspaceRow }) {
   if (row.running) return <span className="status-dot working pulse" aria-label="Agent working" />;
+
+  if (row.orchestrator) return <span className="status-dot" aria-label="Idle" />;
 
   const pull = row.pullRequest;
 
@@ -149,7 +159,7 @@ function ChildRow({
           <span className="status-dot" aria-label="Idle" />
         )}
         <span className="workspace-title">{child.title}</span>
-        <span className="workspace-time">{ago(child.updatedAt, now)}</span>
+        <span className="workspace-time">{ago(child.promptedAt, now)}</span>
       </button>
       <div className="workspace-actions">
         <IconButton
@@ -239,7 +249,10 @@ function SidebarRow({
                 <SparklesIcon />
               </span>
             )}
-            <span className="workspace-time">{ago(row.updatedAt, now)}</span>
+            {/* The time it is ordered by: the owner's last prompt, or for Archived, its activity. */}
+            <span className="workspace-time">
+              {ago(row.archived ? row.updatedAt : ownerPromptAt(row), now)}
+            </span>
           </button>
         )}
         {!row.archived && !rename.editing && (
@@ -397,9 +410,7 @@ export function Sidebar({
     })),
   );
 
-  const archivedList = [...lists.archived, ...archivedWorkers].sort(
-    (a, b) => b.updatedAt - a.updatedAt,
-  );
+  const archivedList = [...lists.archived, ...archivedWorkers].sort(SECTION_ORDER.archived);
 
   // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
   const split = (fromChief: boolean) =>
@@ -422,11 +433,7 @@ export function Sidebar({
 
   const filtered = visible.filter(matches);
 
-  const orchestrators = archived
-    ? []
-    : leads
-        .filter(matches)
-        .sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt));
+  const orchestrators = archived ? [] : leads.filter(matches).sort(SECTION_ORDER.orchestrators);
 
   const pinned = archived ? [] : lists.pinned.filter(matches);
   // A search looks through the section even when it is closed, without changing the preference.

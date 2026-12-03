@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
 import { Bars3Icon, ChevronRightIcon, LinkIcon } from "@heroicons/react/16/solid";
 import { setGoModels } from "./lib/opencode-go-models";
 import {
@@ -24,6 +25,7 @@ import {
   normalizeEffort,
   type Speed,
 } from "./components/model-select";
+import { WorkerModelPicker } from "./components/worker-model";
 import { AnthropicConnection } from "./components/anthropic";
 import {
   authState,
@@ -53,6 +55,7 @@ import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
 import { sessionList } from "./lib/session-list";
+import { lastPrompted } from "./lib/sidebar-order";
 import { automated, rootSession, sessionThreads, sidebarSessions } from "./lib/session-threads";
 import { SessionSummaryCard, SessionSummaryToggle } from "./components/session-summary";
 import { useSessionSummary } from "./lib/session-summary";
@@ -73,10 +76,12 @@ type SessionChange = {
   thinkingLevel?: string;
   speed?: Speed;
   autoFallback?: boolean;
+  /** The model new workers spawn on; `null` inherits the session's own model. */
+  workerModel?: string | null;
 };
 
 /** The model settings new sessions start with. */
-type DefaultSettings = Required<SessionChange>;
+type DefaultSettings = Required<Omit<SessionChange, "workerModel">>;
 
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -91,6 +96,10 @@ export function WorkspaceApp() {
   >({});
 
   const renameAttempts = useRef(0);
+  // The latest settings edit of each session field (`<session>:<field>`), so a failed edit rolls
+  // back only the fields no newer edit has changed since.
+  const settingEdits = useRef(new Map<string, number>());
+  const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
@@ -162,6 +171,7 @@ export function WorkspaceApp() {
         title: shownTitle(item) || "Untitled session",
         repository: item.repository,
         updatedAt: item.updatedAt,
+        promptedAt: item.promptedAt,
         archived: item.archived,
         pinnedAt: item.pinnedAt,
         // The open session streams live state; others rely on the polled list.
@@ -328,7 +338,7 @@ export function WorkspaceApp() {
 
           const recent = sessionList(sidebarSessions(sessionListRef.current), "", Date.now());
 
-          setSelected((current) => current || recent.active[0]?.id || "");
+          setSelected((current) => current || lastPrompted(recent.active)?.id || "");
           setSessionsReady(true);
         }
       }
@@ -372,7 +382,8 @@ export function WorkspaceApp() {
         setStreamError("");
         setLoading(false);
 
-        // Only human prompts reorder the sidebar; agent activity would make it jump around.
+        // Keeps the row's activity time current; the sidebar's order follows promptedAt instead,
+        // which schedules, CI wakes and workers' reports in this stream never move.
         const updatedAt = turnsFromSnapshot(value).reduce(
           (latest, turn) => Math.max(latest, turn.prompt?.at ?? 0),
           0,
@@ -587,7 +598,11 @@ export function WorkspaceApp() {
       (item) => !item.archived && !automated(item),
     );
 
-    select(sibling?.id || sessionList(sidebarSessions(left), "", Date.now()).active[0]?.id || "");
+    select(
+      sibling?.id ||
+        lastPrompted(sessionList(sidebarSessions(left), "", Date.now()).active)?.id ||
+        "",
+    );
   }
 
   /** Archives every session in a workspace, or restores them all. */
@@ -765,23 +780,38 @@ export function WorkspaceApp() {
         current.map((item) => (item.id === id ? { ...item, ...value } : item)),
       );
 
-    apply(settings);
+    const edit = ++settingEditCount.current;
+    const fields = Object.keys(settings);
+
+    for (const field of fields) settingEdits.current.set(`${id}:${field}`, edit);
+
+    // A field this request changed that no later edit has changed again.
+    const latest = (field: keyof SessionChange) =>
+      fields.includes(field) && settingEdits.current.get(`${id}:${field}`) === edit;
+
+    const { workerModel, ...rest } = settings;
+
+    // `null` clears the worker model, which a saved session leaves out.
+    apply({ ...rest, ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }) });
 
     try {
       await request(`/sessions/${encodeURIComponent(id)}/settings`, settings, undefined, "PUT");
     } catch (cause) {
       apply({
-        model: previous.model,
-        thinkingLevel: previous.thinkingLevel,
-        speed: previous.speed,
-        autoFallback: previous.autoFallback,
+        ...(latest("model") && { model: previous.model }),
+        ...(latest("thinkingLevel") && { thinkingLevel: previous.thinkingLevel }),
+        ...(latest("speed") && { speed: previous.speed }),
+        ...(latest("autoFallback") && { autoFallback: previous.autoFallback }),
+        ...(latest("workerModel") && { workerModel: previous.workerModel }),
       });
       setError(
         cause instanceof Error
           ? cause.message
-          : "model" in settings
-            ? "Could not change the model."
-            : "Could not change the model settings.",
+          : "workerModel" in settings
+            ? "Could not change the worker model."
+            : "model" in settings
+              ? "Could not change the model."
+              : "Could not change the model settings.",
       );
     }
   }
@@ -862,14 +892,31 @@ export function WorkspaceApp() {
     setError("");
 
     try {
-      await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
+      const sent = await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
         content,
         requestId,
         ...attachmentsBody(attachments),
       });
+
+      // The owner's prompt is the one thing that moves a session up the sidebar, at the time the
+      // server recorded; a retry the server already had reports the original time.
+      const promptedAt = Schema.decodeUnknownOption(
+        Schema.fromJsonString(Schema.Struct({ promptedAt: Schema.optional(Schema.Number) })),
+      )(sent).pipe(Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)));
+
       updateSessions((current) =>
         current.map((item) =>
-          item.id === selected ? { ...item, updatedAt: Date.now(), archived: false } : item,
+          item.id === selected
+            ? {
+                ...item,
+                updatedAt: Date.now(),
+                ...Option.match(promptedAt, {
+                  onNone: () => ({}),
+                  onSome: (at) => ({ promptedAt: at }),
+                }),
+                archived: false,
+              }
+            : item,
         ),
       );
 
@@ -1237,7 +1284,21 @@ export function WorkspaceApp() {
                   onDeleteQueued={(id) => void deleteQueued(id)}
                   onReorderQueue={reorderQueue}
                   activity={snapshot?.entries.at(-1)?.id ?? 0}
-                  modelControl={sessionModelControl(session)}
+                  modelControl={
+                    session.orchestrator || session.chief ? (
+                      <>
+                        <WorkerModelPicker
+                          id="worker-model"
+                          value={session.workerModel ?? ""}
+                          inherited={session.model}
+                          onChange={(model) => void configure({ workerModel: model || null })}
+                        />
+                        {sessionModelControl(session)}
+                      </>
+                    ) : (
+                      sessionModelControl(session)
+                    )
+                  }
                 />
               </>
             ) : (
