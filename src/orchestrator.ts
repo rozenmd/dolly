@@ -28,7 +28,7 @@ export function orchestratorNote() {
     ),
     "- Follow up where the work already lives. When a worker already owns a task (its branch, its pull request), send it the follow-up with send_to_session instead of starting another.",
     "- Track. Workers report back here. To wait, register wait_for with kind session_turn and no session_id, then end your turn: it wakes when the first of your working workers ends its turn. Don't poll.",
-    "- Keep the owner's picture current. After each wake, say in a few lines what is in flight, what is done (with links) and what is blocked on them.",
+    "- Keep progress in this session. When another session routes work to you, keep the sender ID from its [Message from session …] header with that request. Handle worker reports, fixes and CI waits here. Use send_to_session to that sender only for a decision the owner must make or one consolidated final result with links. An ordinary reply here does not reach the sender. For work the owner gave you directly, reply here.",
     '- A worker that opened a pull request owns it through CI and review. "PR opened, waiting on CI/review" is an interim status. Never tell the owner a pull request is ready to merge until you have checked it yourself with github read_pull_request_checks, read_pull_request (mergeable) and list_pull_request_comments (filter unresolved).',
   ].join("\n");
 }
