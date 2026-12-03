@@ -532,6 +532,7 @@ export class Agent extends DurableObject<Env> {
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     retiresSettledChildren: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
+    workerModel: (id) => this.workerModel(id),
     spawned: async (id, createdAt) => {
       const key = sessionMetadataKey(id);
       const metadata = await this.ctx.storage.get<SessionMetadata>(key);
@@ -3846,6 +3847,26 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * The model spawn_task gives a session's new children when the call names none: the session's
+   * saved worker model while its subscription is connected. Otherwise undefined, so the child
+   * inherits the parent's model as it did before worker models, rather than failing the spawn
+   * (as an owner default whose subscription is gone gives way in effectiveDefaultModel).
+   */
+  private workerModel(conversationId: ConversationId) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const saved = (yield* this.sessionMetadata(conversationId))?.workerModel;
+
+        if (!saved || !Schema.is(SessionModel)(saved)) return undefined;
+
+        const credential = yield* this.credentials.get(modelProvider(saved));
+
+        return Option.isSome(credential) ? saved : undefined;
+      }).pipe(Effect.catch(() => Effect.succeed(undefined))),
+    );
+  }
+
   private sessionMetadata = (conversationId: ConversationId) =>
     attempt("session.metadata.read", () =>
       this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId)),
@@ -3913,10 +3934,12 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const { model, thinkingLevel, speed, autoFallback } = settings;
+        const { model, thinkingLevel, speed, autoFallback, workerModel } = settings;
 
-        if (model !== undefined) {
-          const provider = modelProvider(model);
+        // A model the session or its new workers switch to must have its subscription connected.
+        for (const chosen of [model, workerModel]) {
+          if (chosen === undefined || chosen === null) continue;
+          const provider = modelProvider(chosen);
           const credential = yield* this.credentials.get(provider);
 
           if (Option.isNone(credential))
@@ -3957,12 +3980,19 @@ export class Agent extends DurableObject<Env> {
             ),
           );
 
-        if (model !== undefined || speed !== undefined || autoFallback !== undefined)
+        if (
+          model !== undefined ||
+          speed !== undefined ||
+          autoFallback !== undefined ||
+          workerModel !== undefined
+        )
           yield* this.patchSessionMetadata(conversation.value.id, {
             ...(speed !== undefined && { speed }),
             ...(autoFallback !== undefined && { autoFallback }),
             // Choosing a model by hand re-arms automatic fallback from it.
             ...(model !== undefined && { fellBackTo: undefined }),
+            // New spawns only: children already started keep the model they were given.
+            ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
           });
 
         return {
@@ -3970,6 +4000,7 @@ export class Agent extends DurableObject<Env> {
           ...(level !== undefined && { thinkingLevel: level }),
           ...(speed !== undefined && { speed }),
           ...(autoFallback !== undefined && { autoFallback }),
+          ...(workerModel !== undefined && { workerModel }),
         };
       }),
     );
@@ -4025,13 +4056,18 @@ export class Agent extends DurableObject<Env> {
           input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
         );
 
-        if (Option.isNone(provider === "anthropic" ? claude : chatgpt))
-          return {
-            error:
-              provider === "anthropic"
-                ? "Connect your Claude subscription first"
-                : "Connect ChatGPT first",
-          };
+        // The session's model, and its workers' when chosen, need their subscriptions connected.
+        for (const chosen of [
+          provider,
+          ...(input.workerModel ? [modelProvider(input.workerModel)] : []),
+        ])
+          if (Option.isNone(chosen === "anthropic" ? claude : chatgpt))
+            return {
+              error:
+                chosen === "anthropic"
+                  ? "Connect your Claude subscription first"
+                  : "Connect ChatGPT first",
+            };
 
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
@@ -4069,6 +4105,7 @@ export class Agent extends DurableObject<Env> {
             speed,
             autoFallback,
             ...(input.orchestrator && { orchestrator: true }),
+            ...(input.workerModel && { workerModel: input.workerModel }),
           } satisfies SessionMetadata),
         );
 
@@ -4093,7 +4130,15 @@ export class Agent extends DurableObject<Env> {
 
         this.sessionsFeed.changed();
 
-        return { id, workspaceId, model: modelId, thinkingLevel, speed, autoFallback };
+        return {
+          id,
+          workspaceId,
+          model: modelId,
+          thinkingLevel,
+          speed,
+          autoFallback,
+          ...(input.workerModel && { workerModel: input.workerModel }),
+        };
       }),
     );
   }
@@ -5851,8 +5896,13 @@ export class Agent extends DurableObject<Env> {
 
         const agent = yield* attempt("parent.model", () => parent.value.agent(BACKGROUND_CONTEXT));
 
+        // The model the child will get, as Coordination.spawn resolves it: an explicit one, else
+        // the parent's usable worker model, else the parent's own.
         const provider = modelProvider(
-          parsed.model ?? agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+          parsed.model ??
+            (yield* Effect.promise(() => this.workerModel(parent.value.id))) ??
+            agent.model?.modelId ??
+            DEFAULT_OPENAI_MODEL,
         );
 
         if (Option.isNone(yield* this.credentials.get(provider)))

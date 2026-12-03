@@ -137,6 +137,8 @@ export type SessionMetadata = {
    * at the time the sidebar ordered them by then (session-list.ts).
    */
   promptedAt?: number;
+  /** The model spawn_task gives new children when it names none; absent inherits this session's. */
+  workerModel?: string;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */

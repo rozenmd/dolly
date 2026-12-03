@@ -81,17 +81,22 @@ export const DefaultModelSetting = Schema.Struct({
   ),
 );
 
-/** Per-session changes from the composer; each applies from the next model request. */
+/**
+ * Per-session changes from the composer; each applies from the next model request.
+ * `workerModel` is the model spawn_task gives new children when it names none; `null` clears it,
+ * so children inherit this session's model again.
+ */
 export const SessionSettings = Schema.Struct({
   model: Schema.optional(SessionModel),
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
+  workerModel: Schema.optional(Schema.NullOr(SessionModel)),
 }).check(
   Schema.makeFilter((settings) =>
     Object.values(settings).some((value) => value !== undefined)
       ? undefined
-      : "Expected model, thinkingLevel, speed or autoFallback",
+      : "Expected model, thinkingLevel, speed, autoFallback or workerModel",
   ),
 );
 
@@ -100,6 +105,8 @@ export const NewSession = Schema.Struct({
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
+  /** The model spawn_task gives this session's new children; absent inherits its own. */
+  workerModel: Schema.optional(SessionModel),
   workspace: Schema.optional(WorkspaceInput),
   /** Start the session in this existing workspace instead of a new one. */
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),
