@@ -55,9 +55,16 @@ const PULL_LABELS = {
   closed: "Pull request closed",
 } as const;
 
-/** One status glyph per row: activity wins, then pull request state, then plain branch. */
+/**
+ * One status glyph per row: activity wins, then pull request state, then plain branch. An
+ * orchestrator is only working or idle: the pull requests it handles (its workers', or ones it
+ * read or linked) show on its workers' rows, not its own. Like any workspace row, it is working
+ * while any session in it is, so an orchestrator waiting on a running worker reads as working.
+ */
 function RowStatus({ row }: { row: WorkspaceRow }) {
   if (row.running) return <span className="status-dot working pulse" aria-label="Agent working" />;
+
+  if (row.orchestrator) return <span className="status-dot" aria-label="Idle" />;
 
   const pull = row.pullRequest;
 

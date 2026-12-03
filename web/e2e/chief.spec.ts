@@ -354,6 +354,123 @@ test("lists orchestrators in their own section below the chief of staff, and sta
   expect(created[0]).toMatchObject({ orchestrator: true });
 });
 
+test("shows an orchestrator's status, not a pull request, while its workers keep theirs", async ({
+  page,
+}) => {
+  const pull = (number: number) => ({
+    repository: "octocat/project",
+    number,
+    url: `https://github.com/octocat/project/pull/${number}`,
+    state: "open" as const,
+  });
+
+  extra = [
+    {
+      id: "api",
+      title: "Own the public API",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 60_000,
+      createdAt: now - 86_400_000,
+      archived: false,
+      // A pull request it read or linked, besides its worker's.
+      pullRequest: pull(41),
+    },
+    {
+      id: "rate",
+      parentId: "api",
+      title: "Add rate limit headers",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 30_000,
+      archived: false,
+      pullRequest: pull(42),
+    },
+    {
+      id: "billing",
+      title: "Own billing",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 120_000,
+      createdAt: now - 2 * 86_400_000,
+      archived: false,
+      running: true,
+    },
+    {
+      id: "search",
+      title: "Own search",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 180_000,
+      createdAt: now - 3 * 86_400_000,
+      archived: false,
+    },
+    {
+      id: "ranking",
+      parentId: "search",
+      title: "Tune the ranking",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 20_000,
+      archived: false,
+      running: true,
+      pullRequest: pull(45),
+    },
+    {
+      id: "docs",
+      title: "Fix the docs",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 10_000,
+      archived: false,
+      pullRequest: pull(43),
+    },
+  ];
+  await page.goto("/");
+
+  const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+  const api = orchestrators.locator(".workspace-row").filter({ hasText: "Own the public API" });
+  await expect(api.getByLabel("Idle", { exact: true })).toHaveCount(1);
+  await expect(api.locator(".workspace-icon")).toHaveCount(0);
+
+  const billing = orchestrators.locator(".workspace-row").filter({ hasText: "Own billing" });
+  await expect(billing.getByLabel("Agent working", { exact: true })).toHaveCount(1);
+
+  // Waiting on a running worker, an orchestrator reads as working, like any workspace.
+  const search = orchestrators.locator(".workspace-row").filter({ hasText: "Own search" });
+  await expect(search.getByLabel("Agent working", { exact: true })).toHaveCount(1);
+
+  // Its worker, and a workspace outside the section, still show their pull requests.
+  await expect(
+    orchestrators.locator(".workspace-child").getByLabel("Pull request open #42", { exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    page
+      .getByRole("navigation", { name: "Workspaces", exact: true })
+      .getByLabel("Pull request open #43", { exact: true }),
+  ).toHaveCount(1);
+
+  if (shots) await page.screenshot({ path: `${shots}/orchestrator-status.png` });
+
+  // Archived, the orchestrator's row still shows no pull request.
+  await api.hover();
+  await orchestrators
+    .getByRole("button", { name: "Archive workspace: Own the public API" })
+    .click();
+  await page.getByRole("button", { name: /^Archived workspaces/ }).click();
+
+  const archivedRow = page
+    .getByRole("navigation", { name: "Workspaces", exact: true })
+    .locator(".workspace-row")
+    .filter({ hasText: "Own the public API" });
+
+  await expect(archivedRow.getByLabel("Idle", { exact: true })).toHaveCount(1);
+  await expect(archivedRow.getByLabel(/Pull request/)).toHaveCount(0);
+});
+
 test("archives a worker under an orchestrator, leaving the orchestrator and its other workers", async ({
   page,
 }) => {
