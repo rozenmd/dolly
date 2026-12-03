@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import type { SavedSession } from "../src/session-contracts";
+import { Snapshot } from "../src/transcript";
 
 // The needs-attention signal (attention.ts) through the real Worker, Agent Durable Object and Pi
 // harness; only the model's HTTP responses are faked.
@@ -208,6 +209,52 @@ it("lights a question only for the run that asked, until the owner opens or prom
       session?.status?.text === "Done: the cache uses SQLite." &&
       session.attention === undefined,
   );
+});
+
+it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
+  const question = 'Should I set DB_PASSWORD="example value"?';
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.last.includes("Pick a database")) {
+      if (!request.outputs.length) return toolCall("ask_owner", { question });
+
+      return answer(`I need a decision: ${question}`);
+    }
+
+    return answer("Noted.");
+  });
+
+  const id = await root();
+  await prompt(id, "Pick a database");
+  await settled(id, (session) => !session?.running && session?.status?.text !== undefined);
+
+  // The view the browser reads: its ask_owner result must still be JSON, with the question
+  // redacted value by value rather than corrupted inside the encoded string.
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+  expect(response.status).toBe(200);
+
+  const snapshot = Schema.decodeUnknownSync(Snapshot)(await response.json());
+
+  const results = snapshot.entries
+    .flatMap((entry) => entry.model ?? [])
+    .filter((message) => message.role === "toolResult" && message.toolName === "ask_owner");
+
+  expect(results).toHaveLength(1);
+
+  const content = results[0]!.content;
+
+  const text = Schema.is(Schema.String)(content)
+    ? content
+    : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+
+  const parsed = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ ok: Schema.Boolean, question: Schema.String })),
+  )(text);
+
+  expect(parsed.ok).toBe(true);
+  expect(parsed.question).toBe("Should I set DB_PASSWORD=[redacted]?");
 });
 
 it("lights a failed run, not a stopped one, and clears it when the owner prompts", async () => {

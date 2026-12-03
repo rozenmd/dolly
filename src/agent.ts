@@ -6013,6 +6013,39 @@ export class Agent extends DurableObject<Env> {
     return { ...value, docs: { ...value.docs, [OWNER_INPUTS_DOC]: owner ?? { submissions: [] } } };
   }
 
+  /**
+   * A transcript view whose tool results are redacted value by value, so a serialized JSON result
+   * stays JSON the web app can read (ask_owner's answer, a file tool's diff). Redacting the
+   * encoded string instead can eat the backslash of an escaped quote (a `DB_PASSWORD="…"` in an
+   * answer), leaving the browser with invalid JSON.
+   */
+  private redactToolResults<T extends ConversationView | Awaited<ReturnType<typeof historyPage>>>(
+    value: T,
+    secrets: readonly string[],
+  ): T {
+    const entries = value.entries.map((entry) =>
+      entry.model
+        ? {
+            ...entry,
+            model: entry.model.map((message) =>
+              message.role === "toolResult"
+                ? {
+                    ...message,
+                    content: message.content.map((block) =>
+                      block.type === "text"
+                        ? { ...block, text: redactText(block.text, secrets) }
+                        : block,
+                    ),
+                  }
+                : message,
+            ),
+          }
+        : entry,
+    );
+
+    return { ...value, entries };
+  }
+
   private serializeTranscript(
     value:
       | ConversationView
@@ -6021,7 +6054,9 @@ export class Agent extends DurableObject<Env> {
   ) {
     return this.credentials.secrets.pipe(
       Effect.map((secrets) => {
-        return JSON.stringify(value, (key, item) => {
+        const view = "entries" in value ? this.redactToolResults(value, secrets) : value;
+
+        return JSON.stringify(view, (key, item) => {
           if (!Predicate.isString(item)) return item;
 
           if (OAUTH_FIELD.test(key)) return "[redacted]";
