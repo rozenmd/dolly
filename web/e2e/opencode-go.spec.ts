@@ -187,7 +187,7 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   await page.keyboard.press("Escape");
 
   // Refresh models reads the account's own list, which replaces DeepSeek in the pickers.
-  await row.getByRole("button", { name: "Refresh models" }).click();
+  await models.getByRole("button", { name: "Refresh models" }).click();
   await expect(models).toContainText("Your models: Kimi K3.1 Pro, GLM-5.3");
   await expect(models).toContainText(
     "Not offered (Dolly doesn't know how to call them yet): mystery-1",
