@@ -6043,11 +6043,8 @@ export class Agent extends DurableObject<Env> {
         const children = yield* this.coordination.list(parent.value.id);
         const child = children.children.find((candidate) => candidate.id === childId);
 
+        // Coordination.send checks the model the child is on now, as for send_to_session.
         if (!child) return { error: "Not a direct child of this session" };
-        const { connected, goModels } = yield* this.modelAccess;
-        const unavailable = modelUnavailable(child.model, connected, goModels);
-
-        if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
         const target = yield* this.conversation(childId);
