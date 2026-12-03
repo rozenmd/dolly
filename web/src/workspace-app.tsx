@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
 import { Bars3Icon, ChevronRightIcon, LinkIcon } from "@heroicons/react/16/solid";
 import {
   ArchiveBoxIcon,
@@ -52,6 +53,7 @@ import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
 import { sessionList } from "./lib/session-list";
+import { lastPrompted } from "./lib/sidebar-order";
 import { automated, rootSession, sessionThreads, sidebarSessions } from "./lib/session-threads";
 import { SessionSummaryCard, SessionSummaryToggle } from "./components/session-summary";
 import { useSessionSummary } from "./lib/session-summary";
@@ -164,6 +166,7 @@ export function WorkspaceApp() {
         title: shownTitle(item) || "Untitled session",
         repository: item.repository,
         updatedAt: item.updatedAt,
+        promptedAt: item.promptedAt,
         archived: item.archived,
         pinnedAt: item.pinnedAt,
         // The open session streams live state; others rely on the polled list.
@@ -326,7 +329,7 @@ export function WorkspaceApp() {
 
           const recent = sessionList(sidebarSessions(sessionListRef.current), "", Date.now());
 
-          setSelected((current) => current || recent.active[0]?.id || "");
+          setSelected((current) => current || lastPrompted(recent.active)?.id || "");
           setSessionsReady(true);
         }
       }
@@ -370,7 +373,8 @@ export function WorkspaceApp() {
         setStreamError("");
         setLoading(false);
 
-        // Only human prompts reorder the sidebar; agent activity would make it jump around.
+        // Keeps the row's activity time current; the sidebar's order follows promptedAt instead,
+        // which schedules, CI wakes and workers' reports in this stream never move.
         const updatedAt = turnsFromSnapshot(value).reduce(
           (latest, turn) => Math.max(latest, turn.prompt?.at ?? 0),
           0,
@@ -585,7 +589,11 @@ export function WorkspaceApp() {
       (item) => !item.archived && !automated(item),
     );
 
-    select(sibling?.id || sessionList(sidebarSessions(left), "", Date.now()).active[0]?.id || "");
+    select(
+      sibling?.id ||
+        lastPrompted(sessionList(sidebarSessions(left), "", Date.now()).active)?.id ||
+        "",
+    );
   }
 
   /** Archives every session in a workspace, or restores them all. */
@@ -875,14 +883,31 @@ export function WorkspaceApp() {
     setError("");
 
     try {
-      await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
+      const sent = await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
         content,
         requestId,
         ...attachmentsBody(attachments),
       });
+
+      // The owner's prompt is the one thing that moves a session up the sidebar, at the time the
+      // server recorded; a retry the server already had reports the original time.
+      const promptedAt = Schema.decodeUnknownOption(
+        Schema.fromJsonString(Schema.Struct({ promptedAt: Schema.optional(Schema.Number) })),
+      )(sent).pipe(Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)));
+
       updateSessions((current) =>
         current.map((item) =>
-          item.id === selected ? { ...item, updatedAt: Date.now(), archived: false } : item,
+          item.id === selected
+            ? {
+                ...item,
+                updatedAt: Date.now(),
+                ...Option.match(promptedAt, {
+                  onNone: () => ({}),
+                  onSome: (at) => ({ promptedAt: at }),
+                }),
+                archived: false,
+              }
+            : item,
         ),
       );
 

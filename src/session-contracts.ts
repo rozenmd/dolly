@@ -23,7 +23,14 @@ export const SavedSession = Schema.Struct({
    * defines what it owns. Unlike the title, renaming the session doesn't change it.
    */
   area: Schema.optional(Schema.String),
+  /** The newest message in the transcript from anyone (owner, schedule, CI, another session). */
   updatedAt: Schema.Number,
+  /**
+   * When the owner last sent this session a message: the sidebar orders by it, so only the
+   * owner's prompts move a session. Absent if the owner never has (a spawned worker, say); a
+   * session from before it was recorded carries the time the sidebar ordered it by then.
+   */
+  promptedAt: Schema.optional(Schema.Number),
   archived: Schema.optional(Schema.Boolean),
   /**
    * When the owner pinned this session's workspace to the top of the sidebar; absent if not

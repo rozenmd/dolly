@@ -84,6 +84,35 @@ function lastPromptAt(entries: readonly EntryRecord[]): number {
   );
 }
 
+/**
+ * Set once every session from before `promptedAt` was recorded has had it filled in. Sessions
+ * created later never are: a root's first owner prompt sets it, and a worker the owner never
+ * prompts has none.
+ */
+export const PROMPTED_BACKFILL_KEY = "session-prompted-backfill";
+
+/**
+ * Freeze a session's owner prompt time at `fallback`, the time the sidebar ordered it by until
+ * now (its latest inbound message, or its creation), unless the owner prompted it meanwhile.
+ * The transcript can't tell the owner's older messages from a schedule's or a worker's, and
+ * freezing it keeps the sidebar's order as it was, then only the owner's prompts move it.
+ */
+async function backfillPromptedAt(
+  storage: DurableObjectStorage,
+  id: ConversationId,
+  fallback: number,
+) {
+  return storage.transaction(async (tx) => {
+    const key = sessionMetadataKey(id);
+    const current = await tx.get<SessionMetadata>(key);
+
+    if (current?.promptedAt !== undefined) return current.promptedAt;
+    await tx.put(key, { ...current, promptedAt: fallback } satisfies SessionMetadata);
+
+    return fallback;
+  });
+}
+
 const LIVE_STATUSES = ["running", "waiting", "sleeping"] as const;
 
 type TranscriptSummary = {
@@ -237,6 +266,8 @@ export async function listSessions(
     return live;
   }, BACKGROUND_CONTEXT);
 
+  const backfill = !(await storage.get(PROMPTED_BACKFILL_KEY));
+
   const reviews = reviewTitles(
     (await harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads,
   );
@@ -297,6 +328,15 @@ export async function listSessions(
 
           const parent = record.owner?.conversationId;
           const parentId = parent && (aliases.get(parent) ?? String(parent));
+          const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
+
+          // Workers are listed by creation until the owner prompts one, so only the sessions a
+          // workspace ordered by (roots, the chief's, and workers kept as tabs) keep their order.
+          const promptedAt =
+            metadata?.promptedAt ??
+            (backfill && (!parentId || parentId === chief || metadata?.kept) && updatedAt
+              ? await backfillPromptedAt(storage, record.id, updatedAt)
+              : undefined);
 
           return {
             id: aliases.get(record.id) ?? String(record.id),
@@ -314,7 +354,8 @@ export async function listSessions(
               "Untitled session",
             repository: workspace?.config?.repository ?? "",
             ref: workspace?.config?.ref,
-            updatedAt: Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0),
+            updatedAt,
+            ...(promptedAt !== undefined && { promptedAt }),
             archived: metadata?.archived ?? false,
             ...(metadata?.pinnedAt && { pinnedAt: metadata.pinnedAt }),
             ...(parentId && { parentId }),
@@ -345,6 +386,8 @@ export async function listSessions(
 
     cursor = page.next;
   } while (cursor);
+
+  if (backfill) await storage.put(PROMPTED_BACKFILL_KEY, Date.now());
 
   return withWorkspaces(sessions, chief).sort(
     (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
