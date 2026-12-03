@@ -92,6 +92,10 @@ export function WorkspaceApp() {
   >({});
 
   const renameAttempts = useRef(0);
+  // The latest settings edit of each session field (`<session>:<field>`), so a failed edit rolls
+  // back only the fields no newer edit has changed since.
+  const settingEdits = useRef(new Map<string, number>());
+  const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
@@ -759,6 +763,15 @@ export function WorkspaceApp() {
         current.map((item) => (item.id === id ? { ...item, ...value } : item)),
       );
 
+    const edit = ++settingEditCount.current;
+    const fields = Object.keys(settings);
+
+    for (const field of fields) settingEdits.current.set(`${id}:${field}`, edit);
+
+    // A field this request changed that no later edit has changed again.
+    const latest = (field: keyof SessionChange) =>
+      fields.includes(field) && settingEdits.current.get(`${id}:${field}`) === edit;
+
     const { workerModel, ...rest } = settings;
 
     // `null` clears the worker model, which a saved session leaves out.
@@ -768,11 +781,11 @@ export function WorkspaceApp() {
       await request(`/sessions/${encodeURIComponent(id)}/settings`, settings, undefined, "PUT");
     } catch (cause) {
       apply({
-        model: previous.model,
-        thinkingLevel: previous.thinkingLevel,
-        speed: previous.speed,
-        autoFallback: previous.autoFallback,
-        workerModel: previous.workerModel,
+        ...(latest("model") && { model: previous.model }),
+        ...(latest("thinkingLevel") && { thinkingLevel: previous.thinkingLevel }),
+        ...(latest("speed") && { speed: previous.speed }),
+        ...(latest("autoFallback") && { autoFallback: previous.autoFallback }),
+        ...(latest("workerModel") && { workerModel: previous.workerModel }),
       });
       setError(
         cause instanceof Error

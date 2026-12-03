@@ -5850,8 +5850,13 @@ export class Agent extends DurableObject<Env> {
 
         const agent = yield* attempt("parent.model", () => parent.value.agent(BACKGROUND_CONTEXT));
 
+        // The model the child will get, as Coordination.spawn resolves it: an explicit one, else
+        // the parent's usable worker model, else the parent's own.
         const provider = modelProvider(
-          parsed.model ?? agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+          parsed.model ??
+            (yield* Effect.promise(() => this.workerModel(parent.value.id))) ??
+            agent.model?.modelId ??
+            DEFAULT_OPENAI_MODEL,
         );
 
         if (Option.isNone(yield* this.credentials.get(provider)))

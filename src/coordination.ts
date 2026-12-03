@@ -577,7 +577,10 @@ export class Coordination {
         if (Object.hasOwn(state.children, key)) {
           const existing = state.children[key];
 
-          return existing.content === input.prompt && existing.model === model
+          // A retry that names no model gets the child it created, even if the default it
+          // resolved to (the worker model or the parent's model) has changed since.
+          return existing.content === input.prompt &&
+            (input.model === undefined || existing.model === model)
             ? {
                 ok: true,
                 taskId: String(existing.id),

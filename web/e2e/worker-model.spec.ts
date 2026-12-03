@@ -13,6 +13,9 @@ let settings: { id: string; body: unknown }[] = [];
 let created: unknown[] = [];
 let feeds: Feed[] = [];
 
+// While set, a worker model change to Claude waits for it, then fails as a disconnected one does.
+let holdClaude: Promise<void> | undefined;
+
 const sessions = () => [
   {
     id: "chief",
@@ -50,6 +53,7 @@ test.beforeEach(async ({ page }) => {
   settings = [];
   created = [];
   feeds = [];
+  holdClaude = undefined;
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.route("**/api/**", async (route) => {
@@ -61,6 +65,15 @@ test.beforeEach(async ({ page }) => {
       const body = request.postDataJSON();
       const { workerModel } = Schema.decodeUnknownSync(Settings)(body);
       settings.push({ id: settingsPath[1], body });
+
+      if (holdClaude && workerModel?.startsWith("claude-")) {
+        await holdClaude;
+
+        return route.fulfill({
+          status: 409,
+          json: { error: "Connect your Claude subscription first" },
+        });
+      }
 
       if (workerModel !== undefined) saved[settingsPath[1]] = workerModel ?? undefined;
 
@@ -177,4 +190,25 @@ test("starts a new orchestrator with a worker model", async ({ page }) => {
   await dialog.getByRole("button", { name: /Create/ }).click();
   await expect.poll(() => created.length).toBe(1);
   expect(created[0]).toMatchObject({ orchestrator: true, workerModel: "gpt-6-luna" });
+});
+
+test("a late failed change doesn't undo a newer worker model choice", async ({ page }) => {
+  let release = () => {};
+
+  holdClaude = new Promise((resolve) => (release = resolve));
+  await page.goto("/session/orch");
+
+  const workers = page.getByRole("button", { name: "Worker model", exact: true });
+  await workers.click();
+  await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
+  await workers.click();
+  await page.getByRole("option", { name: "GPT-6.1 Terra" }).click();
+  await expect.poll(() => settings.length).toBe(2);
+  await expect(workers).toHaveText(/Workers: GPT-6\.1 Terra/);
+
+  // The Claude change fails after the GPT one was saved: the newer choice stays.
+  release();
+  await expect(page.getByText("Connect your Claude subscription first")).toBeVisible();
+  await expect(workers).toHaveText(/Workers: GPT-6\.1 Terra/);
+  expect(saved.orch).toBe("gpt-6.1-terra");
 });

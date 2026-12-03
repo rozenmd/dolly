@@ -1255,3 +1255,40 @@ it("validates the worker model and falls back to the parent's model when its sub
     (await listed(orchestrator)).model,
   );
 }, 20000);
+
+it("checks the subscription of the model a child will actually get, and keeps retries idempotent", async () => {
+  mockFetch(async () => answer());
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: "claude-sonnet-5-5", workerModel: "gpt-6-sol" }),
+  });
+
+  expect(created.status).toBe(201);
+  const parent = (await created.json<{ id: string }>()).id;
+  roots.push(parent);
+
+  // Claude goes away; the children are on GPT, so spawning still works.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+
+  const body = { content: "Retried", requestId: crypto.randomUUID() };
+  const first = await post(`${parent}/children`, body);
+  expect(first.status).toBe(202);
+  const child = Schema.decodeUnknownSync(Created)(await first.json());
+  expect(child.model).toBe("gpt-6-sol");
+
+  // The setting changes before a lost response is retried: the retry still gets that child.
+  expect((await configure(parent, { workerModel: "gpt-6.2-astra" })).status).toBe(200);
+  const retried = await post(`${parent}/children`, body);
+  expect(retried.status).toBe(202);
+  expect(await retried.json()).toEqual(child);
+
+  // Naming a different model for the same request is still a conflict.
+  expect((await post(`${parent}/children`, { ...body, model: "gpt-5.5" })).status).toBe(409);
+}, 20000);
