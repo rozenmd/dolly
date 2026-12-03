@@ -6017,16 +6017,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * A transcript view whose tool results are redacted value by value, so a serialized JSON result
-   * stays JSON the web app can read (ask_owner's answer, a file tool's diff). Redacting the
-   * encoded string instead can eat the backslash of an escaped quote (a `DB_PASSWORD="…"` in an
-   * answer), leaving the browser with invalid JSON. The texts returned in `redacted` are already
-   * redacted: the serializer passes them through instead of redacting them again as text.
+   * A transcript view whose ask_owner results are redacted value by value. The browser parses that
+   * result for `ok` and `question`, and redacting its encoded JSON as text can eat the backslash
+   * of an escaped quote (a `DB_PASSWORD="…"` in a question), leaving invalid JSON. Only ask_owner:
+   * its keys are fixed, while another tool's result may key a credential by its own value, which
+   * the text-level redaction the other results keep must still mask. The texts returned in
+   * `redacted` are already redacted: the serializer passes them through instead of redacting them
+   * again as text.
    */
-  private redactToolResults<T extends ConversationView | Awaited<ReturnType<typeof historyPage>>>(
-    value: T,
-    secrets: readonly string[],
-  ): RedactedView<T> {
+  private redactAskOwnerResults<
+    T extends ConversationView | Awaited<ReturnType<typeof historyPage>>,
+  >(value: T, secrets: readonly string[]): RedactedView<T> {
     const redacted = new Set<string>();
 
     const entries = value.entries.map((entry) =>
@@ -6034,7 +6035,7 @@ export class Agent extends DurableObject<Env> {
         ? {
             ...entry,
             model: entry.model.map((message) =>
-              message.role === "toolResult"
+              message.role === "toolResult" && message.toolName === ASK_OWNER_TOOL_NAME
                 ? {
                     ...message,
                     content: message.content.map((block) => {
@@ -6065,7 +6066,7 @@ export class Agent extends DurableObject<Env> {
       Effect.map((secrets) => {
         const { value: view, redacted } =
           "entries" in value
-            ? this.redactToolResults(value, secrets)
+            ? this.redactAskOwnerResults(value, secrets)
             : { value, redacted: new Set<string>() };
 
         return JSON.stringify(view, (key, item) => {
@@ -6073,9 +6074,10 @@ export class Agent extends DurableObject<Env> {
 
           if (OAUTH_FIELD.test(key)) return "[redacted]";
 
-          // A tool result's text was already redacted value by value; redacting the encoded JSON
+          // An ask_owner result was already redacted value by value; redacting its encoded JSON
           // again as text would eat the quote after a masked token (`Bearer [redacted]` then an
-          // escaped newline). Every other string, such as a pasted JSON log, stays plain text.
+          // escaped newline). Every other string, such as another tool's result or a pasted JSON
+          // log, is redacted as plain text, which also masks a credential used as a JSON key.
           if (redacted.has(item)) return item;
 
           return redact(item, secrets);

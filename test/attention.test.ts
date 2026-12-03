@@ -1,6 +1,9 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -293,6 +296,48 @@ it("keeps a pasted JSON log out of JSON redaction", async () => {
 
   // The owner's message and the reply, both kept exactly as text.
   expect(texts.filter((text) => text === log)).toHaveLength(2);
+});
+
+it("masks a credential used as a JSON key in another tool's result", async () => {
+  const id = await root();
+
+  // mcp-codemode returns the object itself: a credential inventory keyed by its access-key ID.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
+    const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    const result: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: "call_mcp",
+      toolName: "mcp",
+      content: [{ type: "text", text: JSON.stringify({ AKIAIOSFODNN7EXAMPLE: { read: true } }) }],
+      isError: false,
+      timestamp: Date.now(),
+    };
+
+    await instance["harness"].commit(
+      (tx) => tx.appendEntry(conversation, { kind: "pi.tool-result", model: [result] }),
+      BACKGROUND_CONTEXT,
+    );
+  });
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+  expect(response.status).toBe(200);
+
+  const snapshot = Schema.decodeUnknownSync(Snapshot)(await response.json());
+
+  const texts = snapshot.entries
+    .flatMap((entry) => entry.model ?? [])
+    .filter((message) => message.role === "toolResult")
+    .flatMap((message) =>
+      Schema.is(Schema.String)(message.content)
+        ? [message.content]
+        : message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+    )
+    .join("\n");
+
+  // Redacted as text, as on main: a JSON key can carry the credential.
+  expect(texts).not.toContain("AKIAIOSFODNN7EXAMPLE");
+  expect(texts).toContain("[redacted AWS key]");
 });
 
 it("lights a failed run, not a stopped one, and clears it when the owner prompts", async () => {
