@@ -38,7 +38,7 @@ import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
 import { compactionSettings } from "./compaction";
-import { Coordination, coordinationTasks, indexSession } from "./coordination";
+import { Coordination, coordinationTasks, indexSession, type WorkerSettings } from "./coordination";
 import {
   CHIEF_KEY,
   CHIEF_NAME_KEY,
@@ -568,19 +568,23 @@ export class Agent extends DurableObject<Env> {
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     retiresSettledChildren: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
-    workerModel: (id) => this.workerModel(id),
+    workerSettings: (id) => this.workerSettings(id),
     modelUnavailable: (model) =>
       Effect.runPromise(
         this.modelAccess.pipe(
           Effect.map(({ connected, goModels }) => modelUnavailable(model, connected, goModels)),
         ),
       ),
-    spawned: async (id, createdAt) => {
+    spawned: async (id, createdAt, settings) => {
       const key = sessionMetadataKey(id);
       const metadata = await this.ctx.storage.get<SessionMetadata>(key);
 
-      if (metadata?.createdAt === undefined)
-        await this.ctx.storage.put(key, { ...metadata, createdAt } satisfies SessionMetadata);
+      // Called once, for the call that created the child: a retried spawn doesn't come here.
+      await this.ctx.storage.put(key, {
+        ...metadata,
+        createdAt: metadata?.createdAt ?? createdAt,
+        ...settings,
+      } satisfies SessionMetadata);
     },
     // Outside spawn_task: one cheap title call beside the child's first run, never delaying it.
     // autoTitle waits for it, so a child that finishes first doesn't make a second call.
@@ -4065,22 +4069,33 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The model spawn_task gives a session's new children when the call names none: the session's
-   * saved worker model while its subscription is connected. Otherwise undefined, so the child
-   * inherits the parent's model as it did before worker models, rather than failing the spawn
-   * (as an owner default whose subscription is gone gives way in effectiveDefaultModel).
+   * What a session's worker settings give its new children (Coordination.spawn). The model is the
+   * saved worker model while it is usable (its subscription connected, on OpenCode Go's list);
+   * otherwise it is left out, so the child inherits the parent's model as it did before worker
+   * models, rather than failing the spawn (as an owner default whose subscription is gone gives
+   * way in effectiveDefaultModel). Effort, speed and auto-fallback are passed as saved.
    */
-  private workerModel(conversationId: ConversationId) {
+  private workerSettings(conversationId: ConversationId): Promise<WorkerSettings> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        const saved = (yield* this.sessionMetadata(conversationId))?.workerModel;
-
-        if (!saved || !Schema.is(SessionModel)(saved)) return undefined;
-
+        const metadata = yield* this.sessionMetadata(conversationId);
+        const saved = metadata?.workerModel;
         const { connected, goModels } = yield* this.modelAccess;
 
-        return modelAvailable(saved, connected, goModels) ? saved : undefined;
-      }).pipe(Effect.catch(() => Effect.succeed(undefined))),
+        const usable =
+          saved !== undefined &&
+          Schema.is(SessionModel)(saved) &&
+          modelAvailable(saved, connected, goModels);
+
+        return {
+          ...(usable && { model: saved }),
+          ...(metadata?.workerThinkingLevel && { thinkingLevel: metadata.workerThinkingLevel }),
+          ...(metadata?.workerSpeed && { speed: metadata.workerSpeed }),
+          ...(metadata?.workerAutoFallback !== undefined && {
+            autoFallback: metadata.workerAutoFallback,
+          }),
+        } satisfies WorkerSettings;
+      }).pipe(Effect.catch(() => Effect.succeed({} satisfies WorkerSettings))),
     );
   }
 
@@ -4151,7 +4166,16 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const { model, thinkingLevel, speed, autoFallback, workerModel } = settings;
+        const {
+          model,
+          thinkingLevel,
+          speed,
+          autoFallback,
+          workerModel,
+          workerThinkingLevel,
+          workerSpeed,
+          workerAutoFallback,
+        } = settings;
 
         // A model the session or its new workers switch to must have its subscription connected
         // and, on OpenCode Go, be on the account's model list.
@@ -4180,6 +4204,39 @@ export class Agent extends DurableObject<Env> {
               )
             : undefined;
 
+        // The worker effort follows the worker model the same way: normalised for the model new
+        // children would get now (the worker model, else this session's), and again at each spawn.
+        const workerLevel =
+          workerModel !== undefined || workerThinkingLevel !== undefined || model !== undefined
+            ? yield* Effect.gen({ self: this }, function* () {
+                const saved = yield* this.sessionMetadata(conversation.value.id);
+
+                const level =
+                  workerThinkingLevel === undefined
+                    ? saved?.workerThinkingLevel
+                    : workerThinkingLevel;
+
+                if (!level) return workerThinkingLevel === null ? null : undefined;
+
+                const agent = yield* attempt("session.model", () =>
+                  conversation.value.agent(BACKGROUND_CONTEXT),
+                );
+
+                const target =
+                  (workerModel === undefined ? saved?.workerModel : workerModel) ??
+                  model ??
+                  agent.model?.modelId ??
+                  "";
+
+                const normalized = normalizeEffort(target, level);
+
+                // Report only a change: one the owner asked for, or a saved level the model moved.
+                return workerThinkingLevel !== undefined || normalized !== level
+                  ? normalized
+                  : undefined;
+              })
+            : undefined;
+
         // Applies from the next model request; a running turn keeps its current request.
         if (level !== undefined)
           yield* attempt("pi.session.configure", () =>
@@ -4198,15 +4255,23 @@ export class Agent extends DurableObject<Env> {
           model !== undefined ||
           speed !== undefined ||
           autoFallback !== undefined ||
-          workerModel !== undefined
+          workerModel !== undefined ||
+          workerLevel !== undefined ||
+          workerSpeed !== undefined ||
+          workerAutoFallback !== undefined
         )
           yield* this.patchSessionMetadata(conversation.value.id, {
             ...(speed !== undefined && { speed }),
             ...(autoFallback !== undefined && { autoFallback }),
             // Choosing a model by hand re-arms automatic fallback from it.
             ...(model !== undefined && { fellBackTo: undefined }),
-            // New spawns only: children already started keep the model they were given.
+            // New spawns only: children already started keep what they were given.
             ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
+            ...(workerLevel !== undefined && { workerThinkingLevel: workerLevel ?? undefined }),
+            ...(workerSpeed !== undefined && { workerSpeed: workerSpeed ?? undefined }),
+            ...(workerAutoFallback !== undefined && {
+              workerAutoFallback: workerAutoFallback ?? undefined,
+            }),
           });
 
         return {
@@ -4215,6 +4280,9 @@ export class Agent extends DurableObject<Env> {
           ...(speed !== undefined && { speed }),
           ...(autoFallback !== undefined && { autoFallback }),
           ...(workerModel !== undefined && { workerModel }),
+          ...(workerLevel !== undefined && { workerThinkingLevel: workerLevel }),
+          ...(workerSpeed !== undefined && { workerSpeed }),
+          ...(workerAutoFallback !== undefined && { workerAutoFallback }),
         };
       }),
     );
@@ -4272,6 +4340,21 @@ export class Agent extends DurableObject<Env> {
           if (unavailable) return { error: unavailable };
         }
 
+        // Its new workers' settings; the effort normalised for the model they would get now.
+        const worker = {
+          ...(input.workerModel && { workerModel: input.workerModel }),
+          ...(input.workerThinkingLevel && {
+            workerThinkingLevel: normalizeEffort(
+              input.workerModel ?? modelId,
+              input.workerThinkingLevel,
+            ),
+          }),
+          ...(input.workerSpeed && { workerSpeed: input.workerSpeed }),
+          ...(input.workerAutoFallback !== undefined && {
+            workerAutoFallback: input.workerAutoFallback,
+          }),
+        } satisfies SessionMetadata;
+
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
             {
@@ -4308,7 +4391,7 @@ export class Agent extends DurableObject<Env> {
             speed,
             autoFallback,
             ...(input.orchestrator && { orchestrator: true }),
-            ...(input.workerModel && { workerModel: input.workerModel }),
+            ...worker,
           } satisfies SessionMetadata),
         );
 
@@ -4340,7 +4423,7 @@ export class Agent extends DurableObject<Env> {
           thinkingLevel,
           speed,
           autoFallback,
-          ...(input.workerModel && { workerModel: input.workerModel }),
+          ...worker,
         };
       }),
     );
@@ -6152,7 +6235,7 @@ export class Agent extends DurableObject<Env> {
         // the parent's usable worker model, else the parent's own.
         const unavailable = modelUnavailable(
           parsed.model ??
-            (yield* Effect.promise(() => this.workerModel(parent.value.id))) ??
+            (yield* Effect.promise(() => this.workerSettings(parent.value.id))).model ??
             agent.model?.modelId ??
             DEFAULT_OPENAI_MODEL,
           connected,

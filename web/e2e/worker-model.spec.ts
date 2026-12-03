@@ -1,14 +1,26 @@
 import * as Schema from "effect/Schema";
-import { expect, test } from "./browser";
+import { expect, test, type Page } from "./browser";
 
 type Feed = { send(message: string): void };
 
-const Settings = Schema.Struct({ workerModel: Schema.optional(Schema.NullOr(Schema.String)) });
+const Settings = Schema.Struct({
+  workerModel: Schema.optional(Schema.NullOr(Schema.String)),
+  workerThinkingLevel: Schema.optional(Schema.NullOr(Schema.String)),
+  workerSpeed: Schema.optional(Schema.NullOr(Schema.String)),
+  workerAutoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
+});
+
+type Saved = {
+  workerModel?: string;
+  workerThinkingLevel?: string;
+  workerSpeed?: string;
+  workerAutoFallback?: boolean;
+};
 
 const now = Date.now();
 
-/** The server's saved worker models by session; a PUT changes them, as the Agent does. */
-let saved: Record<string, string | undefined> = {};
+/** The server's saved worker settings by session; a PUT changes them, as the Agent does. */
+let saved: Record<string, Saved> = {};
 let settings: { id: string; body: unknown }[] = [];
 let created: unknown[] = [];
 let feeds: Feed[] = [];
@@ -25,18 +37,19 @@ const sessions = () => [
     repository: "",
     updatedAt: now - 86_400_000,
     archived: false,
-    ...(saved.chief && { workerModel: saved.chief }),
+    ...saved.chief,
   },
   {
     id: "orch",
     title: "Own the public API",
     orchestrator: true,
     model: "gpt-6-sol",
+    thinkingLevel: "high",
     repository: "octocat/project",
     updatedAt: now - 60_000,
     createdAt: now - 86_400_000,
     archived: false,
-    ...(saved.orch && { workerModel: saved.orch }),
+    ...saved.orch,
   },
   {
     id: "plain",
@@ -62,11 +75,12 @@ test.beforeEach(async ({ page }) => {
     const settingsPath = /^\/api\/sessions\/([^/]+)\/settings$/.exec(path);
 
     if (settingsPath && request.method() === "PUT") {
+      const id = settingsPath[1];
       const body = request.postDataJSON();
-      const { workerModel } = Schema.decodeUnknownSync(Settings)(body);
-      settings.push({ id: settingsPath[1], body });
+      const change = Schema.decodeUnknownSync(Settings)(body);
+      settings.push({ id, body });
 
-      if (holdClaude && workerModel?.startsWith("claude-")) {
+      if (holdClaude && change.workerModel?.startsWith("claude-")) {
         await holdClaude;
 
         return route.fulfill({
@@ -75,7 +89,12 @@ test.beforeEach(async ({ page }) => {
         });
       }
 
-      if (workerModel !== undefined) saved[settingsPath[1]] = workerModel ?? undefined;
+      const next: Saved = { ...saved[id] };
+
+      for (const [field, value] of Object.entries(change))
+        Object.assign(next, { [field]: value ?? undefined });
+
+      saved[id] = next;
 
       return route.fulfill({ json: body });
     }
@@ -115,73 +134,127 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test("sets an orchestrator's worker model beside its own model, and it persists", async ({
+/** Open the Workers control `selector`, then one of its lists, and choose `option` there. */
+async function choose(page: Page, selector: string, list: RegExp, option: string | RegExp) {
+  await page.locator(selector).click();
+  await page.getByRole("menuitem", { name: list }).click();
+  await page.getByRole("option", { name: option }).click();
+}
+
+test("sets an orchestrator's worker model and effort beside its own model, and they persist", async ({
   page,
 }) => {
   await page.goto("/session/orch");
 
-  const workers = page.getByRole("button", { name: "Worker model", exact: true });
-  await expect(workers).toHaveText(/Workers: Inherit/);
+  const workers = page.locator("#worker-model");
+  // Unset: the orchestrator's own model, and the effort new sessions start with (not its High).
+  await expect(workers).toHaveText(/Workers:\s*Inherit\s*Medium/);
 
-  await workers.click();
-  // "Inherit" names the model new workers get now: the orchestrator's own.
-  await expect(page.getByRole("option", { name: "Inherit (GPT-6 Sol)" })).toBeVisible();
-  await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
-  await expect(workers).toHaveText(/Workers: Opus 5\.5/);
+  await choose(page, "#worker-model", /^Model/, "Claude Opus 5.5");
+  await expect(workers).toHaveText(/Workers:\s*Opus 5\.5\s*Medium/);
   expect(settings).toEqual([{ id: "orch", body: { workerModel: "claude-opus-5-5" } }]);
 
-  // The orchestrator's own model is untouched.
-  await expect(page.locator(".model-control .picker-trigger")).toHaveText(/GPT-6 Sol/);
+  await choose(page, "#worker-model", /^Effort/, "Extra high");
+  await expect(workers).toHaveText(/Workers:\s*Opus 5\.5\s*Extra high/);
+  expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "xhigh" } });
 
-  // Saved on the server: a fresh load shows it.
+  // The orchestrator's own model and effort are untouched.
+  await expect(page.getByRole("button", { name: /^Model: GPT-6 Sol, effort: High/ })).toBeVisible();
+
+  // Saved on the server: a fresh load shows them.
   await page.reload();
-  await expect(page.getByRole("button", { name: "Worker model", exact: true })).toHaveText(
-    /Workers: Opus 5\.5/,
-  );
+  await expect(page.locator("#worker-model")).toHaveText(/Workers:\s*Opus 5\.5\s*Extra high/);
 
-  // Inherit clears it.
-  await page.getByRole("button", { name: "Worker model", exact: true }).click();
-  await page.getByRole("option", { name: "Inherit (GPT-6 Sol)" }).click();
-  await expect(page.getByRole("button", { name: "Worker model", exact: true })).toHaveText(
-    /Workers: Inherit/,
-  );
-  expect(settings.at(-1)).toEqual({ id: "orch", body: { workerModel: null } });
+  // Reset to inherit clears every worker setting.
+  await page.locator("#worker-model").click();
+  await page.getByRole("menuitem", { name: /^Reset to inherit/ }).click();
+  await expect(page.locator("#worker-model")).toHaveText(/Workers:\s*Inherit\s*Medium/);
+  expect(settings.at(-1)).toEqual({
+    id: "orch",
+    body: {
+      workerModel: null,
+      workerThinkingLevel: null,
+      workerSpeed: null,
+      workerAutoFallback: null,
+    },
+  });
+});
+
+test("normalises the worker effort for a worker model that doesn't accept it", async ({ page }) => {
+  saved.orch = { workerThinkingLevel: "off" };
+  await page.goto("/session/orch");
+
+  const workers = page.locator("#worker-model");
+  await expect(workers).toHaveText(/Workers:\s*Inherit\s*None/);
+
+  // GPT-6.2 has no None: the effort moves to High with the model, as the session control does.
+  await choose(page, "#worker-model", /^Model/, "GPT-6.2 Astra");
+  await expect(workers).toHaveText(/Workers:\s*GPT-6\.2 Astra\s*High/);
+  expect(settings.at(-1)).toEqual({
+    id: "orch",
+    body: { workerModel: "gpt-6.2-astra", workerThinkingLevel: "high" },
+  });
+
+  // Its Effort list offers only what that model accepts.
+  await page.locator("#worker-model").click();
+  await page.getByRole("menuitem", { name: /^Effort/ }).click();
+  await expect(page.getByRole("option", { name: "None" })).toHaveCount(0);
+  await expect(page.getByRole("option", { name: "Max" })).toBeVisible();
+});
+
+test("sets the worker speed and auto-fallback", async ({ page }) => {
+  await page.goto("/session/orch");
+
+  await choose(page, "#worker-model", /^Speed/, /^Fast/);
+  expect(settings.at(-1)).toEqual({ id: "orch", body: { workerSpeed: "fast" } });
+  await expect(page.locator("#worker-model")).toHaveAttribute("data-speed", "fast");
+
+  await page.locator("#worker-model").click();
+  await page.getByRole("menuitemcheckbox", { name: /^Auto-fallback/ }).click();
+  await expect
+    .poll(() => settings.at(-1))
+    .toEqual({
+      id: "orch",
+      body: { workerAutoFallback: false },
+    });
 });
 
 test("shows another tab's change when the sessions feed announces it", async ({ page }) => {
   await page.goto("/session/orch");
 
-  const workers = page.getByRole("button", { name: "Worker model", exact: true });
-  await expect(workers).toHaveText(/Workers: Inherit/);
+  const workers = page.locator("#worker-model");
+  await expect(workers).toHaveText(/Workers:\s*Inherit/);
   await expect.poll(() => feeds.length > 0).toBe(true);
 
-  saved.orch = "gpt-6.2-astra";
+  saved.orch = { workerModel: "gpt-6.2-astra", workerThinkingLevel: "low" };
 
   for (const feed of feeds) feed.send(JSON.stringify({ type: "sessions" }));
-  await expect(workers).toHaveText(/Workers: GPT-6\.2 Astra/);
+  await expect(workers).toHaveText(/Workers:\s*GPT-6\.2 Astra\s*Low/);
 });
 
-test("offers the worker model on orchestrators and the chief of staff only", async ({ page }) => {
+test("offers the worker settings on orchestrators and the chief of staff only", async ({
+  page,
+}) => {
   await page.goto("/session/chief");
-  await expect(page.getByRole("button", { name: "Worker model", exact: true })).toBeVisible();
+  await expect(page.locator("#worker-model")).toBeVisible();
 
   await page.goto("/session/plain");
   await expect(page.locator(".model-control .picker-trigger")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Worker model", exact: true })).toHaveCount(0);
+  await expect(page.locator("#worker-model")).toHaveCount(0);
 });
 
-test("starts a new orchestrator with a worker model", async ({ page }) => {
+test("starts a new orchestrator with worker settings", async ({ page }) => {
   await page.goto("/session/plain");
   await page.getByRole("button", { name: "New orchestrator", exact: true }).click();
 
   const dialog = page.getByRole("dialog");
-  const workers = dialog.getByRole("button", { name: "Worker model", exact: true });
-  await expect(workers).toHaveText(/Workers: Inherit/);
-  await workers.click();
-  await page.getByRole("option", { name: "GPT-6 Luna" }).click();
-  await expect(workers).toHaveText(/Workers: GPT-6 Luna/);
+  const workers = dialog.locator("#new-session-worker-model");
+  await expect(workers).toHaveText(/Workers:\s*Inherit/);
+  await choose(page, "#new-session-worker-model", /^Model/, "GPT-6 Luna");
+  await choose(page, "#new-session-worker-model", /^Effort/, "Low");
+  await expect(workers).toHaveText(/Workers:\s*GPT-6 Luna\s*Low/);
 
-  // Not an orchestrator: no worker model to choose.
+  // Not an orchestrator: no worker settings to choose.
   await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
   await expect(workers).toHaveCount(0);
   await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
@@ -189,7 +262,12 @@ test("starts a new orchestrator with a worker model", async ({ page }) => {
   await dialog.getByRole("textbox", { name: "Task" }).fill("Own the billing service");
   await dialog.getByRole("button", { name: /Create/ }).click();
   await expect.poll(() => created.length).toBe(1);
-  expect(created[0]).toMatchObject({ orchestrator: true, workerModel: "gpt-6-luna" });
+  expect(created[0]).toMatchObject({
+    orchestrator: true,
+    workerModel: "gpt-6-luna",
+    workerThinkingLevel: "low",
+  });
+  expect(created[0]).not.toHaveProperty("workerSpeed");
 });
 
 test("a late failed change doesn't undo a newer worker model choice", async ({ page }) => {
@@ -198,17 +276,15 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
   holdClaude = new Promise((resolve) => (release = resolve));
   await page.goto("/session/orch");
 
-  const workers = page.getByRole("button", { name: "Worker model", exact: true });
-  await workers.click();
-  await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
-  await workers.click();
-  await page.getByRole("option", { name: "GPT-6.1 Terra" }).click();
+  const workers = page.locator("#worker-model");
+  await choose(page, "#worker-model", /^Model/, "Claude Opus 5.5");
+  await choose(page, "#worker-model", /^Model/, "GPT-6.1 Terra");
   await expect.poll(() => settings.length).toBe(2);
-  await expect(workers).toHaveText(/Workers: GPT-6\.1 Terra/);
+  await expect(workers).toHaveText(/Workers:\s*GPT-6\.1 Terra/);
 
   // The Claude change fails after the GPT one was saved: the newer choice stays.
   release();
   await expect(page.getByText("Connect your Claude subscription first")).toBeVisible();
-  await expect(workers).toHaveText(/Workers: GPT-6\.1 Terra/);
-  expect(saved.orch).toBe("gpt-6.1-terra");
+  await expect(workers).toHaveText(/Workers:\s*GPT-6\.1 Terra/);
+  expect(saved.orch?.workerModel).toBe("gpt-6.1-terra");
 });

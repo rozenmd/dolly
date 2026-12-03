@@ -133,8 +133,9 @@ export const DefaultModelSetting = Schema.Struct({
 
 /**
  * Per-session changes from the composer; each applies from the next model request.
- * `workerModel` is the model spawn_task gives new children when it names none; `null` clears it,
- * so children inherit this session's model again.
+ * The `worker*` fields are what spawn_task gives this session's new children: `workerModel` when the
+ * call names no model, and the worker effort, speed and auto-fallback for every child. `null` clears
+ * one, so children get what they did before it was set.
  */
 export const SessionSettings = Schema.Struct({
   model: Schema.optional(SessionModel),
@@ -142,11 +143,14 @@ export const SessionSettings = Schema.Struct({
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
   workerModel: Schema.optional(Schema.NullOr(SessionModel)),
+  workerThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
+  workerSpeed: Schema.optional(Schema.NullOr(Speed)),
+  workerAutoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
 }).check(
   Schema.makeFilter((settings) =>
     Object.values(settings).some((value) => value !== undefined)
       ? undefined
-      : "Expected model, thinkingLevel, speed, autoFallback or workerModel",
+      : "Expected model, thinkingLevel, speed, autoFallback or a worker setting",
   ),
 );
 
@@ -157,6 +161,10 @@ export const NewSession = Schema.Struct({
   autoFallback: Schema.optional(Schema.Boolean),
   /** The model spawn_task gives this session's new children; absent inherits its own. */
   workerModel: Schema.optional(SessionModel),
+  /** Effort, speed and auto-fallback for its new children; absent keeps what children get today. */
+  workerThinkingLevel: Schema.optional(ThinkingLevel),
+  workerSpeed: Schema.optional(Speed),
+  workerAutoFallback: Schema.optional(Schema.Boolean),
   workspace: Schema.optional(WorkspaceInput),
   /** Start the session in this existing workspace instead of a new one. */
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),

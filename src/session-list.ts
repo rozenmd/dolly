@@ -417,6 +417,13 @@ export async function listSessions(
             ...(metadata?.speed && { speed: metadata.speed }),
             ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
             ...(metadata?.workerModel && { workerModel: metadata.workerModel }),
+            ...(metadata?.workerThinkingLevel && {
+              workerThinkingLevel: metadata.workerThinkingLevel,
+            }),
+            ...(metadata?.workerSpeed && { workerSpeed: metadata.workerSpeed }),
+            ...(metadata?.workerAutoFallback !== undefined && {
+              workerAutoFallback: metadata.workerAutoFallback,
+            }),
             title:
               (metadata?.title && redact(metadata.title, secrets)) ||
               reviews.get(String(record.id)) ||

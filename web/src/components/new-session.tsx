@@ -12,7 +12,7 @@ import { Modal, Textarea } from "./ui";
 import { ArrowUturnLeftIcon } from "@heroicons/react/16/solid";
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
 import { RepositoryPicker } from "./repositories";
-import { WorkerModelPicker } from "./worker-model";
+import { WorkerModelControl, type WorkerSettings } from "./worker-model";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
 import { attachmentsBody, type Attachment } from "../lib/images";
 
@@ -48,7 +48,7 @@ export function NewSessionComposer({
   // An orchestrator owns an area and delegates it (src/orchestrator.ts); it starts its own workspace.
   const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
   // The model an orchestrator's new workers run on; "" inherits its own model.
-  const [workerModel, setWorkerModel] = useState("");
+  const [worker, setWorker] = useState<WorkerSettings>({});
 
   // Shown and sent as the model accepts it: an unsupported level becomes High.
   const effort = normalizeEffort(
@@ -109,7 +109,9 @@ export function NewSessionComposer({
         else if (orchestrator) {
           body.orchestrator = true;
 
-          if (workerModel) body.workerModel = workerModel;
+          // Only what the owner chose: unset fields leave its workers as before.
+          for (const [field, value] of Object.entries(worker))
+            if (value !== undefined) Object.assign(body, { [field]: value });
         }
 
         if (model) body.model = model;
@@ -251,12 +253,22 @@ export function NewSessionComposer({
             )}
           </div>
           {orchestrator && !workspace && (
-            <WorkerModelPicker
+            <WorkerModelControl
               id="new-session-worker-model"
-              value={workerModel}
+              settings={worker}
               inherited={model || defaults?.effective || ""}
+              defaultEffort={defaults?.thinkingLevel}
+              defaultAutoFallback={defaults?.autoFallback}
+              ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
               disabled={pending || Boolean(created)}
-              onChange={setWorkerModel}
+              onChange={(change) =>
+                setWorker((current) => ({
+                  ...current,
+                  ...Object.fromEntries(
+                    Object.entries(change).map(([field, value]) => [field, value ?? undefined]),
+                  ),
+                }))
+              }
             />
           )}
           <ModelControl

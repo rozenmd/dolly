@@ -236,6 +236,15 @@ export type SessionMetadata = {
    * then, or before `promptedAt`, are seen and no longer shown.
    */
   attentionSeenAt?: number;
+  /**
+   * The effort new children start with, normalised for each child's model when it spawns; absent,
+   * a child keeps the owner's default effort for new sessions, as before worker settings.
+   */
+  workerThinkingLevel?: Effort;
+  /** New children's speed; absent, standard. */
+  workerSpeed?: Speed;
+  /** New children's auto-fallback; absent, the owner's default. */
+  workerAutoFallback?: boolean;
 };
 
 /** Transcript entry recording an automatic model switch: `{ from, to, reason }`. */

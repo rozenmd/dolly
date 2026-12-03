@@ -180,6 +180,10 @@ type Row =
  * `model` may be "" when `defaultModel` names what the empty choice resolves to,
  * as in the new-session composer. Speed, auto-fallback and the default actions
  * appear only when their handlers are given.
+ *
+ * `name` reuses it for settings other than the session's own, such as the model its workers
+ * start on: the pill and menus are prefixed with it, and `inheritLabel` names the empty choice
+ * (shown on the pill too) where it means "as before" rather than the owner's default.
  */
 export function ModelControl({
   id,
@@ -199,6 +203,9 @@ export function ModelControl({
   onAutoFallback,
   onSetDefault,
   onReset,
+  name,
+  inheritLabel,
+  resetLabel = "Reset to default",
 }: {
   id?: string;
   model: string;
@@ -221,6 +228,11 @@ export function ModelControl({
   onAutoFallback?: (enabled: boolean) => void;
   onSetDefault?: () => void;
   onReset?: () => void;
+  /** Whose settings these are, such as "Workers": prefixes the pill and the menu's name. */
+  name?: string;
+  /** The empty model choice's name, shown on the pill when chosen; "Default" otherwise. */
+  inheritLabel?: string;
+  resetLabel?: string;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [active, setActive] = useState(0);
@@ -231,7 +243,11 @@ export function ModelControl({
   const open = view !== null;
   const offersDefault = defaultModel !== undefined;
   const resolved = model || defaultModel || "";
-  const modelLabel = resolved ? shortModelName(resolved) : "Default";
+  const defaultLabel = inheritLabel ?? "Default";
+
+  const modelLabel =
+    inheritLabel && !model ? inheritLabel : resolved ? shortModelName(resolved) : "Default";
+
   const effectiveSpeed = speedOn(speed, resolved, ultrafastAvailable);
   const all = useModels();
 
@@ -240,7 +256,7 @@ export function ModelControl({
         option.value === ""
           ? {
               ...option,
-              label: "Default",
+              label: defaultLabel,
               hint: defaultModel ? modelName(defaultModel) : undefined,
             }
           : option,
@@ -274,8 +290,8 @@ export function ModelControl({
       value: model
         ? modelName(model)
         : defaultModel
-          ? `Default · ${modelName(defaultModel)}`
-          : "Default",
+          ? `${defaultLabel} · ${modelName(defaultModel)}`
+          : defaultLabel,
     },
     { key: "effort", kind: "list", label: "Effort", value: effortName(effort) },
     ...(onSpeed
@@ -303,7 +319,7 @@ export function ModelControl({
         ]
       : []),
     ...(onReset
-      ? [{ key: "reset", kind: "action", label: "Reset to default", disabled: atDefault } as const]
+      ? [{ key: "reset", kind: "action", label: resetLabel, disabled: atDefault } as const]
       : []),
   ];
 
@@ -428,7 +444,11 @@ export function ModelControl({
         id={id}
         type="button"
         className="picker-trigger"
-        aria-label={`Model: ${modelName(resolved || "Default")}, effort: ${effortName(effort)}${
+        aria-label={`${name ? `${name} ` : ""}Model: ${
+          inheritLabel && !model
+            ? `${inheritLabel} (${modelName(resolved)})`
+            : modelName(resolved || "Default")
+        }, effort: ${effortName(effort)}${
           effectiveSpeed === "standard" ? "" : `, ${speedName(effectiveSpeed).toLowerCase()}`
         }`}
         aria-haspopup="menu"
@@ -452,6 +472,7 @@ export function ModelControl({
         {effectiveSpeed === "ultrafast" && (
           <RocketLaunchIcon className="model-control-fast" aria-hidden="true" />
         )}
+        {name && <span className="model-control-name">{name}:</span>}
         <span className="model-control-model">{modelLabel}</span>
         <span className="model-control-effort">{effortName(effort)}</span>
         <ChevronDownIcon className="picker-chevron" aria-hidden="true" />
@@ -463,7 +484,7 @@ export function ModelControl({
               ref={panel}
               id={menuId}
               role="menu"
-              aria-label="Model settings"
+              aria-label={name ? `${name} model settings` : "Model settings"}
               tabIndex={-1}
               aria-activedescendant={`${menuId}-${active}`}
               onKeyDown={onKeyDown}

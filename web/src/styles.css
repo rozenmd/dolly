@@ -2246,6 +2246,12 @@ code.summary-label {
   color: var(--muted);
   font-weight: 400;
 }
+/* Whose settings a reused control holds, such as "Workers", ahead of the model. */
+.model-control .model-control-name {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-weight: 400;
+}
 .picker-menu.model-control-menu {
   min-width: 280px;
 }

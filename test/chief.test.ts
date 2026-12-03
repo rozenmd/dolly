@@ -516,7 +516,7 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(await list()).toHaveLength(before);
 });
 
-it("gives the chief of staff's new workers its worker model, as for an orchestrator", async () => {
+it("gives the chief of staff's new workers its worker model and effort, as for an orchestrator", async () => {
   mockFetch(async () => answer());
   const [chief] = chiefOf(await list());
 
@@ -529,18 +529,23 @@ it("gives the chief of staff's new workers its worker model, as for an orchestra
 
     expect(response.status).toBe(202);
 
-    return (await response.json<{ model: string }>()).model;
+    const { id } = await response.json<{ id: string }>();
+
+    return (await list()).find((session) => session.id === id);
   };
 
-  expect(await spawn()).toBe(chief!.model);
+  expect((await spawn())?.model).toBe(chief!.model);
 
   const set = await SELF.fetch(`https://worker/api/sessions/${chief!.id}/settings`, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ workerModel: "gpt-5.5" }),
+    body: JSON.stringify({ workerModel: "gpt-5.5", workerThinkingLevel: "low" }),
   });
 
   expect(set.status).toBe(200);
-  expect(chiefOf(await list())[0]?.workerModel).toBe("gpt-5.5");
-  expect(await spawn()).toBe("gpt-5.5");
+  expect(chiefOf(await list())[0]).toMatchObject({
+    workerModel: "gpt-5.5",
+    workerThinkingLevel: "low",
+  });
+  expect(await spawn()).toMatchObject({ model: "gpt-5.5", thinkingLevel: "low" });
 });
