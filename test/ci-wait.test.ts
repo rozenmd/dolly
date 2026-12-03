@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
+import type { SavedSession } from "../src/session-contracts";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 
@@ -290,6 +291,57 @@ function fakeGitHub(url: URL, init?: RequestInit) {
     });
 
   github.reads += 1;
+
+  // The sidebar's pull request summary (GitHub.pullRequestSummary): counted as the REST read it replaced.
+  if (path === "/graphql" && String(init?.body).includes("isDraft")) {
+    github.pulls += 1;
+    const counts = new Map<string, number>();
+
+    for (const check of github.checks)
+      counts.set(rollupState(check), (counts.get(rollupState(check)) ?? 0) + 1);
+
+    return Response.json({
+      data: {
+        repository: {
+          pullRequest: {
+            state: github.pull.merged ? "MERGED" : github.pull.state.toUpperCase(),
+            isDraft: false,
+            title: "Fix",
+            additions: 1,
+            deletions: 1,
+            changedFiles: 1,
+            headRefOid: github.pull.sha,
+            mergeable: graphMergeable(),
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      contexts: {
+                        checkRunCountsByState: [...counts].map(([state, count]) => ({
+                          state,
+                          count,
+                        })),
+                        statusContextCountsByState: [],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+            reviewThreads: {
+              pageInfo: { hasNextPage: false },
+              nodes: github.threads.map((thread) => ({
+                isResolved: thread.resolved,
+                isOutdated: thread.outdated,
+                comments: { nodes: [{ author: actor(thread.login, thread.bot) }] },
+              })),
+            },
+          },
+        },
+      },
+    });
+  }
 
   if (path === "/graphql") {
     github.graphql += 1;
@@ -1373,6 +1425,108 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
   ).toBe(202);
   await new Promise((resolve) => setTimeout(resolve, 150));
   expect(github.reads).toBe(after);
+});
+
+it("marks a session whose own pull request is ready to merge, until the owner opens it", async () => {
+  github.checks = [pending("test")];
+
+  model = ({ lastIsTool, lastUser }) => {
+    if (lastIsTool) return answer("Opened");
+
+    if (lastUser.includes("[CI wait ")) return answer("Ready to merge");
+
+    return call("github", openPull);
+  };
+
+  const id = await root();
+  await prompt(id, "Open a PR");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
+
+  const listed = async () =>
+    (
+      await (await SELF.fetch("https://worker/api/sessions", { headers })).json<SavedSession[]>()
+    ).find((session) => session.id === id);
+
+  // Checks still running: not ready, and the session still waits on CI anyway.
+  await expect
+    .poll(async () => (await listed())?.pullRequest?.state, { timeout: 4000 })
+    .toBe("open");
+  expect((await listed())?.attention).toBeUndefined();
+
+  // The checks pass: the wait settles and wakes the session, which then waits on the owner.
+  github.checks = [done("test", "success")];
+  for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Ready to merge");
+
+  // A completed check suite re-reads the PR now rather than when the cached summary expires.
+  expect(
+    await webhook("check_suite", {
+      action: "completed",
+      check_suite: { head_sha: github.pull.sha, pull_requests: [{ number: 8 }] },
+    }),
+  ).toBe(202);
+  await expect
+    .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
+    .toBe("pr_ready");
+
+  // A trusted reviewer's open thread holds it back; an untrusted one or an outdated one doesn't.
+  github.threads = [
+    thread(701, { login: "stranger", bot: false }),
+    thread(702, { outdated: true }),
+    thread(703),
+  ];
+  await webhook("pull_request", {
+    action: "synchronize",
+    number: 8,
+    pull_request: { merged: false, head: { sha: github.pull.sha } },
+  });
+  await expect.poll(async () => (await listed())?.attention, { timeout: 6000 }).toBeUndefined();
+
+  github.threads = [
+    thread(701, { login: "stranger", bot: false }),
+    thread(702, { outdated: true }),
+  ];
+  await webhook("pull_request", {
+    action: "synchronize",
+    number: 8,
+    pull_request: { merged: false, head: { sha: github.pull.sha } },
+  });
+  await expect
+    .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
+    .toBe("pr_ready");
+
+  // The owner opening the session sees it.
+  const seen = await SELF.fetch(`https://worker/api/sessions/${id}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ seen: true }),
+  });
+
+  expect(seen.status).toBe(200);
+  expect((await listed())?.attention).toBeUndefined();
+}, 30_000);
+
+it("a pull request with no checks on its head is never ready", async () => {
+  github.checks = [];
+
+  model = ({ lastIsTool }) => (lastIsTool ? answer("Opened") : call("github", openPull));
+
+  const id = await root();
+  await prompt(id, "Open a PR");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
+  // Drop the CI wait, so only readiness decides.
+  await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
+
+  const listed = async () =>
+    (
+      await (await SELF.fetch("https://worker/api/sessions", { headers })).json<SavedSession[]>()
+    ).find((session) => session.id === id);
+
+  await expect
+    .poll(async () => (await listed())?.pullRequest?.state, { timeout: 4000 })
+    .toBe("open");
+  expect((await listed())?.status?.waitingOn).toBe("owner");
+  expect((await listed())?.attention).toBeUndefined();
 });
 
 it("a workflow_run webhook wakes a release wait at once, without an alarm", async () => {

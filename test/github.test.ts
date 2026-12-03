@@ -120,15 +120,24 @@ it("persists session PR creation without a transcript and retains it after failu
         ? Response.json({ message: "Unavailable" }, { status: 503 })
         : Response.json({ number: 8, html_url: "https://github.com/example/project/pull/8" });
 
-    if (path.endsWith("/pulls/8"))
+    if (path === "/graphql")
       return Response.json({
-        state: "open",
-        draft: false,
-        merged: false,
-        title: "Fix",
-        additions: 12,
-        deletions: 3,
-        changed_files: 2,
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              isDraft: false,
+              title: "Fix",
+              additions: 12,
+              deletions: 3,
+              changedFiles: 2,
+              headRefOid: "a".repeat(40),
+              mergeable: "UNKNOWN",
+              commits: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        },
       });
 
     if (path === "/repos/example/project")

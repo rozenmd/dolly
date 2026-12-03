@@ -149,6 +149,11 @@ code {
 .status-dot.idle {
   background: var(--green);
 }
+/* Needs the owner (sidebar RowStatus): a question, a pull request ready to merge, a failed run. */
+.status-dot.attention {
+  background: var(--blue);
+  box-shadow: 0 0 0 2px rgb(59 130 246 / 30%);
+}
 .brand-mark {
   position: relative;
   display: inline-grid;

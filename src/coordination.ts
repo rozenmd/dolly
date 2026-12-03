@@ -1,3 +1,4 @@
+import { ASK_OWNER_TOOL_NAME } from "./attention";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
@@ -658,6 +659,11 @@ export class Coordination {
         // can report back as their briefing says; it only delivers messages, never writes.
         if (parentWorkspace?.config?.readOnly)
           (await tx.doc(AgentDoc, child.id)).tools = [...READ_ONLY_TOOLS, "send_to_session"];
+
+        // Only top-level sessions flag the owner (attention.ts): a worker's decisions go to its
+        // parent. The chief's delegations start workspaces of their own, so they keep it.
+        if (!retires)
+          (await tx.doc(AgentDoc, child.id)).modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
 
         await tx.createTask(
           Delivery,

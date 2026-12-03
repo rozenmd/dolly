@@ -177,6 +177,7 @@ export function WorkspaceApp() {
         // The open session streams live state; others rely on the polled list.
         running: item.id === selected && snapshot ? running : Boolean(item.running),
         pullRequest: item.pullRequest,
+        attention: item.attention,
         activity: item.activity,
         automationRun: item.automationRun?.name,
         parentId: item.parentId,
@@ -406,6 +407,26 @@ export function WorkspaceApp() {
       },
     );
   }, [selected, connected, session?.id]);
+
+  // Opening a session sees what needed the owner there (the server's attention.ts), for every tab
+  // and device: the dot goes at once, and the server keeps it gone. Its workers keep their own.
+  const attentionAt = session?.attention?.at;
+
+  useEffect(() => {
+    if (!connected || feed || !selected || attentionAt === undefined) return;
+
+    updateSessions((current) =>
+      current.map((item) => {
+        if (item.id !== selected || !item.attention) return item;
+        const { attention: _seen, ...rest } = item;
+
+        return rest;
+      }),
+    );
+    request(`/sessions/${encodeURIComponent(selected)}`, { seen: true }, undefined, "PUT").catch(
+      () => undefined,
+    );
+  }, [selected, connected, feed, attentionAt]);
 
   function save(next: readonly SavedSession[]) {
     updateSessions(() => next);

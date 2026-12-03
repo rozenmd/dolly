@@ -226,20 +226,35 @@ const PullRequestEvent = Schema.Struct({
 });
 
 /**
- * The pull request any `pull_request` event (merged, closed, reopened, drafted, edited...) is
- * about. Call it only on a body whose signature has been verified.
+ * The pull requests a verified event may have changed for the sidebar: the one any
+ * `pull_request` event (merged, closed, reopened, drafted, edited...) is about, and those a
+ * completed check suite ran for, whose checks decide whether they are ready to merge
+ * (attention.ts). Call it only on a body whose signature has been verified.
  */
-export function pullRequestChange(
+export function pullRequestChanges(
   event: string,
   text: string,
-): { repository: string; number: number } | undefined {
-  if (event !== "pull_request") return undefined;
+): { repository: string; number: number }[] {
+  if (event === "check_suite") {
+    const value = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Schema.fromJsonString(CiEvents.check_suite))(text),
+    );
+
+    if (!value) return [];
+    const repository = value.repository.full_name.toLowerCase();
+
+    return (value.check_suite.pull_requests ?? []).map(({ number }) => ({ repository, number }));
+  }
+
+  if (event !== "pull_request") return [];
 
   const value = Option.getOrUndefined(
     Schema.decodeUnknownOption(Schema.fromJsonString(PullRequestEvent))(text),
   );
 
-  return value && { repository: value.repository.full_name.toLowerCase(), number: value.number };
+  return value
+    ? [{ repository: value.repository.full_name.toLowerCase(), number: value.number }]
+    : [];
 }
 
 export const GitHubEvent = Schema.Struct({

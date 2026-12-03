@@ -559,6 +559,8 @@ export type ApiBody = {
   archived?: boolean;
   kept?: boolean;
   pinned?: boolean;
+  /** The owner opened the session: what needed their attention there is seen. */
+  seen?: true;
   /** A session's new title, as the owner typed it; the server trims and checks it. */
   title?: string;
   content?: string;
