@@ -268,6 +268,38 @@ it("lists and reads other web sessions, redacting credentials", async () => {
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining("no-such-session") });
 });
 
+it("flags orchestrators in list_sessions, so the chief can route work to them", async () => {
+  model([() => call({ action: "list_sessions" }), () => answer("Done")]);
+
+  const started = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true }),
+  });
+
+  expect(started.status).toBe(201);
+  const lead = (await started.json<{ id: string }>()).id;
+  const work = await session();
+  await run(work, "Who owns the API?");
+  const [listed] = await dollyResults(work);
+
+  expect(listed).toMatchObject({
+    ok: true,
+    sessions: expect.arrayContaining([expect.objectContaining({ id: lead, orchestrator: true })]),
+  });
+
+  // Other sessions carry no flag.
+  const { sessions } = Schema.decodeUnknownSync(
+    Schema.Struct({
+      sessions: Schema.Array(
+        Schema.Struct({ id: Schema.String, orchestrator: Schema.optional(Schema.Boolean) }),
+      ),
+    }),
+  )(listed);
+
+  expect(sessions.find((entry) => entry.id === work)).not.toHaveProperty("orchestrator");
+});
+
 it("lists the owner's work by default and titles reviews by pull request", async () => {
   model([
     () => answer("Shipped"),
