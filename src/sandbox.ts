@@ -2306,11 +2306,10 @@ export class Sandbox extends DurableObject<Env> {
         signal: AbortSignal.timeout(5000),
       });
 
-      return redact(
-        await Effect.runPromise(
-          readBounded(response.body, { limit: 32_768 }).pipe(Effect.timeout("5 seconds")),
-        ),
-      );
+      const tail = new OutputTail(32_768);
+      await Effect.runPromise(drainStream(response.body, tail).pipe(Effect.timeout("5 seconds")));
+
+      return redact(tail.text());
     } catch {
       // No log exists before the first preview.
       return "";
