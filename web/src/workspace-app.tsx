@@ -1030,6 +1030,7 @@ export function WorkspaceApp() {
         onSelect={openWorkspace}
         onOpen={select}
         onArchive={(id) => void toggleArchiveWorkspace(id)}
+        onArchiveSession={(id) => void toggleArchive(id)}
         onPin={(id) => void togglePinWorkspace(id)}
         onRename={renameWorkspace}
         onNew={() => newSession()}

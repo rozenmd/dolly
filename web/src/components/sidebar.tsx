@@ -40,6 +40,10 @@ export type WorkspaceRow = {
   createdAt?: number;
   /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
+  /** Those archived on their own, listed among archived workspaces instead. */
+  archivedChildren?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
+  /** An archived spawned session listed in Archived: it opens on its own, not as a workspace. */
+  worker?: boolean;
 };
 
 const PULL_LABELS = {
@@ -112,20 +116,25 @@ export function PinIcon({ off = false, ...props }: SVGProps<SVGSVGElement> & { o
 const childShown = (row: WorkspaceRow, session: string) =>
   !row.archived && Boolean(row.children?.some((child) => child.id === session));
 
-/** A spawned session under its workspace's row: indented by depth, opened on its own. */
+/**
+ * A spawned session under its workspace's row: indented by depth, opened on its own, and
+ * archived on its own (it then waits in Archived). It keeps its place, so it has no pin.
+ */
 function ChildRow({
   child,
   active,
   now,
   onOpen,
+  onArchive,
 }: {
   child: WorkspaceChild<SavedSession["pullRequest"]>;
   active: boolean;
   now: number;
   onOpen: (id: string) => void;
+  onArchive: (id: string) => void;
 }) {
   return (
-    <li style={{ paddingLeft: `${child.depth * 12}px` }}>
+    <li className="workspace-item" style={{ paddingLeft: `${child.depth * 12}px` }}>
       <button
         type="button"
         className={`workspace-child ${active ? "active" : ""}`}
@@ -140,6 +149,15 @@ function ChildRow({
         <span className="workspace-title">{child.title}</span>
         <span className="workspace-time">{ago(child.updatedAt, now)}</span>
       </button>
+      <div className="workspace-actions">
+        <IconButton
+          label={`Archive session: ${child.title}`}
+          className="workspace-archive"
+          onClick={() => onArchive(child.id)}
+        >
+          <ArchiveBoxIcon />
+        </IconButton>
+      </div>
     </li>
   );
 }
@@ -152,6 +170,7 @@ function SidebarRow({
   onSelect,
   onOpen,
   onArchive,
+  onArchiveSession,
   onPin,
   onRename,
 }: {
@@ -163,6 +182,7 @@ function SidebarRow({
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
+  onArchiveSession: (id: string) => void;
   onPin: (id: string) => void;
   onRename: SidebarRename;
 }) {
@@ -192,7 +212,7 @@ function SidebarRow({
             type="button"
             className={`workspace-row ${active ? "active" : ""}`}
             aria-current={active ? "page" : undefined}
-            onClick={() => onSelect(row.id)}
+            onClick={() => (row.worker ? onOpen : onSelect)(row.id)}
           >
             <RowStatus row={row} />
             <RepoBadge repository={row.repository} />
@@ -267,6 +287,7 @@ function SidebarRow({
               active={session === child.id}
               now={now}
               onOpen={onOpen}
+              onArchive={onArchiveSession}
             />,
           ])}
         </ul>
@@ -323,6 +344,7 @@ export function Sidebar({
   onSelect,
   onOpen,
   onArchive,
+  onArchiveSession,
   onPin,
   onRename,
   onNew,
@@ -341,6 +363,8 @@ export function Sidebar({
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
+  /** Archive one spawned session listed under its workspace's row. */
+  onArchiveSession: (id: string) => void;
   onPin: (id: string) => void;
   onRename: SidebarRename;
   onNew: () => void;
@@ -362,6 +386,20 @@ export function Sidebar({
   const workspaces = rows.filter((row) => row !== chief && !leads.includes(row));
   const lists = sessionList(workspaces, selected, now);
 
+  // Workers archived on their own wait in Archived beside the workspaces, opened on their own.
+  const archivedWorkers = rows.flatMap((row) =>
+    (row.archivedChildren ?? []).map((child): WorkspaceRow => ({
+      ...child,
+      repository: row.repository,
+      archived: true,
+      worker: true,
+    })),
+  );
+
+  const archivedList = [...lists.archived, ...archivedWorkers].sort(
+    (a, b) => b.updatedAt - a.updatedAt,
+  );
+
   // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
   const split = (fromChief: boolean) =>
     sessionList(
@@ -376,7 +414,7 @@ export function Sidebar({
 
   const unfold = (list: typeof owned) => (showOlder || searched ? list.unpinned : list.recent);
 
-  const visible = archived ? lists.archived : unfold(owned);
+  const visible = archived ? archivedList : unfold(owned);
 
   const matches = (row: WorkspaceRow) =>
     `${row.title} ${row.repository}`.toLowerCase().includes(query.trim().toLowerCase());
@@ -404,12 +442,16 @@ export function Sidebar({
     <SidebarRow
       key={row.id}
       row={row}
-      active={selected === row.id && !feed && !childShown(row, session)}
+      active={
+        !feed &&
+        (row.worker ? session === row.id : selected === row.id && !childShown(row, session))
+      }
       session={feed ? "" : session}
       now={now}
       onSelect={onSelect}
       onOpen={onOpen}
       onArchive={onArchive}
+      onArchiveSession={onArchiveSession}
       onPin={onPin}
       onRename={onRename}
     />
@@ -561,7 +603,7 @@ export function Sidebar({
             )}
           </>
         )}
-        {workspaces.length > 0 &&
+        {(workspaces.length > 0 || archivedList.length > 0) &&
           (archived || filtered.length > 0 || pinned.length + fromChief.length === 0) && (
             <p className="sidebar-group">
               {archived ? "Archived" : "Recent"} <span>{filtered.length}</span>
@@ -573,7 +615,7 @@ export function Sidebar({
             filtered.length + pinned.length + fromChief.length + orchestrators.length === 0 && (
               <p className="sidebar-empty">No matching workspaces.</p>
             )}
-          {connected && workspaces.length === 0 && (
+          {connected && workspaces.length === 0 && filtered.length === 0 && (
             <p className="sidebar-empty">No workspaces yet.</p>
           )}
           {archived && !query && filtered.length === 0 && (
@@ -591,7 +633,7 @@ export function Sidebar({
           aria-pressed={archived}
           onClick={() => setArchived(!archived)}
         >
-          {archived ? "Back to recent" : `Archived workspaces (${lists.archived.length})`}
+          {archived ? "Back to recent" : `Archived workspaces (${archivedList.length})`}
         </button>
       </aside>
     </>

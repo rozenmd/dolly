@@ -3,6 +3,7 @@ import { expect, test } from "./browser";
 import type { SavedSession } from "../src/lib/api";
 
 const Rename = Schema.Struct({ name: Schema.String });
+const Update = Schema.Struct({ archived: Schema.optional(Schema.Boolean) });
 
 const now = Date.now();
 
@@ -81,7 +82,14 @@ test.beforeEach(async ({ page }) => {
     }
 
     if (path.startsWith("/api/sessions/") && request.method() === "PUT") {
-      updates.push({ id: path.split("/").at(-1) ?? "", body: request.postDataJSON() });
+      const id = path.split("/").at(-1) ?? "";
+      const body = request.postDataJSON();
+      const { archived } = Schema.decodeUnknownSync(Update)(body);
+      updates.push({ id, body });
+
+      // Archiving sticks, so a refreshed session list agrees.
+      if (archived !== undefined)
+        extra = extra.map((item) => (item.id === id ? { ...item, archived } : item));
 
       return route.fulfill({ json: request.postDataJSON() });
     }
@@ -338,4 +346,90 @@ test("lists orchestrators in their own section below the chief of staff, and sta
   await dialog.getByRole("button", { name: /Create/ }).click();
   await expect.poll(() => created.length).toBe(1);
   expect(created[0]).toMatchObject({ orchestrator: true });
+});
+
+test("archives a worker under an orchestrator, leaving the orchestrator and its other workers", async ({
+  page,
+}) => {
+  extra = [
+    {
+      id: "api",
+      title: "Own the public API",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 60_000,
+      createdAt: now - 86_400_000,
+      archived: false,
+    },
+    {
+      id: "rate",
+      parentId: "api",
+      title: "Add rate limit headers",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 30_000,
+      createdAt: now - 50_000,
+      archived: false,
+      running: true,
+    },
+    {
+      id: "cursors",
+      parentId: "api",
+      title: "Document the pagination cursors",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 40_000,
+      createdAt: now - 45_000,
+      archived: false,
+    },
+  ];
+  await page.goto("/");
+
+  const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+  const workers = orchestrators.getByRole("list", { name: "Spawned in Own the public API" });
+  const worker = workers.locator(".workspace-item").filter({ hasText: "Document the pagination" });
+
+  const archive = worker.getByRole("button", {
+    name: "Archive session: Document the pagination cursors",
+    exact: true,
+  });
+
+  await expect(workers.locator(".workspace-child")).toHaveCount(2);
+  // Workers keep their place: archive only, no pin.
+  await expect(workers.getByRole("button", { name: /^Pin/ })).toHaveCount(0);
+
+  // Hidden until the row is hovered, as on workspace rows.
+  await expect(archive).toHaveCSS("opacity", "0");
+  await worker.hover();
+  await expect(archive).toHaveCSS("opacity", "1");
+
+  // And reached from the keyboard: Tab from the worker moves to its Archive.
+  await page.mouse.move(1000, 700);
+  await worker.locator(".workspace-child").focus();
+  await expect(archive).toHaveCSS("opacity", "1");
+  await page.keyboard.press("Tab");
+  await expect(archive).toBeFocused();
+  await page.keyboard.press("Enter");
+
+  await expect.poll(() => updates).toEqual([{ id: "cursors", body: { archived: true } }]);
+  await expect(workers.locator(".workspace-child")).toHaveCount(1);
+  await expect(workers).not.toContainText("Document the pagination cursors");
+  // The orchestrator and its other worker stay where they were.
+  await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
+  await expect(workers).toContainText("Add rate limit headers");
+
+  await page.getByRole("button", { name: "Archived workspaces (1)", exact: true }).click();
+  const archived = page.getByRole("navigation", { name: "Workspaces", exact: true });
+  await expect(archived.locator(".workspace-row")).toHaveCount(1);
+  await expect(archived).toContainText("Document the pagination cursors");
+
+  // Opened from Archived, it is the worker's own session, in the orchestrator's workspace.
+  await archived.getByRole("button", { name: /Document the pagination cursors/ }).click();
+  await expect(page).toHaveURL(/\/session\/cursors$/);
+
+  await page.getByRole("button", { name: "Back to recent", exact: true }).click();
+  await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
+  await expect(workers.locator(".workspace-child")).toHaveCount(1);
+  await expect(workers).toContainText("Add rate limit headers");
 });
