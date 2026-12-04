@@ -278,6 +278,10 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("never ask the owner to merge one that is already merged");
   expect(bodies[0]).toContain("leave out a pull request you didn't re-read this turn");
   expect(bodies[0]).toContain("their report may be hours old");
+  // Readiness needs this turn's checks and threads too, not only the pull request's state.
+  expect(bodies[0]).toContain(
+    "before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn",
+  );
   expect(bodies[0]).toContain("A read_pull_request is coordination, not investigation.");
   // A web-app session: the dolly tool lists sessions for it, marking the chief.
   expect(bodies[1]).toContain(String.raw`\"chief\":true`);

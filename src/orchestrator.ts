@@ -17,7 +17,7 @@ export const coordinateNote = (coordination: string) =>
  * `extra` adds a role's own sentences.
  */
 export const freshPullNote = (extra = "") =>
-  `- Re-read a pull request before pointing the owner at it. Whenever a message says a pull request is ready to merge, waiting on them, still open, blocked or needs a decision, read it with github read_pull_request in that same turn: a status from an earlier turn, a report, a summary or a compaction is not current, and the owner may have merged, closed or pushed to it since. Say what it is now (merged, closed, open and ready, or open and not ready), and never ask the owner to merge one that is already merged. This covers recaps and "still waiting on you" lists too: leave out a pull request you didn't re-read this turn, or say when you last checked it.${extra}`;
+  `- Re-read a pull request before pointing the owner at it. Whenever a message says a pull request is ready to merge, waiting on them, still open, blocked or needs a decision, read it with github read_pull_request in that same turn, and before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn: a status from an earlier turn, a report, a summary or a compaction is not current, and the owner may have merged, closed or pushed to it since. Say what it is now (merged, closed, open and ready, or open and not ready), claiming only what this turn's reads verified, and never ask the owner to merge one that is already merged. This covers recaps and "still waiting on you" lists too: leave out a pull request you didn't re-read this turn, or say when you last checked it.${extra}`;
 
 /**
  * An orchestrator is a session the owner starts to own one area of work (a service, a part of
