@@ -1456,7 +1456,7 @@ export function WorkspaceApp() {
           />
         )}
       </div>
-      <SessionImagePreview />
+      {!feed && session && <SessionImagePreview />}
     </>
   );
 }

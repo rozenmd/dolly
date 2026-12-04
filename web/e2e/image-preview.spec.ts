@@ -45,7 +45,7 @@ const snapshot = {
   docs: {},
 };
 
-async function openSession(page: Page) {
+async function mockSession(page: Page) {
   const sent: unknown[] = [];
 
   await page.routeWebSocket("**/api/sessions/preview/events", (socket) => {
@@ -89,6 +89,13 @@ async function openSession(page: Page) {
 
     return route.fulfill({ json: {} });
   });
+
+  return sent;
+}
+
+async function openSession(page: Page) {
+  const sent = await mockSession(page);
+
   await page.goto("/session/preview", { waitUntil: "networkidle" });
   await expect(page.locator("form.composer")).toBeVisible();
 
@@ -133,7 +140,7 @@ test("opens a draft image above the live composer, keeps typing, and closes with
   );
   await expect(dialog.getByRole("link", { name: "Open in new tab" })).toHaveAttribute(
     "href",
-    /^data:image\/png;base64,/,
+    /^blob:/,
   );
 
   // It never grows past its natural size and stays above the composer.
@@ -264,6 +271,26 @@ test("previews a draft image in the new-session dialog and Escape closes only th
   await expect(preview).toHaveCount(0);
   await expect(dialog).toBeVisible();
   await expect(dialog.getByLabel("Task", { exact: true })).toHaveValue("Keep the dialog open");
+});
+
+test("closes the preview when browser Back returns to the feed", async ({ page }) => {
+  await mockSession(page);
+  await page.goto("/feed", { waitUntil: "networkidle" });
+
+  const row = page.locator(".feed-list button").first();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(page.locator("form.composer")).toBeVisible();
+
+  await page.getByRole("button", { name: "Preview mock.png" }).click();
+  const dialog = page.getByRole("dialog", { name: "Preview: mock.png" });
+  await expect(dialog).toBeVisible();
+
+  await page.evaluate(() => history.back());
+  await expect(page).toHaveURL(/\/feed$/);
+  await expect(row).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.locator(".sidebar").evaluate((element) => element.inert)).toBe(false);
 });
 
 test("fits the preview above a grown composer on a phone", async ({ page }) => {

@@ -60,6 +60,7 @@ export function ImagePreview({
   const [canCopy, setCanCopy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
+  const [tabHref, setTabHref] = useState<string | null>(null);
 
   const inset = phone ? 12 : 24;
   const toolbarHeight = inset * 2 + 40;
@@ -67,6 +68,55 @@ export function ImagePreview({
   useEffect(() => {
     setCanCopy(Boolean(navigator.clipboard?.write) && "ClipboardItem" in globalThis);
   }, []);
+
+  // Chrome refuses a page-initiated top-level navigation to a data: URL. Draft images are data
+  // URLs, so open them through a blob URL; sent images already have an authenticated route.
+  useEffect(() => {
+    if (!image) {
+      setTabHref(null);
+
+      return;
+    }
+
+    if (!image.src.startsWith("data:")) {
+      setTabHref(image.src);
+
+      return;
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+
+    setTabHref(null);
+    fetch(image.src)
+      .then((response) => {
+        if (!response.ok) throw new Error("Could not read the image.");
+
+        return response.blob();
+      })
+      .then((blob) => {
+        const next = URL.createObjectURL(blob);
+
+        if (cancelled) {
+          URL.revokeObjectURL(next);
+
+          return;
+        }
+
+        objectUrl = next;
+        setTabHref(next);
+      })
+      .catch(() => {
+        if (!cancelled) setTabHref(null);
+      });
+
+    return () => {
+      cancelled = true;
+
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      setTabHref(null);
+    };
+  }, [image?.src]);
 
   // A new image starts loading; switching images refocuses Close.
   useEffect(() => {
@@ -194,10 +244,15 @@ export function ImagePreview({
     if (!image) return;
 
     try {
-      const response = await fetch(image.src);
+      // Safari requires write() to start during the click gesture, so hand ClipboardItem a
+      // promise for the bytes instead of awaiting them first.
+      const png = fetch(image.src)
+        .then((response) => {
+          if (!response.ok) throw new Error("Could not read the image.");
 
-      if (!response.ok) throw new Error("Could not read the image.");
-      const png = await asPng(await response.blob());
+          return response.blob();
+        })
+        .then(asPng);
 
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
       setCopied(true);
@@ -214,6 +269,8 @@ export function ImagePreview({
   const stageTop = viewport.top + toolbarHeight;
   const stageHeight = Math.max(0, composerTop - stageTop - inset);
   const layout = withinDialog ? "image-preview in-dialog" : "image-preview";
+  const downloadHref = tabHref ?? image.src;
+  const openHref = image.src.startsWith("data:") ? tabHref : downloadHref;
 
   return (
     <div
@@ -299,21 +356,33 @@ export function ImagePreview({
           className="icon-button"
           aria-label="Download"
           title="Download"
-          href={image.src}
+          href={downloadHref}
           download={image.name}
         >
           <ArrowDownTrayIcon />
         </a>
-        <a
-          className="icon-button"
-          aria-label="Open in new tab"
-          title="Open in new tab"
-          href={image.src}
-          target="_blank"
-          rel="noreferrer"
-        >
-          <ArrowTopRightOnSquareIcon />
-        </a>
+        {openHref ? (
+          <a
+            className="icon-button"
+            aria-label="Open in new tab"
+            title="Open in new tab"
+            href={openHref}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ArrowTopRightOnSquareIcon />
+          </a>
+        ) : (
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Open in new tab"
+            title="Open in new tab"
+            disabled
+          >
+            <ArrowTopRightOnSquareIcon />
+          </button>
+        )}
         <button
           ref={closeButton}
           type="button"
