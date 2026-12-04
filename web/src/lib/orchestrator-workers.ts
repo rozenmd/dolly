@@ -70,6 +70,35 @@ export function writeExpandedOrchestrators(
   }
 }
 
+/** The raw stored map, or null when nothing is saved or this browser's storage is unavailable. */
+function savedChoices(storage: StorageLike | undefined): string | null {
+  try {
+    return storage?.getItem(orchestratorWorkersKey) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Flip one orchestrator's choice in the latest stored map, so toggling in one tab doesn't erase
+ * another tab's saved choices. When storage holds nothing (or can't be read), start from this
+ * tab's map. The merged, pruned map is written and returned for rendering.
+ */
+export function toggleExpandedOrchestrator(
+  id: string,
+  current: ExpandedOrchestrators,
+  live: Iterable<string>,
+  storage: StorageLike | undefined = browserStorage(),
+): Record<string, boolean> {
+  const saved = savedChoices(storage);
+  const base = saved === null ? current : readExpandedOrchestrators(storage);
+  const merged = pruneExpandedOrchestrators({ ...base, [id]: !workersExpanded(base, id) }, live);
+
+  writeExpandedOrchestrators(merged, live, storage);
+
+  return merged;
+}
+
 /** Absent or false means collapsed. */
 export const workersExpanded = (expanded: ExpandedOrchestrators, id: string) =>
   expanded[id] === true;

@@ -3,6 +3,7 @@ import {
   orchestratorWorkersKey,
   pruneExpandedOrchestrators,
   readExpandedOrchestrators,
+  toggleExpandedOrchestrator,
   visibleWorkers,
   workersExpanded,
   workersListId,
@@ -58,6 +59,34 @@ describe("orchestrator workers", () => {
       saved,
     );
     expect(JSON.parse(saved.value() ?? "{}")).toEqual({ api: true, billing: false });
+  });
+
+  it("merges a toggle into the latest stored map, so another tab's choice survives", () => {
+    const saved = storage(JSON.stringify({ billing: true, gone: true }));
+    const merged = toggleExpandedOrchestrator("platform", {}, ["platform", "billing"], saved);
+
+    expect(merged).toEqual({ billing: true, platform: true });
+    expect(JSON.parse(saved.value() ?? "{}")).toEqual({ billing: true, platform: true });
+
+    // Toggling the same id flips it, still keeping the other id.
+    expect(
+      toggleExpandedOrchestrator("billing", { platform: true }, ["platform", "billing"], saved),
+    ).toEqual({ platform: true, billing: false });
+  });
+
+  it("falls back to this tab's map when browser storage is unavailable", () => {
+    const blocked = {
+      getItem: () => {
+        throw new Error("storage blocked");
+      },
+      setItem: () => {
+        throw new Error("storage blocked");
+      },
+    };
+
+    expect(
+      toggleExpandedOrchestrator("platform", { billing: true }, ["platform", "billing"], blocked),
+    ).toEqual({ billing: true, platform: true });
   });
 
   it("collapsed shows only the open worker; expanded shows every worker", () => {

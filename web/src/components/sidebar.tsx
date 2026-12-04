@@ -16,12 +16,11 @@ import { sessionList } from "../lib/session-list";
 import { ownerPromptAt, SECTION_ORDER } from "../lib/sidebar-order";
 import { useChiefSectionOpen } from "../lib/chief-section";
 import {
-  pruneExpandedOrchestrators,
   readExpandedOrchestrators,
+  toggleExpandedOrchestrator,
   visibleWorkers,
   workersExpanded,
   workersListId,
-  writeExpandedOrchestrators,
 } from "../lib/orchestrator-workers";
 import { IconButton, Input, RepoBadge } from "./ui";
 import { TitleEditor, useTitleEdit } from "./title-editor";
@@ -391,12 +390,13 @@ function SidebarRow({
           </div>
         )}
       </div>
-      {children.length > 0 && (
+      {(children.length > 0 || (collapsible && workerCount > 0)) && (
         <ul
           ref={workerList}
           id={listId}
           className="workspace-children"
           aria-label={`Spawned in ${row.title}`}
+          hidden={children.length === 0}
         >
           {children.flatMap((child, index) => [
             // Workers of another tab follow a label naming it, so they don't read as the row's.
@@ -560,12 +560,10 @@ export function Sidebar({
   const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
   const toggleWorkers = (id: string) => {
-    const next = { ...expandedOrchestrators, [id]: !workersExpanded(expandedOrchestrators, id) };
-    // Sessions that no longer exist are dropped when the choice is written.
+    // Merge into the latest stored map: another tab may have saved its own choice since mount.
     const live = rows.map((row) => row.id);
 
-    setExpandedOrchestrators(pruneExpandedOrchestrators(next, live));
-    writeExpandedOrchestrators(next, live);
+    setExpandedOrchestrators(toggleExpandedOrchestrator(id, expandedOrchestrators, live));
   };
 
   const item = (row: WorkspaceRow) => (

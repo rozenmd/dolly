@@ -423,6 +423,10 @@ select.input {
   list-style: none;
   border-left: 1px solid var(--line);
 }
+/* The empty list stays mounted for the toggle's aria-controls; hidden, it takes no space. */
+.workspace-children[hidden] {
+  display: none;
+}
 .workspace-children-tab {
   padding: 6px 8px 2px;
   overflow: hidden;

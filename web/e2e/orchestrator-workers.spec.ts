@@ -182,8 +182,12 @@ test("starts collapsed, shows how many workers are hidden, and reserves the chev
   await expect(api.locator(".workspace-worker-count")).toHaveText("3 workers");
   await expect(orchestrators(page).locator(".workspace-child")).toHaveCount(0);
 
-  // Expanding is the only way to see them: they are not merely hidden with CSS.
-  await expect(page.getByRole("list", { name: "Spawned in Own the public API" })).toHaveCount(0);
+  // The empty wrapper stays mounted (hidden) so the toggle's aria-controls resolves.
+  const list = page.locator("#orchestrator-workers-platform");
+
+  await expect(list).toHaveCount(1);
+  await expect(list).not.toBeVisible();
+  await expect(list.locator(".workspace-child")).toHaveCount(0);
 
   // An orchestrator with no workers has no toggle, but titles still line up.
   const solo = row(page, "Own the mobile app");
@@ -265,6 +269,34 @@ test("remembers one orchestrator's choice across reloads, per browser", async ({
 
   // The stored map holds only orchestrators that still exist, and only what the owner chose.
   expect(await stored(page)).toEqual({ platform: true });
+});
+
+test("merges a toggle into another tab's saved choice instead of erasing it", async ({ page }) => {
+  // Another tab saved its own choice after this page read the map. Toggling here must keep it.
+  await page.evaluate(
+    (name) => localStorage.setItem(name, JSON.stringify({ billing: true, gone: true })),
+    key,
+  );
+
+  await item(page, "Own the public API").locator(".workspace-workers-toggle").click();
+  expect(await stored(page)).toEqual({ billing: true, platform: true });
+
+  await page.reload();
+
+  // Both this tab's toggle and the other tab's earlier choice survive; the gone id is pruned.
+  await expect(
+    item(page, "Own the public API").locator(".workspace-workers-toggle"),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(item(page, "Own billing").locator(".workspace-workers-toggle")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  await expect(
+    orchestrators(page).locator(".workspace-child").filter({ hasText: "Add rate limit headers" }),
+  ).toBeVisible();
+  await expect(
+    orchestrators(page).locator(".workspace-child").filter({ hasText: "Fix invoice rounding" }),
+  ).toBeVisible();
 });
 
 test("keeps the rolled-up attention and working dots while collapsed", async ({ page }) => {
