@@ -368,6 +368,51 @@ select.input {
   text-align: left;
   width: 100%;
 }
+/* An orchestrator's chevron sits in its row's leading edge, as a sibling of the row button. */
+.workspace-workers-toggle {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--faint);
+  transform: translateY(-50%);
+}
+.workspace-workers-toggle:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.workspace-workers-toggle:disabled {
+  cursor: default;
+}
+.workspace-workers-toggle svg {
+  width: 16px;
+  height: 16px;
+}
+/* Orchestrator rows reserve the chevron's column, whether or not they have workers. */
+.workspace-row-orchestrator {
+  padding-left: 30px;
+}
+/* The number of workers a collapsed orchestrator is hiding, after the title. */
+.workspace-worker-count {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+@media (hover: none) {
+  .workspace-workers-toggle {
+    width: 32px;
+    height: 32px;
+  }
+  .workspace-row-orchestrator {
+    padding-left: 34px;
+  }
+}
 /* Spawned sessions under their workspace's row, like an orchestrator's workers. */
 .workspace-children {
   display: flex;

@@ -15,6 +15,14 @@ import { ago } from "../lib/time";
 import { sessionList } from "../lib/session-list";
 import { ownerPromptAt, SECTION_ORDER } from "../lib/sidebar-order";
 import { useChiefSectionOpen } from "../lib/chief-section";
+import {
+  pruneExpandedOrchestrators,
+  readExpandedOrchestrators,
+  visibleWorkers,
+  workersExpanded,
+  workersListId,
+  writeExpandedOrchestrators,
+} from "../lib/orchestrator-workers";
 import { IconButton, Input, RepoBadge } from "./ui";
 import { TitleEditor, useTitleEdit } from "./title-editor";
 import type { SavedSession } from "../lib/api";
@@ -173,7 +181,11 @@ function ChildRow({
   onArchive: (id: string) => void;
 }) {
   return (
-    <li className="workspace-item" style={{ paddingLeft: `${child.depth * 12}px` }}>
+    <li
+      className="workspace-item"
+      data-child-id={child.id}
+      style={{ paddingLeft: `${child.depth * 12}px` }}
+    >
       <button
         type="button"
         className={`workspace-child ${active ? "active" : ""}`}
@@ -206,6 +218,9 @@ function SidebarRow({
   active,
   session,
   now,
+  workersShown,
+  workersLocked,
+  onToggleWorkers,
   onSelect,
   onOpen,
   onArchive,
@@ -218,6 +233,11 @@ function SidebarRow({
   /** The open session, to light a child row. */
   session: string;
   now: number;
+  /** Whether an orchestrator's workers show. Rows that aren't orchestrators always show theirs. */
+  workersShown: boolean;
+  /** A search looks through every worker row, so its toggle stays open while it runs. */
+  workersLocked: boolean;
+  onToggleWorkers: (id: string) => void;
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
@@ -226,15 +246,62 @@ function SidebarRow({
   onRename: SidebarRename;
 }) {
   const pinned = Boolean(row.pinnedAt);
-  const children = row.archived ? [] : (row.children ?? []);
+  const allChildren = row.archived ? [] : (row.children ?? []);
+  // Only live orchestrators collapse: Archived lists them flat, and other rows keep their workers.
+  const collapsible = Boolean(row.orchestrator) && !row.archived;
+  const collapsed = collapsible && !workersShown;
+
+  // While collapsed, a worker the owner has open stays in view; nothing else does.
+  const children = collapsed
+    ? visibleWorkers(allChildren, { expanded: false, open: session })
+    : allChildren;
+
+  const workerCount = allChildren.length;
+  const listId = workersListId(row.id);
   const rowButton = useRef<HTMLButtonElement>(null);
+  const toggleButton = useRef<HTMLButtonElement>(null);
+  const workerList = useRef<HTMLUListElement>(null);
   const rename = useTitleEdit((title) => onRename(row.id, title), rowButton);
+
+  const toggleWorkers = () => {
+    // Collapsing removes the rows (except the open worker): don't drop the owner's focus.
+    const active = document.activeElement;
+    const focused = active instanceof Element ? active.closest("[data-child-id]") : null;
+    const kept = visibleWorkers(allChildren, { expanded: false, open: session })[0];
+    const stays = Boolean(kept && focused?.getAttribute("data-child-id") === kept.id);
+
+    if (workersShown && workerList.current?.contains(active) && !stays)
+      toggleButton.current?.focus();
+
+    onToggleWorkers(row.id);
+  };
 
   return (
     <>
       <div className="workspace-item">
+        {collapsible && workerCount > 0 && (
+          <button
+            ref={toggleButton}
+            type="button"
+            className="workspace-workers-toggle"
+            aria-expanded={workersShown}
+            aria-controls={listId}
+            aria-label={`${workersShown ? "Hide" : "Show"} workers of ${row.title}`}
+            title={`${workersShown ? "Hide" : "Show"} workers of ${row.title}`}
+            disabled={workersLocked}
+            onClick={toggleWorkers}
+          >
+            {workersShown ? (
+              <ChevronDownIcon aria-hidden="true" />
+            ) : (
+              <ChevronRightIcon aria-hidden="true" />
+            )}
+          </button>
+        )}
         {rename.editing ? (
-          <div className="workspace-row workspace-row-editing">
+          <div
+            className={`workspace-row workspace-row-editing ${collapsible ? "workspace-row-orchestrator" : ""}`}
+          >
             <RowStatus row={row} />
             <RepoBadge repository={row.repository} />
             <TitleEditor
@@ -249,13 +316,20 @@ function SidebarRow({
           <button
             ref={rowButton}
             type="button"
-            className={`workspace-row ${active ? "active" : ""}`}
+            className={`workspace-row ${active ? "active" : ""} ${collapsible ? "workspace-row-orchestrator" : ""}`}
             aria-current={active ? "page" : undefined}
             onClick={() => (row.worker ? onOpen : onSelect)(row.id)}
           >
             <RowStatus row={row} />
             <RepoBadge repository={row.repository} />
             <span className="workspace-title">{row.title}</span>
+            {/* Collapsed, the count says how much is hidden; expanding shows the rows instead. */}
+            {collapsed && workerCount > 0 && (
+              <span className="workspace-worker-count">
+                {workerCount}
+                <span className="sr-only"> {workerCount === 1 ? "worker" : "workers"}</span>
+              </span>
+            )}
             {row.automationRun && (
               <span
                 className="workspace-automation"
@@ -318,10 +392,15 @@ function SidebarRow({
         )}
       </div>
       {children.length > 0 && (
-        <ul className="workspace-children" aria-label={`Spawned in ${row.title}`}>
+        <ul
+          ref={workerList}
+          id={listId}
+          className="workspace-children"
+          aria-label={`Spawned in ${row.title}`}
+        >
           {children.flatMap((child, index) => [
             // Workers of another tab follow a label naming it, so they don't read as the row's.
-            ...(child.tab && child.tab.id !== children[index - 1]?.tab?.id
+            ...(!collapsed && child.tab && child.tab.id !== children[index - 1]?.tab?.id
               ? [
                   <li key={`tab-${child.tab.id}`} className="workspace-children-tab">
                     From {child.tab.title}
@@ -425,6 +504,8 @@ export function Sidebar({
   const [archived, setArchived] = useState(false);
   const [showOlder, setShowOlder] = useState(false);
   const [chiefOpen, toggleChief] = useChiefSectionOpen();
+  // Which orchestrators show their workers: collapsed by default, remembered in this browser.
+  const [expandedOrchestrators, setExpandedOrchestrators] = useState(readExpandedOrchestrators);
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
   // Live orchestrators get their own section, oldest first, so the roster stays put.
@@ -478,6 +559,15 @@ export function Sidebar({
 
   const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
+  const toggleWorkers = (id: string) => {
+    const next = { ...expandedOrchestrators, [id]: !workersExpanded(expandedOrchestrators, id) };
+    // Sessions that no longer exist are dropped when the choice is written.
+    const live = rows.map((row) => row.id);
+
+    setExpandedOrchestrators(pruneExpandedOrchestrators(next, live));
+    writeExpandedOrchestrators(next, live);
+  };
+
   const item = (row: WorkspaceRow) => (
     <SidebarRow
       key={row.id}
@@ -488,6 +578,9 @@ export function Sidebar({
       }
       session={feed ? "" : session}
       now={now}
+      workersShown={!row.orchestrator || searched || workersExpanded(expandedOrchestrators, row.id)}
+      workersLocked={searched}
+      onToggleWorkers={toggleWorkers}
       onSelect={onSelect}
       onOpen={onOpen}
       onArchive={onArchive}

@@ -319,6 +319,8 @@ test("lists orchestrators in their own section below the chief of staff, and sta
   // The chief of staff stays on its own.
   await expect(chiefList.locator(".workspace-row")).toHaveCount(1);
   await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
+  // Orchestrators start collapsed, so its worker shows once the row is opened.
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   await expect(orchestrators.locator(".workspace-child")).toHaveText(/Add rate limit headers/);
 
   // Not also a workspace of its own.
@@ -443,6 +445,9 @@ test("shows an orchestrator's status, not a pull request, while its workers keep
   const billing = orchestrators.locator(".workspace-row").filter({ hasText: "Own billing" });
   await expect(billing.getByLabel("Agent working", { exact: true })).toHaveCount(1);
 
+  // Workers start collapsed; open the orchestrator's to see their own status.
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
+
   // Waiting on a running worker, an orchestrator reads as working, like any workspace.
   const search = orchestrators.locator(".workspace-row").filter({ hasText: "Own search" });
   await expect(search.getByLabel("Agent working", { exact: true })).toHaveCount(1);
@@ -516,6 +521,7 @@ test("archives a worker under an orchestrator, leaving the orchestrator and its 
   await page.goto("/");
 
   const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   const workers = orchestrators.getByRole("list", { name: "Spawned in Own the public API" });
   const worker = workers.locator(".workspace-item").filter({ hasText: "Document the pagination" });
 
@@ -606,6 +612,7 @@ test("archives an orchestrator from its session, never from its sidebar row", as
   const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
   const api = orchestrators.locator(".workspace-item").filter({ hasText: "Own the public API" });
 
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   await api.hover();
   // Rename stays; there is no Pin (it keeps its place) and no Archive to hit by accident.
   await expect(
@@ -724,9 +731,10 @@ test("a pending worker archive doesn't pull the owner away from the session they
   holdArchive = new Promise((resolve) => (release = resolve));
   await page.goto("/");
 
-  const workers = page
-    .getByRole("navigation", { name: "Orchestrators", exact: true })
-    .getByRole("list", { name: "Spawned in Own the public API" });
+  const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
+  const workers = orchestrators.getByRole("list", { name: "Spawned in Own the public API" });
 
   // Open the first worker, archive it, and open the other while the request is pending.
   await workers.locator(".workspace-child").filter({ hasText: "Add rate limit headers" }).click();

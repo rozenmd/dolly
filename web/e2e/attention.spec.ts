@@ -147,6 +147,10 @@ test("shows the needs-attention dot on workspace, worker and orchestrator rows, 
   const billing = orchestrators.locator(".workspace-row").filter({ hasText: "Own billing" });
   const ledger = orchestrators.locator(".workspace-child").filter({ hasText: "invoice rounding" });
 
+  // Orchestrators start collapsed: open both to see the dots on their workers.
+  await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
+  await orchestrators.getByRole("button", { name: "Show workers of Own billing" }).click();
+
   // A workspace row: its question, with the question as the tooltip. Others show no dot.
   const question = docs.getByLabel("Needs you: question", { exact: true });
   await expect(question).toHaveCount(1);
