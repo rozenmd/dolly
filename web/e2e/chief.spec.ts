@@ -327,10 +327,14 @@ test("lists orchestrators in their own section below the chief of staff, and sta
 
   if (shots) await page.screenshot({ path: `${shots}/orchestrators.png` });
 
-  // It keeps its place: no pin, only archive.
+  // It keeps its place: no pin, and no archive from the row (open it to archive from its header).
   await expect(orchestrators.getByRole("button", { name: /^Pin workspace/ })).toHaveCount(0);
+  await expect(orchestrators.getByRole("button", { name: /^Archive workspace/ })).toHaveCount(0);
   await expect(
-    orchestrators.getByRole("button", { name: "Archive workspace: Own the public API" }),
+    orchestrators.getByRole("button", {
+      name: "Rename workspace: Own the public API",
+      exact: true,
+    }),
   ).toHaveCount(1);
 
   // A search that only an orchestrator matches shows it, without an empty state.
@@ -455,11 +459,12 @@ test("shows an orchestrator's status, not a pull request, while its workers keep
 
   if (shots) await page.screenshot({ path: `${shots}/orchestrator-status.png` });
 
-  // Archived, the orchestrator's row still shows no pull request.
-  await api.hover();
-  await orchestrators
-    .getByRole("button", { name: "Archive workspace: Own the public API" })
-    .click();
+  // Archived from its header (its sidebar row has no Archive), it still shows no pull request.
+  await api.click();
+  await expect(
+    page.getByRole("heading", { name: "Own the public API", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Archive session", exact: true }).click();
   await page.getByRole("button", { name: /^Archived workspaces/ }).click();
 
   const archivedRow = page
@@ -564,6 +569,116 @@ test("archives a worker under an orchestrator, leaving the orchestrator and its 
   await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
   await expect(workers.locator(".workspace-child")).toHaveCount(1);
   await expect(workers).toContainText("Add rate limit headers");
+});
+
+test("archives an orchestrator from its session, never from its sidebar row", async ({ page }) => {
+  extra = [
+    {
+      id: "api",
+      title: "Own the public API",
+      orchestrator: true,
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 60_000,
+      createdAt: now - 86_400_000,
+      archived: false,
+    },
+    {
+      id: "rate",
+      parentId: "api",
+      title: "Add rate limit headers",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 30_000,
+      archived: false,
+    },
+    {
+      id: "docs",
+      title: "Fix the docs",
+      model: "gpt-6-sol",
+      repository: "octocat/project",
+      updatedAt: now - 10_000,
+      archived: false,
+    },
+  ];
+  await page.goto("/");
+
+  const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
+  const api = orchestrators.locator(".workspace-item").filter({ hasText: "Own the public API" });
+
+  await api.hover();
+  // Rename stays; there is no Pin (it keeps its place) and no Archive to hit by accident.
+  await expect(
+    api.getByRole("button", { name: "Rename workspace: Own the public API", exact: true }),
+  ).toHaveCSS("opacity", "1");
+  await expect(api.getByRole("button", { name: /^Pin workspace/ })).toHaveCount(0);
+  await expect(api.getByRole("button", { name: /^Archive workspace/ })).toHaveCount(0);
+  // No gap where Archive was: the title leaves room for one button, and the time makes way for it.
+  await expect(api.locator(".workspace-row")).toHaveCSS("padding-right", "36px");
+
+  // A worker under it keeps its own Archive, and it still works.
+  const worker = orchestrators
+    .getByRole("list", { name: "Spawned in Own the public API" })
+    .locator(".workspace-item")
+    .filter({ hasText: "Add rate limit headers" });
+
+  const archiveWorker = worker.getByRole("button", {
+    name: "Archive session: Add rate limit headers",
+    exact: true,
+  });
+
+  await expect(archiveWorker).toHaveCount(1);
+
+  // At phone width it is still Rename only: no action in reach of a thumb, and the time stays.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Open navigation", exact: true }).click();
+  await expect(api.getByRole("button", { name: /^Archive/ })).toHaveCount(0);
+  await expect(api.locator(".workspace-time")).toBeVisible();
+  await expect(archiveWorker).toHaveCount(1);
+
+  if (shots) await page.screenshot({ path: `${shots}/orchestrator-phone-actions.png` });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // The worker's Archive still works.
+  await worker.hover();
+  await archiveWorker.click();
+  await expect.poll(() => updates).toEqual([{ id: "rate", body: { archived: true } }]);
+
+  // So does an ordinary workspace's.
+  const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
+  const docs = workspaces.locator(".workspace-item").filter({ hasText: "Fix the docs" });
+
+  const archiveDocs = docs.getByRole("button", {
+    name: "Archive workspace: Fix the docs",
+    exact: true,
+  });
+
+  await expect(archiveDocs).toHaveCount(1);
+  await docs.hover();
+  await archiveDocs.click();
+  await expect.poll(() => updates.map((update) => update.id)).toEqual(["rate", "docs"]);
+  await expect(workspaces).not.toContainText("Fix the docs");
+
+  // Inside the session, the header keeps the deliberate way to archive it.
+  await api.locator(".workspace-row").click();
+  await expect(
+    page.getByRole("heading", { name: "Own the public API", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Archive session", exact: true }).click();
+  await expect
+    .poll(() => updates.find((update) => update.id === "api")?.body)
+    .toEqual({ archived: true });
+  await expect(orchestrators).not.toContainText("Own the public API");
+
+  // It waits in Archived like any other session.
+  await page.getByRole("button", { name: /^Archived workspaces/ }).click();
+  await expect(
+    page
+      .getByRole("navigation", { name: "Workspaces", exact: true })
+      .locator(".workspace-row")
+      .filter({ hasText: "Own the public API" }),
+  ).toHaveCount(1);
 });
 
 test("a pending worker archive doesn't pull the owner away from the session they opened since", async ({

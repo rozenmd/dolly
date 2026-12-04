@@ -496,6 +496,13 @@ select.input {
   opacity: 1;
   pointer-events: auto;
 }
+/* An orchestrator row has Rename only, so its title makes room for one button, not three. */
+@media (hover: hover) {
+  .workspace-item:has(.workspace-actions-orchestrator):hover .workspace-row,
+  .workspace-item:has(.workspace-actions-orchestrator):focus-within .workspace-row {
+    padding-right: 36px;
+  }
+}
 /* Touch screens keep archive in reach, and pin and rename from the header, so titles keep their room. */
 @media (hover: none) {
   .workspace-rename,
@@ -506,7 +513,8 @@ select.input {
     opacity: 1;
     pointer-events: auto;
   }
-  .workspace-item:has(.workspace-actions) .workspace-time {
+  /* Only a row with an Archive gives up its time for it; an orchestrator's row has none, so it keeps it. */
+  .workspace-item:has(.workspace-archive) .workspace-time {
     opacity: 0;
   }
 }
