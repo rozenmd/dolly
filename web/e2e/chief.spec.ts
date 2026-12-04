@@ -660,7 +660,19 @@ test("archives an orchestrator from its session, never from its sidebar row", as
   await expect.poll(() => updates.map((update) => update.id)).toEqual(["rate", "docs"]);
   await expect(workspaces).not.toContainText("Fix the docs");
 
+  // On a touch screen the row has no action to take its time's place, so focusing it keeps the
+  // time: no blank patch where the archive button used to be.
+  await page.emulateTouch();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(true);
+  await page.getByRole("button", { name: "Open navigation", exact: true }).click();
+  await api.locator(".workspace-row").focus();
+  await expect(api.locator(".workspace-time")).toHaveCSS("opacity", "1");
+  await expect(api.getByRole("button", { name: /^Archive/ })).toHaveCount(0);
+
   // Inside the session, the header keeps the deliberate way to archive it.
+  await page.setViewportSize({ width: 1280, height: 800 });
   await api.locator(".workspace-row").click();
   await expect(
     page.getByRole("heading", { name: "Own the public API", exact: true }),

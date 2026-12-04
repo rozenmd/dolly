@@ -301,6 +301,8 @@ export class Page {
   private address = "about:blank";
   private readonly finishedListeners: ((request: Request) => void)[] = [];
   private readonly errorListeners: ((error: Error) => void)[] = [];
+  /** The desktop pointer shim's init script, so a test can drop it for a touch page. */
+  private pointerScript?: string;
   /** Errors thrown by route handlers; they fail the test, as in Playwright. */
   readonly handlerErrors: unknown[] = [];
   readonly keyboard = {
@@ -409,7 +411,39 @@ export class Page {
       this.setViewportSize({ width: 1280, height: 720 }),
     ]);
 
-    await session.send("Page.addScriptToEvaluateOnNewDocument", { source: DESKTOP_POINTER_SHIM });
+    const pointer = await session.send<{ identifier: string }>(
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source: DESKTOP_POINTER_SHIM },
+    );
+
+    this.pointerScript = pointer.identifier;
+  }
+
+  /**
+   * Report a coarse pointer that cannot hover, as a phone does, so `(hover: none)` styles apply.
+   * Drops the desktop pointer shim and emulates touch; call before navigating.
+   */
+  async emulateTouch() {
+    if (this.pointerScript) {
+      await this.session.send("Page.removeScriptToEvaluateOnNewDocument", {
+        identifier: this.pointerScript,
+      });
+
+      this.pointerScript = undefined;
+    }
+
+    await this.session.send("Emulation.setTouchEmulationEnabled", {
+      enabled: true,
+      maxTouchPoints: 1,
+    });
+    await this.session.send("Emulation.setEmulatedMedia", {
+      features: [
+        { name: "hover", value: "none" },
+        { name: "any-hover", value: "none" },
+        { name: "pointer", value: "coarse" },
+        { name: "any-pointer", value: "coarse" },
+      ],
+    });
   }
 
   async close() {

@@ -481,11 +481,11 @@ select.input {
   pointer-events: none;
 }
 /* Shown actions take the time's place; with a pointer, the title also makes room for both. */
-.workspace-item:has(.workspace-actions):hover .workspace-time,
-.workspace-item:has(.workspace-actions):focus-within .workspace-time {
-  opacity: 0;
-}
 @media (hover: hover) {
+  .workspace-item:has(.workspace-actions):hover .workspace-time,
+  .workspace-item:has(.workspace-actions):focus-within .workspace-time {
+    opacity: 0;
+  }
   .workspace-item:has(.workspace-actions):hover .workspace-row,
   .workspace-item:has(.workspace-actions):focus-within .workspace-row {
     padding-right: 94px;
