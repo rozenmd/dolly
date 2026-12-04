@@ -420,7 +420,12 @@ test("offers the efforts of the model workers get now when the saved one can't r
   const pill = page.locator("#session-model");
   await expect(pill).toHaveText(/· Workers: Opus 5\.5/);
   await choose(page, "#session-model", /^Effort/, "None");
-  expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "off" } });
+  await expect
+    .poll(() => settings.at(-1))
+    .toEqual({
+      id: "orch",
+      body: { workerThinkingLevel: "off" },
+    });
   await expect(pill).toHaveText(/· Workers: Opus 5\.5 None/);
 });
 

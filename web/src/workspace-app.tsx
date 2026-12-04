@@ -19,6 +19,7 @@ import { ChatGPTLogin } from "./components/chatgpt-login";
 import { GitHubSetup, GitHubSignIn } from "./components/github";
 import { GetStarted } from "./components/get-started";
 import { NewSessionComposer } from "./components/new-session";
+import { SessionImagePreview } from "./components/image-preview";
 import {
   DEFAULT_EFFORT,
   ModelControl,
@@ -1128,328 +1129,335 @@ export function WorkspaceApp() {
     );
 
   return (
-    <div className="app-shell">
-      <a href="#main-content" className="skip-link">
-        Skip to conversation
-      </a>
-      <Sidebar
-        rows={sidebarRows}
-        selected={workspace}
-        session={selected}
-        connected={connected}
-        open={mobileOpen}
-        feed={feed}
-        onSelect={openWorkspace}
-        onOpen={select}
-        onArchive={(id) => void toggleArchiveWorkspace(id)}
-        onArchiveSession={(id) => void toggleArchive(id)}
-        onPin={(id) => void togglePinWorkspace(id)}
-        onRename={renameWorkspace}
-        onNew={() => newSession()}
-        onNewOrchestrator={() => newSession(undefined, true)}
-        onSettings={() => {
-          setMobileOpen(false);
-          void navigate({ to: "/settings" });
-        }}
-        onClose={() => setMobileOpen(false)}
-        onFeed={() => setMobileOpen(false)}
-      />
-      <main
-        id="main-content"
-        ref={summary.paneRef}
-        className={`main-panel ${summaryShown && summary.standing ? "summary-standing" : ""} ${peeking ? "thread-peeking" : ""}`}
-      >
-        <header className="workspace-header">
-          <div className="breadcrumb">
-            <IconButton
-              label="Open navigation"
-              aria-controls="workspace-navigation"
-              aria-expanded={mobileOpen}
-              className="mobile-only"
-              onClick={() => setMobileOpen(true)}
-            >
-              <Bars3Icon />
-            </IconButton>
-            {session && !feed && session.repository && (
-              <>
-                <RepoBadge repository={session.repository} />
-                <span className="breadcrumb-repo">{session.repository}</span>
-                <ChevronRightIcon className="breadcrumb-chevron" />
-              </>
-            )}
-            {session && !feed && parent && (
-              <>
-                <button
-                  type="button"
-                  className="breadcrumb-parent"
-                  title={`Spawned by ${shownTitle(parent) || "Untitled session"}`}
-                  onClick={() => select(parent.id)}
-                >
-                  {shownTitle(parent) || "Untitled session"}
-                </button>
-                <ChevronRightIcon className="breadcrumb-chevron" />
-              </>
-            )}
-            {headerEditing && session && !feed ? (
-              <TitleEditor
-                key={session.id}
-                className="header-title-editor"
-                draft={headerEditing.draft}
-                error={headerEditing.error}
-                label="Session title"
-                onSave={(title) => void headerRename.commit(title)}
-                onCancel={headerRename.cancel}
-              />
-            ) : (
-              <h1>
-                {feed ? "Feed" : session ? shownTitle(session) || "Untitled session" : "dolly"}
-              </h1>
-            )}
-          </div>
-          <div className="header-actions">
-            {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
-            {session && !feed && !session.chief && !headerEditing && (
+    <>
+      <div className="app-shell">
+        <a href="#main-content" className="skip-link">
+          Skip to conversation
+        </a>
+        <Sidebar
+          rows={sidebarRows}
+          selected={workspace}
+          session={selected}
+          connected={connected}
+          open={mobileOpen}
+          feed={feed}
+          onSelect={openWorkspace}
+          onOpen={select}
+          onArchive={(id) => void toggleArchiveWorkspace(id)}
+          onArchiveSession={(id) => void toggleArchive(id)}
+          onPin={(id) => void togglePinWorkspace(id)}
+          onRename={renameWorkspace}
+          onNew={() => newSession()}
+          onNewOrchestrator={() => newSession(undefined, true)}
+          onSettings={() => {
+            setMobileOpen(false);
+            void navigate({ to: "/settings" });
+          }}
+          onClose={() => setMobileOpen(false)}
+          onFeed={() => setMobileOpen(false)}
+        />
+        <main
+          id="main-content"
+          ref={summary.paneRef}
+          className={`main-panel ${summaryShown && summary.standing ? "summary-standing" : ""} ${peeking ? "thread-peeking" : ""}`}
+        >
+          <header className="workspace-header">
+            <div className="breadcrumb">
               <IconButton
-                ref={headerRenameButton}
-                label="Rename session"
-                onClick={() => {
-                  renaming.current = session.id;
-                  headerRename.start(shownTitle(session));
-                }}
+                label="Open navigation"
+                aria-controls="workspace-navigation"
+                aria-expanded={mobileOpen}
+                className="mobile-only"
+                onClick={() => setMobileOpen(true)}
               >
-                <PencilSquareIcon />
+                <Bars3Icon />
               </IconButton>
-            )}
-            {session && !feed && session.parentId && !parent?.chief && (
-              <IconButton
-                label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
-                aria-pressed={Boolean(session.kept)}
-                className={session.kept ? "pressed" : ""}
-                onClick={() => void toggleKept(session.id)}
-              >
-                <InboxArrowDownIcon />
-              </IconButton>
-            )}
-            {session &&
-              !feed &&
-              workspaceRow &&
-              !workspaceRow.archived &&
-              !workspaceRow.chief &&
-              !workspaceRow.orchestrator && (
+              {session && !feed && session.repository && (
+                <>
+                  <RepoBadge repository={session.repository} />
+                  <span className="breadcrumb-repo">{session.repository}</span>
+                  <ChevronRightIcon className="breadcrumb-chevron" />
+                </>
+              )}
+              {session && !feed && parent && (
+                <>
+                  <button
+                    type="button"
+                    className="breadcrumb-parent"
+                    title={`Spawned by ${shownTitle(parent) || "Untitled session"}`}
+                    onClick={() => select(parent.id)}
+                  >
+                    {shownTitle(parent) || "Untitled session"}
+                  </button>
+                  <ChevronRightIcon className="breadcrumb-chevron" />
+                </>
+              )}
+              {headerEditing && session && !feed ? (
+                <TitleEditor
+                  key={session.id}
+                  className="header-title-editor"
+                  draft={headerEditing.draft}
+                  error={headerEditing.error}
+                  label="Session title"
+                  onSave={(title) => void headerRename.commit(title)}
+                  onCancel={headerRename.cancel}
+                />
+              ) : (
+                <h1>
+                  {feed ? "Feed" : session ? shownTitle(session) || "Untitled session" : "dolly"}
+                </h1>
+              )}
+            </div>
+            <div className="header-actions">
+              {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
+              {session && !feed && !session.chief && !headerEditing && (
                 <IconButton
-                  label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
-                  aria-pressed={Boolean(workspaceRow.pinnedAt)}
-                  className={workspaceRow.pinnedAt ? "pressed" : ""}
-                  onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                  ref={headerRenameButton}
+                  label="Rename session"
+                  onClick={() => {
+                    renaming.current = session.id;
+                    headerRename.start(shownTitle(session));
+                  }}
                 >
-                  <PinIcon />
+                  <PencilSquareIcon />
                 </IconButton>
               )}
-            {session && !feed && !session.chief && (
-              <IconButton
-                label={session.archived ? "Restore session" : "Archive session"}
-                onClick={() => toggleArchive(session.id)}
-              >
-                {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
-              </IconButton>
-            )}
-            <IconButton label="New session" onClick={() => newSession()}>
-              <PlusIcon />
-            </IconButton>
-            {session && !feed && <SessionSummaryToggle summary={summary} />}
-          </div>
-        </header>
-        <div className="content-layout">
-          <div className="conversation-panel">
-            {session && !feed && workspace && (
-              <nav className="workspace-tabs" aria-label="Workspace sessions">
-                {tabs.map((tab) => {
-                  // A spawned session open in the workspace lights the tab it was spawned from.
-                  const active =
-                    tab.id === session.id ||
-                    (!tabs.some((item) => item.id === session.id) &&
-                      tab.id === rootSession(rows, session.id));
-
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      className={`workspace-tab ${active ? "active" : ""} ${tab.archived ? "archived" : ""}`}
-                      aria-current={active ? "page" : undefined}
-                      title={tab.archived ? `${tab.title} (archived)` : tab.title}
-                      onClick={() => select(tab.id)}
-                    >
-                      {tab.running && (
-                        <span className="status-dot working pulse" aria-hidden="true" />
-                      )}
-                      <span>{tab.title}</span>
-                    </button>
-                  );
-                })}
+              {session && !feed && session.parentId && !parent?.chief && (
                 <IconButton
-                  label="New session in this workspace"
-                  className="workspace-tab-new"
-                  onClick={() => newSession(workspace)}
+                  label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
+                  aria-pressed={Boolean(session.kept)}
+                  className={session.kept ? "pressed" : ""}
+                  onClick={() => void toggleKept(session.id)}
                 >
-                  <PlusIcon />
+                  <InboxArrowDownIcon />
                 </IconButton>
-              </nav>
-            )}
-            {feedback && (
-              <p
-                className={`feedback ${error || streamError || sessionError ? "error-text" : ""}`}
-                role={error || streamError || sessionError ? "alert" : "status"}
-              >
-                {feedback}
-              </p>
-            )}
-            {feed ? (
-              <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
-            ) : session ? (
-              <>
-                <Conversation
-                  turns={turns}
-                  steering={steering}
-                  onInterrupt={(id) => void interruptSteer(id)}
-                  interrupting={pending}
-                  sessionId={session.id}
-                  loading={loading}
-                  older={{
-                    before: snapshot?.before,
-                    loading: olderThrough !== undefined,
-                    error: olderError,
-                    load: (until) => void loadOlder(until),
-                    index: railIndex?.session === session.id ? railIndex.marks : undefined,
-                  }}
-                  thread={(id) => rows.find((row) => row.id === id)}
-                  onOpenThread={openThread}
+              )}
+              {session &&
+                !feed &&
+                workspaceRow &&
+                !workspaceRow.archived &&
+                !workspaceRow.chief &&
+                !workspaceRow.orchestrator && (
+                  <IconButton
+                    label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
+                    aria-pressed={Boolean(workspaceRow.pinnedAt)}
+                    className={workspaceRow.pinnedAt ? "pressed" : ""}
+                    onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                  >
+                    <PinIcon />
+                  </IconButton>
+                )}
+              {session && !feed && !session.chief && (
+                <IconButton
+                  label={session.archived ? "Restore session" : "Archive session"}
+                  onClick={() => toggleArchive(session.id)}
+                >
+                  {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
+                </IconButton>
+              )}
+              <IconButton label="New session" onClick={() => newSession()}>
+                <PlusIcon />
+              </IconButton>
+              {session && !feed && <SessionSummaryToggle summary={summary} />}
+            </div>
+          </header>
+          <div className="content-layout">
+            <div className="conversation-panel">
+              {session && !feed && workspace && (
+                <nav className="workspace-tabs" aria-label="Workspace sessions">
+                  {tabs.map((tab) => {
+                    // A spawned session open in the workspace lights the tab it was spawned from.
+                    const active =
+                      tab.id === session.id ||
+                      (!tabs.some((item) => item.id === session.id) &&
+                        tab.id === rootSession(rows, session.id));
+
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        className={`workspace-tab ${active ? "active" : ""} ${tab.archived ? "archived" : ""}`}
+                        aria-current={active ? "page" : undefined}
+                        title={tab.archived ? `${tab.title} (archived)` : tab.title}
+                        onClick={() => select(tab.id)}
+                      >
+                        {tab.running && (
+                          <span className="status-dot working pulse" aria-hidden="true" />
+                        )}
+                        <span>{tab.title}</span>
+                      </button>
+                    );
+                  })}
+                  <IconButton
+                    label="New session in this workspace"
+                    className="workspace-tab-new"
+                    onClick={() => newSession(workspace)}
+                  >
+                    <PlusIcon />
+                  </IconButton>
+                </nav>
+              )}
+              {feedback && (
+                <p
+                  className={`feedback ${error || streamError || sessionError ? "error-text" : ""}`}
+                  role={error || streamError || sessionError ? "alert" : "status"}
+                >
+                  {feedback}
+                </p>
+              )}
+              {feed ? (
+                <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
+              ) : session ? (
+                <>
+                  <Conversation
+                    turns={turns}
+                    steering={steering}
+                    onInterrupt={(id) => void interruptSteer(id)}
+                    interrupting={pending}
+                    sessionId={session.id}
+                    loading={loading}
+                    older={{
+                      before: snapshot?.before,
+                      loading: olderThrough !== undefined,
+                      error: olderError,
+                      load: (until) => void loadOlder(until),
+                      index: railIndex?.session === session.id ? railIndex.marks : undefined,
+                    }}
+                    thread={(id) => rows.find((row) => row.id === id)}
+                    onOpenThread={openThread}
+                  />
+                  <Composer
+                    draftKey={selected}
+                    onSend={send}
+                    onStop={() => void stop()}
+                    pending={pending}
+                    running={running}
+                    queued={queued}
+                    onSteerQueued={(id) => void steerQueued(id)}
+                    onEditQueued={editQueued}
+                    onDeleteQueued={(id) => void deleteQueued(id)}
+                    onReorderQueue={reorderQueue}
+                    activity={snapshot?.entries.at(-1)?.id ?? 0}
+                    modelControl={sessionModelControl(session)}
+                  />
+                </>
+              ) : (
+                <GetStarted
+                  // An unknown model state (still loading, or unreadable) does not nag.
+                  modelConnected={chatgpt !== false || otherModel}
+                  installUrl={auth.github.connected ? auth.github.installUrl : ""}
+                  settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}
+                  onConnectModel={() => setModal("chatgpt")}
+                  onNewSession={() => newSession()}
+                  fallback={
+                    <div className="empty-state">
+                      <span className="brand-mark large" aria-hidden="true">
+                        D
+                      </span>
+                      <h2>
+                        {chatgpt === false && !otherModel
+                          ? "Connect a model"
+                          : "No workspace selected"}
+                      </h2>
+                      <button type="button" className="primary-button" onClick={() => newSession()}>
+                        {chatgpt === false && !otherModel ? "Connect a model" : "New session"}
+                      </button>
+                    </div>
+                  }
                 />
-                <Composer
-                  draftKey={selected}
-                  onSend={send}
-                  onStop={() => void stop()}
-                  pending={pending}
-                  running={running}
-                  queued={queued}
-                  onSteerQueued={(id) => void steerQueued(id)}
-                  onEditQueued={editQueued}
-                  onDeleteQueued={(id) => void deleteQueued(id)}
-                  onReorderQueue={reorderQueue}
-                  activity={snapshot?.entries.at(-1)?.id ?? 0}
-                  modelControl={sessionModelControl(session)}
-                />
-              </>
-            ) : (
-              <GetStarted
-                // An unknown model state (still loading, or unreadable) does not nag.
-                modelConnected={chatgpt !== false || otherModel}
-                installUrl={auth.github.connected ? auth.github.installUrl : ""}
-                settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}
-                onConnectModel={() => setModal("chatgpt")}
-                onNewSession={() => newSession()}
-                fallback={
-                  <div className="empty-state">
-                    <span className="brand-mark large" aria-hidden="true">
-                      D
-                    </span>
-                    <h2>
-                      {chatgpt === false && !otherModel
-                        ? "Connect a model"
-                        : "No workspace selected"}
-                    </h2>
-                    <button type="button" className="primary-button" onClick={() => newSession()}>
-                      {chatgpt === false && !otherModel ? "Connect a model" : "New session"}
-                    </button>
-                  </div>
-                }
-              />
-            )}
+              )}
+            </div>
           </div>
-        </div>
-        {session && summaryShown && (
-          <SessionSummaryCard
-            summary={summary}
-            session={session}
-            running={running}
-            failure={turns.at(-1)?.failure?.reason}
-            threads={sessionThreads(
-              rows.filter((row) => !row.archived),
-              session.id,
+          {session && summaryShown && (
+            <SessionSummaryCard
+              summary={summary}
+              session={session}
+              running={running}
+              failure={turns.at(-1)?.failure?.reason}
+              threads={sessionThreads(
+                rows.filter((row) => !row.archived),
+                session.id,
+              )}
+              onOpenThread={select}
+              peek={peeking}
+              onPeek={(id) => (id ? openThread(id) : setPeek(undefined))}
+              lookup={(id) => rows.find((row) => row.id === id)}
+            />
+          )}
+        </main>
+        {modal === "chatgpt" && (
+          <Modal title="Connect a model" onClose={() => setModal(null)}>
+            <h3>ChatGPT subscription</h3>
+            <ChatGPTLogin
+              onConnected={() => {
+                setChatGPT(true);
+                setModal(sessions.length ? null : "new");
+              }}
+              onCancel={() => {
+                setChatGPT(false);
+                setModal(null);
+              }}
+            />
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setShowClaude(!showClaude)}
+            >
+              Use Claude instead
+            </button>
+            {showClaude && (
+              <>
+                <AnthropicConnection onConnection={setAnthropic} />
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={!anthropic}
+                  onClick={() => setModal("new")}
+                >
+                  Continue with Claude
+                </button>
+              </>
             )}
-            onOpenThread={select}
-            peek={peeking}
-            onPeek={(id) => (id ? openThread(id) : setPeek(undefined))}
-            lookup={(id) => rows.find((row) => row.id === id)}
-          />
+          </Modal>
         )}
-      </main>
-      {modal === "chatgpt" && (
-        <Modal title="Connect a model" onClose={() => setModal(null)}>
-          <h3>ChatGPT subscription</h3>
-          <ChatGPTLogin
-            onConnected={() => {
-              setChatGPT(true);
-              setModal(sessions.length ? null : "new");
-            }}
-            onCancel={() => {
-              setChatGPT(false);
+        {modal === "new" && (
+          <NewSessionComposer
+            initial={session ? sessionBody(session, snapshot) : {}}
+            orchestrator={newOrchestrator}
+            workspace={
+              joining
+                ? {
+                    id: joining,
+                    title: sidebarRows.find((row) => row.id === joining)?.title ?? "",
+                  }
+                : undefined
+            }
+            onClose={() => setModal(null)}
+            onImport={() => setModal("import")}
+            onSaved={(value) => save([value, ...sessions.filter((item) => item.id !== value.id)])}
+            onCreated={(value) => {
+              const next = [value, ...sessions.filter((item) => item.id !== value.id)];
+              save(next);
+              select(value.id, next);
               setModal(null);
             }}
           />
-          <button type="button" className="ghost-button" onClick={() => setShowClaude(!showClaude)}>
-            Use Claude instead
-          </button>
-          {showClaude && (
-            <>
-              <AnthropicConnection onConnection={setAnthropic} />
-              <button
-                type="button"
-                className="primary-button"
-                disabled={!anthropic}
-                onClick={() => setModal("new")}
-              >
-                Continue with Claude
-              </button>
-            </>
-          )}
-        </Modal>
-      )}
-      {modal === "new" && (
-        <NewSessionComposer
-          initial={session ? sessionBody(session, snapshot) : {}}
-          orchestrator={newOrchestrator}
-          workspace={
-            joining
-              ? {
-                  id: joining,
-                  title: sidebarRows.find((row) => row.id === joining)?.title ?? "",
-                }
-              : undefined
-          }
-          onClose={() => setModal(null)}
-          onImport={() => setModal("import")}
-          onSaved={(value) => save([value, ...sessions.filter((item) => item.id !== value.id)])}
-          onCreated={(value) => {
-            const next = [value, ...sessions.filter((item) => item.id !== value.id)];
-            save(next);
-            select(value.id, next);
-            setModal(null);
-          }}
-        />
-      )}
-      {modal === "import" && (
-        <SessionModal
-          onClose={() => setModal(null)}
-          onNew={() => setModal("new")}
-          onCreated={(value) => {
-            const next = [value, ...sessions.filter((item) => item.id !== value.id)];
-            save(next);
-            select(value.id, next);
-            setModal(null);
-          }}
-        />
-      )}
-    </div>
+        )}
+        {modal === "import" && (
+          <SessionModal
+            onClose={() => setModal(null)}
+            onNew={() => setModal("new")}
+            onCreated={(value) => {
+              const next = [value, ...sessions.filter((item) => item.id !== value.id)];
+              save(next);
+              select(value.id, next);
+              setModal(null);
+            }}
+          />
+        )}
+      </div>
+      {!feed && session && <SessionImagePreview />}
+    </>
   );
 }
 

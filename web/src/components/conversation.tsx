@@ -55,6 +55,7 @@ import { ScheduleButton } from "./schedule";
 import { CiWaitStrip } from "./ci-wait";
 import { MessageQueue } from "./queue";
 import { useDropTarget } from "../lib/drop-target";
+import { closeImagePreview, openImagePreview, useImagePreview } from "../lib/image-preview";
 
 import { attachmentsFull, type Attachment } from "../lib/images";
 import { spawnedThreadId } from "../lib/session-threads";
@@ -501,10 +502,30 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
             )}
             <div className="prompt-bubble">
               <Prose text={turn.prompt.text} />
-              {Boolean(turn.prompt.images) && (
-                <p className="prompt-images">
-                  📎 {turn.prompt.images} screenshot{turn.prompt.images === 1 ? "" : "s"} attached
-                </p>
+              {Boolean(turn.prompt.images?.length) && (
+                <ul className="prompt-images" aria-label="Attached images">
+                  {turn.prompt.images?.map((image, index) => (
+                    <li key={`${image.src}:${index}`}>
+                      <button
+                        type="button"
+                        className="prompt-image"
+                        aria-label={`Preview ${image.name}`}
+                        aria-haspopup="dialog"
+                        onClick={(event) =>
+                          openImagePreview({
+                            ...image,
+                            opener: event.currentTarget,
+                            composer:
+                              document.querySelector<HTMLElement>(".composer-shell") ??
+                              document.querySelector<HTMLElement>(".composer-area"),
+                          })
+                        }
+                      >
+                        <img src={image.src} alt={image.name} loading="lazy" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
               {turn.prompt.documents && (
                 <ul className="prompt-documents" aria-label="Attached PDFs">
@@ -1157,9 +1178,16 @@ export function Composer({
   const content = drafts[draftKey] ?? "";
   const attachments = images[draftKey] ?? [];
   const field = useRef<HTMLTextAreaElement>(null);
+  const area = useRef<HTMLDivElement>(null);
+  const preview = useImagePreview();
 
   const setAttachments = (next: Attachment[]) =>
     setImages((values) => ({ ...values, [draftKey]: next }));
+
+  // Switching sessions leaves the previous session's preview behind.
+  useEffect(() => {
+    closeImagePreview();
+  }, [draftKey]);
 
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
 
@@ -1244,13 +1272,15 @@ export function Composer({
       setImages((values) => ({ ...values, [draftKey]: [] }));
       setAttachError("");
       setRetry(null);
+      // The conversation scrolls to the just-sent message; its image preview would be in the way.
+      closeImagePreview();
     }
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
 
   return (
-    <div className="composer-area">
+    <div ref={area} className={preview ? "composer-area preview-live" : "composer-area"}>
       <div className={queued.length > 0 ? "composer-shell has-queue" : "composer-shell"}>
         <CiWaitStrip session={draftKey} activity={activity} />
         <MessageQueue
@@ -1271,7 +1301,20 @@ export function Composer({
           <AttachmentTray
             attachments={attachments}
             disabled={pending || input.reading}
-            onRemove={(id) => setAttachments(attachments.filter((item) => item.id !== id))}
+            onRemove={(id) => {
+              if (preview?.id === id) closeImagePreview();
+              setAttachments(attachments.filter((item) => item.id !== id));
+            }}
+            onPreview={(item, opener) =>
+              openImagePreview({
+                src: item.preview,
+                name: item.name,
+                id: item.id,
+                opener,
+                composer:
+                  area.current?.querySelector<HTMLElement>(".composer-shell") ?? area.current,
+              })
+            }
           />
           <label className="sr-only" htmlFor="prompt">
             Message your agent

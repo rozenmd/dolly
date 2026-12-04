@@ -104,10 +104,13 @@ export function AttachmentTray({
   attachments,
   disabled,
   onRemove,
+  onPreview,
 }: {
   attachments: readonly Attachment[];
   disabled?: boolean;
   onRemove: (id: string) => void;
+  /** Opens an image's preview; the thumbnail is a button, the remove control stays separate. */
+  onPreview: (item: Attachment & { kind: "image" }, opener: HTMLElement) => void;
 }) {
   if (!attachments.length) return null;
 
@@ -118,9 +121,10 @@ export function AttachmentTray({
           key={item.id}
           className={item.kind === "image" ? "attachment" : "attachment attachment-document"}
         >
-          <AttachmentPreview item={item} />
+          <AttachmentPreview item={item} onPreview={onPreview} />
           <button
             type="button"
+            className="attachment-remove"
             aria-label={`Remove ${item.name}`}
             disabled={disabled}
             onClick={() => onRemove(item.id)}
@@ -133,11 +137,27 @@ export function AttachmentTray({
   );
 }
 
-/** A composer attachment: a screenshot's thumbnail, or a chip naming the file. */
-function AttachmentPreview({ item }: { item: Attachment }) {
+/** A composer attachment: a previewable image thumbnail, a PDF chip, or a file chip. */
+function AttachmentPreview({
+  item,
+  onPreview,
+}: {
+  item: Attachment;
+  onPreview: (item: Attachment & { kind: "image" }, opener: HTMLElement) => void;
+}) {
   switch (item.kind) {
     case "image":
-      return <img src={item.preview} alt={item.name} />;
+      return (
+        <button
+          type="button"
+          className="attachment-image"
+          aria-label={`Preview ${item.name}`}
+          aria-haspopup="dialog"
+          onClick={(event) => onPreview(item, event.currentTarget)}
+        >
+          <img src={item.preview} alt={item.name} />
+        </button>
+      );
     case "document":
       return <DocumentChip name={item.name} pages={item.pages} />;
     case "file":

@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 import * as Schema from "effect/Schema";
+import { safeFileName } from "./attachment-files";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_DOCUMENT_PAGES,
@@ -31,13 +32,18 @@ export const PromptImage = Schema.Struct({
     Schema.isMaxLength(MAX_BASE64_LENGTH),
     Schema.makeFilter((data) => decodeBase64(data, MAX_IMAGE_BYTES) !== undefined),
   ),
+  /** The file's name, for display. Older clients and older stored images omit it. */
+  name: Schema.optional(Schema.String.check(Schema.isMaxLength(255))),
 });
 
 export type PromptImage = typeof PromptImage.Type;
 
+/** A stored image block: the transcript's reference plus the owner's file name, when known. */
+export type StoredImage = ImageContent & { name?: string };
+
 /** Content-addressed keys make retries immutable and deduplicate identical uploads. */
 export async function storeImages(bucket: R2Bucket, images: readonly PromptImage[]) {
-  const blocks: ImageContent[] = [];
+  const blocks: StoredImage[] = [];
 
   for (const image of images) {
     const bytes = Buffer.from(image.data, "base64");
@@ -46,7 +52,10 @@ export async function storeImages(bucket: R2Bucket, images: readonly PromptImage
     const key = `screenshots/${image.mimeType.slice(6)}/${hash}`;
 
     await bucket.put(key, bytes, { httpMetadata: { contentType: image.mimeType } });
-    blocks.push({ type: "image", mimeType: image.mimeType, data: `r2://${key}` });
+    const block: StoredImage = { type: "image", mimeType: image.mimeType, data: `r2://${key}` };
+
+    if (image.name) block.name = safeFileName(image.name);
+    blocks.push(block);
   }
 
   return blocks;
