@@ -54,8 +54,9 @@ import {
 import { ScheduleButton } from "./schedule";
 import { CiWaitStrip } from "./ci-wait";
 import { MessageQueue } from "./queue";
+import { useDropTarget } from "../lib/drop-target";
 
-import type { Attachment } from "../lib/images";
+import { attachmentsFull, type Attachment } from "../lib/images";
 import { spawnedThreadId } from "../lib/session-threads";
 import { ThreadCards, type ThreadSession } from "./threads";
 
@@ -1162,6 +1163,11 @@ export function Composer({
 
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
 
+  // The whole window can drop files here while this composer can take them.
+  useDropTarget(!pending && !input.reading && !attachmentsFull(attachments), field, input.add, () =>
+    field.current?.focus(),
+  );
+
   // Escape twice while a run works stops it: the first press arms, a second within the window stops.
   const escArmed = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -1261,8 +1267,6 @@ export function Composer({
             event.preventDefault();
             void submit();
           }}
-          onDragOver={input.onDragOver}
-          onDrop={input.onDrop}
         >
           <AttachmentTray
             attachments={attachments}

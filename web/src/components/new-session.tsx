@@ -14,7 +14,8 @@ import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./mod
 import { RepositoryPicker } from "./repositories";
 import type { WorkerSettings } from "../lib/worker-settings";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
-import { attachmentsBody, type Attachment } from "../lib/images";
+import { attachmentsBody, attachmentsFull, type Attachment } from "../lib/images";
+import { useDropTarget } from "../lib/drop-target";
 
 /** Create the conversation only on submit; retries reuse both its ID and prompt receipt. */
 export function NewSessionComposer({
@@ -70,12 +71,21 @@ export function NewSessionComposer({
   const [created, setCreated] = useState<SavedSession | null>(null);
   const requestId = useRef<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const field = useRef<HTMLTextAreaElement>(null);
 
   const input = useAttachmentInput(
     attachments,
     setAttachments,
     setError,
     pending || Boolean(created),
+  );
+
+  // An open dialog takes window drops while its composer can take attachments.
+  useDropTarget(
+    !pending && !created && !input.reading && !attachmentsFull(attachments),
+    field,
+    input.add,
+    () => field.current?.focus(),
   );
 
   useEffect(() => {
@@ -173,14 +183,11 @@ export function NewSessionComposer({
       bare
       onClose={onClose}
     >
-      <form
-        className="new-session-form"
-        onSubmit={(event) => void submit(event)}
-        onDragOver={input.onDragOver}
-        onDrop={input.onDrop}
-      >
+      <form className="new-session-form" onSubmit={(event) => void submit(event)}>
         <fieldset
-          disabled={pending || input.reading || Boolean(created)}
+          // Reading attachments must not disable the field the drop focuses afterwards; the
+          // Create button and submit already wait for the read.
+          disabled={pending || Boolean(created)}
           className="new-session-fields"
         >
           <RepositoryPicker
@@ -197,6 +204,7 @@ export function NewSessionComposer({
           <Textarea
             id="new-session-prompt"
             name="content"
+            ref={field}
             placeholder={
               orchestrator
                 ? "What area should it own? For example: the public API in api/"

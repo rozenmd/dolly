@@ -2,10 +2,10 @@ import {
   DocumentTextIcon as DocumentIcon,
   PaperClipIcon as FileIcon,
 } from "@heroicons/react/24/outline";
-import { useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useRef, useState, type ClipboardEvent } from "react";
 import { attachmentsFull, formatSize, readAttachments, type Attachment } from "../lib/images";
 
-/** Paste, drop and file-picker handlers that append files of any kind to a composer. */
+/** Paste and file-picker handlers that append files of any kind to a composer. */
 export function useAttachmentInput(
   attachments: readonly Attachment[],
   onChange: (next: Attachment[]) => void,
@@ -50,14 +50,6 @@ export function useAttachmentInput(
       if (!files.length) return;
       event.preventDefault();
       void add(files);
-    },
-    onDragOver(event: DragEvent) {
-      if (event.dataTransfer.types.includes("Files")) event.preventDefault();
-    },
-    onDrop(event: DragEvent) {
-      if (!event.dataTransfer.files.length) return;
-      event.preventDefault();
-      void add(Array.from(event.dataTransfer.files));
     },
   };
 }
