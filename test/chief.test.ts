@@ -273,6 +273,12 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("without registering a session_turn wait on the orchestrator");
   expect(bodies[0]).toContain("arm a deadline check with schedule_prompt");
   expect(bodies[0]).toContain("cancel it with cancel_scheduled_prompt when the callback arrives");
+  // A pull request's status is re-read in the turn that mentions it, relayed reports included.
+  expect(bodies[0]).toContain("Re-read a pull request before pointing the owner at it.");
+  expect(bodies[0]).toContain("never ask the owner to merge one that is already merged");
+  expect(bodies[0]).toContain("leave out a pull request you didn't re-read this turn");
+  expect(bodies[0]).toContain("their report may be hours old");
+  expect(bodies[0]).toContain("A read_pull_request is coordination, not investigation.");
   // A web-app session: the dolly tool lists sessions for it, marking the chief.
   expect(bodies[1]).toContain(String.raw`\"chief\":true`);
   expect(bodies[1]).toContain(work);
@@ -490,6 +496,10 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("You are an orchestrator");
   expect(bodies[0]).toContain("Use send_to_session to that sender only for a decision");
   expect(bodies[0]).toContain("one consolidated final result with links");
+  // It re-reads a pull request before pointing the owner at it, as the chief does.
+  expect(bodies[0]).toContain("Re-read a pull request before pointing the owner at it.");
+  expect(bodies[0]).toContain("leave out a pull request you didn't re-read this turn");
+  expect(bodies[0]).not.toContain("their report may be hours old");
   expect(bodies[0]).not.toContain("chief of staff");
   // Investigations go to workers, never into the orchestrator's own turn.
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
