@@ -481,11 +481,11 @@ select.input {
   pointer-events: none;
 }
 /* Shown actions take the time's place; with a pointer, the title also makes room for both. */
-.workspace-item:has(.workspace-actions):hover .workspace-time,
-.workspace-item:has(.workspace-actions):focus-within .workspace-time {
-  opacity: 0;
-}
 @media (hover: hover) {
+  .workspace-item:has(.workspace-actions):hover .workspace-time,
+  .workspace-item:has(.workspace-actions):focus-within .workspace-time {
+    opacity: 0;
+  }
   .workspace-item:has(.workspace-actions):hover .workspace-row,
   .workspace-item:has(.workspace-actions):focus-within .workspace-row {
     padding-right: 94px;
@@ -495,6 +495,13 @@ select.input {
 .workspace-item:focus-within :is(.workspace-rename, .workspace-pin, .workspace-archive) {
   opacity: 1;
   pointer-events: auto;
+}
+/* An orchestrator row has Rename only, so its title makes room for one button, not three. */
+@media (hover: hover) {
+  .workspace-item:has(.workspace-actions-orchestrator):hover .workspace-row,
+  .workspace-item:has(.workspace-actions-orchestrator):focus-within .workspace-row {
+    padding-right: 36px;
+  }
 }
 /* Touch screens keep archive in reach, and pin and rename from the header, so titles keep their room. */
 @media (hover: none) {
@@ -506,7 +513,8 @@ select.input {
     opacity: 1;
     pointer-events: auto;
   }
-  .workspace-item:has(.workspace-actions) .workspace-time {
+  /* Only a row with an Archive gives up its time for it; an orchestrator's row has none, so it keeps it. */
+  .workspace-item:has(.workspace-archive) .workspace-time {
     opacity: 0;
   }
 }

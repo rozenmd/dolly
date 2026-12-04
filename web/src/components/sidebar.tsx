@@ -283,7 +283,9 @@ function SidebarRow({
           </button>
         )}
         {!row.archived && !rename.editing && (
-          <div className="workspace-actions">
+          <div
+            className={`workspace-actions ${row.orchestrator ? "workspace-actions-orchestrator" : ""}`}
+          >
             <IconButton
               label={`Rename workspace: ${row.title}`}
               className="workspace-rename"
@@ -302,13 +304,16 @@ function SidebarRow({
                 <PinIcon off={pinned} />
               </IconButton>
             )}
-            <IconButton
-              label={`Archive workspace: ${row.title}`}
-              className="workspace-archive"
-              onClick={() => onArchive(row.id)}
-            >
-              <ArchiveBoxIcon />
-            </IconButton>
+            {/* An orchestrator archives from its session's header, not from a row's hover actions. */}
+            {!row.orchestrator && (
+              <IconButton
+                label={`Archive workspace: ${row.title}`}
+                className="workspace-archive"
+                onClick={() => onArchive(row.id)}
+              >
+                <ArchiveBoxIcon />
+              </IconButton>
+            )}
           </div>
         )}
       </div>
