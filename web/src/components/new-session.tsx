@@ -16,6 +16,8 @@ import type { WorkerSettings } from "../lib/worker-settings";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
 import { attachmentsBody, attachmentsFull, type Attachment } from "../lib/images";
 import { useDropTarget } from "../lib/drop-target";
+import { ImagePreview } from "./image-preview";
+import type { PreviewImage } from "../lib/image-preview";
 
 /** Create the conversation only on submit; retries reuse both its ID and prompt receipt. */
 export function NewSessionComposer({
@@ -72,6 +74,8 @@ export function NewSessionComposer({
   const requestId = useRef<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const field = useRef<HTMLTextAreaElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const [preview, setPreview] = useState<PreviewImage | null>(null);
 
   const input = useAttachmentInput(
     attachments,
@@ -162,6 +166,7 @@ export function NewSessionComposer({
         requestId: requestId.current,
         ...attachmentsBody(attachments),
       });
+      setPreview(null);
       onCreated(session);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not start the session.");
@@ -183,7 +188,11 @@ export function NewSessionComposer({
       bare
       onClose={onClose}
     >
-      <form className="new-session-form" onSubmit={(event) => void submit(event)}>
+      <form
+        ref={form}
+        className={preview ? "new-session-form preview-live" : "new-session-form"}
+        onSubmit={(event) => void submit(event)}
+      >
         <fieldset
           // Reading attachments must not disable the field the drop focuses afterwards; the
           // Create button and submit already wait for the read.
@@ -229,7 +238,19 @@ export function NewSessionComposer({
           <AttachmentTray
             attachments={attachments}
             disabled={input.reading}
-            onRemove={(id) => setAttachments(attachments.filter((item) => item.id !== id))}
+            onRemove={(id) => {
+              if (preview?.id === id) setPreview(null);
+              setAttachments(attachments.filter((item) => item.id !== id));
+            }}
+            onPreview={(item, opener) =>
+              setPreview({
+                src: item.preview,
+                name: item.name,
+                id: item.id,
+                opener,
+                composer: form.current,
+              })
+            }
           />
         </fieldset>
         {error && (
@@ -325,6 +346,12 @@ export function NewSessionComposer({
           </button>
         </div>
       </form>
+      <ImagePreview
+        image={preview}
+        onClose={() => setPreview(null)}
+        fallback={() => field.current}
+        withinDialog
+      />
     </Modal>
   );
 }

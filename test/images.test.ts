@@ -20,12 +20,18 @@ import {
 beforeEach(reset);
 
 it("stores binary screenshots in private R2 and resolves references without mutating history", async () => {
-  const image = { mimeType: "image/png", data: btoa("screenshot bytes") } as const;
+  const image = {
+    mimeType: "image/png",
+    data: btoa("screenshot bytes"),
+    name: "shot.png",
+  } as const;
+
   const blocks = await storeImages(env.SCREENSHOTS, [image]);
   const messages = [{ role: "user", timestamp: 1, content: blocks }] as const;
   const [block] = blocks;
 
   expect(block.data).toMatch(/^r2:\/\/screenshots\/png\/[a-f0-9]{64}$/);
+  expect(block.name).toBe("shot.png");
   expect(JSON.stringify(messages)).not.toContain(image.data);
   const object = await env.SCREENSHOTS.get(block.data.slice(5));
 

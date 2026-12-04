@@ -205,7 +205,7 @@ type PromptDocumentBody = { name: string; mimeType: string; pages: number; data:
 
 /** The prompt body's attachment fields. */
 type AttachmentsBody = {
-  images?: { mimeType: string; data: string }[];
+  images?: { mimeType: string; data: string; name?: string }[];
   documents?: PromptDocumentBody[];
   files?: { name: string; data: string }[];
 };
@@ -216,7 +216,7 @@ export function attachmentsBody(attachments: readonly Attachment[]) {
 
   for (const item of attachments)
     if (item.kind === "image")
-      (body.images ??= []).push({ mimeType: item.mimeType, data: item.data });
+      (body.images ??= []).push({ mimeType: item.mimeType, data: item.data, name: item.name });
     else if (item.kind === "file") (body.files ??= []).push({ name: item.name, data: item.data });
     else
       (body.documents ??= []).push({

@@ -689,7 +689,10 @@ describe("session transcript", () => {
     ]);
   });
 
-  it("counts referenced screenshots without exposing their storage references as prompt text", () => {
+  it("serves referenced screenshots without exposing their storage references as prompt text", () => {
+    const png = "a".repeat(64);
+    const jpeg = "b".repeat(64);
+
     const snapshot = Schema.decodeUnknownSync(Snapshot)({
       entries: [
         {
@@ -701,8 +704,14 @@ describe("session transcript", () => {
               timestamp: 1000,
               content: [
                 { type: "text", text: "Review this" },
-                { type: "image", mimeType: "image/png", data: "r2://screenshots/png/one" },
-                { type: "image", mimeType: "image/jpeg", data: "r2://screenshots/jpeg/two" },
+                {
+                  type: "image",
+                  mimeType: "image/png",
+                  data: `r2://screenshots/png/${png}`,
+                  name: "shot.png",
+                },
+                { type: "image", mimeType: "image/jpeg", data: `r2://screenshots/jpeg/${jpeg}` },
+                { type: "image", mimeType: "image/png", data: "r2://screenshots/png/not-a-hash" },
               ],
             },
           ],
@@ -714,7 +723,10 @@ describe("session transcript", () => {
     expect(turnsFromSnapshot(snapshot)[0]?.prompt).toEqual({
       text: "Review this",
       at: 1000,
-      images: 2,
+      images: [
+        { src: `/api/screenshots/png/${png}`, name: "shot.png" },
+        { src: `/api/screenshots/jpeg/${jpeg}`, name: "image.jpg" },
+      ],
     });
   });
 

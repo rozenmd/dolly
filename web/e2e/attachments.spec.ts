@@ -4,7 +4,11 @@ import { expect, test } from "./browser";
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 
-type Prompt = { content: string; requestId: string; images?: { mimeType: string; data: string }[] };
+type Prompt = {
+  content: string;
+  requestId: string;
+  images?: { mimeType: string; data: string; name?: string }[];
+};
 
 test("attaches screenshots in both composers with picker, paste and drop, and preserves retry IDs", async ({
   page,
@@ -87,7 +91,7 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
   await expect(dialog.getByRole("img", { name: "initial.png" })).toBeVisible();
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  expect(sent[0].images).toEqual([{ mimeType: "image/png", data: png }]);
+  expect(sent[0].images).toEqual([{ mimeType: "image/png", data: png, name: "initial.png" }]);
 
   const composer = page.locator("form.composer");
   const prompt = page.getByRole("textbox", { name: "Message your agent" });
@@ -129,7 +133,7 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
     expect(attempts[1]).toEqual(attempts[0]);
   }
 
-  expect(sent[1].images).toEqual([{ mimeType: "image/png", data: png }]);
+  expect(sent[1].images).toEqual([{ mimeType: "image/png", data: png, name: "pasted.png" }]);
   expect(sent[3].images).toBeUndefined();
 
   // A screenshot alone is a complete message: no text needed.
@@ -150,7 +154,9 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
 
   expect(screenshotOnly).toHaveLength(2);
   expect(screenshotOnly[1]).toEqual(screenshotOnly[0]);
-  expect(screenshotOnly[0].images).toEqual([{ mimeType: "image/png", data: png }]);
+  expect(screenshotOnly[0].images).toEqual([
+    { mimeType: "image/png", data: png, name: "only.png" },
+  ]);
   expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v1"))).not.toContain(
     png,
   );

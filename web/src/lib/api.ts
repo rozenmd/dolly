@@ -189,7 +189,8 @@ export type Turn = {
   prompt?: {
     text: string;
     at?: number;
-    images?: number;
+    /** Attached images, served from the private screenshot route. */
+    images?: { src: string; name: string }[];
     /** Attached PDFs, shown as chips. */
     documents?: DocumentSummary[];
     /** Other attached files, written into the sandbox and shown as chips. */
@@ -396,10 +397,25 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         };
 
       const images = Schema.is(Schema.String)(message.content)
-        ? 0
-        : message.content.filter((block) => block.type === "image").length;
+        ? []
+        : message.content.flatMap((block) => {
+            const match =
+              block.type === "image" && block.data
+                ? /^r2:\/\/screenshots\/(png|jpeg|gif|webp)\/([a-f0-9]{64})$/.exec(block.data)
+                : null;
 
-      if (images) prompt.images = images;
+            if (!match) return [];
+            const extension = match[1] === "jpeg" ? "jpg" : match[1];
+
+            return [
+              {
+                src: `/api/screenshots/${match[1]}/${match[2]}`,
+                name: block.name || `image.${extension}`,
+              },
+            ];
+          });
+
+      if (images.length) prompt.images = images;
 
       const documents = messageDocuments(message.content);
 
@@ -639,7 +655,7 @@ export type ApiBody = {
   requestId?: string;
   /** When a scheduled message is sent, as ISO 8601. */
   at?: string;
-  images?: readonly { mimeType: string; data: string }[];
+  images?: readonly { mimeType: string; data: string; name?: string }[];
   /** Attached PDFs, sent to the model as the files themselves. */
   documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
   /** Other files, written into the session's sandbox for the agent to read. */

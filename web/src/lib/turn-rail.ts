@@ -184,7 +184,7 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
       ? promptPreview(sessionMessagePreview(delivered))
       : promptPreview(
           turn.prompt.text,
-          turn.prompt.images,
+          turn.prompt.images?.length,
           turn.prompt.documents?.length,
           turn.prompt.files?.length,
         );
