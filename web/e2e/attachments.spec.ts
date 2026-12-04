@@ -133,7 +133,7 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
     expect(attempts[1]).toEqual(attempts[0]);
   }
 
-  expect(sent[1].images).toEqual([{ mimeType: "image/png", data: png, name: "pasted.png" }]);
+  expect(sent[1].images).toEqual([{ mimeType: "image/png", data: png, name: "dropped.png" }]);
   expect(sent[3].images).toBeUndefined();
 
   // A screenshot alone is a complete message: no text needed.
