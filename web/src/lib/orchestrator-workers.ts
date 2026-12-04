@@ -80,9 +80,11 @@ function savedChoices(storage: StorageLike | undefined): string | null {
 }
 
 /**
- * Flip one orchestrator's choice in the latest stored map, so toggling in one tab doesn't erase
- * another tab's saved choices. When storage holds nothing (or can't be read), start from this
- * tab's map. The merged, pruned map is written and returned for rendering.
+ * Flip the choice the owner saw in this tab, merged into the latest stored map so toggling in one
+ * tab doesn't erase another tab's saved choices. The next value comes from `current` (what
+ * rendered the button): a stale tab whose stored map already shows the row expanded still opens
+ * its workers on the first "Show workers" click, rather than reading the newer value and hiding
+ * them. When storage holds nothing (or can't be read), the whole base is this tab's map.
  */
 export function toggleExpandedOrchestrator(
   id: string,
@@ -92,7 +94,7 @@ export function toggleExpandedOrchestrator(
 ): Record<string, boolean> {
   const saved = savedChoices(storage);
   const base = saved === null ? current : readExpandedOrchestrators(storage);
-  const merged = pruneExpandedOrchestrators({ ...base, [id]: !workersExpanded(base, id) }, live);
+  const merged = pruneExpandedOrchestrators({ ...base, [id]: !workersExpanded(current, id) }, live);
 
   writeExpandedOrchestrators(merged, live, storage);
 

@@ -299,6 +299,30 @@ test("merges a toggle into another tab's saved choice instead of erasing it", as
   ).toBeVisible();
 });
 
+test("a stale tab's first Show click keeps another tab's expansion", async ({ page }) => {
+  const api = item(page, "Own the public API");
+  const toggle = api.locator(".workspace-workers-toggle");
+
+  // Let this tab hydrate on the empty map and render "Show".
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+  // Another tab expands platform after this page read the map; this page still says "Show".
+  await page.evaluate(
+    (name) => localStorage.setItem(name, JSON.stringify({ platform: true })),
+    key,
+  );
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+  await toggle.click();
+
+  // The click follows what this tab rendered: it opens, rather than flipping storage's true to false.
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    orchestrators(page).locator(".workspace-child").filter({ hasText: "Add rate limit headers" }),
+  ).toBeVisible();
+  expect(await stored(page)).toEqual({ platform: true });
+});
+
 test("keeps the rolled-up attention and working dots while collapsed", async ({ page }) => {
   const api = row(page, "Own the public API");
   const search = row(page, "Own search");

@@ -68,10 +68,32 @@ describe("orchestrator workers", () => {
     expect(merged).toEqual({ billing: true, platform: true });
     expect(JSON.parse(saved.value() ?? "{}")).toEqual({ billing: true, platform: true });
 
-    // Toggling the same id flips it, still keeping the other id.
+    // Toggling the same id flips what this tab rendered, still keeping the other id.
     expect(
-      toggleExpandedOrchestrator("billing", { platform: true }, ["platform", "billing"], saved),
+      toggleExpandedOrchestrator(
+        "billing",
+        { platform: true, billing: true },
+        ["platform", "billing"],
+        saved,
+      ),
     ).toEqual({ platform: true, billing: false });
+  });
+
+  it("flips what this tab rendered, so a stale tab's first Show click opens", () => {
+    // Another tab expanded platform after this one read the map: the button still says Show.
+    const saved = storage(JSON.stringify({ platform: true }));
+
+    expect(toggleExpandedOrchestrator("platform", {}, ["platform"], saved)).toEqual({
+      platform: true,
+    });
+    expect(JSON.parse(saved.value() ?? "{}")).toEqual({ platform: true });
+
+    // A tab that rendered it expanded collapses on its click, even if storage already says false.
+    const stale = storage(JSON.stringify({ platform: false }));
+
+    expect(toggleExpandedOrchestrator("platform", { platform: true }, ["platform"], stale)).toEqual(
+      { platform: false },
+    );
   });
 
   it("falls back to this tab's map when browser storage is unavailable", () => {
