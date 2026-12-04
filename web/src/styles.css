@@ -4162,7 +4162,10 @@ label.connection-row {
   opacity: 0;
   pointer-events: none;
 }
-.drop-overlay:popover-open,
+.drop-overlay:popover-open {
+  display: grid;
+  place-items: center;
+}
 .drop-overlay[data-fallback="true"] {
   display: grid;
   place-items: center;

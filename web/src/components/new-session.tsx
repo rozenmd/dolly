@@ -228,6 +228,7 @@ export function NewSessionComposer({
           />
           <AttachmentTray
             attachments={attachments}
+            disabled={input.reading}
             onRemove={(id) => setAttachments(attachments.filter((item) => item.id !== id))}
           />
         </fieldset>
