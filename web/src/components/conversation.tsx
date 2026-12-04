@@ -445,9 +445,6 @@ function seekingEntry(seeking: string | undefined) {
 function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number } & ThreadLookup) {
   const started = turn.prompt?.at ?? turn.startedAt;
 
-  const silent =
-    !turn.running && !turn.answer && !turn.failure && !turn.interrupted && turn.items.length > 0;
-
   // Threads this turn started stay visible as cards even when the work log is folded.
   const spawned = turn.items.flatMap((item) =>
     item.kind === "steps"
@@ -536,14 +533,18 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
       {turn.answer && (
         <Answer id={turn.answer.id} text={turn.answer.text} at={turn.endedAt} now={now} />
       )}
-      {turn.interrupted && (
-        <p className="run-notice interrupted" role="status">
-          Interrupted to send your next message.
-        </p>
+      {turn.ownerQuestion && (
+        <Answer
+          id={turn.ownerQuestion.id}
+          text={turn.ownerQuestion.text}
+          at={turn.endedAt}
+          now={now}
+          question
+        />
       )}
-      {silent && (
-        <p className="run-notice" role="status">
-          The agent finished without a final reply. Its last messages are in the work log above.
+      {turn.interrupted && (
+        <p className="interrupted-notice" role="status">
+          Interrupted to send your next message.
         </p>
       )}
       {turn.failure && (
@@ -803,9 +804,8 @@ function useDisclosure(id: string, initial: boolean) {
 }
 
 function WorkLog({ turn, now }: { turn: Turn; now: number }) {
-  // The work log is opened once when it appears (if running, failed, or
-  // finished without a final reply, so nothing the agent wrote is hidden) and
-  // is otherwise left entirely to the user.
+  // The work log is opened once when it appears (if running, failed, or with no answer yet, so
+  // nothing the agent wrote is hidden) and is otherwise left entirely to the user.
   const [open, setOpen] = useState(() => turn.running || Boolean(turn.failure) || !turn.answer);
 
   const disclosure = {
@@ -1049,7 +1049,23 @@ function stepPlaceholder(status: Step["status"]) {
   }
 }
 
-function Answer({ id, text, at, now }: { id: string; text: string; at?: number; now: number }) {
+/**
+ * A turn's reply, and also the question an answerless turn put to the owner: the same text and
+ * actions, labelled so the owner knows the turn is waiting on them rather than finished.
+ */
+function Answer({
+  id,
+  text,
+  at,
+  now,
+  question = false,
+}: {
+  id: string;
+  text: string;
+  at?: number;
+  now: number;
+  question?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
 
@@ -1064,7 +1080,12 @@ function Answer({ id, text, at, now }: { id: string; text: string; at?: number; 
   }
 
   return (
-    <article className="answer" aria-label="assistant message" data-message={id}>
+    <article
+      className="answer"
+      aria-label={question ? "question for you" : "assistant message"}
+      data-message={id}
+    >
+      {question && <p className="answer-label">Question for you</p>}
       <Prose text={text} />
       <div className="answer-actions">
         {at !== undefined && <time dateTime={new Date(at).toISOString()}>{ago(at, now)}</time>}

@@ -395,6 +395,9 @@ const TURN_KEEPALIVE_MS = 60_000;
 /** A turn keep-alive with no model request for this long stops: past the longest shell timeout. */
 const TURN_KEEPALIVE_MAX_MS = 70 * 60_000;
 
+/** A transcript view with its tool results redacted, and those already-redacted texts. */
+type RedactedView<T> = { value: T; redacted: Set<string> };
+
 export class Agent extends DurableObject<Env> {
   private harness!: Harness;
   private models!: ReturnType<typeof createModels>;
@@ -6013,6 +6016,46 @@ export class Agent extends DurableObject<Env> {
     return { ...value, docs: { ...value.docs, [OWNER_INPUTS_DOC]: owner ?? { submissions: [] } } };
   }
 
+  /**
+   * A transcript view whose ask_owner results are redacted value by value. The browser parses that
+   * result for `ok` and `question`, and redacting its encoded JSON as text can eat the backslash
+   * of an escaped quote (a `DB_PASSWORD="…"` in a question), leaving invalid JSON. Only ask_owner:
+   * its keys are fixed, while another tool's result may key a credential by its own value, which
+   * the text-level redaction the other results keep must still mask. The texts returned in
+   * `redacted` are already redacted: the serializer passes them through instead of redacting them
+   * again as text.
+   */
+  private redactAskOwnerResults<
+    T extends ConversationView | Awaited<ReturnType<typeof historyPage>>,
+  >(value: T, secrets: readonly string[]): RedactedView<T> {
+    const redacted = new Set<string>();
+
+    const entries = value.entries.map((entry) =>
+      entry.model
+        ? {
+            ...entry,
+            model: entry.model.map((message) =>
+              message.role === "toolResult" && message.toolName === ASK_OWNER_TOOL_NAME
+                ? {
+                    ...message,
+                    content: message.content.map((block) => {
+                      if (block.type !== "text") return block;
+
+                      const text = redactText(block.text, secrets);
+                      redacted.add(text);
+
+                      return { ...block, text };
+                    }),
+                  }
+                : message,
+            ),
+          }
+        : entry,
+    );
+
+    return { value: { ...value, entries }, redacted };
+  }
+
   private serializeTranscript(
     value:
       | ConversationView
@@ -6021,10 +6064,21 @@ export class Agent extends DurableObject<Env> {
   ) {
     return this.credentials.secrets.pipe(
       Effect.map((secrets) => {
-        return JSON.stringify(value, (key, item) => {
+        const { value: view, redacted } =
+          "entries" in value
+            ? this.redactAskOwnerResults(value, secrets)
+            : { value, redacted: new Set<string>() };
+
+        return JSON.stringify(view, (key, item) => {
           if (!Predicate.isString(item)) return item;
 
           if (OAUTH_FIELD.test(key)) return "[redacted]";
+
+          // An ask_owner result was already redacted value by value; redacting its encoded JSON
+          // again as text would eat the quote after a masked token (`Bearer [redacted]` then an
+          // escaped newline). Every other string, such as another tool's result or a pasted JSON
+          // log, is redacted as plain text, which also masks a credential used as a JSON key.
+          if (redacted.has(item)) return item;
 
           return redact(item, secrets);
         });

@@ -15,6 +15,7 @@ import { parseScheduledMessage } from "../../../src/schedule-message";
 import { parseCiWaitMessage, type CiWaitOutcome } from "../../../src/ci-wait-message";
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
 import { stepDetail } from "../../../src/tool-activity";
+import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
 
 export { Snapshot } from "../../../src/transcript";
@@ -207,6 +208,8 @@ export type Turn = {
   };
   items: TurnItem[];
   answer?: { id: string; text: string };
+  /** A settled turn's last successful ask_owner question, shown where an answer would be. */
+  ownerQuestion?: { id: string; text: string };
   steps: number;
   startedAt?: number;
   endedAt?: number;
@@ -266,10 +269,56 @@ function messageDocuments(content: (typeof Message.Type)["content"]) {
       });
 }
 
+/** What ask_owner returns (agent.ts's askOwner): `ok` says whether the question was accepted. */
+const AskResult = Schema.Struct({ ok: Schema.Boolean, question: Schema.optional(Schema.String) });
+
+const AskOwnerArguments = Schema.Struct({ question: Schema.String });
+
+/** The question an ask_owner call's arguments carry, when it is one and they hold a question. */
+function askedQuestion(block: { name?: string | undefined; arguments?: unknown }) {
+  if (block.name !== ASK_OWNER_TOOL_NAME) return undefined;
+
+  const input = Option.getOrUndefined(
+    Schema.decodeUnknownOption(AskOwnerArguments)(block.arguments),
+  );
+
+  return input?.question.trim() || undefined;
+}
+
+/**
+ * The last successful ask_owner call in a turn: its question, keyed by the step it became. A failed
+ * or refused call (a spawned session answers `ok: false`) doesn't count.
+ */
+function lastQuestion(turn: Turn, asked: Map<string, string>) {
+  for (const item of [...turn.items].reverse()) {
+    if (item.kind !== "steps") continue;
+
+    for (const step of [...item.steps].reverse()) {
+      if (step.name !== ASK_OWNER_TOOL_NAME || step.status !== "done") continue;
+
+      const result = Option.getOrUndefined(
+        Schema.decodeUnknownOption(Schema.fromJsonString(AskResult))(step.output),
+      );
+
+      if (result?.ok !== true) continue;
+
+      // The tool's result repeats what the call asked, for a window that starts after the call.
+      const text = (asked.get(step.id) ?? result.question ?? "").trim();
+
+      return text ? { id: step.id, text } : undefined;
+    }
+  }
+
+  return undefined;
+}
+
 /** Groups a flat Pi transcript into prompt/response turns, folding tool calls into steps. */
 export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
   const turns: Turn[] = [];
   const calls = new Map<string, Step>();
+  // The question each ask_owner call asked, by the step it became, until its result says whether
+  // it counted. The transcript's arguments are redacted like the rest of the view.
+  const asked = new Map<string, string>();
   const entryTurns = new Map<number, Turn>();
   // Turns whose latest saved assistant message ended the reply (`stop`): its text is the answer
   // even while the run winds down, so it doesn't jump from the work log once the run ends.
@@ -449,6 +498,10 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
 
         if (message.timestamp !== undefined) step.startedAt = message.timestamp;
         addStep(turn, step);
+
+        const question = askedQuestion(block);
+
+        if (question) asked.set(step.id, question);
       } else if (block.text && hideText) split = true;
       else if (block.text) {
         const last = turn.items.at(-1);
@@ -551,6 +604,22 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
 
           if (diff) step.diff = diff;
         }
+
+    // A settled turn whose last tool call left no reply still leaves the owner the question it
+    // asked: not a stopped or failed turn, and never instead of a reply that is already there.
+    // Only the newest turn: a stop lives in the live run failure, which the next prompt clears, so
+    // an older stopped turn can't be told from one that ended after its call.
+    if (
+      turn === turns.at(-1) &&
+      !turn.running &&
+      !turn.failure &&
+      !turn.interrupted &&
+      !turn.answer
+    ) {
+      const ownerQuestion = lastQuestion(turn, asked);
+
+      if (ownerQuestion) turn.ownerQuestion = ownerQuestion;
+    }
   }
 
   return turns;

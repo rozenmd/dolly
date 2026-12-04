@@ -1078,6 +1078,12 @@ select.input {
 .answer {
   margin-top: 20px;
 }
+.answer-label {
+  margin: 0 0 6px;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 500;
+}
 .answer-actions {
   display: flex;
   align-items: center;
@@ -2906,15 +2912,8 @@ code.summary-label {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.run-notice {
-  margin: 16px 0;
-  padding: 14px 16px;
-  border: 1px solid var(--amber);
-  border-radius: 10px;
-  background: var(--surface);
-}
 /* Interrupted on purpose ("Interrupt and send now"): a quiet note, not a warning. */
-.run-notice.interrupted {
+.interrupted-notice {
   margin: 8px 0 0;
   padding: 0;
   border: 0;
