@@ -1,6 +1,7 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import "@fontsource-variable/inter";
 import "../styles.css";
+import { WindowDropZone } from "../components/drop-overlay";
 
 export const Route = createRootRoute({
   head: () => ({
@@ -23,6 +24,7 @@ function Root() {
       <body>
         <Outlet />
         <Scripts />
+        <WindowDropZone />
       </body>
     </html>
   );
