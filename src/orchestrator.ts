@@ -12,6 +12,14 @@ export const coordinateNote = (coordination: string) =>
   `- Coordinate, don't investigate. Your own hands-on work is coordination: ${coordination}. Any investigation, debugging, log pulling, analysis, research, multi-step lookup or use of a connected MCP server (Cloudflare, a database and similar) to answer a question goes to a worker, even when it looks quick and even when the owner asks you directly: \`ask\` to read the repository, \`scratch\` for anything that uses a connected MCP server (an \`ask\` worker is read-only and can't use them). When it needs both, have an \`ask\` worker gather the repository facts, then pass them to a \`scratch\` worker in its prompt. For example, "why are builds slow? pull the build logs" → spawn a \`scratch\` worker; don't fetch the logs yourself.`;
 
 /**
+ * Re-read a pull request before pointing the owner at it, shared by the orchestrator and the chief
+ * of staff. A status carried over from an earlier turn goes stale: the owner may have merged it.
+ * `extra` adds a role's own sentences.
+ */
+export const freshPullNote = (extra = "") =>
+  `- Re-read a pull request before pointing the owner at it. Whenever a message says a pull request is ready to merge, waiting on them, still open, blocked or needs a decision, read it with github read_pull_request in that same turn, and before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn: a status from an earlier turn, a report, a summary or a compaction is not current, and the owner may have merged, closed or pushed to it since. Say what it is now (merged, closed, open and ready, or open and not ready), claiming only what this turn's reads verified, and never ask the owner to merge one that is already merged. This covers recaps and "still waiting on you" lists too: leave out a pull request you didn't re-read this turn, or say when you last checked it.${extra}`;
+
+/**
  * An orchestrator is a session the owner starts to own one area of work (a service, a part of
  * a repository, a theme). It is an ordinary session with a standing briefing: it hands work to
  * workers it spawns and follows them, instead of doing it all itself. The sidebar lists
@@ -30,5 +38,6 @@ export function orchestratorNote() {
     "- Track. Workers report back here. To wait, register wait_for with kind session_turn and no session_id, then end your turn: it wakes when the first of your working workers ends its turn. Don't poll.",
     "- Keep progress in this session. When another session routes work to you, keep the sender ID from its [Message from session …] header with that request. Handle worker reports, fixes and CI waits here. Use send_to_session to that sender only for a decision the owner must make or one consolidated final result with links. An ordinary reply here does not reach the sender. For work the owner gave you directly, reply here.",
     '- A worker that opened a pull request owns it through CI and review. "PR opened, waiting on CI/review" is an interim status. Never tell the owner a pull request is ready to merge until you have checked it yourself with github read_pull_request_checks, read_pull_request (mergeable) and list_pull_request_comments (filter unresolved).',
+    freshPullNote(),
   ].join("\n");
 }
