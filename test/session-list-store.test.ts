@@ -3,6 +3,7 @@ import { reset, runInDurableObject, SELF, abortAllDurableObjects } from "cloudfl
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
+import { Effect } from "effect";
 import { GitHubThreads } from "../src/github-inbox";
 import { DIRTY_LIMIT } from "../src/session-list-store";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
@@ -779,6 +780,79 @@ it("keeps the table's rows across an eviction and serves them without a live bui
   expect(served.ready).toBe(true);
   expect(served.size).toBe(1);
   expect(served.rows).toEqual(first);
+});
+
+it("folds the stored-row wake into the existing alarm without clobbering it", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const now = Date.now();
+
+    agent["sessionListWake"] = now + 5_000;
+    await Effect.runPromise(agent["arm"]({ active: false, at: now + 10_000 }));
+
+    const table = await state.storage.getAlarm();
+
+    agent["sessionListWake"] = undefined;
+    await Effect.runPromise(agent["arm"]({ active: false, at: now + 1_000 }));
+
+    return { table, harness: await state.storage.getAlarm() };
+  });
+
+  expect(result.table).toBeLessThanOrEqual(Date.now() + 5_000);
+  expect(result.harness).toBeLessThanOrEqual(Date.now() + 1_000);
+});
+
+it("drives a dirty fill to ready from the alarm with no further list requests", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      for (let index = 0; index < 120; index++)
+        await tx.createConversation({ ownership: { kind: "ownerless" } });
+    }, BACKGROUND_CONTEXT);
+  });
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+
+  try {
+    const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const base = Date.now();
+
+      vi.setSystemTime(base);
+
+      const globals = await agent["listGlobals"]();
+
+      // One initial request's live build, then a row-shape adoption leaves every stored row
+      // dirty. From here the alarm drives the table; no list request is made until the end.
+      await agent["liveSessions"]("all", undefined, globals);
+      agent["sessionList"].markAllDirty();
+      state.storage.sql.exec("DELETE FROM session_list_meta WHERE key = 'filled'");
+      agent["sessionList"].requestMaintenance();
+
+      await agent["sessionListMaintenance"](globals.redaction, globals);
+      agent["sessionListWake"] = base + 2_000;
+
+      for (let slice = 1; slice < 20 && !agent["sessionList"].ready(globals.redaction); slice++) {
+        vi.setSystemTime(base + slice * 2_000);
+        await agent.alarm();
+      }
+
+      const stored = await agent["storedSessions"]("all", undefined, globals);
+
+      return {
+        ready: agent["sessionList"].ready(globals.redaction),
+        dirty: agent["sessionList"].dirtyCount(),
+        path: stored.path,
+        rows: stored.sessions.length,
+        nextWake: agent["sessionListWake"],
+      };
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.dirty).toBe(0);
+    expect(result.path).toBe("stored");
+    expect(result.rows).toBe(120);
+    expect(result.nextWake).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 async function list() {

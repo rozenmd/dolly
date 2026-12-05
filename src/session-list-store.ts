@@ -83,6 +83,7 @@ const FILL_CURSOR_KEY = "session-list:fill-cursor";
 const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
 const FILL_ACTIVE_KEY = "fill-active";
 const FILL_RESTARTS_KEY = "fill-restarts";
+const MAINTENANCE_KEY = "maintenance";
 const LAST_TASK_PREFIX = "last-";
 
 /** What a served scope needs: the row JSON in order, the lineage walk's inputs and the counts. */
@@ -391,6 +392,44 @@ export class SessionListStore {
       this.sql
         .exec<{ count: number }>("SELECT COUNT(*) AS count FROM session_list_dirty")
         .toArray()[0]?.count ?? 0
+    );
+  }
+
+  /**
+   * Mark that a list request has work for the table. The marker is durable, so an alarm remains
+   * meaningful after an object reset; an unrelated alarm must not start a fill merely because the
+   * table exists.
+   */
+  requestMaintenance() {
+    this.setMeta(MAINTENANCE_KEY, "1");
+  }
+
+  clearMaintenance() {
+    this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", MAINTENANCE_KEY);
+  }
+
+  /** Whether a list request has queued background table work. */
+  needsBackgroundWork() {
+    return this.meta(MAINTENANCE_KEY) !== undefined;
+  }
+
+  /** Whether a row is marked, by conversation ID or by the public ID a writer used. */
+  private dirtyFor(conversationId: string) {
+    const publicId = this.sql
+      .exec<{ public_id: string }>(
+        "SELECT public_id FROM session_list WHERE conversation_id = ?",
+        conversationId,
+      )
+      .toArray()[0]?.public_id;
+
+    return (
+      this.sql
+        .exec<{ id: string }>(
+          "SELECT id FROM session_list_dirty WHERE id = ? OR id = ? LIMIT 1",
+          conversationId,
+          publicId ?? "",
+        )
+        .toArray().length > 0
     );
   }
 
@@ -724,6 +763,7 @@ export class SessionListStore {
     let last: ConversationId | undefined;
     // A cursor written by an older build is just the conversation ID it had reached.
     let after = start?.after;
+    const hasDirty = this.dirtyCount() > 0;
 
     do {
       const pageCursor = cursor;
@@ -747,7 +787,13 @@ export class SessionListStore {
         last = id;
         checked += 1;
 
-        if (this.conversationFor(String(id)) === undefined) {
+        // A row that exists but is dirty was invalidated by adoption or a global writer. The
+        // fill is already walking every conversation, so rebuild it here instead of leaving a
+        // 10-row/5 s drain to work through thousands of marks.
+        if (
+          this.conversationFor(String(id)) === undefined ||
+          (hasDirty && this.dirtyFor(String(id)))
+        ) {
           const row = await build(id);
 
           if (row && !this.put(row, version, redaction)) return false;
