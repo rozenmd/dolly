@@ -939,7 +939,21 @@ export function WorkspaceApp() {
   function openWorkspace(id: string) {
     const main = workspaceMain(sessions, id);
 
-    if (main) select(main.id);
+    if (main) {
+      // Active does not carry an automatic review that shares this workspace with writable work,
+      // but the workspace still needs its review tab. The root row is the workspace id.
+      void loadRow(id);
+      select(main.id);
+
+      return;
+    }
+
+    void loadRow(id).then(() => {
+      const loaded = sessionListRef.current;
+      const root = workspaceMain(loaded, id);
+
+      if (root) select(root.id, loaded);
+    });
   }
 
   /**

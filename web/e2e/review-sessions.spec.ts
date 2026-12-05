@@ -145,6 +145,14 @@ test("leaves automatic reviews out of the sidebar and never opens on one", async
   await expect(
     page.getByRole("heading", { name: "Fix review feedback", exact: true }),
   ).toBeVisible();
+  // The review root is not in Active, but opening its workspace loads it as the other tab.
+  await expect(
+    page.getByRole("button", { name: "Review example/project#9", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Review example/project#9", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review example/project#9", exact: true }),
+  ).toBeVisible();
 });
 
 test("shows an open review's row until another session is opened", async ({ page }) => {
