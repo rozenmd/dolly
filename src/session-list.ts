@@ -297,6 +297,8 @@ export type SessionListCounts = {
   archived: number;
   reviews: number;
   all: number;
+  /** Unarchived pinned reviews, the startup projection's trigger. */
+  pinned: number;
 };
 
 /** Discover history, not just sessions created after this feature was deployed. */
@@ -321,7 +323,7 @@ export async function listSessions(
 }> {
   const aliases = new Map<ConversationId, string>();
   const state = { mutated: false };
-  const counts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0 };
+  const counts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
   let start: string | undefined;
 
   do {
@@ -395,10 +397,13 @@ export async function listSessions(
 
     const included = page.records.filter(({ record }) => {
       const review = reviews.has(String(record.id));
-      const archived = metadataByKey.get(sessionMetadataKey(record.id))?.archived ?? false;
+      const metadata = metadataByKey.get(sessionMetadataKey(record.id));
+      const archived = metadata?.archived ?? false;
       const publicId = aliases.get(record.id) ?? String(record.id);
 
       counts.all++;
+
+      if (review && !archived && metadata?.pinnedAt !== undefined) counts.pinned++;
 
       if (review) counts.reviews++;
       else if (archived) counts.archived++;
@@ -407,6 +412,10 @@ export async function listSessions(
       if (only !== undefined && publicId !== only) return false;
 
       if (scope === "all") return true;
+
+      // A pinned review is invisible to both Active and the unopened Archived section, but the
+      // Pinned list must show it on a fresh load. This small projection overlaps Reviews.
+      if (scope === "pinned") return review && !archived && metadata?.pinnedAt !== undefined;
 
       if (scope === "reviews") return review;
 

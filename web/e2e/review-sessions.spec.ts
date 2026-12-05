@@ -29,9 +29,63 @@ test.beforeEach(async ({ page }) => {
   ].map((session) => ({ model: "gpt-6-sol", repository: "", archived: false, ...session }));
 
   await page.route("**/api/**", (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
 
-    if (path === "/api/sessions") return route.fulfill({ json: sessions });
+    if (path === "/api/sessions") {
+      const scope = url.searchParams.get("scope") ?? "all";
+      let rows = sessions;
+
+      if (scope === "active")
+        rows = sessions.filter((item) => !item.archived && item.automation !== "review");
+
+      if (scope === "archived")
+        rows = sessions.filter((item) => item.archived && item.automation !== "review");
+
+      if (scope === "reviews") rows = sessions.filter((item) => item.automation === "review");
+
+      if (scope === "pinned")
+        rows = sessions.filter(
+          (item) =>
+            item.automation === "review" &&
+            !item.archived &&
+            "pinnedAt" in item &&
+            Boolean(item.pinnedAt),
+        );
+
+      const counts = {
+        active: sessions.filter((item) => !item.archived && item.automation !== "review").length,
+        archived: sessions.filter((item) => item.archived && item.automation !== "review").length,
+        reviews: sessions.filter((item) => item.automation === "review").length,
+        all: sessions.length,
+      };
+
+      return route.fulfill({
+        json: rows,
+        headers: {
+          ETag: `"7:${scope}"`,
+          "X-Dolly-Counts": JSON.stringify(counts),
+          "X-Dolly-Pinned": String(
+            sessions.filter(
+              (item) =>
+                item.automation === "review" &&
+                !item.archived &&
+                "pinnedAt" in item &&
+                item.pinnedAt,
+            ).length,
+          ),
+        },
+      });
+    }
+
+    if (path.startsWith("/api/sessions/") && path.endsWith("/row")) {
+      const id = path.split("/").at(-2);
+      const row = sessions.find((item) => item.id === id);
+
+      return row
+        ? route.fulfill({ json: row })
+        : route.fulfill({ status: 404, json: { error: "Session not found" } });
+    }
 
     if (path.startsWith("/api/sessions/") && route.request().method() === "PUT") {
       const id = path.split("/").at(-1);
@@ -112,6 +166,64 @@ test("shows an open review's row until another session is opened", async ({ page
   ).toBeVisible();
   await expect(workspaces.locator(".workspace-row")).toHaveCount(3);
   await expect(workspaces).not.toContainText("Review example/project#8");
+});
+
+test("a pinned review appears in a fresh browser without loading every review", async ({
+  page,
+}) => {
+  const review = {
+    id: "pinned-review",
+    title: "Review example/project#12",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 2,
+    archived: false,
+    automation: "review",
+    pinnedAt: 1_000,
+  };
+
+  const work = {
+    id: "pinned-work",
+    title: "Fresh work",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 1,
+    archived: false,
+  };
+
+  const counts = { active: 1, archived: 0, reviews: 1, all: 2 };
+
+  const requested: string[] = [];
+
+  await page.route("**/api/sessions*", (route) => {
+    const scope = new URL(route.request().url()).searchParams.get("scope") ?? "all";
+    let rows = [work, review];
+
+    if (scope === "active") rows = [work];
+
+    if (scope === "pinned") rows = [review];
+
+    if (scope === "archived" || scope === "reviews") rows = [];
+
+    requested.push(scope);
+
+    return route.fulfill({
+      json: rows,
+      headers: {
+        ETag: `"9:${scope}"`,
+        "X-Dolly-Counts": JSON.stringify(counts),
+        "X-Dolly-Pinned": "1",
+      },
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Fresh work", exact: true })).toBeVisible();
+  const pinned = page.getByRole("navigation", { name: "Pinned workspaces", exact: true });
+
+  await expect(pinned).toContainText("Review example/project#12");
+  expect(requested).toContain("pinned");
+  expect(requested).not.toContain("reviews");
 });
 
 test("a pinned review stays in the sidebar after another session is opened", async ({ page }) => {

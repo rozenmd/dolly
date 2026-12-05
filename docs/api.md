@@ -11,11 +11,15 @@ The web app and other clients read the owner's sessions from `GET /api/sessions`
 | `active`   | Not archived and not an automatic pull request review. Spawned workers stay in it so an orchestrator can roll up their running and attention state.             |
 | `archived` | Archived, excluding automatic reviews.                                                                                                                          |
 | `reviews`  | Automatic pull request reviews, including archived ones.                                                                                                        |
+| `pinned`   | Unarchived pinned reviews. This small startup projection overlaps `reviews`; it is not part of the partition below.                                             |
 | `all`      | Every row, the historical response. This is also what a request with no `scope` returns, so old clients and server-side consumers keep working during a deploy. |
 
+`active`, `archived` and `reviews` partition `all`: their union is every row and no row appears in
+two of them. `pinned` is a convenience projection for the sidebar's Pinned section.
+
 Every response carries `X-Dolly-Counts`, a JSON object with `active`, `archived`, `reviews` and `all`
-counts. The counts describe all scopes even when the body has only one scope. A `304 Not Modified`
-carries the same header.
+counts, plus `X-Dolly-Pinned` with the number of unarchived pinned reviews. The counts describe all
+scopes even when the body has only one scope. A `304 Not Modified` carries the same headers.
 
 ## Conditional reads and versions
 

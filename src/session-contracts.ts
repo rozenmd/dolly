@@ -1,8 +1,11 @@
 import * as Schema from "effect/Schema";
 import { SPEEDS } from "./model-capabilities";
 
-/** The list slices the web app loads on demand; `all` is today's full response. */
-export const SessionScope = Schema.Literals(["active", "archived", "reviews", "all"]);
+/**
+ * The list slices the web app loads on demand; `all` is today's full response. `pinned` is a small
+ * startup projection of unarchived pinned reviews, not part of the partition.
+ */
+export const SessionScope = Schema.Literals(["active", "archived", "reviews", "pinned", "all"]);
 
 export type SessionScope = typeof SessionScope.Type;
 

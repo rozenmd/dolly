@@ -996,18 +996,19 @@ export async function request(
   return text;
 }
 
-export type SessionScope = "active" | "archived" | "reviews" | "all";
+export type SessionScope = "active" | "archived" | "reviews" | "pinned" | "all";
 
 export type SessionCounts = { active: number; archived: number; reviews: number; all: number };
 
 /** The list plus the server version it describes, or a 304 that leaves the held list untouched. */
 export type SessionsPage =
-  | { notModified: true; version: number; counts: SessionCounts }
+  | { notModified: true; version: number; counts: SessionCounts; pinned: number }
   | {
       notModified: false;
       sessions: readonly SavedSession[];
       version: number;
       counts: SessionCounts;
+      pinned: number;
     };
 
 const NO_COUNTS: SessionCounts = { active: 0, archived: 0, reviews: 0, all: 0 };
@@ -1062,7 +1063,9 @@ export async function sessionsPage(
     ),
   )(response.headers.get("X-Dolly-Counts") ?? "").pipe(Option.getOrElse(() => NO_COUNTS));
 
-  if (response.status === 304) return { notModified: true, version: nextVersion, counts };
+  const pinned = Number(response.headers.get("X-Dolly-Pinned") ?? "0") || 0;
+
+  if (response.status === 304) return { notModified: true, version: nextVersion, counts, pinned };
 
   const text = await response.text();
 
@@ -1087,6 +1090,7 @@ export async function sessionsPage(
     sessions: Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)))(text),
     version: nextVersion,
     counts,
+    pinned,
   };
 }
 

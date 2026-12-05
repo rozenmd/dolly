@@ -109,6 +109,8 @@ test("loads an archived row on demand from the scoped endpoint", async ({ page }
 
     if (scope === "reviews") rows = [];
 
+    if (scope === "pinned") rows = [];
+
     requested.push(scope);
 
     return route.fulfill({
@@ -131,6 +133,42 @@ test("loads an archived row on demand from the scoped endpoint", async ({ page }
   const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
 
   await expect(workspaces).toContainText("Archived task");
+  expect(requested).toContain("archived");
+});
+
+test("opens an archived workspace from a workspace-only link", async ({ page }) => {
+  const archived = {
+    id: "archived-main",
+    title: "Archived main",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 2,
+    createdAt: 1,
+    workspaceId: "w1",
+    archived: true,
+  };
+
+  const counts = { active: 0, archived: 1, reviews: 0, all: 1 };
+
+  const requested: string[] = [];
+
+  await page.route("**/api/sessions*", (route) => {
+    const scope = new URL(route.request().url()).searchParams.get("scope") ?? "all";
+    const rows = scope === "archived" ? [archived] : [];
+
+    requested.push(scope);
+
+    return route.fulfill({
+      json: rows,
+      headers: {
+        ETag: `"8:${scope}"`,
+        "X-Dolly-Counts": JSON.stringify(counts),
+      },
+    });
+  });
+
+  await page.goto("/workspace/w1");
+  await expect(page.locator("h1")).toHaveText("Archived main");
   expect(requested).toContain("archived");
 });
 

@@ -93,6 +93,8 @@ type SessionChange = {
 /** The model settings new sessions start with. */
 type DefaultSettings = Required<Omit<SessionChange, keyof WorkerChange>>;
 
+type ListScope = "archived" | "reviews" | "pinned";
+
 const WORKER_FIELDS = [
   "workerModel",
   "workerThinkingLevel",
@@ -108,12 +110,15 @@ export function WorkspaceApp() {
   const sessionListRef = useRef(sessions);
   /** The server list version the held sessions describe; absent until a list has been received. */
   const sessionVersionRef = useRef<number | undefined>(undefined);
+  /** Only the first successful list replaces the browser cache; later responses merge scopes. */
+  const listReady = useRef(false);
   // Archived and review rows load on demand; their ETags share the global version but not the
   // active scope's in-flight refresh or its cached cache key.
-  const scopeVersions = useRef(new Map<"archived" | "reviews", number>());
-  const scopeRequests = useRef(new Set<"archived" | "reviews">());
+  const scopeVersions = useRef(new Map<ListScope, number>());
+  const scopeRequests = useRef(new Set<ListScope>());
   const archivedIds = useRef<Set<string>>(new Set());
   const reviewIds = useRef<Set<string>>(new Set());
+  const pinnedIds = useRef<Set<string>>(new Set());
   const activeIds = useRef<Set<string>>(new Set());
   const visibleScope = useRef<"active" | "archived">("active");
   const [archivedCount, setArchivedCount] = useState(0);
@@ -326,6 +331,11 @@ export function WorkspaceApp() {
       reviewIds.current = new Set(
         cached.filter((item) => item.automation === "review").map((item) => item.id),
       );
+      pinnedIds.current = new Set(
+        cached
+          .filter((item) => item.automation === "review" && item.pinnedAt && !item.archived)
+          .map((item) => item.id),
+      );
 
       if (atRoot) {
         const last = readOpenSession();
@@ -390,7 +400,6 @@ export function WorkspaceApp() {
 
   useEffect(() => {
     if (!connected) return;
-    let initial = true;
 
     const list = watchSessionList(
       async (signal) => {
@@ -402,6 +411,8 @@ export function WorkspaceApp() {
         const versionMoved =
           sessionVersionRef.current !== undefined && page.version !== sessionVersionRef.current;
 
+        let startup = false;
+
         if (page.notModified) {
           // A delta that arrived while this 304 was in flight is newer than the validator it
           // confirms. Keep the delta and ask for a fresh full read instead of moving backwards.
@@ -411,6 +422,8 @@ export function WorkspaceApp() {
             return;
           }
 
+          startup = !listReady.current;
+          listReady.current = true;
           setArchivedCount(page.counts.archived);
           rememberVersion(page.version);
         } else {
@@ -421,37 +434,52 @@ export function WorkspaceApp() {
             return;
           }
 
+          startup = !listReady.current;
+          listReady.current = true;
           const ids = new Set(page.sessions.map((item) => item.id));
+
+          const stillOwned = (id: string) =>
+            archivedIds.current.has(id) || reviewIds.current.has(id) || pinnedIds.current.has(id);
 
           if (sessionListRef.current === before) {
             // Startup replaces a cache written before scopes existed; later refreshes keep the
             // archived and review rows this response does not describe.
             updateSessions((current) =>
-              initial
+              startup
                 ? page.sessions
                 : [
                     ...page.sessions,
-                    ...current.filter((row) => !activeIds.current.has(row.id) && !ids.has(row.id)),
+                    ...current.filter(
+                      (row) =>
+                        !ids.has(row.id) && (!activeIds.current.has(row.id) || stillOwned(row.id)),
+                    ),
                   ],
             );
-          } else if (initial) {
+          } else if (startup) {
             updateSessions((current) => mergeStartupList(before, current, page.sessions));
           }
 
           activeIds.current = ids;
+
+          for (const id of ids) {
+            archivedIds.current.delete(id);
+            reviewIds.current.delete(id);
+            pinnedIds.current.delete(id);
+          }
+
           setArchivedCount(page.counts.archived);
           rememberVersion(page.version);
 
           // A newer full read may have moved rows out of the active scope, or changed a review.
           // Refresh what the owner is looking at; make other loaded scopes load again on open.
-          if (versionMoved && !initial) revalidateScopes();
+          if (versionMoved && !startup) revalidateScopes();
         }
+
+        if (page.pinned > 0) void loadScope("pinned");
 
         setListFailure(undefined);
 
-        if (initial) {
-          initial = false;
-
+        if (startup) {
           const wanted = selectedRef.current || routed;
 
           setSessionsReady(true);
@@ -579,26 +607,55 @@ export function WorkspaceApp() {
     updateSessions(() => next);
   }
 
-  /** Merge one on-demand scope into the shared list, replacing its previous rows by ID. */
-  function mergeScope(scope: "archived" | "reviews", rows: readonly SavedSession[]) {
+  /** Merge one on-demand scope into the shared list, replacing only rows it still owns. */
+  function mergeScope(scope: ListScope, rows: readonly SavedSession[]) {
     const ids = new Set(rows.map((row) => row.id));
-    const previous = scope === "archived" ? archivedIds.current : reviewIds.current;
+
+    let previous = pinnedIds.current;
+
+    if (scope === "archived") previous = archivedIds.current;
+
+    if (scope === "reviews") previous = reviewIds.current;
+
+    // A row another scope currently owns (a just-restored Active session, say) must not be
+    // deleted by a slower response for the scope it left.
+    const ownedElsewhere = (id: string) =>
+      activeIds.current.has(id) ||
+      (scope !== "archived" && archivedIds.current.has(id)) ||
+      (scope !== "reviews" && reviewIds.current.has(id)) ||
+      (scope !== "pinned" && pinnedIds.current.has(id));
 
     updateSessions((current) => [
-      ...current.filter((row) => !previous.has(row.id) && !ids.has(row.id)),
+      ...current.filter(
+        (row) => !ids.has(row.id) && (!previous.has(row.id) || ownedElsewhere(row.id)),
+      ),
       ...rows,
     ]);
 
-    if (scope === "archived") archivedIds.current = ids;
-    else reviewIds.current = ids;
+    if (scope === "archived") {
+      for (const id of ids) {
+        activeIds.current.delete(id);
+        reviewIds.current.delete(id);
+      }
+
+      archivedIds.current = ids;
+    } else if (scope === "reviews") {
+      for (const id of ids) {
+        activeIds.current.delete(id);
+        archivedIds.current.delete(id);
+      }
+
+      reviewIds.current = ids;
+    } else pinnedIds.current = ids;
   }
 
-  /** Invalidate loaded scopes after a structural change, refreshing the one on screen now. */
+  /** Invalidate loaded scopes after a structural change, refreshing what must stay in sight. */
   function revalidateScopes() {
-    for (const scope of ["archived", "reviews"] as const) {
+    for (const scope of ["archived", "reviews", "pinned"] as const) {
       if (!scopeVersions.current.has(scope)) continue;
 
-      if (scope === "archived" && visibleScope.current === "archived") {
+      // Pinned rows are always on screen when present; Archived is on screen only when selected.
+      if (scope === "pinned" || (scope === "archived" && visibleScope.current === "archived")) {
         void loadScope(scope, true);
 
         continue;
@@ -609,7 +666,7 @@ export function WorkspaceApp() {
   }
 
   /** Load a scope the sidebar has not shown yet, once per version. A failed load retries later. */
-  async function loadScope(scope: "archived" | "reviews", force = false) {
+  async function loadScope(scope: ListScope, force = false) {
     if (scopeRequests.current.has(scope)) return;
 
     // Once loaded, an unchanged scope only needs a conditional request on focus, not here.
@@ -619,6 +676,15 @@ export function WorkspaceApp() {
 
     try {
       const page = await sessionsPage(scope, scopeVersions.current.get(scope));
+
+      // A scope read that started before a newer Active refresh must not remove rows that moved
+      // into Active (or back out of Archived) while it was in flight.
+      if (sessionVersionRef.current !== undefined && page.version < sessionVersionRef.current) {
+        if (force || visibleScope.current === scope)
+          window.setTimeout(() => void loadScope(scope, true), 0);
+
+        return;
+      }
 
       scopeVersions.current.set(scope, page.version);
       setArchivedCount(page.counts.archived);
@@ -828,6 +894,22 @@ export function WorkspaceApp() {
 
     if (main) setChosen(main.id);
   }, [routed, params.workspaceId, sessions]);
+
+  // A workspace-only link can name a workspace whose tabs are all archived or reviews. Active did
+  // not carry them, so fetch the small missing scopes before leaving the route empty.
+  useEffect(() => {
+    if (routed || !params.workspaceId || !sessionsReady) return;
+
+    if (workspaceMain(sessions, params.workspaceId)) return;
+
+    if (!scopeVersions.current.has("archived")) {
+      void loadScope("archived");
+
+      return;
+    }
+
+    if (!scopeVersions.current.has("reviews")) void loadScope("reviews");
+  }, [routed, params.workspaceId, sessions, sessionsReady]);
 
   function openWorkspace(id: string) {
     const main = workspaceMain(sessions, id);

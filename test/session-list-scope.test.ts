@@ -49,6 +49,57 @@ async function list(scope: string, etag?: string) {
   });
 }
 
+it("fills a second scope without publishing a list change", async () => {
+  await seed();
+  const archived = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent.updateSession(archived.id, { archived: true });
+  });
+
+  // Let the full build finish the one-time index/backfill migrations, then verify scope fills.
+  await list("all");
+
+  const active = await list("active");
+  const etag = active.headers.get("ETag")!;
+  const filled = await list("archived");
+  const version = /^"(\d+):active"$/.exec(etag)?.[1];
+
+  expect(filled.headers.get("ETag")).toBe(`"${version}:archived"`);
+  expect((await list("active", etag)).status).toBe(304);
+});
+
+it("serves pinned reviews in the startup projection", async () => {
+  const review = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent.updateSession(review.id, { pinned: true });
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(ConversationWorkspace, review.cid)).config = workspaceConfig(
+        { repository: "octo/app", ref: "refs/pull/21/head" },
+        String(review.cid),
+        { readOnly: true },
+      );
+      (await tx.doc(GitHubThreads)).threads["review:octo/app#21@abcdef1"] = {
+        id: review.cid,
+        events: {},
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const pinned = await list("pinned");
+  const body = await pinned.json<{ id: string }[]>();
+
+  expect(body.map((row) => row.id)).toEqual([review.id]);
+  expect(JSON.parse(pinned.headers.get("X-Dolly-Counts")!)).toEqual({
+    active: 0,
+    archived: 0,
+    reviews: 1,
+    all: 1,
+  });
+  expect(pinned.headers.get("X-Dolly-Pinned")).toBe("1");
+});
+
 it("splits the list into active, archived and review scopes with counts", async () => {
   const work = await seed();
   const archived = await seed();

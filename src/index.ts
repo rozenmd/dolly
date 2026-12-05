@@ -588,7 +588,16 @@ app.get("/api/sessions", (c) =>
       );
 
       c.header("ETag", `"${page.version}:${scope}"`);
-      c.header("X-Dolly-Counts", JSON.stringify(page.counts));
+      c.header(
+        "X-Dolly-Counts",
+        JSON.stringify({
+          active: page.counts.active,
+          archived: page.counts.archived,
+          reviews: page.counts.reviews,
+          all: page.counts.all,
+        }),
+      );
+      c.header("X-Dolly-Pinned", String(page.counts.pinned));
 
       return page.notModified
         ? c.body(null, 304)

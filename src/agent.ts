@@ -505,6 +505,8 @@ export class Agent extends DurableObject<Env> {
   };
   private readonly sessionsFeed: SessionsFeed;
   private sessionsVersion = 0;
+  /** This object has published a generation no earlier validator can describe. */
+  private listGenerationReady = false;
   private readonly sessionsCache = new Map<
     SessionScope,
     {
@@ -515,7 +517,7 @@ export class Agent extends DurableObject<Env> {
       builtAt: number;
     }
   >();
-  private listCounts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0 };
+  private listCounts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
   /** The last live build had to persist a migration/marker as well as read rows. */
@@ -5150,6 +5152,7 @@ export class Agent extends DurableObject<Env> {
    */
   private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
     const previous = this.sessionsVersion;
+    this.listGenerationReady = true;
     // Date.now keeps the version moving even if the storage put is lost to an eviction.
     this.sessionsVersion = Math.max(previous + 1, Date.now());
     this.sessionsCache.clear();
@@ -5204,6 +5207,10 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
+    // A new object starts with empty caches but a persisted version: publish one generation no
+    // earlier validator describes, so filling the first scope is not mistaken for a list change.
+    if (!this.listGenerationReady) this.sessionsChanged();
+
     let version = this.sessionsVersion;
 
     if (clientVersion !== undefined && clientVersion === version) {
@@ -5244,27 +5251,17 @@ export class Agent extends DurableObject<Env> {
         return { version, body, notModified: false as const, counts: this.listCounts };
 
       if (!same) {
-        // This scope's body was evicted while the client still holds the current version. No
-        // baseline can prove the old ETag describes this fresh body, so publish a new version;
-        // build once rather than falling through to a second full build.
-        this.sessionsChanged();
-
-        const responseVersion = this.sessionsVersion;
-
+        // A first build in a new generation is a cache fill, not a list change: filling one scope
+        // must not clear the others. The generation move above already invalidated old validators.
         this.sessionsCache.set(scope, {
-          version: responseVersion,
+          version,
           body,
           counts: this.listCounts,
           expiresAt: this.nextListExpiry,
           builtAt: Date.now(),
         });
 
-        return {
-          version: responseVersion,
-          body,
-          notModified: false as const,
-          counts: this.listCounts,
-        };
+        return { version, body, notModified: false as const, counts: this.listCounts };
       }
 
       {
@@ -5274,7 +5271,8 @@ export class Agent extends DurableObject<Env> {
           cached.counts.active !== this.listCounts.active ||
           cached.counts.archived !== this.listCounts.archived ||
           cached.counts.reviews !== this.listCounts.reviews ||
-          cached.counts.all !== this.listCounts.all;
+          cached.counts.all !== this.listCounts.all ||
+          cached.counts.pinned !== this.listCounts.pinned;
 
         const drift = countsChanged ? [...fields, "counts"] : fields;
 
@@ -5327,13 +5325,11 @@ export class Agent extends DurableObject<Env> {
       return { version, body, notModified: false as const, counts: this.listCounts };
 
     let responseVersion = version;
-    let bumped = false;
 
     if (this.listMutated) {
       this.listMutated = false;
       this.sessionsChanged();
       responseVersion = this.sessionsVersion;
-      bumped = true;
     }
 
     // A full build can discover a time-dependent change (a ready-to-merge check that just went
@@ -5351,7 +5347,8 @@ export class Agent extends DurableObject<Env> {
         matching.counts.active !== this.listCounts.active ||
         matching.counts.archived !== this.listCounts.archived ||
         matching.counts.reviews !== this.listCounts.reviews ||
-        matching.counts.all !== this.listCounts.all;
+        matching.counts.all !== this.listCounts.all ||
+        matching.counts.pinned !== this.listCounts.pinned;
 
       const drift = countsChanged ? [...fields, "counts"] : fields;
 
@@ -5363,12 +5360,8 @@ export class Agent extends DurableObject<Env> {
           fields: drift,
         });
       }
-    } else if (!bumped) {
-      // No served body at this version to compare against, whether it was evicted or holds an
-      // older version. The new body must get a version no client can already describe.
-      this.sessionsChanged();
-      responseVersion = this.sessionsVersion;
     }
+    // No baseline is a cache fill at an already-published generation, not a list change.
 
     if (this.sessionsVersion === responseVersion)
       this.sessionsCache.set(scope, {

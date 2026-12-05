@@ -133,7 +133,7 @@ it("builds a conditional request once when its scope entry was evicted", async (
   const rebuilt = await list(etag);
 
   expect(rebuilt.status).toBe(200);
-  expect(rebuilt.headers.get("ETag")).not.toBe(etag);
+  expect(rebuilt.headers.get("ETag")).toBe(etag);
   expect(builds).toBe(1);
 });
 
