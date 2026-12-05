@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { reset, runInDurableObject, SELF, abortAllDurableObjects } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import { LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { GitHubThreads } from "../src/github-inbox";
 import { DIRTY_LIMIT } from "../src/session-list-store";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
@@ -419,6 +419,212 @@ it("does not mark the table complete while rows built from other inputs remain",
   expect(filled.ready).toBe(true);
 });
 
+it("rate-limits a maintenance task through its durable timestamp", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const store = agent["sessionList"];
+    const now = 1_000_000;
+
+    return {
+      first: store.claimTask("sweep", now, 30_000),
+      second: store.claimTask("sweep", now + 1, 30_000),
+      third: store.claimTask("sweep", now + 30_000, 30_000),
+    };
+  });
+
+  expect(result).toEqual({ first: true, second: false, third: true });
+});
+
+it("publishes a visible change from a non-final fill chunk", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      for (let index = 0; index < 51; index++) {
+        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+        if (index === 0) {
+          const live = await tx.doc(LiveDoc, conversation.id);
+
+          live.runFailure = {
+            // SAFETY: the listing uses the branded task ID only as the failure's identity.
+            taskId: 1 as never,
+            inputs: [],
+            reason: "model_error",
+          };
+        }
+      }
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt(globals.redaction);
+    const before = agent["sessionsVersion"];
+
+    await agent["fillTask"](globals.redaction, globals);
+
+    const failed = agent["sessionList"]
+      .conversationIds()
+      .map((id) => agent["sessionList"].storedRow(id))
+      .find((row) => JSON.parse(row!).attention?.reason === "failed");
+
+    return {
+      before,
+      after: agent["sessionsVersion"],
+      rows: agent["sessionList"].size(),
+      ready: agent["sessionList"].ready(globals.redaction),
+      attention: failed,
+    };
+  });
+
+  expect(result.after).toBeGreaterThan(result.before);
+  expect(result.rows).toBeLessThanOrEqual(50);
+  expect(result.ready).toBe(false);
+  expect(JSON.parse(result.attention!)).toMatchObject({ attention: { reason: "failed" } });
+});
+
+it("does not publish a fill that only materialises a prompt time", async () => {
+  await seed();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt(globals.redaction);
+    const before = agent["sessionsVersion"];
+
+    await agent["fillTask"](globals.redaction, globals);
+
+    return {
+      before,
+      after: agent["sessionsVersion"],
+      ready: agent["sessionList"].ready(globals.redaction),
+    };
+  });
+
+  expect(result.ready).toBe(true);
+  expect(result.after).toBe(result.before);
+});
+
+it("does not checkpoint a fill whose publication was superseded", async () => {
+  const session = await seed();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+    const pass = await agent["beginPass"](globals);
+    const original = agent["buildStoredRow"].bind(agent);
+    let first = true;
+
+    const complete = await agent["sessionList"].fillSlice(
+      10,
+      agent["sessionsVersion"],
+      globals.redaction,
+      async (id) => {
+        if (first) {
+          first = false;
+          agent["sessionList"].adopt("newer-generation");
+        }
+
+        return original(id, pass);
+      },
+      1_000,
+    );
+
+    return {
+      complete,
+      cursor: await state.storage.get("session-list:fill-cursor"),
+      rows: agent["sessionList"].size(),
+    };
+  });
+
+  expect(result.complete).toBe(false);
+  expect(result.cursor).toBeUndefined();
+  expect(result.rows).toBe(0);
+  expect(session.id).toBeTruthy();
+});
+
+it("resumes a fill strictly after the last ID when the budget is already spent", async () => {
+  await seed("First", 1);
+  await seed("Second", 2);
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+    const pass = await agent["beginPass"](globals);
+    const build = agent["rowBuilder"](pass);
+
+    await agent["sessionList"].fillSlice(10, agent["sessionsVersion"], globals.redaction, build, 0);
+    const first = await state.storage.get<{ after: number }>("session-list:fill-cursor");
+    await agent["sessionList"].fillSlice(10, agent["sessionsVersion"], globals.redaction, build, 0);
+    const second = await state.storage.get<{ after: number }>("session-list:fill-cursor");
+
+    return { first: first?.after, second: second?.after };
+  });
+
+  expect(result.second).toBeGreaterThan(result.first ?? 0);
+});
+
+it("alternates the sweep and presence guards when both are due", async () => {
+  await seed();
+
+  const events = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+
+    await agent["liveSessions"]("all", undefined, globals);
+    state.storage.sql.exec("DELETE FROM session_list_meta WHERE key LIKE 'last-%'");
+
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const seen: string[] = [];
+
+    try {
+      await agent["sessionListMaintenance"](globals.redaction, globals);
+      await agent["sessionListMaintenance"](globals.redaction, globals);
+      seen.push(
+        ...info.mock.calls
+          .map(([event]) => String(event))
+          .filter((event) => event === "session_list_sweep" || event === "session_list_presence"),
+      );
+    } finally {
+      info.mockRestore();
+    }
+
+    return seen;
+  });
+
+  expect(events).toEqual(["session_list_sweep", "session_list_presence"]);
+});
+
+it("bounds a fill slice and resumes at its saved page", async () => {
+  for (let index = 0; index < 120; index += 1) await seed(`Bounded ${index}`, 200 + index);
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+    const pass = await agent["beginPass"](globals);
+    const build = agent["rowBuilder"](pass);
+
+    const first = await agent["sessionList"].fillSlice(
+      25,
+      agent["sessionsVersion"],
+      globals.redaction,
+      build,
+      1_000,
+    );
+
+    const cursor = await state.storage.get<{ after: number }>("session-list:fill-cursor");
+
+    const second = await agent["sessionList"].fillSlice(
+      25,
+      agent["sessionsVersion"],
+      globals.redaction,
+      build,
+      1_000,
+    );
+
+    return { first, second, cursor: cursor?.after, rows: agent["sessionList"].size() };
+  });
+
+  expect([result.first, result.second]).toEqual([false, false]);
+  expect(result.rows).toBeGreaterThan(0);
+  expect(result.cursor).toBeGreaterThan(0);
+});
+
 it("resumes the presence scan past the saved conversation", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent["harness"].commit(async (tx) => {
@@ -429,17 +635,17 @@ it("resumes the presence scan past the saved conversation", async () => {
 
   const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const first = await agent["sessionList"].presenceSlice(200);
-    const cursor1 = await state.storage.get("session-list:presence-cursor");
+    const cursor1 = await state.storage.get<{ after: number }>("session-list:presence-cursor");
     const second = await agent["sessionList"].presenceSlice(200);
-    const cursor2 = await state.storage.get("session-list:presence-cursor");
+    const cursor2 = await state.storage.get<{ after: number }>("session-list:presence-cursor");
     const third = await agent["sessionList"].presenceSlice(200);
 
     return {
       first,
       second,
       third,
-      cursor1: String(cursor1),
-      cursor2: String(cursor2),
+      cursor1: cursor1?.after ?? 0,
+      cursor2: cursor2?.after ?? 0,
       dirty: agent["sessionList"].dirtyCount(),
     };
   });

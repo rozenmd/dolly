@@ -264,6 +264,7 @@ suite("session list benchmark", async () => {
       );
 
       const fillMs = performance.now() - fillStart;
+      const fillRows = agent["sessionList"].size();
 
       const stored: Record<
         string,
@@ -297,14 +298,36 @@ suite("session list benchmark", async () => {
       const sweepStart = performance.now();
       await agent["sessionListMaintenance"](globals.redaction);
       const sweepMs = performance.now() - sweepStart;
+      const maintenanceCounts = { ...counts };
+
+      Object.assign(counts, counter());
+      const presenceStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const presenceMs = performance.now() - presenceStart;
+      const presenceCounts = { ...counts };
+
+      // One bounded production fill task: a fresh table and one maintenance invocation.
+      state.storage.sql.exec("DELETE FROM session_list");
+      state.storage.sql.exec("DELETE FROM session_list_meta");
+      state.storage.sql.exec("DELETE FROM session_list_dirty");
+      Object.assign(counts, counter());
+      const chunkStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const chunkMs = performance.now() - chunkStart;
+      const chunkCounts = { ...counts };
+      const chunkRows = agent["sessionList"].size();
 
       // A real first fill: an empty table, as the first request after a deploy finds it.
       state.storage.sql.exec("DELETE FROM session_list");
       state.storage.sql.exec("DELETE FROM session_list_meta");
+      state.storage.sql.exec("DELETE FROM session_list_dirty");
+      await state.storage.delete("session-list:fill-cursor");
       Object.assign(counts, counter());
       const backfillStart = performance.now();
       await agent["sessionListFill"](globals.redaction);
       const backfillMs = performance.now() - backfillStart;
+      const backfillCounts = { ...counts };
+      const backfillRows = agent["sessionList"].size();
 
       return {
         sessions: sessions.length,
@@ -315,10 +338,12 @@ suite("session list benchmark", async () => {
         warmCounts,
         scopes,
         stored,
-        fill: { ms: fillMs, filled, rows: agent["sessionList"].size() },
-        backfill: { ms: backfillMs, rows: agent["sessionList"].size(), counts: { ...counts } },
+        fill: { ms: fillMs, filled, rows: fillRows },
+        chunk: { ms: chunkMs, rows: chunkRows, counts: chunkCounts },
+        backfill: { ms: backfillMs, rows: backfillRows, counts: backfillCounts },
         rebuild: { ms: rebuildMs, rows: rebuilt.length, counts: rebuildCounts },
-        maintenance: { ms: sweepMs, counts: { ...counts } },
+        maintenance: { ms: sweepMs, counts: maintenanceCounts },
+        presence: { ms: presenceMs, counts: presenceCounts },
       };
     });
 

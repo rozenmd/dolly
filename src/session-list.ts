@@ -361,8 +361,10 @@ export type SessionRowContext = {
   secrets: readonly string[];
   /** {@link redactionFingerprint} of `secrets`, part of every saved transcript summary's key. */
   redaction: string;
-  /** Public sidebar IDs by canonical conversation ID. */
+  /** Public sidebar IDs by canonical conversation ID, when the caller scanned them all. */
   aliases: ReadonlyMap<ConversationId, string>;
+  /** Resolve one public ID without scanning every session, for bounded rebuild slices. */
+  alias?: (conversationId: ConversationId) => Promise<string | undefined>;
   /** Sessions with live work (agent.ts running), for the running dot and its activity line. */
   running: ReadonlySet<ConversationId>;
   /** Titles for automatic pull request reviews, by canonical conversation ID. */
@@ -375,6 +377,8 @@ export type SessionRowContext = {
   backfill: boolean;
   /** What may wake a session by itself, for its status's `waitingOn`. */
   pending: (conversationId: ConversationId) => Promise<PendingWork>;
+  /** A background fill publishes visible changes, not a byte-identical prompt-time backfill. */
+  fill?: boolean;
   /** Records that building a row wrote a migration marker or a first sighting (listMutated). */
   state: { mutated: boolean };
 };
@@ -500,9 +504,9 @@ export async function buildSessionRow(
     : undefined;
 
   // Needs attention (attention.ts): never while running, nor for what the owner has seen.
-  const attention = live
+  const attentionInputs = live
     ? undefined
-    : sessionAttention({
+    : {
         running: false,
         failed: await runFailure(harness, storage, conversationId, secrets, state),
         question: status?.ask ? { at: status.at, text: redact(status.ask, secrets) } : undefined,
@@ -514,25 +518,48 @@ export async function buildSessionRow(
             : undefined,
         // Opening the session, or the owner prompting it (promptedAt), sees it.
         seenAt: Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0),
-      });
+      };
+
+  let attention = attentionInputs && sessionAttention(attentionInputs);
 
   const review = ctx.reviews.has(String(conversationId));
   const run = automation?.run;
-  const parentId = parent && (ctx.aliases.get(parent) ?? String(parent));
+
+  const aliasOf = (id: ConversationId) =>
+    ctx.alias ? ctx.alias(id) : Promise.resolve(ctx.aliases.get(id));
+
+  const parentId = parent && ((await aliasOf(parent)) ?? String(parent));
   const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
 
   // Workers are listed by creation until the owner prompts one, so only the sessions a
   // workspace ordered by (roots, the chief's, and workers kept as tabs) keep their order.
+  const backfilled = { mutated: false };
+
   const promptedAt =
     metadata?.promptedAt ??
     (ctx.backfill && (!parentId || parentId === ctx.chief || metadata?.kept) && updatedAt
-      ? await backfillPromptedAt(storage, conversationId, updatedAt, state)
+      ? await backfillPromptedAt(storage, conversationId, updatedAt, backfilled)
       : undefined);
+
+  // A live listing already returns the fallback as promptedAt. Freezing it only changes that
+  // view if the new seenAt hides the previously winning attention. In that case store the
+  // post-freeze winner (there may be a newer, lower-priority reason) and publish it.
+  if (
+    ctx.fill &&
+    attentionInputs &&
+    attention &&
+    promptedAt !== undefined &&
+    attention.at <= promptedAt
+  ) {
+    attention = sessionAttention({ ...attentionInputs, seenAt: promptedAt });
+
+    if (backfilled.mutated) state.mutated = true;
+  } else if (!ctx.fill && backfilled.mutated) state.mutated = true;
 
   const deadline = pullReadyDeadline(cached, now);
 
   const row: SavedSession = {
-    id: ctx.aliases.get(conversationId) ?? String(conversationId),
+    id: (await aliasOf(conversationId)) ?? String(conversationId),
     ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
     ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
     model: agent.model?.modelId ?? "Existing session",

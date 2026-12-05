@@ -61,10 +61,16 @@ client: the rows, their fields, order, counts and versions are what a live build
   stored with the row, so serving does not read `pi.live` or the pull summary cache per session. A
   cached pull readiness that expires marks the rows that depended on it.
 - The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
-  table in the background; until it is complete a request serves a live build, as before.
-- After each stored response the server rebuilds the least-recently-checked rows and compares them with a live
-  build, healing any difference and logging `session_list_drift` with field names only.
+  table in the background, one bounded slice at a time; until it is complete a request serves a
+  live build, as before. The slice cursor is durable, so an object reset resumes the fill, and a\n visible change found in any slice publishes immediately; purely filling prompt-time metadata\n does not move the list version.
+- After a list the server runs one bounded maintenance task, rate-limited in SQLite: one fill
+  slice, one dirty-drain slice, one small drift-sweep rotation or one presence slice, never all of
+  them in one request. The sweep compares a few least-recently-checked rows with a live build,
+  heals any difference and logs `session_list_drift` with field names only.
 - A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
   secret or row-shape change, or a writer that does not know its sessions) is served by the live
   build that request always did, and the dirty rows are rebuilt in background slices, so no request
-  ever rebuilds the whole table.
+  ever rebuilds the whole table. Live adoption writes rows and clears dirty marks in small batches.
+- `session_list_fill`, `session_list_sweep`, `session_list_presence`, `session_list_drain` and
+  `session_list_serve` are structured log events with counts, durations and the serving path only;
+  they never include row content.
