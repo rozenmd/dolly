@@ -113,6 +113,36 @@ it("does not reuse an ETag after eviction loses the baseline", async () => {
   expect(old.status).toBe(200);
 });
 
+it("does not cache a pre-write body when a writer moves the version mid-build", async () => {
+  const { id } = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const original = agent["buildSessions"].bind(agent);
+    let moved = false;
+
+    agent["buildSessions"] = async () => {
+      const sessions = await original();
+
+      if (!moved) {
+        moved = true;
+        await agent.updateSession(id, { archived: true });
+      }
+
+      return sessions;
+    };
+  });
+
+  const first = await list();
+  const etag = first.headers.get("ETag")!;
+
+  // The first body was read before the archive; its validator must not describe the cached state.
+  const retry = await list(etag);
+  expect(retry.status).toBe(200);
+  expect(
+    (await retry.json<{ id: string; archived?: boolean }[]>()).find((row) => row.id === id),
+  ).toMatchObject({ archived: true });
+});
+
 it("re-verifies a conditional list after the trust window and still answers 304 when unchanged", async () => {
   await seed();
   const first = await list();

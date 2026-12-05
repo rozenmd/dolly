@@ -5251,6 +5251,13 @@ export class Agent extends DurableObject<Env> {
 
     const sessions = await this.buildSessions();
     const body = JSON.stringify(sessions);
+
+    // A writer that moved the version while this build was reading (for example, an archive from
+    // another tab) also cleared the cache. That is not an eviction: returning this pre-write body
+    // under a brand-new version would let a conditional request 304 for it. Serve it with the
+    // version it was built from and leave no cache; the next request builds at the newer version.
+    if (this.sessionsVersion !== version) return { version, body, notModified: false as const };
+
     let responseVersion = version;
 
     if (this.listMutated) {
