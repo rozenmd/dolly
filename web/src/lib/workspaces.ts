@@ -8,6 +8,8 @@ import { ownerPromptAt, SECTION_ORDER } from "./sidebar-order";
 type Member = {
   id: string;
   parentId?: string;
+  /** The nearest ancestor in this list, when a scoped list omitted an actual parent. */
+  sidebarParentId?: string;
   workspaceId?: string;
   kept?: boolean;
   /** The chief of staff: the sessions it spawns start workspaces of their own. */
@@ -60,14 +62,16 @@ function workspaceIndex(sessions: readonly Member[]) {
 
   for (const session of sessions) {
     let root = session;
+    let parentId = session.sidebarParentId ?? session.parentId;
     const seen = new Set([session.id]);
 
-    while (root.parentId && !chief.has(root.parentId) && !seen.has(root.parentId)) {
-      const parent = byId.get(root.parentId);
+    while (parentId && !chief.has(parentId) && !seen.has(parentId)) {
+      const parent = byId.get(parentId);
 
       if (!parent) break;
       seen.add(parent.id);
       root = parent;
+      parentId = parent.sidebarParentId ?? parent.parentId;
     }
 
     // A chief-spawned root keys its own workspace, even from a server that put it in the chief's.
@@ -183,8 +187,10 @@ function workspaceChildren<T extends Row>(members: readonly T[], tabs: readonly 
   const kids = new Map<string, T[]>();
 
   for (const session of members) {
-    if (tabIds.has(session.id) || !session.parentId) continue;
-    kids.set(session.parentId, [...(kids.get(session.parentId) ?? []), session]);
+    const parentId = session.sidebarParentId ?? session.parentId;
+
+    if (tabIds.has(session.id) || !parentId) continue;
+    kids.set(parentId, [...(kids.get(parentId) ?? []), session]);
   }
 
   const out: WorkspaceChild<T["pullRequest"]>[] = [];

@@ -1121,6 +1121,7 @@ const sessionFields = [
   "workspaceId",
   "createdAt",
   "parentId",
+  "sidebarParentId",
   "kept",
   "automation",
   "ref",
@@ -1252,6 +1253,7 @@ export function readSessions(value: string): readonly SavedSession[] {
         !optionalString(source.workspaceId) ||
         !optionalNumber(source.createdAt) ||
         !optionalString(source.parentId) ||
+        !optionalString(source.sidebarParentId) ||
         !optionalBoolean(source.kept) ||
         (source.automation !== undefined && source.automation !== "review") ||
         !optionalString(source.ref) ||

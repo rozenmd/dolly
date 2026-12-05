@@ -322,6 +322,9 @@ export async function listSessions(
   counts: SessionListCounts;
 }> {
   const aliases = new Map<ConversationId, string>();
+  // Every scanned session's owner edge and recorded workspace, including rows a scope leaves
+  // out, so a scoped row can still find its workspace and a visible sidebar parent.
+  const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
   const state = { mutated: false };
   const counts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
   let start: string | undefined;
@@ -394,6 +397,16 @@ export async function listSessions(
       storage,
       page.records.map(({ record }) => sessionMetadataKey(record.id)),
     );
+
+    for (const { record } of page.records) {
+      const metadata = metadataByKey.get(sessionMetadataKey(record.id));
+      const parent = record.owner?.conversationId;
+
+      lineage.set(aliases.get(record.id) ?? String(record.id), {
+        ...(parent && { parentId: aliases.get(parent) ?? String(parent) }),
+        ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
+      });
+    }
 
     const included = page.records.filter(({ record }) => {
       const review = reviews.has(String(record.id));
@@ -574,7 +587,7 @@ export async function listSessions(
   }
 
   return {
-    sessions: withWorkspaces(sessions, chief).sort(
+    sessions: withWorkspaces(sessions, chief, lineage).sort(
       (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
     ),
     mutated: state.mutated,
@@ -587,21 +600,66 @@ export async function listSessions(
  * workspaces existed is a workspace of its own, keyed by its session ID. The chief of staff has
  * no repository to work in, so a session it spawns is a root: it starts its own workspace.
  */
-export function withWorkspaces(sessions: readonly SavedSession[], chief?: string): SavedSession[] {
+export function withWorkspaces(
+  sessions: readonly SavedSession[],
+  chief?: string,
+  lineage: ReadonlyMap<string, { parentId?: string; workspaceId?: string }> = new Map(),
+): SavedSession[] {
   const byId = new Map(sessions.map((session) => [session.id, session]));
 
-  return sessions.map((session) => {
-    let root = session;
-    const seen = new Set([session.id]);
+  const info = (id: string) => {
+    const known = lineage.get(id);
 
-    while (root.parentId && root.parentId !== chief && !seen.has(root.parentId)) {
-      const parent = byId.get(root.parentId);
+    if (known) return known;
+
+    const session = byId.get(id);
+
+    return session ? { parentId: session.parentId, workspaceId: session.workspaceId } : undefined;
+  };
+
+  const rootOf = (session: SavedSession) => {
+    let id = session.id;
+
+    let current = info(id) ?? {
+      parentId: session.parentId,
+      workspaceId: session.workspaceId,
+    };
+
+    const seen = new Set([id]);
+
+    while (current.parentId && current.parentId !== chief && !seen.has(current.parentId)) {
+      const parent = info(current.parentId);
 
       if (!parent) break;
-      seen.add(parent.id);
-      root = parent;
+      seen.add(current.parentId);
+      id = current.parentId;
+      current = parent;
     }
 
-    return { ...session, workspaceId: root.workspaceId ?? root.id };
+    return { id, workspaceId: current.workspaceId ?? id };
+  };
+
+  const sidebarParentOf = (session: SavedSession) => {
+    let parent = info(session.id)?.parentId ?? session.parentId;
+
+    const seen = new Set([session.id]);
+
+    while (parent && parent !== chief && !seen.has(parent)) {
+      if (byId.has(parent)) return parent;
+      seen.add(parent);
+      parent = info(parent)?.parentId;
+    }
+  };
+
+  return sessions.map((session) => {
+    const root = rootOf(session);
+    const sidebarParent = sidebarParentOf(session);
+
+    return {
+      ...session,
+      workspaceId: root.workspaceId,
+      ...(sidebarParent &&
+        sidebarParent !== session.parentId && { sidebarParentId: sidebarParent }),
+    };
   });
 }

@@ -230,6 +230,41 @@ it("partitions a mixed list exactly into active, archived and reviews", async ()
   });
 });
 
+it("keeps a scoped grandchild under its workspace when its parent is archived", async () => {
+  const root = await seed();
+  const middle = await seed(root.cid);
+  const grandchild = await seed(middle.cid);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent.updateSession(middle.id, { archived: true });
+  });
+
+  const active = await list("active");
+
+  const activeRows =
+    await active.json<
+      { id: string; parentId?: string; sidebarParentId?: string; workspaceId?: string }[]
+    >();
+
+  const byId = new Map(activeRows.map((row) => [row.id, row]));
+
+  expect([...byId.keys()].sort()).toEqual([root.id, grandchild.id].sort());
+  expect(byId.get(grandchild.id)).toMatchObject({
+    parentId: middle.id,
+    sidebarParentId: root.id,
+    workspaceId: root.id,
+  });
+  expect(byId.has(middle.id)).toBe(false);
+
+  // The full list still has the real parent, so it needs no sidebar shortcut.
+  const all = await SELF.fetch("https://worker/api/sessions", { headers });
+  const allRows = await all.json<{ id: string; parentId?: string; sidebarParentId?: string }[]>();
+  const grandchildAll = allRows.find((row) => row.id === grandchild.id);
+
+  expect(grandchildAll?.parentId).toBe(middle.id);
+  expect(grandchildAll).not.toHaveProperty("sidebarParentId");
+});
+
 it("does not let a 304 carry stale scope counts", async () => {
   const active = await seed();
   const archived = await seed();

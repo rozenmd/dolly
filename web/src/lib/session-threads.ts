@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 type Related = {
   id: string;
   parentId?: string;
+  sidebarParentId?: string;
   kept?: boolean;
   automation?: "review";
   /** The chief of staff: the sessions it spawns are workspaces of their own (lib/workspaces.ts). */
@@ -67,8 +68,12 @@ export function rootSession(sessions: readonly Related[], id: string) {
   const seen = new Set([id]);
   let root = byId.get(id);
 
-  while (root?.parentId && !seen.has(root.parentId)) {
-    const parent = byId.get(root.parentId);
+  while (root) {
+    const parentId = root.sidebarParentId ?? root.parentId;
+
+    if (!parentId || seen.has(parentId)) break;
+
+    const parent = byId.get(parentId);
 
     if (!parent || parent.chief) break;
     seen.add(parent.id);
