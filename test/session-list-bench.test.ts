@@ -252,6 +252,60 @@ suite("session list benchmark", async () => {
         };
       }
 
+      // The stored-row table: fill it (what the first request after a deploy starts), then read
+      // each scope from it, which is what a production request does.
+      const globals = await agent["listGlobals"]();
+
+      const fillStart = performance.now();
+
+      const filled = await agent["sessionList"].fill(
+        globals.redaction,
+        () => agent["sessionsVersion"],
+      );
+
+      const fillMs = performance.now() - fillStart;
+
+      const stored: Record<
+        string,
+        { sessions: number; bytes: number; ms: number; counts: Counts }
+      > = {};
+
+      for (const scope of ["active", "archived", "reviews", "all"] as const) {
+        Object.assign(counts, counter());
+        const start = performance.now();
+        const rows = await agent["storedSessions"](scope, undefined, globals);
+        const ms = performance.now() - start;
+
+        stored[scope] = {
+          sessions: rows.length,
+          bytes: JSON.stringify(rows).length,
+          ms,
+          counts: { ...counts },
+        };
+      }
+
+      // The cost of a deploy that changes the row shape: every row is rebuilt before the table is
+      // served again (the fill above is the same work, in slices).
+      agent["sessionList"].markAllDirty();
+      Object.assign(counts, counter());
+      const rebuildStart = performance.now();
+      const rebuilt = await agent["storedSessions"]("all", undefined, globals);
+      const rebuildMs = performance.now() - rebuildStart;
+      const rebuildCounts = { ...counts };
+
+      Object.assign(counts, counter());
+      const sweepStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const sweepMs = performance.now() - sweepStart;
+
+      // A real first fill: an empty table, as the first request after a deploy finds it.
+      state.storage.sql.exec("DELETE FROM session_list");
+      state.storage.sql.exec("DELETE FROM session_list_meta");
+      Object.assign(counts, counter());
+      const backfillStart = performance.now();
+      await agent["sessionListFill"](globals.redaction);
+      const backfillMs = performance.now() - backfillStart;
+
       return {
         sessions: sessions.length,
         bytes,
@@ -260,6 +314,11 @@ suite("session list benchmark", async () => {
         warmMs,
         warmCounts,
         scopes,
+        stored,
+        fill: { ms: fillMs, filled, rows: agent["sessionList"].size() },
+        backfill: { ms: backfillMs, rows: agent["sessionList"].size(), counts: { ...counts } },
+        rebuild: { ms: rebuildMs, rows: rebuilt.length, counts: rebuildCounts },
+        maintenance: { ms: sweepMs, counts: { ...counts } },
       };
     });
 

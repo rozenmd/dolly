@@ -1,0 +1,868 @@
+import type { ConversationId, Cursor } from "@earendil-works/pi-durable";
+import {
+  NO_COUNTS,
+  driftFields,
+  resolveWorkspaces,
+  type BuiltSessionRow,
+  type SessionLineage,
+  type SessionListCounts,
+} from "./session-list";
+import type { SavedSession, SessionScope } from "./session-contracts";
+
+/**
+ * The owner's session list, stored: one row per session in the Agent's SQLite, so serving a
+ * scope is one indexed SELECT plus the in-memory roll-ups instead of a live build of every
+ * session (session-list.ts {@link buildSessionRow} does the building).
+ *
+ * Three tables:
+ *
+ * - `session_list`: the row as it is served (`row`, JSON, redacted when it was built) with the
+ *   columns each scope query filters and sorts by.
+ * - `session_list_dirty`: the sessions whose row may no longer match its inputs. A writer marks
+ *   its session here (Agent sessionsChanged) and the next list rebuilds it before serving; a dirty
+ *   row is never served.
+ * - `session_list_meta`: the row-shape version, the redaction fingerprint the rows were built
+ *   against, and the completion marker of the first fill. A mismatch means every row is rebuilt
+ *   (in the background) and, until it is, the live listing serves as it did before this table.
+ */
+
+/** Bumped when a stored row's shape changes: every row is rebuilt in the background. */
+export const ROW_VERSION = 1;
+
+/** Rows the rotating drift sweep compares with a live build after a list response. */
+export const SWEEP_ROWS = 25;
+
+/** Rows one fill slice builds before the object runs other work. */
+export const FILL_SLICE = 50;
+
+/** Conversations one presence slice checks for a row the store never heard of. */
+export const PRESENCE_SLICE = 200;
+
+/**
+ * Most dirty rows one list request rebuilds itself. Above it (a global writer, a secret change, a
+ * row-version change) a request serves the live build it always did and the dirty rows are
+ * rebuilt in background slices, so no request ever rebuilds the whole table.
+ */
+export const DIRTY_LIMIT = 50;
+
+/** Dirty rows one background pass rebuilds before it returns to the sweep and the presence guard. */
+export const DRAIN_SLICE = 50;
+
+const VERSION_KEY = "row-shape";
+const REDACTION_KEY = "redaction";
+const FILLED_KEY = "filled";
+const MARK_KEY = "dirty-mark";
+const FILL_CURSOR_KEY = "session-list:fill-cursor";
+const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
+
+/** What a served scope needs: the row JSON in order, the lineage walk's inputs and the counts. */
+export type ServedList = {
+  entries: ServedEntry[];
+  lineage: SessionLineage;
+  counts: SessionListCounts;
+  /** When a stored row's cached readiness expires, for the conditional read's freshness. */
+  expiry: number;
+};
+
+export type ServedEntry = {
+  id: string;
+  parentId?: string | undefined;
+  workspaceId?: string | undefined;
+  /** The row's JSON, with `workspaceId` as it was built (see {@link assembleServed}). */
+  text: string;
+  /** The `workspaceId` inside `text`, so an unchanged one needs no re-serialization. */
+  rowWorkspace?: string | undefined;
+};
+
+/** What the store needs from the Agent: the builder every row comes from, and the clock. */
+export type SessionListStoreDeps = {
+  storage: DurableObjectStorage;
+  /** Build one row live, through the same builder the full listing uses. */
+  build: (conversationId: ConversationId) => Promise<BuiltSessionRow | null>;
+  /** Every conversation's ID, in pages, for the first fill and the presence guard. */
+  conversations: (
+    cursor: Cursor | undefined,
+    limit: number,
+  ) => Promise<{ ids: ConversationId[]; next?: Cursor }>;
+  now: () => number;
+};
+
+/** The scope predicates, each of which the `session_list_scope` index serves as a prefix. */
+const SCOPE_WHERE: Record<SessionScope, string> = {
+  all: "1",
+  active: "kind != 'review' AND archived = 0",
+  archived: "archived = 1 AND kind != 'review'",
+  reviews: "kind = 'review'",
+  pinned: "kind = 'review' AND archived = 0 AND pinned = 1",
+};
+
+export class SessionListStore {
+  constructor(
+    private readonly sql: SqlStorage,
+    private readonly deps: SessionListStoreDeps,
+  ) {
+    sql.exec(`CREATE TABLE IF NOT EXISTS session_list (
+      conversation_id TEXT PRIMARY KEY,
+      public_id TEXT NOT NULL,
+      parent_id TEXT,
+      workspace_id TEXT,
+      row_workspace TEXT,
+      running INTEGER NOT NULL DEFAULT 0,
+      kind TEXT NOT NULL,
+      archived INTEGER NOT NULL,
+      pinned INTEGER NOT NULL,
+      sort_at REAL NOT NULL,
+      pull_key TEXT,
+      ready_expires INTEGER,
+      row TEXT NOT NULL,
+      built_version INTEGER NOT NULL,
+      built_at INTEGER NOT NULL,
+      last_checked_at INTEGER NOT NULL DEFAULT 0
+    )`);
+    // A table created by an earlier row shape gets the sweep cursor column too.
+
+    const columns = new Set(
+      sql
+        .exec<{ name: string }>("PRAGMA table_info(session_list)")
+        .toArray()
+        .map((column) => column.name),
+    );
+
+    if (!columns.has("last_checked_at"))
+      sql.exec("ALTER TABLE session_list ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0");
+
+    // One composite index serves every scope: each predicate is a prefix of it.
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_list_scope
+      ON session_list(kind, archived, pinned, sort_at DESC)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_list_public ON session_list(public_id)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_list_built ON session_list(built_at)`);
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS session_list_checked ON session_list(last_checked_at, built_at)`,
+    );
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_list_pull ON session_list(pull_key)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_list_ready ON session_list(ready_expires)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS session_list_dirty (
+      id TEXT PRIMARY KEY,
+      at INTEGER NOT NULL
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS session_list_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`);
+  }
+
+  private meta(key: string) {
+    return this.sql
+      .exec<{ value: string }>("SELECT value FROM session_list_meta WHERE key = ?", key)
+      .toArray()[0]?.value;
+  }
+
+  private setMeta(key: string, value: string) {
+    this.sql.exec(
+      `INSERT INTO session_list_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      key,
+      value,
+    );
+  }
+
+  /** Whether every row was built by this shape and against these secrets, and the fill finished. */
+  ready(redaction: string) {
+    return (
+      this.meta(VERSION_KEY) === String(ROW_VERSION) &&
+      this.meta(REDACTION_KEY) === redaction &&
+      this.meta(FILLED_KEY) !== undefined
+    );
+  }
+
+  /**
+   * Take this build's shape and redaction fingerprint. When either changed, every stored row may
+   * be wrong: mark them all for rebuild (and drop the completion marker), so the live listing
+   * serves until the background fill rebuilt them. Returns whether the store is ready after this.
+   */
+  adopt(redaction: string) {
+    const version = this.meta(VERSION_KEY);
+    const secrets = this.meta(REDACTION_KEY);
+
+    if (version !== undefined && version !== String(ROW_VERSION)) {
+      this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILLED_KEY);
+      this.markAllDirty();
+    }
+
+    // A secret added or removed since changes what a stored title, status or error may say.
+    if (secrets !== undefined && secrets !== redaction) {
+      this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILLED_KEY);
+      this.markAllDirty();
+    }
+
+    this.setMeta(VERSION_KEY, String(ROW_VERSION));
+    this.setMeta(REDACTION_KEY, redaction);
+
+    return this.ready(redaction);
+  }
+
+  /**
+   * The newest mark issued so far. A drain takes this before it builds anything and clears only
+   * the marks at or before it, so a writer that marks the same session while its row is being
+   * built keeps its mark, and the next list rebuilds the row again.
+   */
+  dirtySnapshot() {
+    return Number(this.meta(MARK_KEY) ?? 0);
+  }
+
+  /**
+   * The next mark. Marks order strictly (one counter, never the clock), so two writes in the same
+   * millisecond still order, and a repeated mark always supersedes the older one for that session
+   * (`ON CONFLICT ... DO UPDATE`): a mark is never dropped by being repeated.
+   */
+  private nextMark() {
+    const mark = this.dirtySnapshot() + 1;
+
+    this.setMeta(MARK_KEY, String(mark));
+
+    return mark;
+  }
+
+  /** Mark these sessions' rows for rebuild. Unknown IDs cost nothing but a build that finds none. */
+  markDirty(ids: Iterable<string>) {
+    const mark = this.nextMark();
+    let marked = 0;
+
+    // One transaction for the whole batch, through the storage API (SQL BEGIN is refused).
+    this.deps.storage.transactionSync(() => {
+      for (const id of ids)
+        if (id)
+          marked += this.sql.exec(
+            `INSERT INTO session_list_dirty (id, at) VALUES (?, ?)
+             ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+            id,
+            mark,
+          ).rowsWritten;
+    });
+
+    return marked;
+  }
+
+  /** A change that does not know its sessions: every stored row is rebuilt. */
+  markAllDirty() {
+    this.sql.exec(
+      `INSERT INTO session_list_dirty (id, at) SELECT conversation_id, ? FROM session_list
+       WHERE true
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
+    );
+  }
+
+  /** A pull request changed: only the rows showing it are rebuilt. */
+  markPullDirty(key: string) {
+    this.sql.exec(
+      `INSERT INTO session_list_dirty (id, at)
+       SELECT conversation_id, ? FROM session_list WHERE pull_key = ?
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
+      key,
+    );
+  }
+
+  /**
+   * The running dot, exactly: the live task graph is cheap to scan (one page per task status) and
+   * a session that started or stopped running since its row was built must show it. Returns how
+   * many rows it marked, so a caller that compares the table with a live build can skip when the
+   * difference is only this.
+   */
+  syncRunning(live: Iterable<string>) {
+    const ids = [...live];
+    const placeholders = ids.map(() => "?").join(",");
+    let marked = 0;
+
+    // Rows that were running and are not any more (a run ended without a writer reaching us).
+    marked += this.sql.exec(
+      `INSERT INTO session_list_dirty (id, at)
+       SELECT conversation_id, ? FROM session_list WHERE running = 1${
+         ids.length ? ` AND conversation_id NOT IN (${placeholders})` : ""
+       }
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
+      ...ids,
+    ).rowsWritten;
+
+    for (const id of ids) {
+      const row = this.sql
+        .exec<{ running: number }>("SELECT running FROM session_list WHERE conversation_id = ?", id)
+        .toArray()[0];
+
+      // A session that started running, or one the table has no row for yet.
+      if (row?.running === 0 || row === undefined) marked += this.markDirty([id]);
+    }
+
+    return marked;
+  }
+
+  /**
+   * Rows whose cached pull readiness expired: their `pr_ready` attention may no longer stand
+   * (attention.ts READY_FRESH_MS). Cheap: one indexed range query per list response.
+   */
+  markExpired(now = this.deps.now()) {
+    return this.sql.exec(
+      `INSERT INTO session_list_dirty (id, at)
+       SELECT conversation_id, ? FROM session_list
+       WHERE ready_expires IS NOT NULL AND ready_expires <= ?
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
+      now,
+    ).rowsWritten;
+  }
+
+  dirtyCount() {
+    return (
+      this.sql
+        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM session_list_dirty")
+        .toArray()[0]?.count ?? 0
+    );
+  }
+
+  size() {
+    return (
+      this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM session_list").toArray()[0]
+        ?.count ?? 0
+    );
+  }
+
+  /**
+   * Store one built row, keyed by its conversation ID. `redaction` is the fingerprint the row was
+   * built against: a rebuild that started with older secrets must not overwrite the row after an
+   * owner credential change adopted a newer fingerprint.
+   */
+  put(built: BuiltSessionRow, version: number, redaction: string, now = this.deps.now()) {
+    const current = this.meta(REDACTION_KEY);
+
+    if (current !== undefined && current !== redaction) return false;
+
+    this.sql.exec(
+      `INSERT INTO session_list (conversation_id, public_id, parent_id, workspace_id, row_workspace,
+         running, kind, archived, pinned, sort_at, pull_key, ready_expires, row, built_version,
+         built_at, last_checked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT (conversation_id) DO UPDATE SET
+         public_id = excluded.public_id, parent_id = excluded.parent_id,
+         workspace_id = excluded.workspace_id, row_workspace = excluded.row_workspace,
+         running = excluded.running, kind = excluded.kind, archived = excluded.archived, pinned = excluded.pinned,
+         sort_at = excluded.sort_at, pull_key = excluded.pull_key,
+         ready_expires = excluded.ready_expires, row = excluded.row,
+         built_version = excluded.built_version, built_at = excluded.built_at,
+         last_checked_at = 0`,
+      built.conversationId,
+      built.row.id,
+      built.row.parentId ?? null,
+      built.workspaceId ?? null,
+      built.row.workspaceId ?? null,
+      built.row.running ? 1 : 0,
+      built.review ? "review" : "session",
+      built.row.archived ? 1 : 0,
+      built.pinned ? 1 : 0,
+      built.row.updatedAt,
+      built.pullKey ?? null,
+      built.readyExpires ?? null,
+      JSON.stringify(built.row),
+      version,
+      now,
+    );
+
+    return true;
+  }
+
+  /**
+   * The row is now what a list would serve, so the marks this build covers are no longer dirty.
+   * `upto` is the snapshot the build started from: a writer that marked the same session while
+   * that build was in flight is newer than it, keeps its mark, and the next list rebuilds again.
+   */
+  private clearDirty(ids: readonly string[], upto: number) {
+    for (const id of ids)
+      if (id) this.sql.exec("DELETE FROM session_list_dirty WHERE id = ? AND at <= ?", id, upto);
+  }
+
+  /** Store one row a caller built from `upto`, clearing only the marks that predate it. */
+  putRebuilt(built: BuiltSessionRow, version: number, redaction: string, upto: number) {
+    if (!this.put(built, version, redaction)) return false;
+
+    this.clearDirty([built.conversationId, built.row.id], upto);
+
+    return true;
+  }
+
+  /** Store a batch of rows in one transaction. */
+  putAll(builts: readonly BuiltSessionRow[], version: number, redaction: string) {
+    if (!builts.length) return 0;
+
+    const current = this.meta(REDACTION_KEY);
+
+    if (current !== undefined && current !== redaction) return 0;
+    const now = this.deps.now();
+
+    this.deps.storage.transactionSync(() => {
+      for (const built of builts) this.put(built, version, redaction, now);
+    });
+
+    return builts.length;
+  }
+
+  /** Forget one session (its conversation is gone). */
+  remove(conversationId: string) {
+    this.sql.exec("DELETE FROM session_list WHERE conversation_id = ?", conversationId);
+    this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", conversationId);
+  }
+
+  /**
+   * The lineage `withWorkspaces` walks: every stored row's owner edge and recorded workspace,
+   * including rows the scope leaves out, so a scoped row still finds its workspace and a visible
+   * sidebar parent.
+   */
+  lineage(): SessionLineage {
+    const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
+
+    for (const row of this.sql
+      .exec<{ public_id: string; parent_id: string | null; workspace_id: string | null }>(
+        "SELECT public_id, parent_id, workspace_id FROM session_list",
+      )
+      .toArray())
+      lineage.set(row.public_id, {
+        ...(row.parent_id !== null && { parentId: row.parent_id }),
+        ...(row.workspace_id !== null && { workspaceId: row.workspace_id }),
+      });
+
+    return lineage;
+  }
+
+  /** How many sessions each scope holds, over every stored row (not just the served slice). */
+  counts(): SessionListCounts {
+    const row = this.sql
+      // `all` is a reserved word in SQLite, so the count is aliased `total`.
+      .exec<{
+        active: number;
+        archived: number;
+        reviews: number;
+        pinned: number;
+        total: number;
+      }>(
+        `SELECT
+           SUM(kind != 'review' AND archived = 0) AS active,
+           SUM(archived = 1 AND kind != 'review') AS archived,
+           SUM(kind = 'review') AS reviews,
+           SUM(kind = 'review' AND archived = 0 AND pinned = 1) AS pinned,
+           COUNT(*) AS total
+         FROM session_list`,
+      )
+      .toArray()[0];
+
+    return row
+      ? {
+          active: row.active ?? 0,
+          archived: row.archived ?? 0,
+          reviews: row.reviews ?? 0,
+          pinned: row.pinned ?? 0,
+          all: row.total ?? 0,
+        }
+      : { ...NO_COUNTS };
+  }
+
+  /** The earliest expiry of a stored readiness, or Infinity when none can go stale. */
+  expiry() {
+    return (
+      this.sql
+        .exec<{ at: number | null }>(
+          "SELECT MIN(ready_expires) AS at FROM session_list WHERE ready_expires IS NOT NULL",
+        )
+        .toArray()[0]?.at ?? Infinity
+    );
+  }
+
+  /** One scope's rows, in the order the sidebar shows them, with what assembling them needs. */
+  serve(scope: SessionScope): ServedList {
+    const entries = this.sql
+      .exec<{
+        public_id: string;
+        parent_id: string | null;
+        workspace_id: string | null;
+        row_workspace: string | null;
+        row: string;
+      }>(
+        `SELECT public_id, parent_id, workspace_id, row_workspace, row FROM session_list
+         WHERE ${SCOPE_WHERE[scope]}
+         ORDER BY sort_at DESC, public_id ASC`,
+      )
+      .toArray()
+      .map((row) => ({
+        id: row.public_id,
+        ...(row.parent_id !== null && { parentId: row.parent_id }),
+        ...(row.workspace_id !== null && { workspaceId: row.workspace_id }),
+        ...(row.row_workspace !== null && { rowWorkspace: row.row_workspace }),
+        text: row.row,
+      }));
+
+    return { entries, lineage: this.lineage(), counts: this.counts(), expiry: this.expiry() };
+  }
+
+  /** The IDs least recently checked by the sweep: the rotating drift sweep's next batch. */
+  oldestBuilt(limit = SWEEP_ROWS) {
+    return this.sql
+      .exec<{ conversation_id: string }>(
+        `SELECT conversation_id FROM session_list
+         ORDER BY last_checked_at ASC, built_at ASC, conversation_id ASC LIMIT ?`,
+        limit,
+      )
+      .toArray()
+      .map((row) => row.conversation_id);
+  }
+
+  /** Every stored conversation ID, for the tests that compare the table with a live build. */
+  conversationIds() {
+    return this.sql
+      .exec<{ conversation_id: string }>("SELECT conversation_id FROM session_list")
+      .toArray()
+      .map((row) => row.conversation_id);
+  }
+
+  /** The stored row for one conversation, or undefined. */
+  storedRow(conversationId: string) {
+    return this.sql
+      .exec<{ row: string }>(
+        "SELECT row FROM session_list WHERE conversation_id = ?",
+        conversationId,
+      )
+      .toArray()[0]?.row;
+  }
+
+  /** The conversation a public sidebar ID names, if it is stored (a canonical ID is not). */
+  publicConversation(id: string) {
+    return this.sql
+      .exec<{ conversation_id: string }>(
+        "SELECT conversation_id FROM session_list WHERE public_id = ? LIMIT 1",
+        id,
+      )
+      .toArray()[0]?.conversation_id;
+  }
+
+  /** The row a public (or canonical) ID names, if it is stored. */
+  conversationFor(id: string) {
+    return this.sql
+      .exec<{ conversation_id: string }>(
+        "SELECT conversation_id FROM session_list WHERE public_id = ? OR conversation_id = ? LIMIT 1",
+        id,
+        id,
+      )
+      .toArray()[0]?.conversation_id;
+  }
+
+  /**
+   * Rebuild every row the dirty set names, before a list is served. The IDs are whichever the
+   * writer had: a public sidebar ID, a conversation ID, or a conversation with no row yet.
+   */
+  async rebuildDirty(
+    version: number,
+    redaction: string,
+    budget = -1,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
+    const upto = this.dirtySnapshot();
+    // SQLite reads `LIMIT -1` as no limit, which is what an unbounded drain wants.
+    const limit = Number.isFinite(budget) ? budget : -1;
+
+    const ids = this.sql
+      .exec<{ id: string }>("SELECT id FROM session_list_dirty ORDER BY at ASC LIMIT ?", limit)
+      .toArray()
+      .map((row) => row.id);
+
+    let rebuilt = 0;
+
+    for (const id of ids) {
+      const conversationId = this.conversationFor(id) ?? (await this.alias(id)) ?? id;
+      // SAFETY: every stored row's conversation ID is a decimal ID; an unknown ID builds nothing.
+      const conversation = Number(conversationId) as ConversationId;
+      const built = await build(conversation);
+
+      if (built) {
+        if (!this.put(built, version, redaction)) continue;
+        this.clearDirty([id, conversationId, built.row.id], upto);
+        rebuilt += 1;
+      } else {
+        // Nothing to show for it: the conversation is gone, so its row goes too.
+        this.remove(conversationId);
+        this.clearDirty([id], upto);
+      }
+    }
+
+    return rebuilt;
+  }
+
+  private async alias(id: string) {
+    const conversation = await this.deps.storage.get<ConversationId>(`session:${id}`);
+
+    return conversation === undefined ? undefined : String(conversation);
+  }
+
+  /**
+   * One fill slice: build rows for conversations that have none, resuming where the last slice
+   * stopped. Returns whether every conversation has a row now.
+   */
+  async fillSlice(
+    budget = FILL_SLICE,
+    version = 0,
+    redaction = "",
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
+    const upto = this.dirtySnapshot();
+    const start = await this.deps.storage.get<ConversationId>(FILL_CURSOR_KEY);
+    let built = 0;
+    let cursor: Cursor | undefined;
+    // SAFETY: the stored cursor is a conversation ID this fill wrote with String(); a fresh fill
+    // starts at the beginning.
+    let after = start === undefined ? undefined : Number(start);
+
+    do {
+      const page = await this.deps.conversations(cursor, 100);
+
+      for (const id of page.ids) {
+        if (after !== undefined && Number(id) < after) continue;
+
+        if (this.conversationFor(String(id)) !== undefined) continue;
+
+        const row = await build(id);
+
+        if (row) {
+          if (!this.put(row, version, redaction)) continue;
+          this.clearDirty([String(id), row.row.id], upto);
+        }
+
+        built += 1;
+
+        if (built >= budget) {
+          await this.deps.storage.put(FILL_CURSOR_KEY, id);
+
+          return false;
+        }
+      }
+
+      cursor = page.next;
+      after = undefined;
+    } while (cursor);
+
+    if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+      return false;
+
+    this.setMeta(FILLED_KEY, String(this.deps.now()));
+    await this.deps.storage.delete(FILL_CURSOR_KEY);
+
+    return true;
+  }
+
+  /**
+   * Fill in slices until every session has a row, then mark the store complete. Runs in the
+   * background (waitUntil): a request never waits for it, and a later one starts it again.
+   */
+  async fill(
+    redaction: string,
+    version: () => number,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
+    let slices = 0;
+
+    while (!(await this.fillSlice(FILL_SLICE, version(), redaction, build))) {
+      slices += 1;
+
+      if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+        return false;
+
+      // Let other work in this object run between slices (as transcript-index.ts does).
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      if (slices > 10_000) return false;
+    }
+
+    // Rows a secret or row-version change invalidated are rebuilt here too: the completion
+    // marker must not land while the table still holds rows built from other inputs.
+    while (this.dirtyCount() > 0) {
+      if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+        return false;
+
+      await this.rebuildDirty(version(), redaction, DRAIN_SLICE, build);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      if (slices > 10_000) return false;
+    }
+
+    if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+      return false;
+
+    this.setMeta(REDACTION_KEY, redaction);
+    this.setMeta(VERSION_KEY, String(ROW_VERSION));
+    this.setMeta(FILLED_KEY, String(this.deps.now()));
+
+    return true;
+  }
+
+  /**
+   * Presence guard: one page of conversations, marking any without a row (a writer that created a
+   * session without telling the store). Resumes where the last slice stopped.
+   */
+  async presenceSlice(budget = PRESENCE_SLICE) {
+    const start = await this.deps.storage.get<ConversationId>(PRESENCE_CURSOR_KEY);
+    // SAFETY: the stored cursor is a conversation ID this guard wrote.
+    let after = start === undefined ? undefined : Number(start);
+    let checked = 0;
+    let cursor: Cursor | undefined;
+    const missing: string[] = [];
+
+    do {
+      const page = await this.deps.conversations(cursor, 100);
+
+      for (const id of page.ids) {
+        if (after !== undefined && Number(id) < after) continue;
+        checked += 1;
+
+        if (this.conversationFor(String(id)) === undefined) missing.push(String(id));
+
+        if (checked >= budget) {
+          await this.deps.storage.put(PRESENCE_CURSOR_KEY, id);
+          this.markDirty(missing);
+
+          return missing.length;
+        }
+      }
+
+      cursor = page.next;
+    } while (cursor);
+
+    // A whole pass found nothing new: start over next time.
+    await this.deps.storage.delete(PRESENCE_CURSOR_KEY);
+    this.markDirty(missing);
+
+    return missing.length;
+  }
+
+  /**
+   * The rotating drift sweep: rebuild the oldest rows live and compare them with what is stored,
+   * so a writer that forgot to mark its session dirty heals within one full rotation instead of
+   * never. Returns the fields that differed, never their values.
+   */
+  async sweep(
+    version: number,
+    redaction: string,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
+    const ids = this.oldestBuilt();
+    const fields = new Set<string>();
+    let healed = 0;
+
+    for (const id of ids) {
+      const stored = this.storedRow(id);
+      // SAFETY: every stored row's conversation ID is a decimal conversation ID.
+      const built = await build(Number(id) as ConversationId);
+
+      if (!built) {
+        if (stored !== undefined) {
+          this.remove(id);
+          fields.add("rows");
+          healed += 1;
+        }
+
+        continue;
+      }
+
+      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+      const previous = stored === undefined ? [] : [JSON.parse(stored) as SavedSession];
+      const changed = driftFields(previous, [built.row]);
+
+      if (changed.length) {
+        for (const field of changed) fields.add(field);
+
+        if (this.put(built, version, redaction)) healed += 1;
+      }
+
+      // This row has been checked even when it matched; advance the rotation so the next sweep
+      // reaches rows beyond the first batch.
+      this.sql.exec(
+        "UPDATE session_list SET last_checked_at = ? WHERE conversation_id = ?",
+        this.deps.now(),
+        id,
+      );
+    }
+
+    return { fields: [...fields].sort(), healed, checked: ids.length };
+  }
+
+  /**
+   * A live build's rows replace the stored ones, with this build's shape and fingerprint; a full
+   * build (every session) also marks the table complete, since it just built every row.
+   */
+  adoptLive(
+    redaction: string,
+    builts: readonly BuiltSessionRow[],
+    complete: boolean,
+    version: number,
+    /** The dirty snapshot taken when the live build started reading. */
+    upto: number,
+  ) {
+    const written = this.putAll(builts, version, redaction);
+
+    if (builts.length > 0 && written === 0) return false;
+
+    this.clearDirty(
+      builts.flatMap((row) => [row.conversationId, row.row.id]),
+      upto,
+    );
+    this.setMeta(VERSION_KEY, String(ROW_VERSION));
+    this.setMeta(REDACTION_KEY, redaction);
+
+    if (complete) this.setMeta(FILLED_KEY, String(this.deps.now()));
+
+    return true;
+  }
+}
+
+/**
+ * Assemble a served scope from its stored rows: the scope-dependent workspace fields the row was
+ * stored without (`withWorkspaces`), and nothing else. Serving reads no session: the scope is one
+ * SQLite read and one JSON.parse per row (a row already in its scope's workspace, needing no
+ * sidebar parent, keeps its own object rather than being copied).
+ */
+export function assembleServed(served: ServedList, chief?: string): SavedSession[] {
+  const resolved = resolveWorkspaces(
+    served.entries.map((entry) => ({
+      id: entry.id,
+      parentId: entry.parentId,
+      workspaceId: entry.workspaceId,
+    })),
+    chief,
+    served.lineage,
+  );
+
+  return served.entries
+    .map((entry) => {
+      const workspace = resolved.get(entry.id);
+
+      if (!workspace) {
+        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+        return JSON.parse(entry.text) as SavedSession;
+      }
+
+      const sidebar =
+        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== entry.parentId
+          ? workspace.sidebarParentId
+          : undefined;
+
+      if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) {
+        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+        return JSON.parse(entry.text) as SavedSession;
+      }
+
+      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+      const row = JSON.parse(entry.text) as SavedSession;
+
+      return {
+        ...row,
+        workspaceId: workspace.workspaceId,
+        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+      };
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+}
