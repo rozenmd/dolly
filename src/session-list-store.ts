@@ -482,7 +482,6 @@ export class SessionListStore {
       .map((row) => row.id);
 
     let rebuilt = 0;
-    let mutated = false;
 
     for (const id of ids) {
       const conversationId = this.conversationFor(id) ?? (await this.alias(id)) ?? id;
@@ -501,7 +500,7 @@ export class SessionListStore {
       }
     }
 
-    return { rebuilt, mutated };
+    return rebuilt;
   }
 
   private async alias(id: string) {
