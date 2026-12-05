@@ -50,18 +50,15 @@ async function compare(scope: SessionScope) {
     const liveScoped =
       scope === "all" ? live : await agent["liveSessions"](scope, undefined, globals);
 
-    // Wipe the in-memory list state a request starts with, then serve from the table.
-    agent["listMutated"] = false;
-
     const stored = await agent["storedSessions"](scope, undefined, globals);
 
     return {
-      live: liveScoped,
-      stored,
+      live: liveScoped.sessions,
+      stored: stored.sessions,
       rows: agent["sessionList"].size(),
       dirty: agent["sessionList"].dirtyCount(),
       ready: agent["sessionList"].ready(globals.redaction),
-      counts: agent["listCounts"],
+      counts: stored.counts,
     };
   });
 }
@@ -115,7 +112,7 @@ it("rebuilds a stored row when a writer marks its session dirty", async () => {
   // The next serve rebuilds it before reading, so a dirty row is never served.
   const served = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
-    const rows = await agent["storedSessions"]("all", undefined, globals);
+    const { sessions: rows } = await agent["storedSessions"]("all", undefined, globals);
 
     return {
       rows,
@@ -228,7 +225,7 @@ it("serves current rows when a write races a stored rebuild", async () => {
     await agent.updateSession(session.id, { archived: false });
     release();
 
-    const rows = await drain;
+    const { sessions: rows } = await drain;
 
     agent["buildStoredRow"] = original;
 
@@ -242,7 +239,7 @@ it("serves current rows when a write races a stored rebuild", async () => {
 
   const next = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
-    const rows = await agent["storedSessions"]("all", undefined, globals);
+    const { sessions: rows } = await agent["storedSessions"]("all", undefined, globals);
 
     return {
       rows,
@@ -350,7 +347,7 @@ it("serves a live build instead of rebuilding the whole table in one request", a
     // A global writer marks every stored row: more than one request may rebuild itself.
     agent["sessionList"].markAllDirty();
 
-    const rows = await agent["storedSessions"]("active", undefined, globals);
+    const { sessions: rows } = await agent["storedSessions"]("active", undefined, globals);
     const after = agent["sessionList"].dirtyCount();
 
     agent["buildStoredRow"] = original;
@@ -359,7 +356,7 @@ it("serves a live build instead of rebuilding the whole table in one request", a
       rows,
       after,
       builds: builds.rows,
-      live: await agent["liveSessions"]("active", undefined, globals),
+      live: (await agent["liveSessions"]("active", undefined, globals)).sessions,
     };
   });
 
@@ -374,7 +371,7 @@ it("serves a live build instead of rebuilding the whole table in one request", a
   // The next request drains the rest (at or under the limit) and serves them from the table.
   const drained = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
-    const rows = await agent["storedSessions"]("all", undefined, globals);
+    const { sessions: rows } = await agent["storedSessions"]("all", undefined, globals);
 
     return { rows, dirty: agent["sessionList"].dirtyCount() };
   });
@@ -565,7 +562,7 @@ it("keeps the table's rows across an eviction and serves them without a live bui
     const globals = await agent["listGlobals"]();
 
     return {
-      rows: await agent["storedSessions"]("all", undefined, globals),
+      rows: (await agent["storedSessions"]("all", undefined, globals)).sessions,
       ready: agent["sessionList"].ready(globals.redaction),
       size: agent["sessionList"].size(),
     };
@@ -583,3 +580,42 @@ async function list() {
 
   return response.json<SavedSession[]>();
 }
+
+it("keeps the rows, counts and migration flag of overlapping scope reads together", async () => {
+  const session = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const refresh = agent["refreshPullsFrom"].bind(agent);
+    // Pause a real full build after its row reads and first prompt-time backfill. A narrower
+    // build then sees the later archive and no migration while the first reader is suspended.
+    agent["refreshPullsFrom"] = async (rows) => {
+      agent["refreshPullsFrom"] = refresh;
+      await refresh(rows);
+      captured.resolve();
+      await release.promise;
+    };
+
+    const first = agent["buildSessions"]("all");
+    await captured.promise;
+
+    try {
+      await agent.updateSession(session.id, { archived: true });
+      const second = await agent["buildSessions"]("active");
+      expect(second).toMatchObject({
+        sessions: [],
+        counts: { active: 0, archived: 1 },
+        mutated: false,
+      });
+    } finally {
+      release.resolve();
+    }
+
+    expect(await first).toMatchObject({
+      sessions: [{ id: session.id, archived: false }],
+      counts: { active: 1, archived: 0 },
+      mutated: true,
+    });
+  });
+});

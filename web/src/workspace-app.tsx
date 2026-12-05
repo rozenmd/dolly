@@ -114,7 +114,7 @@ export function WorkspaceApp() {
   const listReady = useRef(false);
   // Archived and review rows load on demand; their ETags share the global version but not the
   // active scope's in-flight refresh or its cached cache key.
-  const scopeVersions = useRef(new Map<ListScope, number>());
+  const scopeVersions = useRef(new Map<ListScope, number | undefined>());
   const scopeRequests = useRef(new Set<ListScope>());
   const staleScopes = useRef(new Set<ListScope>());
   const archivedIds = useRef<Set<string>>(new Set());
@@ -136,7 +136,7 @@ export function WorkspaceApp() {
   const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const [listFailure, setListFailure] = useState<ListFailure>();
-  const retryList = useRef<() => void>(undefined);
+  const listWatcher = useRef<ReturnType<typeof watchSessionList>>(undefined);
   // A session reopened from cache is provisional until the list confirms it.
   const [remembered, setRemembered] = useState("");
   const startupPrompted = useRef(false);
@@ -350,9 +350,10 @@ export function WorkspaceApp() {
       const holdsList = cached.length > 0 || serialized?.trim() === "[]";
 
       if (serialized !== null && holdsList) {
-        const version = Number(localStorage.getItem(cacheVersionKey));
+        const stored = localStorage.getItem(cacheVersionKey);
+        const version = stored && /^\d+$/.test(stored) ? Number(stored) : NaN;
 
-        if (Number.isFinite(version) && version > 0) sessionVersionRef.current = version;
+        if (Number.isSafeInteger(version)) sessionVersionRef.current = version;
       }
     } catch {
       setNotice("Browser storage is unavailable. Sessions will be loaded from the server.");
@@ -406,60 +407,63 @@ export function WorkspaceApp() {
     const list = watchSessionList(
       async (signal) => {
         const before = sessionListRef.current;
-        const page = await sessionsPage("active", sessionVersionRef.current, signal);
+        const requested = sessionVersionRef.current;
+        const page = await sessionsPage("active", requested, signal);
 
-        if (signal.aborted) return;
+        if (signal.aborted || listWatcher.current?.isRefused()) return;
 
-        const versionMoved =
-          sessionVersionRef.current !== undefined && page.version !== sessionVersionRef.current;
+        const held = sessionVersionRef.current;
+        // A slower read cannot roll back a delta or a more recent on-demand scope body.
+        const latest = latestListVersion();
 
-        let startup = false;
+        if (
+          (page.version !== undefined && page.version < latest) ||
+          (page.version === undefined && held !== requested)
+        ) {
+          if (!listReady.current || latest > (held ?? -1)) listWatcher.current?.changed(latest);
 
-        if (page.notModified) {
-          // A delta that arrived while this 304 was in flight is newer than the validator it
-          // confirms. Keep the delta and ask for a fresh full read instead of moving backwards.
-          if (sessionVersionRef.current !== undefined && page.version < sessionVersionRef.current) {
-            window.setTimeout(() => retryList.current?.(), 0);
+          return;
+        }
 
-            return;
-          }
+        const startup = !listReady.current;
+        listReady.current = true;
 
-          startup = !listReady.current;
-          listReady.current = true;
-          setArchivedCount(page.counts.archived);
-          rememberVersion(page.version);
-        } else {
-          // A delta may have arrived while this full response was in flight; it is newer.
-          if (sessionVersionRef.current !== undefined && page.version < sessionVersionRef.current) {
-            window.setTimeout(() => retryList.current?.(), 0);
-
-            return;
-          }
-
-          startup = !listReady.current;
-          listReady.current = true;
+        if (!page.notModified) {
           const ids = new Set(page.sessions.map((item) => item.id));
+
+          // Cache hydration seeds ownership guesses. Drop only unconfirmed guesses on the
+          // first full read: Archived/Reviews/Pinned may have finished before Active.
+          if (startup) {
+            if (!scopeVersions.current.has("archived")) archivedIds.current.clear();
+
+            if (!scopeVersions.current.has("reviews")) reviewIds.current.clear();
+
+            if (!scopeVersions.current.has("pinned")) pinnedIds.current.clear();
+          }
 
           const stillOwned = (id: string) =>
             archivedIds.current.has(id) || reviewIds.current.has(id) || pinnedIds.current.has(id);
 
-          if (sessionListRef.current === before) {
-            // Startup replaces a cache written before scopes existed; later refreshes keep the
-            // archived and review rows this response does not describe.
-            updateSessions((current) =>
-              startup
-                ? page.sessions
-                : [
-                    ...page.sessions,
-                    ...current.filter(
-                      (row) =>
-                        !ids.has(row.id) && (!activeIds.current.has(row.id) || stillOwned(row.id)),
-                    ),
-                  ],
-            );
-          } else if (startup) {
-            updateSessions((current) => mergeStartupList(before, current, page.sessions));
-          }
+          updateSessions((current) => {
+            const fresh = [
+              ...page.sessions,
+              ...current.filter(
+                (row) =>
+                  !ids.has(row.id) &&
+                  (stillOwned(row.id) || (!startup && !activeIds.current.has(row.id))),
+              ),
+            ];
+
+            // Local sends/edits made while reading survive. But a newer server body already
+            // subsumes every delta since dispatch: never overlay those older server fields.
+            return current !== before && held === requested
+              ? mergeStartupList(
+                  before,
+                  current.filter((row) => !stillOwned(row.id)),
+                  fresh,
+                )
+              : fresh;
+          });
 
           activeIds.current = ids;
 
@@ -468,16 +472,17 @@ export function WorkspaceApp() {
             reviewIds.current.delete(id);
             pinnedIds.current.delete(id);
           }
-
-          setArchivedCount(page.counts.archived);
-          rememberVersion(page.version);
-
-          // A newer full read may have moved rows out of the active scope, or changed a review.
-          // Refresh what the owner is looking at; make other loaded scopes load again on open.
-          if (versionMoved && !startup) revalidateScopes();
         }
 
-        if (page.pinned > 0) void loadScope("pinned");
+        setArchivedCount(page.counts.archived);
+        rememberVersion(page.version);
+
+        if (!page.notModified && (startup || held !== page.version || held === undefined))
+          revalidateScopes();
+
+        if (visibleScope.current === "archived") void loadScope("archived");
+
+        if (page.pinned > 0 || staleScopes.current.has("pinned")) void loadScope("pinned");
 
         setListFailure(undefined);
 
@@ -497,41 +502,60 @@ export function WorkspaceApp() {
       },
       setListFailure,
       (message?: SessionsMessage) => {
-        const action = sessionsAction(sessionVersionRef.current, message);
+        // The cache still needs its startup read (including counts and membership).
+        const action = sessionsAction(
+          listReady.current ? sessionVersionRef.current : undefined,
+          message,
+        );
 
-        if (action === "refresh") {
-          revalidateScopes();
+        if (!message || action === "ignore" || action === "refresh") return action;
 
-          return "refresh";
+        const rows = new Map(message.rows?.map((row) => [row.id, row]));
+        const changes = action === "apply-rows" ? message.activities : message.sessions;
+        const activity = new Map(changes?.map((change) => [change.id, change.activity]));
+        updateSessions((current) => {
+          let edited = false;
+
+          const next = current.map((row) => {
+            const replacement = rows.get(row.id);
+
+            if (!replacement && !activity.has(row.id)) return row;
+
+            // An overlapping scope can have already read a future body for this row.
+            if (
+              (archivedIds.current.has(row.id) &&
+                scopeAlreadyCovers("archived", message.version)) ||
+              (reviewIds.current.has(row.id) && scopeAlreadyCovers("reviews", message.version)) ||
+              (pinnedIds.current.has(row.id) && scopeAlreadyCovers("pinned", message.version))
+            )
+              return row;
+            edited = true;
+
+            const next = replacement
+              ? { ...replacement, sidebarParentId: row.sidebarParentId }
+              : row;
+
+            return activity.has(row.id) ? { ...next, activity: activity.get(row.id) } : next;
+          });
+
+          return edited ? next : current;
+        });
+
+        for (const [scope, version] of scopeVersions.current) {
+          if (version === message.previous) scopeVersions.current.set(scope, message.version);
         }
 
-        if (action !== "apply-activity") return action;
-
-        const current = sessionListRef.current;
-
-        const known = message?.sessions?.every((change) =>
-          current.some((session) => session.id === change.id),
-        );
-
-        if (!message || !known) return "refresh";
-
-        updateSessions((sessions) =>
-          sessions.map((session) => {
-            const change = message.sessions?.find((item) => item.id === session.id);
-
-            return change ? { ...session, activity: change.activity } : session;
-          }),
-        );
         rememberVersion(message.version);
 
-        return "apply-activity";
+        return action;
       },
+      () => (listReady.current ? sessionVersionRef.current : undefined),
     );
 
-    retryList.current = list.now;
+    listWatcher.current = list;
 
     return () => {
-      retryList.current = undefined;
+      listWatcher.current = undefined;
       list.stop();
     };
   }, [connected]);
@@ -667,57 +691,92 @@ export function WorkspaceApp() {
       if (unpinnedReviews.size > 0) {
         if (scopeRequests.current.has("reviews")) {
           staleScopes.current.add("reviews");
-          scopeVersions.current.delete("reviews");
         } else void loadScope("reviews", true);
       }
     }
   }
 
-  /** Invalidate loaded scopes after a structural change, refreshing what must stay in sight. */
+  function scopeAlreadyCovers(scope: ListScope, version: number) {
+    return (scopeVersions.current.get(scope) ?? -1) >= version;
+  }
+
+  function latestListVersion() {
+    // Until confirmed, the cached validator is only an If-None-Match candidate: a reset
+    // server can legitimately start lower. Concurrent server scope reads still fence it.
+    return Math.max(
+      listReady.current ? (sessionVersionRef.current ?? -1) : -1,
+      ...Array.from(scopeVersions.current.values(), (v) => v ?? -1),
+    );
+  }
+
+  /** Invalidate secondary scopes once the active read confirms a structural change. */
   function revalidateScopes() {
     for (const scope of ["archived", "reviews", "pinned"] as const) {
-      if (!scopeVersions.current.has(scope)) continue;
-
-      // Pinned rows are always on screen when present; Archived is on screen only when selected.
-      if (scope === "pinned" || (scope === "archived" && visibleScope.current === "archived")) {
-        void loadScope(scope, true);
-
+      if (
+        (!scopeVersions.current.has(scope) && !scopeRequests.current.has(scope)) ||
+        (sessionVersionRef.current !== undefined &&
+          scopeVersions.current.get(scope) === sessionVersionRef.current)
+      )
         continue;
-      }
-
-      scopeVersions.current.delete(scope);
+      // Retain the validator for lazy revalidation, even when the scope isn't visible.
+      staleScopes.current.add(scope);
     }
   }
 
   /** Load a scope the sidebar has not shown yet, once per version. A failed load retries later. */
   async function loadScope(scope: ListScope, force = false) {
-    if (scopeRequests.current.has(scope)) return;
+    if (listWatcher.current?.isRefused() || scopeRequests.current.has(scope)) return;
 
-    // Once loaded, an unchanged scope only needs a conditional request on focus, not here.
-    if (!force && scopeVersions.current.has(scope)) return;
+    if (!force && scopeVersions.current.has(scope) && !staleScopes.current.has(scope)) return;
 
     scopeRequests.current.add(scope);
+    staleScopes.current.delete(scope);
+    const activeVersion = sessionVersionRef.current;
+    let retry = false;
 
     try {
       const page = await sessionsPage(scope, scopeVersions.current.get(scope));
 
-      // A scope read that started before a newer Active refresh must not remove rows that moved
-      // into Active (or back out of Archived) while it was in flight.
-      if (sessionVersionRef.current !== undefined && page.version < sessionVersionRef.current) {
-        if (force || visibleScope.current === scope)
-          window.setTimeout(() => void loadScope(scope, true), 0);
+      if (listWatcher.current?.isRefused()) {
+        // A sibling was refused while this read was in flight. Recovery still owes this
+        // scope a conditional read; the discarded page confirmed nothing.
+        staleScopes.current.add(scope);
 
         return;
       }
 
+      const latest = latestListVersion();
+
+      if (
+        (page.version !== undefined && page.version < latest) ||
+        (page.version === undefined &&
+          (sessionVersionRef.current !== activeVersion || staleScopes.current.has(scope)))
+      ) {
+        // An already-loaded body advanced by the same delta needs no second read. A first
+        // on-demand load may include previously unknown rows, so get their current bodies.
+        retry =
+          !scopeVersions.current.has(scope) ||
+          scopeVersions.current.get(scope) !== latest ||
+          staleScopes.current.has(scope);
+
+        return;
+      }
+
+      staleScopes.current.delete(scope);
       scopeVersions.current.set(scope, page.version);
       setArchivedCount(page.counts.archived);
 
       if (!page.notModified) mergeScope(scope, page.sessions);
     } catch (cause) {
+      staleScopes.current.add(scope);
+
+      const refused = cause instanceof RequestError && [401, 403].includes(cause.status);
+
+      if (refused) listWatcher.current?.refuse();
+
       // A hidden scope is an on-demand enrichment: failing it must not replace a usable list with
       // a sync error. If the owner is looking at it, say why it is empty; opening it retries.
-      if (visibleScope.current === scope)
+      if (refused || visibleScope.current === scope)
         setListFailure({
           message: `Could not load ${scope} sessions: ${cause instanceof Error ? cause.message : "Server unavailable"}`,
           retrying: false,
@@ -725,7 +784,7 @@ export function WorkspaceApp() {
     } finally {
       scopeRequests.current.delete(scope);
 
-      if (staleScopes.current.delete(scope)) void loadScope(scope, true);
+      if (retry) void loadScope(scope, true);
     }
   }
 
@@ -764,11 +823,12 @@ export function WorkspaceApp() {
     void loadScope("reviews");
   }
 
-  function rememberVersion(version: number) {
+  function rememberVersion(version: number | undefined) {
     sessionVersionRef.current = version;
 
     try {
-      localStorage.setItem(cacheVersionKey, String(version));
+      if (version === undefined) localStorage.removeItem(cacheVersionKey);
+      else localStorage.setItem(cacheVersionKey, String(version));
     } catch {
       // The list cache itself already warns; a missing version only costs a conditional miss.
     }
@@ -1820,7 +1880,7 @@ export function WorkspaceApp() {
                   <button
                     type="button"
                     className="secondary-button"
-                    onClick={() => retryList.current?.()}
+                    onClick={() => listWatcher.current?.now()}
                   >
                     Retry now
                   </button>

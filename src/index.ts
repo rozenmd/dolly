@@ -33,6 +33,7 @@ import {
 import { MAX_FILES, PromptFile } from "./files";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
 import { SessionRename, SessionScope, SessionUpdate } from "./session-contracts";
+import { listMiss, listValidators } from "./session-list-validators";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
 import { PREFERENCES_RULE, PreferencesChange } from "./preferences";
 import { HISTORY_PAGE_LIMIT } from "./transcript-window";
@@ -562,16 +563,6 @@ app.put("/api/settings/preferences", (c) =>
   ),
 );
 
-/** `If-None-Match: "<version>:<scope>"`, as the list route sends it. */
-function listToken(header: string | undefined) {
-  const match = /^(?:W\/)?"?(\d+):([a-z]+)"?$/.exec(header?.trim() ?? "");
-  const scope = Schema.decodeUnknownOption(SessionScope)(match?.[2] ?? "");
-
-  return match?.[1] === undefined || Option.isNone(scope)
-    ? undefined
-    : { version: Number(match[1]), scope: scope.value };
-}
-
 app.get("/api/sessions", (c) =>
   handle(
     c,
@@ -582,11 +573,21 @@ app.get("/api/sessions", (c) =>
         return c.json({ error: "Expected scope active, archived, reviews or all" }, 400);
 
       const scope = parsed.value;
-      const token = listToken(c.req.header("If-None-Match"));
+      const header = c.req.header("If-None-Match");
+      const validators = header === undefined ? undefined : listValidators(header, scope);
 
       const page = yield* rpc("sessions.list", () =>
-        owner(c).sessionsPage(scope, token?.scope === scope ? token.version : undefined),
+        owner(c).sessionsPage(
+          scope,
+          validators?.candidates.map(({ version }) => version),
+        ),
       );
+
+      if (validators && !page.notModified)
+        console.info("session_list_conditional_200", {
+          scope,
+          ...listMiss(validators, page.version, page.reason),
+        });
 
       c.header("ETag", `"${page.version}:${scope}"`);
       c.header(

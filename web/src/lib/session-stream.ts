@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { Snapshot } from "./api";
+import { SavedSession, Snapshot } from "./api";
 
 /** Each connection starts with a fresh snapshot; timers only retry dropped sockets. */
 export function watchSession(
@@ -50,24 +50,27 @@ export function watchSession(
   };
 }
 
+const Activities = Schema.Array(
+  Schema.Struct({
+    id: Schema.String,
+    activity: Schema.optional(Schema.String),
+  }),
+);
+
 const SessionsMessageSchema = Schema.Struct({
   type: Schema.Literal("sessions"),
   version: Schema.Number,
   previous: Schema.optional(Schema.Number),
-  sessions: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        activity: Schema.optional(Schema.String),
-      }),
-    ),
-  ),
+  rows: Schema.optional(Schema.Array(SavedSession)),
+  // Mixed frames use a different key so old clients cannot apply only half their changes.
+  activities: Schema.optional(Activities),
+  sessions: Schema.optional(Activities),
 });
 
 export type SessionsMessage = typeof SessionsMessageSchema.Type;
 
 /** What a tab should do with one feed message, given the list version it holds. */
-export type SessionsAction = "ignore" | "apply-activity" | "refresh";
+export type SessionsAction = "ignore" | "apply-activity" | "apply-rows" | "refresh";
 
 export function sessionsAction(
   held: number | undefined,
@@ -75,15 +78,13 @@ export function sessionsAction(
 ): SessionsAction {
   if (!message) return "refresh";
 
-  if (message.sessions?.length) {
-    if (held !== undefined && message.previous === held) return "apply-activity";
-
-    if (held !== undefined && message.version <= held) return "ignore";
-
-    return "refresh";
-  }
-
   if (held !== undefined && message.version <= held) return "ignore";
+
+  if (held !== undefined && message.previous === held) {
+    if (message.rows?.length) return "apply-rows";
+
+    if (message.sessions?.length) return "apply-activity";
+  }
 
   return "refresh";
 }
@@ -91,9 +92,8 @@ export function sessionsAction(
 /**
  * The sidebar's change feed: `onChange` runs when the session list changed on the server, and on
  * each reconnect, since changes made while disconnected were not announced. The first connection
- * needs no catch-up: the list's own startup fetch covers it. A message with `sessions` is an
- * activity-only delta that can be applied without rebuilding the list; otherwise `version` is the
- * new list version.
+ * needs no catch-up: the list's own startup fetch covers it. Contiguous `sessions` activity
+ * changes and `rows` replacements preserve membership; a version alone invalidates the list.
  */
 export function watchSessions(onChange: (message?: SessionsMessage) => void) {
   let stopped = false;

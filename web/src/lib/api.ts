@@ -1006,7 +1006,7 @@ export type SessionsPage =
   | {
       notModified: false;
       sessions: readonly SavedSession[];
-      version: number;
+      version: number | undefined;
       counts: SessionCounts;
       pinned: number;
     };
@@ -1049,8 +1049,9 @@ export async function sessionsPage(
   });
 
   const etag = response.headers.get("ETag");
-  const parsed = etag === null ? undefined : /^"(\d+):([a-z]+)"$/.exec(etag);
-  const nextVersion = parsed?.[1] === undefined ? (version ?? 0) : Number(parsed[1]);
+  const parsed = etag === null ? undefined : /^(?:W\/)?"(\d+):([a-z]+)"$/.exec(etag);
+  const value = parsed?.[2] === scope ? Number(parsed[1]) : NaN;
+  const nextVersion = Number.isSafeInteger(value) ? value : undefined;
 
   const counts = Schema.decodeUnknownOption(
     Schema.fromJsonString(
@@ -1065,7 +1066,12 @@ export async function sessionsPage(
 
   const pinned = Number(response.headers.get("X-Dolly-Pinned") ?? "0") || 0;
 
-  if (response.status === 304) return { notModified: true, version: nextVersion, counts, pinned };
+  if (response.status === 304) {
+    if (version === undefined || (etag !== null && nextVersion !== version))
+      throw new Error("Session list returned a mismatched validator");
+
+    return { notModified: true, version, counts, pinned };
+  }
 
   const text = await response.text();
 

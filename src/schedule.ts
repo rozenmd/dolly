@@ -119,7 +119,7 @@ export class Scheduler {
     private readonly allowed: (conversationId: ConversationId) => Promise<boolean>,
     private readonly now: () => number = Date.now,
     /** Called after a schedule is added or removed, for the list's waitingOn. */
-    private readonly changed: (conversationId: ConversationId) => void = () => {},
+    private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {}
 
   private get harness() {
@@ -162,6 +162,8 @@ export class Scheduler {
 
     if (!conversation) return { error: "Session not found" };
 
+    let added = false;
+
     const result = await conversation.commit(async (tx) => {
       const state = await tx.doc(ScheduledPrompts, conversationId);
 
@@ -197,6 +199,7 @@ export class Scheduler {
 
       if (options.requestId !== undefined) entry.requestId = options.requestId;
       state.pending[String(taskId)] = entry;
+      added = true;
 
       return {
         id: String(taskId),
@@ -206,7 +209,7 @@ export class Scheduler {
       };
     }, context);
 
-    if (!("error" in result)) this.changed(conversationId);
+    if (added) await this.changed(conversationId);
 
     return result;
   }
@@ -234,7 +237,7 @@ export class Scheduler {
     if (!entry) return { error: "No pending scheduled prompt with that id in this session" };
 
     await this.harness.abortTask(entry.taskId, context);
-    this.changed(conversationId);
+    await this.changed(conversationId);
 
     return { id, state: "cancelled" };
   }

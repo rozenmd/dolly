@@ -1,0 +1,131 @@
+import { writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, test } from "./browser";
+
+// Scripted WRITES, not a hand-authored feed. Both fetch and WS hit local workerd.
+test("list traffic in a visible settled tab", async ({ page }) => {
+  const base = process.env.E2E_BASE_URL!;
+  if (new URL(base).hostname !== "127.0.0.1")
+    throw Error("Benchmark requires isolated loopback Worker");
+  const hidden = process.env.LIST_TRAFFIC_SCENARIO === "review";
+  const trace = [];
+  let phase = "startup";
+  const record = (data) => trace.push({ ms: performance.now(), phase, ...data });
+  const write = async (action, n = 0) => {
+    const r = await fetch(
+      new URL(`/__bench?action=${action}&n=${n}&hidden=${Number(hidden)}`, base),
+      { method: "POST" },
+    );
+    if (!r.ok) throw Error(await r.text());
+    record({ action, n });
+    return r.json();
+  };
+  const selected = await write("seed");
+  const sockets = [];
+  await page.routeWebSocket("**/api/events", (route) => {
+    const socket = new WebSocket(new URL("/api/events", base).href.replace(/^http/, "ws"));
+    sockets.push(socket);
+    socket.onmessage = (e) => {
+      record({ frame: e.data, bytes: Buffer.byteLength(e.data) });
+      route.send(e.data);
+    };
+    socket.onclose = () => route.close();
+    route.onClose(() => socket.close());
+  });
+  // A transcript is not under measurement. No simulated frames are sent to the list.
+  await page.routeWebSocket("**/api/sessions/*/events", (route) =>
+    route.send(JSON.stringify({ entries: [], docs: {} })),
+  );
+  await page.route(/\/api\/sessions(?:\?|$|\/[^/]+\/row(?:\?|$))/, async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    const ev = {
+      method: req.method(),
+      path: u.pathname + u.search,
+      validator: req.headers()["if-none-match"] ?? null,
+    };
+    const r = await fetch(new URL(u.pathname + u.search, base), { headers: req.headers() });
+    const body = Buffer.from(await r.arrayBuffer());
+    const headers = Object.fromEntries(r.headers);
+    for (const name of ["content-encoding", "transfer-encoding", "content-length"])
+      delete headers[name];
+    record({ ...ev, status: r.status, bytes: body.length, headers, body: body.toString() });
+    await route.fulfill({ status: r.status, body, headers });
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`/session/${selected}`);
+  await expect.poll(() => sockets[0]?.readyState).toBe(1);
+  await expect
+    .poll(() => trace.some((e) => e.status === 200 && JSON.parse(e.body).length === 32))
+    .toBe(true);
+  await delay(2000);
+  const window = async (label, ms, body = async () => {}) => {
+    phase = label;
+    const start = performance.now();
+    await body(start);
+    await delay(Math.max(0, start + ms - performance.now()));
+    const elapsed = performance.now() - start;
+    const events = trace.filter((e) => e.phase === label),
+      http = events.filter((e) => e.method),
+      ws = events.filter((e) => e.frame);
+    const total = (a) => a.reduce((sum, e) => sum + e.bytes, 0);
+    console.log(
+      "LIST_TRAFFIC " +
+        JSON.stringify({
+          label,
+          elapsed,
+          requests: http.length,
+          status: http.map((e) => e.status),
+          paths: http.map((e) => e.path),
+          bodyBytes: total(http),
+          frames: ws.length,
+          frameBytes: total(ws),
+          deltas: ws.filter((e) => JSON.parse(e.frame).sessions).length,
+        }),
+    );
+  };
+  try {
+    if (!hidden) await window("idle", 120000);
+    phase = "transition";
+    await write("start");
+    await delay(2000);
+    const verify = await fetch(new URL("/api/sessions?scope=active", base));
+    const rows = await verify.json();
+    expect(rows.filter((r) => r.running).map((r) => r.id)).toEqual(hidden ? [] : [selected]);
+    if (hidden) {
+      expect(rows.some((r) => r.id === "benchmark-review")).toBe(false);
+      const review = await fetch(new URL("/api/sessions/benchmark-review/row", base));
+      expect(await review.json()).toMatchObject({
+        id: "benchmark-review",
+        running: true,
+        automation: "review",
+      });
+      // A first targeted /row read can persist the prompt-time backfill and announce
+      // a version. Exclude its trailing frame/GET from the activity-only sample.
+      await delay(2000);
+    }
+    const phaseName = hidden ? "unopenedReview" : "running";
+    await window(phaseName, 60000, async (start) => {
+      for (let n = 1; n <= 20; n++) {
+        await delay(Math.max(0, start + (n - 1) * 3000 + 500 - performance.now()));
+        await write("step", n);
+        if (!hidden && n % 5 === 0) {
+          await delay(250);
+          await write("pin", n / 5);
+        }
+      }
+    });
+    expect(trace.filter((e) => e.frame && e.phase === phaseName).length).toBeGreaterThan(0);
+    if (hidden) {
+      expect(trace.some((e) => e.path?.includes("scope=reviews"))).toBe(false);
+      const review = await fetch(new URL("/api/sessions/benchmark-review/row", base));
+      expect((await review.json()).activity).toBe("Running echo benchmark-20");
+    }
+  } finally {
+    writeFileSync(
+      process.env.LIST_TRAFFIC_TRACE ?? "/tmp/list-traffic.json",
+      JSON.stringify(trace, null, 2),
+    );
+    for (const socket of sockets) socket.close();
+  }
+});

@@ -18,49 +18,73 @@ export type ListFailure = { message: string; retrying: boolean };
 export function watchSessionList(
   load: (signal: AbortSignal) => Promise<void>,
   onFailure: (failure: ListFailure) => void,
-  /** Apply an activity delta in place, and tell the watcher whether a refresh is still needed. */
+  /** Apply a contiguous delta in place when possible. */
   onMessage?: (message?: SessionsMessage) => SessionsAction,
+  heldVersion?: () => number | undefined,
 ) {
   const controller = new AbortController();
   let inFlight = false;
-  let again = false;
+  let refused = false;
+  let blurred = false;
+  let queued: number | undefined;
+  let debounce: number | undefined;
   let failures = 0;
   let retry: number | undefined;
+
+  // An unversioned reconnect cannot be proven covered by an in-flight response.
+  function changed(version = Infinity) {
+    if (refused || controller.signal.aborted || retry !== undefined || document.hidden) return;
+    queued = Math.max(queued ?? 0, version);
+
+    if (inFlight || debounce !== undefined) return;
+    debounce = window.setTimeout(() => {
+      debounce = undefined;
+
+      if (queued !== undefined && queued > (heldVersion?.() ?? -1)) void refresh("changed");
+      else queued = undefined;
+    }, 75);
+  }
+
+  function refuse() {
+    refused = true;
+    queued = undefined;
+    window.clearTimeout(retry);
+    retry = undefined;
+  }
 
   async function refresh(trigger: "startup" | "changed" | "now" | "poll") {
     if (controller.signal.aborted || (trigger !== "startup" && document.hidden)) return;
 
-    if (inFlight) {
-      again ||= trigger === "changed";
-
-      return;
-    }
+    if (inFlight || (refused && trigger !== "now")) return;
 
     // A pending retry already covers socket changes and polling; the owner needn't wait for it.
     if (retry !== undefined && (trigger === "changed" || trigger === "poll")) return;
     window.clearTimeout(retry);
     retry = undefined;
+    refused = false;
+    queued = undefined;
+    window.clearTimeout(debounce);
+    debounce = undefined;
     inFlight = true;
 
     try {
       await load(AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]));
       failures = 0;
     } catch (cause) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || refused) return;
       const retrying = !(cause instanceof RequestError && [401, 403].includes(cause.status));
       const detail = cause instanceof Error ? cause.message : "Server unavailable";
       onFailure({ message: `Could not sync sessions: ${detail}`, retrying });
       // The retry (or next visible refresh) will pick up changes announced during the failure.
-      again = false;
+      queued = undefined;
+
+      if (!retrying) refuse();
 
       if (retrying && !document.hidden) retry = window.setTimeout(now, retryDelay(failures++));
     } finally {
       inFlight = false;
 
-      if (again) {
-        again = false;
-        void refresh("changed");
-      }
+      if (queued !== undefined) changed(queued);
     }
   }
 
@@ -68,24 +92,39 @@ export function watchSessionList(
   void refresh("startup");
 
   const unwatch = watchSessions((message) => {
-    if ((onMessage?.(message) ?? "refresh") === "refresh") void refresh("changed");
+    if (!refused && (onMessage?.(message) ?? "refresh") === "refresh") changed(message?.version);
   });
 
   // Poll only as a safety net for a socket that died quietly.
   const poll = window.setInterval(() => void refresh("poll"), 60_000);
 
-  window.addEventListener("focus", now);
+  const blur = () => {
+    blurred = true;
+  };
+
+  const focus = () => {
+    if (!refused || blurred) now();
+    blurred = false;
+  };
+
+  window.addEventListener("blur", blur);
+  window.addEventListener("focus", focus);
   window.addEventListener("online", now);
   document.addEventListener("visibilitychange", now);
 
   return {
     now,
+    changed,
+    refuse,
+    isRefused: () => refused,
     stop() {
       controller.abort();
       unwatch();
       window.clearInterval(poll);
       window.clearTimeout(retry);
-      window.removeEventListener("focus", now);
+      window.clearTimeout(debounce);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("focus", focus);
       window.removeEventListener("online", now);
       document.removeEventListener("visibilitychange", now);
     },
