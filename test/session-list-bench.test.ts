@@ -3,7 +3,7 @@ import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:te
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import * as Predicate from "effect/Predicate";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 
 import { AutomationRunDoc } from "../src/automations";
@@ -368,5 +368,61 @@ suite("session list benchmark", async () => {
         2,
       ),
     );
+  }, 600_000);
+
+  it(`drives ${requested} dirty rows to a stored serve from alarms after one initial list`, async () => {
+    await seed(requested);
+
+    const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      // One initial list, as the deploy's first request: it builds the table and queues the
+      // background task. No further list is made until the final stored read.
+      await agent.sessions();
+
+      const globals = await agent["listGlobals"]();
+
+      agent["sessionList"].markAllDirty();
+      state.storage.sql.exec("DELETE FROM session_list_meta WHERE key = 'filled'");
+      agent["sessionList"].requestMaintenance();
+
+      const base = Date.now();
+      const maxSlices = Math.ceil(requested / 50) + 20;
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(base);
+
+      const started = performance.now();
+      let slices = 0;
+
+      try {
+        while (!agent["sessionList"].ready(globals.redaction) && slices < maxSlices) {
+          vi.setSystemTime(base + (slices + 1) * 2_000);
+          await agent.alarm();
+          slices += 1;
+        }
+
+        const stored = await agent["storedSessions"]("all", undefined, globals);
+
+        return {
+          ready: agent["sessionList"].ready(globals.redaction),
+          dirty: agent["sessionList"].dirtyCount(),
+          rows: agent["sessionList"].size(),
+          path: stored.path,
+          served: stored.sessions.length,
+          slices,
+          simulatedReadyMs: slices * 2_000,
+          wallMs: Math.round(performance.now() - started),
+        };
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    console.log(JSON.stringify({ requested, alarmFill: result }, null, 2));
+
+    expect(result.ready).toBe(true);
+    expect(result.dirty).toBe(0);
+    expect(result.path).toBe("stored");
+    expect(result.served).toBe(requested);
+    expect(result.slices).toBeLessThanOrEqual(Math.ceil(requested / 50) + 1);
   }, 600_000);
 });

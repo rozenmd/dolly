@@ -409,7 +409,7 @@ const SESSIONS_TRUST_MS = 60_000;
 
 /** Background table maintenance is rate-limited and split into one bounded task per invocation. */
 const FILL_INTERVAL_MS = 2_000;
-const DRAIN_INTERVAL_MS = 5_000;
+const DRAIN_INTERVAL_MS = 2_000;
 const SWEEP_INTERVAL_MS = 30_000;
 const PRESENCE_INTERVAL_MS = 30_000;
 
@@ -555,6 +555,8 @@ export class Agent extends DurableObject<Env> {
   private readonly sessionList: SessionListStore;
   /** This object may run one background table task at a time. */
   private sessionListMaintenanceRunning = false;
+  /** The next alarm the stored-row table needs while it is still filling or draining. */
+  private sessionListWake: number | undefined;
   /** The first fill chunk in this object; restarts counts a resumed fill after a reset. */
   private sessionListFillRun?: { restarts: number };
   /** Aliases change only when a session is created; reuse the scan across maintenance slices. */
@@ -2699,10 +2701,16 @@ export class Agent extends DurableObject<Env> {
           ...this.automationSaves.values(),
         );
 
-        const at =
-          automationAt === Infinity ? harnessAt : Math.min(harnessAt ?? Infinity, automationAt);
+        // Keep the table's own wakeup in the same alarm slot as harness and automation work.
+        // The durable fill/dirty state is enough to resume after an object reset even when this
+        // in-memory wake was lost.
+        const sessionListAt =
+          this.sessionListWake ??
+          (this.sessionList.needsBackgroundWork() ? now + FILL_INTERVAL_MS : Infinity);
 
-        yield* at === undefined
+        const at = Math.min(harnessAt ?? Infinity, automationAt, sessionListAt);
+
+        yield* at === Infinity
           ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
           : attempt("alarm.write", () => this.ctx.storage.setAlarm(at));
       }),
@@ -2715,6 +2723,7 @@ export class Agent extends DurableObject<Env> {
         yield* this.arm({ ...this.harness.wake(), active: true });
         this.harness.resume();
         yield* this.fireAutomations();
+        yield* Effect.promise(() => this.sessionListAlarm());
         yield* this.arm(this.harness.wake());
       }),
     );
@@ -5254,7 +5263,10 @@ export class Agent extends DurableObject<Env> {
       if (ids === undefined) this.sessionList.markAllDirty();
       else if (ids.length > 0) this.sessionList.markDirty(ids.map(String));
     } catch (error) {
-      console.warn("session_list_dirty_failed", exceptionDetails(error));
+      console.warn("session_list_dirty_failed", {
+        event: "session_list_dirty_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
@@ -5311,7 +5323,10 @@ export class Agent extends DurableObject<Env> {
     try {
       this.sessionList.markPullDirty(key);
     } catch (error) {
-      console.warn("session_list_dirty_failed", exceptionDetails(error));
+      console.warn("session_list_dirty_failed", {
+        event: "session_list_dirty_failed",
+        ...exceptionDetails(error),
+      });
     }
 
     this.sessionsVersionBump(cause);
@@ -5438,7 +5453,12 @@ export class Agent extends DurableObject<Env> {
 
       if (drift.length) {
         this.sessionsChanged("read_drift");
-        console.warn("session_list_drift", { version: this.sessionsVersion, scope, fields: drift });
+        console.warn("session_list_drift", {
+          event: "session_list_drift",
+          version: this.sessionsVersion,
+          scope,
+          fields: drift,
+        });
 
         if (conditional && verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
         reason = due ? "expired" : "drift";
@@ -5500,7 +5520,7 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     authoritative: boolean,
   ) {
-    const started = Date.now();
+    const started = performance.now();
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const globals = await this.listGlobals();
     const verify = this.env.DOLLY_TEST === "1";
@@ -5524,6 +5544,7 @@ export class Agent extends DurableObject<Env> {
     this.scheduleSessionListMaintenance(globals);
 
     console.info("session_list_serve", {
+      event: "session_list_serve",
       scope,
       single: only !== undefined,
       path: built.path ?? "stored",
@@ -5531,7 +5552,7 @@ export class Agent extends DurableObject<Env> {
       rows: built.sessions.length,
       ready,
       dirty: this.sessionList.dirtyCount(),
-      ms: Date.now() - started,
+      ms: this.elapsedMs(started),
     });
 
     return built;
@@ -5584,7 +5605,10 @@ export class Agent extends DurableObject<Env> {
         upto,
       );
     } catch (error) {
-      console.warn("session_list_store_failed", exceptionDetails(error));
+      console.warn("session_list_store_failed", {
+        event: "session_list_store_failed",
+        ...exceptionDetails(error),
+      });
     }
 
     return {
@@ -5759,6 +5783,7 @@ export class Agent extends DurableObject<Env> {
 
     if (fields.length > 0)
       console.warn("session_list_drift", {
+        event: "session_list_drift",
         version: this.sessionsVersion,
         scope,
         fields,
@@ -5857,9 +5882,18 @@ export class Agent extends DurableObject<Env> {
 
     if (cached !== undefined) return cached;
 
+    // A live list can race createSession and store the numeric conversation ID before the UUID
+    // alias key appears. The reverse key is durable and authoritative; never let that provisional
+    // stored ID win and clear the dirty mark.
     const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
 
     if (indexed !== undefined) return indexed;
+
+    // A legacy row with an actual public ID needs no alias-key scan. A row whose "public" ID is
+    // just its canonical ID proves nothing: fall through and look for the alias.
+    const stored = this.sessionList.publicId(String(conversationId));
+
+    if (stored !== undefined && stored !== String(conversationId)) return stored;
 
     return (await this.sessionAliases()).get(conversationId);
   }
@@ -5926,18 +5960,111 @@ export class Agent extends DurableObject<Env> {
 
       if (pass.state.mutated) this.sessionsVersionBump("fill");
     } catch (error) {
-      console.warn("session_list_fill_failed", exceptionDetails(error));
+      console.warn("session_list_fill_failed", {
+        event: "session_list_fill_failed",
+        ...exceptionDetails(error),
+      });
+    }
+  }
+
+  /** A positive elapsed time: a completed log line must never say it took zero milliseconds. */
+  private elapsedMs(started: number) {
+    return Math.max(1, Math.round(performance.now() - started));
+  }
+
+  /** The next alarm a bounded fill or drain needs, or undefined when the table is healthy. */
+  private sessionListNextWake(redaction: string) {
+    if (!this.sessionList.ready(redaction)) return Date.now() + FILL_INTERVAL_MS;
+
+    if (this.sessionList.dirtyCount() > DIRTY_LIMIT) return Date.now() + DRAIN_INTERVAL_MS;
+
+    return undefined;
+  }
+
+  /** Fold the table's wakeup into the object's one alarm slot. */
+  private armSessionList() {
+    void Effect.runPromise(this.arm(this.harness.wake())).catch((error) =>
+      console.warn("session_list_alarm_failed", {
+        event: "session_list_alarm_failed",
+        ...exceptionDetails(error),
+      }),
+    );
+  }
+
+  /** One bounded task from the object alarm; the durable table says whether more is due. */
+  private async sessionListAlarm() {
+    try {
+      // A wake that belongs only to the harness or an automation must not create the chief just
+      // because it loads the list globals. Only a list request queues this marker.
+      if (!this.sessionList.needsBackgroundWork()) {
+        this.sessionListWake = undefined;
+
+        return;
+      }
+
+      const globals = await this.listGlobals();
+      // A credential change since the last list leaves the stored fingerprint stale. Adopt it
+      // here, as a list request does, so fillSlice cannot reject every slice and rearm forever.
+      const ready = this.sessionList.adopt(globals.redaction);
+      const work = !ready || this.sessionList.dirtyCount() > DIRTY_LIMIT;
+
+      if (!work) {
+        this.sessionList.clearMaintenance();
+        this.sessionListWake = undefined;
+
+        return;
+      }
+
+      if (this.sessionListMaintenanceRunning) return;
+
+      this.sessionListMaintenanceRunning = true;
+
+      try {
+        await this.sessionListMaintenance(globals.redaction, globals);
+      } finally {
+        this.sessionListMaintenanceRunning = false;
+        this.sessionListWake = this.sessionListNextWake(globals.redaction);
+
+        if (this.sessionListWake === undefined) this.sessionList.clearMaintenance();
+        else this.sessionList.requestMaintenance();
+      }
+    } catch (error) {
+      console.warn("session_list_maintenance_failed", {
+        event: "session_list_maintenance_failed",
+        ...exceptionDetails(error),
+      });
+      this.sessionList.requestMaintenance();
+      this.sessionListWake = Date.now() + FILL_INTERVAL_MS;
     }
   }
 
   /** One in-flight background table task at a time, attached to this response. */
   private scheduleSessionListMaintenance(globals: ListGlobals) {
+    const next = this.sessionListNextWake(globals.redaction);
+
+    if (!this.sessionListMaintenanceRunning) {
+      this.sessionListWake = next;
+
+      if (next === undefined) this.sessionList.clearMaintenance();
+      else this.sessionList.requestMaintenance();
+
+      this.armSessionList();
+    } else if (next !== undefined && next < (this.sessionListWake ?? Infinity)) {
+      this.sessionListWake = next;
+    }
+
     if (this.sessionListMaintenanceRunning) return;
 
     this.sessionListMaintenanceRunning = true;
 
     const task = this.sessionListMaintenance(globals.redaction, globals).finally(() => {
       this.sessionListMaintenanceRunning = false;
+      this.sessionListWake = this.sessionListNextWake(globals.redaction);
+
+      if (this.sessionListWake === undefined) this.sessionList.clearMaintenance();
+      else this.sessionList.requestMaintenance();
+
+      this.armSessionList();
     });
 
     this.ctx.waitUntil(task);
@@ -5993,7 +6120,7 @@ export class Agent extends DurableObject<Env> {
     }
 
     try {
-      const started = Date.now();
+      const started = performance.now();
 
       const missing = await this.sessionList.presenceSlice(
         MAINTENANCE_PRESENCE_IDS,
@@ -6002,15 +6129,22 @@ export class Agent extends DurableObject<Env> {
 
       if (missing > 0) this.sessionAliasesCache = undefined;
 
-      console.info("session_list_presence", { missing, ms: Date.now() - started });
+      console.info("session_list_presence", {
+        event: "session_list_presence",
+        missing,
+        ms: this.elapsedMs(started),
+      });
     } catch (error) {
-      console.warn("session_list_maintenance_failed", exceptionDetails(error));
+      console.warn("session_list_maintenance_failed", {
+        event: "session_list_maintenance_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
   /** One durable fill chunk; the stored cursor resumes it after an object reset. */
   private async fillTask(redaction: string, globals?: ListGlobals) {
-    const started = Date.now();
+    const started = performance.now();
 
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
@@ -6022,19 +6156,23 @@ export class Agent extends DurableObject<Env> {
 
         this.sessionListFillRun = { restarts };
         console.info("session_list_fill", {
+          event: "session_list_fill",
           phase: "started",
           rows: this.sessionList.size(),
+          dirty: this.sessionList.dirtyCount(),
           restarts,
         });
       }
 
-      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+      const budget = MAINTENANCE_BUDGET_MS - (performance.now() - started);
 
       if (budget <= 0) {
         console.info("session_list_fill", {
+          event: "session_list_fill",
           phase: "progress",
           rows: this.sessionList.size(),
-          durationMs: Date.now() - started,
+          dirty: this.sessionList.dirtyCount(),
+          durationMs: this.elapsedMs(started),
           restarts: this.sessionListFillRun.restarts,
           complete: false,
         });
@@ -6051,9 +6189,11 @@ export class Agent extends DurableObject<Env> {
       );
 
       console.info("session_list_fill", {
+        event: "session_list_fill",
         phase: complete ? "completed" : "progress",
         rows: this.sessionList.size(),
-        durationMs: Date.now() - started,
+        dirty: this.sessionList.dirtyCount(),
+        durationMs: this.elapsedMs(started),
         restarts: this.sessionListFillRun.restarts,
         complete,
       });
@@ -6068,17 +6208,20 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
       }
     } catch (error) {
-      console.warn("session_list_fill_failed", exceptionDetails(error));
+      console.warn("session_list_fill_failed", {
+        event: "session_list_fill_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
   /** One small dirty slice; the request path keeps its own lower synchronous limit. */
   private async drainTask(redaction: string, globals?: ListGlobals) {
-    const started = Date.now();
+    const started = performance.now();
 
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
-      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+      const budget = MAINTENANCE_BUDGET_MS - (performance.now() - started);
 
       if (budget <= 0) return;
 
@@ -6091,24 +6234,28 @@ export class Agent extends DurableObject<Env> {
       );
 
       console.info("session_list_drain", {
+        event: "session_list_drain",
         rows: rebuilt,
         remaining: this.sessionList.dirtyCount(),
-        ms: Date.now() - started,
+        ms: this.elapsedMs(started),
       });
 
       if (pass.state.mutated) this.sessionsVersionBump("drain");
     } catch (error) {
-      console.warn("session_list_maintenance_failed", exceptionDetails(error));
+      console.warn("session_list_maintenance_failed", {
+        event: "session_list_maintenance_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
   /** One small rotation of the drift sweep, with the same field-only drift log as before. */
   private async sweepTask(redaction: string, globals?: ListGlobals) {
-    const started = Date.now();
+    const started = performance.now();
 
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
-      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+      const budget = MAINTENANCE_BUDGET_MS - (performance.now() - started);
 
       if (budget <= 0) return;
 
@@ -6121,14 +6268,16 @@ export class Agent extends DurableObject<Env> {
       );
 
       console.info("session_list_sweep", {
+        event: "session_list_sweep",
         rows: sweep.checked,
         healed: sweep.healed,
         fields: sweep.fields.length,
-        ms: Date.now() - started,
+        ms: this.elapsedMs(started),
       });
 
       if (sweep.fields.length > 0) {
         console.warn("session_list_drift", {
+          event: "session_list_drift",
           version: this.sessionsVersion,
           fields: sweep.fields,
           rows: sweep.healed,
@@ -6141,7 +6290,10 @@ export class Agent extends DurableObject<Env> {
         this.sessionsVersionBump("sweep_migration");
       }
     } catch (error) {
-      console.warn("session_list_maintenance_failed", exceptionDetails(error));
+      console.warn("session_list_maintenance_failed", {
+        event: "session_list_maintenance_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
