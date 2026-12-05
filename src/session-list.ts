@@ -361,8 +361,10 @@ export type SessionRowContext = {
   secrets: readonly string[];
   /** {@link redactionFingerprint} of `secrets`, part of every saved transcript summary's key. */
   redaction: string;
-  /** Public sidebar IDs by canonical conversation ID. */
+  /** Public sidebar IDs by canonical conversation ID, when the caller scanned them all. */
   aliases: ReadonlyMap<ConversationId, string>;
+  /** Resolve one public ID without scanning every session, for bounded rebuild slices. */
+  alias?: (conversationId: ConversationId) => Promise<string | undefined>;
   /** Sessions with live work (agent.ts running), for the running dot and its activity line. */
   running: ReadonlySet<ConversationId>;
   /** Titles for automatic pull request reviews, by canonical conversation ID. */
@@ -522,7 +524,11 @@ export async function buildSessionRow(
 
   const review = ctx.reviews.has(String(conversationId));
   const run = automation?.run;
-  const parentId = parent && (ctx.aliases.get(parent) ?? String(parent));
+
+  const aliasOf = (id: ConversationId) =>
+    ctx.alias ? ctx.alias(id) : Promise.resolve(ctx.aliases.get(id));
+
+  const parentId = parent && ((await aliasOf(parent)) ?? String(parent));
   const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
 
   // Workers are listed by creation until the owner prompts one, so only the sessions a
@@ -553,7 +559,7 @@ export async function buildSessionRow(
   const deadline = pullReadyDeadline(cached, now);
 
   const row: SavedSession = {
-    id: ctx.aliases.get(conversationId) ?? String(conversationId),
+    id: (await aliasOf(conversationId)) ?? String(conversationId),
     ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
     ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
     model: agent.model?.modelId ?? "Existing session",

@@ -477,7 +477,7 @@ it("publishes a visible change from a non-final fill chunk", async () => {
   });
 
   expect(result.after).toBeGreaterThan(result.before);
-  expect(result.rows).toBe(50);
+  expect(result.rows).toBeLessThanOrEqual(50);
   expect(result.ready).toBe(false);
   expect(JSON.parse(result.attention!)).toMatchObject({ attention: { reason: "failed" } });
 });

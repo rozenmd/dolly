@@ -2884,6 +2884,7 @@ export class Agent extends DurableObject<Env> {
 
       await this.ctx.storage.put({
         [`session:${id}`]: conversation.id,
+        [`session-alias:${conversation.id}`]: id,
         [`workspace:${workspaceId}`]: conversation.id,
         [sessionMetadataKey(conversation.id)]: {
           createdAt: now,
@@ -4592,7 +4593,10 @@ export class Agent extends DurableObject<Env> {
 
         const id = crypto.randomUUID();
         yield* attempt("session.write", () =>
-          this.ctx.storage.put(`session:${id}`, conversation.id),
+          this.ctx.storage.put({
+            [`session:${id}`]: conversation.id,
+            [`session-alias:${conversation.id}`]: id,
+          }),
         );
 
         // A new workspace remembers its first session, whose repository later sessions inherit.
@@ -5608,7 +5612,7 @@ export class Agent extends DurableObject<Env> {
     let mutated = false;
 
     if (dirty > 0) {
-      const pass = await this.beginPass(globals);
+      const pass = await this.beginPass(globals, true);
 
       await this.sessionList.rebuildDirty(
         this.sessionsVersion,
@@ -5649,7 +5653,7 @@ export class Agent extends DurableObject<Env> {
   private async storedRow(only: string, globals: ListGlobals): Promise<SessionListSnapshot> {
     const conversationId = await this.conversationOf(only);
     const upto = this.sessionList.dirtySnapshot();
-    const pass = await this.beginPass(globals);
+    const pass = await this.beginPass(globals, true);
     const built = conversationId !== undefined && (await this.buildStoredRow(conversationId, pass));
 
     if (
@@ -5690,7 +5694,7 @@ export class Agent extends DurableObject<Env> {
     const cid = await this.conversationOf(id);
 
     if (cid === undefined) return empty;
-    const pass = await this.beginPass(globals);
+    const pass = await this.beginPass(globals, true);
     const built = await this.buildStoredRow(cid, pass);
 
     if (!built || !this.sessionList.ready(globals.redaction))
@@ -5776,7 +5780,11 @@ export class Agent extends DurableObject<Env> {
     return /^\d+$/.test(id) ? (Number(id) as ConversationId) : undefined;
   }
 
-  private async beginPass(globals: ListGlobals) {
+  /**
+   * A live listing needs every alias. A stored rebuild touches at most one slice, so it resolves
+   * aliases per row instead of scanning every session on a cache miss.
+   */
+  private async beginPass(globals: ListGlobals, boundedAliases = false) {
     const state = { mutated: false };
 
     const pass: SessionRowContext = {
@@ -5784,7 +5792,8 @@ export class Agent extends DurableObject<Env> {
       storage: this.ctx.storage,
       secrets: globals.secrets,
       redaction: globals.redaction,
-      aliases: await this.sessionAliases(),
+      aliases: boundedAliases ? new Map() : await this.sessionAliases(),
+      ...(boundedAliases && { alias: (id: ConversationId) => this.sessionAlias(id) }),
       running: await this.runningSet(),
       reviews: reviewTitles(
         (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads,
@@ -5806,7 +5815,7 @@ export class Agent extends DurableObject<Env> {
 
   /** Build one row for the table, through the same builder the live listing uses. */
   private async buildStoredRow(conversationId: ConversationId, pass?: SessionRowContext) {
-    const context = pass ?? (await this.beginPass(await this.listGlobals()));
+    const context = pass ?? (await this.beginPass(await this.listGlobals(), true));
 
     return (await buildSessionRow(context, conversationId)) ?? null;
   }
@@ -5818,6 +5827,22 @@ export class Agent extends DurableObject<Env> {
 
   private async runningIds() {
     return [...(await this.runningSet())].map(String);
+  }
+
+  /**
+   * One public alias for a bounded rebuild. New sessions write the reverse key at creation, so
+   * this is one storage read; the full scan is only the legacy fallback, once per cache miss.
+   */
+  private async sessionAlias(conversationId: ConversationId) {
+    const cached = this.sessionAliasesCache?.aliases.get(conversationId);
+
+    if (cached !== undefined) return cached;
+
+    const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
+
+    if (indexed !== undefined) return indexed;
+
+    return (await this.sessionAliases()).get(conversationId);
   }
 
   /** Public sidebar IDs by conversation ID, as the live listing reads them. */
@@ -5868,7 +5893,7 @@ export class Agent extends DurableObject<Env> {
    */
   private async sessionListFill(redaction: string, globals?: ListGlobals) {
     try {
-      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
 
       pass.fill = true;
 
@@ -5969,7 +5994,7 @@ export class Agent extends DurableObject<Env> {
     const started = Date.now();
 
     try {
-      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
 
       pass.fill = true;
 
@@ -6033,7 +6058,7 @@ export class Agent extends DurableObject<Env> {
     const started = Date.now();
 
     try {
-      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
       const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
 
       if (budget <= 0) return;
@@ -6063,7 +6088,7 @@ export class Agent extends DurableObject<Env> {
     const started = Date.now();
 
     try {
-      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()), true);
       const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
 
       if (budget <= 0) return;
