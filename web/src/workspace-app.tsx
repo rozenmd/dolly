@@ -920,6 +920,14 @@ export function WorkspaceApp() {
     if (main) setChosen(main.id);
   }, [routed, params.workspaceId, sessions]);
 
+  // An automatic review that shares a workspace with writable work is absent from Active. A
+  // workspace URL should still show its review tab, whether it came from the sidebar or a link.
+  useEffect(() => {
+    if (!params.workspaceId || !sessionsReady) return;
+
+    void loadRow(params.workspaceId);
+  }, [params.workspaceId, sessionsReady]);
+
   // A workspace-only link can name a workspace whose tabs are all archived or reviews. Active did
   // not carry them, so fetch the small missing scopes before leaving the route empty.
   useEffect(() => {

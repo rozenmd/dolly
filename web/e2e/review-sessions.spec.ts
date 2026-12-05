@@ -155,6 +155,16 @@ test("leaves automatic reviews out of the sidebar and never opens on one", async
   ).toBeVisible();
 });
 
+test("loads the review tab on a direct workspace link", async ({ page }) => {
+  await page.goto("/workspace/review-2/session/fix-1");
+  await expect(
+    page.getByRole("heading", { name: "Fix review feedback", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Review example/project#9", exact: true }),
+  ).toBeVisible();
+});
+
 test("shows an open review's row until another session is opened", async ({ page }) => {
   await page.goto("/workspace/review-1/session/review-1");
 
