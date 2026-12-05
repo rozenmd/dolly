@@ -85,18 +85,60 @@ export function watchSessionList(
   };
 }
 
-/** Only the root chooses for the owner. A choice made from cache is provisional until confirmed. */
+/** Rows are immutable. Overlay only fields edited locally during this request (including unsets). */
+function withEdits<T extends SavedSession>(fresh: T, before: T, local: T) {
+  const next = { ...fresh };
+
+  for (const field in local) {
+    if (local[field] !== before[field]) next[field] = local[field];
+  }
+
+  for (const field in before) {
+    if (!Object.hasOwn(local, field)) delete next[field];
+  }
+
+  return next;
+}
+
+/** Reconcile a first list that raced a socket update or owner edit against its cached baseline. */
+export function mergeStartupList(
+  before: readonly SavedSession[],
+  current: readonly SavedSession[],
+  saved: readonly SavedSession[],
+) {
+  const baseline = new Map(before.map((row) => [row.id, row]));
+  const result = new Map(saved.map((row) => [row.id, row]));
+
+  for (const local of current) {
+    const old = baseline.get(local.id);
+
+    if (old === local) continue;
+    const fresh = result.get(local.id);
+
+    if (!old) result.set(local.id, { ...fresh, ...local });
+    else if (fresh) result.set(local.id, withEdits(fresh, old, local));
+    // A cached row missing from the server is gone, even if its socket just updated it.
+  }
+
+  return [...result.values()];
+}
+
+/** Resolve the selection from the current route and list. A fresh list can disprove the cached
+ * choice on the feed, too, but only returning to the root opens a fallback conversation. */
 export function nextSelection(
-  sessions: readonly SavedSession[],
-  current: string,
-  restored: string,
+  sessions: readonly SavedSession[] | undefined,
+  chosen: string | undefined,
+  remembered: string,
   atRoot: boolean,
 ) {
-  if (!atRoot || (current && current !== restored)) return current;
+  if (chosen !== undefined) return chosen;
 
-  if (current && sessions.some((row) => row.id === current && !row.archived)) return current;
+  if (!sessions || (remembered && sessions.some((row) => row.id === remembered && !row.archived)))
+    return remembered;
 
-  return lastPrompted(sessionList(sidebarSessions(sessions), "", Date.now()).active)?.id ?? "";
+  return atRoot
+    ? (lastPrompted(sessionList(sidebarSessions(sessions), "", Date.now()).active)?.id ?? "")
+    : "";
 }
 
 const openSessionKey = "dolly.sessions.open.v1";

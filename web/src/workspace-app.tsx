@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
@@ -57,6 +57,7 @@ import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
 import { sessionList } from "./lib/session-list";
 import {
+  mergeStartupList,
   nextSelection,
   readOpenSession,
   rememberOpenSession,
@@ -117,21 +118,30 @@ export function WorkspaceApp() {
   const [listFailure, setListFailure] = useState<ListFailure>();
   const retryList = useRef<() => void>(undefined);
   // A session reopened from cache is provisional until the list confirms it.
-  const restored = useRef("");
+  const [remembered, setRemembered] = useState("");
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
   const params = useParams({ strict: false });
   const routed = params.sessionId ?? "";
-  const [selected, setSelected] = useState(routed);
-  // The open session now, for work that resumes after a request (an archive's fallback).
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  // Undefined leaves the root undecided; an explicit choice (including nothing) wins over cache.
+  const [chosen, setChosen] = useState<string | undefined>(routed || undefined);
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   // The feed has its own URL, /feed, so it survives reloads and can be linked to. Read from the
   // route match, not the location, so it changes in step with `params` on back/forward.
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
   const atRoot = !feed && !routed && !params.workspaceId;
+
+  const selected = nextSelection(
+    sessionsReady ? sessions : undefined,
+    chosen ?? (routed || undefined),
+    remembered,
+    atRoot,
+  );
+
+  // The open session now, for work that resumes after a request (an archive's fallback).
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
   // The workspace a new session joins; undefined starts a new workspace.
   const [joining, setJoining] = useState<string>();
@@ -265,10 +275,7 @@ export function WorkspaceApp() {
       if (atRoot) {
         const last = readOpenSession();
 
-        if (cached.some((item) => item.id === last)) {
-          restored.current = last;
-          setSelected(last);
-        }
+        if (cached.some((item) => item.id === last)) setRemembered(last);
       }
     } catch {
       setNotice("Browser storage is unavailable. Sessions will be loaded from the server.");
@@ -316,13 +323,6 @@ export function WorkspaceApp() {
     );
   }, [connected, sessionsReady, chatgpt, otherModel, sessions.length]);
 
-  // Read the route when the request *finishes*: the owner may have navigated while it was away.
-  const selectAfterList = useEffectEvent((saved: readonly SavedSession[]) => {
-    const provisional = restored.current;
-    restored.current = "";
-    setSelected((current) => nextSelection(saved, current, provisional, atRoot));
-  });
-
   useEffect(() => {
     if (!connected) return;
     let initial = true;
@@ -336,15 +336,10 @@ export function WorkspaceApp() {
       if (sessionListRef.current === before) {
         save(saved);
       } else if (initial) {
-        // Keep local changes made during startup, without hiding sessions only the server knows.
-        updateSessions((current) => [
-          ...current,
-          ...saved.filter((item) => !current.some((local) => local.id === item.id)),
-        ]);
+        updateSessions((current) => mergeStartupList(before, current, saved));
       }
 
       initial = false;
-      selectAfterList(saved);
       setListFailure(undefined);
       setSessionsReady(true);
     }, setListFailure);
@@ -525,14 +520,14 @@ export function WorkspaceApp() {
   // Links, reloads and back/forward open the session the URL names.
   useEffect(() => {
     if (!routed) return;
-    setSelected(routed);
+    setChosen(routed);
   }, [routed]);
 
   // Keeps the address on the open session's canonical URL: a bare /session/<id> link, the root
   // after a session is chosen for you, or a workspace that is not the session's root.
   useEffect(() => {
     // Do not turn a provisional cache choice into an explicit session URL before revalidation.
-    if (restored.current && !sessionsReady) return;
+    if (chosen === undefined && !sessionsReady) return;
 
     // The URL moved first (a link or back/forward); the effect above catches the selection up.
     if (routed && routed !== selected) return;
@@ -546,14 +541,14 @@ export function WorkspaceApp() {
     if (!routed && params.workspaceId && workspaceOf(sessions, selected) !== params.workspaceId)
       return;
     route(selected, sessions, true);
-  }, [routed, params.workspaceId, selected, sessions, feed, sessionsReady]);
+  }, [routed, params.workspaceId, selected, sessions, feed, chosen, sessionsReady]);
 
   // A workspace link (/workspace/<id>) opens the session that started it.
   useEffect(() => {
     if (routed || !params.workspaceId) return;
     const main = workspaceMain(sessions, params.workspaceId);
 
-    if (main) setSelected(main.id);
+    if (main) setChosen(main.id);
   }, [routed, params.workspaceId, sessions]);
 
   function openWorkspace(id: string) {
@@ -578,8 +573,7 @@ export function WorkspaceApp() {
   }
 
   function select(id: string, list = sessions) {
-    restored.current = "";
-    setSelected(id);
+    setChosen(id);
     route(id, list, false);
     setMobileOpen(false);
     setError("");

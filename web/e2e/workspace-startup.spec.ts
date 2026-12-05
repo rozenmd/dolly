@@ -1,3 +1,4 @@
+import { readSessions } from "../src/lib/api";
 import { expect, test, type Page } from "./browser";
 
 const auth = {
@@ -177,6 +178,17 @@ async function remember(page: Page, cache: typeof fresh, sessionId = older.id) {
   );
 }
 
+// Record even a placeholder that vanishes before the next CDP assertion.
+function recordEmptyStates() {
+  new MutationObserver(() => {
+    const early = document.querySelector(
+      ".sidebar-empty, .empty-state, .get-started, [role=dialog]",
+    );
+
+    if (early) document.documentElement.dataset.prematureState = early.outerHTML.slice(0, 200);
+  }).observe(document, { childList: true, subtree: true });
+}
+
 for (const [width, height] of [
   [1440, 900],
   [390, 844],
@@ -249,17 +261,7 @@ for (const [width, height] of [
           },
         });
       });
-      // Catch even a placeholder replaced before our next CDP assertion.
-      await page.addInitScript(() => {
-        new MutationObserver(() => {
-          const early = document.querySelector(
-            ".sidebar-empty, .empty-state, .get-started, [role=dialog]",
-          );
-
-          if (early)
-            document.documentElement.dataset.prematureState = early.outerHTML.slice(0, 200);
-        }).observe(document, { childList: true, subtree: true });
-      });
+      await page.addInitScript(recordEmptyStates);
       const list = await holdList(page, []);
       await page.goto("/");
       await expect.poll(list.calls).toBe(1);
@@ -296,6 +298,83 @@ for (const [width, height] of [
       await expect(heading(page, newest.title)).toBeVisible();
       await expect(page).toHaveURL("/workspace/newest/session/newest");
       await expect(page.getByRole("alert")).toHaveCount(0);
+    });
+
+    test("a cached root left for Feed revalidates its archived selection on Back", async ({
+      page,
+    }) => {
+      await remember(page, fresh);
+      const list = await holdList(page, [newest, { ...older, archived: true }]);
+      let openedNewest = 0;
+      await page.routeWebSocket("**/api/sessions/newest/events", (socket) => {
+        openedNewest++;
+        socket.send(JSON.stringify({ entries: [], docs: {} }));
+      });
+      await page.goto("/");
+      await expect(heading(page, older.title)).toBeVisible();
+      await expect.poll(list.calls).toBe(1);
+
+      if (width === 390) await page.getByRole("button", { name: "Open navigation" }).click();
+      await page.getByRole("link", { name: "Feed", exact: true }).click();
+      const feed = page.locator(".feed-list");
+      await expect(feed).toContainText(older.title);
+      list.release();
+      await expect(feed).not.toContainText(older.title);
+      await expect(feed).toContainText(newest.title);
+      await expect(page).toHaveURL("/feed");
+      expect(openedNewest).toBe(0);
+      await page.evaluate(recordEmptyStates);
+      await page.evaluate(() => history.back());
+      await expect(heading(page, newest.title)).toBeVisible();
+      await expect(page).toHaveURL("/workspace/newest/session/newest");
+      await expect.poll(() => openedNewest).toBe(1);
+      expect(
+        await page.evaluate(() => document.documentElement.dataset.prematureState),
+      ).toBeUndefined();
+      expect(list.calls()).toBe(1);
+    });
+
+    test("a cached root merges an early transcript timestamp with fresh server rows", async ({
+      page,
+    }) => {
+      await remember(page, [...fresh, session("gone", "Deleted elsewhere")]);
+      const edited = { ...newest, title: "Renamed elsewhere", archived: true };
+      const list = await holdList(page, [older, edited]);
+      const transcript = Promise.withResolvers<void>();
+      await page.routeWebSocket("**/api/sessions/older/events", async (socket) => {
+        await transcript.promise;
+        socket.send(
+          JSON.stringify({
+            entries: [
+              {
+                id: 1,
+                kind: "pi.user",
+                model: [{ role: "user", content: "New prompt", timestamp: 42 }],
+              },
+            ],
+            docs: {},
+          }),
+        );
+      });
+
+      const cached = async () =>
+        readSessions(
+          await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v1") ?? "[]"),
+        );
+
+      await page.goto("/");
+      await expect.poll(list.calls).toBe(1);
+      transcript.resolve();
+      await expect
+        .poll(async () => (await cached()).find((row) => row.id === older.id)?.updatedAt)
+        .toBe(42);
+      list.release();
+      await expect(page).toHaveURL("/workspace/older/session/older");
+      const rows = await cached();
+      expect(rows.map((row) => row.id).sort()).toEqual([newest.id, older.id]);
+      expect(rows.find((row) => row.id === edited.id)).toMatchObject(edited);
+      expect(rows.find((row) => row.id === older.id)?.updatedAt).toBe(42);
+      expect(list.calls()).toBe(1);
     });
 
     for (const cached of [false, true]) {

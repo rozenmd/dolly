@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { RequestError } from "./api";
 import {
+  mergeStartupList,
   nextSelection,
   readOpenSession,
   rememberOpenSession,
@@ -84,20 +85,39 @@ describe("selection after a successful list", () => {
   ];
 
   it("opens the latest prompted session only on an undecided root", () => {
-    expect(nextSelection(saved, "", "", true)).toBe("last");
-    expect(nextSelection(saved, "", "", false)).toBe("");
+    expect(nextSelection(saved, undefined, "", true)).toBe("last");
+    expect(nextSelection(saved, "", "", true)).toBe("");
+    expect(nextSelection(saved, undefined, "", false)).toBe("");
     expect(nextSelection(saved, "linked", "", false)).toBe("linked");
     expect(nextSelection(saved, "picked", "remembered", true)).toBe("picked");
   });
 
   it("revalidates only a provisional cache choice", () => {
-    expect(nextSelection(saved, "remembered", "remembered", true)).toBe("remembered");
-    expect(nextSelection(saved, "missing", "missing", true)).toBe("last");
+    expect(nextSelection(saved, undefined, "remembered", true)).toBe("remembered");
+    expect(nextSelection(saved, undefined, "missing", true)).toBe("last");
     const archived = saved.map((item) => ({ ...item, archived: item.id === "remembered" }));
-    expect(nextSelection(archived, "remembered", "remembered", true)).toBe("last");
+    // The feed discards an invalid provisional id, without opening the fallback until Back.
+    expect(nextSelection(archived, undefined, "remembered", false)).toBe("");
+    expect(nextSelection(archived, undefined, "remembered", true)).toBe("last");
     expect(nextSelection(archived, "remembered", "", false)).toBe("remembered");
-    expect(nextSelection([], "missing", "missing", true)).toBe("");
+    expect(nextSelection([], undefined, "missing", true)).toBe("");
   });
+});
+
+it("preserves local edits, unsets and creates without rolling back fresh rows", () => {
+  const row = { id: "open", model: "gpt-6-sol", title: "before", repository: "", updatedAt: 1 };
+  const pinned = { ...row, pinnedAt: 2 };
+  const removed = { ...row, id: "gone" };
+  const created = { ...row, id: "created" };
+  const discovered = { ...row, id: "new-on-server" };
+  const fresh = { ...pinned, archived: true, title: "renamed" };
+  expect(
+    mergeStartupList(
+      [pinned, removed],
+      [{ ...row, updatedAt: 42 }, { ...removed, updatedAt: 42 }, created],
+      [fresh, discovered],
+    ),
+  ).toEqual([{ ...row, archived: true, title: "renamed", updatedAt: 42 }, discovered, created]);
 });
 
 describe("the last open session", () => {
