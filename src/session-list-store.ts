@@ -116,13 +116,29 @@ export class SessionListStore {
       ready_expires INTEGER,
       row TEXT NOT NULL,
       built_version INTEGER NOT NULL,
-      built_at INTEGER NOT NULL
+      built_at INTEGER NOT NULL,
+      last_checked_at INTEGER NOT NULL DEFAULT 0
     )`);
+    // A table created by an earlier row shape gets the sweep cursor column too.
+
+    const columns = new Set(
+      sql
+        .exec<{ name: string }>("PRAGMA table_info(session_list)")
+        .toArray()
+        .map((column) => column.name),
+    );
+
+    if (!columns.has("last_checked_at"))
+      sql.exec("ALTER TABLE session_list ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0");
+
     // One composite index serves every scope: each predicate is a prefix of it.
     sql.exec(`CREATE INDEX IF NOT EXISTS session_list_scope
       ON session_list(kind, archived, pinned, sort_at DESC)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS session_list_public ON session_list(public_id)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS session_list_built ON session_list(built_at)`);
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS session_list_checked ON session_list(last_checked_at, built_at)`,
+    );
     sql.exec(`CREATE INDEX IF NOT EXISTS session_list_pull ON session_list(pull_key)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS session_list_ready ON session_list(ready_expires)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS session_list_dirty (
@@ -312,20 +328,29 @@ export class SessionListStore {
     );
   }
 
-  /** Store one built row, keyed by its conversation ID. */
-  put(built: BuiltSessionRow, version: number, now = this.deps.now()) {
+  /**
+   * Store one built row, keyed by its conversation ID. `redaction` is the fingerprint the row was
+   * built against: a rebuild that started with older secrets must not overwrite the row after an
+   * owner credential change adopted a newer fingerprint.
+   */
+  put(built: BuiltSessionRow, version: number, redaction: string, now = this.deps.now()) {
+    const current = this.meta(REDACTION_KEY);
+
+    if (current !== undefined && current !== redaction) return false;
+
     this.sql.exec(
       `INSERT INTO session_list (conversation_id, public_id, parent_id, workspace_id, row_workspace,
          running, kind, archived, pinned, sort_at, pull_key, ready_expires, row, built_version,
-         built_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         built_at, last_checked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
        ON CONFLICT (conversation_id) DO UPDATE SET
          public_id = excluded.public_id, parent_id = excluded.parent_id,
          workspace_id = excluded.workspace_id, row_workspace = excluded.row_workspace,
          running = excluded.running, kind = excluded.kind, archived = excluded.archived, pinned = excluded.pinned,
          sort_at = excluded.sort_at, pull_key = excluded.pull_key,
          ready_expires = excluded.ready_expires, row = excluded.row,
-         built_version = excluded.built_version, built_at = excluded.built_at`,
+         built_version = excluded.built_version, built_at = excluded.built_at,
+         last_checked_at = 0`,
       built.conversationId,
       built.row.id,
       built.row.parentId ?? null,
@@ -342,6 +367,8 @@ export class SessionListStore {
       version,
       now,
     );
+
+    return true;
   }
 
   /**
@@ -355,18 +382,25 @@ export class SessionListStore {
   }
 
   /** Store one row a caller built from `upto`, clearing only the marks that predate it. */
-  putRebuilt(built: BuiltSessionRow, version: number, upto: number) {
-    this.put(built, version);
+  putRebuilt(built: BuiltSessionRow, version: number, redaction: string, upto: number) {
+    if (!this.put(built, version, redaction)) return false;
+
     this.clearDirty([built.conversationId, built.row.id], upto);
+
+    return true;
   }
 
   /** Store a batch of rows in one transaction. */
-  putAll(builts: readonly BuiltSessionRow[], version: number) {
+  putAll(builts: readonly BuiltSessionRow[], version: number, redaction: string) {
     if (!builts.length) return 0;
+
+    const current = this.meta(REDACTION_KEY);
+
+    if (current !== undefined && current !== redaction) return 0;
     const now = this.deps.now();
 
     this.deps.storage.transactionSync(() => {
-      for (const built of builts) this.put(built, version, now);
+      for (const built of builts) this.put(built, version, redaction, now);
     });
 
     return builts.length;
@@ -468,11 +502,12 @@ export class SessionListStore {
     return { entries, lineage: this.lineage(), counts: this.counts(), expiry: this.expiry() };
   }
 
-  /** The IDs of the oldest-built rows: the rotating drift sweep's next batch. */
+  /** The IDs least recently checked by the sweep: the rotating drift sweep's next batch. */
   oldestBuilt(limit = SWEEP_ROWS) {
     return this.sql
       .exec<{ conversation_id: string }>(
-        "SELECT conversation_id FROM session_list ORDER BY built_at ASC, conversation_id ASC LIMIT ?",
+        `SELECT conversation_id FROM session_list
+         ORDER BY last_checked_at ASC, built_at ASC, conversation_id ASC LIMIT ?`,
         limit,
       )
       .toArray()
@@ -522,7 +557,7 @@ export class SessionListStore {
    * Rebuild every row the dirty set names, before a list is served. The IDs are whichever the
    * writer had: a public sidebar ID, a conversation ID, or a conversation with no row yet.
    */
-  async rebuildDirty(version: number, budget = -1) {
+  async rebuildDirty(version: number, redaction: string, budget = -1) {
     const upto = this.dirtySnapshot();
     // SQLite reads `LIMIT -1` as no limit, which is what an unbounded drain wants.
     const limit = Number.isFinite(budget) ? budget : -1;
@@ -541,7 +576,7 @@ export class SessionListStore {
       const built = await this.deps.build(conversation);
 
       if (built) {
-        this.put(built, version);
+        if (!this.put(built, version, redaction)) continue;
         this.clearDirty([id, conversationId, built.row.id], upto);
         rebuilt += 1;
       } else {
@@ -564,7 +599,7 @@ export class SessionListStore {
    * One fill slice: build rows for conversations that have none, resuming where the last slice
    * stopped. Returns whether every conversation has a row now.
    */
-  async fillSlice(budget = FILL_SLICE, version = 0) {
+  async fillSlice(budget = FILL_SLICE, version = 0, redaction = "") {
     const upto = this.dirtySnapshot();
     const start = await this.deps.storage.get<ConversationId>(FILL_CURSOR_KEY);
     let built = 0;
@@ -584,7 +619,7 @@ export class SessionListStore {
         const row = await this.deps.build(id);
 
         if (row) {
-          this.put(row, version);
+          if (!this.put(row, version, redaction)) continue;
           this.clearDirty([String(id), row.row.id], upto);
         }
 
@@ -601,6 +636,9 @@ export class SessionListStore {
       after = undefined;
     } while (cursor);
 
+    if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+      return false;
+
     this.setMeta(FILLED_KEY, String(this.deps.now()));
     await this.deps.storage.delete(FILL_CURSOR_KEY);
 
@@ -614,8 +652,11 @@ export class SessionListStore {
   async fill(redaction: string, version: () => number) {
     let slices = 0;
 
-    while (!(await this.fillSlice(FILL_SLICE, version()))) {
+    while (!(await this.fillSlice(FILL_SLICE, version(), redaction))) {
       slices += 1;
+
+      if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+        return false;
 
       // Let other work in this object run between slices (as transcript-index.ts does).
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -626,11 +667,17 @@ export class SessionListStore {
     // Rows a secret or row-version change invalidated are rebuilt here too: the completion
     // marker must not land while the table still holds rows built from other inputs.
     while (this.dirtyCount() > 0) {
-      await this.rebuildDirty(version(), DRAIN_SLICE);
+      if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+        return false;
+
+      await this.rebuildDirty(version(), redaction, DRAIN_SLICE);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       if (slices > 10_000) return false;
     }
+
+    if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
+      return false;
 
     this.setMeta(REDACTION_KEY, redaction);
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
@@ -669,7 +716,6 @@ export class SessionListStore {
       }
 
       cursor = page.next;
-      after = undefined;
     } while (cursor);
 
     // A whole pass found nothing new: start over next time.
@@ -684,7 +730,7 @@ export class SessionListStore {
    * so a writer that forgot to mark its session dirty heals within one full rotation instead of
    * never. Returns the fields that differed, never their values.
    */
-  async sweep(version: number) {
+  async sweep(version: number, redaction: string) {
     const ids = this.oldestBuilt();
     const fields = new Set<string>();
     let healed = 0;
@@ -710,9 +756,17 @@ export class SessionListStore {
 
       if (changed.length) {
         for (const field of changed) fields.add(field);
-        this.put(built, version);
-        healed += 1;
+
+        if (this.put(built, version, redaction)) healed += 1;
       }
+
+      // This row has been checked even when it matched; advance the rotation so the next sweep
+      // reaches rows beyond the first batch.
+      this.sql.exec(
+        "UPDATE session_list SET last_checked_at = ? WHERE conversation_id = ?",
+        this.deps.now(),
+        id,
+      );
     }
 
     return { fields: [...fields].sort(), healed, checked: ids.length };
@@ -730,7 +784,10 @@ export class SessionListStore {
     /** The dirty snapshot taken when the live build started reading. */
     upto: number,
   ) {
-    this.putAll(builts, version);
+    const written = this.putAll(builts, version, redaction);
+
+    if (builts.length > 0 && written === 0) return false;
+
     this.clearDirty(
       builts.flatMap((row) => [row.conversationId, row.row.id]),
       upto,
@@ -739,6 +796,8 @@ export class SessionListStore {
     this.setMeta(REDACTION_KEY, redaction);
 
     if (complete) this.setMeta(FILLED_KEY, String(this.deps.now()));
+
+    return true;
   }
 }
 

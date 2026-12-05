@@ -161,7 +161,45 @@ it("heals a row a writer never marked, by field name, in the sweep after a list"
   expect((await list()).find((entry) => entry.id === session.id)?.archived).toBe(true);
 });
 
-it("keeps a mark made while that row was being rebuilt", async () => {
+it("advances the drift sweep past matching rows", async () => {
+  const sessions = [];
+
+  for (let index = 0; index < 26; index += 1)
+    sessions.push(await seed(`Sweep ${index}`, 100 + index));
+
+  await list();
+
+  const oldest = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) =>
+    agent["sessionList"].oldestBuilt(26),
+  );
+
+  const target = sessions.find((session) => session.id === oldest.at(-1))!;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(sessionMetadataKey(target.cid), { archived: true });
+  });
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+
+    const first = await agent["sessionList"].sweep(agent["sessionsVersion"], globals.redaction);
+    const second = await agent["sessionList"].sweep(agent["sessionsVersion"], globals.redaction);
+
+    return {
+      first: first.checked,
+      second: second.checked,
+      healed: second.fields,
+      stored: agent["sessionList"].storedRow(target.id),
+    };
+  });
+
+  expect(result.first).toBe(25);
+  expect(result.second).toBe(25);
+  expect(result.healed).toContain("archived");
+  expect(JSON.parse(result.stored!)).toMatchObject({ id: target.id, archived: true });
+});
+
+it("serves current rows when a write races a stored rebuild", async () => {
   const session = await seed();
 
   // A row exists, built from a reader that has seen nothing since.
@@ -197,8 +235,9 @@ it("keeps a mark made while that row was being rebuilt", async () => {
     return { rows, dirty: agent["sessionList"].dirtyCount() };
   });
 
-  // The newer mark outlived the build it raced, so the row is rebuilt again before it is served.
-  expect(raced.dirty).toBe(1);
+  // The request saw the newer mark and fell back to a live build of the scope, so the row served
+  // is current and the mark is covered by that build.
+  expect(raced.dirty).toBe(0);
   expect(raced.rows.find((row) => row.id === session.id)?.archived).toBe(false);
 
   const next = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -215,6 +254,33 @@ it("keeps a mark made while that row was being rebuilt", async () => {
   expect(next.dirty).toBe(0);
   expect(next.rows.find((row) => row.id === session.id)?.archived).toBe(false);
   expect(JSON.parse(next.stored!)).toMatchObject({ id: session.id, archived: false });
+});
+
+it("keeps a newer dirty mark when an older row is published", async () => {
+  const session = await seed();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+
+    await agent["liveSessions"]("all", undefined, globals);
+
+    const upto = agent["sessionList"].dirtySnapshot();
+    const built = await agent["buildStoredRow"](session.cid);
+
+    await agent.updateSession(session.id, { archived: true });
+
+    const written = agent["sessionList"].putRebuilt(
+      built!,
+      agent["sessionsVersion"],
+      globals.redaction,
+      upto,
+    );
+
+    return { written, dirty: agent["sessionList"].dirtyCount() };
+  });
+
+  expect(result.written).toBe(true);
+  expect(result.dirty).toBe(1);
 });
 
 it("serves a live build instead of rebuilding the whole table in one request", async () => {
@@ -330,6 +396,38 @@ it("does not mark the table complete while rows built from other inputs remain",
   expect(filled.ready).toBe(true);
 });
 
+it("resumes the presence scan past the saved conversation", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      for (let index = 0; index < 450; index++)
+        await tx.createConversation({ ownership: { kind: "ownerless" } });
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const first = await agent["sessionList"].presenceSlice(200);
+    const cursor1 = await state.storage.get("session-list:presence-cursor");
+    const second = await agent["sessionList"].presenceSlice(200);
+    const cursor2 = await state.storage.get("session-list:presence-cursor");
+    const third = await agent["sessionList"].presenceSlice(200);
+
+    return {
+      first,
+      second,
+      third,
+      cursor1: String(cursor1),
+      cursor2: String(cursor2),
+      dirty: agent["sessionList"].dirtyCount(),
+    };
+  });
+
+  expect([result.first, result.second]).toEqual([200, 200]);
+  expect(result.third).toBeGreaterThanOrEqual(50);
+  expect(result.third).toBeLessThan(100);
+  expect(Number(result.cursor2)).toBeGreaterThan(Number(result.cursor1));
+  expect(result.dirty).toBeGreaterThanOrEqual(450);
+});
+
 it("fills the table in the background after a scoped build, then serves from it", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const ids: ConversationId[] = [];
@@ -378,6 +476,27 @@ it("fills the table in the background after a scoped build, then serves from it"
 
     expect(result.stored, scope).toEqual(result.live);
   }
+});
+
+it("refuses a row built against an older redaction generation", async () => {
+  const session = await seed();
+
+  await list();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+    const built = await agent["buildStoredRow"](session.cid);
+    const before = agent["sessionList"].storedRow(session.id);
+
+    agent["sessionList"].adopt("new-redaction-fingerprint");
+
+    const written = agent["sessionList"].put(built!, agent["sessionsVersion"], globals.redaction);
+
+    return { written, before, after: agent["sessionList"].storedRow(session.id) };
+  });
+
+  expect(result.written).toBe(false);
+  expect(result.after).toBe(result.before);
 });
 
 it("rebuilds every stored row when a secret is added", async () => {

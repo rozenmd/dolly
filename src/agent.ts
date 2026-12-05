@@ -305,7 +305,12 @@ import {
   type SessionRowContext,
 } from "./session-list";
 import { assembleServed, DIRTY_LIMIT, DRAIN_SLICE, SessionListStore } from "./session-list-store";
-import { pullSummaryKey, type CachedPullSummary, type PullRef } from "./pull-summary";
+import {
+  pullReadySince,
+  pullSummaryKey,
+  type CachedPullSummary,
+  type PullRef,
+} from "./pull-summary";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
@@ -5045,17 +5050,25 @@ export class Agent extends DurableObject<Env> {
               }
             : undefined;
 
-          await this.ctx.storage.put(key, {
+          const next = {
             summary: summary.summary,
             checked: now,
             ...(ready && { ready }),
-          } satisfies CachedPullSummary);
+          } satisfies CachedPullSummary;
+
+          // Effective readiness includes the staleness of the cached read, not just `since`: a
+          // refresh after a webhook's `checked: 0` restores the same ready head but a new badge.
+          const wasReady = pullReadySince(previous, now);
+
+          const isReady = pullReadySince(next, now);
+
+          await this.ctx.storage.put(key, next);
           this.pullSummaryRetryAfter.delete(key);
 
           // Only real changes: every list request may start a refresh, so pinging on a no-op would loop.
           if (
             JSON.stringify(previous?.summary) !== JSON.stringify(summary.summary) ||
-            previous?.ready?.since !== ready?.since
+            wasReady !== isReady
           )
             this.pullListChanged(key);
         } else this.pullSummaryRetryAfter.set(key, Date.now() + 300_000);
@@ -5583,9 +5596,13 @@ export class Agent extends DurableObject<Env> {
 
     if (dirty > 0) {
       await this.beginPass(globals);
-      await this.sessionList.rebuildDirty(this.sessionsVersion);
+      await this.sessionList.rebuildDirty(this.sessionsVersion, globals.redaction);
 
       if (this.passMutated()) this.listMutated = true;
+
+      // A writer or a newer redaction generation outran the rebuild: serve the live scope
+      // rather than a row whose mark is still set.
+      if (this.sessionList.dirtyCount() > 0) return this.liveSessions(scope, only, globals);
     }
 
     const served = this.sessionList.serve(scope);
@@ -5617,7 +5634,9 @@ export class Agent extends DurableObject<Env> {
 
     if (!built) return [];
 
-    this.sessionList.putRebuilt(built, this.sessionsVersion, upto);
+    if (!this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto))
+      return this.liveSessions("all", only, globals);
+
     this.listCounts = this.sessionList.counts();
     this.nextListExpiry = this.sessionList.expiry();
 
@@ -5826,9 +5845,9 @@ export class Agent extends DurableObject<Env> {
       // A large dirty set (a global writer, a secret or row-version change) is drained here, in
       // slices, instead of in one request.
       for (let slices = 1; this.sessionList.dirtyCount() > DIRTY_LIMIT && slices <= 2; slices++)
-        await this.sessionList.rebuildDirty(this.sessionsVersion, DRAIN_SLICE);
+        await this.sessionList.rebuildDirty(this.sessionsVersion, redaction, DRAIN_SLICE);
 
-      const sweep = await this.sessionList.sweep(this.sessionsVersion);
+      const sweep = await this.sessionList.sweep(this.sessionsVersion, redaction);
 
       if (sweep.fields.length > 0) {
         console.warn("session_list_drift", {
