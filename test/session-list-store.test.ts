@@ -256,6 +256,32 @@ it("serves current rows when a write races a stored rebuild", async () => {
   expect(JSON.parse(next.stored!)).toMatchObject({ id: session.id, archived: false });
 });
 
+it("builds a drain with the builder its pass supplies", async () => {
+  const session = await seed();
+
+  await list();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+    const pass = await agent["beginPass"](globals);
+    const built = await agent["buildStoredRow"](session.cid, pass);
+
+    await agent.updateSession(session.id, { archived: true });
+
+    const rebuilt = await agent["sessionList"].rebuildDirty(
+      agent["sessionsVersion"],
+      globals.redaction,
+      -1,
+      async () => ({ ...built!, row: { ...built!.row, title: "Builder row" } }),
+    );
+
+    return { rebuilt, stored: agent["sessionList"].storedRow(session.id) };
+  });
+
+  expect(result.rebuilt).toBe(1);
+  expect(JSON.parse(result.stored!)).toMatchObject({ id: session.id, title: "Builder row" });
+});
+
 it("keeps a newer dirty mark when an older row is published", async () => {
   const session = await seed();
 

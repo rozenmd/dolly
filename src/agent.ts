@@ -5490,13 +5490,13 @@ export class Agent extends DurableObject<Env> {
         // Until the table is filled (first use after a deploy, or a row-shape or secret change)
         // the live build serves as it did before this table existed, and stores what it builds.
         const sessions = await this.liveSessions(scope, only, globals);
-        this.ctx.waitUntil(this.sessionListFill(globals.redaction));
+        this.ctx.waitUntil(this.sessionListFill(globals.redaction, globals));
 
         return sessions;
       }
 
       const sessions = await this.storedSessions(scope, only, globals);
-      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction));
+      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
 
       return sessions;
     } finally {
@@ -5589,16 +5589,22 @@ export class Agent extends DurableObject<Env> {
     if (dirty > DIRTY_LIMIT) {
       const sessions = await this.liveSessions(scope, only, globals);
 
-      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction));
+      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
 
       return sessions;
     }
 
     if (dirty > 0) {
-      await this.beginPass(globals);
-      await this.sessionList.rebuildDirty(this.sessionsVersion, globals.redaction);
+      const pass = await this.beginPass(globals);
 
-      if (this.passMutated()) this.listMutated = true;
+      await this.sessionList.rebuildDirty(
+        this.sessionsVersion,
+        globals.redaction,
+        -1,
+        this.rowBuilder(pass),
+      );
+
+      if (pass.state.mutated) this.listMutated = true;
 
       // A writer or a newer redaction generation outran the rebuild: serve the live scope
       // rather than a row whose mark is still set.
@@ -5630,7 +5636,8 @@ export class Agent extends DurableObject<Env> {
     if (conversationId === undefined) return [];
 
     const upto = this.sessionList.dirtySnapshot();
-    const built = await this.buildStoredRow(conversationId);
+    const pass = await this.beginPass(globals);
+    const built = await this.buildStoredRow(conversationId, pass);
 
     if (!built) return [];
 
@@ -5717,7 +5724,7 @@ export class Agent extends DurableObject<Env> {
   private async beginPass(globals: ListGlobals) {
     const state = { mutated: false };
 
-    this.pass = {
+    const pass: SessionRowContext = {
       harness: this.harness,
       storage: this.ctx.storage,
       secrets: globals.secrets,
@@ -5733,10 +5740,15 @@ export class Agent extends DurableObject<Env> {
       pending: (id) => this.pendingWork(id),
       state,
     };
+
+    this.pass = pass;
+
+    return pass;
   }
 
-  private passMutated() {
-    return this.pass?.state.mutated ?? false;
+  /** A builder closed over one pass, so its rows and their publication fingerprint cannot drift. */
+  private rowBuilder(pass: SessionRowContext) {
+    return (conversationId: ConversationId) => this.buildStoredRow(conversationId, pass);
   }
 
   private endPass() {
@@ -5744,10 +5756,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** Build one row for the table, through the same builder the live listing uses. */
-  private async buildStoredRow(conversationId: ConversationId) {
-    if (!this.pass) await this.beginPass(await this.listGlobals());
-
-    const context = this.pass!;
+  private async buildStoredRow(conversationId: ConversationId, pass?: SessionRowContext) {
+    const context = pass ?? this.pass ?? (await this.beginPass(await this.listGlobals()));
 
     return (await buildSessionRow(context, conversationId)) ?? null;
   }
@@ -5808,16 +5818,18 @@ export class Agent extends DurableObject<Env> {
    * The first fill after a deploy: build the rows the live listing did not (it builds only the
    * scope it serves), in slices, and mark the table complete. Runs in the background.
    */
-  private async sessionListFill(redaction: string) {
+  private async sessionListFill(redaction: string, globals?: ListGlobals) {
     try {
-      await this.beginPass(await this.listGlobals());
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
 
-      if (await this.sessionList.fill(redaction, () => this.sessionsVersion)) {
+      if (
+        await this.sessionList.fill(redaction, () => this.sessionsVersion, this.rowBuilder(pass))
+      ) {
         // Every session has had its owner prompt time frozen (session-list.ts), as after a full
         // live listing.
         await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
 
-        if (this.passMutated()) this.sessionsVersionBump();
+        if (pass.state.mutated) this.sessionsVersionBump();
       }
     } catch (error) {
       console.warn("session_list_fill_failed", exceptionDetails(error));
@@ -5831,13 +5843,14 @@ export class Agent extends DurableObject<Env> {
    * heals within one rotation of the table), the presence guard for a session stored with no row,
    * and the first fill while the table is not complete.
    */
-  private async sessionListMaintenance(redaction: string) {
+  private async sessionListMaintenance(redaction: string, globals?: ListGlobals) {
     try {
-      await this.beginPass(await this.listGlobals());
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const build = this.rowBuilder(pass);
 
       if (!this.sessionList.ready(redaction)) {
-        if (await this.sessionList.fill(redaction, () => this.sessionsVersion))
-          if (this.passMutated()) this.sessionsVersionBump();
+        if (await this.sessionList.fill(redaction, () => this.sessionsVersion, build))
+          if (pass.state.mutated) this.sessionsVersionBump();
 
         return;
       }
@@ -5845,9 +5858,9 @@ export class Agent extends DurableObject<Env> {
       // A large dirty set (a global writer, a secret or row-version change) is drained here, in
       // slices, instead of in one request.
       for (let slices = 1; this.sessionList.dirtyCount() > DIRTY_LIMIT && slices <= 2; slices++)
-        await this.sessionList.rebuildDirty(this.sessionsVersion, redaction, DRAIN_SLICE);
+        await this.sessionList.rebuildDirty(this.sessionsVersion, redaction, DRAIN_SLICE, build);
 
-      const sweep = await this.sessionList.sweep(this.sessionsVersion, redaction);
+      const sweep = await this.sessionList.sweep(this.sessionsVersion, redaction, build);
 
       if (sweep.fields.length > 0) {
         console.warn("session_list_drift", {
@@ -5862,7 +5875,7 @@ export class Agent extends DurableObject<Env> {
 
       await this.sessionList.presenceSlice();
 
-      if (this.passMutated()) this.sessionsVersionBump();
+      if (pass.state.mutated) this.sessionsVersionBump();
     } catch (error) {
       console.warn("session_list_maintenance_failed", exceptionDetails(error));
     } finally {

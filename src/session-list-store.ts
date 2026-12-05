@@ -557,7 +557,12 @@ export class SessionListStore {
    * Rebuild every row the dirty set names, before a list is served. The IDs are whichever the
    * writer had: a public sidebar ID, a conversation ID, or a conversation with no row yet.
    */
-  async rebuildDirty(version: number, redaction: string, budget = -1) {
+  async rebuildDirty(
+    version: number,
+    redaction: string,
+    budget = -1,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
     const upto = this.dirtySnapshot();
     // SQLite reads `LIMIT -1` as no limit, which is what an unbounded drain wants.
     const limit = Number.isFinite(budget) ? budget : -1;
@@ -573,7 +578,7 @@ export class SessionListStore {
       const conversationId = this.conversationFor(id) ?? (await this.alias(id)) ?? id;
       // SAFETY: every stored row's conversation ID is a decimal ID; an unknown ID builds nothing.
       const conversation = Number(conversationId) as ConversationId;
-      const built = await this.deps.build(conversation);
+      const built = await build(conversation);
 
       if (built) {
         if (!this.put(built, version, redaction)) continue;
@@ -599,7 +604,12 @@ export class SessionListStore {
    * One fill slice: build rows for conversations that have none, resuming where the last slice
    * stopped. Returns whether every conversation has a row now.
    */
-  async fillSlice(budget = FILL_SLICE, version = 0, redaction = "") {
+  async fillSlice(
+    budget = FILL_SLICE,
+    version = 0,
+    redaction = "",
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
     const upto = this.dirtySnapshot();
     const start = await this.deps.storage.get<ConversationId>(FILL_CURSOR_KEY);
     let built = 0;
@@ -616,7 +626,7 @@ export class SessionListStore {
 
         if (this.conversationFor(String(id)) !== undefined) continue;
 
-        const row = await this.deps.build(id);
+        const row = await build(id);
 
         if (row) {
           if (!this.put(row, version, redaction)) continue;
@@ -649,10 +659,14 @@ export class SessionListStore {
    * Fill in slices until every session has a row, then mark the store complete. Runs in the
    * background (waitUntil): a request never waits for it, and a later one starts it again.
    */
-  async fill(redaction: string, version: () => number) {
+  async fill(
+    redaction: string,
+    version: () => number,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
     let slices = 0;
 
-    while (!(await this.fillSlice(FILL_SLICE, version(), redaction))) {
+    while (!(await this.fillSlice(FILL_SLICE, version(), redaction, build))) {
       slices += 1;
 
       if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
@@ -670,7 +684,7 @@ export class SessionListStore {
       if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
         return false;
 
-      await this.rebuildDirty(version(), redaction, DRAIN_SLICE);
+      await this.rebuildDirty(version(), redaction, DRAIN_SLICE, build);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       if (slices > 10_000) return false;
@@ -730,7 +744,11 @@ export class SessionListStore {
    * so a writer that forgot to mark its session dirty heals within one full rotation instead of
    * never. Returns the fields that differed, never their values.
    */
-  async sweep(version: number, redaction: string) {
+  async sweep(
+    version: number,
+    redaction: string,
+    build: SessionListStoreDeps["build"] = this.deps.build,
+  ) {
     const ids = this.oldestBuilt();
     const fields = new Set<string>();
     let healed = 0;
@@ -738,7 +756,7 @@ export class SessionListStore {
     for (const id of ids) {
       const stored = this.storedRow(id);
       // SAFETY: every stored row's conversation ID is a decimal conversation ID.
-      const built = await this.deps.build(Number(id) as ConversationId);
+      const built = await build(Number(id) as ConversationId);
 
       if (!built) {
         if (stored !== undefined) {
