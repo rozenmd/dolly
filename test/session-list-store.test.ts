@@ -801,6 +801,44 @@ it("folds the stored-row wake into the existing alarm without clobbering it", as
   expect(result.harness).toBeLessThanOrEqual(Date.now() + 1_000);
 });
 
+it("prefers the reverse alias over a provisional stored public ID", async () => {
+  const session = await seed();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+
+    // The live build raced creation and stored the canonical ID as the row's public ID.
+    await agent["liveSessions"]("all", undefined, globals);
+    await state.storage.put(`session-alias:${session.cid}`, "authoritative-alias");
+
+    return agent["sessionAlias"](session.cid);
+  });
+
+  expect(result).toBe("authoritative-alias");
+});
+
+it("adopts a changed generation from the alarm instead of retrying forever", async () => {
+  await seed();
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt("stale-generation");
+    agent["sessionList"].requestMaintenance();
+    await agent["sessionListAlarm"]();
+
+    return {
+      ready: agent["sessionList"].ready(globals.redaction),
+      dirty: agent["sessionList"].dirtyCount(),
+      nextWake: agent["sessionListWake"],
+    };
+  });
+
+  expect(result.ready).toBe(true);
+  expect(result.dirty).toBe(0);
+  expect(result.nextWake).toBeUndefined();
+});
+
 it("drives a dirty fill to ready from the alarm with no further list requests", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent["harness"].commit(async (tx) => {

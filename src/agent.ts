@@ -5878,19 +5878,22 @@ export class Agent extends DurableObject<Env> {
    * this is one storage read; the full scan is only the legacy fallback, once per cache miss.
    */
   private async sessionAlias(conversationId: ConversationId) {
-    // A stored row already carries the public ID, so rebuilding a dirty legacy row needs no
-    // alias-key scan or reverse-key lookup.
-    const stored = this.sessionList.publicId(String(conversationId));
-
-    if (stored !== undefined) return stored;
-
     const cached = this.sessionAliasesCache?.aliases.get(conversationId);
 
     if (cached !== undefined) return cached;
 
+    // A live list can race createSession and store the numeric conversation ID before the UUID
+    // alias key appears. The reverse key is durable and authoritative; never let that provisional
+    // stored ID win and clear the dirty mark.
     const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
 
     if (indexed !== undefined) return indexed;
+
+    // A legacy row with an actual public ID needs no alias-key scan. A row whose "public" ID is
+    // just its canonical ID proves nothing: fall through and look for the alias.
+    const stored = this.sessionList.publicId(String(conversationId));
+
+    if (stored !== undefined && stored !== String(conversationId)) return stored;
 
     return (await this.sessionAliases()).get(conversationId);
   }
@@ -5991,11 +5994,19 @@ export class Agent extends DurableObject<Env> {
   /** One bounded task from the object alarm; the durable table says whether more is due. */
   private async sessionListAlarm() {
     try {
-      const globals = await this.listGlobals();
+      // A wake that belongs only to the harness or an automation must not create the chief just
+      // because it loads the list globals. Only a list request queues this marker.
+      if (!this.sessionList.needsBackgroundWork()) {
+        this.sessionListWake = undefined;
 
-      const work =
-        this.sessionList.needsBackgroundWork() &&
-        (!this.sessionList.ready(globals.redaction) || this.sessionList.dirtyCount() > DIRTY_LIMIT);
+        return;
+      }
+
+      const globals = await this.listGlobals();
+      // A credential change since the last list leaves the stored fingerprint stale. Adopt it
+      // here, as a list request does, so fillSlice cannot reject every slice and rearm forever.
+      const ready = this.sessionList.adopt(globals.redaction);
+      const work = !ready || this.sessionList.dirtyCount() > DIRTY_LIMIT;
 
       if (!work) {
         this.sessionList.clearMaintenance();
