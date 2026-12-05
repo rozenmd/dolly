@@ -419,6 +419,55 @@ it("does not mark the table complete while rows built from other inputs remain",
   expect(filled.ready).toBe(true);
 });
 
+it("rate-limits a maintenance task through its durable timestamp", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const store = agent["sessionList"];
+    const now = 1_000_000;
+
+    return {
+      first: store.claimTask("sweep", now, 30_000),
+      second: store.claimTask("sweep", now + 1, 30_000),
+      third: store.claimTask("sweep", now + 30_000, 30_000),
+    };
+  });
+
+  expect(result).toEqual({ first: true, second: false, third: true });
+});
+
+it("bounds a fill slice and resumes at its saved page", async () => {
+  for (let index = 0; index < 120; index += 1) await seed(`Bounded ${index}`, 200 + index);
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const globals = await agent["listGlobals"]();
+    const pass = await agent["beginPass"](globals);
+    const build = agent["rowBuilder"](pass);
+
+    const first = await agent["sessionList"].fillSlice(
+      25,
+      agent["sessionsVersion"],
+      globals.redaction,
+      build,
+      1_000,
+    );
+
+    const cursor = await state.storage.get<{ after: number }>("session-list:fill-cursor");
+
+    const second = await agent["sessionList"].fillSlice(
+      25,
+      agent["sessionsVersion"],
+      globals.redaction,
+      build,
+      1_000,
+    );
+
+    return { first, second, cursor: cursor?.after, rows: agent["sessionList"].size() };
+  });
+
+  expect([result.first, result.second]).toEqual([false, false]);
+  expect(result.rows).toBeGreaterThan(0);
+  expect(result.cursor).toBeGreaterThan(0);
+});
+
 it("resumes the presence scan past the saved conversation", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent["harness"].commit(async (tx) => {
@@ -429,17 +478,17 @@ it("resumes the presence scan past the saved conversation", async () => {
 
   const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const first = await agent["sessionList"].presenceSlice(200);
-    const cursor1 = await state.storage.get("session-list:presence-cursor");
+    const cursor1 = await state.storage.get<{ after: number }>("session-list:presence-cursor");
     const second = await agent["sessionList"].presenceSlice(200);
-    const cursor2 = await state.storage.get("session-list:presence-cursor");
+    const cursor2 = await state.storage.get<{ after: number }>("session-list:presence-cursor");
     const third = await agent["sessionList"].presenceSlice(200);
 
     return {
       first,
       second,
       third,
-      cursor1: String(cursor1),
-      cursor2: String(cursor2),
+      cursor1: cursor1?.after ?? 0,
+      cursor2: cursor2?.after ?? 0,
       dirty: agent["sessionList"].dirtyCount(),
     };
   });

@@ -304,7 +304,16 @@ import {
   type SessionListCounts,
   type SessionRowContext,
 } from "./session-list";
-import { assembleServed, DIRTY_LIMIT, DRAIN_SLICE, SessionListStore } from "./session-list-store";
+import {
+  assembleServed,
+  DIRTY_LIMIT,
+  MAINTENANCE_BUDGET_MS,
+  MAINTENANCE_DRAIN_ROWS,
+  MAINTENANCE_FILL_ROWS,
+  MAINTENANCE_PRESENCE_IDS,
+  MAINTENANCE_SWEEP_ROWS,
+  SessionListStore,
+} from "./session-list-store";
 import {
   pullReadySince,
   pullSummaryKey,
@@ -374,6 +383,8 @@ type SessionListSnapshot = {
   counts: SessionListCounts;
   mutated: boolean;
   expiresAt: number;
+  path?: "stored" | "live_fallback";
+  reason?: string;
 };
 
 type ListGlobals = {
@@ -391,6 +402,12 @@ const SESSIONS_EXPIRY_KEY = "sessions-expires-at";
 
 /** Longest a conditional request trusts a version without a full-build comparison. */
 const SESSIONS_TRUST_MS = 60_000;
+
+/** Background table maintenance is rate-limited and split into one bounded task per invocation. */
+const FILL_INTERVAL_MS = 2_000;
+const DRAIN_INTERVAL_MS = 5_000;
+const SWEEP_INTERVAL_MS = 30_000;
+const PRESENCE_INTERVAL_MS = 30_000;
 
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
@@ -532,6 +549,10 @@ export class Agent extends DurableObject<Env> {
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
+  /** This object may run one background table task at a time. */
+  private sessionListMaintenanceRunning = false;
+  /** The first fill chunk in this object; restarts counts a resumed fill after a reset. */
+  private sessionListFillRun?: { restarts: number };
   private sessionsVersion = 0;
   /** This object has published a generation no earlier validator can describe. */
   private listGenerationReady = false;
@@ -5447,32 +5468,41 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     authoritative: boolean,
   ) {
+    const started = Date.now();
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const globals = await this.listGlobals();
     const verify = this.env.DOLLY_TEST === "1";
 
     // Take this build's row shape and redaction fingerprint; a mismatch queues every row.
     const ready = this.sessionList.adopt(globals.redaction);
+    let built: SessionListSnapshot;
 
     if (verify) return await this.verifiedSessions(scope, only, globals);
 
     if (!ready || authoritative) {
       // Until the table is filled (first use after a deploy, or a row-shape or secret change)
       // the live build serves as it did before this table existed, and stores what it builds.
-      const sessions = await this.liveSessions(scope, only, globals);
-      this.ctx.waitUntil(
-        ready
-          ? this.sessionListMaintenance(globals.redaction, globals)
-          : this.sessionListFill(globals.redaction, globals),
-      );
-
-      return sessions;
+      built = await this.liveSessions(scope, only, globals, ready ? "authoritative" : "not_ready");
+    } else {
+      built = await this.storedSessions(scope, only, globals);
     }
 
-    const sessions = await this.storedSessions(scope, only, globals);
-    this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
+    // One bounded background task, never a fill, sweep and drain in the same request. The
+    // task itself claims its interval durably; a request while one is running starts nothing.
+    this.scheduleSessionListMaintenance(globals);
 
-    return sessions;
+    console.info("session_list_serve", {
+      scope,
+      single: only !== undefined,
+      path: built.path ?? "stored",
+      reason: built.reason,
+      rows: built.sessions.length,
+      ready,
+      dirty: this.sessionList.dirtyCount(),
+      ms: Date.now() - started,
+    });
+
+    return built;
   }
 
   /** The secrets and the chief every row build needs, read once per list request. */
@@ -5489,6 +5519,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
+    reason = "live",
   ): Promise<SessionListSnapshot> {
     // The marks this build covers: anything a writer marks while it reads stays dirty.
     const upto = this.sessionList.dirtySnapshot();
@@ -5524,7 +5555,14 @@ export class Agent extends DurableObject<Env> {
       console.warn("session_list_store_failed", exceptionDetails(error));
     }
 
-    return { sessions: listed.sessions, counts: listed.counts, expiresAt, mutated: listed.mutated };
+    return {
+      sessions: listed.sessions,
+      counts: listed.counts,
+      expiresAt,
+      mutated: listed.mutated,
+      path: "live_fallback",
+      reason,
+    };
   }
 
   /** The list from the stored rows: rebuild what is dirty, then one indexed read per scope. */
@@ -5550,13 +5588,8 @@ export class Agent extends DurableObject<Env> {
     // leaves the rest to the background drain.
     const dirty = this.sessionList.dirtyCount();
 
-    if (dirty > DIRTY_LIMIT) {
-      const sessions = await this.liveSessions(scope, only, globals);
-
-      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
-
-      return sessions;
-    }
+    if (dirty > DIRTY_LIMIT)
+      return await this.liveSessions(scope, only, globals, "dirty_over_limit");
 
     let mutated = false;
 
@@ -5575,7 +5608,7 @@ export class Agent extends DurableObject<Env> {
       // A writer or a newer redaction generation outran the rebuild: serve the live scope
       // rather than a row whose mark is still set.
       if (this.sessionList.dirtyCount() > 0) {
-        const live = await this.liveSessions(scope, only, globals);
+        const live = await this.liveSessions(scope, only, globals, "dirty_race");
 
         return { ...live, mutated: mutated || live.mutated };
       }
@@ -5587,13 +5620,19 @@ export class Agent extends DurableObject<Env> {
 
     await this.refreshPullsFrom(sessions);
 
-    return { sessions, counts: served.counts, expiresAt: served.expiry, mutated };
+    return {
+      sessions,
+      counts: served.counts,
+      expiresAt: served.expiry,
+      mutated,
+      path: "stored",
+    };
   }
 
   /**
    * One row for a deep link, rebuilt now: opening a session is one of the missed-write guards.
    */
-  private async storedRow(only: string, globals: ListGlobals) {
+  private async storedRow(only: string, globals: ListGlobals): Promise<SessionListSnapshot> {
     const conversationId = await this.conversationOf(only);
     const upto = this.sessionList.dirtySnapshot();
     const pass = await this.beginPass(globals);
@@ -5603,7 +5642,7 @@ export class Agent extends DurableObject<Env> {
       built &&
       !this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto)
     ) {
-      const live = await this.liveSessions("all", only, globals);
+      const live = await this.liveSessions("all", only, globals, "deep_link_race");
 
       return { ...live, mutated: live.mutated || pass.state.mutated };
     }
@@ -5615,6 +5654,7 @@ export class Agent extends DurableObject<Env> {
       counts: this.sessionList.counts(),
       expiresAt: this.sessionList.expiry(),
       mutated: pass.state.mutated,
+      path: "stored",
     };
   }
 
@@ -5821,29 +5861,157 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
+  /** One in-flight background table task at a time, attached to this response. */
+  private scheduleSessionListMaintenance(globals: ListGlobals) {
+    if (this.sessionListMaintenanceRunning) return;
+
+    this.sessionListMaintenanceRunning = true;
+
+    const task = this.sessionListMaintenance(globals.redaction, globals).finally(() => {
+      this.sessionListMaintenanceRunning = false;
+    });
+
+    this.ctx.waitUntil(task);
+  }
+
   /**
-   * After a stored list response: the rotating drift sweep (so a writer that forgot its session
-   * heals within one rotation of the table), the presence guard for a session stored with no row,
-   * and the first fill while the table is not complete.
+   * After a list response: exactly one bounded maintenance task, rate-limited through durable
+   * SQLite timestamps. Filling, draining, sweeping and the presence guard never share a request,
+   * so background work has a small fixed ceiling instead of costing a live rebuild of every row.
    */
   private async sessionListMaintenance(redaction: string, globals?: ListGlobals) {
+    const now = Date.now();
+
+    if (!this.sessionList.ready(redaction)) {
+      if (!this.sessionList.claimTask("fill", now, FILL_INTERVAL_MS)) return;
+
+      await this.fillTask(redaction, globals);
+
+      return;
+    }
+
+    if (this.sessionList.dirtyCount() > DIRTY_LIMIT) {
+      if (!this.sessionList.claimTask("drain", now, DRAIN_INTERVAL_MS)) return;
+
+      await this.drainTask(redaction, globals);
+
+      return;
+    }
+
+    if (this.sessionList.claimTask("sweep", now, SWEEP_INTERVAL_MS)) {
+      await this.sweepTask(redaction, globals);
+
+      return;
+    }
+
+    if (this.sessionList.claimTask("presence", now, PRESENCE_INTERVAL_MS)) {
+      try {
+        const started = Date.now();
+
+        const missing = await this.sessionList.presenceSlice(
+          MAINTENANCE_PRESENCE_IDS,
+          MAINTENANCE_BUDGET_MS,
+        );
+
+        console.info("session_list_presence", { missing, ms: Date.now() - started });
+      } catch (error) {
+        console.warn("session_list_maintenance_failed", exceptionDetails(error));
+      }
+    }
+  }
+
+  /** One durable fill chunk; the stored cursor resumes it after an object reset. */
+  private async fillTask(redaction: string, globals?: ListGlobals) {
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()));
-      const build = this.rowBuilder(pass);
 
-      if (!this.sessionList.ready(redaction)) {
-        if (await this.sessionList.fill(redaction, () => this.sessionsVersion, build))
-          if (pass.state.mutated) this.sessionsVersionBump();
+      if (this.sessionListFillRun === undefined) {
+        const restarts = this.sessionList.beginFillRun();
 
-        return;
+        this.sessionListFillRun = { restarts };
+        console.info("session_list_fill", {
+          phase: "started",
+          rows: this.sessionList.size(),
+          restarts,
+        });
       }
 
-      // A large dirty set (a global writer, a secret or row-version change) is drained here, in
-      // slices, instead of in one request.
-      for (let slices = 1; this.sessionList.dirtyCount() > DIRTY_LIMIT && slices <= 2; slices++)
-        await this.sessionList.rebuildDirty(this.sessionsVersion, redaction, DRAIN_SLICE, build);
+      const started = Date.now();
 
-      const sweep = await this.sessionList.sweep(this.sessionsVersion, redaction, build);
+      const complete = await this.sessionList.fillSlice(
+        MAINTENANCE_FILL_ROWS,
+        this.sessionsVersion,
+        redaction,
+        this.rowBuilder(pass),
+        MAINTENANCE_BUDGET_MS,
+      );
+
+      console.info("session_list_fill", {
+        phase: complete ? "completed" : "progress",
+        rows: this.sessionList.size(),
+        durationMs: Date.now() - started,
+        restarts: this.sessionListFillRun.restarts,
+        complete,
+      });
+
+      if (complete) {
+        this.sessionList.endFillRun();
+        this.sessionListFillRun = undefined;
+        await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
+
+        if (pass.state.mutated) this.sessionsVersionBump();
+      }
+    } catch (error) {
+      console.warn("session_list_fill_failed", exceptionDetails(error));
+    }
+  }
+
+  /** One small dirty slice; the request path keeps its own lower synchronous limit. */
+  private async drainTask(redaction: string, globals?: ListGlobals) {
+    try {
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const started = Date.now();
+
+      const rebuilt = await this.sessionList.rebuildDirty(
+        this.sessionsVersion,
+        redaction,
+        MAINTENANCE_DRAIN_ROWS,
+        this.rowBuilder(pass),
+        MAINTENANCE_BUDGET_MS,
+      );
+
+      console.info("session_list_drain", {
+        rows: rebuilt,
+        remaining: this.sessionList.dirtyCount(),
+        ms: Date.now() - started,
+      });
+
+      if (pass.state.mutated) this.sessionsVersionBump();
+    } catch (error) {
+      console.warn("session_list_maintenance_failed", exceptionDetails(error));
+    }
+  }
+
+  /** One small rotation of the drift sweep, with the same field-only drift log as before. */
+  private async sweepTask(redaction: string, globals?: ListGlobals) {
+    try {
+      const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+      const started = Date.now();
+
+      const sweep = await this.sessionList.sweep(
+        this.sessionsVersion,
+        redaction,
+        this.rowBuilder(pass),
+        MAINTENANCE_SWEEP_ROWS,
+        MAINTENANCE_BUDGET_MS,
+      );
+
+      console.info("session_list_sweep", {
+        rows: sweep.checked,
+        healed: sweep.healed,
+        fields: sweep.fields.length,
+        ms: Date.now() - started,
+      });
 
       if (sweep.fields.length > 0) {
         console.warn("session_list_drift", {
@@ -5855,8 +6023,6 @@ export class Agent extends DurableObject<Env> {
         });
         this.sessionsVersionBump();
       }
-
-      await this.sessionList.presenceSlice();
 
       if (pass.state.mutated) this.sessionsVersionBump();
     } catch (error) {

@@ -38,6 +38,33 @@ export const FILL_SLICE = 50;
 /** Conversations one presence slice checks for a row the store never heard of. */
 export const PRESENCE_SLICE = 200;
 
+/** Bounded background maintenance: one task per invocation, small batches and a time cap. */
+export const MAINTENANCE_FILL_ROWS = 50;
+export const MAINTENANCE_SWEEP_ROWS = 5;
+export const MAINTENANCE_PRESENCE_IDS = 25;
+export const MAINTENANCE_DRAIN_ROWS = 10;
+export const MAINTENANCE_BUDGET_MS = 100;
+
+/** SQLite rows or dirty IDs one synchronous write batch holds. */
+const WRITE_BATCH = 50;
+
+/** Durable scan progress: the last conversation checked and the page it came from. */
+type ScanProgress = { after: number; cursor?: Cursor };
+
+/** Accept the object form and the older build's bare conversation-ID cursor. */
+function scanProgress(value: ScanProgress | ConversationId | undefined) {
+  if (value === undefined) return undefined;
+
+  // SAFETY: an object cursor is the only stored shape with an `after` field; a legacy cursor is
+  // a conversation ID (a number).
+  if (Object.hasOwn(value as object, "after")) {
+    // SAFETY: the `after` field identifies the object branch above.
+    return value as ScanProgress;
+  }
+
+  return { after: Number(value) };
+}
+
 /**
  * Most dirty rows one list request rebuilds itself. Above it (a global writer, a secret change, a
  * row-version change) a request serves the live build it always did and the dirty rows are
@@ -54,6 +81,9 @@ const FILLED_KEY = "filled";
 const MARK_KEY = "dirty-mark";
 const FILL_CURSOR_KEY = "session-list:fill-cursor";
 const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
+const FILL_ACTIVE_KEY = "fill-active";
+const FILL_RESTARTS_KEY = "fill-restarts";
+const LAST_TASK_PREFIX = "last-";
 
 /** What a served scope needs: the row JSON in order, the lineage walk's inputs and the counts. */
 export type ServedList = {
@@ -164,6 +194,37 @@ export class SessionListStore {
       key,
       value,
     );
+  }
+
+  /**
+   * One background task at a time, claimed through SQLite so an object reset cannot forget the
+   * last run. A claim writes before the task starts, so a crash waits one interval rather than
+   * looping on every request.
+   */
+  claimTask(task: "fill" | "drain" | "sweep" | "presence", now: number, intervalMs: number) {
+    const key = `${LAST_TASK_PREFIX}${task}`;
+    const previous = Number(this.meta(key) ?? 0);
+
+    if (previous !== 0 && now - previous < intervalMs) return false;
+
+    this.setMeta(key, String(now));
+
+    return true;
+  }
+
+  /** The first fill chunk in this object: a marker left by a reset means this run restarted. */
+  beginFillRun() {
+    const restarts = Number(this.meta(FILL_RESTARTS_KEY) ?? 0);
+    const active = this.meta(FILL_ACTIVE_KEY) !== undefined;
+
+    if (active) this.setMeta(FILL_RESTARTS_KEY, String(restarts + 1));
+    this.setMeta(FILL_ACTIVE_KEY, "1");
+
+    return active ? restarts + 1 : restarts;
+  }
+
+  endFillRun() {
+    this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILL_ACTIVE_KEY);
   }
 
   /** Whether every row was built by this shape and against these secrets, and the fill finished. */
@@ -338,6 +399,13 @@ export class SessionListStore {
 
     if (current !== undefined && current !== redaction) return false;
 
+    this.putRow(built, version, now);
+
+    return true;
+  }
+
+  /** One row write without the generation check, for a caller that already checked it. */
+  private putRow(built: BuiltSessionRow, version: number, now: number) {
     this.sql.exec(
       `INSERT INTO session_list (conversation_id, public_id, parent_id, workspace_id, row_workspace,
          running, kind, archived, pinned, sort_at, pull_key, ready_expires, row, built_version,
@@ -367,8 +435,6 @@ export class SessionListStore {
       version,
       now,
     );
-
-    return true;
   }
 
   /**
@@ -377,8 +443,18 @@ export class SessionListStore {
    * that build was in flight is newer than it, keeps its mark, and the next list rebuilds again.
    */
   private clearDirty(ids: readonly string[], upto: number) {
-    for (const id of ids)
-      if (id) this.sql.exec("DELETE FROM session_list_dirty WHERE id = ? AND at <= ?", id, upto);
+    const unique = [...new Set(ids.filter(Boolean))];
+
+    for (let offset = 0; offset < unique.length; offset += WRITE_BATCH) {
+      const chunk = unique.slice(offset, offset + WRITE_BATCH);
+      const placeholders = chunk.map(() => "?").join(",");
+
+      this.sql.exec(
+        `DELETE FROM session_list_dirty WHERE at <= ? AND id IN (${placeholders})`,
+        upto,
+        ...chunk,
+      );
+    }
   }
 
   /** Store one row a caller built from `upto`, clearing only the marks that predate it. */
@@ -390,7 +466,7 @@ export class SessionListStore {
     return true;
   }
 
-  /** Store a batch of rows in one transaction. */
+  /** Store a batch of rows in small transactions, so one live build cannot hold a huge batch. */
   putAll(builts: readonly BuiltSessionRow[], version: number, redaction: string) {
     if (!builts.length) return 0;
 
@@ -398,12 +474,18 @@ export class SessionListStore {
 
     if (current !== undefined && current !== redaction) return 0;
     const now = this.deps.now();
+    let written = 0;
 
-    this.deps.storage.transactionSync(() => {
-      for (const built of builts) this.put(built, version, redaction, now);
-    });
+    for (let offset = 0; offset < builts.length; offset += WRITE_BATCH) {
+      const chunk = builts.slice(offset, offset + WRITE_BATCH);
 
-    return builts.length;
+      this.deps.storage.transactionSync(() => {
+        for (const built of chunk) this.putRow(built, version, now);
+      });
+      written += chunk.length;
+    }
+
+    return written;
   }
 
   /** Forget one session (its conversation is gone). */
@@ -562,10 +644,12 @@ export class SessionListStore {
     redaction: string,
     budget = -1,
     build: SessionListStoreDeps["build"] = this.deps.build,
+    maxMs = Infinity,
   ) {
     const upto = this.dirtySnapshot();
     // SQLite reads `LIMIT -1` as no limit, which is what an unbounded drain wants.
     const limit = Number.isFinite(budget) ? budget : -1;
+    const started = Date.now();
 
     const ids = this.sql
       .exec<{ id: string }>("SELECT id FROM session_list_dirty ORDER BY at ASC LIMIT ?", limit)
@@ -575,6 +659,8 @@ export class SessionListStore {
     let rebuilt = 0;
 
     for (const id of ids) {
+      if (rebuilt > 0 && Date.now() - started >= maxMs) break;
+
       const conversationId = this.conversationFor(id) ?? (await this.alias(id)) ?? id;
       // SAFETY: every stored row's conversation ID is a decimal ID; an unknown ID builds nothing.
       const conversation = Number(conversationId) as ConversationId;
@@ -609,46 +695,66 @@ export class SessionListStore {
     version = 0,
     redaction = "",
     build: SessionListStoreDeps["build"] = this.deps.build,
+    maxMs = Infinity,
   ) {
     const upto = this.dirtySnapshot();
-    const start = await this.deps.storage.get<ConversationId>(FILL_CURSOR_KEY);
-    let built = 0;
-    let cursor: Cursor | undefined;
-    // SAFETY: the stored cursor is a conversation ID this fill wrote with String(); a fresh fill
-    // starts at the beginning.
-    let after = start === undefined ? undefined : Number(start);
+
+    const start = scanProgress(
+      await this.deps.storage.get<ScanProgress | ConversationId>(FILL_CURSOR_KEY),
+    );
+
+    const started = Date.now();
+
+    let checked = 0;
+    let cursor = start?.cursor;
+    let last: ConversationId | undefined;
+    // A cursor written by an older build is just the conversation ID it had reached.
+    let after = start?.after;
 
     do {
+      const pageCursor = cursor;
       const page = await this.deps.conversations(cursor, 100);
+
+      if (checked > 0 && Date.now() - started >= maxMs) {
+        if (last !== undefined)
+          await this.deps.storage.put(FILL_CURSOR_KEY, {
+            after: Number(last),
+            ...(pageCursor !== undefined && { cursor: pageCursor }),
+          } satisfies ScanProgress);
+
+        return false;
+      }
 
       for (const id of page.ids) {
         if (after !== undefined && Number(id) < after) continue;
 
-        if (this.conversationFor(String(id)) !== undefined) continue;
+        last = id;
+        checked += 1;
 
-        const row = await build(id);
+        if (this.conversationFor(String(id)) === undefined) {
+          const row = await build(id);
 
-        if (row) {
-          if (!this.put(row, version, redaction)) continue;
-          this.clearDirty([String(id), row.row.id], upto);
+          if (row && this.put(row, version, redaction))
+            this.clearDirty([String(id), row.row.id], upto);
         }
 
-        built += 1;
-
-        if (built >= budget) {
-          await this.deps.storage.put(FILL_CURSOR_KEY, id);
+        if (checked >= budget || Date.now() - started >= maxMs) {
+          await this.deps.storage.put(FILL_CURSOR_KEY, {
+            after: Number(id),
+            ...(pageCursor !== undefined && { cursor: pageCursor }),
+          } satisfies ScanProgress);
 
           return false;
         }
       }
 
       cursor = page.next;
-      after = undefined;
     } while (cursor);
 
     if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
       return false;
 
+    this.setMeta(REDACTION_KEY, redaction);
     this.setMeta(FILLED_KEY, String(this.deps.now()));
     await this.deps.storage.delete(FILL_CURSOR_KEY);
 
@@ -666,6 +772,17 @@ export class SessionListStore {
   ) {
     let slices = 0;
 
+    // A table rebuilt from scratch (or a defensive reset) may have dirty rows but no mark
+    // counter; adopt the highest existing mark so those rows can be cleared after a rebuild.
+    if (this.meta(MARK_KEY) === undefined) {
+      const highest =
+        this.sql
+          .exec<{ at: number | null }>("SELECT MAX(at) AS at FROM session_list_dirty")
+          .toArray()[0]?.at ?? 0;
+
+      this.setMeta(MARK_KEY, String(highest));
+    }
+
     while (!(await this.fillSlice(FILL_SLICE, version(), redaction, build))) {
       slices += 1;
 
@@ -680,14 +797,17 @@ export class SessionListStore {
 
     // Rows a secret or row-version change invalidated are rebuilt here too: the completion
     // marker must not land while the table still holds rows built from other inputs.
+    let drains = 0;
+
     while (this.dirtyCount() > 0) {
       if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
         return false;
 
       await this.rebuildDirty(version(), redaction, DRAIN_SLICE, build);
+      drains += 1;
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      if (slices > 10_000) return false;
+      if (drains > 10_000) return false;
     }
 
     if (this.meta(REDACTION_KEY) !== undefined && this.meta(REDACTION_KEY) !== redaction)
@@ -704,16 +824,22 @@ export class SessionListStore {
    * Presence guard: one page of conversations, marking any without a row (a writer that created a
    * session without telling the store). Resumes where the last slice stopped.
    */
-  async presenceSlice(budget = PRESENCE_SLICE) {
-    const start = await this.deps.storage.get<ConversationId>(PRESENCE_CURSOR_KEY);
-    // SAFETY: the stored cursor is a conversation ID this guard wrote.
-    let after = start === undefined ? undefined : Number(start);
+  async presenceSlice(budget = PRESENCE_SLICE, maxMs = Infinity) {
+    const start = scanProgress(
+      await this.deps.storage.get<ScanProgress | ConversationId>(PRESENCE_CURSOR_KEY),
+    );
+
+    const started = Date.now();
+
     let checked = 0;
-    let cursor: Cursor | undefined;
+    let cursor = start?.cursor;
+    // A cursor written by an older build is just the conversation ID it had reached.
+    let after = start?.after;
     const missing: string[] = [];
 
     do {
-      const page = await this.deps.conversations(cursor, 100);
+      const pageCursor = cursor;
+      const page = await this.deps.conversations(cursor, Math.min(100, budget));
 
       for (const id of page.ids) {
         if (after !== undefined && Number(id) < after) continue;
@@ -721,8 +847,11 @@ export class SessionListStore {
 
         if (this.conversationFor(String(id)) === undefined) missing.push(String(id));
 
-        if (checked >= budget) {
-          await this.deps.storage.put(PRESENCE_CURSOR_KEY, id);
+        if (checked >= budget || Date.now() - started >= maxMs) {
+          await this.deps.storage.put(PRESENCE_CURSOR_KEY, {
+            after: Number(id),
+            ...(pageCursor !== undefined && { cursor: pageCursor }),
+          } satisfies ScanProgress);
           this.markDirty(missing);
 
           return missing.length;
@@ -748,12 +877,19 @@ export class SessionListStore {
     version: number,
     redaction: string,
     build: SessionListStoreDeps["build"] = this.deps.build,
+    limit = SWEEP_ROWS,
+    maxMs = Infinity,
   ) {
-    const ids = this.oldestBuilt();
+    const ids = this.oldestBuilt(limit);
+    const started = Date.now();
     const fields = new Set<string>();
     let healed = 0;
+    let checked = 0;
 
     for (const id of ids) {
+      if (checked > 0 && Date.now() - started >= maxMs) break;
+
+      checked += 1;
       const stored = this.storedRow(id);
       // SAFETY: every stored row's conversation ID is a decimal conversation ID.
       const built = await build(Number(id) as ConversationId);
@@ -787,7 +923,7 @@ export class SessionListStore {
       );
     }
 
-    return { fields: [...fields].sort(), healed, checked: ids.length };
+    return { fields: [...fields].sort(), healed, checked };
   }
 
   /**
