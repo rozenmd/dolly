@@ -311,9 +311,18 @@ import {
   type CachedPullSummary,
   type PullRef,
 } from "./pull-summary";
+import { listProof } from "./session-list-proof";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
+import {
+  advanceScopes,
+  listDrift,
+  sameCounts,
+  PendingRowReads,
+  type ListBaselines,
+  type RowProjection,
+} from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
 import type { SavedSession, SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -360,6 +369,13 @@ function placeholderModel(stored: string | null) {
 }
 
 /** The secrets, redaction fingerprint and chief one list build reads once. */
+type SessionListSnapshot = {
+  sessions: SavedSession[];
+  counts: SessionListCounts;
+  mutated: boolean;
+  expiresAt: number;
+};
+
 type ListGlobals = {
   secrets: readonly string[];
   redaction: string;
@@ -516,31 +532,13 @@ export class Agent extends DurableObject<Env> {
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
-  /**
-   * The row context of the list pass in flight, so every row it builds shares one set of reads.
-   * A request and a background pass can interleave on this slot (both build from the same
-   * secrets, chief, aliases, reviews and live sessions), so whichever context a build takes, the
-   * row it produces is the same; only the mutation flag is attributed to one of them.
-   */
-  private pass?: SessionRowContext;
   private sessionsVersion = 0;
   /** This object has published a generation no earlier validator can describe. */
   private listGenerationReady = false;
-  private readonly sessionsCache = new Map<
-    SessionScope,
-    {
-      version: number;
-      body: string;
-      counts: SessionListCounts;
-      expiresAt: number;
-      builtAt: number;
-    }
-  >();
-  private listCounts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
+  private readonly sessionsCache: ListBaselines = new Map();
+  private readonly pendingRowReads = new PendingRowReads();
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
-  /** The last live build had to persist a migration/marker as well as read rows. */
-  private listMutated = false;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
   private automations!: Automations;
   /** The earliest pending automation fire, folded into the alarm (automations.ts). */
@@ -551,7 +549,7 @@ export class Agent extends DurableObject<Env> {
     () => this.harness,
     (conversationId) => this.startedFromWeb(conversationId),
     Date.now,
-    (conversationId) => this.sessionsChanged([String(conversationId)]),
+    (conversationId) => this.rowsChanged([String(conversationId)]),
   );
   /** Follows background shell commands and tells their session when each ends. */
   private readonly shellJobTask = shellJobWaitTask(
@@ -597,7 +595,7 @@ export class Agent extends DurableObject<Env> {
           formatHandoffEvidence(facts),
         ),
     }),
-    (conversationId) => this.sessionsChanged([String(conversationId)]),
+    (conversationId) => this.rowsChanged([String(conversationId)]),
   );
   /** Child sessions: spawn_task, send_to_session, task_status, cancel_task (coordination.ts). */
   private readonly coordination = new Coordination(() => this.harness, {
@@ -675,6 +673,7 @@ export class Agent extends DurableObject<Env> {
       (ids, activity) => this.sessionsChanged(ids, activity),
       () => this.titleSecrets(),
       (ids) => this.publicSessionIds(ids),
+      (ids) => this.ctx.waitUntil(this.rowsChanged(ids)),
     );
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
@@ -2222,7 +2221,7 @@ export class Agent extends DurableObject<Env> {
         run,
       );
       // The status may carry a new question for the owner (attention.ts), or clear one.
-      this.sessionsChanged([String(conversationId)]);
+      await this.rowsChanged([String(conversationId)]);
     } catch (error) {
       console.warn("session.status", error);
     }
@@ -3043,7 +3042,6 @@ export class Agent extends DurableObject<Env> {
         // The other direction, for handing the PR's review findings back to this session.
         [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
       });
-      this.sessionsChanged([String(id)]);
 
       // Subscribe the session to its own PR's checks, so failing CI comes back here unasked.
       const ciWait = await this.ciWaiter.watchOpenedPull(
@@ -3052,12 +3050,9 @@ export class Agent extends DurableObject<Env> {
         reply.result.number,
       );
 
-      // The created PR's waitingOn may now be CI; the first bump above did not know the wait yet.
-      if (ciWait) {
-        this.sessionsChanged([String(id)]);
-
-        return { ...reply, ciWait };
-      }
+      // A newly registered wait already projected both the PR and its waitingOn.
+      if (ciWait) return { ...reply, ciWait };
+      await this.rowsChanged([String(id)]);
     }
 
     return reply;
@@ -3211,14 +3206,16 @@ export class Agent extends DurableObject<Env> {
 
   async mcpAdd(input: typeof AddMcpServer.Type) {
     const result = await this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
-    this.sessionsChanged();
+
+    if ("ok" in result) this.sessionsChanged();
 
     return result;
   }
 
   async mcpRemove(name: string) {
     const result = await this.mcp.remove(name);
-    this.sessionsChanged();
+
+    if ("ok" in result) this.sessionsChanged();
 
     return result;
   }
@@ -3257,7 +3254,8 @@ export class Agent extends DurableObject<Env> {
 
   async mcpOauthDisconnect(name: string) {
     const ok = await this.mcp.disconnect(name);
-    this.sessionsChanged();
+
+    if (ok) this.sessionsChanged();
 
     return { ok };
   }
@@ -3665,13 +3663,18 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       );
 
-      await this.harness.commit(async (tx) => {
+      const changed = await this.harness.commit(async (tx) => {
         const state = await tx.doc(ConversationWorkspace, id);
+        const previous = state.config;
 
         selectRepository(state, { ...input, repository }, String(id));
+
+        return (
+          previous?.repository !== state.config?.repository || previous?.ref !== state.config?.ref
+        );
       }, BACKGROUND_CONTEXT);
-      // The row's repository/ref changed.
-      this.sessionsChanged([String(id)]);
+
+      if (changed) await this.rowsChanged([String(id)]);
     }
 
     // Checked before the sandbox is prepared: the message alone decides it.
@@ -3887,7 +3890,7 @@ export class Agent extends DurableObject<Env> {
   }
   completeLogin(input: typeof LoginCallback.Type) {
     return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
-      this.sessionsChanged();
+      if (result.state === "connected") this.sessionsChanged();
 
       return result;
     });
@@ -3940,7 +3943,7 @@ export class Agent extends DurableObject<Env> {
 
   anthropicSave(input: typeof AnthropicSetup.Type) {
     return Effect.runPromise(saveAnthropic(this.credentials, input)).then((result) => {
-      this.sessionsChanged();
+      if (!("error" in result)) this.sessionsChanged();
 
       return result;
     });
@@ -3970,7 +3973,7 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(
       saveOpenCodeGo(this.credentials, input, (usage) => rememberUsage(this.ctx.storage, usage)),
     ).then((result) => {
-      this.sessionsChanged();
+      if (!("error" in result)) this.sessionsChanged();
 
       return result;
     });
@@ -4153,7 +4156,7 @@ export class Agent extends DurableObject<Env> {
           BACKGROUND_CONTEXT,
         ),
       );
-      yield* this.patchSessionMetadata(conversationId, { fellBackTo: to });
+      yield* this.patchSessionMetadata(conversationId, { fellBackTo: to }, undefined, true);
       yield* attempt("session.fallback.note", () =>
         conversation.submit(
           {
@@ -4233,25 +4236,34 @@ export class Agent extends DurableObject<Env> {
     conversationId: ConversationId,
     patch: SessionMetadata,
     when: (current: SessionMetadata | undefined) => boolean = () => true,
+    // A Pi model/effort write may have changed the row even with an empty metadata patch.
+    configured = false,
   ) =>
     attempt("session.metadata.write", () =>
       this.ctx.storage.transaction(async (tx) => {
         const key = sessionMetadataKey(conversationId);
         const current = await tx.get<SessionMetadata>(key);
 
-        if (!when(current)) return false;
+        if (!when(current)) return { accepted: false, visible: false };
+
+        // SAFETY: callers build the patch from SessionMetadata fields only.
+        const changed = (Object.keys(patch) as (keyof SessionMetadata)[]).filter(
+          (key) => current?.[key] !== patch[key],
+        );
 
         // An `undefined` field reads back as unset, which clears that setting.
-        await tx.put(key, { ...current, ...patch });
+        if (changed.length) await tx.put(key, { ...current, ...patch });
 
-        return true;
+        return {
+          accepted: true,
+          visible: configured || changed.some((key) => key !== "autoTitled"),
+        };
       }),
     ).pipe(
-      Effect.tap((changed) =>
-        Effect.sync(() => {
-          if (changed) this.sessionsChanged([String(conversationId)]);
-        }),
+      Effect.tap(({ visible }) =>
+        visible ? Effect.promise(() => this.rowsChanged([String(conversationId)])) : Effect.void,
       ),
+      Effect.map(({ accepted }) => accepted),
     );
 
   /**
@@ -4270,17 +4282,24 @@ export class Agent extends DurableObject<Env> {
         const key = sessionMetadataKey(id);
         const metadata = await tx.get<SessionMetadata>(key);
 
-        await tx.put(key, {
-          ...metadata,
-          ...((metadata?.createdAt ?? createdAt) !== undefined && {
-            createdAt: metadata?.createdAt ?? createdAt,
-          }),
-          ...(metadata?.speed === undefined && start.speed !== undefined && { speed: start.speed }),
-          ...(metadata?.autoFallback === undefined &&
-            start.autoFallback !== undefined && { autoFallback: start.autoFallback }),
-        } satisfies SessionMetadata);
+        const patch: SessionMetadata = {};
+
+        if (metadata?.createdAt === undefined && createdAt !== undefined)
+          patch.createdAt = createdAt;
+
+        if (metadata?.speed === undefined && start.speed !== undefined) patch.speed = start.speed;
+
+        if (metadata?.autoFallback === undefined && start.autoFallback !== undefined)
+          patch.autoFallback = start.autoFallback;
+
+        if (!Object.keys(patch).length) return false;
+        await tx.put(key, { ...metadata, ...patch });
+
+        return true;
       })
-      .then(() => this.sessionsChanged([String(id)]));
+      .then(async (changed) => {
+        if (changed) await this.rowsChanged([String(id)]);
+      });
   }
 
   private async recordCreation(conversationId: ConversationId) {
@@ -4417,7 +4436,7 @@ export class Agent extends DurableObject<Env> {
           );
 
         if (
-          model !== undefined ||
+          level !== undefined ||
           speed !== undefined ||
           autoFallback !== undefined ||
           workerModel !== undefined ||
@@ -4425,19 +4444,24 @@ export class Agent extends DurableObject<Env> {
           workerSpeed !== undefined ||
           workerAutoFallback !== undefined
         )
-          yield* this.patchSessionMetadata(conversation.value.id, {
-            ...(speed !== undefined && { speed }),
-            ...(autoFallback !== undefined && { autoFallback }),
-            // Choosing a model by hand re-arms automatic fallback from it.
-            ...(model !== undefined && { fellBackTo: undefined }),
-            // New spawns only: children already started keep what they were given.
-            ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
-            ...(workerLevel !== undefined && { workerThinkingLevel: workerLevel ?? undefined }),
-            ...(workerSpeed !== undefined && { workerSpeed: workerSpeed ?? undefined }),
-            ...(workerAutoFallback !== undefined && {
-              workerAutoFallback: workerAutoFallback ?? undefined,
-            }),
-          });
+          yield* this.patchSessionMetadata(
+            conversation.value.id,
+            {
+              ...(speed !== undefined && { speed }),
+              ...(autoFallback !== undefined && { autoFallback }),
+              // Choosing a model by hand re-arms automatic fallback from it.
+              ...(model !== undefined && { fellBackTo: undefined }),
+              // New spawns only: children already started keep what they were given.
+              ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
+              ...(workerLevel !== undefined && { workerThinkingLevel: workerLevel ?? undefined }),
+              ...(workerSpeed !== undefined && { workerSpeed: workerSpeed ?? undefined }),
+              ...(workerAutoFallback !== undefined && {
+                workerAutoFallback: workerAutoFallback ?? undefined,
+              }),
+            },
+            undefined,
+            level !== undefined,
+          );
 
         return {
           ...(model !== undefined && { model }),
@@ -5184,7 +5208,7 @@ export class Agent extends DurableObject<Env> {
    * the new line, so the feed can send a small delta instead of making every tab rebuild the list.
    * The version is persisted and never goes backwards after eviction; it also seeds a cheap ETag.
    */
-  private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
+  private markSessionsDirty(ids?: readonly string[]) {
     // Mark the affected stored rows first: the next list rebuilds them before serving, and a row
     // that is still dirty is never served. A writer that does not know its sessions rebuilds all
     // of them, which is exactly what the live listing did for every request before this table.
@@ -5194,7 +5218,10 @@ export class Agent extends DurableObject<Env> {
     } catch (error) {
       console.warn("session_list_dirty_failed", exceptionDetails(error));
     }
+  }
 
+  private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
+    this.markSessionsDirty(ids);
     this.sessionsVersionBump(ids, activity);
   }
 
@@ -5203,20 +5230,35 @@ export class Agent extends DurableObject<Env> {
    * already stored the rows it changed (a build's own migrations) or that narrowed the dirty set
    * itself (a pull request's rows, Agent pullChanged).
    */
-  private sessionsVersionBump(ids?: readonly string[], activity?: readonly ActivityChange[]) {
+  private sessionsVersionBump(
+    ids?: readonly string[],
+    activity?: readonly ActivityChange[],
+    projected?: readonly RowProjection[],
+  ) {
     const previous = this.sessionsVersion;
+    const version = Math.max(previous + 1, Date.now());
+
+    const result =
+      activity?.length || projected?.length
+        ? advanceScopes(this.sessionsCache, previous, version, activity ?? [], projected ?? [])
+        : "invalidate";
+
+    if (result === "unchanged") return;
+
+    if (result === "invalidate") {
+      this.pendingRowReads.clear();
+      this.sessionsCache.clear();
+    } else if (activity) this.pendingRowReads.activity(activity);
     this.listGenerationReady = true;
-    // Date.now keeps the version moving even if the storage put is lost to an eviction.
-    this.sessionsVersion = Math.max(previous + 1, Date.now());
-    this.sessionsCache.clear();
+    this.sessionsVersion = version;
     void this.ctx.storage
-      .put(SESSIONS_VERSION_KEY, this.sessionsVersion)
+      .put(SESSIONS_VERSION_KEY, version)
       .catch((error) => console.warn("sessions_version_failed", exceptionDetails(error)));
     this.sessionsFeed.announce({
-      version: this.sessionsVersion,
+      version,
       previous,
-      ids,
-      activity,
+      ids: projected?.map((item) => item.sourceId) ?? ids,
+      ...(result === "advanced" && { activity, rows: projected?.map((item) => item.row) }),
     });
   }
 
@@ -5231,236 +5273,151 @@ export class Agent extends DurableObject<Env> {
     this.sessionsVersionBump();
   }
 
+  /** Known non-structural writers project the same redacted row as HTTP. A second write of the
+   * same session wins. Migrations, large batches and uncertain membership take the full-read path. */
+  private async rowsChanged(ids: readonly string[], pinChanged = false) {
+    if (!ids.length) return;
+
+    this.markSessionsDirty(ids);
+
+    if ((!this.sessionsCache.size && !this.sessionsFeed.listening()) || ids.length > 16) {
+      this.sessionsVersionBump(ids);
+
+      return;
+    }
+
+    try {
+      await this.pendingRowReads.project(
+        ids,
+        pinChanged,
+        () => this.publicSessionIds(ids),
+        (id) => this.projectSessions("all", id),
+        (rows) => this.sessionsVersionBump(ids, undefined, rows),
+      );
+    } catch (cause) {
+      console.warn("session_row_update_failed", exceptionDetails(cause));
+    }
+  }
+
+  private invalidatePendingRows() {
+    if (this.pendingRowReads.size) this.sessionsVersionBump();
+  }
+
   /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
   async sessions() {
-    const sessions = await this.buildSessions("all");
+    const { sessions, mutated } = await this.buildSessions("all");
 
     // A list build can persist the first sighting of a run failure or the prompt-time backfill.
-    if (this.listMutated) {
-      this.listMutated = false;
-      this.sessionsVersionBump();
-    }
+    if (mutated) this.sessionsVersionBump();
 
     return sessions;
   }
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
   async sessionRow(id: string) {
-    const sessions = await this.buildSessions("all", id);
+    const { sessions, mutated } = await this.buildSessions("all", id);
 
-    if (this.listMutated) {
-      this.listMutated = false;
-      this.sessionsVersionBump();
-    }
+    if (mutated) this.sessionsVersionBump();
 
     return sessions[0];
   }
 
   /**
-   * The HTTP list path. A client that already holds the current version gets a 304 without any list
-   * build. A request without a version always builds: direct storage/doc writes in integration
-   * tests (and any writer that has not been taught to bump yet) must not be able to serve a stale
-   * body. The cached body is kept for a later stored-row read model, not served blind here.
+   * The HTTP list path. A warm, unexpired matching scope can return 304 without a build. Cold
+   * validators must prove the freshly read body and counts; unconditional requests always build.
    */
   async sessionsPage(
     scope: SessionScope,
-    clientVersion?: number,
+    validators?: number | number[],
   ): Promise<{
     version: number;
     notModified: boolean;
+    reason?: "no_baseline" | "race" | "expired" | "drift";
     body?: string;
     counts: SessionListCounts;
   }> {
-    // A new object starts with empty caches but a persisted version: publish one generation no
-    // earlier validator describes, so filling the first scope is not mistaken for a list change.
-    if (!this.listGenerationReady) this.sessionsVersionBump();
+    // During a rolling update an older worker may still send one version instead of a list.
+    const offered = Array.isArray(validators) ? validators : [validators];
+    const clientVersions = offered.every(Number.isSafeInteger) ? offered : [];
+    this.invalidatePendingRows();
+    const cold = !this.listGenerationReady && !this.sessionsCache.has(scope);
 
+    // An unconditional cold build still starts a new generation. Only the exact scope and
+    // persisted validator can be independently proven across hibernation.
+    if (cold && !clientVersions.includes(this.sessionsVersion)) this.sessionsVersionBump();
     let version = this.sessionsVersion;
+    const conditional = !!clientVersions.includes(version);
+    const cached = this.sessionsCache.get(scope);
+    const held = cached?.version === version ? cached : undefined;
+    const due = Date.now() >= (held?.expiresAt ?? this.nextListExpiry);
+    const verify = this.env.DOLLY_TEST === "1";
 
-    if (clientVersion !== undefined && clientVersion === version) {
-      const cached = this.sessionsCache.get(scope);
-      const same = cached?.version === version;
-      const age = same ? Date.now() - cached.builtAt : Infinity;
-      const due = Date.now() >= (same ? cached.expiresAt : this.nextListExpiry);
-      const verify = this.env.DOLLY_TEST === "1";
+    if (conditional && held && Date.now() - held.builtAt < SESSIONS_TRUST_MS && !due && !verify)
+      return { version, notModified: true, counts: held.counts };
 
-      if (same && age < SESSIONS_TRUST_MS && !due && !verify)
-        return {
-          version,
-          notModified: true as const,
-          counts: cached.counts,
-        };
+    const authoritative =
+      (conditional && cold) || !!(held && (due || Date.now() - held.builtAt >= SESSIONS_TRUST_MS));
 
-      // Build once and compare with what was served for this scope at this version, if we still
-      // have it. A missed writer costs at most one trust window, and is logged by field name.
-      const sessions = await this.buildSessions(scope);
-      const body = JSON.stringify(sessions);
+    const { sessions, counts, mutated, expiresAt } = await this.buildSessions(
+      scope,
+      undefined,
+      authoritative,
+    );
 
-      if (this.listMutated) {
-        this.listMutated = false;
-        this.sessionsVersionBump();
-        version = this.sessionsVersion;
-        this.sessionsCache.set(scope, {
-          version,
-          body,
-          counts: this.listCounts,
-          expiresAt: this.nextListExpiry,
-          builtAt: Date.now(),
-        });
-
-        return { version, body, notModified: false as const, counts: this.listCounts };
-      }
-
-      if (this.sessionsVersion !== version)
-        return { version, body, notModified: false as const, counts: this.listCounts };
-
-      if (!same) {
-        // A first build in a new generation is a cache fill, not a list change: filling one scope
-        // must not clear the others. The generation move above already invalidated old validators.
-        this.sessionsCache.set(scope, {
-          version,
-          body,
-          counts: this.listCounts,
-          expiresAt: this.nextListExpiry,
-          builtAt: Date.now(),
-        });
-
-        return { version, body, notModified: false as const, counts: this.listCounts };
-      }
-
-      {
-        const fields = this.listDrift(cached.body, body) ?? [];
-
-        const countsChanged =
-          cached.counts.active !== this.listCounts.active ||
-          cached.counts.archived !== this.listCounts.archived ||
-          cached.counts.reviews !== this.listCounts.reviews ||
-          cached.counts.all !== this.listCounts.all ||
-          cached.counts.pinned !== this.listCounts.pinned;
-
-        const drift = countsChanged ? [...fields, "counts"] : fields;
-
-        if (drift.length > 0) {
-          this.sessionsVersionBump();
-          console.warn("session_list_drift", {
-            version: this.sessionsVersion,
-            scope,
-            fields: drift,
-          });
-
-          if (verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
-
-          this.sessionsCache.set(scope, {
-            version: this.sessionsVersion,
-            body,
-            counts: this.listCounts,
-            expiresAt: this.nextListExpiry,
-            builtAt: Date.now(),
-          });
-
-          return {
-            version: this.sessionsVersion,
-            body,
-            notModified: false as const,
-            counts: this.listCounts,
-          };
-        }
-
-        this.sessionsCache.set(scope, {
-          version,
-          body,
-          counts: this.listCounts,
-          expiresAt: this.nextListExpiry,
-          builtAt: Date.now(),
-        });
-
-        return { version, notModified: true as const, counts: this.listCounts };
-      }
-    }
-
-    const sessions = await this.buildSessions(scope);
     const body = JSON.stringify(sessions);
+    this.invalidatePendingRows();
 
-    // A writer that moved the version while this build was reading (for example, an archive from
-    // another tab) also cleared the cache. That is not an eviction: returning this pre-write body
-    // under a brand-new version would let a conditional request 304 for it. Serve it with the
-    // version it was built from and leave no cache; the next request builds at the newer version.
+    // A writer won the race. Never certify pre-write rows under its post-write validator.
     if (this.sessionsVersion !== version)
-      return { version, body, notModified: false as const, counts: this.listCounts };
+      return { version, body, reason: "race", notModified: false, counts };
 
-    let responseVersion = version;
+    // A concurrent first reader can fill this scope at the same version while we are building.
+    const filled = this.sessionsCache.get(scope);
+    const baseline = filled?.version === version ? filled : undefined;
+    const proof = listProof(this.ctx.storage, scope, body, counts);
+    let reason: "drift" | "expired" | "no_baseline" | undefined;
+    let notModified = false;
 
-    if (this.listMutated) {
-      this.listMutated = false;
+    if (mutated) {
       this.sessionsVersionBump();
-      responseVersion = this.sessionsVersion;
-    }
+      reason = "drift";
+    } else if (baseline) {
+      const drift = listDrift(baseline.rows, sessions);
 
-    // A full build can discover a time-dependent change (a ready-to-merge check that just went
-    // stale) that no writer announced. Compare it with the body served at this version before
-    // replacing that baseline; otherwise a tab holding the old ETag would get a 304 for a body
-    // this object no longer has. If eviction lost the baseline, no old ETag can be proven to
-    // describe this body, so publish a fresh version instead.
-    const baseline = this.sessionsCache.get(scope);
-    const matching = baseline?.version === responseVersion ? baseline : undefined;
+      if (!sameCounts(baseline.counts, counts)) drift.push("counts");
 
-    if (matching) {
-      const fields = this.listDrift(matching.body, body) ?? [];
+      if (drift.length) {
+        this.sessionsChanged();
+        console.warn("session_list_drift", { version: this.sessionsVersion, scope, fields: drift });
 
-      const countsChanged =
-        matching.counts.active !== this.listCounts.active ||
-        matching.counts.archived !== this.listCounts.archived ||
-        matching.counts.reviews !== this.listCounts.reviews ||
-        matching.counts.all !== this.listCounts.all ||
-        matching.counts.pinned !== this.listCounts.pinned;
+        if (conditional && verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
+        reason = due ? "expired" : "drift";
+      } else notModified = conditional;
+    } else if (cold && conditional) {
+      // Do not mark the generation ready: no other scope has been verified by this read.
+      notModified = proof.matches(version);
 
-      const drift = countsChanged ? [...fields, "counts"] : fields;
+      if (!notModified) {
+        reason = !proof.hasVersion(version) ? "no_baseline" : due ? "expired" : "drift";
 
-      if (drift.length > 0) {
-        this.sessionsVersionBump();
-        responseVersion = this.sessionsVersion;
-        console.warn("session_list_drift", {
-          version: responseVersion,
-          fields: drift,
-        });
+        if (reason === "no_baseline") this.sessionsVersionBump();
+        else this.sessionsChanged();
       }
-    }
-    // No baseline is a cache fill at an already-published generation, not a list change.
+    } else if (conditional) reason = "no_baseline";
 
-    if (this.sessionsVersion === responseVersion)
-      this.sessionsCache.set(scope, {
-        version: responseVersion,
-        body,
-        counts: this.listCounts,
-        expiresAt: this.nextListExpiry,
-        builtAt: Date.now(),
-      });
+    version = this.sessionsVersion;
+    proof.remember(version);
+    this.sessionsCache.set(scope, {
+      version,
+      rows: sessions,
+      counts,
+      expiresAt,
+      builtAt: !verify && !authoritative && held ? held.builtAt : Date.now(),
+    });
 
-    return {
-      version: responseVersion,
-      body,
-      notModified: false as const,
-      counts: this.listCounts,
-    };
-  }
-
-  /** Names of list fields that differ between two served bodies, never their values. */
-  private listDrift(previous: string, next: string) {
-    let before: SavedSession[];
-    let after: SavedSession[];
-
-    try {
-      // SAFETY: both strings are JSON this Agent serialised from SavedSession[].
-      before = JSON.parse(previous) as SavedSession[];
-      // SAFETY: the second string was serialised from SavedSession[] by this Agent.
-      after = JSON.parse(next) as SavedSession[];
-    } catch {
-      return ["body"];
-    }
-
-    const fields = driftFields(before, after);
-
-    return fields.length ? fields : undefined;
+    return notModified
+      ? { version, counts, notModified }
+      : { version, body, counts, notModified, reason };
   }
 
   /**
@@ -5472,7 +5429,24 @@ export class Agent extends DurableObject<Env> {
    * writer that forgot to mark its session dirty fails a test instead of serving a stale row;
    * production does that comparison in the rotating sweep after each response instead.
    */
-  private async buildSessions(scope: SessionScope, only?: string) {
+  private async buildSessions(scope: SessionScope, only?: string, authoritative = false) {
+    const built = await this.readSessions(scope, only, authoritative);
+
+    if (this.nextListExpiry !== built.expiresAt) {
+      this.nextListExpiry = built.expiresAt;
+      void this.ctx.storage
+        .put(SESSIONS_EXPIRY_KEY, built.expiresAt)
+        .catch((error) => console.warn("sessions_expiry_failed", exceptionDetails(error)));
+    }
+
+    return built;
+  }
+
+  private async readSessions(
+    scope: SessionScope,
+    only: string | undefined,
+    authoritative: boolean,
+  ) {
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const globals = await this.listGlobals();
     const verify = this.env.DOLLY_TEST === "1";
@@ -5480,25 +5454,25 @@ export class Agent extends DurableObject<Env> {
     // Take this build's row shape and redaction fingerprint; a mismatch queues every row.
     const ready = this.sessionList.adopt(globals.redaction);
 
-    try {
-      if (verify) return await this.verifiedSessions(scope, only, globals);
+    if (verify) return await this.verifiedSessions(scope, only, globals);
 
-      if (!ready) {
-        // Until the table is filled (first use after a deploy, or a row-shape or secret change)
-        // the live build serves as it did before this table existed, and stores what it builds.
-        const sessions = await this.liveSessions(scope, only, globals);
-        this.ctx.waitUntil(this.sessionListFill(globals.redaction, globals));
-
-        return sessions;
-      }
-
-      const sessions = await this.storedSessions(scope, only, globals);
-      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
+    if (!ready || authoritative) {
+      // Until the table is filled (first use after a deploy, or a row-shape or secret change)
+      // the live build serves as it did before this table existed, and stores what it builds.
+      const sessions = await this.liveSessions(scope, only, globals);
+      this.ctx.waitUntil(
+        ready
+          ? this.sessionListMaintenance(globals.redaction, globals)
+          : this.sessionListFill(globals.redaction, globals),
+      );
 
       return sessions;
-    } finally {
-      this.endPass();
     }
+
+    const sessions = await this.storedSessions(scope, only, globals);
+    this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction, globals));
+
+    return sessions;
   }
 
   /** The secrets and the chief every row build needs, read once per list request. */
@@ -5515,7 +5489,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
-  ): Promise<SavedSession[]> {
+  ): Promise<SessionListSnapshot> {
     // The marks this build covers: anything a writer marks while it reads stays dirty.
     const upto = this.sessionList.dirtySnapshot();
 
@@ -5530,17 +5504,10 @@ export class Agent extends DurableObject<Env> {
       globals.chiefTitle,
     );
 
-    this.listMutated = listed.mutated;
-    this.listCounts = listed.counts;
-    this.nextListExpiry = listed.built.reduce(
-      (soonest, row) =>
-        row.readyExpires !== undefined ? Math.min(soonest, row.readyExpires) : soonest,
+    const expiresAt = listed.built.reduce(
+      (soonest, row) => Math.min(soonest, row.readyExpires ?? Infinity),
       Infinity,
     );
-
-    void this.ctx.storage
-      .put(SESSIONS_EXPIRY_KEY, this.nextListExpiry)
-      .catch((error) => console.warn("sessions_expiry_failed", exceptionDetails(error)));
 
     await this.refreshPullsFrom(listed.sessions);
 
@@ -5557,7 +5524,7 @@ export class Agent extends DurableObject<Env> {
       console.warn("session_list_store_failed", exceptionDetails(error));
     }
 
-    return listed.sessions;
+    return { sessions: listed.sessions, counts: listed.counts, expiresAt, mutated: listed.mutated };
   }
 
   /** The list from the stored rows: rebuild what is dirty, then one indexed read per scope. */
@@ -5565,7 +5532,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
-  ): Promise<SavedSession[]> {
+  ): Promise<SessionListSnapshot> {
     // The running dot changes without a write (a run starts or ends), so compare the live task
     // graph with the stored flag and rebuild the rows it disagrees about.
     this.sessionList.syncRunning(await this.runningIds());
@@ -5591,6 +5558,8 @@ export class Agent extends DurableObject<Env> {
       return sessions;
     }
 
+    let mutated = false;
+
     if (dirty > 0) {
       const pass = await this.beginPass(globals);
 
@@ -5601,27 +5570,24 @@ export class Agent extends DurableObject<Env> {
         this.rowBuilder(pass),
       );
 
-      if (pass.state.mutated) this.listMutated = true;
+      mutated = pass.state.mutated;
 
       // A writer or a newer redaction generation outran the rebuild: serve the live scope
       // rather than a row whose mark is still set.
-      if (this.sessionList.dirtyCount() > 0) return this.liveSessions(scope, only, globals);
+      if (this.sessionList.dirtyCount() > 0) {
+        const live = await this.liveSessions(scope, only, globals);
+
+        return { ...live, mutated: mutated || live.mutated };
+      }
     }
 
     const served = this.sessionList.serve(scope);
-
-    this.listCounts = served.counts;
-    this.nextListExpiry = served.expiry;
-
-    void this.ctx.storage
-      .put(SESSIONS_EXPIRY_KEY, this.nextListExpiry)
-      .catch((error) => console.warn("sessions_expiry_failed", exceptionDetails(error)));
 
     const sessions = assembleServed(served, globals.chief?.session);
 
     await this.refreshPullsFrom(sessions);
 
-    return sessions;
+    return { sessions, counts: served.counts, expiresAt: served.expiry, mutated };
   }
 
   /**
@@ -5629,24 +5595,62 @@ export class Agent extends DurableObject<Env> {
    */
   private async storedRow(only: string, globals: ListGlobals) {
     const conversationId = await this.conversationOf(only);
-
-    if (conversationId === undefined) return [];
-
     const upto = this.sessionList.dirtySnapshot();
     const pass = await this.beginPass(globals);
-    const built = await this.buildStoredRow(conversationId, pass);
+    const built = conversationId !== undefined && (await this.buildStoredRow(conversationId, pass));
 
-    if (!built) return [];
+    if (
+      built &&
+      !this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto)
+    ) {
+      const live = await this.liveSessions("all", only, globals);
 
-    if (!this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto))
-      return this.liveSessions("all", only, globals);
+      return { ...live, mutated: live.mutated || pass.state.mutated };
+    }
 
-    this.listCounts = this.sessionList.counts();
-    this.nextListExpiry = this.sessionList.expiry();
+    return {
+      sessions: built
+        ? withWorkspaces([built.row], globals.chief?.session, this.sessionList.lineage())
+        : [],
+      counts: this.sessionList.counts(),
+      expiresAt: this.sessionList.expiry(),
+      mutated: pass.state.mutated,
+    };
+  }
 
-    const [row] = withWorkspaces([built.row], globals.chief?.session, this.sessionList.lineage());
+  /** A writer projects from the live row builder, never by publishing its speculative read to
+   * SQLite: a newer writer or drain owns any later dirty mark. The table supplies lineage and
+   * counts only after its first fill and only for the current redaction fingerprint. */
+  private async projectSessions(_scope: SessionScope, id: string) {
+    const globals = await this.listGlobals();
 
-    return row ? [row] : [];
+    const empty = {
+      sessions: [],
+      counts: this.sessionList.counts(),
+      mutated: false,
+      expiresAt: Infinity,
+      review: undefined,
+    };
+
+    if (!this.sessionList.ready(globals.redaction)) return empty;
+    const cid = await this.conversationOf(id);
+
+    if (cid === undefined) return empty;
+    const pass = await this.beginPass(globals);
+    const built = await this.buildStoredRow(cid, pass);
+
+    if (!built || !this.sessionList.ready(globals.redaction))
+      return { ...empty, mutated: pass.state.mutated };
+    const lineage = new Map(this.sessionList.lineage());
+    lineage.set(built.row.id, { parentId: built.row.parentId, workspaceId: built.workspaceId });
+
+    return {
+      sessions: withWorkspaces([built.row], globals.chief?.session, lineage),
+      counts: this.sessionList.counts(),
+      expiresAt: built.readyExpires ?? Infinity,
+      mutated: pass.state.mutated,
+      review: built.review,
+    };
   }
 
   /**
@@ -5658,7 +5662,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
-  ): Promise<SavedSession[]> {
+  ): Promise<SessionListSnapshot> {
     // A dirty row is one a writer marked and nothing rebuilt yet, so it is not evidence of a
     // missed writer: only compare when the table says it is current.
     const moved = this.sessionList.syncRunning(await this.runningIds());
@@ -5674,7 +5678,7 @@ export class Agent extends DurableObject<Env> {
 
     if (stored === undefined) return live;
 
-    const fields = driftFields(stored, live);
+    const fields = driftFields(stored, live.sessions);
 
     if (fields.length > 0)
       console.warn("session_list_drift", {
@@ -5684,7 +5688,7 @@ export class Agent extends DurableObject<Env> {
         mode: "verify",
       });
 
-    return fields.length > 0 ? live : stored;
+    return fields.length > 0 ? live : { ...live, sessions: stored };
   }
 
   /** What the stored rows say for one scope, without rebuilding anything. */
@@ -5738,8 +5742,6 @@ export class Agent extends DurableObject<Env> {
       state,
     };
 
-    this.pass = pass;
-
     return pass;
   }
 
@@ -5748,30 +5750,16 @@ export class Agent extends DurableObject<Env> {
     return (conversationId: ConversationId) => this.buildStoredRow(conversationId, pass);
   }
 
-  private endPass() {
-    this.pass = undefined;
-  }
-
   /** Build one row for the table, through the same builder the live listing uses. */
   private async buildStoredRow(conversationId: ConversationId, pass?: SessionRowContext) {
-    const context = pass ?? this.pass ?? (await this.beginPass(await this.listGlobals()));
+    const context = pass ?? (await this.beginPass(await this.listGlobals()));
 
     return (await buildSessionRow(context, conversationId)) ?? null;
   }
 
-  /** Sessions with live work, memoized for one request: the advisory and the dot read it twice. */
-  private runningCache?: { at: number; running: ReadonlySet<ConversationId> };
-
-  private async runningSet() {
-    const now = Date.now();
-
-    if (this.runningCache && now - this.runningCache.at < 1_000) return this.runningCache.running;
-
-    const running = await runningSessions(this.harness);
-
-    this.runningCache = { at: now, running };
-
-    return running;
+  /** A pass shares its running set across rows, but never with the next writer or request. */
+  private runningSet() {
+    return runningSessions(this.harness);
   }
 
   private async runningIds() {
@@ -5830,8 +5818,6 @@ export class Agent extends DurableObject<Env> {
       }
     } catch (error) {
       console.warn("session_list_fill_failed", exceptionDetails(error));
-    } finally {
-      this.endPass();
     }
   }
 
@@ -5875,8 +5861,6 @@ export class Agent extends DurableObject<Env> {
       if (pass.state.mutated) this.sessionsVersionBump();
     } catch (error) {
       console.warn("session_list_maintenance_failed", exceptionDetails(error));
-    } finally {
-      this.endPass();
     }
   }
 
@@ -5949,32 +5933,49 @@ export class Agent extends DurableObject<Env> {
         return { error: "The chief of staff can't be archived" };
     }
 
-    const result = await this.ctx.storage.transaction(async (tx) => {
-      const metadata = await tx.get<SessionMetadata>(key);
-      const next: SessionMetadata = { archived: false, ...metadata, ...choices };
+    const { result, archivedChanged, changed, pinChanged } = await this.ctx.storage.transaction(
+      async (tx) => {
+        const metadata = await tx.get<SessionMetadata>(key);
+        const next: SessionMetadata = { archived: false, ...metadata, ...choices };
 
-      if (pinned) next.pinnedAt ??= Date.now();
-      else if (pinned === false) delete next.pinnedAt;
+        if (pinned) next.pinnedAt ??= Date.now();
+        else if (pinned === false) delete next.pinnedAt;
 
-      // Opening a session sees what needed the owner's attention so far (attention.ts).
-      // Up to the attention the owner's browser showed, never past now: a newer reason the
-      // browser hadn't fetched yet stays (attention.ts).
-      if (seen !== undefined)
-        next.attentionSeenAt = Math.max(next.attentionSeenAt ?? 0, Math.min(seen, Date.now()));
+        // Opening a session sees what needed the owner's attention so far (attention.ts).
+        // Up to the attention the owner's browser showed, never past now: a newer reason the
+        // browser hadn't fetched yet stays (attention.ts).
+        if (seen !== undefined)
+          next.attentionSeenAt = Math.max(next.attentionSeenAt ?? 0, Math.min(seen, Date.now()));
 
-      await tx.put(key, next);
+        const archivedChanged = (metadata?.archived ?? false) !== next.archived;
+        const pinChanged = metadata?.pinnedAt !== next.pinnedAt;
 
-      return {
-        ...(patch.archived !== undefined && { archived: Boolean(next.archived) }),
-        ...(patch.kept !== undefined && { kept: patch.kept }),
-        ...(pinned !== undefined && { pinned }),
-        // The client orders Pinned by the server's clock, not its own.
-        ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
-        ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
-      };
-    });
+        const changed =
+          archivedChanged ||
+          pinChanged ||
+          Boolean(metadata?.kept) !== Boolean(next.kept) ||
+          metadata?.attentionSeenAt !== next.attentionSeenAt;
 
-    this.sessionsChanged([String(conversation.value.id)]);
+        if (changed) await tx.put(key, next);
+
+        return {
+          archivedChanged,
+          pinChanged,
+          changed,
+          result: {
+            ...(patch.archived !== undefined && { archived: Boolean(next.archived) }),
+            ...(patch.kept !== undefined && { kept: patch.kept }),
+            ...(pinned !== undefined && { pinned }),
+            // The client orders Pinned by the server's clock, not its own.
+            ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
+            ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
+          },
+        };
+      },
+    );
+
+    if (archivedChanged) this.sessionsChanged([String(conversation.value.id)]);
+    else if (changed) await this.rowsChanged([String(conversation.value.id)], pinChanged);
 
     return result;
   }
@@ -6491,7 +6492,7 @@ export class Agent extends DurableObject<Env> {
               this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
             ))?.promptedAt;
 
-        // Restoring pings the sidebar, which also picks up this prompt's new time.
+        // An already active session need not be restored.
         yield* attempt("session.restore", () => this.archiveSession(id, false));
 
         return { submissionId: submission.id, ...(promptedAt !== undefined && { promptedAt }) };
@@ -7310,7 +7311,7 @@ export class Agent extends DurableObject<Env> {
         // Armed before the commit, like any call that can start work (see arm()).
         yield* this.arm({ active: true });
 
-        const result = yield* attempt("schedule.create", () =>
+        return yield* attempt("schedule.create", () =>
           this.scheduler.schedule(
             conversation.value.id,
             { prompt: input.content, at: input.at },
@@ -7318,10 +7319,6 @@ export class Agent extends DurableObject<Env> {
             { source: "owner", requestId: input.requestId },
           ),
         );
-
-        this.sessionsChanged([String(conversation.value.id)]);
-
-        return result;
       }),
     );
   }
@@ -7335,13 +7332,9 @@ export class Agent extends DurableObject<Env> {
 
         yield* this.arm({ active: true });
 
-        const result = yield* attempt("schedule.cancel", () =>
+        return yield* attempt("schedule.cancel", () =>
           this.scheduler.cancel(conversation.value.id, scheduleId),
         );
-
-        this.sessionsChanged([String(conversation.value.id)]);
-
-        return result;
       }),
     );
   }
@@ -7372,13 +7365,7 @@ export class Agent extends DurableObject<Env> {
 
         yield* this.arm({ active: true });
 
-        const result = yield* attempt("ci-wait.cancel", () =>
-          this.ciWaiter.cancel(conversation.value.id),
-        );
-
-        this.sessionsChanged([String(conversation.value.id)]);
-
-        return result;
+        return yield* attempt("ci-wait.cancel", () => this.ciWaiter.cancel(conversation.value.id));
       }),
     );
   }

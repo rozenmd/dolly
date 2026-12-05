@@ -1,0 +1,101 @@
+// Stage only in a disposable local worktree: NEVER deploy this test entrypoint.
+import app from "../../src/worker";
+export * from "../../src/worker";
+import { Agent as RealAgent } from "../../src/agent";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { LiveDoc } from "@earendil-works/pi-durable";
+import { scheduleTasks } from "../../src/schedule";
+import { devTranscript } from "../../src/dev-seed";
+
+import { GitHubThreads } from "../../src/github-inbox";
+import { ConversationWorkspace, workspaceConfig } from "../../src/workspace";
+
+export class Agent extends RealAgent {
+  async bench(action, n, hidden) {
+    await this.devSeed();
+    const alias = await this.ctx.storage.get("dev:seeded");
+    const target = hidden ? "benchmark-review" : alias;
+    const cid = await this.ctx.storage.get("session:" + target);
+    const harness = this["harness"];
+    if (action === "seed") {
+      for (let i = 0; i < 31; i++) {
+        await harness.commit(async (tx) => {
+          const row = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await tx.appendEntry(row.id, {
+            kind: "pi.input",
+            model: [{ role: "user", content: `List benchmark ${i}`, timestamp: 1700000000000 + i }],
+          });
+        }, context);
+      }
+      if (hidden) {
+        const review = await harness.commit(async (tx) => {
+          const row = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await tx.appendEntry(row.id, {
+            kind: "pi.input",
+            model: [{ role: "user", content: "Review benchmark change", timestamp: 1700000000000 }],
+          });
+          (await tx.doc(ConversationWorkspace, row.id)).config = workspaceConfig(
+            { repository: "benchmark/review", ref: "refs/pull/1/head" },
+            String(row.id),
+            { readOnly: true },
+          );
+          (await tx.doc(GitHubThreads)).threads["review:benchmark/review#1@abcdef1"] = {
+            id: row.id,
+            events: {},
+          };
+          return row.id;
+        }, context);
+        await this.ctx.storage.put("session:" + target, review);
+      }
+    } else if (action === "start") {
+      // A non-background sleeping task is live to the real list/graph watcher. No AI/tools run.
+      await harness.commit(
+        (tx) =>
+          tx.createTask(
+            scheduleTasks[0],
+            { prompt: "never delivered", at: Date.now() + 86400000 },
+            { conversationId: cid, ownership: { kind: "conversation" }, background: false },
+          ),
+        context,
+      );
+      harness.resume();
+    } else if (action === "step") {
+      await harness.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, cid);
+        const message = devTranscript(1700000000000)[1].model[0];
+        message.content = [
+          {
+            type: "toolCall",
+            id: "call-" + n,
+            name: "shell",
+            arguments: { command: `echo benchmark-${n}` },
+          },
+        ];
+        live.generation = { attempt: 1, message };
+      }, context);
+    } else if (action === "pin") {
+      await this.updateSession(alias, { pinned: Boolean(n % 2) });
+    } else throw Error("unknown scenario write");
+    return alias;
+  }
+}
+export default {
+  fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (
+      env.DEV_SIGNED_IN === "true" &&
+      env.ACCESS_LOCAL_DEV === "true" &&
+      url.pathname === "/__bench" &&
+      request.method === "POST"
+    ) {
+      return env.AGENT.getByName("owner")
+        .bench(
+          url.searchParams.get("action"),
+          Number(url.searchParams.get("n")),
+          url.searchParams.get("hidden") === "1",
+        )
+        .then((id) => Response.json(id));
+    }
+    return app.fetch(request, env, ctx);
+  },
+};

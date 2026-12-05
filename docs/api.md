@@ -24,9 +24,23 @@ scopes even when the body has only one scope. A `304 Not Modified` carries the s
 ## Conditional reads and versions
 
 Responses carry `ETag: "<version>:<scope>"`. Send it back as `If-None-Match` to get a `304` with no
-body when that scope is unchanged. The version is shared by every scope, so a write invalidates all
-of them; the scope in the tag prevents a token for one body from answering for another. A request
-without `If-None-Match` always returns a current list.
+body when the server can verify the held representation. Weak and strong tags can be used in a
+comma-separated list; only tags for the requested scope can match. A request without a validator
+always returns a current list. Once the last authoritative read is 60 seconds old, or earlier
+when PR readiness expires, the next conditional check requires a live build. After hibernation
+the server can return a 304
+only after reading the scope and verifying its body and counts against a persisted hash for that
+version. That saves response bytes, not the cold read. Conditional 200s emit a reason code without
+logging the header or the rows.
+
+A `sessions` message from `/api/events` announces a shared version. If `previous` equals the
+client's version and the message contains `rows`, replace those **existing** rows in each loaded
+scope, retaining that scope's `sidebarParentId`. A mixed message may also contain disjoint
+`activities`; an activity-only message uses `sessions: [{id, activity?}]` for older clients.
+An absent activity clears the line. None of these deltas can add a row, remove one, change its
+lineage or change the count headers. An ID absent from the loaded scopes is not a cache miss:
+advance the version without inserting it. A gap, unknown payload or version-only message calls
+for conditional catch-up. Older clients that cannot apply a row message can refetch as before.
 
 ## One row
 
@@ -48,7 +62,7 @@ client: the rows, their fields, order, counts and versions are what a live build
   cached pull readiness that expires marks the rows that depended on it.
 - The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
   table in the background; until it is complete a request serves a live build, as before.
-- After each stored response the server rebuilds the oldest-built rows and compares them with a live
+- After each stored response the server rebuilds the least-recently-checked rows and compares them with a live
   build, healing any difference and logging `session_list_drift` with field names only.
 - A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
   secret or row-shape change, or a writer that does not know its sessions) is served by the live

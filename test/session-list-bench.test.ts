@@ -240,7 +240,7 @@ suite("session list benchmark", async () => {
       for (const scope of ["active", "archived", "reviews", "all"] as const) {
         Object.assign(counts, counter());
         const start = performance.now();
-        const rows = await agent["buildSessions"](scope);
+        const { sessions: rows, counts: countsByScope } = await agent["buildSessions"](scope);
         const ms = performance.now() - start;
 
         scopes[scope] = {
@@ -248,7 +248,7 @@ suite("session list benchmark", async () => {
           bytes: JSON.stringify(rows).length,
           ms,
           counts: { ...counts },
-          countsByScope: agent["listCounts"],
+          countsByScope,
         };
       }
 
@@ -273,7 +273,7 @@ suite("session list benchmark", async () => {
       for (const scope of ["active", "archived", "reviews", "all"] as const) {
         Object.assign(counts, counter());
         const start = performance.now();
-        const rows = await agent["storedSessions"](scope, undefined, globals);
+        const { sessions: rows } = await agent["storedSessions"](scope, undefined, globals);
         const ms = performance.now() - start;
 
         stored[scope] = {
@@ -289,7 +289,7 @@ suite("session list benchmark", async () => {
       agent["sessionList"].markAllDirty();
       Object.assign(counts, counter());
       const rebuildStart = performance.now();
-      const rebuilt = await agent["storedSessions"]("all", undefined, globals);
+      const { sessions: rebuilt } = await agent["storedSessions"]("all", undefined, globals);
       const rebuildMs = performance.now() - rebuildStart;
       const rebuildCounts = { ...counts };
 

@@ -222,7 +222,8 @@ it("keeps the version moving across eviction and versions every list-row writer"
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent.updateSession(id, { seen: Date.now() });
   });
-  await moved("seen");
+  // No visible attention was cleared.
+  expect((await list(etag)).status).toBe(304);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await Effect.runPromise(agent["ownerPrompted"](cid));

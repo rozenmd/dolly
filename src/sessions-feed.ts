@@ -1,10 +1,11 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import {
   LiveDoc,
   type ConversationId,
   type Harness,
   type TaskGraph,
 } from "@earendil-works/pi-durable";
+import type { SavedSession } from "./session-contracts";
 import { exceptionDetails } from "./diagnostics";
 import { liveStepKey, sessionActivity } from "./session-activity";
 
@@ -14,11 +15,13 @@ const TAG = "sessions";
 /** A single activity line the feed can update without rebuilding the list. */
 export type ActivityChange = { id: string; activity?: string | undefined };
 
-/** What the owner object announces: a version, and optionally the activity rows that moved. */
+/** What the owner object announces: a version, and optionally the full rows or activity lines that moved. */
 export type SessionsAnnouncement = {
   version: number;
   previous: number;
+  /** For full rows, the corresponding canonical conversation IDs (rows themselves carry public IDs). */
   ids?: readonly string[] | undefined;
+  rows?: readonly SavedSession[] | undefined;
   activity?: readonly ActivityChange[] | undefined;
 };
 
@@ -27,30 +30,22 @@ type Pending = {
   version: number;
   previous: number;
   activity: Map<string, string | undefined>;
+  rows: Map<string, SavedSession>;
   structural: boolean;
 };
 
 /** Statuses that show a session as running in the list (session-list.ts). */
 const LIVE = new Set(["running", "waiting", "sleeping"]);
 
-/** Conversations with live, non-background work, as one comparable key. */
+/** Canonical IDs with foreground work that contributes to the list's running flag. */
 function liveConversations(graph: TaskGraph) {
-  const live = new Set<string>();
+  const live = new Map<string, ConversationId>();
 
   for (const task of Object.values(graph.tasks))
-    if (!task.background && LIVE.has(task.state.status)) live.add(String(task.conversationId));
+    if (!task.background && LIVE.has(task.state.status))
+      live.set(String(task.conversationId), task.conversationId);
 
-  return [...live].sort().join(",");
-}
-
-/** Conversations with any non-background task, whose live doc the feed watches for activity. */
-function busyConversations(graph: TaskGraph) {
-  const busy = new Map<string, ConversationId>();
-
-  for (const task of Object.values(graph.tasks))
-    if (!task.background) busy.set(String(task.conversationId), task.conversationId);
-
-  return busy;
+  return live;
 }
 
 /** At most one activity check in this window, for all sessions together. */
@@ -64,6 +59,7 @@ type Watched = {
   id: ConversationId;
   stop: () => void;
   key?: string;
+  /** Absent until a redacted read succeeds; an own undefined means a known empty line. */
   text?: string | undefined;
 };
 
@@ -71,8 +67,7 @@ type Watched = {
  * Tells open sidebars that the session list changed. Every write that can change a list row goes
  * through Agent.sessionsChanged, which bumps the version and calls announce(). This class owns the
  * socket side: it coalesces announcements (leading edge plus a guaranteed trailing edge) and sends
- * activity-only changes as a small delta, so a running dot or a new row still shows within about a
- * second without every sidebar rebuilding the whole list.
+ * complete rows or activity-only changes as a delta; unknown changes tell the sidebar to refetch.
  *
  * Sockets hibernate, so an idle tab does not keep the Durable Object awake. Running dots follow the
  * task graph, watched only while a sidebar listens. Each busy session's live doc is watched too:
@@ -80,12 +75,12 @@ type Watched = {
  * the text changed, sent in the next activity delta.
  */
 export class SessionsFeed {
-  private graph?: Promise<void>;
-  private stopGraph?: () => Promise<void>;
+  private graph?: AbortController | undefined;
+  private checking = false;
   private readonly watched = new Map<string, Watched>();
   private readonly dirty = new Set<string>();
   private activityTimer?: ReturnType<typeof setTimeout> | undefined;
-  private activityAnnounced = 0;
+  private lastCheckedAt = 0;
   private pending?: Pending | undefined;
   private trailing?: ReturnType<typeof setTimeout> | undefined;
   private lastAnnouncedAt = 0;
@@ -102,6 +97,8 @@ export class SessionsFeed {
     private readonly secrets: () => Promise<readonly string[]>,
     /** The public sidebar IDs listSessions uses, keyed by canonical conversation ID. */
     private readonly publicIds: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>,
+    /** Foreground live-set transitions, keyed by canonical conversation ID. */
+    private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
   accept() {
@@ -123,61 +120,63 @@ export class SessionsFeed {
       return;
     }
 
-    const now = Date.now();
+    // Activity checks compare against what a tab actually received, not just the last activity
+    // check. A row can publish an intermediate step (or clear) inside the throttled window.
+    for (const [i, row] of change.rows?.entries() ?? []) {
+      const key = change.ids?.[i] ?? row.id;
+      const entry = this.watched.get(key);
 
-    // A first change is immediate; later ones wait for the end of the window.
-    if (
-      !this.pending &&
-      (this.lastAnnouncedAt === 0 || now - this.lastAnnouncedAt >= ANNOUNCE_WINDOW_MS)
-    ) {
-      this.send(change);
+      if (!entry) continue;
+      entry.text = row.activity;
 
-      return;
+      // An older read, including an in-flight alias lookup, cannot overwrite this observation.
+      if (this.checking) this.activityMoved(key);
     }
 
-    const pending = (this.pending ??= {
+    const now = Date.now();
+
+    const batch = (this.pending ??= {
       version: change.version,
       previous: change.previous,
       activity: new Map(),
+      rows: new Map(),
       structural: false,
     });
 
-    pending.version = change.version;
+    batch.version = change.version;
 
-    if (change.activity?.length) {
-      for (const item of change.activity) pending.activity.set(item.id, item.activity);
-    } else {
-      // Any unknown/structural change wins over a delta: a plain version makes each client refetch.
-      pending.structural = true;
-      pending.activity.clear();
+    if (!change.rows?.length && !change.activity?.length) {
+      batch.structural = true;
+      batch.rows.clear();
+      batch.activity.clear();
+    } else if (!batch.structural) {
+      for (const row of change.rows ?? []) {
+        batch.activity.delete(row.id);
+        batch.rows.set(row.id, row);
+      }
+
+      for (const { id, activity } of change.activity ?? []) {
+        const row = batch.rows.get(id);
+
+        if (row) batch.rows.set(id, { ...row, activity });
+        else batch.activity.set(id, activity);
+      }
     }
 
-    if (pending.structural) pending.previous = Math.min(pending.previous, change.previous);
+    if (this.lastAnnouncedAt === 0 || now - this.lastAnnouncedAt >= ANNOUNCE_WINDOW_MS) {
+      clearTimeout(this.trailing);
+      this.trailing = undefined;
+      this.flush();
+
+      return;
+    }
 
     if (!this.trailing) {
       const wait = Math.max(0, this.lastAnnouncedAt + ANNOUNCE_WINDOW_MS - now);
 
       this.trailing = setTimeout(() => {
         this.trailing = undefined;
-        const next = this.pending;
-        this.pending = undefined;
-
-        if (!next) return;
-
-        this.send({
-          version: next.version,
-          previous: next.previous,
-          // A structural change makes this a version-only message even if more activity landed
-          // while the window was open: applying a delta from before the structural change would
-          // hide it until some later write.
-          ...(next.activity.size &&
-            !next.structural && {
-              activity: [...next.activity].map(([id, activity]) => ({
-                id,
-                ...(activity !== undefined && { activity }),
-              })),
-            }),
-        });
+        this.flush();
       }, wait);
     }
   }
@@ -186,11 +185,14 @@ export class SessionsFeed {
   resume() {
     if (this.graph || !this.listening()) return;
 
-    this.graph = this.watchGraph()
-      .catch((error) => console.warn("sessions_feed_graph_failed", exceptionDetails(error)))
+    const graph = (this.graph = new AbortController());
+    void this.watchGraph(graph.signal)
+      .catch((error) => {
+        if (!graph.signal.aborted)
+          console.warn("sessions_feed_graph_failed", exceptionDetails(error));
+      })
       .finally(() => {
-        this.graph = undefined;
-        this.stopGraph = undefined;
+        if (this.graph === graph) this.stopWatching();
       });
   }
 
@@ -199,7 +201,7 @@ export class SessionsFeed {
     if (this.ctx.getWebSockets(TAG).some((open) => open !== socket)) return;
 
     this.clearTrailing();
-    void this.stopGraph?.();
+    this.stopWatching();
   }
 
   isFeed(socket: WebSocket) {
@@ -213,19 +215,24 @@ export class SessionsFeed {
     this.lastAnnouncedAt = 0;
   }
 
-  private send(change: SessionsAnnouncement) {
+  private flush() {
+    const batch = this.pending;
+    this.pending = undefined;
+
+    if (!batch) return;
     this.lastAnnouncedAt = Date.now();
 
-    const message = change.activity?.length
-      ? {
-          type: "sessions" as const,
-          version: change.version,
-          previous: change.previous,
-          sessions: change.activity,
-        }
-      : { type: "sessions" as const, version: change.version };
+    const activity = [...batch.activity].map(([id, activity]) => ({ id, activity }));
 
-    const body = JSON.stringify(message);
+    const body = JSON.stringify({
+      type: "sessions",
+      version: batch.version,
+      ...(!batch.structural && { previous: batch.previous }),
+      ...(batch.rows.size > 0 && { rows: [...batch.rows.values()] }),
+      // Old clients understand only `sessions`. They must refetch, not apply a partial batch.
+      ...(activity.length > 0 &&
+        (batch.rows.size ? { activities: activity } : { sessions: activity })),
+    });
 
     for (const socket of this.ctx.getWebSockets(TAG)) {
       try {
@@ -236,46 +243,39 @@ export class SessionsFeed {
     }
   }
 
-  private listening() {
+  listening() {
     return this.ctx.getWebSockets(TAG).length > 0;
   }
 
-  private async watchGraph() {
-    const watch = await this.harness().watchTaskGraph(BACKGROUND_CONTEXT);
-    this.stopGraph = async () => {
-      await watch.stop();
-    };
+  private stopWatching() {
+    this.graph?.abort();
+    this.graph = undefined;
 
+    for (const key of this.watched.keys()) this.unwatch(key);
+    clearTimeout(this.activityTimer);
+    this.activityTimer = undefined;
+  }
+
+  private async watchGraph(signal: AbortSignal) {
+    const watch = await this.harness().watchTaskGraph(withAbortSignal(signal, BACKGROUND_CONTEXT));
+
+    if (signal.aborted) return;
     let live = liveConversations(watch.value);
-    this.watchBusy(busyConversations(watch.value));
+    this.watchBusy(live);
 
     watch.start(async (call) => {
-      if (call.kind !== "value") return;
-
-      if (!this.listening()) {
-        void watch.stop();
-
-        return;
-      }
-
+      if (call.kind !== "value" || signal.aborted) return;
       const next = liveConversations(call.value);
-      this.watchBusy(busyConversations(call.value));
+      const ids = [...live.keys()].filter((key) => !next.has(key));
 
-      if (next === live) return;
+      for (const key of next.keys()) if (!live.has(key)) ids.push(key);
       live = next;
-      this.changed();
+      this.watchBusy(next);
+
+      if (ids.length) this.runningChanged(ids);
     });
 
-    try {
-      await watch.closed;
-    } finally {
-      for (const key of this.watched.keys()) this.unwatch(key);
-      clearTimeout(this.activityTimer);
-      clearTimeout(this.trailing);
-      this.activityTimer = undefined;
-      this.trailing = undefined;
-      this.pending = undefined;
-    }
+    await watch.closed;
   }
 
   /** Watch the live docs of sessions that became busy, and stop those that settled. */
@@ -286,31 +286,20 @@ export class SessionsFeed {
   }
 
   private async watchLive(key: string, id: ConversationId) {
-    let stopped = false;
-
-    const entry: Watched = {
-      id,
-      stop: () => {
-        stopped = true;
-      },
-    };
-
+    const entry: Watched = { id, stop: () => {} };
     this.watched.set(key, entry);
-
-    // What the list already shows when it starts, learned without an announcement.
-    void sessionActivity(this.harness(), id, [])
-      .then((text) => {
-        entry.text = text;
-      })
-      .catch(() => {});
 
     const watch = await this.harness()
       .watchDoc(LiveDoc, id, BACKGROUND_CONTEXT)
       .catch(() => undefined);
 
-    if (!watch) return;
+    if (!watch) {
+      if (this.watched.get(key) === entry) this.unwatch(key);
 
-    if (stopped || this.watched.get(key) !== entry) {
+      return;
+    }
+
+    if (this.watched.get(key) !== entry) {
       void watch.stop();
 
       return;
@@ -319,12 +308,24 @@ export class SessionsFeed {
     entry.stop = () => void watch.stop();
     entry.key = liveStepKey(watch.value);
 
+    // Learn the baseline without a broadcast. A slow initial read must not overwrite a
+    // later step, including when a conversation settles and starts another watch.
+    let moved = false;
+    const current = () => !moved && this.watched.get(key) === entry;
+    void this.secrets()
+      .then((secrets) => (current() ? sessionActivity(this.harness(), id, secrets) : undefined))
+      .then((text) => {
+        if (current() && !("text" in entry)) entry.text = text;
+      })
+      .catch(() => {});
+
     watch.start(async (call) => {
       if (call.kind !== "value" || this.watched.get(key) !== entry) return;
 
       const next = liveStepKey(call.value);
 
       if (next === entry.key) return;
+      moved = true;
       entry.key = next;
       this.activityMoved(key);
     });
@@ -339,18 +340,27 @@ export class SessionsFeed {
   /** A session's step may have moved: check it with the others in the next feed-wide window. */
   private activityMoved(key: string) {
     this.dirty.add(key);
+    this.scheduleActivity();
+  }
 
-    if (this.activityTimer) return;
+  private scheduleActivity() {
+    if (this.checking || this.activityTimer || !this.dirty.size) return;
 
-    const wait = Math.max(0, this.activityAnnounced + ACTIVITY_THROTTLE_MS - Date.now());
+    const wait = Math.max(0, this.lastCheckedAt + ACTIVITY_THROTTLE_MS - Date.now());
 
     this.activityTimer = setTimeout(() => {
       this.activityTimer = undefined;
-      void this.checkActivity();
+      this.checking = true;
+      void this.checkActivity().finally(() => {
+        this.checking = false;
+        this.scheduleActivity();
+      });
     }, wait);
   }
 
   private async checkActivity() {
+    this.lastCheckedAt = Date.now();
+
     const moved = [...this.dirty].flatMap((key) => {
       const entry = this.watched.get(key);
 
@@ -364,34 +374,46 @@ export class SessionsFeed {
     // version-only change rather than an unredacted line.
     const secrets = await this.secrets().catch(() => undefined);
 
+    const current = (entry: Watched) => {
+      const key = String(entry.id);
+
+      return this.watched.get(key) === entry && !this.dirty.has(key);
+    };
+
     if (!secrets) {
-      this.changed();
+      if (moved.some(current)) this.changed();
 
       return;
     }
 
-    const changes = await Promise.all(
+    const reads = await Promise.all(
       moved.map(async (entry) => {
-        // Never fall back to entry.text on a read error: its initial value was compared before
-        // the secrets were available and may not be redacted.
-        const text = await sessionActivity(this.harness(), entry.id, secrets).catch(
-          () => undefined,
-        );
+        if (!current(entry)) return undefined;
 
-        if (text === undefined || text === entry.text) return undefined;
-        entry.text = text;
+        try {
+          const text = await sessionActivity(this.harness(), entry.id, secrets);
 
-        return { id: String(entry.id), activity: text };
+          // A successful read of undefined clears the cached line. A failed read never does.
+          if (!("text" in entry) || entry.text !== text) return { entry, text };
+        } catch {
+          // Leave the previous line alone until another step moves.
+        }
+
+        return undefined;
       }),
     );
 
-    const activity = changes.filter((change) => change !== undefined);
+    const changes = reads.flatMap((read) => (read && current(read.entry) ? [read] : []));
 
-    if (!activity.length) return;
+    if (!changes.length) return;
 
-    const publicIds = await this.publicIds(activity.map((change) => change.id)).catch(
+    const publicIds = await this.publicIds(changes.map(({ entry }) => String(entry.id))).catch(
       () => undefined,
     );
+
+    const active = changes.filter(({ entry }) => current(entry));
+
+    if (!active.length) return;
 
     if (!publicIds) {
       this.changed();
@@ -399,15 +421,16 @@ export class SessionsFeed {
       return;
     }
 
-    const publicActivity = activity.map((change) => ({
-      ...change,
-      id: publicIds.get(change.id) ?? change.id,
-    }));
+    const activity = active.map(({ entry, text }) => {
+      entry.text = text;
+      const key = String(entry.id);
 
-    this.activityAnnounced = Date.now();
+      return { id: publicIds.get(key) ?? key, activity: text };
+    });
+
     this.changed(
-      publicActivity.map((change) => change.id),
-      publicActivity,
+      activity.map(({ id }) => id),
+      activity,
     );
   }
 }
