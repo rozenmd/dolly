@@ -1367,7 +1367,8 @@ li.dragging .queue-handle {
   height: 16px;
 }
 /* A steer waiting for the running turn's next step: the owner's bubble, not yet delivered. */
-.prompt.pending .prompt-bubble {
+.prompt.pending .prompt-bubble,
+.prompt.pending .prompt-images {
   opacity: 0.6;
 }
 /* Interrupt and send now: stop the running turn rather than wait for its next step. */
@@ -3084,10 +3085,6 @@ code.summary-label {
   line-height: 18px;
   cursor: pointer;
 }
-.prompt-images {
-  font-size: 0.85em;
-  opacity: 0.7;
-}
 .document-chip {
   display: flex;
   align-items: center;
@@ -4370,9 +4367,8 @@ label.connection-row {
   }
 }
 
-/* Attached images in composer trays and sent messages */
-.attachment-image,
-.prompt-image {
+/* Attached images in composer trays */
+.attachment-image {
   display: block;
   padding: 0;
   overflow: hidden;
@@ -4387,20 +4383,54 @@ label.connection-row {
   height: 52px;
   object-fit: cover;
 }
+/* The owner's images above the message bubble: no container, the image carries the border. */
 .prompt-images {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
-  margin: 4px 0 0;
+  max-width: 100%;
+  margin: 0;
   padding: 0;
   list-style: none;
-  opacity: 1;
+}
+.prompt-images li {
+  min-width: 0;
+  max-width: 100%;
+}
+.prompt-image {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  line-height: 0;
 }
 .prompt-image img {
   display: block;
-  max-width: min(280px, 100%);
-  max-height: 220px;
   width: auto;
   height: auto;
-  object-fit: contain;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.prompt-images.single {
+  max-width: min(100%, 480px);
+}
+.prompt-images.single .prompt-image img {
+  max-height: 320px;
+}
+.prompt-images.multiple li {
+  max-width: calc(50% - 4px);
+}
+.prompt-images.multiple .prompt-image img {
+  max-height: 160px;
+}
+@media (max-width: 760px) {
+  .prompt-images.single .prompt-image img {
+    max-height: 240px;
+  }
+  .prompt-images.multiple .prompt-image img {
+    max-height: 120px;
+  }
 }
