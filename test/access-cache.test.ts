@@ -203,6 +203,95 @@ it("does not roll back a newer key set when an older cold fetch completes last",
   expect(calls.fetches).toBe(2);
 });
 
+it.each(["healthy", "stalled", "failed"] as const)(
+  "allows concurrent rotated-key requests when the first refresh is %s",
+  async (state) => {
+    const started = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<Response>();
+    const fresh = () => Response.json({ keys: [rotated.public] });
+
+    const calls = certificates((call) => {
+      if (call === 1) return Response.json({ keys: [first.public] });
+
+      if (call === 2) {
+        started.resolve();
+
+        return stalled.promise;
+      }
+
+      return fresh();
+    });
+
+    expect(await verify(await token())).toBe("allowed");
+    const assertion = await token({}, rotated.private);
+    const earlier = verify(assertion);
+    await started.promise;
+    const followers = Array.from({ length: 6 }, () => verify(assertion));
+
+    if (state === "healthy") stalled.resolve(fresh());
+
+    if (state === "failed") stalled.resolve(new Response(null, { status: 503 }));
+
+    try {
+      expect(await Promise.all(followers)).toEqual(Array(6).fill("allowed"));
+    } finally {
+      stalled.resolve(fresh());
+    }
+
+    expect(await earlier).toBe(state === "failed" ? "unavailable" : "allowed");
+    expect(calls.fetches).toBe(state === "healthy" ? 2 : 3);
+  },
+);
+
+it("bounds rotation recovery attempts during a sustained key service outage", async () => {
+  const calls = certificates((call) =>
+    call === 1 ? Response.json({ keys: [first.public] }) : new Response(null, { status: 503 }),
+  );
+
+  expect(await verify(await token())).toBe("allowed");
+  const assertion = await token({}, rotated.private);
+
+  for (let i = 0; i < 8; i++) expect(await verify(assertion)).toBe("unavailable");
+  expect(calls.fetches).toBe(3); // warm-up, refresh, recovery
+});
+
+it("allows overlapping non-cacheable cert responses without making them reusable", async () => {
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<Response>();
+
+  const fresh = () =>
+    Response.json({ keys: [first.public] }, { headers: { "Cache-Control": "max-age=0" } });
+
+  const calls = certificates((call) => {
+    if (call !== 1) return fresh();
+    started.resolve();
+
+    return stalled.promise;
+  });
+
+  const assertion = await token();
+  const earlier = verify(assertion);
+  await started.promise;
+
+  try {
+    expect(await verify(assertion)).toBe("allowed");
+  } finally {
+    stalled.resolve(fresh());
+  }
+
+  expect(await earlier).toBe("allowed");
+  const completed = calls.fetches;
+  expect(completed).toBeLessThanOrEqual(3);
+  expect(await verify(assertion)).toBe("allowed");
+  expect(calls.fetches).toBe(completed + 1);
+});
+
+it("denies an already-expired assertion without consulting an unavailable cert service", async () => {
+  const calls = certificates(() => new Response(null, { status: 503 }));
+  expect(await verify(await token({ exp: Math.floor(Date.now() / 1_000) }))).toBe("denied");
+  expect(calls.fetches).toBe(0);
+});
+
 it("does not refetch repeated unknown kids within the floor", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));

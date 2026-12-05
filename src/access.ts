@@ -77,18 +77,25 @@ const ACCESS_KEY_TTL_MS = 10 * 60_000;
 
 /**
  * An unknown `kid` may mean the team rotated keys, so one immediate refetch is worth it — but at
- * most once per window, so assertions with made-up `kid`s cannot turn into one fetch per request.
+ * most one recovery attempt per window if the original fails or stalls.
  */
 const ACCESS_KEY_REFETCH_FLOOR_MS = 30_000;
+const ACCESS_KEY_RECOVERY_DELAY_MS = 500;
 
 type AccessSigningKey = JsonWebKey & { kid?: string };
+
+type Rotation = {
+  at: number;
+  state: "pending" | "failed" | "checked";
+  recovery: boolean;
+};
 
 type AccessKeySet = {
   keys: AccessSigningKey[];
   /** The key set is only used to verify while `Date.now() < expiresAt`. */
   expiresAt: number;
   /** When an unknown `kid` last forced a refetch, successful or not. */
-  rotation?: { at: number; checked: boolean } | undefined;
+  rotation?: Rotation | undefined;
   generation: number;
 };
 
@@ -121,21 +128,60 @@ function keySetLifetimeMs(response: Response) {
 }
 
 async function accessSigningKeys(certsUrl: string, kid: string, signal: AbortSignal) {
-  const cached = accessKeySets.get(certsUrl);
-  const now = Date.now();
-  let rotation = cached?.rotation;
+  let backoff = 25;
 
-  if (cached && cached.expiresAt > now) {
+  while (true) {
+    const cached = accessKeySets.get(certsUrl);
+    const now = Date.now();
+
+    if (!cached || cached.expiresAt <= now) return loadKeys(certsUrl, signal);
+
     if (cached.keys.some((key) => key.kid === kid)) return cached.keys;
 
-    if (rotation && now - rotation.at < ACCESS_KEY_REFETCH_FLOOR_MS) {
-      if (rotation.checked) return cached.keys;
-      throw new Error("Access signing-key refresh unavailable");
+    const rotation = cached.rotation;
+    const withinFloor = rotation !== undefined && now - rotation.at < ACCESS_KEY_REFETCH_FLOOR_MS;
+
+    if (withinFloor) {
+      if (rotation.state === "checked") return cached.keys;
+
+      if (rotation.state === "failed" && rotation.recovery)
+        throw new Error("Access signing-key refresh unavailable");
+
+      // Observe only settled cache data, using a timer and deadline owned by this request.
+      // Allow one independent recovery fetch if the leader failed or disappeared mid-I/O.
+      if (
+        rotation.state === "pending" &&
+        (rotation.recovery || now - rotation.at < ACCESS_KEY_RECOVERY_DELAY_MS)
+      ) {
+        await scheduler.wait(backoff, { signal });
+        backoff = Math.min(250, 2 * backoff);
+        continue;
+      }
     }
 
-    rotation = cached.rotation = { at: now, checked: false };
-  }
+    const attempt: Rotation = {
+      at: withinFloor ? rotation.at : now,
+      state: "pending",
+      recovery: withinFloor,
+    };
 
+    cached.rotation = attempt;
+
+    try {
+      return await loadKeys(certsUrl, signal, attempt);
+    } catch (cause) {
+      attempt.state = "failed";
+      throw cause;
+    }
+  }
+}
+
+async function loadKeys(
+  certsUrl: string,
+  signal: AbortSignal,
+  rotation?: Rotation,
+  retried = false,
+): Promise<AccessSigningKey[]> {
   const started = ++generation;
   const response = await fetch(certsUrl, { signal, redirect: "manual" });
 
@@ -152,10 +198,14 @@ async function accessSigningKeys(certsUrl: string, kid: string, signal: AbortSig
       keys,
       expiresAt: Date.now() + keySetLifetimeMs(response),
       generation: started,
-      rotation: rotation && { at: rotation.at, checked: true },
+      rotation: rotation && { ...rotation, state: "checked" },
     });
   } else {
     if (latest.expiresAt > Date.now()) return latest.keys;
+
+    // Neither an old generation nor an expired newer entry establishes current trust.
+    // Fetch again on our own signal, once, without extending either entry's lifetime.
+    if (!retried) return loadKeys(certsUrl, signal, latest.rotation, true);
     throw new Error("Superseding Access signing keys have expired");
   }
 
@@ -172,7 +222,8 @@ function assertionKeyId(assertion: string) {
     const { header: raw, payload } = decode(assertion);
     const header = Schema.decodeUnknownSync(AccessTokenHeader)(raw);
 
-    if (!Schema.is(AccessClaims)(payload)) return undefined;
+    if (!Schema.is(AccessClaims)(payload) || payload.exp <= Math.floor(Date.now() / 1_000))
+      return undefined;
 
     return header.alg === "RS256" &&
       (header.typ === undefined || header.typ === "JWT") &&
