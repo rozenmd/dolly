@@ -1045,6 +1045,7 @@ test("enrolls an App repository and anchors a new workspace to its default branc
     }
 
     if (url.pathname === "/api/sessions") {
+      if (route.request().method() === "GET") return route.fulfill({ json: [] });
       created = route.request().postDataJSON();
 
       return route.fulfill({ json: { id: "new-session", model: "gpt-6-sol" } });
@@ -1081,6 +1082,8 @@ test("enrolls an App repository and anchors a new workspace to its default branc
 async function signedInWorkspace(page: Page) {
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
@@ -1141,6 +1144,8 @@ test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ p
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth")
       return route.fulfill({ json: { github: app, ownerClaimed: false, user: null } });
@@ -1253,6 +1258,8 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
 
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
+
     if (path === "/api/auth")
       return route.fulfill({ json: signedOut ? { ...signedIn, user: null } : signedIn });
 
@@ -1357,6 +1364,7 @@ test("authenticated create, send, stop, reload, and error recovery", async ({ pa
   const requestIds: string[] = [];
   let failMessage = true;
   let stopped = false;
+  let created = false;
   await page.route("**/api/**", async (route) => {
     expect(route.request().headers().authorization).toBeUndefined();
     const path = new URL(route.request().url()).pathname;
@@ -1365,8 +1373,20 @@ test("authenticated create, send, stop, reload, and error recovery", async ({ pa
 
     if (path === "/api/auth/chatgpt") return route.fulfill({ json: { state: "connected" } });
 
-    if (path === "/api/sessions")
-      return route.fulfill({ status: 201, json: { id: "test-session", model: "gpt-6-sol" } });
+    if (path === "/api/sessions") {
+      const task = {
+        id: "test-session",
+        model: "gpt-6-sol",
+        title: "Fix flaky tests",
+        repository: "",
+        updatedAt: 1,
+      };
+
+      if (route.request().method() === "GET") return route.fulfill({ json: created ? [task] : [] });
+      created = true;
+
+      return route.fulfill({ status: 201, json: task });
+    }
 
     if (path.endsWith("/messages")) {
       const body = route.request().postDataJSON();
@@ -1436,6 +1456,8 @@ test("Sign in with ChatGPT links to approval, finishes with the pasted redirect,
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
@@ -1544,6 +1566,8 @@ test("cancelling ChatGPT sign-in ignores a connection that was already in flight
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 

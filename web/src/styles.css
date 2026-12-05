@@ -646,6 +646,12 @@ select.input {
   color: var(--faint);
   font-size: 13px;
 }
+.sidebar-skeleton {
+  height: 10px;
+  margin: 11px 8px;
+  border-radius: 5px;
+  background: var(--line);
+}
 .sidebar-backdrop {
   display: none;
 }

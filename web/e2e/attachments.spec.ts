@@ -47,7 +47,10 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
     if (path === "/api/integrations/github/repositories")
       return route.fulfill({ json: { repositories: [] } });
 
-    if (path === "/api/sessions")
+    if (path === "/api/sessions" && route.request().method() === "GET")
+      return route.fulfill({ json: [] });
+
+    if (path === "/api/sessions" && route.request().method() === "POST")
       return route.fulfill({ status: 201, json: { id: "screenshots", model: "gpt-6-luna" } });
 
     if (path === "/api/sessions/screenshots/messages") {

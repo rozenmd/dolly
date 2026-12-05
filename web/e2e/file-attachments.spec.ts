@@ -71,7 +71,10 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
     if (path === "/api/integrations/github/repositories")
       return route.fulfill({ json: { repositories: [] } });
 
-    if (path === "/api/sessions")
+    if (path === "/api/sessions" && route.request().method() === "GET")
+      return route.fulfill({ json: [] });
+
+    if (path === "/api/sessions" && route.request().method() === "POST")
       return route.fulfill({ status: 201, json: { id: "files", model: "gpt-6-luna" } });
 
     if (path === "/api/sessions/files/messages") {
