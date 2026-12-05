@@ -302,11 +302,15 @@ export class SessionListStore {
       version,
       now,
     );
-    // Its row is now what a list would serve, so it is no longer dirty.
-    this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", built.conversationId);
+  }
 
-    if (built.row.id !== built.conversationId)
-      this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", built.row.id);
+  /**
+   * The row is now what a list would serve, so the IDs that marked it are no longer dirty. Called
+   * with the IDs the caller drained: a writer that marks the session while its build is in flight
+   * keeps its mark, and the next list rebuilds it again.
+   */
+  private clearDirty(ids: readonly string[]) {
+    for (const id of ids) if (id) this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", id);
   }
 
   /** Store a batch of rows in one transaction. */
@@ -488,11 +492,12 @@ export class SessionListStore {
 
       if (built) {
         this.put(built, version);
+        this.clearDirty([id, conversationId]);
         rebuilt += 1;
       } else {
         // Nothing to show for it: the conversation is gone, so its row goes too.
         this.remove(conversationId);
-        this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", id);
+        this.clearDirty([id]);
       }
     }
 
@@ -527,7 +532,11 @@ export class SessionListStore {
 
         const row = await this.deps.build(id);
 
-        if (row) this.put(row, version);
+        if (row) {
+          this.put(row, version);
+          this.clearDirty([String(id), row.row.id]);
+        }
+
         built += 1;
 
         if (built >= budget) {
@@ -660,6 +669,7 @@ export class SessionListStore {
     version: number,
   ) {
     this.putAll(builts, version);
+    this.clearDirty(builts.flatMap((row) => [row.conversationId, row.row.id]));
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
     this.setMeta(REDACTION_KEY, redaction);
 
@@ -669,8 +679,9 @@ export class SessionListStore {
 
 /**
  * Assemble a served scope from its stored rows: the scope-dependent workspace fields the row was
- * stored without (`withWorkspaces`), and nothing else. A row whose stored workspace already is its
- * workspace, and which needs no sidebar parent, is served as its stored JSON, unparsed.
+ * stored without (`withWorkspaces`), and nothing else. Serving reads no session: the scope is one
+ * SQLite read and one JSON.parse per row (a row already in its scope's workspace, needing no
+ * sidebar parent, keeps its own object rather than being copied).
  */
 export function assembleServed(served: ServedList, chief?: string): SavedSession[] {
   const resolved = resolveWorkspaces(

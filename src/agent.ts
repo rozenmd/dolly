@@ -5554,6 +5554,10 @@ export class Agent extends DurableObject<Env> {
     // A cached pull readiness that expired may no longer show `pr_ready` (attention.ts).
     this.sessionList.markExpired(Date.now());
 
+    // One row for a deep link: its build below is the rebuild a dirty row would get, and the
+    // other dirty sessions keep their marks for the next full list.
+    if (only !== undefined) return this.storedRow(only, globals);
+
     // Never serve a dirty row: a writer marked its session, so build it before the read.
     if (this.sessionList.dirtyCount() > 0) {
       await this.beginPass(globals);
@@ -5561,8 +5565,6 @@ export class Agent extends DurableObject<Env> {
 
       if (this.passMutated()) this.listMutated = true;
     }
-
-    if (only !== undefined) return this.storedRow(only, globals);
 
     const served = this.sessionList.serve(scope);
 
