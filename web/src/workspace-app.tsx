@@ -55,6 +55,7 @@ import { watchSession, watchSessions } from "./lib/session-stream";
 import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
+import { pendingSends, type Sending } from "./lib/pending-sends";
 import { sessionList } from "./lib/session-list";
 import { lastPrompted } from "./lib/sidebar-order";
 import { automated, rootSession, sessionThreads, sidebarSessions } from "./lib/session-threads";
@@ -138,6 +139,11 @@ export function WorkspaceApp() {
   const [sessionError, setSessionError] = useState("");
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
+  // Prompts sent and not yet in the conversation's own view, oldest first: the composer clears at
+  // once, and each leaves when its entry (or the running turn's queue) shows it.
+  const [sendingPrompts, setSendingPrompts] = useState<readonly Sending[]>([]);
+  // Sends leave one at a time, so two prompts the owner submits in a row keep their order.
+  const sendOrder = useRef<Promise<unknown>>(Promise.resolve());
   const [loading, setLoading] = useState(false);
   // The `before` an older-history request is in flight for, so one scroll asks once.
   const [olderThrough, setOlderThrough] = useState<number>();
@@ -170,6 +176,12 @@ export function WorkspaceApp() {
   // Steers show in the conversation as they wait; the composer's queue holds the next turn's messages.
   const steering = queue.filter((item) => item.steering);
   const queued = queue.filter((item) => !item.steering);
+  // Prompts the composer has cleared for: shown at the end of the conversation until their own
+  // entries arrive, which is what removes them (pending-sends.ts).
+  const sending = pendingSends(sendingPrompts, selected, turns, queue);
+  // What the conversation shows now, for work that resumes after a request (a failed send).
+  const latestTranscript = useRef({ turns, queue });
+  latestTranscript.current = { turns, queue };
 
   const rows = connected
     ? sessions.map((item) => ({
@@ -539,6 +551,21 @@ export function WorkspaceApp() {
     if (!routed) return;
     setSelected(routed);
   }, [routed]);
+
+  // A send the conversation now shows is settled: it leaves the pending list for good.
+  useEffect(() => {
+    const shown = new Set(sending.map((item) => item.requestId));
+
+    const settled = sendingPrompts.some(
+      (item) => item.session === selected && !shown.has(item.requestId),
+    );
+
+    if (!settled) return;
+
+    setSendingPrompts((current) =>
+      current.filter((item) => item.session !== selected || shown.has(item.requestId)),
+    );
+  }, [sendingPrompts, sending, selected]);
 
   // Keeps the address on the open session's canonical URL: a bare /session/<id> link, the root
   // after a session is chosen for you, or a workspace that is not the session's root.
@@ -941,25 +968,50 @@ export function WorkspaceApp() {
 
   /** Sends now: while a run works, the message joins it at its next step (it never queues). */
   async function send(content: string, requestId: string, attachments: readonly Attachment[]) {
-    setPending(true);
+    const target = selected;
+
+    const message: Sending = {
+      requestId,
+      session: target,
+      content,
+      attachments,
+      // The newest entry now: the conversation's own copy of this message comes after it.
+      after: snapshot?.entries.at(-1)?.id ?? 0,
+    };
+
+    // On screen at once, before the server answers: the composer is already clear.
+    setSendingPrompts((current) => [...current, message]);
     setError("");
 
-    try {
-      const sent = await request(`/sessions/${encodeURIComponent(selected)}/messages`, {
+    const post = () =>
+      request(`/sessions/${encodeURIComponent(target)}/messages`, {
         content,
         requestId,
         ...attachmentsBody(attachments),
       });
 
+    // One at a time: a second send waits for the first, so the conversation keeps their order.
+    const sent = sendOrder.current.then(post, post);
+
+    sendOrder.current = sent.catch(() => undefined);
+
+    try {
+      const response = await sent;
+
+      // Acknowledged: it is no longer being sent, only not yet in the transcript.
+      setSendingPrompts((current) =>
+        current.map((item) => (item.requestId === requestId ? { ...item, acked: true } : item)),
+      );
+
       // The owner's prompt is the one thing that moves a session up the sidebar, at the time the
       // server recorded; a retry the server already had reports the original time.
       const promptedAt = Schema.decodeUnknownOption(
         Schema.fromJsonString(Schema.Struct({ promptedAt: Schema.optional(Schema.Number) })),
-      )(sent).pipe(Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)));
+      )(response).pipe(Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)));
 
       updateSessions((current) =>
         current.map((item) =>
-          item.id === selected
+          item.id === target
             ? {
                 ...item,
                 updatedAt: Date.now(),
@@ -975,6 +1027,14 @@ export function WorkspaceApp() {
 
       return true;
     } catch (cause) {
+      // A lost response is not a lost message: when the conversation already has it, it landed.
+      if (!stillSending(message)) {
+        setSendingPrompts((current) => current.filter((item) => item.requestId !== requestId));
+
+        return true;
+      }
+
+      setSendingPrompts((current) => current.filter((item) => item.requestId !== requestId));
       setError(
         cause instanceof Error
           ? cause.message
@@ -982,9 +1042,23 @@ export function WorkspaceApp() {
       );
 
       return false;
-    } finally {
-      setPending(false);
     }
+  }
+
+  /**
+   * Whether the conversation has yet to show a sent prompt: the server's view is the judge, and
+   * only a match it can be sure of counts, so a failure never drops the owner's draft.
+   */
+  function stillSending(message: Sending) {
+    return (
+      pendingSends(
+        [message],
+        message.session,
+        latestTranscript.current.turns,
+        latestTranscript.current.queue,
+        { exact: true },
+      ).length > 0
+    );
   }
 
   async function steerQueued(submissionId: number) {
@@ -1312,6 +1386,7 @@ export function WorkspaceApp() {
                   <Conversation
                     turns={turns}
                     steering={steering}
+                    sending={sending}
                     onInterrupt={(id) => void interruptSteer(id)}
                     interrupting={pending}
                     sessionId={session.id}

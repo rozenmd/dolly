@@ -57,9 +57,16 @@ import { MessageQueue } from "./queue";
 import { useDropTarget } from "../lib/drop-target";
 import { closeImagePreview, openImagePreview, useImagePreview } from "../lib/image-preview";
 
-import { attachmentsFull, type Attachment } from "../lib/images";
+import {
+  attachmentsFull,
+  type Attachment,
+  type DocumentAttachment,
+  type FileAttachment,
+  type ImageAttachment,
+} from "../lib/images";
 import { spawnedThreadId } from "../lib/session-threads";
 import { ThreadCards, type ThreadSession } from "./threads";
+import type { Sending } from "../lib/pending-sends";
 
 /** How long the first Escape of a run stays armed waiting for the second. */
 const ESC_STOP_WINDOW_MS = 1500;
@@ -115,6 +122,7 @@ export function Conversation({
   loading,
   older,
   steering = [],
+  sending = [],
   onInterrupt,
   interrupting = false,
   thread,
@@ -126,6 +134,8 @@ export function Conversation({
   older?: OlderHistory;
   /** Messages sent into the running turn that its next step boundary hasn't delivered yet. */
   steering?: readonly QueuedMessage[];
+  /** Prompts just sent, shown until the conversation has them: quiet, and never a second copy. */
+  sending?: readonly Sending[];
   /** Stop the running turn and send this steer now, rather than after the current step. */
   onInterrupt?: (id: number) => void;
   /** An interrupt or another queue change is in flight. */
@@ -307,7 +317,7 @@ export function Conversation({
               Loading conversation…
             </p>
           )}
-          {!loading && turns.length === 0 && (
+          {!loading && turns.length === 0 && sending.length === 0 && (
             <p className="conversation-status">Send a message to start.</p>
           )}
           <TurnList
@@ -342,6 +352,9 @@ export function Conversation({
               </article>
             </section>
           ))}
+          {sending.map((item) => (
+            <SendingPrompt key={`sending-${item.requestId}`} sending={item} />
+          ))}
         </div>
       </div>
       <TurnRail
@@ -355,6 +368,64 @@ export function Conversation({
         now={now}
       />
     </div>
+  );
+}
+
+/**
+ * A prompt just sent, before the conversation has its entry: the owner's own bubble at the end of
+ * the transcript, quieter than a delivered one, so a send reads as done at once. The server's own
+ * entry replaces it (pending-sends.ts), so it never shows twice.
+ */
+function SendingPrompt({ sending }: { sending: Sending }) {
+  const images = sending.attachments.filter(
+    (item): item is ImageAttachment => item.kind === "image",
+  );
+
+  const documents = sending.attachments.filter(
+    (item): item is DocumentAttachment => item.kind === "document",
+  );
+
+  const files = sending.attachments.filter((item): item is FileAttachment => item.kind === "file");
+
+  return (
+    <section className="turn" data-sending={sending.requestId}>
+      <article className="prompt pending" aria-label="sending message">
+        <div className="prompt-meta">
+          {!sending.acked && <span role="status">Sending…</span>}
+          <span>You</span>
+        </div>
+        <div className="prompt-bubble">
+          {sending.content.trim() && <Prose text={sending.content} />}
+          {images.length > 0 && (
+            <ul className="prompt-images" aria-label="Attached images">
+              {images.map((image) => (
+                <li key={image.id}>
+                  <img src={image.preview} alt={image.name} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {documents.length > 0 && (
+            <ul className="prompt-documents" aria-label="Attached PDFs">
+              {documents.map((document) => (
+                <li key={document.id}>
+                  <DocumentChip name={document.name} pages={document.pages} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {files.length > 0 && (
+            <ul className="prompt-documents" aria-label="Attached files">
+              {files.map((file) => (
+                <li key={file.id}>
+                  <FileChip name={file.name} size={file.size} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </article>
+    </section>
   );
 }
 
@@ -1138,7 +1209,10 @@ export function Composer({
   onReorderQueue,
   activity,
 }: {
-  /** Sends now; while a run works, the message joins it at its next step (it never queues). */
+  /**
+   * Sends now; while a run works, the message joins it at its next step (it never queues).
+   * Resolves false when the message never reached the session, so the composer puts it back.
+   */
   onSend: (
     content: string,
     requestId: string,
@@ -1267,14 +1341,37 @@ export function Composer({
     // the server already took is never taken twice.
     setRetry({ content, requestId, session: draftKey, attachments });
 
+    // The composer clears now, not when the server answers: the message shows in the conversation
+    // as it goes, and the owner can type the next one. `send` puts it back if it never lands.
+    setDrafts((values) => ({ ...values, [draftKey]: "" }));
+    setImages((values) => ({ ...values, [draftKey]: [] }));
+    setAttachError("");
+    // The conversation scrolls to the just-sent message; its image preview would be in the way.
+    closeImagePreview();
+
     if (await onSend(content, requestId, attachments)) {
-      setDrafts((values) => ({ ...values, [draftKey]: "" }));
-      setImages((values) => ({ ...values, [draftKey]: [] }));
-      setAttachError("");
       setRetry(null);
-      // The conversation scrolls to the just-sent message; its image preview would be in the way.
-      closeImagePreview();
+
+      return;
     }
+
+    // Nothing the owner typed since is ever replaced: their words stay, and the failed message
+    // goes back below them, with its attachments. A resubmission reuses its request ID.
+    setDrafts((values) => {
+      const typed = values[draftKey] ?? "";
+
+      return {
+        ...values,
+        [draftKey]: typed.trim() ? `${typed}\n\n${content}` : content,
+      };
+    });
+    setImages((values) => {
+      const kept = values[draftKey] ?? [];
+      const added = attachments.filter((item) => !kept.some((current) => current.id === item.id));
+
+      return { ...values, [draftKey]: [...added, ...kept] };
+    });
+    field.current?.focus();
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
