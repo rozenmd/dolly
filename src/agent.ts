@@ -409,7 +409,7 @@ const SESSIONS_TRUST_MS = 60_000;
 
 /** Background table maintenance is rate-limited and split into one bounded task per invocation. */
 const FILL_INTERVAL_MS = 2_000;
-const DRAIN_INTERVAL_MS = 5_000;
+const DRAIN_INTERVAL_MS = 2_000;
 const SWEEP_INTERVAL_MS = 30_000;
 const PRESENCE_INTERVAL_MS = 30_000;
 

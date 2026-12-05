@@ -80,10 +80,10 @@ client: the rows, their fields, order, counts and versions are what a live build
   skips the build schedules none. The sweep compares a few least-recently-checked rows with a live build,
   heals any difference and logs `session_list_drift` with field names only.
 - When the table is incomplete or more than 50 rows are dirty, that request also arms the object's
-  existing harness/automation alarm. The alarm runs one bounded task every 2 s (fill) or 5 s
-  (drain) until the table is ready and the dirty set is small, then clears the wake. Fill rebuilds
-  dirty rows it already has as well as missing rows, so a quiet object becomes servable without
-  waiting for another list request.
+  existing harness/automation alarm. The alarm runs one bounded task every 2 s: up to 50 fill
+  rows or 50 dirty rows, until the table is ready and the dirty set is small, then clears the wake.
+  Fill rebuilds dirty rows it already has as well as missing rows, so a quiet object becomes
+  servable without waiting for another list request.
 - A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
   secret or row-shape change, or a writer that does not know its sessions) is served by the live
   build that request always did, and the dirty rows are rebuilt in background slices, so no request

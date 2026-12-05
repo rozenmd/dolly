@@ -42,7 +42,7 @@ export const PRESENCE_SLICE = 200;
 export const MAINTENANCE_FILL_ROWS = 50;
 export const MAINTENANCE_SWEEP_ROWS = 5;
 export const MAINTENANCE_PRESENCE_IDS = 25;
-export const MAINTENANCE_DRAIN_ROWS = 10;
+export const MAINTENANCE_DRAIN_ROWS = 50;
 export const MAINTENANCE_BUDGET_MS = 100;
 
 /** SQLite rows or dirty IDs one synchronous write batch holds. */
