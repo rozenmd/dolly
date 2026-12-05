@@ -98,23 +98,26 @@ const tabbed = (sessions: readonly Member[], session: Member) =>
  * The sessions a workspace shows as tabs: the one the chief of staff spawned, if it started the
  * workspace, then its own oldest first, then the spawned ones kept, and automatic reviews last, so work started in a review's workspace names and opens its row.
  */
-export function workspaceTabs<T extends Member>(sessions: readonly T[], workspaceId: string) {
+const tabOrder = (sessions: readonly Member[], a: Member, b: Member) => {
   const age = (session: Member) => session.createdAt ?? session.updatedAt;
 
+  return (
+    Number(Boolean(a.automation)) - Number(Boolean(b.automation)) ||
+    // The session the chief spawned started the workspace, however recently it was prompted.
+    Number(!spawnedByChief(sessions, a)) - Number(!spawnedByChief(sessions, b)) ||
+    Number(Boolean(a.parentId) && !spawnedByChief(sessions, a)) -
+      Number(Boolean(b.parentId) && !spawnedByChief(sessions, b)) ||
+    age(a) - age(b) ||
+    a.id.localeCompare(b.id)
+  );
+};
+
+export function workspaceTabs<T extends Member>(sessions: readonly T[], workspaceId: string) {
   return sessions
     .filter(
       (session) => tabbed(sessions, session) && workspaceOf(sessions, session.id) === workspaceId,
     )
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.automation)) - Number(Boolean(b.automation)) ||
-        // The session the chief spawned started the workspace, however recently it was prompted.
-        Number(!spawnedByChief(sessions, a)) - Number(!spawnedByChief(sessions, b)) ||
-        Number(Boolean(a.parentId) && !spawnedByChief(sessions, a)) -
-          Number(Boolean(b.parentId) && !spawnedByChief(sessions, b)) ||
-        age(a) - age(b) ||
-        a.id.localeCompare(b.id),
-    );
+    .sort((a, b) => tabOrder(sessions, a, b));
 }
 
 /** The session a workspace opens on: the one that started it. */
@@ -262,18 +265,38 @@ function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
  * archived on their own in `archivedChildren`.
  */
 export function workspaceRows<T extends Row>(sessions: readonly T[]) {
-  const ids = new Set(
-    sessions.flatMap((session) =>
-      tabbed(sessions, session) ? [workspaceOf(sessions, session.id)] : [],
-    ),
-  );
+  // One pass groups every member by workspace; each row then works on its own members instead of
+  // filtering the whole list again (the old shape was quadratic on a long archived list).
+  const membersByWorkspace = new Map<string, T[]>();
 
-  return [...ids].flatMap((id) => {
-    const tabs = workspaceTabs(sessions, id);
-    const main = workspaceMain(sessions, id);
+  for (const session of sessions) {
+    const id = workspaceOf(sessions, session.id);
+
+    if (!tabbed(sessions, session)) continue;
+    const members = membersByWorkspace.get(id);
+
+    if (members) members.push(session);
+    else membersByWorkspace.set(id, [session]);
+  }
+
+  // A workspace also includes its non-tab workers, which are needed for running, attention and
+  // children even though they are not rows of their own.
+  const allByWorkspace = new Map<string, T[]>();
+
+  for (const session of sessions) {
+    const id = workspaceOf(sessions, session.id);
+    const members = allByWorkspace.get(id);
+
+    if (members) members.push(session);
+    else allByWorkspace.set(id, [session]);
+  }
+
+  return [...membersByWorkspace].flatMap(([id, tabMembers]) => {
+    const members = allByWorkspace.get(id) ?? tabMembers;
+    const tabs = tabMembers.sort((a, b) => tabOrder(sessions, a, b));
+    const main = tabs[0];
 
     if (!main) return [];
-    const members = sessions.filter((session) => workspaceOf(sessions, session.id) === id);
 
     // Work started in a review's workspace decides whether it is archived; the review can't.
     const work = tabs.some((session) => !session.automation)

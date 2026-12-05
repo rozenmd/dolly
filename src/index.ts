@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { bodyLimit } from "hono/body-limit";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { WorkspaceRequest } from "./workspace";
 import { rpc } from "./operations";
@@ -31,7 +32,7 @@ import {
 } from "./documents";
 import { MAX_FILES, PromptFile } from "./files";
 import { PromptImage, MAX_IMAGES, MAX_PROMPT_BYTES } from "./images";
-import { SessionRename, SessionUpdate } from "./session-contracts";
+import { SessionRename, SessionScope, SessionUpdate } from "./session-contracts";
 import { CHIEF_NAME_MAX, ChiefSetting } from "./chief";
 import { PREFERENCES_RULE, PreferencesChange } from "./preferences";
 import { HISTORY_PAGE_LIMIT } from "./transcript-window";
@@ -560,21 +561,34 @@ app.put("/api/settings/preferences", (c) =>
   ),
 );
 
-/** `If-None-Match: "<version>"`, as the list route sends it. */
-function listVersion(header: string | undefined) {
-  const match = /^(?:W\/)?"?(\d+)"?$/.exec(header?.trim() ?? "");
+/** `If-None-Match: "<version>:<scope>"`, as the list route sends it. */
+function listToken(header: string | undefined) {
+  const match = /^(?:W\/)?"?(\d+):([a-z]+)"?$/.exec(header?.trim() ?? "");
+  const scope = Schema.decodeUnknownOption(SessionScope)(match?.[2] ?? "");
 
-  return match?.[1] === undefined ? undefined : Number(match[1]);
+  return match?.[1] === undefined || Option.isNone(scope)
+    ? undefined
+    : { version: Number(match[1]), scope: scope.value };
 }
 
 app.get("/api/sessions", (c) =>
   handle(
     c,
     Effect.gen(function* () {
-      const version = listVersion(c.req.header("If-None-Match"));
-      const page = yield* rpc("sessions.list", () => owner(c).sessionsPage(version));
+      const parsed = Schema.decodeUnknownOption(SessionScope)(c.req.query("scope") ?? "all");
 
-      c.header("ETag", `"${page.version}"`);
+      if (Option.isNone(parsed))
+        return c.json({ error: "Expected scope active, archived, reviews or all" }, 400);
+
+      const scope = parsed.value;
+      const token = listToken(c.req.header("If-None-Match"));
+
+      const page = yield* rpc("sessions.list", () =>
+        owner(c).sessionsPage(scope, token?.scope === scope ? token.version : undefined),
+      );
+
+      c.header("ETag", `"${page.version}:${scope}"`);
+      c.header("X-Dolly-Counts", JSON.stringify(page.counts));
 
       return page.notModified
         ? c.body(null, 304)
@@ -860,6 +874,18 @@ app.get("/api/sessions/:id/prompts", (c) =>
       return result
         ? c.body(result, 200, { "Content-Type": "application/json" })
         : c.json({ error: "Session not found" }, 404);
+    }),
+  ),
+);
+
+app.get("/api/sessions/:id/row", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const agent = yield* AgentApi;
+      const result = yield* agent.sessionRow(c.req.param("id"));
+
+      return result ? c.json(result) : c.json({ error: "Session not found" }, 404);
     }),
   ),
 );

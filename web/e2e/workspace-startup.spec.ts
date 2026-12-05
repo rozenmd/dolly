@@ -68,7 +68,7 @@ test("ignores retired browser archive data and uses the server list", async ({ p
 
     return route.fulfill({ status: 404 });
   });
-  await page.route("**/api/sessions", (route) =>
+  await page.route("**/api/sessions*", (route) =>
     route.fulfill({ json: [session("task", "Server task")] }),
   );
 
@@ -91,7 +91,7 @@ test("loads server sessions while provider discovery waits and coalesces focus r
     // Count at fetch dispatch, before a request reaches the fixture.
     const original = window.fetch;
     window.fetch = (input, init) => {
-      if (input === "/api/sessions") {
+      if (String(input).startsWith("/api/sessions?scope=")) {
         const root = document.documentElement;
         root.dataset.sessionFetches = String(Number(root.dataset.sessionFetches ?? 0) + 1);
       }
@@ -104,7 +104,7 @@ test("loads server sessions while provider discovery waits and coalesces focus r
 
     return route.fulfill({ json: { state: "connected" } });
   });
-  await page.route("**/api/sessions", async (route) => {
+  await page.route("**/api/sessions*", async (route) => {
     const call = ++lists;
 
     if (call === 1) await startup.promise;
@@ -156,7 +156,7 @@ async function holdList(page: Page, rows: typeof fresh, firstFailure?: number) {
   const gate = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
   let calls = 0;
-  await page.route("**/api/sessions", async (route) => {
+  await page.route("**/api/sessions*", async (route) => {
     if (++calls === 1 && firstFailure)
       return route.fulfill({ status: firstFailure, json: { error: "List unavailable" } });
     await gate.promise;
@@ -233,7 +233,7 @@ for (const [width, height] of [
         observer.observe(document, { childList: true, subtree: true });
       });
       let calls = 0;
-      await page.route("**/api/sessions", (route) => {
+      await page.route("**/api/sessions*", (route) => {
         calls++;
 
         return route.request().headers()["x-test-retry-click"]

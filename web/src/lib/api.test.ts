@@ -914,6 +914,32 @@ describe("browser session index", () => {
     expect(readSessions('[{"id":"missing-fields"}]')).toEqual([]);
   });
 
+  it("rejects a row when a known optional field has the wrong shape", () => {
+    const base = {
+      id: "session-1",
+      model: "gpt-6-sol",
+      title: "Fix tests",
+      repository: "owner/repo",
+      updatedAt: 1,
+    };
+
+    expect(readSessions(JSON.stringify([{ ...base, archived: "yes" }]))).toEqual([]);
+    expect(readSessions(JSON.stringify([{ ...base, status: { text: "Waiting", at: 1 } }]))).toEqual(
+      [],
+    );
+    expect(readSessions(JSON.stringify([{ ...base, automation: "review-ish" }]))).toEqual([]);
+    expect(
+      readSessions(
+        JSON.stringify([
+          {
+            ...base,
+            pullRequest: { repository: "owner/repo", number: "1", url: "https://example.com" },
+          },
+        ]),
+      ),
+    ).toEqual([]);
+  });
+
   it("keeps metadata and strips unrecognized fields", () => {
     expect(
       readSessions(

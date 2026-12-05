@@ -1,6 +1,11 @@
 import * as Schema from "effect/Schema";
 import { SPEEDS } from "./model-capabilities";
 
+/** The list slices the web app loads on demand; `all` is today's full response. */
+export const SessionScope = Schema.Literals(["active", "archived", "reviews", "all"]);
+
+export type SessionScope = typeof SessionScope.Type;
+
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
