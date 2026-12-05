@@ -76,32 +76,38 @@ test("loads server sessions on mobile with empty browser storage", async ({ page
   await expect(page.getByRole("heading", { name: "Task 0", exact: true })).toBeVisible();
 });
 
-test("refreshes on focus and retains sessions if syncing fails", async ({ page }) => {
+test("a failed focus refresh retains sessions and recovers without a second focus", async ({
+  page,
+}) => {
   await expect(page.getByRole("heading", { name: "Task 7", exact: true })).toBeVisible();
-  await page.route("**/api/sessions", (route) =>
-    route.fulfill({ status: 503, json: { error: "Server unavailable" } }),
-  );
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByRole("alert")).toContainText("Could not sync sessions");
-  await expect(page.getByRole("heading", { name: "Task 7", exact: true })).toBeVisible();
-  await page.route("**/api/sessions", (route) =>
-    route.fulfill({
+  const recovery = Promise.withResolvers<void>();
+  let calls = 0;
+  await page.route("**/api/sessions", async (route) => {
+    if (++calls === 1) return route.fulfill({ status: 503, json: { error: "Server unavailable" } });
+    await recovery.promise;
+
+    return route.fulfill({
       json: [
         {
           id: "another-device",
           title: "Created on desktop",
           model: "gpt-6-sol",
           repository: "",
-          updatedAt: Date.now(),
+          updatedAt: 8,
           archived: false,
         },
       ],
-    }),
-  );
+    });
+  });
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByRole("alert")).toContainText("Could not sync sessions");
+  await expect(page.getByRole("heading", { name: "Task 7", exact: true })).toBeVisible();
+  await expect.poll(() => calls).toBe(2);
+  recovery.resolve();
   await expect(
     page.locator(".workspace-row").filter({ hasText: "Created on desktop" }),
   ).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("archives and restores sessions across reloads, with older sessions discoverable", async ({

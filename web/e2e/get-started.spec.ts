@@ -45,6 +45,8 @@ for (const width of [1280, 390]) {
     await page.route("**/api/**", (route) => {
       const path = new URL(route.request().url()).pathname;
 
+      if (path === "/api/sessions") return route.fulfill({ json: [] });
+
       if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
       if (path === "/api/integrations/github/onboarding")
@@ -114,6 +116,8 @@ for (const width of [1280, 390]) {
 test("keeps the plain empty state when setup status is unavailable", async ({ page }) => {
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 

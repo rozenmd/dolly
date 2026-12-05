@@ -51,12 +51,20 @@ import {
   type DefaultModel,
 } from "./lib/api";
 import { ago } from "./lib/time";
-import { watchSession, watchSessions } from "./lib/session-stream";
+import { watchSession } from "./lib/session-stream";
 import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
 import { pendingSends, type Sending } from "./lib/pending-sends";
 import { sessionList } from "./lib/session-list";
+import {
+  mergeStartupList,
+  nextSelection,
+  readOpenSession,
+  rememberOpenSession,
+  watchSessionList,
+  type ListFailure,
+} from "./lib/session-loading";
 import { lastPrompted } from "./lib/sidebar-order";
 import { automated, rootSession, sessionThreads, sidebarSessions } from "./lib/session-threads";
 import { SessionSummaryCard, SessionSummaryToggle } from "./components/session-summary";
@@ -108,19 +116,33 @@ export function WorkspaceApp() {
   const settingEdits = useRef(new Map<string, number>());
   const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
+  const [listFailure, setListFailure] = useState<ListFailure>();
+  const retryList = useRef<() => void>(undefined);
+  // A session reopened from cache is provisional until the list confirms it.
+  const [remembered, setRemembered] = useState("");
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
   const params = useParams({ strict: false });
   const routed = params.sessionId ?? "";
-  const [selected, setSelected] = useState(routed);
-  // The open session now, for work that resumes after a request (an archive's fallback).
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  // Undefined leaves the root undecided; an explicit choice (including nothing) wins over cache.
+  const [chosen, setChosen] = useState<string | undefined>(routed || undefined);
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   // The feed has its own URL, /feed, so it survives reloads and can be linked to. Read from the
   // route match, not the location, so it changes in step with `params` on back/forward.
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
+  const atRoot = !feed && !routed && !params.workspaceId;
+
+  const selected = nextSelection(
+    sessionsReady ? sessions : undefined,
+    chosen ?? (routed || undefined),
+    remembered,
+    atRoot,
+  );
+
+  // The open session now, for work that resumes after a request (an archive's fallback).
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
   // The workspace a new session joins; undefined starts a new workspace.
   const [joining, setJoining] = useState<string>();
@@ -136,7 +158,6 @@ export function WorkspaceApp() {
   const [showClaude, setShowClaude] = useState(false);
   const [error, setError] = useState("");
   const [streamError, setStreamError] = useState("");
-  const [sessionError, setSessionError] = useState("");
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
   // Prompts sent and not yet in the conversation's own view, oldest first: the composer clears at
@@ -266,12 +287,24 @@ export function WorkspaceApp() {
 
       sessionListRef.current = cached;
       setSessions(cached);
+
+      if (atRoot) {
+        const last = readOpenSession();
+
+        if (cached.some((item) => item.id === last)) setRemembered(last);
+      }
     } catch {
       setNotice("Browser storage is unavailable. Sessions will be loaded from the server.");
     }
 
     void loadAuth();
   }, []);
+
+  const openId = session?.id;
+
+  useEffect(() => {
+    if (openId && !feed) rememberOpenSession(openId);
+  }, [openId, feed]);
 
   useEffect(() => {
     if (!connected) return;
@@ -308,80 +341,30 @@ export function WorkspaceApp() {
 
   useEffect(() => {
     if (!connected) return;
-    const controller = new AbortController();
-    const { signal } = controller;
     let initial = true;
-    let inFlight = false;
-    // A change announced mid-request may not be in its answer: fetch once more after it.
-    let again = false;
 
-    const refresh = async (startup = false, announced = false) => {
-      if (!startup && document.visibilityState === "hidden") return;
-
-      // Focus and timer refreshes coalesce; an announced change must not be lost to one.
-      if (inFlight) {
-        again ||= announced;
-
-        return;
-      }
-
-      inFlight = true;
+    const list = watchSessionList(async (signal) => {
       const before = sessionListRef.current;
+      const saved = decodeSessions(await request("/sessions", undefined, signal));
 
-      try {
-        const saved = decodeSessions(await request("/sessions", undefined, signal));
+      if (signal.aborted) return;
 
-        if (signal.aborted) return;
-        setSessionError("");
-
-        if (sessionListRef.current === before) {
-          save(saved);
-        } else if (initial) {
-          // Keep local changes made during startup, without hiding sessions only the server knows.
-          updateSessions((current) => [
-            ...current,
-            ...saved.filter((item) => !current.some((local) => local.id === item.id)),
-          ]);
-        }
-      } catch (cause) {
-        if (!signal.aborted)
-          setSessionError(
-            `Could not sync sessions: ${cause instanceof Error ? cause.message : "Server unavailable"}`,
-          );
-      } finally {
-        inFlight = false;
-
-        if (again && !signal.aborted) {
-          again = false;
-          void refresh();
-        }
-
-        if (!signal.aborted && initial) {
-          initial = false;
-
-          const recent = sessionList(sidebarSessions(sessionListRef.current), "", Date.now());
-
-          setSelected((current) => current || lastPrompted(recent.active)?.id || "");
-          setSessionsReady(true);
-        }
+      if (sessionListRef.current === before) {
+        save(saved);
+      } else if (initial) {
+        updateSessions((current) => mergeStartupList(before, current, saved));
       }
-    };
 
-    const refreshVisible = () => void refresh();
-    void refresh(true);
-    // The server announces changes over a socket; polling only covers a socket that died quietly.
-    const unwatch = watchSessions(() => void refresh(false, true));
-    const timer = window.setInterval(refreshVisible, 60_000);
-    window.addEventListener("focus", refreshVisible);
-    // Hidden tabs skip announced changes; catch up when shown again.
-    document.addEventListener("visibilitychange", refreshVisible);
+      initial = false;
+      setListFailure(undefined);
+      setSessionsReady(true);
+    }, setListFailure);
+
+    retryList.current = list.now;
 
     return () => {
-      controller.abort();
-      unwatch();
-      document.removeEventListener("visibilitychange", refreshVisible);
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refreshVisible);
+      retryList.current = undefined;
+      list.stop();
     };
   }, [connected]);
 
@@ -553,7 +536,7 @@ export function WorkspaceApp() {
   // Links, reloads and back/forward open the session the URL names.
   useEffect(() => {
     if (!routed) return;
-    setSelected(routed);
+    setChosen(routed);
   }, [routed]);
 
   // A send the conversation now shows is settled, and what it settled is never a later send's:
@@ -580,6 +563,9 @@ export function WorkspaceApp() {
   // Keeps the address on the open session's canonical URL: a bare /session/<id> link, the root
   // after a session is chosen for you, or a workspace that is not the session's root.
   useEffect(() => {
+    // Do not turn a provisional cache choice into an explicit session URL before revalidation.
+    if (chosen === undefined && !sessionsReady) return;
+
     // The URL moved first (a link or back/forward); the effect above catches the selection up.
     if (routed && routed !== selected) return;
 
@@ -592,14 +578,14 @@ export function WorkspaceApp() {
     if (!routed && params.workspaceId && workspaceOf(sessions, selected) !== params.workspaceId)
       return;
     route(selected, sessions, true);
-  }, [routed, params.workspaceId, selected, sessions, feed]);
+  }, [routed, params.workspaceId, selected, sessions, feed, chosen, sessionsReady]);
 
   // A workspace link (/workspace/<id>) opens the session that started it.
   useEffect(() => {
     if (routed || !params.workspaceId) return;
     const main = workspaceMain(sessions, params.workspaceId);
 
-    if (main) setSelected(main.id);
+    if (main) setChosen(main.id);
   }, [routed, params.workspaceId, sessions]);
 
   function openWorkspace(id: string) {
@@ -624,7 +610,7 @@ export function WorkspaceApp() {
   }
 
   function select(id: string, list = sessions) {
-    setSelected(id);
+    setChosen(id);
     route(id, list, false);
     setMobileOpen(false);
     setError("");
@@ -1193,6 +1179,9 @@ export function WorkspaceApp() {
     }
   }
 
+  const waitingForList = !sessionsReady && sessions.length === 0;
+  const showListRetry = !feed && sessions.length === 0 && listFailure?.retrying;
+  const sessionError = showListRetry ? "" : listFailure?.message;
   const feedback = error || streamError || sessionError || notice;
 
   if (!auth?.user)
@@ -1248,6 +1237,7 @@ export function WorkspaceApp() {
           selected={workspace}
           session={selected}
           connected={connected}
+          loading={waitingForList}
           open={mobileOpen}
           feed={feed}
           onSelect={openWorkspace}
@@ -1451,6 +1441,23 @@ export function WorkspaceApp() {
                     modelControl={sessionModelControl(session)}
                   />
                 </>
+              ) : showListRetry ? (
+                <div className="empty-state">
+                  <p role="alert">Couldn't load your sessions. Retrying…</p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => retryList.current?.()}
+                  >
+                    Retry now
+                  </button>
+                </div>
+              ) : !sessionsReady ? (
+                !listFailure || listFailure.retrying ? (
+                  <p className="conversation-status" role="status">
+                    {routed ? "Loading conversation…" : "Loading sessions…"}
+                  </p>
+                ) : null
               ) : (
                 <GetStarted
                   // An unknown model state (still loading, or unreadable) does not nag.

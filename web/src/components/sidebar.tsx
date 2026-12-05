@@ -465,6 +465,7 @@ export function Sidebar({
   selected,
   session,
   connected,
+  loading,
   open,
   feed,
   onSelect,
@@ -484,6 +485,8 @@ export function Sidebar({
   /** The open session, which may be a spawned one listed under its workspace. */
   session: string;
   connected: boolean;
+  /** The list has not arrived yet: placeholder rows instead of "No workspaces yet". */
+  loading: boolean;
   open: boolean;
   feed: boolean;
   onSelect: (id: string) => void;
@@ -741,15 +744,25 @@ export function Sidebar({
             </p>
           )}
         <nav className="workspace-list" aria-label="Workspaces">
+          {loading &&
+            [65, 48, 58].map((width) => (
+              <span
+                key={width}
+                className="sidebar-skeleton"
+                style={{ width: `${width}%` }}
+                aria-hidden="true"
+              />
+            ))}
           {filtered.map(item)}
-          {query &&
+          {!loading &&
+            query &&
             filtered.length + pinned.length + fromChief.length + orchestrators.length === 0 && (
               <p className="sidebar-empty">No matching workspaces.</p>
             )}
-          {connected && workspaces.length === 0 && filtered.length === 0 && (
+          {connected && !loading && workspaces.length === 0 && filtered.length === 0 && (
             <p className="sidebar-empty">No workspaces yet.</p>
           )}
-          {archived && !query && filtered.length === 0 && (
+          {archived && !query && !loading && filtered.length === 0 && (
             <p className="sidebar-empty">No archived workspaces.</p>
           )}
         </nav>
