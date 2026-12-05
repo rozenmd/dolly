@@ -62,7 +62,7 @@ client: the rows, their fields, order, counts and versions are what a live build
   cached pull readiness that expires marks the rows that depended on it.
 - The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
   table in the background, one bounded slice at a time; until it is complete a request serves a
-  live build, as before. The slice cursor is durable, so an object reset resumes the fill.
+  live build, as before. The slice cursor is durable, so an object reset resumes the fill, and a\n visible change found in any slice publishes immediately; purely filling prompt-time metadata\n does not move the list version.
 - After a list the server runs one bounded maintenance task, rate-limited in SQLite: one fill
   slice, one dirty-drain slice, one small drift-sweep rotation or one presence slice, never all of
   them in one request. The sweep compares a few least-recently-checked rows with a live build,

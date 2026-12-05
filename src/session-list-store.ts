@@ -196,6 +196,13 @@ export class SessionListStore {
     );
   }
 
+  /** A fill may only publish and checkpoint while its own redaction generation is current. */
+  private generationCurrent(redaction: string) {
+    const current = this.meta(REDACTION_KEY);
+
+    return current === undefined || current === redaction;
+  }
+
   /**
    * One background task at a time, claimed through SQLite so an object reset cannot forget the
    * last run. A claim writes before the task starts, so a crash waits one interval rather than
@@ -210,6 +217,11 @@ export class SessionListStore {
     this.setMeta(key, String(now));
 
     return true;
+  }
+
+  /** The last claim time for a task, or 0 when it has never run. */
+  taskLastRun(task: "sweep" | "presence") {
+    return Number(this.meta(`${LAST_TASK_PREFIX}${task}`) ?? 0);
   }
 
   /** The first fill chunk in this object: a marker left by a reset means this run restarted. */
@@ -705,6 +717,8 @@ export class SessionListStore {
 
     const started = Date.now();
 
+    if (!this.generationCurrent(redaction)) return false;
+
     let checked = 0;
     let cursor = start?.cursor;
     let last: ConversationId | undefined;
@@ -716,6 +730,8 @@ export class SessionListStore {
       const page = await this.deps.conversations(cursor, 100);
 
       if (checked > 0 && Date.now() - started >= maxMs) {
+        if (!this.generationCurrent(redaction)) return false;
+
         if (last !== undefined)
           await this.deps.storage.put(FILL_CURSOR_KEY, {
             after: Number(last),
@@ -726,7 +742,7 @@ export class SessionListStore {
       }
 
       for (const id of page.ids) {
-        if (after !== undefined && Number(id) < after) continue;
+        if (after !== undefined && Number(id) <= after) continue;
 
         last = id;
         checked += 1;
@@ -734,11 +750,14 @@ export class SessionListStore {
         if (this.conversationFor(String(id)) === undefined) {
           const row = await build(id);
 
-          if (row && this.put(row, version, redaction))
-            this.clearDirty([String(id), row.row.id], upto);
+          if (row && !this.put(row, version, redaction)) return false;
+
+          if (row) this.clearDirty([String(id), row.row.id], upto);
         }
 
         if (checked >= budget || Date.now() - started >= maxMs) {
+          if (!this.generationCurrent(redaction)) return false;
+
           await this.deps.storage.put(FILL_CURSOR_KEY, {
             after: Number(id),
             ...(pageCursor !== undefined && { cursor: pageCursor }),
@@ -842,7 +861,7 @@ export class SessionListStore {
       const page = await this.deps.conversations(cursor, Math.min(100, budget));
 
       for (const id of page.ids) {
-        if (after !== undefined && Number(id) < after) continue;
+        if (after !== undefined && Number(id) <= after) continue;
         checked += 1;
 
         if (this.conversationFor(String(id)) === undefined) missing.push(String(id));

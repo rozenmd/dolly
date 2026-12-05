@@ -553,6 +553,13 @@ export class Agent extends DurableObject<Env> {
   private sessionListMaintenanceRunning = false;
   /** The first fill chunk in this object; restarts counts a resumed fill after a reset. */
   private sessionListFillRun?: { restarts: number };
+  /** Aliases change only when a session is created; reuse the scan across maintenance slices. */
+  private sessionAliasesCache?: {
+    at: number;
+    aliases: ReadonlyMap<ConversationId, string>;
+    /** Public aliases and canonical IDs: a write naming either is not a new session. */
+    known: ReadonlySet<string>;
+  };
   private sessionsVersion = 0;
   /** This object has published a generation no earlier validator can describe. */
   private listGenerationReady = false;
@@ -5230,6 +5237,13 @@ export class Agent extends DurableObject<Env> {
    * The version is persisted and never goes backwards after eviction; it also seeds a cheap ETag.
    */
   private markSessionsDirty(ids?: readonly string[]) {
+    // A new session has a new public alias; drop the cached scan only when the writer names an
+    // alias we have not seen. Ordinary status/metadata writes keep reusing the cache.
+    const aliases = this.sessionAliasesCache;
+
+    if (aliases && (ids === undefined || ids.some((id) => !aliases.known.has(id))))
+      this.sessionAliasesCache = undefined;
+
     // Mark the affected stored rows first: the next list rebuilds them before serving, and a row
     // that is still dirty is never served. A writer that does not know its sessions rebuilds all
     // of them, which is exactly what the live listing did for every request before this table.
@@ -5807,7 +5821,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** Public sidebar IDs by conversation ID, as the live listing reads them. */
-  private async sessionAliases() {
+  private async sessionAliases(force = false) {
+    if (!force && this.sessionAliasesCache && Date.now() - this.sessionAliasesCache.at < 60_000)
+      return this.sessionAliasesCache.aliases;
+
     const aliases = new Map<ConversationId, string>();
     let start: string | undefined;
 
@@ -5821,6 +5838,12 @@ export class Agent extends DurableObject<Env> {
       for (const [key, id] of page) aliases.set(id, key.slice("session:".length));
       start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
     } while (start);
+
+    this.sessionAliasesCache = {
+      at: Date.now(),
+      aliases,
+      known: new Set([...aliases.keys()].map(String).concat([...aliases.values()])),
+    };
 
     return aliases;
   }
@@ -5847,15 +5870,17 @@ export class Agent extends DurableObject<Env> {
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()));
 
+      pass.fill = true;
+
       if (
         await this.sessionList.fill(redaction, () => this.sessionsVersion, this.rowBuilder(pass))
       ) {
         // Every session has had its owner prompt time frozen (session-list.ts), as after a full
         // live listing.
         await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
-
-        if (pass.state.mutated) this.sessionsVersionBump();
       }
+
+      if (pass.state.mutated) this.sessionsVersionBump();
     } catch (error) {
       console.warn("session_list_fill_failed", exceptionDetails(error));
     }
@@ -5898,32 +5923,55 @@ export class Agent extends DurableObject<Env> {
       return;
     }
 
-    if (this.sessionList.claimTask("sweep", now, SWEEP_INTERVAL_MS)) {
+    const guards = [
+      {
+        task: "sweep" as const,
+        interval: SWEEP_INTERVAL_MS,
+        last: this.sessionList.taskLastRun("sweep"),
+      },
+      {
+        task: "presence" as const,
+        interval: PRESENCE_INTERVAL_MS,
+        last: this.sessionList.taskLastRun("presence"),
+      },
+    ].filter(({ interval, last }) => last === 0 || now - last >= interval);
+
+    // One guard per invocation, always the one that has waited longest: a 60-second sidebar
+    // poll must not let the sweep permanently outrank the presence scan.
+    const next = guards.sort((a, b) => a.last - b.last)[0];
+
+    if (!next || !this.sessionList.claimTask(next.task, now, next.interval)) return;
+
+    if (next.task === "sweep") {
       await this.sweepTask(redaction, globals);
 
       return;
     }
 
-    if (this.sessionList.claimTask("presence", now, PRESENCE_INTERVAL_MS)) {
-      try {
-        const started = Date.now();
+    try {
+      const started = Date.now();
 
-        const missing = await this.sessionList.presenceSlice(
-          MAINTENANCE_PRESENCE_IDS,
-          MAINTENANCE_BUDGET_MS,
-        );
+      const missing = await this.sessionList.presenceSlice(
+        MAINTENANCE_PRESENCE_IDS,
+        MAINTENANCE_BUDGET_MS,
+      );
 
-        console.info("session_list_presence", { missing, ms: Date.now() - started });
-      } catch (error) {
-        console.warn("session_list_maintenance_failed", exceptionDetails(error));
-      }
+      if (missing > 0) this.sessionAliasesCache = undefined;
+
+      console.info("session_list_presence", { missing, ms: Date.now() - started });
+    } catch (error) {
+      console.warn("session_list_maintenance_failed", exceptionDetails(error));
     }
   }
 
   /** One durable fill chunk; the stored cursor resumes it after an object reset. */
   private async fillTask(redaction: string, globals?: ListGlobals) {
+    const started = Date.now();
+
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()));
+
+      pass.fill = true;
 
       if (this.sessionListFillRun === undefined) {
         const restarts = this.sessionList.beginFillRun();
@@ -5936,14 +5984,26 @@ export class Agent extends DurableObject<Env> {
         });
       }
 
-      const started = Date.now();
+      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+
+      if (budget <= 0) {
+        console.info("session_list_fill", {
+          phase: "progress",
+          rows: this.sessionList.size(),
+          durationMs: Date.now() - started,
+          restarts: this.sessionListFillRun.restarts,
+          complete: false,
+        });
+
+        return;
+      }
 
       const complete = await this.sessionList.fillSlice(
         MAINTENANCE_FILL_ROWS,
         this.sessionsVersion,
         redaction,
         this.rowBuilder(pass),
-        MAINTENANCE_BUDGET_MS,
+        budget,
       );
 
       console.info("session_list_fill", {
@@ -5954,12 +6014,14 @@ export class Agent extends DurableObject<Env> {
         complete,
       });
 
+      // Each chunk has its own pass: publish a real visible change even when the fill is not
+      // complete. The fill pass suppresses prompt-time materialization that changes no row.
+      if (pass.state.mutated) this.sessionsVersionBump();
+
       if (complete) {
         this.sessionList.endFillRun();
         this.sessionListFillRun = undefined;
         await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
-
-        if (pass.state.mutated) this.sessionsVersionBump();
       }
     } catch (error) {
       console.warn("session_list_fill_failed", exceptionDetails(error));
@@ -5968,16 +6030,20 @@ export class Agent extends DurableObject<Env> {
 
   /** One small dirty slice; the request path keeps its own lower synchronous limit. */
   private async drainTask(redaction: string, globals?: ListGlobals) {
+    const started = Date.now();
+
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()));
-      const started = Date.now();
+      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+
+      if (budget <= 0) return;
 
       const rebuilt = await this.sessionList.rebuildDirty(
         this.sessionsVersion,
         redaction,
         MAINTENANCE_DRAIN_ROWS,
         this.rowBuilder(pass),
-        MAINTENANCE_BUDGET_MS,
+        budget,
       );
 
       console.info("session_list_drain", {
@@ -5994,16 +6060,20 @@ export class Agent extends DurableObject<Env> {
 
   /** One small rotation of the drift sweep, with the same field-only drift log as before. */
   private async sweepTask(redaction: string, globals?: ListGlobals) {
+    const started = Date.now();
+
     try {
       const pass = await this.beginPass(globals ?? (await this.listGlobals()));
-      const started = Date.now();
+      const budget = MAINTENANCE_BUDGET_MS - (Date.now() - started);
+
+      if (budget <= 0) return;
 
       const sweep = await this.sessionList.sweep(
         this.sessionsVersion,
         redaction,
         this.rowBuilder(pass),
         MAINTENANCE_SWEEP_ROWS,
-        MAINTENANCE_BUDGET_MS,
+        budget,
       );
 
       console.info("session_list_sweep", {
@@ -6022,9 +6092,10 @@ export class Agent extends DurableObject<Env> {
           mode: "sweep",
         });
         this.sessionsVersionBump();
+      } else if (pass.state.mutated) {
+        // The row repair and its first-sighting migration describe one publication.
+        this.sessionsVersionBump();
       }
-
-      if (pass.state.mutated) this.sessionsVersionBump();
     } catch (error) {
       console.warn("session_list_maintenance_failed", exceptionDetails(error));
     }
