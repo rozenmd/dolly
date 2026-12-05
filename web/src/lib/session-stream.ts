@@ -50,12 +50,52 @@ export function watchSession(
   };
 }
 
+const SessionsMessageSchema = Schema.Struct({
+  type: Schema.Literal("sessions"),
+  version: Schema.Number,
+  previous: Schema.optional(Schema.Number),
+  sessions: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        activity: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
+});
+
+export type SessionsMessage = typeof SessionsMessageSchema.Type;
+
+/** What a tab should do with one feed message, given the list version it holds. */
+export type SessionsAction = "ignore" | "apply-activity" | "refresh";
+
+export function sessionsAction(
+  held: number | undefined,
+  message: SessionsMessage | undefined,
+): SessionsAction {
+  if (!message) return "refresh";
+
+  if (message.sessions?.length) {
+    if (held !== undefined && message.previous === held) return "apply-activity";
+
+    if (held !== undefined && message.version <= held) return "ignore";
+
+    return "refresh";
+  }
+
+  if (held !== undefined && message.version <= held) return "ignore";
+
+  return "refresh";
+}
+
 /**
  * The sidebar's change feed: `onChange` runs when the session list changed on the server, and on
  * each reconnect, since changes made while disconnected were not announced. The first connection
- * needs no catch-up: the list's own startup fetch covers it.
+ * needs no catch-up: the list's own startup fetch covers it. A message with `sessions` is an
+ * activity-only delta that can be applied without rebuilding the list; otherwise `version` is the
+ * new list version.
  */
-export function watchSessions(onChange: () => void) {
+export function watchSessions(onChange: (message?: SessionsMessage) => void) {
   let stopped = false;
   let socket: WebSocket;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -73,8 +113,18 @@ export function watchSessions(onChange: () => void) {
       opened = true;
     };
 
-    socket.onmessage = () => {
-      if (!stopped) onChange();
+    socket.onmessage = (event) => {
+      if (stopped) return;
+
+      try {
+        const message = Schema.decodeUnknownSync(Schema.fromJsonString(SessionsMessageSchema))(
+          String(event.data),
+        );
+
+        onChange(message);
+      } catch {
+        onChange();
+      }
     };
 
     socket.onerror = () => socket.close();

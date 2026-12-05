@@ -118,6 +118,8 @@ export class Scheduler {
      */
     private readonly allowed: (conversationId: ConversationId) => Promise<boolean>,
     private readonly now: () => number = Date.now,
+    /** Called after a schedule is added or removed, for the list's waitingOn. */
+    private readonly changed: (conversationId: ConversationId) => void = () => {},
   ) {}
 
   private get harness() {
@@ -160,7 +162,7 @@ export class Scheduler {
 
     if (!conversation) return { error: "Session not found" };
 
-    return conversation.commit(async (tx) => {
+    const result = await conversation.commit(async (tx) => {
       const state = await tx.doc(ScheduledPrompts, conversationId);
 
       // A retried request returns its pending schedule instead of scheduling twice.
@@ -203,6 +205,10 @@ export class Scheduler {
         note: "It will arrive in this session as a new message; end your turn now. Cancel with cancel_scheduled_prompt.",
       };
     }, context);
+
+    if (!("error" in result)) this.changed(conversationId);
+
+    return result;
   }
 
   async list(conversationId: ConversationId, context: Context = BACKGROUND_CONTEXT) {
@@ -228,6 +234,7 @@ export class Scheduler {
     if (!entry) return { error: "No pending scheduled prompt with that id in this session" };
 
     await this.harness.abortTask(entry.taskId, context);
+    this.changed(conversationId);
 
     return { id, state: "cancelled" };
   }

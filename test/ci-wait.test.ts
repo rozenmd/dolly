@@ -1447,7 +1447,9 @@ async function sidebarFeed() {
   expect(response.status).toBe(101);
   const socket = response.webSocket!;
   const messages: string[] = [];
-  socket.addEventListener("message", (event) => messages.push(String(event.data)));
+  socket.addEventListener("message", (event) => {
+    messages.push(String(event.data));
+  });
   socket.accept();
 
   return { socket, messages };
@@ -1469,8 +1471,9 @@ it("the sidebar feed announces runs starting and ending, and archiving", async (
   await prompt(id, "Hello");
   await expect.poll(() => transcript(id)).toContain("Done");
   await expect.poll(async () => (await running())?.running).toBe(false);
-  // Restoring the session on prompt, the run starting and the run ending.
-  await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThanOrEqual(3);
+  // Restoring the session on prompt, the run starting and the run ending; coalescing may fold
+  // two of those into one trailing announcement.
+  await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThanOrEqual(2);
 
   // Let the turn's trailing work (titling, checkpoints) finish announcing itself first.
   let before = -1;
@@ -1488,7 +1491,14 @@ it("the sidebar feed announces runs starting and ending, and archiving", async (
 
   expect(archived.status).toBe(200);
   await expect.poll(() => feed.messages.length).toBeGreaterThan(before);
-  expect(new Set(feed.messages)).toEqual(new Set(['{"type":"sessions"}']));
+  expect(
+    feed.messages.every((message) => {
+      // SAFETY: the feed's contract is a JSON object with a type and a numeric version.
+      const parsed = JSON.parse(message) as { type: string; version: number };
+
+      return parsed.type === "sessions" && Number.isFinite(parsed.version);
+    }),
+  ).toBe(true);
   feed.socket.close();
 });
 
@@ -1530,7 +1540,7 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
   ).toBe(202);
   // The feed announces it once the new state is stored, so the very next list shows it.
   await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThan(0);
-  expect(feed.messages).toContain('{"type":"sessions"}');
+  expect(feed.messages.some((message) => JSON.parse(message).type === "sessions")).toBe(true);
   expect((await state())?.state).toBe("merged");
   feed.socket.close();
 

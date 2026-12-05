@@ -996,6 +996,55 @@ export async function request(
   return text;
 }
 
+/** The list plus the server version it describes, or a 304 that leaves the held list untouched. */
+export type SessionsPage =
+  | { notModified: true; version: number }
+  | { notModified: false; sessions: readonly SavedSession[]; version: number };
+
+/** The list route's ETag. The browser only sends it when it holds a cached list. */
+export async function sessionsPage(version?: number, signal?: AbortSignal): Promise<SessionsPage> {
+  const headers = new Headers();
+
+  if (version !== undefined) headers.set("If-None-Match", `"${version}"`);
+
+  const response = await fetch("/api/sessions", {
+    headers,
+    signal,
+    credentials: "same-origin",
+    redirect: "error",
+  });
+
+  const etag = response.headers.get("ETag");
+  const parsed = etag === null ? undefined : /^"(\d+)"$/.exec(etag)?.[1];
+  const nextVersion = parsed === undefined ? (version ?? 0) : Number(parsed);
+
+  if (response.status === 304) return { notModified: true, version: nextVersion };
+
+  const text = await response.text();
+
+  if (!response.ok) {
+    const error = Schema.decodeUnknownOption(
+      Schema.fromJsonString(
+        Schema.Union([
+          Schema.Struct({ error: Schema.String }),
+          Schema.Struct({ message: Schema.String }),
+        ]),
+      ),
+    )(text).pipe(Option.map((value) => ("error" in value ? value.error : value.message)));
+
+    throw new RequestError(
+      Option.getOrElse(error, () => `Request failed (${response.status}). Check your connection.`),
+      response.status,
+    );
+  }
+
+  return {
+    notModified: false,
+    sessions: Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)))(text),
+    version: nextVersion,
+  };
+}
+
 export function readSessions(value: string): readonly SavedSession[] {
   const result = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(SavedSession)))(
     value,

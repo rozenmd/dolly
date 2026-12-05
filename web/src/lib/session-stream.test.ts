@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { watchSession } from "./session-stream";
+import { sessionsAction, watchSession } from "./session-stream";
 
 class Socket {
   static instances: Socket[] = [];
@@ -61,6 +61,60 @@ it("reconnects dropped sockets with backoff and cancels retries on cleanup", () 
   stop();
   vi.advanceTimersByTime(60_000);
   expect(Socket.instances).toHaveLength(3);
+});
+
+it("turns a minute of activity into two structural refreshes, not one per message", () => {
+  // Scripted minute: two sessions move every five seconds, a status write at 20s and an archive
+  // at 40s. Versions are the server's; activity deltas are applied in place.
+  const messages = [];
+  let version = 100;
+
+  for (let tick = 0; tick < 12; tick++) {
+    const previous = version;
+    version += 1;
+    messages.push({
+      type: "sessions" as const,
+      version,
+      previous,
+      sessions: [
+        { id: "one", activity: `Editing file ${tick}` },
+        { id: "two", activity: `Running test ${tick}` },
+      ],
+    });
+
+    if (tick === 4 || tick === 8) {
+      version += 1;
+      messages.push({ type: "sessions" as const, version });
+    }
+  }
+
+  let held = 100;
+  let calls = 0;
+
+  for (const message of messages) {
+    const action = sessionsAction(held, message);
+
+    if (action === "refresh") calls++;
+
+    if (action !== "ignore") held = message.version;
+  }
+
+  // The old handler refetched on every one of these messages.
+  expect(messages).toHaveLength(14);
+  expect(calls).toBe(2);
+});
+
+it("refetches an activity delta that is not based on the held version", () => {
+  const message = {
+    type: "sessions" as const,
+    version: 11,
+    previous: 9,
+    sessions: [{ id: "one", activity: "Reading" }],
+  };
+
+  expect(sessionsAction(8, message)).toBe("refresh");
+  expect(sessionsAction(9, message)).toBe("apply-activity");
+  expect(sessionsAction(11, { type: "sessions", version: 11 })).toBe("ignore");
 });
 
 it("rejects malformed snapshots", () => {

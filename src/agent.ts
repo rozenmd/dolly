@@ -290,7 +290,7 @@ import { listSessions } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
-import { SessionsFeed } from "./sessions-feed";
+import { SessionsFeed, type ActivityChange } from "./sessions-feed";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -352,6 +352,15 @@ type PullRef = Pick<SessionPull, "repository" | "number">;
 
 /** How old a pull request's last successful read may be for the sidebar to call it ready. */
 const READY_FRESH_MS = 5 * 60_000;
+
+/** Persisted, monotonic version of the owner's session-list rows. */
+const SESSIONS_VERSION_KEY = "sessions-version";
+
+/** When the last built list can next change without a write (ready-to-merge freshness). */
+const SESSIONS_EXPIRY_KEY = "sessions-expires-at";
+
+/** Longest a conditional request trusts a version without a full-build comparison. */
+const SESSIONS_TRUST_MS = 60_000;
 
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
@@ -495,6 +504,14 @@ export class Agent extends DurableObject<Env> {
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
   };
   private readonly sessionsFeed: SessionsFeed;
+  private sessionsVersion = 0;
+  private sessionsCache?:
+    | { version: number; body: string; expiresAt: number; builtAt: number }
+    | undefined;
+  /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
+  private nextListExpiry = Infinity;
+  /** The last live build had to persist a migration/marker as well as read rows. */
+  private listMutated = false;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
   private automations!: Automations;
   /** The earliest pending automation fire, folded into the alarm (automations.ts). */
@@ -504,6 +521,8 @@ export class Agent extends DurableObject<Env> {
   private readonly scheduler = new Scheduler(
     () => this.harness,
     (conversationId) => this.startedFromWeb(conversationId),
+    Date.now,
+    (conversationId) => this.sessionsChanged([String(conversationId)]),
   );
   /** Follows background shell commands and tells their session when each ends. */
   private readonly shellJobTask = shellJobWaitTask(
@@ -549,6 +568,7 @@ export class Agent extends DurableObject<Env> {
           formatHandoffEvidence(facts),
         ),
     }),
+    (conversationId) => this.sessionsChanged([String(conversationId)]),
   );
   /** Child sessions: spawn_task, send_to_session, task_status, cancel_task (coordination.ts). */
   private readonly coordination = new Coordination(() => this.harness, {
@@ -614,7 +634,13 @@ export class Agent extends DurableObject<Env> {
       ],
     });
     this.mcp = new McpConnections(ctx.storage);
-    this.sessionsFeed = new SessionsFeed(ctx, () => this.harness);
+    this.sessionsFeed = new SessionsFeed(
+      ctx,
+      () => this.harness,
+      (ids, activity) => this.sessionsChanged(ids, activity),
+      () => this.titleSecrets(),
+      (ids) => this.publicSessionIds(ids),
+    );
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
@@ -646,6 +672,27 @@ export class Agent extends DurableObject<Env> {
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
     yield* this.arm({ active: true });
+
+    const savedVersion = yield* attempt("sessions.version.read", () =>
+      this.ctx.storage.get<number>(SESSIONS_VERSION_KEY),
+    );
+
+    this.sessionsVersion =
+      savedVersion !== undefined && Number.isFinite(savedVersion)
+        ? savedVersion
+        : Math.max(Date.now(), 1);
+
+    if (savedVersion === undefined)
+      yield* attempt("sessions.version.write", () =>
+        this.ctx.storage.put(SESSIONS_VERSION_KEY, this.sessionsVersion),
+      );
+
+    const savedExpiry = yield* attempt("sessions.expiry.read", () =>
+      this.ctx.storage.get<number>(SESSIONS_EXPIRY_KEY),
+    );
+
+    this.nextListExpiry =
+      savedExpiry !== undefined && Number.isFinite(savedExpiry) ? savedExpiry : Infinity;
 
     const transport = yield* attempt("settings.claude-transport.read", () =>
       this.ctx.storage.get(CLAUDE_TRANSPORT_KEY),
@@ -2140,7 +2187,7 @@ export class Agent extends DurableObject<Env> {
         run,
       );
       // The status may carry a new question for the owner (attention.ts), or clear one.
-      this.sessionsFeed.changed();
+      this.sessionsChanged([String(conversationId)]);
     } catch (error) {
       console.warn("session.status", error);
     }
@@ -2787,7 +2834,7 @@ export class Agent extends DurableObject<Env> {
         } satisfies SessionMetadata,
         "dev:seeded": id,
       });
-      this.sessionsFeed.changed();
+      this.sessionsChanged([id]);
 
       return { login: DEV_OWNER.login };
     })();
@@ -2964,7 +3011,7 @@ export class Agent extends DurableObject<Env> {
         // The other direction, for handing the PR's review findings back to this session.
         [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
       });
-      this.sessionsFeed.changed();
+      this.sessionsChanged([String(id)]);
 
       // Subscribe the session to its own PR's checks, so failing CI comes back here unasked.
       const ciWait = await this.ciWaiter.watchOpenedPull(
@@ -2973,7 +3020,12 @@ export class Agent extends DurableObject<Env> {
         reply.result.number,
       );
 
-      if (ciWait) return { ...reply, ciWait };
+      // The created PR's waitingOn may now be CI; the first bump above did not know the wait yet.
+      if (ciWait) {
+        this.sessionsChanged([String(id)]);
+
+        return { ...reply, ciWait };
+      }
     }
 
     return reply;
@@ -3089,6 +3141,9 @@ export class Agent extends DurableObject<Env> {
               })),
         );
 
+        // A new review/work session is a new row (and an existing row's latest delivery moves).
+        if (!admitted.duplicate) this.sessionsChanged([admitted.id]);
+
         // Acknowledge on GitHub straight away. Best effort: the task is already queued.
         if (!admitted.duplicate)
           yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
@@ -3123,11 +3178,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   async mcpAdd(input: typeof AddMcpServer.Type) {
-    return this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
+    const result = await this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
+    this.sessionsChanged();
+
+    return result;
   }
 
-  mcpRemove(name: string) {
-    return this.mcp.remove(name);
+  async mcpRemove(name: string) {
+    const result = await this.mcp.remove(name);
+    this.sessionsChanged();
+
+    return result;
   }
 
   mcpOauthStatus(name: string) {
@@ -3153,19 +3214,26 @@ export class Agent extends DurableObject<Env> {
 
   async mcpOauthComplete(state: string, code: string) {
     try {
-      return await this.mcp.completeOauth(state, code);
+      const result = await this.mcp.completeOauth(state, code);
+      this.sessionsChanged();
+
+      return result;
     } catch (error) {
       return { error: error instanceof Error ? error.message : "Could not finish connecting" };
     }
   }
 
   async mcpOauthDisconnect(name: string) {
-    return { ok: await this.mcp.disconnect(name) };
+    const ok = await this.mcp.disconnect(name);
+    this.sessionsChanged();
+
+    return { ok };
   }
 
   async mcpToken(name: string, token: string) {
     try {
       await this.mcp.saveToken(name, token, await this.ownerLogin());
+      this.sessionsChanged();
 
       return { ok: true as const };
     } catch (error) {
@@ -3285,7 +3353,7 @@ export class Agent extends DurableObject<Env> {
         if (!text && !files.length) return { status: 200 as const };
         yield* this.arm({ active: true });
 
-        yield* admitSlack(
+        const admitted = yield* admitSlack(
           this.harness,
           this.slackTask,
           {
@@ -3300,6 +3368,9 @@ export class Agent extends DurableObject<Env> {
           },
           { members: slackMembers(profile).map((member) => member.slackId), agent },
         );
+
+        // A Slack thread's first delivery creates the row; later replies move its activity.
+        if (admitted.status === "accepted") this.sessionsChanged([admitted.id]);
 
         return { status: 200 as const };
       }).pipe(
@@ -3567,6 +3638,8 @@ export class Agent extends DurableObject<Env> {
 
         selectRepository(state, { ...input, repository }, String(id));
       }, BACKGROUND_CONTEXT);
+      // The row's repository/ref changed.
+      this.sessionsChanged([String(id)]);
     }
 
     // Checked before the sandbox is prepared: the message alone decides it.
@@ -3781,14 +3854,22 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(Effect.provide(loginStatus, this.services));
   }
   completeLogin(input: typeof LoginCallback.Type) {
-    return Effect.runPromise(Effect.provide(completeLogin(input), this.services));
+    return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
   logout() {
     return Effect.runPromise(
       Effect.provide(logout, this.services).pipe(
         Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
       ),
-    );
+    ).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
 
   private usageObserver(providerId: ProviderUsage["providerId"]) {
@@ -3826,7 +3907,11 @@ export class Agent extends DurableObject<Env> {
   }
 
   anthropicSave(input: typeof AnthropicSetup.Type) {
-    return Effect.runPromise(saveAnthropic(this.credentials, input));
+    return Effect.runPromise(saveAnthropic(this.credentials, input)).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
 
   anthropicTest(input: typeof AnthropicProbe.Type) {
@@ -3852,7 +3937,11 @@ export class Agent extends DurableObject<Env> {
   opencodeGoSave(input: typeof OpenCodeGoSetup.Type) {
     return Effect.runPromise(
       saveOpenCodeGo(this.credentials, input, (usage) => rememberUsage(this.ctx.storage, usage)),
-    );
+    ).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
 
   opencodeGoTest(input: typeof OpenCodeGoProbe.Type) {
@@ -3875,7 +3964,11 @@ export class Agent extends DurableObject<Env> {
         )
         .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, OPENCODE_GO))))
         .pipe(Effect.as({ connected: false })),
-    );
+    ).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
 
   anthropicLogout() {
@@ -3884,7 +3977,11 @@ export class Agent extends DurableObject<Env> {
         .locked(this.credentials.remove("anthropic"))
         .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "anthropic"))))
         .pipe(Effect.as({ connected: false })),
-    );
+    ).then((result) => {
+      this.sessionsChanged();
+
+      return result;
+    });
   }
 
   private storedDefaults = () =>
@@ -4117,7 +4214,13 @@ export class Agent extends DurableObject<Env> {
 
         return true;
       }),
-    ).pipe(Effect.tap(() => Effect.sync(() => this.sessionsFeed.changed())));
+    ).pipe(
+      Effect.tap((changed) =>
+        Effect.sync(() => {
+          if (changed) this.sessionsChanged([String(conversationId)]);
+        }),
+      ),
+    );
 
   /**
    * Every conversation's creation time, however it started (Slack and GitHub intake included),
@@ -4130,31 +4233,35 @@ export class Agent extends DurableObject<Env> {
    * delivery call this, so a repeat changes nothing, nor overrides a choice made since.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
-    return this.ctx.storage.transaction(async (tx) => {
-      const key = sessionMetadataKey(id);
-      const metadata = await tx.get<SessionMetadata>(key);
+    return this.ctx.storage
+      .transaction(async (tx) => {
+        const key = sessionMetadataKey(id);
+        const metadata = await tx.get<SessionMetadata>(key);
 
-      await tx.put(key, {
-        ...metadata,
-        ...((metadata?.createdAt ?? createdAt) !== undefined && {
-          createdAt: metadata?.createdAt ?? createdAt,
-        }),
-        ...(metadata?.speed === undefined && start.speed !== undefined && { speed: start.speed }),
-        ...(metadata?.autoFallback === undefined &&
-          start.autoFallback !== undefined && { autoFallback: start.autoFallback }),
-      } satisfies SessionMetadata);
-    });
+        await tx.put(key, {
+          ...metadata,
+          ...((metadata?.createdAt ?? createdAt) !== undefined && {
+            createdAt: metadata?.createdAt ?? createdAt,
+          }),
+          ...(metadata?.speed === undefined && start.speed !== undefined && { speed: start.speed }),
+          ...(metadata?.autoFallback === undefined &&
+            start.autoFallback !== undefined && { autoFallback: start.autoFallback }),
+        } satisfies SessionMetadata);
+      })
+      .then(() => this.sessionsChanged([String(id)]));
   }
 
   private async recordCreation(conversationId: ConversationId) {
     const key = sessionMetadataKey(conversationId);
     const metadata = await this.ctx.storage.get<SessionMetadata>(key);
 
-    if (metadata?.createdAt === undefined)
+    if (metadata?.createdAt === undefined) {
       await this.ctx.storage.put(key, {
         ...metadata,
         createdAt: Date.now(),
       } satisfies SessionMetadata);
+      this.sessionsChanged([String(conversationId)]);
+    }
   }
 
   /**
@@ -4440,7 +4547,7 @@ export class Agent extends DurableObject<Env> {
             ),
           );
 
-        this.sessionsFeed.changed();
+        this.sessionsChanged([String(conversation.id)]);
 
         return {
           id,
@@ -4497,7 +4604,7 @@ export class Agent extends DurableObject<Env> {
       ...metadata,
       title: automation.name,
     } satisfies SessionMetadata);
-    this.sessionsFeed.changed();
+    this.sessionsChanged([String(conversationId)]);
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
@@ -4920,7 +5027,7 @@ export class Agent extends DurableObject<Env> {
             JSON.stringify(previous?.summary) !== JSON.stringify(summary.summary) ||
             previous?.ready?.since !== ready?.since
           )
-            this.sessionsFeed.changed();
+            this.sessionsChanged();
         } else this.pullSummaryRetryAfter.set(key, Date.now() + 300_000);
       }
     };
@@ -4953,6 +5060,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.ctx.storage.put(key, { ...cached, checked: 0 } satisfies CachedPullSummary);
     this.pullSummaryRetryAfter.delete(key);
+    this.sessionsChanged();
     this.refreshPullSummaries([[key, pull]]);
   }
 
@@ -5001,7 +5109,7 @@ export class Agent extends DurableObject<Env> {
     if (name === undefined) return undefined;
 
     await this.ctx.storage.put(CHIEF_NAME_KEY, name);
-    this.sessionsFeed.changed();
+    this.sessionsChanged();
 
     return { name };
   }
@@ -5026,7 +5134,215 @@ export class Agent extends DurableObject<Env> {
     return preferences;
   }
 
+  /**
+   * The one way a write tells sidebars and the conditional list that a row may have changed.
+   * `ids` names the sessions the writer touched when it knows them; activity-only changes also carry
+   * the new line, so the feed can send a small delta instead of making every tab rebuild the list.
+   * The version is persisted and never goes backwards after eviction; it also seeds a cheap ETag.
+   */
+  private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
+    const previous = this.sessionsVersion;
+    // Date.now keeps the version moving even if the storage put is lost to an eviction.
+    this.sessionsVersion = Math.max(previous + 1, Date.now());
+    this.sessionsCache = undefined;
+    void this.ctx.storage
+      .put(SESSIONS_VERSION_KEY, this.sessionsVersion)
+      .catch((error) => console.warn("sessions_version_failed", exceptionDetails(error)));
+    this.sessionsFeed.announce({
+      version: this.sessionsVersion,
+      previous,
+      ids,
+      activity,
+    });
+  }
+
+  /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
   async sessions() {
+    const sessions = await this.buildSessions();
+
+    // A list build can persist the first sighting of a run failure or the prompt-time backfill.
+    if (this.listMutated) {
+      this.listMutated = false;
+      this.sessionsChanged();
+    }
+
+    return sessions;
+  }
+
+  /**
+   * The HTTP list path. A client that already holds the current version gets a 304 without any list
+   * build. A request without a version always builds: direct storage/doc writes in integration
+   * tests (and any writer that has not been taught to bump yet) must not be able to serve a stale
+   * body. The cached body is kept for a later stored-row read model, not served blind here.
+   */
+  async sessionsPage(clientVersion?: number): Promise<{
+    version: number;
+    notModified: boolean;
+    body?: string;
+  }> {
+    let version = this.sessionsVersion;
+
+    if (clientVersion !== undefined && clientVersion === version) {
+      const cached = this.sessionsCache;
+      const same = cached?.version === version;
+      const age = same ? Date.now() - cached.builtAt : Infinity;
+      const due = Date.now() >= this.nextListExpiry;
+      const verify = this.env.DOLLY_TEST === "1";
+
+      if (same && age < SESSIONS_TRUST_MS && !due && !verify)
+        return { version, notModified: true as const };
+
+      // The version is old, the trust window elapsed, a time-dependent field is due, or this is
+      // the test suite. Build once and compare with what was served at this version, if we still
+      // have it. A missed writer therefore costs at most one trust window, and is logged.
+      const sessions = await this.buildSessions();
+      const body = JSON.stringify(sessions);
+
+      if (this.listMutated) {
+        this.listMutated = false;
+        this.sessionsChanged();
+        version = this.sessionsVersion;
+        this.sessionsCache = {
+          version,
+          body,
+          expiresAt: this.nextListExpiry,
+          builtAt: Date.now(),
+        };
+
+        return { version, body, notModified: false as const };
+      }
+
+      // A write during the build was not necessarily in this body: do not call it unchanged.
+      if (this.sessionsVersion !== version) return { version, body, notModified: false as const };
+
+      if (same) {
+        const drift = this.listDrift(cached.body, body);
+
+        if (drift) {
+          this.sessionsChanged();
+          console.warn("session_list_drift", {
+            version: this.sessionsVersion,
+            fields: drift,
+          });
+
+          if (verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
+
+          this.sessionsCache = {
+            version: this.sessionsVersion,
+            body,
+            expiresAt: this.nextListExpiry,
+            builtAt: Date.now(),
+          };
+
+          return { version: this.sessionsVersion, body, notModified: false as const };
+        }
+
+        // Re-verified: refresh the age and the next known expiry, then answer 304 with no body.
+        this.sessionsCache = {
+          version,
+          body,
+          expiresAt: this.nextListExpiry,
+          builtAt: Date.now(),
+        };
+
+        return { version, notModified: true as const };
+      }
+    }
+
+    const sessions = await this.buildSessions();
+    const body = JSON.stringify(sessions);
+
+    // A writer that moved the version while this build was reading (for example, an archive from
+    // another tab) also cleared the cache. That is not an eviction: returning this pre-write body
+    // under a brand-new version would let a conditional request 304 for it. Serve it with the
+    // version it was built from and leave no cache; the next request builds at the newer version.
+    if (this.sessionsVersion !== version) return { version, body, notModified: false as const };
+
+    let responseVersion = version;
+
+    if (this.listMutated) {
+      this.listMutated = false;
+      this.sessionsChanged();
+      responseVersion = this.sessionsVersion;
+    }
+
+    // A full build can discover a time-dependent change (a ready-to-merge check that just went
+    // stale) that no writer announced. Compare it with the body served at this version before
+    // replacing that baseline; otherwise a tab holding the old ETag would get a 304 for a body
+    // this object no longer has. If eviction lost the baseline, no old ETag can be proven to
+    // describe this body, so publish a fresh version instead.
+    const baseline = this.sessionsCache;
+    const matching = baseline?.version === responseVersion ? baseline : undefined;
+
+    if (matching) {
+      const drift = this.listDrift(matching.body, body);
+
+      if (drift) {
+        this.sessionsChanged();
+        responseVersion = this.sessionsVersion;
+        console.warn("session_list_drift", {
+          version: responseVersion,
+          fields: drift,
+        });
+      }
+    } else if (!baseline) {
+      this.sessionsChanged();
+      responseVersion = this.sessionsVersion;
+    }
+
+    // A write during the build was not necessarily in this body: label it with the version the
+    // build started at, and leave the cache unset so the next request observes the newer version.
+    if (this.sessionsVersion === responseVersion)
+      this.sessionsCache = {
+        version: responseVersion,
+        body,
+        expiresAt: this.nextListExpiry,
+        builtAt: Date.now(),
+      };
+
+    return { version: responseVersion, body, notModified: false as const };
+  }
+
+  /** Names of list fields that differ between two served bodies, never their values. */
+  private listDrift(previous: string, next: string) {
+    let before: SavedSession[];
+    let after: SavedSession[];
+
+    try {
+      // SAFETY: both strings are JSON this Agent serialised from SavedSession[].
+      before = JSON.parse(previous) as SavedSession[];
+      // SAFETY: the second string was serialised from SavedSession[] by this Agent.
+      after = JSON.parse(next) as SavedSession[];
+    } catch {
+      return ["body"];
+    }
+
+    const old = new Map(before.map((row) => [row.id, row]));
+    const fresh = new Map(after.map((row) => [row.id, row]));
+    const fields = new Set<string>();
+
+    for (const id of new Set([...old.keys(), ...fresh.keys()])) {
+      const left = old.get(id);
+      const right = fresh.get(id);
+
+      if (!left || !right) {
+        fields.add("rows");
+        continue;
+      }
+
+      // SAFETY: these are the keys of two SavedSession rows, so each indexes both.
+      const keys = new Set([...Object.keys(left), ...Object.keys(right)]) as Set<
+        keyof SavedSession
+      >;
+
+      for (const key of keys)
+        if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) fields.add(key);
+    }
+
+    return fields.size ? [...fields].sort() : undefined;
+  }
+
+  private async buildSessions() {
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const secrets = await this.titleSecrets();
     const chief = await this.ensureChief().catch(() => undefined);
@@ -5049,7 +5365,9 @@ export class Agent extends DurableObject<Env> {
       },
     );
 
-    const sessions = listed.map((session) =>
+    this.listMutated = listed.mutated;
+
+    const sessions = listed.sessions.map((session) =>
       // The chief is titled by its name, never by its prompts.
       session.id === chief?.session && chiefTitle
         ? { ...session, chief: true, title: chiefTitle }
@@ -5071,11 +5389,23 @@ export class Agent extends DurableObject<Env> {
     const now = Date.now();
     const keys = [...pulls.keys()];
 
+    // The only list field that changes with time rather than a write: a ready PR stops showing
+    // attention when its cached read is older than READY_FRESH_MS. Expire at the earliest cutoff.
+    this.nextListExpiry = Infinity;
+
     for (let offset = 0; offset < keys.length; offset += 100) {
       const page = await this.ctx.storage.get<CachedPullSummary>(keys.slice(offset, offset + 100));
 
       for (const [key, value] of page) cached.set(key, value);
     }
+
+    for (const value of cached.values())
+      if (value.ready && value.checked > 0 && value.checked + READY_FRESH_MS > now)
+        this.nextListExpiry = Math.min(this.nextListExpiry, value.checked + READY_FRESH_MS);
+
+    void this.ctx.storage
+      .put(SESSIONS_EXPIRY_KEY, this.nextListExpiry)
+      .catch((error) => console.warn("sessions_expiry_failed", exceptionDetails(error)));
 
     if (!this.pullSummaryRefresh) {
       const stale = [...pulls].filter(([key]) => {
@@ -5154,7 +5484,7 @@ export class Agent extends DurableObject<Env> {
       };
     });
 
-    this.sessionsFeed.changed();
+    this.sessionsChanged([String(conversation.value.id)]);
 
     return result;
   }
@@ -5331,6 +5661,36 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.services),
       ),
     ).catch(() => ({}));
+  }
+
+  /**
+   * Translate canonical conversation IDs to the public session IDs listSessions serves. Web
+   * sessions have a UUID alias under `session:`; other origins use their conversation ID.
+   */
+  private async publicSessionIds(ids: readonly string[]) {
+    const wanted = new Set(ids);
+    const found = new Map<string, string>();
+    let start: string | undefined;
+
+    if (!wanted.size) return found;
+
+    do {
+      const page = await this.ctx.storage.list<ConversationId>({
+        prefix: "session:",
+        startAfter: start,
+        limit: 1000,
+      });
+
+      for (const [key, id] of page) {
+        const canonical = String(id);
+
+        if (wanted.has(canonical)) found.set(canonical, key.slice("session:".length));
+      }
+
+      start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+    } while (start);
+
+    return found;
   }
 
   /** Each listed session's conversation ID, by its session (public or conversation) ID. */
@@ -6460,7 +6820,7 @@ export class Agent extends DurableObject<Env> {
         // Armed before the commit, like any call that can start work (see arm()).
         yield* this.arm({ active: true });
 
-        return yield* attempt("schedule.create", () =>
+        const result = yield* attempt("schedule.create", () =>
           this.scheduler.schedule(
             conversation.value.id,
             { prompt: input.content, at: input.at },
@@ -6468,6 +6828,10 @@ export class Agent extends DurableObject<Env> {
             { source: "owner", requestId: input.requestId },
           ),
         );
+
+        this.sessionsChanged([String(conversation.value.id)]);
+
+        return result;
       }),
     );
   }
@@ -6481,9 +6845,13 @@ export class Agent extends DurableObject<Env> {
 
         yield* this.arm({ active: true });
 
-        return yield* attempt("schedule.cancel", () =>
+        const result = yield* attempt("schedule.cancel", () =>
           this.scheduler.cancel(conversation.value.id, scheduleId),
         );
+
+        this.sessionsChanged([String(conversation.value.id)]);
+
+        return result;
       }),
     );
   }
@@ -6514,7 +6882,13 @@ export class Agent extends DurableObject<Env> {
 
         yield* this.arm({ active: true });
 
-        return yield* attempt("ci-wait.cancel", () => this.ciWaiter.cancel(conversation.value.id));
+        const result = yield* attempt("ci-wait.cancel", () =>
+          this.ciWaiter.cancel(conversation.value.id),
+        );
+
+        this.sessionsChanged([String(conversation.value.id)]);
+
+        return result;
       }),
     );
   }

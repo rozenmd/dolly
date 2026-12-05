@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { RequestError, type SavedSession } from "./api";
 import { sessionList } from "./session-list";
-import { watchSessions } from "./session-stream";
+import { watchSessions, type SessionsAction, type SessionsMessage } from "./session-stream";
 import { sidebarSessions } from "./session-threads";
 import { lastPrompted } from "./sidebar-order";
 
@@ -18,6 +18,8 @@ export type ListFailure = { message: string; retrying: boolean };
 export function watchSessionList(
   load: (signal: AbortSignal) => Promise<void>,
   onFailure: (failure: ListFailure) => void,
+  /** Apply an activity delta in place, and tell the watcher whether a refresh is still needed. */
+  onMessage?: (message?: SessionsMessage) => SessionsAction,
 ) {
   const controller = new AbortController();
   let inFlight = false;
@@ -64,9 +66,14 @@ export function watchSessionList(
 
   const now = () => void refresh("now");
   void refresh("startup");
-  const unwatch = watchSessions(() => void refresh("changed"));
+
+  const unwatch = watchSessions((message) => {
+    if ((onMessage?.(message) ?? "refresh") === "refresh") void refresh("changed");
+  });
+
   // Poll only as a safety net for a socket that died quietly.
   const poll = window.setInterval(() => void refresh("poll"), 60_000);
+
   window.addEventListener("focus", now);
   window.addEventListener("online", now);
   document.addEventListener("visibilitychange", now);

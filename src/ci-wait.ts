@@ -1463,6 +1463,8 @@ export class CiWaiter {
     private readonly now: () => number = Date.now,
     /** The sessions a session_turn wait may watch; without it, only CI waits exist. */
     private readonly sessions?: () => SessionWatch,
+    /** Called after a wait is registered or removed, for the list's waitingOn. */
+    private readonly changed: (conversationId: ConversationId) => void = () => {},
   ) {
     this.task = ciWaitTask(reads);
     this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.());
@@ -1633,6 +1635,18 @@ export class CiWaiter {
   }
 
   async waitFor(
+    conversationId: ConversationId,
+    input: WaitForInput,
+    context: Context = BACKGROUND_CONTEXT,
+  ) {
+    const result = await this.waitForInner(conversationId, input, context);
+
+    if (!("error" in result)) this.changed(conversationId);
+
+    return result;
+  }
+
+  private async waitForInner(
     conversationId: ConversationId,
     input: WaitForInput,
     context: Context = BACKGROUND_CONTEXT,
@@ -1842,6 +1856,8 @@ export class CiWaiter {
     const waits = await this.harness.snapshot(CiWaits, conversationId, context);
 
     if (waits?.current) await this.harness.abortTask(waits.current.taskId, context);
+
+    this.changed(conversationId);
 
     return { ...wait, state: "cancelled" };
   }
