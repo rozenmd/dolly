@@ -55,6 +55,10 @@ function prompt(turn: Turn): Prompt | undefined {
  * until the transcript (or the queue) has it. Queue items are matched by submission, never by
  * text: a message queued earlier with the same words would otherwise settle this one.
  *
+ * What one send settles is taken from the sends after it: their `after` moves past the entry it
+ * claimed, and the caller stores that back. Two sends of the same words then keep their own
+ * entries — the first cannot stand in for the second, not even after the first has left the list.
+ *
  * When the server redacted the text, the entry no longer matches what was typed. Then a single
  * send and a single unclaimed redacted prompt are paired: with one of each there is nothing else
  * it could be. A caller asking `exact` skips that pairing: it is a guess, and a failed send it
@@ -74,8 +78,13 @@ export function pendingSends(
   const prompts = turns.flatMap((turn) => prompt(turn) ?? []);
   const claimed = new Set<number>();
   const pending: Sending[] = [];
+  // The newest entry an earlier send settled: a later send is newer than that, never equal to it.
+  let settled = 0;
 
-  for (const item of open) {
+  for (const held of open) {
+    // Earlier sends in this list have taken everything up to here, whether or not they are still
+    // pending: `after` carries that forward once the caller stores this list back.
+    const item = settled > held.after ? { ...held, after: settled } : held;
     const text = item.content.trim();
 
     // Committed after this send, and not already spoken for by an earlier one.
@@ -89,6 +98,7 @@ export function pendingSends(
 
     if (match) {
       claimed.add(match.id);
+      settled = Math.max(settled, match.id);
 
       continue;
     }

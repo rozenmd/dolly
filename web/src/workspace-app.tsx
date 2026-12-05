@@ -182,6 +182,10 @@ export function WorkspaceApp() {
   // What the conversation shows now, for work that resumes after a request (a failed send).
   const latestTranscript = useRef({ turns, queue });
   latestTranscript.current = { turns, queue };
+  // The pending sends as the reconciliation last left them: a stored send knows which entries
+  // earlier sends already took (`after`), which the closure that sent it does not.
+  const latestSends = useRef(sendingPrompts);
+  latestSends.current = sendingPrompts;
 
   const rows = connected
     ? sessions.map((item) => ({
@@ -552,19 +556,25 @@ export function WorkspaceApp() {
     setSelected(routed);
   }, [routed]);
 
-  // A send the conversation now shows is settled: it leaves the pending list for good.
+  // A send the conversation now shows is settled, and what it settled is never a later send's:
+  // store the reconciled list back — pruned, and each remaining send's `after` moved past the
+  // entry an earlier send of the same words claimed.
   useEffect(() => {
-    const shown = new Set(sending.map((item) => item.requestId));
+    const held = sendingPrompts.filter((item) => item.session === selected);
 
-    const settled = sendingPrompts.some(
-      (item) => item.session === selected && !shown.has(item.requestId),
-    );
+    const unchanged =
+      held.length === sending.length &&
+      held.every(
+        (item, index) =>
+          item.requestId === sending[index]?.requestId &&
+          item.after === sending[index]?.after &&
+          item.acked === sending[index]?.acked &&
+          item.submissionId === sending[index]?.submissionId,
+      );
 
-    if (!settled) return;
+    if (unchanged) return;
 
-    setSendingPrompts((current) =>
-      current.filter((item) => item.session !== selected || shown.has(item.requestId)),
-    );
+    setSendingPrompts([...sendingPrompts.filter((item) => item.session !== selected), ...sending]);
   }, [sendingPrompts, sending, selected]);
 
   // Keeps the address on the open session's canonical URL: a bare /session/<id> link, the root
@@ -1072,10 +1082,13 @@ export function WorkspaceApp() {
    * only a match it can be sure of counts, so a failure never drops the owner's draft.
    */
   function stillSending(message: Sending) {
+    const latest =
+      latestSends.current.find((item) => item.requestId === message.requestId) ?? message;
+
     return (
       pendingSends(
-        [message],
-        message.session,
+        [latest],
+        latest.session,
         latestTranscript.current.turns,
         latestTranscript.current.queue,
         { exact: true },

@@ -81,7 +81,7 @@ type Fixture = {
 async function mock(
   page: Page,
   initial: View,
-  answer?: (prompt: Prompt) => { status?: number; error?: string },
+  answer?: (prompt: Prompt) => { status?: number; error?: string } | undefined,
 ): Promise<Fixture> {
   const sent: Prompt[] = [];
   const gates: { release: () => void }[] = [];
@@ -432,4 +432,38 @@ test("sends the same words twice under their own request IDs", async ({ page }) 
   fixture.push({ entries: [userEntry(1, "Continue"), userEntry(2, "Continue")], docs: {} });
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole("article", { name: "user message" })).toHaveCount(2);
+});
+
+test("does not let the first of two identical entries settle the second send", async ({ page }) => {
+  // "Continue" sent twice: the first lands, the second's POST then fails before committing. The
+  // first entry must not pass for the second (which left the pending list when it was shown).
+  let posts = 0;
+
+  const fixture = await mock(page, { entries: [], docs: {} }, () => {
+    posts += 1;
+
+    return posts === 2 ? { status: 502, error: "Request failed; check Worker logs" } : undefined;
+  });
+
+  const { prompt, send, pending } = await open(page, 390);
+
+  await prompt.fill("Continue");
+  await send.click();
+  await prompt.fill("Continue");
+  await send.click();
+  await expect(pending).toHaveCount(2);
+
+  fixture.gates[0].release();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  fixture.push({ entries: [userEntry(1, "Continue")], docs: {} });
+
+  // One entry, and the second send is still not it.
+  await expect(pending).toHaveCount(1);
+  await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
+
+  fixture.gates[1].release();
+  await expect(page.getByText("Request failed; check Worker logs")).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  await expect(prompt).toHaveValue("Continue");
+  await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
 });
