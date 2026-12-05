@@ -584,7 +584,10 @@ app.get("/api/sessions", (c) =>
       );
 
       if (validators && !page.notModified)
-        console.info("session_list_conditional_200", {
+        console.info({
+          event: "session_list_conditional_200",
+          message: "session_list_conditional_200",
+          ...page.bump,
           scope,
           ...listMiss(validators, page.version, page.reason),
         });

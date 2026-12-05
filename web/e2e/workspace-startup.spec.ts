@@ -1,4 +1,4 @@
-import { readSessions } from "../src/lib/api";
+import { readSessionCache } from "../src/lib/api";
 import { expect, test, type Page } from "./browser";
 
 const auth = {
@@ -358,9 +358,9 @@ for (const [width, height] of [
       });
 
       const cached = async () =>
-        readSessions(
-          await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v1") ?? "[]"),
-        );
+        readSessionCache(
+          await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? ""),
+        )?.rows ?? [];
 
       await page.goto("/");
       await expect.poll(list.calls).toBe(1);

@@ -1,16 +1,43 @@
-import { writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "./browser";
+
+// Read local Miniflare storage out of band: no request wakes the Agent or warms another scope.
+function fillState() {
+  const dir = new URL("../../.cloudflare/list-traffic/v3/do/dolly-Agent/", import.meta.url);
+  const files = readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.sqlite$/.test(f));
+  expect(files).toHaveLength(1);
+  const db = new DatabaseSync(new URL(files[0], dir), { readOnly: true });
+  try {
+    return db
+      .prepare(`SELECT count(*) AS stored, count(*) FILTER (WHERE archived) AS archived,
+      count(*) FILTER (WHERE archived AND json_extract(row,'$.promptedAt') IS NOT NULL) AS backfilled,
+      (SELECT value FROM session_list_meta WHERE key='filled') AS filled FROM session_list`)
+      .get();
+  } finally {
+    db.close();
+  }
+}
 
 // Scripted WRITES, not a hand-authored feed. Both fetch and WS hit local workerd.
 test("list traffic in a visible settled tab", async ({ page }) => {
   const base = process.env.E2E_BASE_URL!;
   if (new URL(base).hostname !== "127.0.0.1")
     throw Error("Benchmark requires isolated loopback Worker");
+  const idleFill = process.env.LIST_TRAFFIC_SCENARIO === "idle-fill";
   const hidden = process.env.LIST_TRAFFIC_SCENARIO === "review";
   const trace = [];
-  let phase = "startup";
-  const record = (data) => trace.push({ ms: performance.now(), phase, ...data });
+  let phase = idleFill ? "idle-fill" : "startup";
+  const saveTrace = () =>
+    writeFileSync(
+      process.env.LIST_TRAFFIC_TRACE ?? "/tmp/list-traffic.json",
+      JSON.stringify(trace, null, 2),
+    );
+  const record = (data) => {
+    trace.push({ ms: performance.now(), phase, ...data });
+    if (idleFill) saveTrace(); // Preserve observations even if the remote CDP connection drops.
+  };
   const write = async (action, n = 0) => {
     const r = await fetch(
       new URL(`/__bench?action=${action}&n=${n}&hidden=${Number(hidden)}`, base),
@@ -20,7 +47,8 @@ test("list traffic in a visible settled tab", async ({ page }) => {
     record({ action, n });
     return r.json();
   };
-  const selected = await write("seed");
+  const selected = await write(idleFill ? "seed-idle-fill" : "seed");
+  if (idleFill) record({ fillBefore: fillState() });
   const sockets = [];
   await page.routeWebSocket("**/api/events", (route) => {
     const socket = new WebSocket(new URL("/api/events", base).href.replace(/^http/, "ws"));
@@ -40,6 +68,7 @@ test("list traffic in a visible settled tab", async ({ page }) => {
     const req = route.request();
     const u = new URL(req.url());
     const ev = {
+      started: performance.now(),
       method: req.method(),
       path: u.pathname + u.search,
       validator: req.headers()["if-none-match"] ?? null,
@@ -47,12 +76,118 @@ test("list traffic in a visible settled tab", async ({ page }) => {
     const r = await fetch(new URL(u.pathname + u.search, base), { headers: req.headers() });
     const body = Buffer.from(await r.arrayBuffer());
     const headers = Object.fromEntries(r.headers);
+    record({
+      ...(idleFill && { fill: fillState() }),
+      ...ev,
+      status: r.status,
+      bytes: body.length,
+      headers: { ...headers },
+      body: body.toString(),
+    });
     for (const name of ["content-encoding", "transfer-encoding", "content-length"])
       delete headers[name];
-    record({ ...ev, status: r.status, bytes: body.length, headers, body: body.toString() });
     await route.fulfill({ status: r.status, body, headers });
   });
   await page.setViewportSize({ width: 1280, height: 800 });
+  if (idleFill) {
+    // Observe real time and tab visibility without advancing clocks, dispatching focus,
+    // synthesizing polls, or sending any requests to workerd during the idle window.
+    await page.route("**/api/**", (route) => {
+      const req = route.request();
+      if (!["GET", "HEAD"].includes(req.method()))
+        record({ browserWrite: req.method(), path: new URL(req.url()).pathname });
+      // Observe only. The CDP fixture falls through to the next route or real proxy.
+    });
+    await page.addInitScript(() => {
+      globalThis.idleFillWindow = {
+        entry: localStorage.getItem("dolly.sessions.cache.v2"),
+        cache: localStorage.getItem("dolly.sessions.cache.v1"),
+        validator: localStorage.getItem("dolly.sessions.version.v1"),
+        visibility: [document.visibilityState],
+      };
+      document.addEventListener("visibilitychange", () =>
+        globalThis.idleFillWindow.visibility.push(document.visibilityState),
+      );
+    });
+    try {
+      await page.goto("/feed"); // No selected transcript, seen write or targeted /row lookup.
+      await expect.poll(() => sockets[0]?.readyState).toBe(1);
+      await expect.poll(() => trace.some((e) => e.method)).toBe(true);
+      // Keep the remote debugger transport alive without touching the page or sending a
+      // request to the Worker. Browser.getVersion reads only browser-process metadata.
+      const end = performance.now() + 123000;
+      while (performance.now() < end) {
+        await delay(Math.min(15000, end - performance.now()));
+        await page.session.connection.send("Browser.getVersion");
+      }
+      record({
+        fillAfter: fillState(),
+        tab: await page.evaluate(() => globalThis.idleFillWindow),
+        persisted: await page.evaluate(() => ({
+          entry: localStorage.getItem("dolly.sessions.cache.v2"),
+          rows: localStorage.getItem("dolly.sessions.cache.v1"),
+          version: localStorage.getItem("dolly.sessions.version.v1"),
+        })),
+      });
+      const requests = trace.filter((e) => e.method);
+      const [startup, ...polls] = requests;
+      const after = trace.at(-1);
+      expect(trace.filter((e) => e.browserWrite)).toEqual([]);
+      expect(sockets.map((s) => s.readyState)).toEqual([WebSocket.OPEN]);
+      expect(after.tab).toEqual({
+        entry: null,
+        cache: null,
+        validator: null,
+        visibility: ["visible"],
+      });
+      const lastVersion = Number(requests.at(-1).headers.etag.split(":")[0].slice(1));
+      const persisted = after.persisted;
+      if (process.env.LIST_TRAFFIC_LEGACY_CACHE === "1") {
+        expect(persisted.entry).toBeNull();
+        expect(persisted.version).toBe(String(lastVersion));
+        expect(JSON.parse(persisted.rows).map((r) => r.id)).toEqual([selected]);
+      } else {
+        const entry = JSON.parse(persisted.entry);
+        expect(entry.version).toBe(lastVersion);
+        expect(entry.activeCount).toBe(1);
+        expect(entry.rows.map((r) => r.id)).toEqual([selected]);
+        expect([persisted.rows, persisted.version]).toEqual([null, null]);
+      }
+      expect(trace.find((e) => e.fillBefore).fillBefore).toMatchObject({
+        archived: 0,
+        filled: null,
+      });
+      expect(after.fillAfter).toMatchObject({ archived: 128, backfilled: 128, stored: 129 });
+      expect(after.fillAfter.filled).toBeTruthy();
+      expect(
+        requests.every((e) => e.method === "GET" && e.path === "/api/sessions?scope=active"),
+      ).toBe(true);
+      expect(startup).toMatchObject({ validator: null, status: 200 });
+      expect(JSON.parse(startup.body).map((row) => row.id)).toEqual([selected]);
+      expect(JSON.parse(startup.headers["x-dolly-counts"])).toMatchObject({
+        active: 1,
+        archived: 128,
+      });
+      expect(startup.headers.etag).toMatch(/^"[1-9]\d*:active"$/);
+      expect(polls).toHaveLength(2);
+      for (const [i, poll] of polls.entries()) {
+        expect(Math.abs(poll.started - startup.started - (i + 1) * 60000)).toBeLessThan(4000);
+        expect(poll).toMatchObject({
+          validator: startup.headers.etag,
+          status: 304,
+          bytes: 0,
+          headers: { etag: startup.headers.etag },
+        });
+      }
+      // A startup announcement of the returned version is fine; a later generation isn't.
+      const version = Number(startup.headers.etag.split(":")[0].slice(1));
+      expect(trace.filter((e) => e.frame && JSON.parse(e.frame).version > version)).toEqual([]);
+    } finally {
+      saveTrace();
+      for (const socket of sockets) socket.close();
+    }
+    return;
+  }
   await page.goto(`/session/${selected}`);
   await expect.poll(() => sockets[0]?.readyState).toBe(1);
   await expect
@@ -122,10 +257,7 @@ test("list traffic in a visible settled tab", async ({ page }) => {
       expect((await review.json()).activity).toBe("Running echo benchmark-20");
     }
   } finally {
-    writeFileSync(
-      process.env.LIST_TRAFFIC_TRACE ?? "/tmp/list-traffic.json",
-      JSON.stringify(trace, null, 2),
-    );
+    saveTrace();
     for (const socket of sockets) socket.close();
   }
 });

@@ -223,7 +223,7 @@ suite("session list benchmark", async () => {
 
       // A second build sees the same rows and reused summaries; clear the in-memory list cache
       // by moving the version, as any real write would.
-      agent["sessionsChanged"]();
+      agent["sessionsChanged"]("writer:metadata");
       Object.assign(counts, counter());
       const warmStart = performance.now();
       const sessions = await agent.sessions();

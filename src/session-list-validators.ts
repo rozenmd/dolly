@@ -43,5 +43,10 @@ export function listMiss(
     first,
   );
 
-  return { reason: "etag_mismatch", difference: version - nearest.version, weak: nearest.weak };
+  return {
+    reason: "etag_mismatch",
+    difference: version - nearest.version,
+    weak: nearest.weak,
+    clientVersionZero: nearest.version === 0,
+  };
 }

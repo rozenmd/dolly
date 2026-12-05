@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { expect, test, type Page } from "./browser";
-import { Snapshot } from "../src/lib/api";
+import { readSessionCache, Snapshot } from "../src/lib/api";
 
 /**
  * A send is optimistic: the composer clears and the message shows in the conversation as pending
@@ -466,4 +466,45 @@ test("does not let the first of two identical entries settle the second send", a
   await expect(pending).toHaveCount(0);
   await expect(prompt).toHaveValue("Continue");
   await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
+});
+
+test("an acknowledged send keeps its sidebar row on remount without certifying its local edit", async ({
+  page,
+}) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const offered: (string | undefined)[] = [];
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/sessions?scope=active", async (route) => {
+    offered.push(route.request().headers()["if-none-match"]);
+
+    if (offered.length > 1) await release.promise;
+
+    return route.fulfill({ json: [session], headers: { ETag: '"40:active"' } });
+  });
+  const { prompt, send } = await open(page, 1280);
+
+  const cached = async () =>
+    readSessionCache(
+      await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? ""),
+    );
+
+  expect((await cached())?.proof?.version).toBe(40);
+  await prompt.fill("Check the build");
+  await send.click();
+  await expect.poll(() => fixture.gates.length).toBe(1);
+  fixture.gates[0].release();
+  await expect.poll(async () => Boolean((await cached())?.rows[0]?.promptedAt)).toBe(true);
+  const edited = await cached();
+  expect(edited?.proof?.version).toBeUndefined();
+
+  try {
+    await page.reload();
+    await expect.poll(() => offered.length).toBe(2);
+    expect(await cached()).toEqual(edited);
+    expect(offered).toEqual([undefined, undefined]);
+  } finally {
+    release.resolve();
+  }
+
+  await expect.poll(async () => (await cached())?.proof?.version).toBe(40);
 });

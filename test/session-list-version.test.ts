@@ -99,11 +99,15 @@ it("publishes a fresh version when a full build replaces a different served body
   expect((await old.json<{ title: string }[]>())[0]?.title).toBe("Unannounced");
 });
 
-it("does not reuse an ETag after eviction loses the baseline", async () => {
+it("does not reuse an ETag after eviction when the scope has no saved proof", async () => {
   await seed();
   const first = await list();
   const etag = first.headers.get("ETag")!;
 
+  await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
+    // As on an upgrade from a release that never recorded a body/count witness.
+    state.storage.kv.delete("session-list-proof:all");
+  });
   await abortAllDurableObjects();
 
   const rebuilt = await list();
@@ -308,7 +312,7 @@ it("announces activity as a delta and other changes as a version-only refetch", 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    agent["sessionsChanged"]([id], [{ id, activity: "Editing checkout.tsx" }]);
+    agent["sessionsChanged"]("writer:activity", [id], [{ id, activity: "Editing checkout.tsx" }]);
   });
 
   await expect.poll(() => messages.length).toBe(1);
@@ -319,7 +323,7 @@ it("announces activity as a delta and other changes as a version-only refetch", 
   expect(messages[0]!.version).toBeGreaterThan(messages[0]!.previous!);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    agent["sessionsChanged"]([id]);
+    agent["sessionsChanged"]("writer:metadata", [id]);
   });
 
   await expect.poll(() => messages.length, { timeout: 3_000 }).toBe(2);
@@ -352,13 +356,13 @@ it("does not let activity after a structural change hide the refetch", async () 
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     // Establish the leading-edge timestamp, then structure + activity inside one trailing window.
-    agent["sessionsChanged"]([id], [{ id, activity: "One" }]);
+    agent["sessionsChanged"]("writer:activity", [id], [{ id, activity: "One" }]);
   });
   await expect.poll(() => messages.length).toBe(1);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    agent["sessionsChanged"]([id]);
-    agent["sessionsChanged"]([id], [{ id, activity: "Two" }]);
+    agent["sessionsChanged"]("writer:metadata", [id]);
+    agent["sessionsChanged"]("writer:activity", [id], [{ id, activity: "Two" }]);
   });
 
   await expect.poll(() => messages.length, { timeout: 3_000 }).toBeGreaterThan(1);
