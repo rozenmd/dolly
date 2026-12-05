@@ -2794,12 +2794,9 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(
       Effect.flatMap(GitHubAuth, (auth) => auth.session(token)).pipe(
         Effect.provide(this.services),
-        Effect.catchTag("OperationError", (error) =>
-          Effect.logError({
-            event: "auth_session_failed",
-            operation: error.operation,
-            error: exceptionDetails(error),
-          }).pipe(Effect.as(null)),
+        // A failed session read is not a sign-out. Propagate it to the HTTP 5xx handler.
+        Effect.tapError((error) =>
+          Effect.logError({ event: "auth_session_failed", operation: error.operation }),
         ),
       ),
     );

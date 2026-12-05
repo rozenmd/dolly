@@ -132,11 +132,15 @@ it("verifies the signature, issuer, audience and expiration before reaching the 
   expect((await request("not.a.jwt")).status).toBe(401);
 });
 
-it("fails closed on certificate errors without exposing assertions", async () => {
-  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("unavailable", { status: 503 }));
+it.each([
+  ["non-OK response", () => new Response("unavailable", { status: 503 })],
+  ["malformed JSON", () => new Response("{")],
+  ["invalid key set", () => Response.json({ keys: "invalid" })],
+] as const)("returns 503 on %s without exposing assertions", async (_, responseForKeys) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(responseForKeys());
   const jwt = await sign(claims(), privateKey, "RS256");
   const response = await request(jwt);
-  expect(response.status).toBe(401);
+  expect(response.status).toBe(503);
   expect(await response.text()).not.toContain(jwt);
 });
 
@@ -152,7 +156,7 @@ it("rejects certificate redirects without following them", async () => {
   });
 
   const response = await request(await sign(claims(), privateKey, "RS256"));
-  expect(response.status).toBe(401);
+  expect(response.status).toBe(503);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -204,7 +208,7 @@ it("times out and aborts a stalled certificate fetch", async () => {
 
       yield* Deferred.await(started);
       yield* TestClock.adjust("6 seconds");
-      expect(yield* Fiber.join(fiber)).toBe("denied");
+      expect(yield* Fiber.join(fiber)).toBe("unavailable");
       expect(aborted).toBe(true);
     }).pipe(Effect.provide(TestClock.layer())),
   );

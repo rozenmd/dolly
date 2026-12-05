@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import api from "./index";
-import { authorizeAccess } from "./access";
+import { accessFailure, authorizeAccess } from "./access";
 import start from "../web/server";
 import type { Env } from "./env";
 
@@ -28,16 +28,11 @@ export default {
       signal: request.signal,
     });
 
-    if (access !== "allowed")
-      return Response.json(
-        {
-          error:
-            access === "unconfigured"
-              ? "Configure Cloudflare Access before using the web app"
-              : "Cloudflare Access authentication required",
-        },
-        { status: access === "unconfigured" ? 503 : 401, headers: { "Cache-Control": "no-store" } },
-      );
+    if (access !== "allowed") {
+      const { error, status } = accessFailure(access, "web app");
+
+      return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
+    }
 
     const asset = await env.ASSETS.fetch(request);
 

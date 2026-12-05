@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type * as Schema from "effect/Schema";
+import { headers as signedIn, signIn } from "./session";
 import { DEVICE_FLOW_DISABLED } from "../src/github-auth";
 
 const keys = await crypto.subtle.generateKey(
@@ -320,4 +321,20 @@ describe("GitHub sign-in", () => {
       });
     });
   });
+});
+
+it("does not misreport an owner lookup error as a signed-out session", async () => {
+  await signIn();
+  // The cookie is valid, but storage can't supply a usable owner record.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("auth:owner", { id: "invalid" });
+  });
+  const url = "https://worker/api/sessions?scope=active";
+  const failed = await SELF.fetch(url, { headers: signedIn });
+  expect(failed.status).toBe(502);
+  expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
+
+  await signIn();
+  expect((await SELF.fetch(url, { headers: signedIn })).status).toBe(200);
+  expect((await SELF.fetch(url)).status).toBe(401);
 });
