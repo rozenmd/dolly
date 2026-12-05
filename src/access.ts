@@ -77,31 +77,33 @@ const ACCESS_KEY_TTL_MS = 10 * 60_000;
 
 /**
  * An unknown `kid` may mean the team rotated keys, so one immediate refetch is worth it — but at
- * most once per window, so assertions with made-up `kid`s cannot turn into one fetch per request.
+ * most one recovery attempt per window if the original fails or stalls.
  */
 const ACCESS_KEY_REFETCH_FLOOR_MS = 30_000;
+const ACCESS_KEY_RECOVERY_DELAY_MS = 500;
 
 type AccessSigningKey = JsonWebKey & { kid?: string };
+
+type Rotation = {
+  at: number;
+  state: "pending" | "failed" | "checked";
+  recovery: boolean;
+};
 
 type AccessKeySet = {
   keys: AccessSigningKey[];
   /** The key set is only used to verify while `Date.now() < expiresAt`. */
   expiresAt: number;
   /** When an unknown `kid` last forced a refetch, successful or not. */
-  refetchedAt: number;
+  rotation?: Rotation | undefined;
+  generation: number;
 };
 
 /** Keyed by the certs URL: the same isolate may in principle serve more than one Access team. */
 const accessKeySets = new Map<string, AccessKeySet>();
 
-type AccessKeyFetch = {
-  promise: Promise<AccessSigningKey[]>;
-  /** The request whose abort signal ends this shared fetch. */
-  signal?: AbortSignal;
-};
-
-/** A fetch in progress, shared by every verification waiting on the same certs URL. */
-const accessKeyFetches = new Map<string, AccessKeyFetch>();
+// Cache data, never a promise or signal owned by another Worker request.
+let generation = 0;
 
 /**
  * Tests start from a cold isolate cache so each scenario counts its own fetches. Production never
@@ -109,7 +111,6 @@ const accessKeyFetches = new Map<string, AccessKeyFetch>();
  */
 export const resetAccessKeyCache = () => {
   accessKeySets.clear();
-  accessKeyFetches.clear();
 };
 
 /**
@@ -126,97 +127,89 @@ function keySetLifetimeMs(response: Response) {
     : Math.min(ACCESS_KEY_TTL_MS, Number(maxAge) * 1_000);
 }
 
-async function startAccessKeyFetch(certsUrl: string, init: RequestInit) {
-  const promise = (async () => {
-    const response = await fetch(certsUrl, init);
+async function accessSigningKeys(certsUrl: string, kid: string, signal: AbortSignal) {
+  let backoff = 25;
 
-    if (!response.ok) throw new Error(`failed to fetch JWKS from ${certsUrl}`);
-
-    const certificates = Schema.decodeUnknownOption(AccessCertificates)(await response.json());
-
-    if (Option.isNone(certificates)) throw new Error(`invalid JWKS response from ${certsUrl}`);
-
-    const keys = certificates.value.keys.map(signingKey);
+  while (true) {
     const cached = accessKeySets.get(certsUrl);
+    const now = Date.now();
 
-    // Only a successful fetch replaces the key set or extends its freshness: a failed refetch must
-    // never make stale keys usable, and verification fails closed instead.
-    accessKeySets.set(certsUrl, {
-      keys,
-      expiresAt: Date.now() + keySetLifetimeMs(response),
-      refetchedAt: cached?.refetchedAt ?? 0,
-    });
+    if (!cached || cached.expiresAt <= now) return loadKeys(certsUrl, signal);
 
-    return keys;
-  })();
+    if (cached.keys.some((key) => key.kid === kid)) return cached.keys;
 
-  const fetching: AccessKeyFetch = { promise, signal: init.signal ?? undefined };
+    const rotation = cached.rotation;
+    const withinFloor = rotation !== undefined && now - rotation.at < ACCESS_KEY_REFETCH_FLOOR_MS;
 
-  accessKeyFetches.set(certsUrl, fetching);
+    if (withinFloor) {
+      if (rotation.state === "checked") return cached.keys;
 
-  try {
-    return await promise;
-  } finally {
-    if (accessKeyFetches.get(certsUrl) === fetching) accessKeyFetches.delete(certsUrl);
-  }
-}
+      if (rotation.state === "failed" && rotation.recovery)
+        throw new Error("Access signing-key refresh unavailable");
 
-/**
- * A shared fetch runs with the signal of the request that started it. When that request times out
- * or disconnects first, its abort must not deny waiters that still have time left: such a waiter
- * retries once with its own signal instead.
- */
-async function fetchAccessKeys(
-  certsUrl: string,
-  init: RequestInit,
-  retried = false,
-  failed?: AccessKeyFetch,
-): Promise<AccessSigningKey[]> {
-  const shared = accessKeyFetches.get(certsUrl);
+      // Observe only settled cache data, using a timer and deadline owned by this request.
+      // Allow one independent recovery fetch if the leader failed or disappeared mid-I/O.
+      if (
+        rotation.state === "pending" &&
+        (rotation.recovery || now - rotation.at < ACCESS_KEY_RECOVERY_DELAY_MS)
+      ) {
+        await scheduler.wait(backoff, { signal });
+        backoff = Math.min(250, 2 * backoff);
+        continue;
+      }
+    }
 
-  if (shared !== undefined && shared !== failed) {
+    const attempt: Rotation = {
+      at: withinFloor ? rotation.at : now,
+      state: "pending",
+      recovery: withinFloor,
+    };
+
+    cached.rotation = attempt;
+
     try {
-      return await shared.promise;
+      return await loadKeys(certsUrl, signal, attempt);
     } catch (cause) {
-      const signal = init.signal ?? undefined;
-
-      if (!retried && signal?.aborted !== true && shared.signal?.aborted === true)
-        return fetchAccessKeys(certsUrl, init, true, shared);
-
+      attempt.state = "failed";
       throw cause;
     }
   }
-
-  return startAccessKeyFetch(certsUrl, init);
 }
 
-/**
- * The cached keys to verify against, refreshing when they are stale or when a rotation may explain
- * an unknown `kid`. Returns no keys rather than throwing for a token that cannot even name a key:
- * Hono rejects it before it would have fetched certs, so invalid assertions never cause a fetch.
- */
-async function accessSigningKeys(certsUrl: string, keyId: string | undefined, init: RequestInit) {
-  const cached = accessKeySets.get(certsUrl);
-  const fresh = cached !== undefined && cached.expiresAt > Date.now();
-  const known = keyId !== undefined && cached?.keys.some((key) => key.kid === keyId);
+async function loadKeys(
+  certsUrl: string,
+  signal: AbortSignal,
+  rotation?: Rotation,
+  retried = false,
+): Promise<AccessSigningKey[]> {
+  const started = ++generation;
+  const response = await fetch(certsUrl, { signal, redirect: "manual" });
 
-  if (fresh && known) return cached.keys;
+  if (!response.ok) throw new Error(`Access signing-key service returned ${response.status}`);
+  const certificates = Schema.decodeUnknownOption(AccessCertificates)(await response.json());
 
-  if (keyId === undefined) return [];
+  if (Option.isNone(certificates)) throw new Error("Invalid Access signing-key response");
+  const keys = certificates.value.keys.map(signingKey);
+  const latest = accessKeySets.get(certsUrl);
 
-  if (accessKeyFetches.has(certsUrl)) return fetchAccessKeys(certsUrl, init);
+  // A slower, older fetch must not undo a rotation seen by a later request.
+  if (!latest || latest.generation < started) {
+    accessKeySets.set(certsUrl, {
+      keys,
+      expiresAt: Date.now() + keySetLifetimeMs(response),
+      generation: started,
+      rotation: rotation && { ...rotation, state: "checked" },
+    });
+  } else {
+    if (latest.expiresAt > Date.now()) return latest.keys;
 
-  if (fresh && cached) {
-    const now = Date.now();
-
-    if (now - cached.refetchedAt < ACCESS_KEY_REFETCH_FLOOR_MS) return cached.keys;
-
-    // Record the attempt before fetching, so concurrent or repeated unknown kids share the floor
-    // even when the refetch fails.
-    cached.refetchedAt = now;
+    // Neither an old generation nor an expired newer entry establishes current trust.
+    // Fetch again on our own signal, once, without extending either entry's lifetime.
+    if (!retried) return loadKeys(certsUrl, signal, latest.rotation, true);
+    throw new Error("Superseding Access signing keys have expired");
   }
 
-  return fetchAccessKeys(certsUrl, init);
+  return keys;
 }
 
 /**
@@ -226,7 +219,11 @@ async function accessSigningKeys(certsUrl: string, keyId: string | undefined, in
  */
 function assertionKeyId(assertion: string) {
   try {
-    const header = Schema.decodeUnknownSync(AccessTokenHeader)(decode(assertion).header);
+    const { header: raw, payload } = decode(assertion);
+    const header = Schema.decodeUnknownSync(AccessTokenHeader)(raw);
+
+    if (!Schema.is(AccessClaims)(payload) || payload.exp <= Math.floor(Date.now() / 1_000))
+      return undefined;
 
     return header.alg === "RS256" &&
       (header.typ === undefined || header.typ === "JWT") &&
@@ -261,30 +258,51 @@ export const authorizeAccess = Effect.fn("Access.authorize")(function* (
   const { team, audience } = configured.value;
   const certsUrl = `https://${team}/cdn-cgi/access/certs`;
 
-  return yield* attempt("access.verify", async (signal) => {
-    const keys = await accessSigningKeys(certsUrl, assertionKeyId(assertion), {
-      signal,
-      redirect: "manual",
-    });
+  const kid = assertionKeyId(assertion);
 
-    return verifyWithJwks(
-      assertion,
-      {
+  if (kid === undefined) return "denied";
+
+  return yield* attempt("access.verify", async (signal) => {
+    const keys = await accessSigningKeys(certsUrl, kid, signal);
+
+    try {
+      await verifyWithJwks(assertion, {
         keys,
         allowedAlgorithms: ["RS256"],
         verification: { iss: `https://${team}`, aud: audience },
-      },
-      { signal, redirect: "manual" },
-    );
+      });
+
+      return "allowed" as const;
+    } catch (cause) {
+      // Hono's Jwt* errors reject the assertion. A verifier/runtime failure is not a sign-out.
+      if (cause instanceof Error && cause.name.startsWith("Jwt")) return "denied" as const;
+      throw cause;
+    }
   }).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(AccessClaims)),
     Effect.timeout("5 seconds"),
-    Effect.tapError((cause) =>
+    Effect.catch((cause) =>
       Effect.logWarning({
         event: "access_verification_failed",
+        operation: "access.verify",
         error: exceptionDetails(cause, [assertion]),
-      }),
+      }).pipe(Effect.as("unavailable" as const)),
     ),
-    Effect.match({ onSuccess: () => "allowed" as const, onFailure: () => "denied" as const }),
   );
 });
+
+/** All three HTTP gates distinguish an invalid identity from an unavailable verifier. */
+export function accessFailure(result: "unconfigured" | "unavailable" | "denied", target = "API") {
+  if (result === "unconfigured")
+    return {
+      status: 503,
+      error: `Configure Cloudflare Access before using the ${target}`,
+    } as const;
+
+  if (result === "unavailable")
+    return {
+      status: 503,
+      error: "Cloudflare Access verification is temporarily unavailable",
+    } as const;
+
+  return { status: 401, error: "Cloudflare Access authentication required" } as const;
+}

@@ -12,7 +12,7 @@ import { githubRoutes, githubSetupRoutes } from "./github-routes";
 import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
-import { authorizeAccess } from "./access";
+import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
@@ -149,11 +149,12 @@ app.use("/api/*", async (c, next) => {
     signal: c.req.raw.signal,
   });
 
-  if (access === "unconfigured")
-    return c.json({ error: "Configure Cloudflare Access before using the API" }, 503);
+  if (access !== "allowed") {
+    const { status, error } = accessFailure(access);
 
-  if (access === "denied")
-    return c.json({ error: "Cloudflare Access authentication required" }, 401);
+    return c.json({ error }, status);
+  }
+
   await next();
 });
 

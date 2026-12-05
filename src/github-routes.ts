@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { authorizeAccess } from "./access";
+import { accessFailure, authorizeAccess } from "./access";
 import { WebhookSetup } from "./github-webhook";
 import { GitHubRequest, GitHubSetup, GitHubAccounts, EnrollRepository } from "./github-contracts";
 import { rpc } from "./operations";
@@ -24,11 +24,12 @@ githubSetupRoutes.use("/api/setup/github/*", async (c, next) => {
     signal: c.req.raw.signal,
   });
 
-  if (access !== "allowed")
-    return c.json(
-      { error: "Cloudflare Access authentication required" },
-      access === "unconfigured" ? 503 : 401,
-    );
+  if (access !== "allowed") {
+    const { status, error } = accessFailure(access);
+
+    return c.json({ error }, status);
+  }
+
   c.header("Referrer-Policy", "no-referrer");
   c.header(
     "Content-Security-Policy",

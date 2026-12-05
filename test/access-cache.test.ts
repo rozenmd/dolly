@@ -87,7 +87,8 @@ function verify(assertion: string) {
 
 /** Serves a certificate set and counts how often verification actually fetches it. */
 function certificates(
-  respond: (call: number) => Response = () => Response.json({ keys: [first.public] }),
+  respond: (call: number) => Response | Promise<Response> = () =>
+    Response.json({ keys: [first.public] }),
 ) {
   const calls = { fetches: 0 };
 
@@ -172,6 +173,125 @@ it("refetches once for an unknown kid and then verifies with the rotated key", a
   expect(calls.fetches).toBe(2);
 });
 
+it("does not roll back a newer key set when an older cold fetch completes last", async () => {
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<Response>();
+
+  const calls = certificates((call) => {
+    if (call === 1) {
+      started.resolve();
+
+      return stalled.promise;
+    }
+
+    return Response.json({ keys: [rotated.public] });
+  });
+
+  const oldAssertion = await token();
+  const newAssertion = await token({}, rotated.private);
+  const older = verify(oldAssertion);
+  await started.promise;
+
+  try {
+    expect(await verify(newAssertion)).toBe("allowed");
+  } finally {
+    stalled.resolve(Response.json({ keys: [first.public] }));
+  }
+
+  expect(await older).toBe("denied");
+  expect(await verify(newAssertion)).toBe("allowed");
+  expect(calls.fetches).toBe(2);
+});
+
+it.each(["healthy", "stalled", "failed"] as const)(
+  "allows concurrent rotated-key requests when the first refresh is %s",
+  async (state) => {
+    const started = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<Response>();
+    const fresh = () => Response.json({ keys: [rotated.public] });
+
+    const calls = certificates((call) => {
+      if (call === 1) return Response.json({ keys: [first.public] });
+
+      if (call === 2) {
+        started.resolve();
+
+        return stalled.promise;
+      }
+
+      return fresh();
+    });
+
+    expect(await verify(await token())).toBe("allowed");
+    const assertion = await token({}, rotated.private);
+    const earlier = verify(assertion);
+    await started.promise;
+    const followers = Array.from({ length: 6 }, () => verify(assertion));
+
+    if (state === "healthy") stalled.resolve(fresh());
+
+    if (state === "failed") stalled.resolve(new Response(null, { status: 503 }));
+
+    try {
+      expect(await Promise.all(followers)).toEqual(Array(6).fill("allowed"));
+    } finally {
+      stalled.resolve(fresh());
+    }
+
+    expect(await earlier).toBe(state === "failed" ? "unavailable" : "allowed");
+    expect(calls.fetches).toBe(state === "healthy" ? 2 : 3);
+  },
+);
+
+it("bounds rotation recovery attempts during a sustained key service outage", async () => {
+  const calls = certificates((call) =>
+    call === 1 ? Response.json({ keys: [first.public] }) : new Response(null, { status: 503 }),
+  );
+
+  expect(await verify(await token())).toBe("allowed");
+  const assertion = await token({}, rotated.private);
+
+  for (let i = 0; i < 8; i++) expect(await verify(assertion)).toBe("unavailable");
+  expect(calls.fetches).toBe(3); // warm-up, refresh, recovery
+});
+
+it("allows overlapping non-cacheable cert responses without making them reusable", async () => {
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<Response>();
+
+  const fresh = () =>
+    Response.json({ keys: [first.public] }, { headers: { "Cache-Control": "max-age=0" } });
+
+  const calls = certificates((call) => {
+    if (call !== 1) return fresh();
+    started.resolve();
+
+    return stalled.promise;
+  });
+
+  const assertion = await token();
+  const earlier = verify(assertion);
+  await started.promise;
+
+  try {
+    expect(await verify(assertion)).toBe("allowed");
+  } finally {
+    stalled.resolve(fresh());
+  }
+
+  expect(await earlier).toBe("allowed");
+  const completed = calls.fetches;
+  expect(completed).toBeLessThanOrEqual(3);
+  expect(await verify(assertion)).toBe("allowed");
+  expect(calls.fetches).toBe(completed + 1);
+});
+
+it("denies an already-expired assertion without consulting an unavailable cert service", async () => {
+  const calls = certificates(() => new Response(null, { status: 503 }));
+  expect(await verify(await token({ exp: Math.floor(Date.now() / 1_000) }))).toBe("denied");
+  expect(calls.fetches).toBe(0);
+});
+
 it("does not refetch repeated unknown kids within the floor", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
@@ -219,7 +339,7 @@ it("still rejects expired, wrong-audience, wrong-issuer and badly signed tokens 
 it("rejects when certificates cannot be fetched and nothing is cached", async () => {
   const calls = certificates(() => new Response("unavailable", { status: 503 }));
 
-  expect(await verify(await token())).toBe("denied");
+  expect(await verify(await token())).toBe("unavailable");
   expect(calls.fetches).toBe(1);
 });
 
@@ -239,10 +359,10 @@ it("does not fall back to stale keys when refreshing them fails", async () => {
   expect(calls.fetches).toBe(1);
 
   vi.setSystemTime(new Date("2026-01-01T00:10:01.000Z"));
-  expect(await verify(assertion)).toBe("denied");
+  expect(await verify(assertion)).toBe("unavailable");
   expect(calls.fetches).toBe(2);
 
-  expect(await verify(assertion)).toBe("denied");
+  expect(await verify(assertion)).toBe("unavailable");
   expect(calls.fetches).toBe(3);
 });
 
@@ -256,7 +376,7 @@ it("keeps cached trust when a rotation refetch fails", async () => {
   expect(await verify(assertion)).toBe("allowed");
   expect(calls.fetches).toBe(1);
 
-  expect(await verify(await token({}, rotated.private))).toBe("denied");
+  expect(await verify(await token({}, rotated.private))).toBe("unavailable");
   expect(calls.fetches).toBe(2);
 
   // The failed refetch left the fresh, unextended key set alone: the original key still verifies.
@@ -264,81 +384,60 @@ it("keeps cached trust when a rotation refetch fails", async () => {
   expect(calls.fetches).toBe(2);
 });
 
-it("shares one in-flight fetch between concurrent verifications", async () => {
-  const calls = { fetches: 0 };
-  let release = () => {};
+// app.request exercises the HTTP handler in workerd. Both requests run in the test's
+// execution context: this fixture models a stalled cert service, not a client disconnect.
+it.each(["failure", "timeout"] as const)(
+  "serves a later valid request without waiting for an earlier key load (%s)",
+  async (outcome) => {
+    await signIn();
+    const assertion = await token();
+    const started = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<Response>();
 
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe(certsUrl);
 
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    expect(String(input)).toBe(certsUrl);
-    expect(init?.redirect).toBe("manual");
+      if (fetch.mock.calls.length === 1) {
+        init?.signal?.addEventListener(
+          "abort",
+          () => stalled.reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+        started.resolve();
 
-    calls.fetches += 1;
-    await gate;
+        return stalled.promise;
+      }
 
-    return Response.json({ keys: [first.public] });
-  });
-
-  const assertion = await token();
-  const verifications = Array.from({ length: 8 }, () => verify(assertion));
-
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  expect(calls.fetches).toBe(1);
-
-  release();
-
-  expect(await Promise.all(verifications)).toEqual(Array(8).fill("allowed"));
-  expect(calls.fetches).toBe(1);
-});
-
-it("lets a waiter retry when another request's timeout aborts the shared fetch", async () => {
-  await signIn();
-
-  const keysAvailable = new Promise<void>((resolve) => setTimeout(resolve, 5_500));
-  const calls = { fetches: 0 };
-
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    expect(String(input)).toBe(certsUrl);
-    expect(init?.redirect).toBe("manual");
-
-    calls.fetches += 1;
-
-    const aborted = new Promise<never>((_, reject) => {
-      init?.signal?.addEventListener(
-        "abort",
-        () => reject(new DOMException("Aborted", "AbortError")),
-        { once: true },
-      );
+      return Response.json({ keys: [first.public] });
     });
 
-    await Promise.race([keysAvailable, aborted]);
+    const request = async () =>
+      app.request(
+        "https://worker/api/sessions/missing",
+        {
+          headers: { ...signedIn, "Cf-Access-Jwt-Assertion": assertion },
+        },
+        { ...env, ACCESS_LOCAL_DEV: "false", ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: audience },
+      );
 
-    return Response.json({ keys: [first.public] });
-  });
+    const earlier = request();
+    await started.promise;
+    const later = request();
 
-  const assertion = await token();
-  const headers = { ...signedIn, "Cf-Access-Jwt-Assertion": assertion };
+    try {
+      expect(await Promise.race([earlier.then(() => "earlier"), later.then(() => "later")])).toBe(
+        "later",
+      );
+      expect((await later).status).toBe(404);
 
-  const bindings = {
-    ...env,
-    ACCESS_LOCAL_DEV: "false",
-    ACCESS_TEAM_DOMAIN: team,
-    ACCESS_AUD: audience,
-  };
-
-  // The first request starts the shared fetch and times out at five seconds. The second arrives
-  // with 1.75 s elapsed, still has time left, and must not inherit the first request's abort.
-  const earlier = app.request("https://worker/api/sessions/missing", { headers }, bindings);
-
-  await new Promise((resolve) => setTimeout(resolve, 1_750));
-
-  const later = app.request("https://worker/api/sessions/missing", { headers }, bindings);
-  const [earlierResponse, laterResponse] = await Promise.all([earlier, later]);
-
-  expect(earlierResponse.status).toBe(401);
-  expect(laterResponse.status).toBe(404);
-  expect(calls.fetches).toBe(2);
-}, 15_000);
+      if (outcome === "failure") stalled.reject(new Error("Fixture key service disconnected"));
+      expect((await earlier).status).toBe(503);
+      expect((await request()).status).toBe(404);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      stalled.reject(new Error("Fixture cleanup"));
+      await Promise.all([earlier, later]);
+    }
+  },
+  15_000,
+);
