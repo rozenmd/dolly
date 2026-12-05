@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { expect, test, type Locator, type Page } from "./browser";
 import { png } from "./image";
 import type { Snapshot } from "../src/lib/api";
@@ -23,8 +23,16 @@ const session = {
   updatedAt: 1,
 };
 
-const imageBytes = png(1200, 700);
-const hashes = ["a", "b", "c"].map((letter) => letter.repeat(64));
+function screenshot(width: number, height: number) {
+  const bytes = png(width, height);
+
+  return { bytes, hash: createHash("sha256").update(bytes).digest("hex") };
+}
+
+const wide = screenshot(1200, 700);
+const portrait = screenshot(700, 1200);
+const small = screenshot(40, 24);
+const screenshots = [wide, portrait, small];
 
 type View = typeof Snapshot.Type;
 
@@ -57,13 +65,18 @@ const promptEntry = (
 
 const snapshot: View = {
   entries: [
-    promptEntry(1, "One screenshot", [imageBlock("wide.png", hashes[0]!)]),
+    promptEntry(1, "One screenshot", [imageBlock("wide.png", wide.hash)]),
     promptEntry(
       2,
       "Three screenshots",
-      hashes.map((hash, index) => imageBlock(`wide-${index + 1}.png`, hash)),
+      [1, 2, 3].map((i) => imageBlock(`wide-${i}.png`, wide.hash)),
     ),
-    promptEntry(3, "", [imageBlock("only.png", hashes[0]!)]),
+    promptEntry(3, "", [imageBlock("only.png", small.hash)]),
+    promptEntry(
+      4,
+      "Three portraits",
+      [1, 2, 3].map((i) => imageBlock(`portrait-${i}.png`, portrait.hash)),
+    ),
   ],
   docs: {},
 };
@@ -72,7 +85,7 @@ type Fixture = {
   push: (snapshot: View) => void;
 };
 
-async function mock(page: Page, initial: View): Promise<Fixture> {
+async function mock(page: Page, initial: View, screenshotGate?: Promise<void>): Promise<Fixture> {
   const sockets: { send: (message: string) => void }[] = [];
   let current = initial;
 
@@ -97,8 +110,14 @@ async function mock(page: Page, initial: View): Promise<Fixture> {
 
     if (path === `/api/sessions/${session.id}`) return route.fulfill({ json: current });
 
-    if (path.startsWith("/api/screenshots/png/"))
-      return route.fulfill({ body: imageBytes, contentType: "image/png" });
+    if (path.startsWith("/api/screenshots/png/")) {
+      const image = screenshots.find((item) => path === `/api/screenshots/png/${item.hash}`);
+
+      if (!image) return route.fulfill({ status: 404 });
+      await screenshotGate;
+
+      return route.fulfill({ body: image.bytes, contentType: "image/png" });
+    }
 
     if (path === `/api/sessions/${session.id}/messages`)
       return route.fulfill({ status: 202, json: { submissionId: 1, promptedAt: Date.now() } });
@@ -115,9 +134,9 @@ async function mock(page: Page, initial: View): Promise<Fixture> {
   };
 }
 
-async function open(page: Page, width: number, initial: View = snapshot) {
+async function open(page: Page, width: number, initial: View = snapshot, gate?: Promise<void>) {
   await page.setViewportSize({ width, height: width < 500 ? 844 : 900 });
-  const fixture = await mock(page, initial);
+  const fixture = await mock(page, initial, gate);
 
   await page.goto(`/session/${session.id}`, { waitUntil: "networkidle" });
   await expect(page.locator("form.composer")).toBeVisible();
@@ -145,7 +164,7 @@ for (const width of [1280, 390]) {
     await open(page, width);
 
     const articles = page.getByRole("article", { name: "user message" });
-    await expect(articles).toHaveCount(3);
+    await expect(articles).toHaveCount(4);
 
     // One image with text: outside and above the bubble, right-aligned, within the limits.
     const first = articles.nth(0);
@@ -174,41 +193,62 @@ for (const width of [1280, 390]) {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Preview: wide.png" })).toHaveCount(0);
 
-    // Several images: a right-aligned wrapping row with two per row at most.
-    const second = articles.nth(1);
-    const multiple = second.locator(".prompt-images.multiple");
-    const images = multiple.getByRole("button");
+    // A third portrait fits beside the first two, but must start a new, right-aligned row.
+    for (const [article, prefix, naturalWidth] of [
+      [1, "wide", 1200],
+      [3, "portrait", 700],
+    ] as const) {
+      const multiple = articles.nth(article).locator(".prompt-images.multiple");
+      const buttons = multiple.getByRole("button");
+      await expect(buttons).toHaveCount(3);
 
-    await expect(images).toHaveCount(3);
-    const boxes = await Promise.all([0, 1, 2].map((index) => box(images.nth(index))));
-    const row = await box(multiple);
+      const [first, second, third] = await Promise.all(
+        [1, 2, 3].map(async (i) => {
+          const button = multiple.getByRole("button", { name: `Preview ${prefix}-${i}.png` });
+          await expect(button.locator("img")).toHaveJSProperty("naturalWidth", naturalWidth);
 
-    expect(boxes[0]!.top).toBeCloseTo(boxes[1]!.top, 0);
-    expect(boxes[2]!.top).toBeGreaterThan(boxes[0]!.top);
-    expect(boxes[0]!.left).toBeLessThan(boxes[1]!.left);
-    expect(boxes[2]!.right).toBeLessThanOrEqual(row.right + 1);
-    expect(Math.abs(boxes[1]!.right - row.right)).toBeLessThanOrEqual(1);
+          return box(button);
+        }),
+      );
 
-    for (const item of boxes) {
-      expect(item.height).toBeLessThanOrEqual(width === 1280 ? 160 : 120);
-      expect(item.width).toBeLessThanOrEqual(row.width / 2 + 1);
+      const column = await box(articles.nth(article));
+
+      expect(first.top).toBeCloseTo(second.top, 0);
+      expect(second.left - first.right).toBeCloseTo(8, 0);
+      expect(third.top - first.bottom).toBeCloseTo(8, 0);
+      expect(second.right).toBeCloseTo(column.right, 0);
+      expect(third.right).toBeCloseTo(column.right, 0);
+
+      for (const item of [first, second, third]) {
+        expect(item.height).toBeLessThanOrEqual(width === 1280 ? 160 : 120);
+        expect(item.width).toBeLessThanOrEqual((column.width - 8) / 2 + 1);
+      }
     }
 
-    // Image only: no bubble element at all.
-    const third = articles.nth(2);
-    await expect(third.locator(".prompt-image")).toHaveCount(1);
-    expect(await third.locator(".prompt-bubble").count()).toBe(0);
+    // No bubble and no upscaling: the small image keeps its 40×24 content and 1px border.
+    const only = articles.nth(2);
+    const tiny = only.getByRole("button", { name: "Preview only.png" }).locator("img");
+    await expect(tiny).toHaveJSProperty("naturalWidth", 40);
+    expect(await box(tiny)).toMatchObject({ width: 42, height: 26 });
+    expect(await only.locator(".prompt-bubble").count()).toBe(0);
   });
 
   test(`shows a pending prompt's images like the delivered message at ${width}px`, async ({
     page,
   }) => {
-    const { fixture, composer } = await open(page, width, { entries: [], docs: {} });
+    const screenshotGate = Promise.withResolvers<void>();
+
+    const { fixture, composer } = await open(
+      page,
+      width,
+      { entries: [], docs: {} },
+      screenshotGate.promise,
+    );
 
     await composer.locator('input[type="file"]').setInputFiles({
       name: "pending.png",
       mimeType: "image/png",
-      buffer: Buffer.from(imageBytes),
+      buffer: wide.bytes,
     });
     await expect(composer.getByRole("button", { name: "Preview pending.png" })).toBeVisible();
     await page.getByRole("textbox", { name: "Message your agent" }).fill("Pending image");
@@ -222,6 +262,7 @@ for (const width of [1280, 390]) {
     await expect(pendingImage).toBeVisible();
     expect(await pendingBubble.locator(".prompt-image").count()).toBe(0);
 
+    await expect(pendingImage.locator("img")).toHaveJSProperty("naturalWidth", 1200);
     const pendingBox = await box(pendingImage);
     const pendingBubbleBox = await box(pendingBubble);
 
@@ -237,8 +278,17 @@ for (const width of [1280, 390]) {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Preview: pending.png" })).toHaveCount(0);
 
+    // Paste/file pickers can reuse names. A new draft must not change the sent image's size.
+    await composer.locator('input[type="file"]').setInputFiles({
+      name: "pending.png",
+      mimeType: "image/png",
+      buffer: portrait.bytes,
+    });
+    await expect(composer.getByRole("button", { name: "Remove pending.png" })).toBeVisible();
+    await composer.getByRole("button", { name: "Remove pending.png" }).click();
+
     fixture.push({
-      entries: [promptEntry(1, "Pending image", [imageBlock("pending.png", hashes[0]!)])],
+      entries: [promptEntry(1, "Pending image", [imageBlock("pending.png", wide.hash)])],
       docs: {},
     });
     await expect(pending).toHaveCount(0);
@@ -250,11 +300,26 @@ for (const width of [1280, 390]) {
     await expect(deliveredImage).toBeVisible();
     expect(await deliveredBubble.locator(".prompt-image").count()).toBe(0);
 
-    const deliveredBox = await box(deliveredImage);
-    const deliveredBubbleBox = await box(deliveredBubble);
+    const remote = deliveredImage.locator("img");
 
-    expect(deliveredBox.bottom).toBeLessThanOrEqual(deliveredBubbleBox.top);
-    expect(deliveredBox.width).toBeCloseTo(pendingBox.width, 0);
-    expect(deliveredBox.height).toBeCloseTo(pendingBox.height, 0);
+    async function expectSameLayout() {
+      const deliveredBox = await box(deliveredImage);
+      const bubbleBox = await box(deliveredBubble);
+
+      expect(deliveredBox.width).toBeCloseTo(pendingBox.width, 0);
+      expect(deliveredBox.height).toBeCloseTo(pendingBox.height, 0);
+      expect(bubbleBox.top).toBeCloseTo(pendingBubbleBox.top, 0);
+    }
+
+    try {
+      await expect(remote).toHaveAttribute("src", `/api/screenshots/png/${wide.hash}`);
+      await expect(remote).toHaveJSProperty("naturalWidth", 0);
+      await expectSameLayout();
+    } finally {
+      screenshotGate.resolve();
+    }
+
+    await expect(remote).toHaveJSProperty("naturalWidth", 1200);
+    await expectSameLayout();
   });
 }

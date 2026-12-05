@@ -4385,21 +4385,22 @@ label.connection-row {
 }
 /* The owner's images above the message bubble: no container, the image carries the border. */
 .prompt-images {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.prompt-image-row {
   display: flex;
-  flex-wrap: wrap;
+  align-items: flex-start;
   justify-content: flex-end;
   gap: 8px;
-  max-width: 100%;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.prompt-images li {
   min-width: 0;
-  max-width: 100%;
 }
 .prompt-image {
   display: block;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
   border: 0;
   border-radius: 12px;
@@ -4414,19 +4415,28 @@ label.connection-row {
   border: 1px solid var(--line);
   border-radius: 12px;
 }
+/* Use the supplied intrinsic size and aspect ratio even before the served bytes arrive. */
+@supports (contain-intrinsic-size: 1px 1px) {
+  .prompt-image img[width][height] {
+    contain: size;
+  }
+}
 .prompt-images.single {
-  max-width: min(100%, 480px);
+  max-width: 480px;
 }
 .prompt-images.single .prompt-image img {
   max-height: 320px;
 }
-.prompt-images.multiple li {
+.prompt-images.multiple .prompt-image {
   max-width: calc(50% - 4px);
 }
 .prompt-images.multiple .prompt-image img {
   max-height: 160px;
 }
 @media (max-width: 760px) {
+  .prompt-images.single {
+    max-width: none;
+  }
   .prompt-images.single .prompt-image img {
     max-height: 240px;
   }

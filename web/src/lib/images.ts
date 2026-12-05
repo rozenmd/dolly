@@ -59,6 +59,40 @@ export const attachmentsFull = (attachments: readonly Attachment[]) =>
 const count = (attachments: readonly Attachment[], kind: Attachment["kind"]) =>
   attachments.filter((item) => item.kind === kind).length;
 
+// Only dimensions, never image bytes. The served URL is content-addressed (src/images.ts), so
+// two attachments named e.g. 'image.png' cannot give each other the wrong aspect ratio.
+const recentImageSizes = new Map<string, { width: number; height: number }>();
+
+/** Reserve a recently attached image's natural size while the transcript's copy downloads. */
+export function localImageSize(src: string) {
+  return src.startsWith("/api/screenshots/") ? recentImageSizes.get(src) : undefined;
+}
+
+async function rememberImageSize(file: File, preview: string) {
+  const image = new Image();
+  image.src = preview;
+
+  try {
+    const [digest] = await Promise.all([
+      file.arrayBuffer().then((bytes) => crypto.subtle.digest("SHA-256", bytes)),
+      image.decode(),
+    ]);
+
+    const hash = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+
+    const src = `/api/screenshots/${file.type.slice(6)}/${hash}`;
+
+    recentImageSizes.delete(src);
+    recentImageSizes.set(src, { width: image.naturalWidth, height: image.naturalHeight });
+
+    if (recentImageSizes.size > 128) recentImageSizes.delete(recentImageSizes.keys().next().value!);
+  } catch {
+    // A preview the browser cannot decode can still be attached; there is no size to reserve.
+  }
+}
+
 function base64(file: Blob) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -186,6 +220,8 @@ export async function readAttachments(
     }
 
     const data = await base64(file);
+    const preview = `data:${file.type};base64,${data}`;
+    await rememberImageSize(file, preview);
 
     attachments.push({
       kind: "image",
@@ -194,7 +230,7 @@ export async function readAttachments(
       mimeType: file.type,
       data,
       size: file.size,
-      preview: `data:${file.type};base64,${data}`,
+      preview,
     });
   }
 
