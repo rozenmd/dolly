@@ -47,7 +47,10 @@ test("list traffic in a visible settled tab", async ({ page }) => {
     record({ action, n });
     return r.json();
   };
-  const selected = await write(idleFill ? "seed-idle-fill" : "seed");
+  // One more than the maximum 50 IDs checked per background invocation. A much
+  // smaller case separately verifies completion without sending extra list requests.
+  const archived = Number(process.env.LIST_TRAFFIC_ARCHIVED_ROWS ?? 51);
+  const selected = idleFill ? await write("seed-idle-fill", archived) : await write("seed");
   if (idleFill) record({ fillBefore: fillState() });
   const sockets = [];
   await page.routeWebSocket("**/api/events", (route) => {
@@ -116,6 +119,9 @@ test("list traffic in a visible settled tab", async ({ page }) => {
       // Keep the remote debugger transport alive without touching the page or sending a
       // request to the Worker. Browser.getVersion reads only browser-process metadata.
       const end = performance.now() + 123000;
+      // The HTTP response can beat waitUntil. Inspect SQLite itself, not the Agent.
+      await expect.poll(() => fillState().archived > 0).toBe(true);
+      record({ fillAtStartup: fillState() });
       while (performance.now() < end) {
         await delay(Math.min(15000, end - performance.now()));
         await page.session.connection.send("Browser.getVersion");
@@ -157,8 +163,22 @@ test("list traffic in a visible settled tab", async ({ page }) => {
         archived: 0,
         filled: null,
       });
-      expect(after.fillAfter).toMatchObject({ archived: 128, backfilled: 128, stored: 129 });
-      expect(after.fillAfter.filled).toBeTruthy();
+      const firstFill = trace.find((e) => e.fillAtStartup).fillAtStartup;
+      expect(firstFill.archived).toBeGreaterThan(0);
+      expect(firstFill.backfilled).toBe(firstFill.archived);
+      if (archived > 50) {
+        expect(firstFill.archived).toBeLessThan(archived);
+        expect(firstFill.filled).toBeNull();
+      }
+      const final = after.fillAfter;
+      if (archived > 50) expect(final.archived).toBeGreaterThan(firstFill.archived);
+      else expect(final.archived).toBeGreaterThanOrEqual(firstFill.archived);
+      expect(final.archived).toBeLessThanOrEqual(archived);
+      expect(final).toMatchObject({ backfilled: final.archived, stored: final.archived + 1 });
+      // A wall-time-bounded slice can stop early; a trusted 304 needn't schedule
+      // one. Completion is a separate assertion, not a prerequisite for idle 304s.
+      if (archived <= 50) expect(final.filled).toBeTruthy();
+      if (final.filled !== null) expect(final.archived).toBe(archived);
       expect(
         requests.every((e) => e.method === "GET" && e.path === "/api/sessions?scope=active"),
       ).toBe(true);
@@ -166,7 +186,7 @@ test("list traffic in a visible settled tab", async ({ page }) => {
       expect(JSON.parse(startup.body).map((row) => row.id)).toEqual([selected]);
       expect(JSON.parse(startup.headers["x-dolly-counts"])).toMatchObject({
         active: 1,
-        archived: 128,
+        archived,
       });
       expect(startup.headers.etag).toMatch(/^"[1-9]\d*:active"$/);
       expect(polls).toHaveLength(2);

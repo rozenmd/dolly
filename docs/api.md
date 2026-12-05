@@ -72,15 +72,19 @@ client: the rows, their fields, order, counts and versions are what a live build
   cached pull readiness that expires marks the rows that depended on it.
 - The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
   table in the background, one bounded slice at a time; until it is complete a request serves a
-  live build, as before. The slice cursor is durable, so an object reset resumes the fill, and a\n visible change found in any slice publishes immediately; purely filling prompt-time metadata\n does not move the list version.
-- After a list the server runs one bounded maintenance task, rate-limited in SQLite: one fill
-  slice, one dirty-drain slice, one small drift-sweep rotation or one presence slice, never all of
-  them in one request. The sweep compares a few least-recently-checked rows with a live build,
+  live build, as before. The slice cursor is durable, so an object reset resumes the fill. A
+  visible change found in any slice publishes immediately as `fill`; advancing the cursor or
+  completing the fill without a visible change does not publish.
+- A list build schedules at most one bounded maintenance task, rate-limited in SQLite: a fill
+  slice, a dirty-drain slice, a small drift-sweep rotation or a presence slice. A warm 304 that
+  skips the build schedules none. The sweep compares a few least-recently-checked rows with a live build,
   heals any difference and logs `session_list_drift` with field names only.
 - A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
   secret or row-shape change, or a writer that does not know its sessions) is served by the live
   build that request always did, and the dirty rows are rebuilt in background slices, so no request
   ever rebuilds the whole table. Live adoption writes rows and clears dirty marks in small batches.
 - `session_list_fill`, `session_list_sweep`, `session_list_presence`, `session_list_drain` and
-  `session_list_serve` are structured log events with counts, durations and the serving path only;
-  they never include row content.
+  `session_list_serve` report work performed, not necessarily a change of version. A sweep that
+  repairs a row publishes once as `sweep_heal`, even if it also recorded a first sighting; a sweep
+  migration without a repair uses `sweep_migration`. A mutation during dirty-row rebuilding uses
+  `drain`. Presence checks do not publish. None of these events include row content.

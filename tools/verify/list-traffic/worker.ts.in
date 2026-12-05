@@ -21,7 +21,8 @@ export class Agent extends RealAgent {
       if (this.env.DOLLY_TEST === "1") throw Error("Idle fill requires production list reads");
       // Legacy conversations: archived metadata predates promptedAt. The active read
       // counts them but does not build them. Only production's background fill should.
-      for (let i = 0; i < 128; i++) {
+      if (!Number.isSafeInteger(n) || n < 1 || n > 128) throw Error("Expected 1–128 archived rows");
+      for (let i = 0; i < n; i++) {
         const id = await harness.commit(async (tx) => {
           const row = await tx.createConversation({ ownership: { kind: "ownerless" } });
           await tx.appendEntry(row.id, {
