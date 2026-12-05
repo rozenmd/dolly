@@ -11,7 +11,7 @@ import {
 import { sessionAttention } from "./attention";
 import { ConversationWorkspace, isReadOnly } from "./workspace";
 import { redact } from "./diagnostics";
-import type { SavedSession } from "./session-contracts";
+import type { SavedSession, SessionScope } from "./session-contracts";
 import { SessionIndex } from "./coordination";
 import { sessionMetadataKey, type SessionMetadata } from "./model-defaults";
 import { AutomationRunDoc } from "./automations";
@@ -129,6 +129,21 @@ type TranscriptSummary = {
 
 type Conversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
+const transcriptSummaryKey = (id: ConversationId) => `session-transcript-summary:${id}`;
+
+/** Durable Object storage caps one `get` at 128 keys; a page of sessions needs three each. */
+async function getMany<T>(storage: DurableObjectStorage, keys: readonly string[]) {
+  const found = new Map<string, T>();
+
+  for (let offset = 0; offset < keys.length; offset += 100) {
+    const page = await storage.get<T>(keys.slice(offset, offset + 100));
+
+    for (const [key, value] of page) found.set(key, value);
+  }
+
+  return found;
+}
+
 /** Reuse the projection until the transcript advances or the redaction inputs change. */
 async function summarizeTranscript(
   conversation: Conversation,
@@ -136,10 +151,14 @@ async function summarizeTranscript(
   tip: EntryId | undefined,
   secrets: readonly string[],
   redaction: string,
+  /** `null` means the batched preload proved there is no saved summary; undefined means not preloaded. */
+  preloaded?: TranscriptSummary | null,
 ): Promise<TranscriptSummary | undefined> {
   if (tip === undefined) return undefined;
-  const key = `session-transcript-summary:${conversation.id}`;
-  const saved = await storage.get<TranscriptSummary>(key);
+  const key = transcriptSummaryKey(conversation.id);
+
+  const saved =
+    preloaded === undefined ? await storage.get<TranscriptSummary>(key) : (preloaded ?? undefined);
 
   if (saved?.tip === tip && saved.redaction === redaction) return saved;
 
@@ -272,6 +291,16 @@ async function runFailure(
   return { at, error: error.slice(0, FAILURE_CHARS) };
 }
 
+/** How many conversations each scope holds, computed without building the rows. */
+export type SessionListCounts = {
+  active: number;
+  archived: number;
+  reviews: number;
+  all: number;
+  /** Unarchived pinned reviews, the startup projection's trigger. */
+  pinned: number;
+};
+
 /** Discover history, not just sessions created after this feature was deployed. */
 export async function listSessions(
   harness: Harness,
@@ -283,9 +312,21 @@ export async function listSessions(
   chief?: string,
   /** When a pull request was first seen ready to merge on its current head (attention.ts). */
   pullReadySince?: (pull: PullRequestRef) => Promise<number | undefined>,
-): Promise<{ sessions: SavedSession[]; mutated: boolean }> {
+  /** Which disjoint sidebar slice to build. `all` is the historical response. */
+  scope: SessionScope = "all",
+  /** Build one row for a deep link, without the doc reads of every other session. */
+  only?: string,
+): Promise<{
+  sessions: SavedSession[];
+  mutated: boolean;
+  counts: SessionListCounts;
+}> {
   const aliases = new Map<ConversationId, string>();
+  // Every scanned session's owner edge and recorded workspace, including rows a scope leaves
+  // out, so a scoped row can still find its workspace and a visible sidebar parent.
+  const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
   const state = { mutated: false };
+  const counts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
   let start: string | undefined;
 
   do {
@@ -350,36 +391,100 @@ export async function listSessions(
       return { records, next: page.next };
     }, BACKGROUND_CONTEXT);
 
+    // One batched metadata read per page decides the scope before any doc snapshot or per-session
+    // work. Reviews are identified by their GitHub thread, also one read for the whole list.
+    const metadataByKey = await getMany<SessionMetadata>(
+      storage,
+      page.records.map(({ record }) => sessionMetadataKey(record.id)),
+    );
+
+    for (const { record } of page.records) {
+      const metadata = metadataByKey.get(sessionMetadataKey(record.id));
+      const parent = record.owner?.conversationId;
+
+      lineage.set(aliases.get(record.id) ?? String(record.id), {
+        ...(parent && { parentId: aliases.get(parent) ?? String(parent) }),
+        ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
+      });
+    }
+
+    const included = page.records.filter(({ record }) => {
+      const review = reviews.has(String(record.id));
+      const metadata = metadataByKey.get(sessionMetadataKey(record.id));
+      const archived = metadata?.archived ?? false;
+      const publicId = aliases.get(record.id) ?? String(record.id);
+
+      counts.all++;
+
+      if (review && !archived && metadata?.pinnedAt !== undefined) counts.pinned++;
+
+      if (review) counts.reviews++;
+      else if (archived) counts.archived++;
+      else counts.active++;
+
+      if (only !== undefined && publicId !== only) return false;
+
+      if (scope === "all") return true;
+
+      // A pinned review is invisible to both Active and the unopened Archived section, but the
+      // Pinned list must show it on a fresh load. This small projection overlaps Reviews.
+      if (scope === "pinned") return review && !archived && metadata?.pinnedAt !== undefined;
+
+      if (scope === "reviews") return review;
+
+      if (scope === "archived") return archived && !review;
+
+      return !archived && !review;
+    });
+
+    // One batched read for each row's saved summary, created PR and status, instead of three
+    // separate round trips per session. Only included rows are fetched.
+    const [summaries, createdPulls, statuses] = await Promise.all([
+      getMany<TranscriptSummary>(
+        storage,
+        included.map(({ record }) => transcriptSummaryKey(record.id)),
+      ),
+      getMany<PullRequestRef>(
+        storage,
+        included.map(({ record }) => `session-created-pr:${record.id}`),
+      ),
+      getMany<SessionStatus>(
+        storage,
+        included.map(({ record }) => sessionStatusKey(record.id)),
+      ),
+    ]);
+
     // Keep cold backfill bounded without serializing every storage read across all sessions.
-    for (let offset = 0; offset < page.records.length; offset += 8) {
+    for (let offset = 0; offset < included.length; offset += 8) {
       const batch = await Promise.all(
-        page.records.slice(offset, offset + 8).map(async ({ record, tip }) => {
+        included.slice(offset, offset + 8).map(async ({ record, tip }) => {
           const conversation = await harness.conversation(record.id, BACKGROUND_CONTEXT);
 
           if (!conversation) return;
 
           const live = running.has(record.id);
+          const metadata = metadataByKey.get(sessionMetadataKey(record.id));
 
-          const [
-            agent,
-            workspace,
-            metadata,
-            transcript,
-            createdPull,
-            automation,
-            activity,
-            status,
-          ] = await Promise.all([
-            conversation.agent(BACKGROUND_CONTEXT),
-            harness.snapshot(ConversationWorkspace, record.id, BACKGROUND_CONTEXT),
-            storage.get<SessionMetadata>(sessionMetadataKey(record.id)),
-            summarizeTranscript(conversation, storage, tip, secrets, redaction),
-            storage.get<PullRequestRef>(`session-created-pr:${record.id}`),
-            harness.snapshot(AutomationRunDoc, record.id, BACKGROUND_CONTEXT),
-            // Only running sessions say what they are doing; it costs a few newest entries.
-            live ? sessionActivity(harness, record.id, secrets).catch(() => undefined) : undefined,
-            storage.get<SessionStatus>(sessionStatusKey(record.id)),
-          ]);
+          const [agent, workspace, transcript, createdPull, automation, activity, status] =
+            await Promise.all([
+              conversation.agent(BACKGROUND_CONTEXT),
+              harness.snapshot(ConversationWorkspace, record.id, BACKGROUND_CONTEXT),
+              summarizeTranscript(
+                conversation,
+                storage,
+                tip,
+                secrets,
+                redaction,
+                summaries.get(transcriptSummaryKey(record.id)) ?? null,
+              ),
+              createdPulls.get(`session-created-pr:${record.id}`),
+              harness.snapshot(AutomationRunDoc, record.id, BACKGROUND_CONTEXT),
+              // Only running sessions say what they are doing; it costs a few newest entries.
+              live
+                ? sessionActivity(harness, record.id, secrets).catch(() => undefined)
+                : undefined,
+              statuses.get(sessionStatusKey(record.id)),
+            ]);
 
           // Read now, not when the run ended: waits and schedules end without an answered run too.
           const waits = (status || createdPull) && waitingOn(await pending(record.id));
@@ -474,16 +579,19 @@ export async function listSessions(
     cursor = page.next;
   } while (cursor);
 
-  if (backfill) {
+  // A scoped build, or a single deep-link row, fills only some rows. Mark the one-time backfill
+  // complete only after the full list, so the other sessions still get their `promptedAt`.
+  if (backfill && scope === "all" && only === undefined) {
     await storage.put(PROMPTED_BACKFILL_KEY, Date.now());
     state.mutated = true;
   }
 
   return {
-    sessions: withWorkspaces(sessions, chief).sort(
+    sessions: withWorkspaces(sessions, chief, lineage).sort(
       (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
     ),
     mutated: state.mutated,
+    counts,
   };
 }
 
@@ -492,21 +600,66 @@ export async function listSessions(
  * workspaces existed is a workspace of its own, keyed by its session ID. The chief of staff has
  * no repository to work in, so a session it spawns is a root: it starts its own workspace.
  */
-export function withWorkspaces(sessions: readonly SavedSession[], chief?: string): SavedSession[] {
+export function withWorkspaces(
+  sessions: readonly SavedSession[],
+  chief?: string,
+  lineage: ReadonlyMap<string, { parentId?: string; workspaceId?: string }> = new Map(),
+): SavedSession[] {
   const byId = new Map(sessions.map((session) => [session.id, session]));
 
-  return sessions.map((session) => {
-    let root = session;
-    const seen = new Set([session.id]);
+  const info = (id: string) => {
+    const known = lineage.get(id);
 
-    while (root.parentId && root.parentId !== chief && !seen.has(root.parentId)) {
-      const parent = byId.get(root.parentId);
+    if (known) return known;
+
+    const session = byId.get(id);
+
+    return session ? { parentId: session.parentId, workspaceId: session.workspaceId } : undefined;
+  };
+
+  const rootOf = (session: SavedSession) => {
+    let id = session.id;
+
+    let current = info(id) ?? {
+      parentId: session.parentId,
+      workspaceId: session.workspaceId,
+    };
+
+    const seen = new Set([id]);
+
+    while (current.parentId && current.parentId !== chief && !seen.has(current.parentId)) {
+      const parent = info(current.parentId);
 
       if (!parent) break;
-      seen.add(parent.id);
-      root = parent;
+      seen.add(current.parentId);
+      id = current.parentId;
+      current = parent;
     }
 
-    return { ...session, workspaceId: root.workspaceId ?? root.id };
+    return { id, workspaceId: current.workspaceId ?? id };
+  };
+
+  const sidebarParentOf = (session: SavedSession) => {
+    let parent = info(session.id)?.parentId ?? session.parentId;
+
+    const seen = new Set([session.id]);
+
+    while (parent && parent !== chief && !seen.has(parent)) {
+      if (byId.has(parent)) return parent;
+      seen.add(parent);
+      parent = info(parent)?.parentId;
+    }
+  };
+
+  return sessions.map((session) => {
+    const root = rootOf(session);
+    const sidebarParent = sidebarParentOf(session);
+
+    return {
+      ...session,
+      workspaceId: root.workspaceId,
+      ...(sidebarParent &&
+        sidebarParent !== session.parentId && { sidebarParentId: sidebarParent }),
+    };
   });
 }

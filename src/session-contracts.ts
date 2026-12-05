@@ -1,6 +1,14 @@
 import * as Schema from "effect/Schema";
 import { SPEEDS } from "./model-capabilities";
 
+/**
+ * The list slices the web app loads on demand; `all` is today's full response. `pinned` is a small
+ * startup projection of unarchived pinned reviews, not part of the partition.
+ */
+export const SessionScope = Schema.Literals(["active", "archived", "reviews", "pinned", "all"]);
+
+export type SessionScope = typeof SessionScope.Type;
+
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
@@ -49,6 +57,12 @@ export const SavedSession = Schema.Struct({
   createdAt: Schema.optional(Schema.Number),
   /** The session that spawned this one (Pi's ownership edge); absent for top-level sessions. */
   parentId: Schema.optional(Schema.String),
+  /**
+   * The nearest included ancestor when a scoped list leaves some actual ancestors out, such as
+   * an archived worker above an active worker. The sidebar groups under this; `parentId` stays
+   * the real owner edge.
+   */
+  sidebarParentId: Schema.optional(Schema.String),
   /** A spawned session the owner chose to keep in the sidebar. */
   kept: Schema.optional(Schema.Boolean),
   /**

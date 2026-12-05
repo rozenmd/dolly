@@ -479,6 +479,8 @@ export function Sidebar({
   onSettings,
   onClose,
   onFeed,
+  onScope,
+  archivedCount,
 }: {
   rows: readonly WorkspaceRow[];
   selected: string;
@@ -501,6 +503,10 @@ export function Sidebar({
   onSettings: () => void;
   onClose: () => void;
   onFeed: () => void;
+  /** Load archived or review rows when a section or search first needs them. */
+  onScope?: (scope: "active" | "archived" | "search") => void;
+  /** The server's archived count, available before those rows are loaded. */
+  archivedCount?: number;
 }) {
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -671,6 +677,8 @@ export function Sidebar({
             onClick={() => {
               setSearching(!searching);
               setQuery("");
+
+              if (!searching) onScope?.("search");
             }}
           >
             <MagnifyingGlassIcon />
@@ -688,7 +696,11 @@ export function Sidebar({
             placeholder="Search"
             autoFocus
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              // A structural change invalidates loaded scopes; searching again reloads them.
+              onScope?.("search");
+            }}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 setSearching(false);
@@ -775,9 +787,14 @@ export function Sidebar({
           type="button"
           className={`nav-row ${archived ? "active" : ""}`}
           aria-pressed={archived}
-          onClick={() => setArchived(!archived)}
+          onClick={() => {
+            setArchived(!archived);
+            onScope?.(archived ? "active" : "archived");
+          }}
         >
-          {archived ? "Back to recent" : `Archived workspaces (${archivedList.length})`}
+          {archived
+            ? "Back to recent"
+            : `Archived workspaces (${Math.max(archivedList.length, archivedCount ?? 0)})`}
         </button>
       </aside>
     </>

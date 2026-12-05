@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 
 import { AutomationRunDoc } from "../src/automations";
+import { GitHubThreads } from "../src/github-inbox";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 
@@ -22,7 +23,7 @@ declare global {
 /**
  * Opt-in list-size benchmark. It is skipped in the normal suite:
  *
- *   DOLLY_BENCH=1 DOLLY_BENCH_SESSIONS=2400 pnpm exec vp test run test/session-list-bench.test.ts
+ *   VITE_DOLLY_BENCH=1 VITE_DOLLY_BENCH_SESSIONS=2400 pnpm exec vp test run test/session-list-bench.test.ts
  *
  * The seed is production-shaped (work, automatic reviews, automation runs, archived rows, PRs,
  * failed runs), but its storage is local Miniflare. Use the operation counts and response bytes for
@@ -74,6 +75,7 @@ async function seed(size: number) {
     const automations = Math.floor(size * 0.1);
     const work = size - reviews - automations;
     const ids: string[] = [];
+    const reviewIds: ConversationId[] = [];
     const now = Date.now();
 
     for (let offset = 0; offset < size; offset += 100) {
@@ -100,6 +102,7 @@ async function seed(size: number) {
               id,
               { readOnly: true },
             );
+            reviewIds.push(conversation.id);
           } else {
             const run = await tx.doc(AutomationRunDoc, conversation.id);
             run.run = {
@@ -188,6 +191,16 @@ async function seed(size: number) {
       }
     }
 
+    // The same GitHub thread map github-inbox.ts writes, so scoped builds can identify reviews
+    // from one doc instead of reading every workspace.
+    await harness.commit(async (tx) => {
+      const threads = (await tx.doc(GitHubThreads)).threads;
+
+      reviewIds.forEach((id, index) => {
+        threads[`review:benchmark/review-${index % 40}#${index}@abcdef1`] = { id, events: {} };
+      });
+    }, BACKGROUND_CONTEXT);
+
     expect(ids).toHaveLength(size);
   });
 }
@@ -217,6 +230,27 @@ suite("session list benchmark", async () => {
       const warmMs = performance.now() - warmStart;
 
       expect(sessions).toHaveLength(first.length);
+      const warmCounts = { ...counts };
+
+      const scopes: Record<
+        string,
+        { sessions: number; bytes: number; ms: number; counts: Counts; countsByScope: unknown }
+      > = {};
+
+      for (const scope of ["active", "archived", "reviews", "all"] as const) {
+        Object.assign(counts, counter());
+        const start = performance.now();
+        const rows = await agent["buildSessions"](scope);
+        const ms = performance.now() - start;
+
+        scopes[scope] = {
+          sessions: rows.length,
+          bytes: JSON.stringify(rows).length,
+          ms,
+          counts: { ...counts },
+          countsByScope: agent["listCounts"],
+        };
+      }
 
       return {
         sessions: sessions.length,
@@ -224,7 +258,8 @@ suite("session list benchmark", async () => {
         firstMs,
         firstCounts,
         warmMs,
-        warmCounts: { ...counts },
+        warmCounts,
+        scopes,
       };
     });
 

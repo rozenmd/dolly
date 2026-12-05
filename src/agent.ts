@@ -286,12 +286,12 @@ import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
 import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
-import { listSessions } from "./session-list";
+import { listSessions, type SessionListCounts } from "./session-list";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
-import type { PullRequestSummary, SavedSession } from "./session-contracts";
+import type { PullRequestSummary, SavedSession, SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -505,9 +505,19 @@ export class Agent extends DurableObject<Env> {
   };
   private readonly sessionsFeed: SessionsFeed;
   private sessionsVersion = 0;
-  private sessionsCache?:
-    | { version: number; body: string; expiresAt: number; builtAt: number }
-    | undefined;
+  /** This object has published a generation no earlier validator can describe. */
+  private listGenerationReady = false;
+  private readonly sessionsCache = new Map<
+    SessionScope,
+    {
+      version: number;
+      body: string;
+      counts: SessionListCounts;
+      expiresAt: number;
+      builtAt: number;
+    }
+  >();
+  private listCounts: SessionListCounts = { active: 0, archived: 0, reviews: 0, all: 0, pinned: 0 };
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
   /** The last live build had to persist a migration/marker as well as read rows. */
@@ -5142,9 +5152,10 @@ export class Agent extends DurableObject<Env> {
    */
   private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
     const previous = this.sessionsVersion;
+    this.listGenerationReady = true;
     // Date.now keeps the version moving even if the storage put is lost to an eviction.
     this.sessionsVersion = Math.max(previous + 1, Date.now());
-    this.sessionsCache = undefined;
+    this.sessionsCache.clear();
     void this.ctx.storage
       .put(SESSIONS_VERSION_KEY, this.sessionsVersion)
       .catch((error) => console.warn("sessions_version_failed", exceptionDetails(error)));
@@ -5158,7 +5169,7 @@ export class Agent extends DurableObject<Env> {
 
   /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
   async sessions() {
-    const sessions = await this.buildSessions();
+    const sessions = await this.buildSessions("all");
 
     // A list build can persist the first sighting of a run failure or the prompt-time backfill.
     if (this.listMutated) {
@@ -5169,94 +5180,149 @@ export class Agent extends DurableObject<Env> {
     return sessions;
   }
 
+  /** One row for a deep link whose scope the sidebar has not loaded yet. */
+  async sessionRow(id: string) {
+    const sessions = await this.buildSessions("all", id);
+
+    if (this.listMutated) {
+      this.listMutated = false;
+      this.sessionsChanged();
+    }
+
+    return sessions[0];
+  }
+
   /**
    * The HTTP list path. A client that already holds the current version gets a 304 without any list
    * build. A request without a version always builds: direct storage/doc writes in integration
    * tests (and any writer that has not been taught to bump yet) must not be able to serve a stale
    * body. The cached body is kept for a later stored-row read model, not served blind here.
    */
-  async sessionsPage(clientVersion?: number): Promise<{
+  async sessionsPage(
+    scope: SessionScope,
+    clientVersion?: number,
+  ): Promise<{
     version: number;
     notModified: boolean;
     body?: string;
+    counts: SessionListCounts;
   }> {
+    // A new object starts with empty caches but a persisted version: publish one generation no
+    // earlier validator describes, so filling the first scope is not mistaken for a list change.
+    if (!this.listGenerationReady) this.sessionsChanged();
+
     let version = this.sessionsVersion;
 
     if (clientVersion !== undefined && clientVersion === version) {
-      const cached = this.sessionsCache;
+      const cached = this.sessionsCache.get(scope);
       const same = cached?.version === version;
       const age = same ? Date.now() - cached.builtAt : Infinity;
-      const due = Date.now() >= this.nextListExpiry;
+      const due = Date.now() >= (same ? cached.expiresAt : this.nextListExpiry);
       const verify = this.env.DOLLY_TEST === "1";
 
       if (same && age < SESSIONS_TRUST_MS && !due && !verify)
-        return { version, notModified: true as const };
+        return {
+          version,
+          notModified: true as const,
+          counts: cached.counts,
+        };
 
-      // The version is old, the trust window elapsed, a time-dependent field is due, or this is
-      // the test suite. Build once and compare with what was served at this version, if we still
-      // have it. A missed writer therefore costs at most one trust window, and is logged.
-      const sessions = await this.buildSessions();
+      // Build once and compare with what was served for this scope at this version, if we still
+      // have it. A missed writer costs at most one trust window, and is logged by field name.
+      const sessions = await this.buildSessions(scope);
       const body = JSON.stringify(sessions);
 
       if (this.listMutated) {
         this.listMutated = false;
         this.sessionsChanged();
         version = this.sessionsVersion;
-        this.sessionsCache = {
+        this.sessionsCache.set(scope, {
           version,
           body,
+          counts: this.listCounts,
           expiresAt: this.nextListExpiry,
           builtAt: Date.now(),
-        };
+        });
 
-        return { version, body, notModified: false as const };
+        return { version, body, notModified: false as const, counts: this.listCounts };
       }
 
-      // A write during the build was not necessarily in this body: do not call it unchanged.
-      if (this.sessionsVersion !== version) return { version, body, notModified: false as const };
+      if (this.sessionsVersion !== version)
+        return { version, body, notModified: false as const, counts: this.listCounts };
 
-      if (same) {
-        const drift = this.listDrift(cached.body, body);
+      if (!same) {
+        // A first build in a new generation is a cache fill, not a list change: filling one scope
+        // must not clear the others. The generation move above already invalidated old validators.
+        this.sessionsCache.set(scope, {
+          version,
+          body,
+          counts: this.listCounts,
+          expiresAt: this.nextListExpiry,
+          builtAt: Date.now(),
+        });
 
-        if (drift) {
+        return { version, body, notModified: false as const, counts: this.listCounts };
+      }
+
+      {
+        const fields = this.listDrift(cached.body, body) ?? [];
+
+        const countsChanged =
+          cached.counts.active !== this.listCounts.active ||
+          cached.counts.archived !== this.listCounts.archived ||
+          cached.counts.reviews !== this.listCounts.reviews ||
+          cached.counts.all !== this.listCounts.all ||
+          cached.counts.pinned !== this.listCounts.pinned;
+
+        const drift = countsChanged ? [...fields, "counts"] : fields;
+
+        if (drift.length > 0) {
           this.sessionsChanged();
           console.warn("session_list_drift", {
             version: this.sessionsVersion,
+            scope,
             fields: drift,
           });
 
           if (verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
 
-          this.sessionsCache = {
+          this.sessionsCache.set(scope, {
             version: this.sessionsVersion,
             body,
+            counts: this.listCounts,
             expiresAt: this.nextListExpiry,
             builtAt: Date.now(),
-          };
+          });
 
-          return { version: this.sessionsVersion, body, notModified: false as const };
+          return {
+            version: this.sessionsVersion,
+            body,
+            notModified: false as const,
+            counts: this.listCounts,
+          };
         }
 
-        // Re-verified: refresh the age and the next known expiry, then answer 304 with no body.
-        this.sessionsCache = {
+        this.sessionsCache.set(scope, {
           version,
           body,
+          counts: this.listCounts,
           expiresAt: this.nextListExpiry,
           builtAt: Date.now(),
-        };
+        });
 
-        return { version, notModified: true as const };
+        return { version, notModified: true as const, counts: this.listCounts };
       }
     }
 
-    const sessions = await this.buildSessions();
+    const sessions = await this.buildSessions(scope);
     const body = JSON.stringify(sessions);
 
     // A writer that moved the version while this build was reading (for example, an archive from
     // another tab) also cleared the cache. That is not an eviction: returning this pre-write body
     // under a brand-new version would let a conditional request 304 for it. Serve it with the
     // version it was built from and leave no cache; the next request builds at the newer version.
-    if (this.sessionsVersion !== version) return { version, body, notModified: false as const };
+    if (this.sessionsVersion !== version)
+      return { version, body, notModified: false as const, counts: this.listCounts };
 
     let responseVersion = version;
 
@@ -5271,13 +5337,22 @@ export class Agent extends DurableObject<Env> {
     // replacing that baseline; otherwise a tab holding the old ETag would get a 304 for a body
     // this object no longer has. If eviction lost the baseline, no old ETag can be proven to
     // describe this body, so publish a fresh version instead.
-    const baseline = this.sessionsCache;
+    const baseline = this.sessionsCache.get(scope);
     const matching = baseline?.version === responseVersion ? baseline : undefined;
 
     if (matching) {
-      const drift = this.listDrift(matching.body, body);
+      const fields = this.listDrift(matching.body, body) ?? [];
 
-      if (drift) {
+      const countsChanged =
+        matching.counts.active !== this.listCounts.active ||
+        matching.counts.archived !== this.listCounts.archived ||
+        matching.counts.reviews !== this.listCounts.reviews ||
+        matching.counts.all !== this.listCounts.all ||
+        matching.counts.pinned !== this.listCounts.pinned;
+
+      const drift = countsChanged ? [...fields, "counts"] : fields;
+
+      if (drift.length > 0) {
         this.sessionsChanged();
         responseVersion = this.sessionsVersion;
         console.warn("session_list_drift", {
@@ -5285,22 +5360,24 @@ export class Agent extends DurableObject<Env> {
           fields: drift,
         });
       }
-    } else if (!baseline) {
-      this.sessionsChanged();
-      responseVersion = this.sessionsVersion;
     }
+    // No baseline is a cache fill at an already-published generation, not a list change.
 
-    // A write during the build was not necessarily in this body: label it with the version the
-    // build started at, and leave the cache unset so the next request observes the newer version.
     if (this.sessionsVersion === responseVersion)
-      this.sessionsCache = {
+      this.sessionsCache.set(scope, {
         version: responseVersion,
         body,
+        counts: this.listCounts,
         expiresAt: this.nextListExpiry,
         builtAt: Date.now(),
-      };
+      });
 
-    return { version: responseVersion, body, notModified: false as const };
+    return {
+      version: responseVersion,
+      body,
+      notModified: false as const,
+      counts: this.listCounts,
+    };
   }
 
   /** Names of list fields that differ between two served bodies, never their values. */
@@ -5342,7 +5419,7 @@ export class Agent extends DurableObject<Env> {
     return fields.size ? [...fields].sort() : undefined;
   }
 
-  private async buildSessions() {
+  private async buildSessions(scope: SessionScope, only?: string) {
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const secrets = await this.titleSecrets();
     const chief = await this.ensureChief().catch(() => undefined);
@@ -5363,9 +5440,12 @@ export class Agent extends DurableObject<Env> {
           ? cached.ready.since
           : undefined;
       },
+      scope,
+      only,
     );
 
     this.listMutated = listed.mutated;
+    this.listCounts = listed.counts;
 
     const sessions = listed.sessions.map((session) =>
       // The chief is titled by its name, never by its prompts.

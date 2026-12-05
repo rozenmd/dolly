@@ -42,6 +42,9 @@ function makeAgentApi(env: Env) {
     transcript: Effect.fn("AgentApi.transcript")((id: string) =>
       rpc("agent.transcript", async () => await agent.transcript(id)),
     ),
+    sessionRow: Effect.fn("AgentApi.sessionRow")((id: string) =>
+      rpc("agent.session.row", async () => await agent.sessionRow(id)),
+    ),
     history: Effect.fn("AgentApi.history")((id: string, through: number, limit: number) =>
       rpc("agent.history", async () => await agent.history(id, through, limit)),
     ),

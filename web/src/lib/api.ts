@@ -996,18 +996,52 @@ export async function request(
   return text;
 }
 
+export type SessionScope = "active" | "archived" | "reviews" | "pinned" | "all";
+
+export type SessionCounts = { active: number; archived: number; reviews: number; all: number };
+
 /** The list plus the server version it describes, or a 304 that leaves the held list untouched. */
 export type SessionsPage =
-  | { notModified: true; version: number }
-  | { notModified: false; sessions: readonly SavedSession[]; version: number };
+  | { notModified: true; version: number; counts: SessionCounts; pinned: number }
+  | {
+      notModified: false;
+      sessions: readonly SavedSession[];
+      version: number;
+      counts: SessionCounts;
+      pinned: number;
+    };
 
-/** The list route's ETag. The browser only sends it when it holds a cached list. */
-export async function sessionsPage(version?: number, signal?: AbortSignal): Promise<SessionsPage> {
+const NO_COUNTS: SessionCounts = { active: 0, archived: 0, reviews: 0, all: 0 };
+
+/** A single row for a deep link into a scope that has not been loaded yet. */
+export async function sessionRow(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SavedSession | undefined> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/row`, {
+    signal,
+    credentials: "same-origin",
+    redirect: "error",
+  });
+
+  if (response.status === 404) return undefined;
+
+  if (!response.ok) throw new Error(`Session row failed (${response.status})`);
+
+  return Schema.decodeUnknownSync(Schema.fromJsonString(SavedSession))(await response.text());
+}
+
+/** The list route's ETag. The browser only sends it when it holds a cached list for this scope. */
+export async function sessionsPage(
+  scope: SessionScope,
+  version?: number,
+  signal?: AbortSignal,
+): Promise<SessionsPage> {
   const headers = new Headers();
 
-  if (version !== undefined) headers.set("If-None-Match", `"${version}"`);
+  if (version !== undefined) headers.set("If-None-Match", `"${version}:${scope}"`);
 
-  const response = await fetch("/api/sessions", {
+  const response = await fetch(`/api/sessions?scope=${scope}`, {
     headers,
     signal,
     credentials: "same-origin",
@@ -1015,10 +1049,23 @@ export async function sessionsPage(version?: number, signal?: AbortSignal): Prom
   });
 
   const etag = response.headers.get("ETag");
-  const parsed = etag === null ? undefined : /^"(\d+)"$/.exec(etag)?.[1];
-  const nextVersion = parsed === undefined ? (version ?? 0) : Number(parsed);
+  const parsed = etag === null ? undefined : /^"(\d+):([a-z]+)"$/.exec(etag);
+  const nextVersion = parsed?.[1] === undefined ? (version ?? 0) : Number(parsed[1]);
 
-  if (response.status === 304) return { notModified: true, version: nextVersion };
+  const counts = Schema.decodeUnknownOption(
+    Schema.fromJsonString(
+      Schema.Struct({
+        active: Schema.Number,
+        archived: Schema.Number,
+        reviews: Schema.Number,
+        all: Schema.Number,
+      }),
+    ),
+  )(response.headers.get("X-Dolly-Counts") ?? "").pipe(Option.getOrElse(() => NO_COUNTS));
+
+  const pinned = Number(response.headers.get("X-Dolly-Pinned") ?? "0") || 0;
+
+  if (response.status === 304) return { notModified: true, version: nextVersion, counts, pinned };
 
   const text = await response.text();
 
@@ -1042,15 +1089,209 @@ export async function sessionsPage(version?: number, signal?: AbortSignal): Prom
     notModified: false,
     sessions: Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)))(text),
     version: nextVersion,
+    counts,
+    pinned,
   };
 }
 
-export function readSessions(value: string): readonly SavedSession[] {
-  const result = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(SavedSession)))(
-    value,
-  );
+/**
+ * The browser cache is written by this app, so it does not need the full Effect Schema decode on
+ * every mount (thousands of rows cost tens of milliseconds before the first paint). Reject a
+ * malformed cache as a whole, as the schema decoder did, and keep the fields the sidebar reads.
+ */
+const sessionFields = [
+  "id",
+  "model",
+  "thinkingLevel",
+  "speed",
+  "autoFallback",
+  "workerModel",
+  "workerThinkingLevel",
+  "workerSpeed",
+  "workerAutoFallback",
+  "title",
+  "repository",
+  "chief",
+  "orchestrator",
+  "area",
+  "updatedAt",
+  "promptedAt",
+  "archived",
+  "pinnedAt",
+  "workspaceId",
+  "createdAt",
+  "parentId",
+  "sidebarParentId",
+  "kept",
+  "automation",
+  "ref",
+  "automationRun",
+  "running",
+  "activity",
+  "status",
+  "attention",
+  "pullRequest",
+] as const;
 
-  return Option.getOrElse(result, () => []);
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+type JsonObject = { [key: string]: JsonValue };
+
+const isJsonObject = (value: JsonValue): value is JsonObject => {
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this is the cached JSON boundary.
+  return typeof value === "object" && value !== null;
+};
+
+const isJsonString = (value: JsonValue): value is string => {
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this is the cached JSON boundary.
+  return typeof value === "string";
+};
+
+const isJsonNumber = (value: JsonValue): value is number => {
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this is the cached JSON boundary.
+  return typeof value === "number";
+};
+
+const optionalString = (value: JsonValue | undefined) => value === undefined || isJsonString(value);
+
+const optionalNumber = (value: JsonValue | undefined) => value === undefined || isJsonNumber(value);
+
+const isJsonBoolean = (value: JsonValue): value is boolean => {
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this is the cached JSON boundary.
+  return typeof value === "boolean";
+};
+
+const optionalBoolean = (value: JsonValue | undefined) =>
+  value === undefined || isJsonBoolean(value);
+
+const optionalSpeed = (value: JsonValue | undefined) =>
+  value === undefined || (isJsonString(value) && SPEEDS.some((speed) => speed === value));
+
+const isAutomationRun = (value: JsonValue | undefined) =>
+  value === undefined ||
+  (isJsonObject(value) && isJsonString(value.id) && isJsonString(value.name));
+
+const isStatus = (value: JsonValue | undefined) =>
+  value === undefined ||
+  (isJsonObject(value) &&
+    isJsonString(value.text) &&
+    isJsonNumber(value.at) &&
+    ["ci", "session", "schedule", "owner"].some((waitingOn) => waitingOn === value.waitingOn));
+
+const isAttention = (value: JsonValue | undefined) =>
+  value === undefined ||
+  (isJsonObject(value) &&
+    ["question", "pr_ready", "failed"].some((reason) => reason === value.reason) &&
+    isJsonNumber(value.at) &&
+    optionalString(value.detail));
+
+const isPullRequest = (value: JsonValue | undefined) => {
+  if (value === undefined) return true;
+
+  if (!isJsonObject(value)) return false;
+
+  if (
+    !isJsonString(value.repository) ||
+    !isJsonNumber(value.number) ||
+    !isJsonString(value.url) ||
+    !optionalString(value.title) ||
+    !optionalNumber(value.additions) ||
+    !optionalNumber(value.deletions) ||
+    !optionalNumber(value.changedFiles)
+  )
+    return false;
+
+  return (
+    value.state === undefined ||
+    ["open", "draft", "merged", "closed"].some((state) => state === value.state)
+  );
+};
+
+const pickFields = (value: JsonValue, fields: readonly string[]) => {
+  if (!isJsonObject(value)) return value;
+
+  const picked: Record<string, JsonValue> = {};
+
+  for (const field of fields) if (Object.hasOwn(value, field)) picked[field] = value[field];
+
+  return picked;
+};
+
+export function readSessions(value: string): readonly SavedSession[] {
+  try {
+    // SAFETY: JSON.parse returns a JSON value; the parser below checks every field the app reads.
+    const parsed = JSON.parse(value) as JsonValue;
+
+    if (!Array.isArray(parsed)) return [];
+
+    const sessions: SavedSession[] = [];
+
+    for (const item of parsed) {
+      if (!isJsonObject(item)) return [];
+
+      const source = item;
+
+      if (
+        !isJsonString(source.id) ||
+        !isJsonString(source.model) ||
+        !isJsonString(source.title) ||
+        !isJsonString(source.repository) ||
+        !isJsonNumber(source.updatedAt) ||
+        !optionalString(source.thinkingLevel) ||
+        !optionalSpeed(source.speed) ||
+        !optionalBoolean(source.autoFallback) ||
+        !optionalString(source.workerModel) ||
+        !optionalString(source.workerThinkingLevel) ||
+        !optionalSpeed(source.workerSpeed) ||
+        !optionalBoolean(source.workerAutoFallback) ||
+        !optionalBoolean(source.chief) ||
+        !optionalBoolean(source.orchestrator) ||
+        !optionalString(source.area) ||
+        !optionalNumber(source.promptedAt) ||
+        !optionalBoolean(source.archived) ||
+        !optionalNumber(source.pinnedAt) ||
+        !optionalString(source.workspaceId) ||
+        !optionalNumber(source.createdAt) ||
+        !optionalString(source.parentId) ||
+        !optionalString(source.sidebarParentId) ||
+        !optionalBoolean(source.kept) ||
+        (source.automation !== undefined && source.automation !== "review") ||
+        !optionalString(source.ref) ||
+        !isAutomationRun(source.automationRun) ||
+        !optionalBoolean(source.running) ||
+        !optionalString(source.activity) ||
+        !isStatus(source.status) ||
+        !isAttention(source.attention) ||
+        !isPullRequest(source.pullRequest)
+      )
+        return [];
+
+      // Strip fields this version doesn't know, as the schema decoder did: an old cache must not
+      // smuggle a token or another stale shape into the app.
+      // SAFETY: source passed the object and required-string/number checks immediately above.
+      const row = pickFields(source, sessionFields) as JsonObject;
+
+      row.automationRun = pickFields(row.automationRun, ["id", "name"]);
+      row.status = pickFields(row.status, ["text", "waitingOn", "at"]);
+      row.attention = pickFields(row.attention, ["reason", "at", "detail"]);
+      row.pullRequest = pickFields(row.pullRequest, [
+        "repository",
+        "number",
+        "url",
+        "state",
+        "title",
+        "additions",
+        "deletions",
+        "changedFiles",
+      ]);
+      // SAFETY: every field was copied through the SavedSession field whitelist above.
+      sessions.push(row as SavedSession);
+    }
+
+    return sessions;
+  } catch {
+    return [];
+  }
 }
 
 const UsageWindow = Schema.Struct({

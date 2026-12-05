@@ -42,7 +42,7 @@ it("answers an unchanged conditional list with 304 and does not rebuild it", asy
 
   expect(first.status).toBe(200);
   const etag = first.headers.get("ETag");
-  expect(etag).toMatch(/^"\d+"$/);
+  expect(etag).toMatch(/^"\d+:all"$/);
   expect((await first.json<{ id: string }[]>()).some((row) => row.id === id)).toBe(true);
 
   let builds = 0;
@@ -50,10 +50,10 @@ it("answers an unchanged conditional list with 304 and does not rebuild it", asy
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const original = agent["buildSessions"].bind(agent);
 
-    agent["buildSessions"] = async () => {
+    agent["buildSessions"] = async (scope) => {
       builds++;
 
-      return original();
+      return original(scope);
     };
   });
 
@@ -113,6 +113,30 @@ it("does not reuse an ETag after eviction loses the baseline", async () => {
   expect(old.status).toBe(200);
 });
 
+it("builds a conditional request once when its scope entry was evicted", async () => {
+  await seed();
+  const first = await list();
+  const etag = first.headers.get("ETag")!;
+  let builds = 0;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    agent["sessionsCache"].delete("all");
+    const original = agent["buildSessions"].bind(agent);
+
+    agent["buildSessions"] = async (scope) => {
+      builds++;
+
+      return original(scope);
+    };
+  });
+
+  const rebuilt = await list(etag);
+
+  expect(rebuilt.status).toBe(200);
+  expect(rebuilt.headers.get("ETag")).toBe(etag);
+  expect(builds).toBe(1);
+});
+
 it("does not cache a pre-write body when a writer moves the version mid-build", async () => {
   const { id } = await seed();
 
@@ -120,8 +144,8 @@ it("does not cache a pre-write body when a writer moves the version mid-build", 
     const original = agent["buildSessions"].bind(agent);
     let moved = false;
 
-    agent["buildSessions"] = async () => {
-      const sessions = await original();
+    agent["buildSessions"] = async (scope) => {
+      const sessions = await original(scope);
 
       if (!moved) {
         moved = true;
@@ -152,10 +176,10 @@ it("re-verifies a conditional list after the trust window and still answers 304 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const original = agent["buildSessions"].bind(agent);
 
-    agent["buildSessions"] = async () => {
+    agent["buildSessions"] = async (scope) => {
       builds++;
 
-      return original();
+      return original(scope);
     };
   });
 
@@ -229,10 +253,10 @@ it("keeps the version moving across eviction and versions every list-row writer"
   });
   await moved("chief name");
 
-  const before = Number(etag.replaceAll('"', ""));
+  const before = Number(etag.replaceAll('"', "").split(":")[0]);
 
   await abortAllDurableObjects();
-  const after = Number((await list()).headers.get("ETag")!.replaceAll('"', ""));
+  const after = Number((await list()).headers.get("ETag")!.replaceAll('"', "").split(":")[0]);
 
   expect(after).toBeGreaterThanOrEqual(before);
 });

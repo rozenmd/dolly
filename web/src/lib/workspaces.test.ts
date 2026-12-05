@@ -145,4 +145,24 @@ describe("workspaces", () => {
       ["migrate", 0, "Write the migration"],
     ]);
   });
+
+  it("uses the server's sidebar parent when an archived ancestor is omitted", () => {
+    const tree = [
+      session("main", { workspaceId: "w", createdAt: 1, running: true }),
+      session("logs", {
+        parentId: "worker",
+        sidebarParentId: "main",
+        workspaceId: "w",
+        createdAt: 4,
+        running: true,
+      }),
+    ];
+
+    const row = workspaceRows(tree).find((item) => item.id === "w");
+
+    expect(row?.children.map((child) => [child.id, child.depth, child.running])).toEqual([
+      ["logs", 0, true],
+    ]);
+    expect(workspaceOf(tree, "logs")).toBe("w");
+  });
 });
