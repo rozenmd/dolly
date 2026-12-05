@@ -172,6 +172,58 @@ test("opens an archived workspace from a workspace-only link", async ({ page }) 
   expect(requested).toContain("archived");
 });
 
+test("keeps a scoped grandchild under its orchestrator row", async ({ page }) => {
+  const orchestrator = {
+    id: "orch",
+    title: "Orchestrate",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 2,
+    createdAt: 1,
+    workspaceId: "orch",
+    archived: false,
+  };
+
+  const grandchild = {
+    id: "grand",
+    title: "Grandchild",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 3,
+    createdAt: 3,
+    workspaceId: "orch",
+    parentId: "worker",
+    sidebarParentId: "orch",
+    running: true,
+    archived: false,
+  };
+
+  const counts = { active: 2, archived: 1, reviews: 0, all: 3 };
+
+  await page.route("**/api/sessions*", (route) => {
+    const scope = new URL(route.request().url()).searchParams.get("scope") ?? "all";
+
+    return route.fulfill({
+      json: scope === "active" ? [orchestrator, grandchild] : [],
+      headers: {
+        ETag: `"9:${scope}"`,
+        "X-Dolly-Counts": JSON.stringify(counts),
+      },
+    });
+  });
+
+  await page.reload();
+
+  const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
+
+  await expect(
+    workspaces.locator(".workspace-row").filter({ hasText: "Orchestrate" }),
+  ).toBeVisible();
+  await expect(
+    workspaces.locator(".workspace-child").filter({ hasText: "Grandchild" }),
+  ).toBeVisible();
+});
+
 test("a failed focus refresh retains sessions and recovers without a second focus", async ({
   page,
 }) => {

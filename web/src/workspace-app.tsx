@@ -247,6 +247,7 @@ export function WorkspaceApp() {
             activity: item.activity,
             automationRun: item.automationRun?.name,
             parentId: item.parentId,
+            sidebarParentId: item.sidebarParentId,
             kept: item.kept,
             automation: item.automation,
             workspaceId: item.workspaceId,
