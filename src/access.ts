@@ -94,8 +94,14 @@ type AccessKeySet = {
 /** Keyed by the certs URL: the same isolate may in principle serve more than one Access team. */
 const accessKeySets = new Map<string, AccessKeySet>();
 
+type AccessKeyFetch = {
+  promise: Promise<AccessSigningKey[]>;
+  /** The request whose abort signal ends this shared fetch. */
+  signal?: AbortSignal;
+};
+
 /** A fetch in progress, shared by every verification waiting on the same certs URL. */
-const accessKeyFetches = new Map<string, Promise<AccessSigningKey[]>>();
+const accessKeyFetches = new Map<string, AccessKeyFetch>();
 
 /**
  * Tests start from a cold isolate cache so each scenario counts its own fetches. Production never
@@ -120,12 +126,8 @@ function keySetLifetimeMs(response: Response) {
     : Math.min(ACCESS_KEY_TTL_MS, Number(maxAge) * 1_000);
 }
 
-async function fetchAccessKeys(certsUrl: string, init: RequestInit) {
-  const inFlight = accessKeyFetches.get(certsUrl);
-
-  if (inFlight) return inFlight;
-
-  const fetching = (async () => {
+async function startAccessKeyFetch(certsUrl: string, init: RequestInit) {
+  const promise = (async () => {
     const response = await fetch(certsUrl, init);
 
     if (!response.ok) throw new Error(`failed to fetch JWKS from ${certsUrl}`);
@@ -148,13 +150,44 @@ async function fetchAccessKeys(certsUrl: string, init: RequestInit) {
     return keys;
   })();
 
+  const fetching: AccessKeyFetch = { promise, signal: init.signal ?? undefined };
+
   accessKeyFetches.set(certsUrl, fetching);
 
   try {
-    return await fetching;
+    return await promise;
   } finally {
     if (accessKeyFetches.get(certsUrl) === fetching) accessKeyFetches.delete(certsUrl);
   }
+}
+
+/**
+ * A shared fetch runs with the signal of the request that started it. When that request times out
+ * or disconnects first, its abort must not deny waiters that still have time left: such a waiter
+ * retries once with its own signal instead.
+ */
+async function fetchAccessKeys(
+  certsUrl: string,
+  init: RequestInit,
+  retried = false,
+  failed?: AccessKeyFetch,
+): Promise<AccessSigningKey[]> {
+  const shared = accessKeyFetches.get(certsUrl);
+
+  if (shared !== undefined && shared !== failed) {
+    try {
+      return await shared.promise;
+    } catch (cause) {
+      const signal = init.signal ?? undefined;
+
+      if (!retried && signal?.aborted !== true && shared.signal?.aborted === true)
+        return fetchAccessKeys(certsUrl, init, true, shared);
+
+      throw cause;
+    }
+  }
+
+  return startAccessKeyFetch(certsUrl, init);
 }
 
 /**
@@ -171,9 +204,7 @@ async function accessSigningKeys(certsUrl: string, keyId: string | undefined, in
 
   if (keyId === undefined) return [];
 
-  const inFlight = accessKeyFetches.get(certsUrl);
-
-  if (inFlight) return inFlight;
+  if (accessKeyFetches.has(certsUrl)) return fetchAccessKeys(certsUrl, init);
 
   if (fresh && cached) {
     const now = Date.now();

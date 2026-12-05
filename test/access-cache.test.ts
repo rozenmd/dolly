@@ -3,6 +3,8 @@ import { sign } from "hono/jwt";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { authorizeAccess, resetAccessKeyCache } from "../src/access";
+import app from "../src/index";
+import { headers as signedIn, signIn } from "./session";
 
 const team = "cache-team.cloudflareaccess.com";
 const certsUrl = `https://${team}/cdn-cgi/access/certs`;
@@ -291,3 +293,52 @@ it("shares one in-flight fetch between concurrent verifications", async () => {
   expect(await Promise.all(verifications)).toEqual(Array(8).fill("allowed"));
   expect(calls.fetches).toBe(1);
 });
+
+it("lets a waiter retry when another request's timeout aborts the shared fetch", async () => {
+  await signIn();
+
+  const keysAvailable = new Promise<void>((resolve) => setTimeout(resolve, 5_500));
+  const calls = { fetches: 0 };
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    expect(String(input)).toBe(certsUrl);
+    expect(init?.redirect).toBe("manual");
+
+    calls.fetches += 1;
+
+    const aborted = new Promise<never>((_, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+
+    await Promise.race([keysAvailable, aborted]);
+
+    return Response.json({ keys: [first.public] });
+  });
+
+  const assertion = await token();
+  const headers = { ...signedIn, "Cf-Access-Jwt-Assertion": assertion };
+
+  const bindings = {
+    ...env,
+    ACCESS_LOCAL_DEV: "false",
+    ACCESS_TEAM_DOMAIN: team,
+    ACCESS_AUD: audience,
+  };
+
+  // The first request starts the shared fetch and times out at five seconds. The second arrives
+  // with 1.75 s elapsed, still has time left, and must not inherit the first request's abort.
+  const earlier = app.request("https://worker/api/sessions/missing", { headers }, bindings);
+
+  await new Promise((resolve) => setTimeout(resolve, 1_750));
+
+  const later = app.request("https://worker/api/sessions/missing", { headers }, bindings);
+  const [earlierResponse, laterResponse] = await Promise.all([earlier, later]);
+
+  expect(earlierResponse.status).toBe(401);
+  expect(laterResponse.status).toBe(404);
+  expect(calls.fetches).toBe(2);
+}, 15_000);
