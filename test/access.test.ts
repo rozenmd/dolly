@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
-import { authorizeAccess } from "../src/access";
+import { authorizeAccess, resetAccessKeyCache } from "../src/access";
 import app from "../src/index";
 import { headers as signedIn, signIn } from "./session";
 
@@ -46,7 +46,11 @@ beforeAll(async () => {
   };
 });
 
-beforeEach(signIn);
+beforeEach(() => {
+  resetAccessKeyCache();
+
+  return signIn();
+});
 
 afterEach(() => vi.restoreAllMocks());
 
