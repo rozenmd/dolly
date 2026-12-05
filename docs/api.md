@@ -27,11 +27,21 @@ Responses carry `ETag: "<version>:<scope>"`. Send it back as `If-None-Match` to 
 body when the server can verify the held representation. Weak and strong tags can be used in a
 comma-separated list; only tags for the requested scope can match. A request without a validator
 always returns a current list. Once the last authoritative read is 60 seconds old, or earlier
-when PR readiness expires, the next conditional check requires a live build. After hibernation
-the server can return a 304
-only after reading the scope and verifying its body and counts against a persisted hash for that
-version. That saves response bytes, not the cold read. Conditional 200s emit a reason code without
-logging the header or the rows.
+when PR readiness expires, the next conditional check requires a live build. After hibernation,
+only a fresh build matching the saved hash of the exact scope body and counts can preserve its
+validator. An unconditional or stale request still gets a 200, but no longer invalidates other
+tabs when that check matches. One scope cannot vouch for another. The cold check saves bytes,
+not the cost of verification. Filling a missing SQL row with the prompt time the live list was
+already returning is not a publication; genuine attention changes and drift still are.
+
+A conditional 200 emits `event: "session_list_conditional_200"` with a bounded `reason` and
+`scope`. On `etag_mismatch`, `difference` is the signed server version minus the nearest valid
+same-scope candidate (in logical milliseconds, not the number of writes). `weak` and
+`clientVersionZero` describe that candidate. `bumpCause` identifies the most recent publication,
+not every intervening writer; `versionAgeMs` is elapsed wall time since that publication. `legacy`
+means the old scalar had no matching provenance record; only its logical timestamp is available.
+No raw validators, IDs or row contents are logged. Clients without a confirmed body must omit
+`If-None-Match`, not send zero.
 
 A `sessions` message from `/api/events` announces a shared version. If `previous` equals the
 client's version and the message contains `rows`, replace those **existing** rows in each loaded
@@ -62,15 +72,19 @@ client: the rows, their fields, order, counts and versions are what a live build
   cached pull readiness that expires marks the rows that depended on it.
 - The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
   table in the background, one bounded slice at a time; until it is complete a request serves a
-  live build, as before. The slice cursor is durable, so an object reset resumes the fill, and a\n visible change found in any slice publishes immediately; purely filling prompt-time metadata\n does not move the list version.
-- After a list the server runs one bounded maintenance task, rate-limited in SQLite: one fill
-  slice, one dirty-drain slice, one small drift-sweep rotation or one presence slice, never all of
-  them in one request. The sweep compares a few least-recently-checked rows with a live build,
+  live build, as before. The slice cursor is durable, so an object reset resumes the fill. A
+  visible change found in any slice publishes immediately as `fill`; advancing the cursor or
+  completing the fill without a visible change does not publish.
+- A list build schedules at most one bounded maintenance task, rate-limited in SQLite: a fill
+  slice, a dirty-drain slice, a small drift-sweep rotation or a presence slice. A warm 304 that
+  skips the build schedules none. The sweep compares a few least-recently-checked rows with a live build,
   heals any difference and logs `session_list_drift` with field names only.
 - A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
   secret or row-shape change, or a writer that does not know its sessions) is served by the live
   build that request always did, and the dirty rows are rebuilt in background slices, so no request
   ever rebuilds the whole table. Live adoption writes rows and clears dirty marks in small batches.
 - `session_list_fill`, `session_list_sweep`, `session_list_presence`, `session_list_drain` and
-  `session_list_serve` are structured log events with counts, durations and the serving path only;
-  they never include row content.
+  `session_list_serve` report work performed, not necessarily a change of version. A sweep that
+  repairs a row publishes once as `sweep_heal`, even if it also recorded a first sighting; a sweep
+  migration without a repair uses `sweep_migration`. A mutation during dirty-row rebuilding uses
+  `drain`. Presence checks do not publish. None of these events include row content.

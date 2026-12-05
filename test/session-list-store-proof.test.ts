@@ -34,8 +34,8 @@ function list(scope: string, tag?: string) {
   });
 }
 
-it.each(["cold", "trust expiry"] as const)(
-  "verifies a %s conditional against live sessions, not the clean SQLite rows",
+it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
+  "verifies the scope when %s against live sessions, not the clean SQLite rows",
   async (when) => {
     const id = await runInDurableObject(owner(), async (agent) =>
       agent["harness"].commit(async (tx) => {
@@ -52,19 +52,19 @@ it.each(["cold", "trust expiry"] as const)(
     // A full first listing establishes the complete SQL table. A pinned baseline can have an empty
     // body and still require a 200 for changed counts after the trust window.
     expect((await list("all")).status).toBe(200);
-    const scope = when === "cold" ? "active" : "pinned";
+    const scope = when !== "trust expiry" ? "active" : "pinned";
     const first = await list(scope);
     expect(first.status).toBe(200);
     const tag = first.headers.get("ETag")!;
     expect(tag).toMatch(new RegExp(`^"\\d+:${scope}"$`));
     const firstBody = await first.json<SavedSession[]>();
-    expect(firstBody).toHaveLength(when === "cold" ? 1 : 0);
+    expect(firstBody).toHaveLength(when !== "trust expiry" ? 1 : 0);
     expect(JSON.parse(first.headers.get("X-Dolly-Counts")!)).toMatchObject({
       active: 1,
       archived: 0,
     });
 
-    if (when === "cold") {
+    if (when !== "trust expiry") {
       await abortAllDurableObjects();
       await production();
     }
@@ -76,7 +76,7 @@ it.each(["cold", "trust expiry"] as const)(
       // SQL reader, so comparing SQL with the already-served body would silently re-certify it.
       await state.storage.put(key, {
         ...metadata,
-        ...(when === "cold" ? { title: "Missed rename" } : { archived: true }),
+        ...(when !== "trust expiry" ? { title: "Missed rename" } : { archived: true }),
       });
       const globals = await agent["listGlobals"]();
       expect(agent["sessionList"].ready(globals.redaction)).toBe(true);
@@ -93,12 +93,12 @@ it.each(["cold", "trust expiry"] as const)(
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
     }
 
-    const fresh = await list(scope, tag);
+    const fresh = await list(scope, when === "cold unconditionally" ? undefined : tag);
     expect(fresh.status).toBe(200);
     expect(fresh.headers.get("ETag")).not.toBe(tag);
     const freshBody = await fresh.json<SavedSession[]>();
 
-    if (when === "cold") {
+    if (when !== "trust expiry") {
       expect(freshBody).toMatchObject([{ id: String(id), title: "Missed rename" }]);
       expect(fresh.headers.get("X-Dolly-Counts")).toBe(first.headers.get("X-Dolly-Counts"));
     } else {
@@ -115,3 +115,24 @@ it.each(["cold", "trust expiry"] as const)(
     }
   },
 );
+
+it("preserves proven scope versions when a second cold tab or a lazy scope loads", async () => {
+  // Two tabs can share a validator. A startup that cannot offer one still needs a body,
+  // not a new generation. Warm both scopes first, as a prior tab with Pinned open would.
+  const active = await list("active");
+  const pinned = await list("pinned");
+  const tags = { active: active.headers.get("ETag")!, pinned: pinned.headers.get("ETag")! };
+  expect(tags.pinned).toBe(tags.active.replace("active", "pinned"));
+  const bytes = await pinned.text();
+
+  for (const validator of [undefined, '"1:pinned"']) {
+    await abortAllDurableObjects();
+    await production();
+    expect((await list("active", tags.active)).status).toBe(304);
+    const load = await list("pinned", validator);
+    expect(load.status).toBe(200);
+    expect(await load.text()).toBe(bytes);
+    expect(load.headers.get("ETag")).toBe(tags.pinned);
+    expect((await list("active", tags.active)).status).toBe(304);
+  }
+});

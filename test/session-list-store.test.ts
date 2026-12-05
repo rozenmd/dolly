@@ -454,13 +454,13 @@ it("publishes a visible change from a non-final fill chunk", async () => {
     }, BACKGROUND_CONTEXT);
   });
 
-  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const globals = await agent["listGlobals"]();
 
     agent["sessionList"].adopt(globals.redaction);
     const before = agent["sessionsVersion"];
 
-    await agent["fillTask"](globals.redaction, globals);
+    await agent["sessionListMaintenance"](globals.redaction, globals);
 
     const failed = agent["sessionList"]
       .conversationIds()
@@ -473,10 +473,12 @@ it("publishes a visible change from a non-final fill chunk", async () => {
       rows: agent["sessionList"].size(),
       ready: agent["sessionList"].ready(globals.redaction),
       attention: failed,
+      record: await state.storage.get("sessions-version-bump"),
     };
   });
 
   expect(result.after).toBeGreaterThan(result.before);
+  expect(result.record).toMatchObject({ version: result.after, cause: "fill" });
   expect(result.rows).toBeLessThanOrEqual(50);
   expect(result.ready).toBe(false);
   expect(JSON.parse(result.attention!)).toMatchObject({ attention: { reason: "failed" } });

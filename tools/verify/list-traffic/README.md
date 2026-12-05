@@ -36,6 +36,36 @@ E2E_BASE_URL=http://127.0.0.1:14838 BROWSER_CDP_URL=http://browser.workspace \
 
 For the separate **unopened review** case, use the same build but a fresh owner (stop the preview, move its disposable `.cloudflare/list-traffic` directory aside, then restart the loopback preview before running the spec). Set `LIST_TRAFFIC_SCENARIO=review` and `LIST_TRAFFIC_TRACE=/tmp/list-before-review.json` on the browser command. Use the same two runs on the candidate.
 
+## Idle-fill regression (local built app + SQLite)
+
+Use the staging/build/preview commands above with `REV=9ccec39` (or the candidate revision), `LIST_TRAFFIC_SCENARIO=idle-fill`, a new `LIST_TRAFFIC_TRACE` path and **empty** `.cloudflare/list-traffic` storage for each run. Set `LIST_TRAFFIC_LEGACY_CACHE=1` on `9ccec39` (two v1 keys); the candidate must use one v2 entry. All three keys must be absent before startup. The historical `6b37ae8` measurement below used the 128-row fixture from `62b30b6`. All runs use Node 24's `node:sqlite`.
+
+The fixture creates one active session and legacy archived conversations without saved prompt times. No scripted writes follow seeding. `/feed` mounts the real sidebar without selecting a transcript or marking one seen. The test never opens Archived, advances a clock or calls a control endpoint. Read-only SQLite queries count archived rows with prompt times before navigation, at startup, at each browser list response and at the end. Only the background fill builds these out-of-scope rows; the active read just counts them. The seed refuses `DOLLY_TEST=1`.
+
+With bounded maintenance (`9ccec39` onward), each build may start at most one fill slice, capped at 50 IDs **and** 100 ms; an in-trust 304 need not build. Run both workloads on each side, restarting the preview with empty local storage between them:
+
+- Default `LIST_TRAFFIC_ARCHIVED_ROWS=51`: more rows than one slice can build. Assert a **nonempty but incomplete** fill at startup, and require further durable progress by the end of the two minutes. Finishing all 51 is not a traffic requirement.
+- `LIST_TRAFFIC_ARCHIVED_ROWS=8`: the same idle window and traffic assertions on a small workload, **requiring** all archived rows, their prompt times and the fill-completion marker by the end. No requests are injected to force completion.
+
+A fresh visible tab must send no startup validator, receive one Active body, and keep its socket open. Only two more Active GETs may occur, near 60 and 120 wall-clock seconds, each with the startup ETag and a zero-byte 304 under that ETag. A coalesced startup announcement at the startup version is allowed, a newer generation is not. The JSON trace retains response headers as seen by the relay, validators, bodies, frame payloads and SQLite measurements even when a traffic assertion fails. The preview log separately reports `session_list_conditional_200` for conditional misses.
+
+**Historical, unmodified `6b37ae8` (unbounded fill, 128 archived):** one 303-byte startup 200 with no `If-None-Match` returned `"1796499397008:active"`. At response time, 50/128 archived SQLite rows already had prompt times; the fill marker was still absent. At +369 ms one 43-byte `{"type":"sessions","version":1796499397340}` frame arrived. At +484 ms a conditional GET returned the byte-identical 303-byte body under `"1796499397340:active"`; `X-Dolly-Counts` was unchanged (`active=1, archived=128, reviews=0, all=129`), `X-Dolly-Pinned=0`. The Worker logged `reason: 'etag_mismatch', difference: 332, weak: false`. All 128 archived rows then had prompt times, and `filled`, `session-prompted-backfill` and `sessions-version` all equaled `1796499397340`. This is consistent with `sessionListFill` bumping the list version for the hidden rows' prompt-time backfill. The independent polls at +59.998 s and +119.997 s **both returned 304**, using the newer ETag. The regression is the extra announcement and full response **during fill**, not repeated misses at the safety interval. These are local synthetic observations, not a production rate or evidence of eviction.
+
+**Bounded maintenance, matched local measurements:** `9ccec39` already suppresses generation changes from materializing unchanged prompt times. The comparison here is not a red-to-green change: it checks that the rebased client and server retain stable traffic while actual SQLite work proceeds. Each run used a fresh owner, a fresh visible tab and the same fixture. Archived counts below are sampled in SQLite at the HTTP relay; ✓ means the durable fill marker was present, not just that enough rows were seen.
+
+| Product   | Seeded archived | Archived at startup → poll 1 → poll 2 | At end | Poll request times (s) | Active ETag              |
+| --------- | --------------: | ------------------------------------- | ------ | ---------------------- | ------------------------ |
+| `9ccec39` |              51 | 33 → 51✓ → 51✓                        | 51✓    | 59.991 / 119.990       | `"1796505539043:active"` |
+| `9ccec39` |               8 | 8✓ → 8✓ → 8✓                          | 8✓     | 59.997 / 119.997       | `"1796505668968:active"` |
+| `9299307` |              51 | 11 → 35 → 51✓                         | 51✓    | 59.998 / 119.999       | `"1796505532527:active"` |
+| `9299307` |               8 | 8✓ → 8✓ → 8✓                          | 8✓     | 60.002 / 120.000       | `"1796505662758:active"` |
+
+Each run made exactly three Active GETs: an unconditional 303-byte startup 200, then two zero-byte conditional 304s under the original ETag. There were no feed frames, browser API writes or extra list GETs after seeding. `X-Dolly-Counts` kept one active row, all the seeded archived rows and no reviews; `X-Dolly-Pinned=0`. The baseline persisted the legacy v1 pair; the candidate persisted one v2 entry with the startup version, the selected row and `activeCount=1`, leaving no v1 keys.
+
+For calibration, the old 128-row fixture on `9ccec39` also got 200/304/304 with no frames, but only 6 → 17 → 23 archived rows had filled. Its old completion assertion failed: continued work is not a conditional miss. Per-slice row counts depend on time and machine load, and are not a performance comparison.
+
+Source SHA-256 of the sorted `sha256sum <relative path>` manifest under `src/` and `web/src/` (`git ls-files -co --exclude-standard -- src web/src | LC_ALL=C sort -u | xargs -d '\n' sha256sum`): baseline `34bc050d516e04f3b220fe54d8e4652ede4ae3869ac819ebe8f18a96a94751e3` (196 files), rebased candidate `c4006f120cd0b5f6ba8d1d96b0a0bf6f8711cd97d6a8bb8749a159d5c2dd1198` (197 files).
+
 ## Workload and metrics
 
 - Fresh local owner; one seeded named conversation, 31 ownerless single-prompt conversations. Open the named session at desktop width. Wait for the first 32-row response, feed connection and 2s to settle. Keep the tab visible.

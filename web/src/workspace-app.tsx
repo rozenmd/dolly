@@ -37,6 +37,8 @@ import {
   historyPage,
   promptIndex,
   readSessions,
+  readSessionCache,
+  isListVersion,
   sessionRow,
   request,
   sessionsPage,
@@ -77,8 +79,14 @@ import { workspaceMain, workspaceOf, workspaceRows, workspaceTabs } from "./lib/
 /** A queued message taken back into the composer, as the owner typed it (unredacted). */
 const QueuedEdit = Schema.fromJsonString(Schema.Struct({ content: Schema.String }));
 
-const cacheStorageKey = "dolly.sessions.cache.v1";
-const cacheVersionKey = "dolly.sessions.version.v1";
+const cacheStorageKey = "dolly.sessions.cache.v2";
+const legacyRowsKey = "dolly.sessions.cache.v1";
+const legacyVersionKey = "dolly.sessions.version.v1";
+
+// A versioned snapshot starts with exactly the Active response, in server order. All remaining
+// rows are other scopes. Only the server knows membership (a work session can look like a review).
+type ActiveProof = { version: number; activeCount: number };
+
 const decodeUpdate = Schema.decodeUnknownSync(Schema.fromJsonString(SessionUpdateResult));
 const decodeRename = Schema.decodeUnknownSync(Schema.fromJsonString(SessionRenameResult));
 
@@ -110,6 +118,8 @@ export function WorkspaceApp() {
   const sessionListRef = useRef(sessions);
   /** The server list version the held sessions describe; absent until a list has been received. */
   const sessionVersionRef = useRef<number | undefined>(undefined);
+  // Unlike the feed cursor, this is cleared when a local edit changes the held Active body.
+  const activeProof = useRef<ActiveProof | undefined>(undefined);
   /** Only the first successful list replaces the browser cache; later responses merge scopes. */
   const listReady = useRef(false);
   // Archived and review rows load on demand; their ETags share the global version but not the
@@ -314,27 +324,35 @@ export function WorkspaceApp() {
 
     try {
       const serialized = localStorage.getItem(cacheStorageKey);
-      const cached = readSessions(serialized ?? "[]");
+      const entry = serialized === null ? undefined : readSessionCache(serialized);
+      // The two v1 keys could come from different writes or tabs. Keep only their provisional UI.
+      const cached = entry?.rows ?? readSessions(localStorage.getItem(legacyRowsKey) ?? "[]");
+      activeProof.current = entry?.proof;
+      sessionVersionRef.current = entry?.proof?.version;
 
       sessionListRef.current = cached;
       setSessions(cached);
       // A cache written before scopes existed holds every scope. Seed the IDs too, so a later
       // active refresh does not treat its old active rows as another scope's rows.
-      activeIds.current = new Set(
-        cached
-          .filter((item) => !item.archived && item.automation !== "review")
-          .map((item) => item.id),
-      );
+      const count = entry?.proof?.activeCount;
+      const other = count === undefined ? cached : cached.slice(count);
+
+      const active =
+        count === undefined
+          ? cached.filter((item) => !item.archived && item.automation !== "review")
+          : cached.slice(0, count);
+
+      activeIds.current = new Set(active.map((row) => row.id));
       archivedIds.current = new Set(
-        cached
+        other
           .filter((item) => item.archived && item.automation !== "review")
           .map((item) => item.id),
       );
       reviewIds.current = new Set(
-        cached.filter((item) => item.automation === "review").map((item) => item.id),
+        other.filter((item) => item.automation === "review").map((item) => item.id),
       );
       pinnedIds.current = new Set(
-        cached
+        other
           .filter((item) => item.automation === "review" && item.pinnedAt && !item.archived)
           .map((item) => item.id),
       );
@@ -345,16 +363,10 @@ export function WorkspaceApp() {
         if (cached.some((item) => item.id === last)) setRemembered(last);
       }
 
-      // Only send If-None-Match when this browser really holds a list. A malformed cache reads as
-      // empty, but must not claim the version of a body the app could not use.
-      const holdsList = cached.length > 0 || serialized?.trim() === "[]";
+      localStorage.removeItem(legacyVersionKey);
 
-      if (serialized !== null && holdsList) {
-        const stored = localStorage.getItem(cacheVersionKey);
-        const version = stored && /^\d+$/.test(stored) ? Number(stored) : NaN;
-
-        if (Number.isSafeInteger(version)) sessionVersionRef.current = version;
-      }
+      if (serialized !== null && (!entry || entry.invalidVersion))
+        localStorage.removeItem(cacheStorageKey);
     } catch {
       setNotice("Browser storage is unavailable. Sessions will be loaded from the server.");
     }
@@ -408,9 +420,17 @@ export function WorkspaceApp() {
       async (signal) => {
         const before = sessionListRef.current;
         const requested = sessionVersionRef.current;
-        const page = await sessionsPage("active", requested, signal);
+        const page = await sessionsPage("active", activeProof.current?.version, signal);
 
         if (signal.aborted || listWatcher.current?.isRefused()) return;
+
+        // sessionsPage verified the 304 against what we offered. A transcript update or
+        // optimistic edit since dispatch can still have invalidated that exact Active body.
+        if (page.notModified && !activeProof.current) {
+          listWatcher.current?.changed(); // No proof: coalesce one unconditional catch-up.
+
+          return;
+        }
 
         const held = sessionVersionRef.current;
         // A slower read cannot roll back a delta or a more recent on-demand scope body.
@@ -444,26 +464,34 @@ export function WorkspaceApp() {
           const stillOwned = (id: string) =>
             archivedIds.current.has(id) || reviewIds.current.has(id) || pinnedIds.current.has(id);
 
-          updateSessions((current) => {
-            const fresh = [
-              ...page.sessions,
-              ...current.filter(
-                (row) =>
-                  !ids.has(row.id) &&
-                  (stillOwned(row.id) || (!startup && !activeIds.current.has(row.id))),
-              ),
-            ];
+          updateSessions(
+            (current) => {
+              const fresh = [
+                ...page.sessions,
+                ...current.filter(
+                  (row) =>
+                    !ids.has(row.id) &&
+                    (stillOwned(row.id) || (!startup && !activeIds.current.has(row.id))),
+                ),
+              ];
 
-            // Local sends/edits made while reading survive. But a newer server body already
-            // subsumes every delta since dispatch: never overlay those older server fields.
-            return current !== before && held === requested
-              ? mergeStartupList(
-                  before,
-                  current.filter((row) => !stillOwned(row.id)),
-                  fresh,
-                )
-              : fresh;
-          });
+              // Local sends/edits made while reading survive. But a newer server body already
+              // subsumes every delta since dispatch: never overlay those older server fields.
+              return current !== before && held === requested
+                ? mergeStartupList(
+                    before,
+                    current.filter((row) => !stillOwned(row.id)),
+                    fresh,
+                  )
+                : fresh;
+            },
+            (next) =>
+              isListVersion(page.version) &&
+              page.sessions.every((row, index) => next[index] === row) &&
+              next.slice(page.sessions.length).every((row) => stillOwned(row.id))
+                ? { version: page.version, activeCount: page.sessions.length }
+                : undefined,
+          );
 
           activeIds.current = ids;
 
@@ -475,14 +503,16 @@ export function WorkspaceApp() {
         }
 
         setArchivedCount(page.counts.archived);
-        rememberVersion(page.version);
+        sessionVersionRef.current = page.version;
 
         if (!page.notModified && (startup || held !== page.version || held === undefined))
           revalidateScopes();
 
         if (visibleScope.current === "archived") void loadScope("archived");
 
-        if (page.pinned > 0 || staleScopes.current.has("pinned")) void loadScope("pinned");
+        // An Active 304 confirms the prefix, not yesterday's pinned reviews in the cache tail.
+        if (page.pinned > 0 || pinnedIds.current.size > 0 || staleScopes.current.has("pinned"))
+          void loadScope("pinned");
 
         setListFailure(undefined);
 
@@ -513,39 +543,61 @@ export function WorkspaceApp() {
         const rows = new Map(message.rows?.map((row) => [row.id, row]));
         const changes = action === "apply-rows" ? message.activities : message.sessions;
         const activity = new Map(changes?.map((change) => [change.id, change.activity]));
-        updateSessions((current) => {
-          let edited = false;
+        updateSessions(
+          (current) => {
+            let edited = false;
+            let reorder = false;
 
-          const next = current.map((row) => {
-            const replacement = rows.get(row.id);
+            const next = current.map((row) => {
+              const replacement = rows.get(row.id);
 
-            if (!replacement && !activity.has(row.id)) return row;
+              if (!replacement && !activity.has(row.id)) return row;
 
-            // An overlapping scope can have already read a future body for this row.
-            if (
-              (archivedIds.current.has(row.id) &&
-                scopeAlreadyCovers("archived", message.version)) ||
-              (reviewIds.current.has(row.id) && scopeAlreadyCovers("reviews", message.version)) ||
-              (pinnedIds.current.has(row.id) && scopeAlreadyCovers("pinned", message.version))
-            )
-              return row;
-            edited = true;
+              // An overlapping scope can have already read a future body for this row.
+              if (
+                (archivedIds.current.has(row.id) &&
+                  scopeAlreadyCovers("archived", message.version)) ||
+                (reviewIds.current.has(row.id) && scopeAlreadyCovers("reviews", message.version)) ||
+                (pinnedIds.current.has(row.id) && scopeAlreadyCovers("pinned", message.version))
+              )
+                return row;
+              edited = true;
 
-            const next = replacement
-              ? { ...replacement, sidebarParentId: row.sidebarParentId }
-              : row;
+              const next = replacement
+                ? { ...replacement, sidebarParentId: row.sidebarParentId }
+                : row;
 
-            return activity.has(row.id) ? { ...next, activity: activity.get(row.id) } : next;
-          });
+              reorder ||= next.updatedAt !== row.updatedAt;
 
-          return edited ? next : current;
-        });
+              return activity.has(row.id) ? { ...next, activity: activity.get(row.id) } : next;
+            });
+
+            if (reorder) {
+              // advanceScopes reorders the server's Active body when a replacement moves a row.
+              const count = activeProof.current?.activeCount ?? next.length;
+
+              const active = next
+                .slice(0, count)
+                .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+
+              return [...active, ...next.slice(count)];
+            }
+
+            return edited ? next : current;
+          },
+          () =>
+            activeProof.current &&
+            activeProof.current.version === message.previous &&
+            isListVersion(message.version)
+              ? { ...activeProof.current, version: message.version }
+              : undefined,
+        );
 
         for (const [scope, version] of scopeVersions.current) {
           if (version === message.previous) scopeVersions.current.set(scope, message.version);
         }
 
-        rememberVersion(message.version);
+        sessionVersionRef.current = message.version;
 
         return action;
       },
@@ -657,17 +709,28 @@ export function WorkspaceApp() {
         : [],
     );
 
-    updateSessions((current) => [
-      ...current
-        .filter((row) => !ids.has(row.id) && (!previous.has(row.id) || ownedElsewhere(row.id)))
-        .map((row) => {
-          if (!unpinnedReviews.has(row.id)) return row;
-          const { pinnedAt: _pinnedAt, ...rest } = row;
+    updateSessions(
+      (current) => [
+        ...current
+          .filter((row) => !ids.has(row.id) && (!previous.has(row.id) || ownedElsewhere(row.id)))
+          .map((row) => {
+            if (!unpinnedReviews.has(row.id)) return row;
+            const { pinnedAt: _pinnedAt, ...rest } = row;
 
-          return rest;
-        }),
-      ...rows,
-    ]);
+            return rest;
+          }),
+        ...rows,
+      ],
+      (next, current) => {
+        const proof = activeProof.current;
+
+        // Scope reads may append their own rows, but cannot certify a replacement or deletion
+        // inside the Active prefix. Comparing immutable rows catches field and order changes.
+        return proof && current.slice(0, proof.activeCount).every((row, i) => next[i] === row)
+          ? proof
+          : undefined;
+      },
+    );
 
     if (scope === "archived") {
       for (const id of ids) {
@@ -691,7 +754,8 @@ export function WorkspaceApp() {
       if (unpinnedReviews.size > 0) {
         if (scopeRequests.current.has("reviews")) {
           staleScopes.current.add("reviews");
-        } else void loadScope("reviews", true);
+        } else if (scopeVersions.current.has("reviews")) void loadScope("reviews", true);
+        // A provisional cache tail alone must not load the entire Reviews scope at startup.
       }
     }
   }
@@ -823,29 +887,39 @@ export function WorkspaceApp() {
     void loadScope("reviews");
   }
 
-  function rememberVersion(version: number | undefined) {
-    sessionVersionRef.current = version;
-
-    try {
-      if (version === undefined) localStorage.removeItem(cacheVersionKey);
-      else localStorage.setItem(cacheVersionKey, String(version));
-    } catch {
-      // The list cache itself already warns; a missing version only costs a conditional miss.
-    }
-  }
-
-  function updateSessions(update: (current: readonly SavedSession[]) => readonly SavedSession[]) {
+  function updateSessions(
+    update: (current: readonly SavedSession[]) => readonly SavedSession[],
+    proof?: (
+      next: readonly SavedSession[],
+      current: readonly SavedSession[],
+    ) => ActiveProof | undefined,
+  ) {
     const current = sessionListRef.current;
     const next = update(current);
 
-    if (next === current) return;
+    if (!proof && next === current) return;
+    const held = activeProof.current;
+    // An ordinary local edit is provisional, never a new Active proof (even if it looks like
+    // a review). A list response, a contiguous delta, or a disjoint scope read can supply one.
+    activeProof.current = proof?.(next, current);
 
+    if (current === next && held?.version === activeProof.current?.version) return;
     sessionListRef.current = next;
     setSessions(next);
 
     try {
-      localStorage.setItem(cacheStorageKey, JSON.stringify(next));
+      // One atomic value, not two writes that can tear across a quota failure or competing tabs.
+      localStorage.setItem(cacheStorageKey, JSON.stringify({ rows: next, ...activeProof.current }));
+      localStorage.removeItem(legacyRowsKey);
     } catch {
+      activeProof.current = undefined;
+
+      try {
+        localStorage.removeItem(cacheStorageKey);
+      } catch {
+        // Storage may be inaccessible. Even the previous value is an intact body/version pair.
+      }
+
       setNotice(
         "Could not cache the session list in this browser. Your sessions are still on the server.",
       );

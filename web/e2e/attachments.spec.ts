@@ -160,7 +160,7 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
   expect(screenshotOnly[0].images).toEqual([
     { mimeType: "image/png", data: png, name: "only.png" },
   ]);
-  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v1"))).not.toContain(
+  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).not.toContain(
     png,
   );
 });

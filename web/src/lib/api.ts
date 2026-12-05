@@ -1031,6 +1031,11 @@ export async function sessionRow(
   return Schema.decodeUnknownSync(Schema.fromJsonString(SavedSession))(await response.text());
 }
 
+/** Older clients used zero for a list with no parseable ETag. It never identifies a body. */
+export function isListVersion(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0;
+}
+
 /** The list route's ETag. The browser only sends it when it holds a cached list for this scope. */
 export async function sessionsPage(
   scope: SessionScope,
@@ -1039,7 +1044,9 @@ export async function sessionsPage(
 ): Promise<SessionsPage> {
   const headers = new Headers();
 
-  if (version !== undefined) headers.set("If-None-Match", `"${version}:${scope}"`);
+  const offered = isListVersion(version) ? version : undefined;
+
+  if (offered !== undefined) headers.set("If-None-Match", `"${offered}:${scope}"`);
 
   const response = await fetch(`/api/sessions?scope=${scope}`, {
     headers,
@@ -1051,7 +1058,7 @@ export async function sessionsPage(
   const etag = response.headers.get("ETag");
   const parsed = etag === null ? undefined : /^(?:W\/)?"(\d+):([a-z]+)"$/.exec(etag);
   const value = parsed?.[2] === scope ? Number(parsed[1]) : NaN;
-  const nextVersion = Number.isSafeInteger(value) ? value : undefined;
+  const nextVersion = isListVersion(value) ? value : undefined;
 
   const counts = Schema.decodeUnknownOption(
     Schema.fromJsonString(
@@ -1067,10 +1074,10 @@ export async function sessionsPage(
   const pinned = Number(response.headers.get("X-Dolly-Pinned") ?? "0") || 0;
 
   if (response.status === 304) {
-    if (version === undefined || (etag !== null && nextVersion !== version))
+    if (offered === undefined || (etag !== null && nextVersion !== offered))
       throw new Error("Session list returned a mismatched validator");
 
-    return { notModified: true, version, counts, pinned };
+    return { notModified: true, version: offered, counts, pinned };
   }
 
   const text = await response.text();
@@ -1223,80 +1230,111 @@ const pickFields = (value: JsonValue, fields: readonly string[]) => {
   return picked;
 };
 
+function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefined {
+  if (!Array.isArray(parsed)) return undefined;
+
+  const sessions: SavedSession[] = [];
+
+  for (const item of parsed) {
+    if (!isJsonObject(item)) return undefined;
+
+    const source = item;
+
+    if (
+      !isJsonString(source.id) ||
+      !isJsonString(source.model) ||
+      !isJsonString(source.title) ||
+      !isJsonString(source.repository) ||
+      !isJsonNumber(source.updatedAt) ||
+      !optionalString(source.thinkingLevel) ||
+      !optionalSpeed(source.speed) ||
+      !optionalBoolean(source.autoFallback) ||
+      !optionalString(source.workerModel) ||
+      !optionalString(source.workerThinkingLevel) ||
+      !optionalSpeed(source.workerSpeed) ||
+      !optionalBoolean(source.workerAutoFallback) ||
+      !optionalBoolean(source.chief) ||
+      !optionalBoolean(source.orchestrator) ||
+      !optionalString(source.area) ||
+      !optionalNumber(source.promptedAt) ||
+      !optionalBoolean(source.archived) ||
+      !optionalNumber(source.pinnedAt) ||
+      !optionalString(source.workspaceId) ||
+      !optionalNumber(source.createdAt) ||
+      !optionalString(source.parentId) ||
+      !optionalString(source.sidebarParentId) ||
+      !optionalBoolean(source.kept) ||
+      (source.automation !== undefined && source.automation !== "review") ||
+      !optionalString(source.ref) ||
+      !isAutomationRun(source.automationRun) ||
+      !optionalBoolean(source.running) ||
+      !optionalString(source.activity) ||
+      !isStatus(source.status) ||
+      !isAttention(source.attention) ||
+      !isPullRequest(source.pullRequest)
+    )
+      return undefined;
+
+    // Strip fields this version doesn't know, as the schema decoder did: an old cache must not
+    // smuggle a token or another stale shape into the app.
+    // SAFETY: source passed the object and required-string/number checks immediately above.
+    const row = pickFields(source, sessionFields) as JsonObject;
+
+    row.automationRun = pickFields(row.automationRun, ["id", "name"]);
+    row.status = pickFields(row.status, ["text", "waitingOn", "at"]);
+    row.attention = pickFields(row.attention, ["reason", "at", "detail"]);
+    row.pullRequest = pickFields(row.pullRequest, [
+      "repository",
+      "number",
+      "url",
+      "state",
+      "title",
+      "additions",
+      "deletions",
+      "changedFiles",
+    ]);
+    // SAFETY: every field was copied through the SavedSession field whitelist above.
+    sessions.push(row as SavedSession);
+  }
+
+  return sessions;
+}
+
 export function readSessions(value: string): readonly SavedSession[] {
   try {
-    // SAFETY: JSON.parse returns a JSON value; the parser below checks every field the app reads.
-    const parsed = JSON.parse(value) as JsonValue;
-
-    if (!Array.isArray(parsed)) return [];
-
-    const sessions: SavedSession[] = [];
-
-    for (const item of parsed) {
-      if (!isJsonObject(item)) return [];
-
-      const source = item;
-
-      if (
-        !isJsonString(source.id) ||
-        !isJsonString(source.model) ||
-        !isJsonString(source.title) ||
-        !isJsonString(source.repository) ||
-        !isJsonNumber(source.updatedAt) ||
-        !optionalString(source.thinkingLevel) ||
-        !optionalSpeed(source.speed) ||
-        !optionalBoolean(source.autoFallback) ||
-        !optionalString(source.workerModel) ||
-        !optionalString(source.workerThinkingLevel) ||
-        !optionalSpeed(source.workerSpeed) ||
-        !optionalBoolean(source.workerAutoFallback) ||
-        !optionalBoolean(source.chief) ||
-        !optionalBoolean(source.orchestrator) ||
-        !optionalString(source.area) ||
-        !optionalNumber(source.promptedAt) ||
-        !optionalBoolean(source.archived) ||
-        !optionalNumber(source.pinnedAt) ||
-        !optionalString(source.workspaceId) ||
-        !optionalNumber(source.createdAt) ||
-        !optionalString(source.parentId) ||
-        !optionalString(source.sidebarParentId) ||
-        !optionalBoolean(source.kept) ||
-        (source.automation !== undefined && source.automation !== "review") ||
-        !optionalString(source.ref) ||
-        !isAutomationRun(source.automationRun) ||
-        !optionalBoolean(source.running) ||
-        !optionalString(source.activity) ||
-        !isStatus(source.status) ||
-        !isAttention(source.attention) ||
-        !isPullRequest(source.pullRequest)
-      )
-        return [];
-
-      // Strip fields this version doesn't know, as the schema decoder did: an old cache must not
-      // smuggle a token or another stale shape into the app.
-      // SAFETY: source passed the object and required-string/number checks immediately above.
-      const row = pickFields(source, sessionFields) as JsonObject;
-
-      row.automationRun = pickFields(row.automationRun, ["id", "name"]);
-      row.status = pickFields(row.status, ["text", "waitingOn", "at"]);
-      row.attention = pickFields(row.attention, ["reason", "at", "detail"]);
-      row.pullRequest = pickFields(row.pullRequest, [
-        "repository",
-        "number",
-        "url",
-        "state",
-        "title",
-        "additions",
-        "deletions",
-        "changedFiles",
-      ]);
-      // SAFETY: every field was copied through the SavedSession field whitelist above.
-      sessions.push(row as SavedSession);
-    }
-
-    return sessions;
+    // SAFETY: JSON.parse returns a JSON value; decodeCachedRows checks the fields the app reads.
+    return decodeCachedRows(JSON.parse(value) as JsonValue) ?? [];
   } catch {
     return [];
+  }
+}
+
+/** A successful parse of the entire envelope (including every row) is required for a validator. */
+export function readSessionCache(value: string) {
+  try {
+    // SAFETY: parsed JSON is checked as an object, then each row is checked by decodeCachedRows.
+    const entry = JSON.parse(value) as JsonValue;
+
+    if (!isJsonObject(entry) || !Array.isArray(entry.rows)) return undefined;
+    const rows = decodeCachedRows(entry.rows);
+
+    if (!rows) return undefined;
+
+    const count = entry.activeCount;
+
+    const proof =
+      isJsonNumber(entry.version) &&
+      isListVersion(entry.version) &&
+      isJsonNumber(count) &&
+      Number.isSafeInteger(count) &&
+      count >= 0 &&
+      count <= rows.length
+        ? { version: entry.version, activeCount: count }
+        : undefined;
+
+    return { rows, proof, invalidVersion: entry.version !== undefined && !proof };
+  } catch {
+    return undefined;
   }
 }
 

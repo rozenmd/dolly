@@ -33,27 +33,45 @@ it("reports one bounded reason per conditional 200 without echoing headers", asy
   const tag = (await list()).headers.get("ETag")!;
   const version = Number(tag.slice(1).split(":")[0]);
 
+  const event = "session_list_conditional_200";
+
   for (const [header, diagnostic] of [
+    [
+      '"0:active"',
+      { reason: "etag_mismatch", difference: version, weak: false, clientVersionZero: true },
+    ],
     ["*", { reason: "wildcard" }],
     [tag.replace("active", "archived"), { reason: "wrong_scope" }],
     ['W/"private-opaque-value"', { reason: "malformed" }],
     [tag.slice(1), { reason: "malformed" }],
     [
       `"0:active", W/"${version - 1}:active"`,
-      { reason: "etag_mismatch", difference: 1, weak: true },
+      { reason: "etag_mismatch", difference: 1, weak: true, clientVersionZero: false },
     ],
-    [`"${version + 1}:active"`, { reason: "etag_mismatch", difference: -1, weak: false }],
+    [
+      `"${version + 1}:active"`,
+      { reason: "etag_mismatch", difference: -1, weak: false, clientVersionZero: false },
+    ],
   ] as const) {
     const response = await list(header);
     expect(response.status).toBe(200);
-    expect(log.mock.calls.filter(([event]) => event === "session_list_conditional_200")).toEqual([
-      ["session_list_conditional_200", { scope: "active", ...diagnostic }],
+    expect(log.mock.calls).toEqual([
+      [
+        {
+          event,
+          message: event,
+          scope: "active",
+          bumpCause: "restart",
+          versionAgeMs: expect.any(Number),
+          ...diagnostic,
+        },
+      ],
     ]);
     log.mockClear();
   }
 
   expect((await list(tag)).status).toBe(304);
-  expect(log).not.toHaveBeenCalledWith("session_list_conditional_200", expect.anything());
+  expect(log).not.toHaveBeenCalled();
 });
 
 it("rebuilds only the requested scope after restart before returning a bodyless 304", async () => {
@@ -83,10 +101,14 @@ it("rebuilds only the requested scope after restart before returning a bodyless 
   });
 
   expect(missing.status).toBe(200);
-  expect(log).toHaveBeenCalledWith("session_list_conditional_200", {
-    reason: "no_baseline",
-    scope: "archived",
-  });
+  expect(log).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "session_list_conditional_200",
+      reason: "no_baseline",
+      scope: "archived",
+      bumpCause: "restart",
+    }),
+  );
   expect(missing.headers.get("ETag")).not.toBe(tag.replace("active", "archived"));
 });
 
@@ -144,10 +166,14 @@ it.each(["active", "pinned"])(
       expect(cold.headers.get("X-Dolly-Counts")).toBe(first.headers.get("X-Dolly-Counts"));
     }
 
-    expect(log).toHaveBeenCalledWith("session_list_conditional_200", {
-      reason: scope === "pinned" ? "expired" : "drift",
-      scope,
-    });
+    expect(log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "session_list_conditional_200",
+        reason: scope === "pinned" ? "expired" : "drift",
+        scope,
+        bumpCause: "read_drift",
+      }),
+    );
   },
 );
 
@@ -159,7 +185,7 @@ it("reports a generation race without caching a digest for the raced build", asy
     agent["buildSessions"] = async (...args) => {
       const rows = await original(...args);
       agent["buildSessions"] = original;
-      agent["sessionsChanged"]();
+      agent["sessionsChanged"]("writer:metadata");
 
       return rows;
     };
@@ -167,10 +193,14 @@ it("reports a generation race without caching a digest for the raced build", asy
   const raced = await list(first.headers.get("ETag")!);
   expect(raced.status).toBe(200);
   expect(raced.headers.get("ETag")).toBe(first.headers.get("ETag"));
-  expect(log).toHaveBeenCalledWith("session_list_conditional_200", {
-    reason: "race",
-    scope: "active",
-  });
+  expect(log).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "session_list_conditional_200",
+      reason: "race",
+      scope: "active",
+      bumpCause: "writer:metadata",
+    }),
+  );
 });
 
 it("rotates an identical scope's proof once when its generation advances", async () => {
@@ -179,7 +209,7 @@ it("rotates an identical scope's proof once when its generation advances", async
   const key = "session-list-proof:active";
 
   const previous = await runInDurableObject(owner, async (agent, state) => {
-    agent["sessionsChanged"]();
+    agent["sessionsChanged"]("writer:metadata");
 
     return state.storage.kv.get<{ version: number; digest: string }>(key)!;
   });
@@ -207,4 +237,64 @@ it("rotates an identical scope's proof once when its generation advances", async
     expect(put).not.toHaveBeenCalled();
     put.mockRestore();
   }
+});
+
+it("retains the writer's cause and wall-clock age across hibernation", async () => {
+  const owner = env.AGENT.getByName("owner");
+
+  const id = await runInDurableObject(owner, async (agent) => {
+    const c = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    return String(c.id);
+  });
+
+  const original = (await list()).headers.get("ETag")!;
+  const before = Number(original.slice(1).split(":")[0]);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(before + 2734);
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  await runInDurableObject(owner, (agent) => agent.updateSession(id, { archived: true }));
+  clock.mockReturnValue(before + 2771);
+  const current = await list(original);
+  expect(current.status).toBe(200);
+
+  const fields = {
+    event: "session_list_conditional_200",
+    reason: "etag_mismatch",
+    bumpCause: "writer:archive",
+    versionAgeMs: 37,
+    clientVersionZero: false,
+    difference: 2734,
+  };
+
+  expect(log).toHaveBeenCalledWith(expect.objectContaining(fields));
+  await abortAllDurableObjects();
+  clock.mockReturnValue(before + 2814);
+  log.mockClear();
+  const cold = await list(original);
+  expect(cold.status).toBe(200);
+  expect(cold.headers.get("ETag")).toBe(current.headers.get("ETag"));
+  expect(log).toHaveBeenCalledWith(expect.objectContaining({ ...fields, versionAgeMs: 80 }));
+});
+
+it("never attributes a legacy writer to an unpaired record left by another generation", async () => {
+  const tag = (await list()).headers.get("ETag")!;
+  const version = Number(tag.slice(1).split(":")[0]);
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("sessions-version-bump", {
+      at: Date.now(),
+      version: version - 1,
+      cause: "writer:archive",
+    });
+  });
+  await abortAllDurableObjects();
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  const miss = await list('"0:active"');
+  expect(miss.status).toBe(200);
+  expect(miss.headers.get("ETag")).toBe(tag);
+  expect(log).toHaveBeenCalledWith(
+    expect.objectContaining({ bumpCause: "legacy", difference: version, clientVersionZero: true }),
+  );
 });

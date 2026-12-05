@@ -320,6 +320,12 @@ import {
   type CachedPullSummary,
   type PullRef,
 } from "./pull-summary";
+import {
+  restoreGeneration,
+  saveGeneration,
+  type ListBumpCause,
+  type ListGeneration,
+} from "./session-list-generation";
 import { listProof } from "./session-list-proof";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
@@ -382,6 +388,7 @@ type SessionListSnapshot = {
   sessions: SavedSession[];
   counts: SessionListCounts;
   mutated: boolean;
+  mutationCause?: "drain";
   expiresAt: number;
   path?: "stored" | "live_fallback";
   reason?: string;
@@ -393,9 +400,6 @@ type ListGlobals = {
   chief: ChiefRecord | undefined;
   chiefTitle: string | undefined;
 };
-
-/** Persisted, monotonic version of the owner's session-list rows. */
-const SESSIONS_VERSION_KEY = "sessions-version";
 
 /** When the last built list can next change without a write (ready-to-merge freshness). */
 const SESSIONS_EXPIRY_KEY = "sessions-expires-at";
@@ -560,7 +564,10 @@ export class Agent extends DurableObject<Env> {
     /** Public aliases and canonical IDs: a write naming either is not a new session. */
     known: ReadonlySet<string>;
   };
-  private sessionsVersion = 0;
+  private listGeneration: ListGeneration = { version: 0, at: 0, cause: "initial" };
+  private get sessionsVersion() {
+    return this.listGeneration.version;
+  }
   /** This object has published a generation no earlier validator can describe. */
   private listGenerationReady = false;
   private readonly sessionsCache: ListBaselines = new Map();
@@ -577,7 +584,7 @@ export class Agent extends DurableObject<Env> {
     () => this.harness,
     (conversationId) => this.startedFromWeb(conversationId),
     Date.now,
-    (conversationId) => this.rowsChanged([String(conversationId)]),
+    (conversationId) => this.rowsChanged("writer:schedule", [String(conversationId)]),
   );
   /** Follows background shell commands and tells their session when each ends. */
   private readonly shellJobTask = shellJobWaitTask(
@@ -623,7 +630,7 @@ export class Agent extends DurableObject<Env> {
           formatHandoffEvidence(facts),
         ),
     }),
-    (conversationId) => this.rowsChanged([String(conversationId)]),
+    (conversationId) => this.rowsChanged("writer:ci_wait", [String(conversationId)]),
   );
   /** Child sessions: spawn_task, send_to_session, task_status, cancel_task (coordination.ts). */
   private readonly coordination = new Coordination(() => this.harness, {
@@ -698,10 +705,10 @@ export class Agent extends DurableObject<Env> {
     this.sessionsFeed = new SessionsFeed(
       ctx,
       () => this.harness,
-      (ids, activity) => this.sessionsChanged(ids, activity),
+      (ids, activity) => this.sessionsChanged("writer:activity", ids, activity),
       () => this.titleSecrets(),
       (ids) => this.publicSessionIds(ids),
-      (ids) => this.ctx.waitUntil(this.rowsChanged(ids)),
+      (ids) => this.ctx.waitUntil(this.rowsChanged("writer:running", ids)),
     );
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
@@ -735,19 +742,9 @@ export class Agent extends DurableObject<Env> {
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
     yield* this.arm({ active: true });
 
-    const savedVersion = yield* attempt("sessions.version.read", () =>
-      this.ctx.storage.get<number>(SESSIONS_VERSION_KEY),
+    this.listGeneration = yield* attempt("sessions.version.restore", () =>
+      restoreGeneration(this.ctx.storage),
     );
-
-    this.sessionsVersion =
-      savedVersion !== undefined && Number.isFinite(savedVersion)
-        ? savedVersion
-        : Math.max(Date.now(), 1);
-
-    if (savedVersion === undefined)
-      yield* attempt("sessions.version.write", () =>
-        this.ctx.storage.put(SESSIONS_VERSION_KEY, this.sessionsVersion),
-      );
 
     const savedExpiry = yield* attempt("sessions.expiry.read", () =>
       this.ctx.storage.get<number>(SESSIONS_EXPIRY_KEY),
@@ -2249,7 +2246,7 @@ export class Agent extends DurableObject<Env> {
         run,
       );
       // The status may carry a new question for the owner (attention.ts), or clear one.
-      await this.rowsChanged([String(conversationId)]);
+      await this.rowsChanged("writer:status", [String(conversationId)]);
     } catch (error) {
       console.warn("session.status", error);
     }
@@ -2894,7 +2891,7 @@ export class Agent extends DurableObject<Env> {
         } satisfies SessionMetadata,
         "dev:seeded": id,
       });
-      this.sessionsChanged([id]);
+      this.sessionsChanged("writer:create", [id]);
 
       return { login: DEV_OWNER.login };
     })();
@@ -3081,7 +3078,7 @@ export class Agent extends DurableObject<Env> {
 
       // A newly registered wait already projected both the PR and its waitingOn.
       if (ciWait) return { ...reply, ciWait };
-      await this.rowsChanged([String(id)]);
+      await this.rowsChanged("writer:pull_open", [String(id)]);
     }
 
     return reply;
@@ -3198,7 +3195,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         // A new review/work session is a new row (and an existing row's latest delivery moves).
-        if (!admitted.duplicate) this.sessionsChanged([admitted.id]);
+        if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);
 
         // Acknowledge on GitHub straight away. Best effort: the task is already queued.
         if (!admitted.duplicate)
@@ -3236,7 +3233,7 @@ export class Agent extends DurableObject<Env> {
   async mcpAdd(input: typeof AddMcpServer.Type) {
     const result = await this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
 
-    if ("ok" in result) this.sessionsChanged();
+    if ("ok" in result) this.sessionsChanged("writer:credentials");
 
     return result;
   }
@@ -3244,7 +3241,7 @@ export class Agent extends DurableObject<Env> {
   async mcpRemove(name: string) {
     const result = await this.mcp.remove(name);
 
-    if ("ok" in result) this.sessionsChanged();
+    if ("ok" in result) this.sessionsChanged("writer:credentials");
 
     return result;
   }
@@ -3273,7 +3270,7 @@ export class Agent extends DurableObject<Env> {
   async mcpOauthComplete(state: string, code: string) {
     try {
       const result = await this.mcp.completeOauth(state, code);
-      this.sessionsChanged();
+      this.sessionsChanged("writer:credentials");
 
       return result;
     } catch (error) {
@@ -3284,7 +3281,7 @@ export class Agent extends DurableObject<Env> {
   async mcpOauthDisconnect(name: string) {
     const ok = await this.mcp.disconnect(name);
 
-    if (ok) this.sessionsChanged();
+    if (ok) this.sessionsChanged("writer:credentials");
 
     return { ok };
   }
@@ -3292,7 +3289,7 @@ export class Agent extends DurableObject<Env> {
   async mcpToken(name: string, token: string) {
     try {
       await this.mcp.saveToken(name, token, await this.ownerLogin());
-      this.sessionsChanged();
+      this.sessionsChanged("writer:credentials");
 
       return { ok: true as const };
     } catch (error) {
@@ -3429,7 +3426,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         // A Slack thread's first delivery creates the row; later replies move its activity.
-        if (admitted.status === "accepted") this.sessionsChanged([admitted.id]);
+        if (admitted.status === "accepted") this.sessionsChanged("writer:slack", [admitted.id]);
 
         return { status: 200 as const };
       }).pipe(
@@ -3703,7 +3700,7 @@ export class Agent extends DurableObject<Env> {
         );
       }, BACKGROUND_CONTEXT);
 
-      if (changed) await this.rowsChanged([String(id)]);
+      if (changed) await this.rowsChanged("writer:workspace", [String(id)]);
     }
 
     // Checked before the sandbox is prepared: the message alone decides it.
@@ -3919,7 +3916,7 @@ export class Agent extends DurableObject<Env> {
   }
   completeLogin(input: typeof LoginCallback.Type) {
     return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
-      if (result.state === "connected") this.sessionsChanged();
+      if (result.state === "connected") this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -3930,7 +3927,7 @@ export class Agent extends DurableObject<Env> {
         Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
       ),
     ).then((result) => {
-      this.sessionsChanged();
+      this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -3972,7 +3969,7 @@ export class Agent extends DurableObject<Env> {
 
   anthropicSave(input: typeof AnthropicSetup.Type) {
     return Effect.runPromise(saveAnthropic(this.credentials, input)).then((result) => {
-      if (!("error" in result)) this.sessionsChanged();
+      if (!("error" in result)) this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -4002,7 +3999,7 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(
       saveOpenCodeGo(this.credentials, input, (usage) => rememberUsage(this.ctx.storage, usage)),
     ).then((result) => {
-      if (!("error" in result)) this.sessionsChanged();
+      if (!("error" in result)) this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -4029,7 +4026,7 @@ export class Agent extends DurableObject<Env> {
         .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, OPENCODE_GO))))
         .pipe(Effect.as({ connected: false })),
     ).then((result) => {
-      this.sessionsChanged();
+      this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -4042,7 +4039,7 @@ export class Agent extends DurableObject<Env> {
         .pipe(Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "anthropic"))))
         .pipe(Effect.as({ connected: false })),
     ).then((result) => {
-      this.sessionsChanged();
+      this.sessionsChanged("writer:credentials");
 
       return result;
     });
@@ -4290,7 +4287,9 @@ export class Agent extends DurableObject<Env> {
       }),
     ).pipe(
       Effect.tap(({ visible }) =>
-        visible ? Effect.promise(() => this.rowsChanged([String(conversationId)])) : Effect.void,
+        visible
+          ? Effect.promise(() => this.rowsChanged("writer:metadata", [String(conversationId)]))
+          : Effect.void,
       ),
       Effect.map(({ accepted }) => accepted),
     );
@@ -4327,7 +4326,7 @@ export class Agent extends DurableObject<Env> {
         return true;
       })
       .then(async (changed) => {
-        if (changed) await this.rowsChanged([String(id)]);
+        if (changed) await this.rowsChanged("writer:child", [String(id)]);
       });
   }
 
@@ -4340,7 +4339,7 @@ export class Agent extends DurableObject<Env> {
         ...metadata,
         createdAt: Date.now(),
       } satisfies SessionMetadata);
-      this.sessionsChanged([String(conversationId)]);
+      this.sessionsChanged("writer:create", [String(conversationId)]);
     }
   }
 
@@ -4635,7 +4634,7 @@ export class Agent extends DurableObject<Env> {
             ),
           );
 
-        this.sessionsChanged([String(conversation.id)]);
+        this.sessionsChanged("writer:create", [String(conversation.id)]);
 
         return {
           id,
@@ -4692,7 +4691,7 @@ export class Agent extends DurableObject<Env> {
       ...metadata,
       title: automation.name,
     } satisfies SessionMetadata);
-    this.sessionsChanged([String(conversationId)]);
+    this.sessionsChanged("writer:automation", [String(conversationId)]);
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
@@ -5123,7 +5122,7 @@ export class Agent extends DurableObject<Env> {
             JSON.stringify(previous?.summary) !== JSON.stringify(summary.summary) ||
             wasReady !== isReady
           )
-            this.pullListChanged(key);
+            this.pullListChanged(key, "writer:pull_refresh");
         } else this.pullSummaryRetryAfter.set(key, Date.now() + 300_000);
       }
     };
@@ -5156,7 +5155,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.ctx.storage.put(key, { ...cached, checked: 0 } satisfies CachedPullSummary);
     this.pullSummaryRetryAfter.delete(key);
-    this.pullListChanged(key);
+    this.pullListChanged(key, "writer:pull_webhook");
     this.refreshPullSummaries([[key, pull]]);
   }
 
@@ -5209,7 +5208,7 @@ export class Agent extends DurableObject<Env> {
     // Only the chief's own row shows its name (its title).
     const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
-    this.sessionsChanged(chief ? [chief.session] : undefined);
+    this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
 
     return { name };
   }
@@ -5259,9 +5258,13 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private sessionsChanged(ids?: readonly string[], activity?: readonly ActivityChange[]) {
+  private sessionsChanged(
+    cause: ListBumpCause,
+    ids?: readonly string[],
+    activity?: readonly ActivityChange[],
+  ) {
     this.markSessionsDirty(ids);
-    this.sessionsVersionBump(ids, activity);
+    this.sessionsVersionBump(cause, ids, activity);
   }
 
   /**
@@ -5270,12 +5273,14 @@ export class Agent extends DurableObject<Env> {
    * itself (a pull request's rows, Agent pullChanged).
    */
   private sessionsVersionBump(
+    cause: ListBumpCause,
     ids?: readonly string[],
     activity?: readonly ActivityChange[],
     projected?: readonly RowProjection[],
   ) {
     const previous = this.sessionsVersion;
-    const version = Math.max(previous + 1, Date.now());
+    const at = Date.now();
+    const version = Math.max(previous + 1, at);
 
     const result =
       activity?.length || projected?.length
@@ -5289,10 +5294,10 @@ export class Agent extends DurableObject<Env> {
       this.sessionsCache.clear();
     } else if (activity) this.pendingRowReads.activity(activity);
     this.listGenerationReady = true;
-    this.sessionsVersion = version;
-    void this.ctx.storage
-      .put(SESSIONS_VERSION_KEY, version)
-      .catch((error) => console.warn("sessions_version_failed", exceptionDetails(error)));
+    this.listGeneration = { version, cause, at };
+    void saveGeneration(this.ctx.storage, this.listGeneration).catch((error) =>
+      console.warn("sessions_version_failed", exceptionDetails(error)),
+    );
     this.sessionsFeed.announce({
       version,
       previous,
@@ -5302,25 +5307,25 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** A pull request changed: rebuild just the stored rows that show it, then move the version. */
-  private pullListChanged(key: string) {
+  private pullListChanged(key: string, cause: "writer:pull_refresh" | "writer:pull_webhook") {
     try {
       this.sessionList.markPullDirty(key);
     } catch (error) {
       console.warn("session_list_dirty_failed", exceptionDetails(error));
     }
 
-    this.sessionsVersionBump();
+    this.sessionsVersionBump(cause);
   }
 
   /** Known non-structural writers project the same redacted row as HTTP. A second write of the
    * same session wins. Migrations, large batches and uncertain membership take the full-read path. */
-  private async rowsChanged(ids: readonly string[], pinChanged = false) {
+  private async rowsChanged(cause: ListBumpCause, ids: readonly string[], pinChanged = false) {
     if (!ids.length) return;
 
     this.markSessionsDirty(ids);
 
     if ((!this.sessionsCache.size && !this.sessionsFeed.listening()) || ids.length > 16) {
-      this.sessionsVersionBump(ids);
+      this.sessionsVersionBump(cause, ids);
 
       return;
     }
@@ -5331,7 +5336,7 @@ export class Agent extends DurableObject<Env> {
         pinChanged,
         () => this.publicSessionIds(ids),
         (id) => this.projectSessions("all", id),
-        (rows) => this.sessionsVersionBump(ids, undefined, rows),
+        (rows) => this.sessionsVersionBump(cause, ids, undefined, rows),
       );
     } catch (cause) {
       console.warn("session_row_update_failed", exceptionDetails(cause));
@@ -5339,24 +5344,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   private invalidatePendingRows() {
-    if (this.pendingRowReads.size) this.sessionsVersionBump();
+    if (this.pendingRowReads.size) this.sessionsVersionBump("projection_race");
   }
 
   /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
   async sessions() {
-    const { sessions, mutated } = await this.buildSessions("all");
+    const { sessions, mutated, mutationCause } = await this.buildSessions("all");
 
     // A list build can persist the first sighting of a run failure or the prompt-time backfill.
-    if (mutated) this.sessionsVersionBump();
+    if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
     return sessions;
   }
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
   async sessionRow(id: string) {
-    const { sessions, mutated } = await this.buildSessions("all", id);
+    const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
-    if (mutated) this.sessionsVersionBump();
+    if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
     return sessions[0];
   }
@@ -5372,6 +5377,7 @@ export class Agent extends DurableObject<Env> {
     version: number;
     notModified: boolean;
     reason?: "no_baseline" | "race" | "expired" | "drift";
+    bump?: { bumpCause: ListBumpCause; versionAgeMs: number };
     body?: string;
     counts: SessionListCounts;
   }> {
@@ -5381,9 +5387,6 @@ export class Agent extends DurableObject<Env> {
     this.invalidatePendingRows();
     const cold = !this.listGenerationReady && !this.sessionsCache.has(scope);
 
-    // An unconditional cold build still starts a new generation. Only the exact scope and
-    // persisted validator can be independently proven across hibernation.
-    if (cold && !clientVersions.includes(this.sessionsVersion)) this.sessionsVersionBump();
     let version = this.sessionsVersion;
     const conditional = !!clientVersions.includes(version);
     const cached = this.sessionsCache.get(scope);
@@ -5395,9 +5398,9 @@ export class Agent extends DurableObject<Env> {
       return { version, notModified: true, counts: held.counts };
 
     const authoritative =
-      (conditional && cold) || !!(held && (due || Date.now() - held.builtAt >= SESSIONS_TRUST_MS));
+      cold || !!(held && (due || Date.now() - held.builtAt >= SESSIONS_TRUST_MS));
 
-    const { sessions, counts, mutated, expiresAt } = await this.buildSessions(
+    const { sessions, counts, mutated, mutationCause, expiresAt } = await this.buildSessions(
       scope,
       undefined,
       authoritative,
@@ -5406,9 +5409,17 @@ export class Agent extends DurableObject<Env> {
     const body = JSON.stringify(sessions);
     this.invalidatePendingRows();
 
+    const bump = () =>
+      validators === undefined
+        ? undefined
+        : {
+            bumpCause: this.listGeneration.cause,
+            versionAgeMs: Math.max(0, Date.now() - this.listGeneration.at),
+          };
+
     // A writer won the race. Never certify pre-write rows under its post-write validator.
     if (this.sessionsVersion !== version)
-      return { version, body, reason: "race", notModified: false, counts };
+      return { version, body, reason: "race", notModified: false, counts, bump: bump() };
 
     // A concurrent first reader can fill this scope at the same version while we are building.
     const filled = this.sessionsCache.get(scope);
@@ -5418,7 +5429,7 @@ export class Agent extends DurableObject<Env> {
     let notModified = false;
 
     if (mutated) {
-      this.sessionsVersionBump();
+      this.sessionsVersionBump(mutationCause ?? "read_migration");
       reason = "drift";
     } else if (baseline) {
       const drift = listDrift(baseline.rows, sessions);
@@ -5426,21 +5437,24 @@ export class Agent extends DurableObject<Env> {
       if (!sameCounts(baseline.counts, counts)) drift.push("counts");
 
       if (drift.length) {
-        this.sessionsChanged();
+        this.sessionsChanged("read_drift");
         console.warn("session_list_drift", { version: this.sessionsVersion, scope, fields: drift });
 
         if (conditional && verify) throw new Error(`session_list_drift: ${drift.join(",")}`);
         reason = due ? "expired" : "drift";
       } else notModified = conditional;
-    } else if (cold && conditional) {
-      // Do not mark the generation ready: no other scope has been verified by this read.
-      notModified = proof.matches(version);
+    } else if (cold) {
+      // A cold tab that doesn't offer this scope's validator still needs a body, not a new
+      // generation. Preserve an exact, independently proven representation for the other tabs.
+      if (proof.matches(version)) notModified = conditional;
+      else if (!proof.hasVersion(version)) {
+        this.sessionsVersionBump("restart");
 
-      if (!notModified) {
-        reason = !proof.hasVersion(version) ? "no_baseline" : due ? "expired" : "drift";
+        if (conditional) reason = "no_baseline";
+      } else {
+        this.sessionsChanged("read_drift");
 
-        if (reason === "no_baseline") this.sessionsVersionBump();
-        else this.sessionsChanged();
+        if (conditional) reason = due ? "expired" : "drift";
       }
     } else if (conditional) reason = "no_baseline";
 
@@ -5456,7 +5470,7 @@ export class Agent extends DurableObject<Env> {
 
     return notModified
       ? { version, counts, notModified }
-      : { version, body, counts, notModified, reason };
+      : { version, body, counts, notModified, reason, bump: bump() };
   }
 
   /**
@@ -5628,7 +5642,11 @@ export class Agent extends DurableObject<Env> {
       if (this.sessionList.dirtyCount() > 0) {
         const live = await this.liveSessions(scope, only, globals, "dirty_race");
 
-        return { ...live, mutated: mutated || live.mutated };
+        return {
+          ...live,
+          mutated: mutated || live.mutated,
+          ...(mutated && { mutationCause: "drain" as const }),
+        };
       }
     }
 
@@ -5644,6 +5662,7 @@ export class Agent extends DurableObject<Env> {
       expiresAt: served.expiry,
       mutated,
       path: "stored",
+      ...(mutated && { mutationCause: "drain" as const }),
     };
   }
 
@@ -5905,7 +5924,7 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put(PROMPTED_BACKFILL_KEY, Date.now());
       }
 
-      if (pass.state.mutated) this.sessionsVersionBump();
+      if (pass.state.mutated) this.sessionsVersionBump("fill");
     } catch (error) {
       console.warn("session_list_fill_failed", exceptionDetails(error));
     }
@@ -6041,7 +6060,7 @@ export class Agent extends DurableObject<Env> {
 
       // Each chunk has its own pass: publish a real visible change even when the fill is not
       // complete. The fill pass suppresses prompt-time materialization that changes no row.
-      if (pass.state.mutated) this.sessionsVersionBump();
+      if (pass.state.mutated) this.sessionsVersionBump("fill");
 
       if (complete) {
         this.sessionList.endFillRun();
@@ -6077,7 +6096,7 @@ export class Agent extends DurableObject<Env> {
         ms: Date.now() - started,
       });
 
-      if (pass.state.mutated) this.sessionsVersionBump();
+      if (pass.state.mutated) this.sessionsVersionBump("drain");
     } catch (error) {
       console.warn("session_list_maintenance_failed", exceptionDetails(error));
     }
@@ -6116,10 +6135,10 @@ export class Agent extends DurableObject<Env> {
           checked: sweep.checked,
           mode: "sweep",
         });
-        this.sessionsVersionBump();
+        this.sessionsVersionBump("sweep_heal");
       } else if (pass.state.mutated) {
         // The row repair and its first-sighting migration describe one publication.
-        this.sessionsVersionBump();
+        this.sessionsVersionBump("sweep_migration");
       }
     } catch (error) {
       console.warn("session_list_maintenance_failed", exceptionDetails(error));
@@ -6236,8 +6255,13 @@ export class Agent extends DurableObject<Env> {
       },
     );
 
-    if (archivedChanged) this.sessionsChanged([String(conversation.value.id)]);
-    else if (changed) await this.rowsChanged([String(conversation.value.id)], pinChanged);
+    if (archivedChanged) this.sessionsChanged("writer:archive", [String(conversation.value.id)]);
+    else if (changed)
+      await this.rowsChanged(
+        pinChanged ? "writer:pin" : seen !== undefined ? "writer:seen" : "writer:kept",
+        [String(conversation.value.id)],
+        pinChanged,
+      );
 
     return result;
   }
