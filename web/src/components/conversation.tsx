@@ -59,6 +59,7 @@ import { closeImagePreview, openImagePreview, useImagePreview } from "../lib/ima
 
 import {
   attachmentsFull,
+  localImageSize,
   type Attachment,
   type DocumentAttachment,
   type FileAttachment,
@@ -371,6 +372,63 @@ export function Conversation({
   );
 }
 
+type PromptImage = { src: string; name: string };
+
+/** The browser knows a local attachment's size before its authenticated transcript URL loads. */
+function PromptImageButton({ image }: { image: PromptImage }) {
+  const size = localImageSize(image.src);
+
+  return (
+    <button
+      type="button"
+      className="prompt-image"
+      aria-label={`Preview ${image.name}`}
+      aria-haspopup="dialog"
+      onClick={(event) =>
+        openImagePreview({
+          ...image,
+          opener: event.currentTarget,
+          composer:
+            document.querySelector<HTMLElement>(".composer-shell") ??
+            document.querySelector<HTMLElement>(".composer-area"),
+        })
+      }
+    >
+      <img
+        src={image.src}
+        alt={image.name}
+        loading="lazy"
+        width={size?.width}
+        height={size?.height}
+        style={size && { containIntrinsicSize: `${size.width}px ${size.height}px` }}
+      />
+    </button>
+  );
+}
+
+/** Explicit pairs, rather than flex wrapping: even three small portraits need a second row. */
+function PromptImages({ images }: { images: readonly PromptImage[] }) {
+  const rows: PromptImage[][] = [];
+
+  for (let i = 0; i < images.length; i += 2) rows.push(images.slice(i, i + 2));
+
+  return (
+    <div
+      className={images.length === 1 ? "prompt-images single" : "prompt-images multiple"}
+      role="group"
+      aria-label="Attached images"
+    >
+      {rows.map((row, i) => (
+        <div className="prompt-image-row" key={i}>
+          {row.map((image, j) => (
+            <PromptImageButton key={`${image.name}:${j}`} image={image} />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
  * A prompt just sent, before the conversation has its entry: the owner's own bubble at the end of
  * the transcript, quieter than a delivered one, so a send reads as done at once. The server's own
@@ -394,36 +452,34 @@ function SendingPrompt({ sending }: { sending: Sending }) {
           {!sending.acked && <span role="status">Sending…</span>}
           <span>You</span>
         </div>
-        <div className="prompt-bubble">
-          {sending.content.trim() && <Prose text={sending.content} />}
-          {images.length > 0 && (
-            <ul className="prompt-images" aria-label="Attached images">
-              {images.map((image) => (
-                <li key={image.id}>
-                  <img src={image.preview} alt={image.name} />
-                </li>
-              ))}
-            </ul>
-          )}
-          {documents.length > 0 && (
-            <ul className="prompt-documents" aria-label="Attached PDFs">
-              {documents.map((document) => (
-                <li key={document.id}>
-                  <DocumentChip name={document.name} pages={document.pages} />
-                </li>
-              ))}
-            </ul>
-          )}
-          {files.length > 0 && (
-            <ul className="prompt-documents" aria-label="Attached files">
-              {files.map((file) => (
-                <li key={file.id}>
-                  <FileChip name={file.name} size={file.size} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+        {images.length > 0 && (
+          <PromptImages
+            images={images.map((image) => ({ src: image.preview, name: image.name }))}
+          />
+        )}
+        {(sending.content.trim() || documents.length > 0 || files.length > 0) && (
+          <div className="prompt-bubble">
+            {sending.content.trim() && <Prose text={sending.content} />}
+            {documents.length > 0 && (
+              <ul className="prompt-documents" aria-label="Attached PDFs">
+                {documents.map((document) => (
+                  <li key={document.id}>
+                    <DocumentChip name={document.name} pages={document.pages} />
+                  </li>
+                ))}
+              </ul>
+            )}
+            {files.length > 0 && (
+              <ul className="prompt-documents" aria-label="Attached files">
+                {files.map((file) => (
+                  <li key={file.id}>
+                    <FileChip name={file.name} size={file.size} />
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </article>
     </section>
   );
@@ -571,52 +627,34 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
                 <span>You</span>
               </div>
             )}
-            <div className="prompt-bubble">
-              <Prose text={turn.prompt.text} />
-              {Boolean(turn.prompt.images?.length) && (
-                <ul className="prompt-images" aria-label="Attached images">
-                  {turn.prompt.images?.map((image, index) => (
-                    <li key={`${image.src}:${index}`}>
-                      <button
-                        type="button"
-                        className="prompt-image"
-                        aria-label={`Preview ${image.name}`}
-                        aria-haspopup="dialog"
-                        onClick={(event) =>
-                          openImagePreview({
-                            ...image,
-                            opener: event.currentTarget,
-                            composer:
-                              document.querySelector<HTMLElement>(".composer-shell") ??
-                              document.querySelector<HTMLElement>(".composer-area"),
-                          })
-                        }
-                      >
-                        <img src={image.src} alt={image.name} loading="lazy" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {turn.prompt.documents && (
-                <ul className="prompt-documents" aria-label="Attached PDFs">
-                  {turn.prompt.documents.map((document, index) => (
-                    <li key={index}>
-                      <DocumentChip name={document.name} pages={document.pages} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {turn.prompt.files && (
-                <ul className="prompt-documents" aria-label="Attached files">
-                  {turn.prompt.files.map((file, index) => (
-                    <li key={index}>
-                      <FileChip name={file.name} size={file.size} path={file.path} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            {Boolean(turn.prompt.images?.length) && (
+              <PromptImages images={turn.prompt.images ?? []} />
+            )}
+            {(turn.prompt.text.trim() ||
+              Boolean(turn.prompt.documents?.length) ||
+              Boolean(turn.prompt.files?.length)) && (
+              <div className="prompt-bubble">
+                {turn.prompt.text.trim() && <Prose text={turn.prompt.text} />}
+                {turn.prompt.documents && (
+                  <ul className="prompt-documents" aria-label="Attached PDFs">
+                    {turn.prompt.documents.map((document, index) => (
+                      <li key={index}>
+                        <DocumentChip name={document.name} pages={document.pages} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {turn.prompt.files && (
+                  <ul className="prompt-documents" aria-label="Attached files">
+                    {turn.prompt.files.map((file, index) => (
+                      <li key={index}>
+                        <FileChip name={file.name} size={file.size} path={file.path} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </article>
         )}
       {turn.items.length > 0 && <WorkLog turn={turn} now={now} />}
