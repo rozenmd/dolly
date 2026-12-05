@@ -424,6 +424,14 @@ export function WorkspaceApp() {
 
         if (signal.aborted || listWatcher.current?.isRefused()) return;
 
+        // sessionsPage verified the 304 against what we offered. A transcript update or
+        // optimistic edit since dispatch can still have invalidated that exact Active body.
+        if (page.notModified && !activeProof.current) {
+          listWatcher.current?.changed(); // No proof: coalesce one unconditional catch-up.
+
+          return;
+        }
+
         const held = sessionVersionRef.current;
         // A slower read cannot roll back a delta or a more recent on-demand scope body.
         const latest = latestListVersion();
@@ -502,7 +510,9 @@ export function WorkspaceApp() {
 
         if (visibleScope.current === "archived") void loadScope("archived");
 
-        if (page.pinned > 0 || staleScopes.current.has("pinned")) void loadScope("pinned");
+        // An Active 304 confirms the prefix, not yesterday's pinned reviews in the cache tail.
+        if (page.pinned > 0 || pinnedIds.current.size > 0 || staleScopes.current.has("pinned"))
+          void loadScope("pinned");
 
         setListFailure(undefined);
 
@@ -744,7 +754,8 @@ export function WorkspaceApp() {
       if (unpinnedReviews.size > 0) {
         if (scopeRequests.current.has("reviews")) {
           staleScopes.current.add("reviews");
-        } else void loadScope("reviews", true);
+        } else if (scopeVersions.current.has("reviews")) void loadScope("reviews", true);
+        // A provisional cache tail alone must not load the entire Reviews scope at startup.
       }
     }
   }

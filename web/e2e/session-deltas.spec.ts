@@ -677,3 +677,106 @@ test("Active membership follows the server for a readonly work row, including or
   await expect.poll(() => validators).toEqual([undefined, '"2:active"', undefined]);
   await expect.poll(async () => (await cache(page))?.rows[0]?.updatedAt).toBe(6);
 });
+
+test("a startup 304 that lost its Active proof immediately catches up without a validator", async ({
+  page,
+}) => {
+  await page.addInitScript((row) => {
+    localStorage.setItem(
+      "dolly.sessions.cache.v2",
+      JSON.stringify({ rows: [row], version: 40, activeCount: 1 }),
+    );
+  }, task);
+  const transcript = Promise.withResolvers<WebSocketRoute>();
+  await page.routeWebSocket("**/api/sessions/task/events", (socket) => {
+    transcript.resolve(socket);
+  });
+  const release = Promise.withResolvers<void>();
+  const offered: (string | undefined)[] = [];
+  await page.route("**/api/sessions?scope=active", async (route) => {
+    offered.push(route.request().headers()["if-none-match"]);
+
+    if (offered.length === 1) {
+      await release.promise;
+
+      return route.fulfill({ status: 304, headers: { ETag: '"40:active"' } });
+    }
+
+    return route.fulfill({
+      json: [{ ...task, title: "Current body", updatedAt: 20 }],
+      headers: { ETag: '"41:active"' },
+    });
+  });
+
+  try {
+    await page.goto("/session/task");
+    await expect.poll(() => offered).toEqual(['"40:active"']);
+    (await transcript.promise).send(
+      JSON.stringify({
+        entries: [
+          {
+            id: 1,
+            kind: "pi.user",
+            model: [{ role: "user", content: "New prompt", timestamp: 20 }],
+          },
+        ],
+        docs: {},
+      }),
+    );
+    await expect.poll(async () => (await cache(page))?.rows[0]?.updatedAt).toBe(20);
+    expect((await cache(page))?.proof).toBeUndefined();
+  } finally {
+    release.resolve();
+  }
+
+  // No focus, list announcement or synthetic poll: the now-useless 304 itself owes a read.
+  await expect.poll(() => offered).toEqual(['"40:active"', undefined]);
+  await expect(page.getByRole("heading", { name: "Current body", exact: true })).toBeVisible();
+  expect((await cache(page))?.proof).toEqual({ version: 41, activeCount: 1 });
+});
+
+test("a startup 304 for Active reconciles a stale pinned review from the cache tail", async ({
+  page,
+}) => {
+  const review = {
+    ...task,
+    id: "review",
+    title: "Last pinned review",
+    automation: "review",
+    pinnedAt: 1,
+  };
+
+  await page.addInitScript(
+    (rows) => {
+      // The previous tab received its Active 200 after an unpin and reloaded before Pinned's response.
+      localStorage.setItem(
+        "dolly.sessions.cache.v2",
+        JSON.stringify({ rows, version: 41, activeCount: 1 }),
+      );
+    },
+    [task, review],
+  );
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/sessions?scope=active", async (route) => {
+    reads.push(`active:${route.request().headers()["if-none-match"]}`);
+    await release.promise;
+
+    return route.fulfill({ status: 304, headers: { ETag: '"41:active"', "X-Dolly-Pinned": "0" } });
+  });
+  version = 41;
+  const nav = page.getByRole("navigation", { name: "Pinned workspaces", exact: true });
+
+  try {
+    await page.goto("/feed");
+    await expect(nav).toContainText(review.title);
+  } finally {
+    release.resolve();
+  }
+
+  await expect(nav).toHaveCount(0);
+  await expect
+    .poll(async () => (await cache(page))?.rows.some((row) => row.id === review.id && row.pinnedAt))
+    .toBe(false);
+  expect((await cache(page))?.proof).toEqual({ version: 41, activeCount: 1 });
+  expect(reads).toEqual(['active:"41:active"', "pinned:none"]);
+});
