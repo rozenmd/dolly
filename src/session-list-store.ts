@@ -665,6 +665,16 @@ export class SessionListStore {
       .toArray()[0]?.row;
   }
 
+  /** The public alias a stored conversation already has, without scanning the alias keys. */
+  publicId(conversationId: string) {
+    return this.sql
+      .exec<{ public_id: string }>(
+        "SELECT public_id FROM session_list WHERE conversation_id = ?",
+        conversationId,
+      )
+      .toArray()[0]?.public_id;
+  }
+
   /** The conversation a public sidebar ID names, if it is stored (a canonical ID is not). */
   publicConversation(id: string) {
     return this.sql

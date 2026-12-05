@@ -5878,6 +5878,12 @@ export class Agent extends DurableObject<Env> {
    * this is one storage read; the full scan is only the legacy fallback, once per cache miss.
    */
   private async sessionAlias(conversationId: ConversationId) {
+    // A stored row already carries the public ID, so rebuilding a dirty legacy row needs no
+    // alias-key scan or reverse-key lookup.
+    const stored = this.sessionList.publicId(String(conversationId));
+
+    if (stored !== undefined) return stored;
+
     const cached = this.sessionAliasesCache?.aliases.get(conversationId);
 
     if (cached !== undefined) return cached;
