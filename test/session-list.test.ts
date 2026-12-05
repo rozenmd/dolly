@@ -599,10 +599,22 @@ async function openFeed() {
 
   expect(response.status).toBe(101);
   const socket = response.webSocket!;
-  const feed = { announced: 0, close: () => socket.close() };
+
+  const messages: Array<{
+    type: string;
+    version?: number;
+    sessions?: Array<{ id: string; activity?: string }>;
+  }> = [];
+
+  const feed = { announced: 0, messages, close: () => socket.close() };
 
   socket.addEventListener("message", (event) => {
-    expect(event.data).toBe(JSON.stringify({ type: "sessions" }));
+    // SAFETY: the feed's contract is a JSON object with a type and a numeric version.
+    const message = JSON.parse(String(event.data)) as (typeof messages)[number];
+
+    expect(message.type).toBe("sessions");
+    expect(message.version).toEqual(expect.any(Number));
+    messages.push(message);
     feed.announced += 1;
   });
   socket.accept();
@@ -684,6 +696,31 @@ it("says what a running session is doing, redacted, and tells open sidebars when
       .toBe("schedule_prompt in 1h · Deploy with [redacted]");
     expect(await session()).toMatchObject({ running: true });
 
+    // Force the activity path after the structural graph message has settled, then read the
+    // socket delta: it must carry the redacted line under the same public ID as the list.
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
+      const sessionsFeed = agent["sessionsFeed"];
+      const entry = sessionsFeed["watched"].get(String(conversation));
+
+      if (!entry) throw new Error("the running session is not watched");
+      // Let the graph's structural message clear, then exercise the activity path alone.
+      sessionsFeed["clearTrailing"]();
+      entry.text = undefined;
+      sessionsFeed["dirty"].add(String(conversation));
+      await sessionsFeed["checkActivity"]();
+    });
+
+    await expect
+      .poll(
+        () =>
+          feed.messages
+            .flatMap((message) => message.sessions ?? [])
+            .findLast((change) => change.id === id)?.activity,
+        { timeout: 5_000 },
+      )
+      .toBe("schedule_prompt in 1h · Deploy with [redacted]");
+
     // The next generation is waiting on the model: its start has been announced already, and
     // nothing else the list shows changes until the model streams the next call.
     await expect.poll(() => asked).toBe(2);
@@ -699,7 +736,8 @@ it("says what a running session is doing, redacted, and tells open sidebars when
     finishStreaming();
     await expect.poll(() => fetching).toBe(true);
 
-    // Unchanged activity is not announced again.
+    // Unchanged activity is not announced again. Wait out the trailing coalescing window first.
+    await pause(1_100);
     const settled = feed.announced;
     await pause(2_500);
     expect(feed.announced).toBe(settled);

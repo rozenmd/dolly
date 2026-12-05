@@ -38,6 +38,7 @@ import {
   promptIndex,
   readSessions,
   request,
+  sessionsPage,
   RequestError,
   SavedSession,
   SessionRenameResult,
@@ -51,7 +52,7 @@ import {
   type DefaultModel,
 } from "./lib/api";
 import { ago } from "./lib/time";
-import { watchSession } from "./lib/session-stream";
+import { sessionsAction, watchSession, type SessionsMessage } from "./lib/session-stream";
 import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
@@ -76,9 +77,9 @@ import { workspaceMain, workspaceOf, workspaceRows, workspaceTabs } from "./lib/
 const QueuedEdit = Schema.fromJsonString(Schema.Struct({ content: Schema.String }));
 
 const cacheStorageKey = "dolly.sessions.cache.v1";
+const cacheVersionKey = "dolly.sessions.version.v1";
 const decodeUpdate = Schema.decodeUnknownSync(Schema.fromJsonString(SessionUpdateResult));
 const decodeRename = Schema.decodeUnknownSync(Schema.fromJsonString(SessionRenameResult));
-const decodeSessions = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)));
 
 /** Model settings the composer can change on a session; each applies from the next request. */
 type SessionChange = {
@@ -104,6 +105,8 @@ export function WorkspaceApp() {
   const [setupError, setSetupError] = useState("");
   const [sessions, setSessions] = useState<readonly SavedSession[]>([]);
   const sessionListRef = useRef(sessions);
+  /** The server list version the held sessions describe; absent until a list has been received. */
+  const sessionVersionRef = useRef<number | undefined>(undefined);
 
   // Titles saving now, by session: shown over the list until the server answers, never cached.
   const [pendingTitles, setPendingTitles] = useState<
@@ -283,7 +286,8 @@ export function WorkspaceApp() {
     }
 
     try {
-      const cached = readSessions(localStorage.getItem(cacheStorageKey) ?? "[]");
+      const serialized = localStorage.getItem(cacheStorageKey);
+      const cached = readSessions(serialized ?? "[]");
 
       sessionListRef.current = cached;
       setSessions(cached);
@@ -292,6 +296,13 @@ export function WorkspaceApp() {
         const last = readOpenSession();
 
         if (cached.some((item) => item.id === last)) setRemembered(last);
+      }
+
+      // Only send If-None-Match when this browser really holds the cached list it describes.
+      if (serialized !== null) {
+        const version = Number(localStorage.getItem(cacheVersionKey));
+
+        if (Number.isFinite(version) && version > 0) sessionVersionRef.current = version;
       }
     } catch {
       setNotice("Browser storage is unavailable. Sessions will be loaded from the server.");
@@ -343,22 +354,67 @@ export function WorkspaceApp() {
     if (!connected) return;
     let initial = true;
 
-    const list = watchSessionList(async (signal) => {
-      const before = sessionListRef.current;
-      const saved = decodeSessions(await request("/sessions", undefined, signal));
+    const list = watchSessionList(
+      async (signal) => {
+        const before = sessionListRef.current;
+        const page = await sessionsPage(sessionVersionRef.current, signal);
 
-      if (signal.aborted) return;
+        if (signal.aborted) return;
 
-      if (sessionListRef.current === before) {
-        save(saved);
-      } else if (initial) {
-        updateSessions((current) => mergeStartupList(before, current, saved));
-      }
+        // A newer socket update may have landed while this full response was in flight. Its body
+        // no longer describes the held list, so discard it without advancing the validator; the
+        // next visible refresh fetches again.
+        if (
+          !page.notModified &&
+          sessionVersionRef.current !== undefined &&
+          page.version < sessionVersionRef.current
+        ) {
+          window.setTimeout(() => retryList.current?.(), 0);
 
-      initial = false;
-      setListFailure(undefined);
-      setSessionsReady(true);
-    }, setListFailure);
+          return;
+        }
+
+        if (page.notModified) {
+          rememberVersion(page.version);
+        } else if (initial) {
+          if (sessionListRef.current === before) save(page.sessions);
+          else updateSessions((current) => mergeStartupList(before, current, page.sessions));
+          rememberVersion(page.version);
+        } else if (sessionListRef.current === before) {
+          save(page.sessions);
+          rememberVersion(page.version);
+        }
+
+        initial = false;
+        setListFailure(undefined);
+        setSessionsReady(true);
+      },
+      setListFailure,
+      (message?: SessionsMessage) => {
+        const action = sessionsAction(sessionVersionRef.current, message);
+
+        if (action !== "apply-activity") return action;
+
+        const current = sessionListRef.current;
+
+        const known = message?.sessions?.every((change) =>
+          current.some((session) => session.id === change.id),
+        );
+
+        if (!message || !known) return "refresh";
+
+        updateSessions((sessions) =>
+          sessions.map((session) => {
+            const change = message.sessions?.find((item) => item.id === session.id);
+
+            return change ? { ...session, activity: change.activity } : session;
+          }),
+        );
+        rememberVersion(message.version);
+
+        return "apply-activity";
+      },
+    );
 
     retryList.current = list.now;
 
@@ -439,6 +495,16 @@ export function WorkspaceApp() {
 
   function save(next: readonly SavedSession[]) {
     updateSessions(() => next);
+  }
+
+  function rememberVersion(version: number) {
+    sessionVersionRef.current = version;
+
+    try {
+      localStorage.setItem(cacheVersionKey, String(version));
+    } catch {
+      // The list cache itself already warns; a missing version only costs a conditional miss.
+    }
   }
 
   function updateSessions(update: (current: readonly SavedSession[]) => readonly SavedSession[]) {

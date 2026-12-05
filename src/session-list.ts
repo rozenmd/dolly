@@ -103,6 +103,7 @@ async function backfillPromptedAt(
   storage: DurableObjectStorage,
   id: ConversationId,
   fallback: number,
+  state: { mutated: boolean },
 ) {
   return storage.transaction(async (tx) => {
     const key = sessionMetadataKey(id);
@@ -110,6 +111,7 @@ async function backfillPromptedAt(
 
     if (current?.promptedAt !== undefined) return current.promptedAt;
     await tx.put(key, { ...current, promptedAt: fallback } satisfies SessionMetadata);
+    state.mutated = true;
 
     return fallback;
   });
@@ -249,6 +251,7 @@ async function runFailure(
   storage: DurableObjectStorage,
   conversationId: ConversationId,
   secrets: readonly string[],
+  state: { mutated: boolean },
 ) {
   const failure = (await harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT))?.runFailure;
 
@@ -261,6 +264,7 @@ async function runFailure(
   if (at === undefined) {
     at = Date.now();
     await storage.put(key, { task, at } satisfies SeenFailure);
+    state.mutated = true;
   }
 
   const error = redact(`${failure.reason}${failure.detail ? `: ${failure.detail}` : ""}`, secrets);
@@ -279,8 +283,9 @@ export async function listSessions(
   chief?: string,
   /** When a pull request was first seen ready to merge on its current head (attention.ts). */
   pullReadySince?: (pull: PullRequestRef) => Promise<number | undefined>,
-): Promise<SavedSession[]> {
+): Promise<{ sessions: SavedSession[]; mutated: boolean }> {
   const aliases = new Map<ConversationId, string>();
+  const state = { mutated: false };
   let start: string | undefined;
 
   do {
@@ -334,7 +339,11 @@ export async function listSessions(
 
       for (const record of page.items) {
         // Make discovered pre-index conversations openable by their canonical ID too.
-        if (!Object.hasOwn(index.ids, record.id)) index.ids[record.id] = record.id;
+        if (!Object.hasOwn(index.ids, record.id)) {
+          index.ids[record.id] = record.id;
+          state.mutated = true;
+        }
+
         records.push({ record, tip: await tx.latestEntryId(record.id) });
       }
 
@@ -380,7 +389,7 @@ export async function listSessions(
             ? undefined
             : sessionAttention({
                 running: false,
-                failed: await runFailure(harness, storage, record.id, secrets),
+                failed: await runFailure(harness, storage, record.id, secrets, state),
                 question: status?.ask
                   ? { at: status.at, text: redact(status.ask, secrets) }
                   : undefined,
@@ -405,7 +414,7 @@ export async function listSessions(
           const promptedAt =
             metadata?.promptedAt ??
             (backfill && (!parentId || parentId === chief || metadata?.kept) && updatedAt
-              ? await backfillPromptedAt(storage, record.id, updatedAt)
+              ? await backfillPromptedAt(storage, record.id, updatedAt, state)
               : undefined);
 
           return {
@@ -465,11 +474,17 @@ export async function listSessions(
     cursor = page.next;
   } while (cursor);
 
-  if (backfill) await storage.put(PROMPTED_BACKFILL_KEY, Date.now());
+  if (backfill) {
+    await storage.put(PROMPTED_BACKFILL_KEY, Date.now());
+    state.mutated = true;
+  }
 
-  return withWorkspaces(sessions, chief).sort(
-    (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
-  );
+  return {
+    sessions: withWorkspaces(sessions, chief).sort(
+      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
+    ),
+    mutated: state.mutated,
+  };
 }
 
 /**

@@ -13,6 +13,7 @@ export default defineConfig({
         compatibilityFlags: ["nodejs_compat"],
         bindings: {
           ACCESS_LOCAL_DEV: process.env.WEB_TEST_ACCESS === "required" ? "false" : "true",
+          DOLLY_TEST: "1",
           ACCESS_TEAM_DOMAIN: "example-team.cloudflareaccess.com",
           ACCESS_AUD: "test-audience",
         },

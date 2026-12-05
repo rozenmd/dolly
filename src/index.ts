@@ -560,10 +560,26 @@ app.put("/api/settings/preferences", (c) =>
   ),
 );
 
+/** `If-None-Match: "<version>"`, as the list route sends it. */
+function listVersion(header: string | undefined) {
+  const match = /^(?:W\/)?"?(\d+)"?$/.exec(header?.trim() ?? "");
+
+  return match?.[1] === undefined ? undefined : Number(match[1]);
+}
+
 app.get("/api/sessions", (c) =>
   handle(
     c,
-    rpc("sessions.list", async () => c.json(await owner(c).sessions())),
+    Effect.gen(function* () {
+      const version = listVersion(c.req.header("If-None-Match"));
+      const page = yield* rpc("sessions.list", () => owner(c).sessionsPage(version));
+
+      c.header("ETag", `"${page.version}"`);
+
+      return page.notModified
+        ? c.body(null, 304)
+        : c.body(page.body ?? "", 200, { "Content-Type": "application/json" });
+    }),
   ),
 );
 
