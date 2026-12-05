@@ -45,6 +45,7 @@ async function compare(scope: SessionScope) {
 
     // A full live build first: it is what fills the table after a deploy.
     const live = await agent["liveSessions"]("all", undefined, globals);
+
     const liveScoped =
       scope === "all" ? live : await agent["liveSessions"](scope, undefined, globals);
 
