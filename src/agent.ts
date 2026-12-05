@@ -511,7 +511,12 @@ export class Agent extends DurableObject<Env> {
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
-  /** The row context of the list pass in flight, so every row it builds shares one set of reads. */
+  /**
+   * The row context of the list pass in flight, so every row it builds shares one set of reads.
+   * A request and a background pass can interleave on this slot (both build from the same
+   * secrets, chief, aliases, reviews and live sessions), so whichever context a build takes, the
+   * row it produces is the same; only the mutation flag is attributed to one of them.
+   */
   private pass?: SessionRowContext;
   private sessionsVersion = 0;
   /** This object has published a generation no earlier validator can describe. */

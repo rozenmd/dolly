@@ -298,6 +298,14 @@ suite("session list benchmark", async () => {
       await agent["sessionListMaintenance"](globals.redaction);
       const sweepMs = performance.now() - sweepStart;
 
+      // A real first fill: an empty table, as the first request after a deploy finds it.
+      state.storage.sql.exec("DELETE FROM session_list");
+      state.storage.sql.exec("DELETE FROM session_list_meta");
+      Object.assign(counts, counter());
+      const backfillStart = performance.now();
+      await agent["sessionListFill"](globals.redaction);
+      const backfillMs = performance.now() - backfillStart;
+
       return {
         sessions: sessions.length,
         bytes,
@@ -308,6 +316,7 @@ suite("session list benchmark", async () => {
         scopes,
         stored,
         fill: { ms: fillMs, filled, rows: agent["sessionList"].size() },
+        backfill: { ms: backfillMs, rows: agent["sessionList"].size(), counts: { ...counts } },
         rebuild: { ms: rebuildMs, rows: rebuilt.length, counts: rebuildCounts },
         maintenance: { ms: sweepMs, counts: { ...counts } },
       };
