@@ -15,9 +15,14 @@ export type Sending = {
   attachments: readonly Attachment[];
   /** The newest entry when it was sent: an entry at or before it can never be this message. */
   after: number;
+  /** The submission the server admitted (202), once it has: its queue item carries this id. */
+  submissionId?: number;
   /** The server took it (202). It is no longer being sent, only not yet in the transcript. */
   acked?: boolean;
 };
+
+/** What the server writes where it removes a secret from a message's text (`redact`). */
+const REDACTION = "[redacted";
 
 /** A prompt in the transcript that a pending send could have become. */
 type Prompt = { id: number; text: string; attached: boolean };
@@ -44,14 +49,16 @@ function prompt(turn: Turn): Prompt | undefined {
  * The sends of `session` the conversation has not shown yet, oldest first.
  *
  * A send is reconciled by its exact text (or, attachment-only, by an attached prompt with no
- * text) among the prompts committed after it, and by the queue of a running turn, which shows a
- * steer before it is placed. Only the server's view settles it: the HTTP acknowledgement alone
- * proves nothing, so a message stays pending until the transcript (or the queue) has it.
+ * text) among the prompts committed after it, or — once the server admitted it — by the running
+ * turn's queue holding its submission, which shows a steer before it is placed. Only the server's
+ * view settles it: the HTTP acknowledgement alone proves nothing, so a message stays pending
+ * until the transcript (or the queue) has it. Queue items are matched by submission, never by
+ * text: a message queued earlier with the same words would otherwise settle this one.
  *
- * When the server redacted the text — or an attachment-only prompt arrives with no text at all —
- * neither can match. Then a single send and a single unclaimed new prompt are paired: with one of
- * each there is nothing else the prompt could be. A caller asking `exact` skips that pairing: it
- * is a guess, and a failed send it got wrong would drop the owner's draft.
+ * When the server redacted the text, the entry no longer matches what was typed. Then a single
+ * send and a single unclaimed redacted prompt are paired: with one of each there is nothing else
+ * it could be. A caller asking `exact` skips that pairing: it is a guess, and a failed send it
+ * got wrong would drop the owner's draft.
  */
 export function pendingSends(
   sending: readonly Sending[],
@@ -65,7 +72,6 @@ export function pendingSends(
   if (!open.length) return [];
 
   const prompts = turns.flatMap((turn) => prompt(turn) ?? []);
-  const waiting = new Set(queue.map((item) => item.text.trim()));
   const claimed = new Set<number>();
   const pending: Sending[] = [];
 
@@ -87,24 +93,30 @@ export function pendingSends(
       continue;
     }
 
-    // A steer the running turn has not taken yet: already shown, so not pending.
-    if (text && waiting.has(text)) continue;
+    // The submission the server admitted, waiting in the running turn's queue: the conversation
+    // already shows it as a steer. Matched by its admission, never by text, so a message queued
+    // earlier with the same words can't stand in for this one.
+    if (item.submissionId !== undefined && queue.some((entry) => entry.id === item.submissionId))
+      continue;
 
     pending.push(item);
   }
 
-  if (pending.length !== 1) return pending;
-
-  if (exact) return pending;
+  if (exact || pending.length !== 1) return pending;
 
   const [unclaimed] = pending;
 
   if (!unclaimed) return pending;
 
-  const newest = prompts.filter(
-    (candidate) => candidate.id > unclaimed.after && !claimed.has(candidate.id),
+  // The one prompt the send could be, when the server redacted what was typed: the entry no longer
+  // matches the text. Only a redacted prompt qualifies, so another send's plain entry can never
+  // settle this one.
+  const redacted = prompts.filter(
+    (candidate) =>
+      candidate.id > unclaimed.after &&
+      !claimed.has(candidate.id) &&
+      candidate.text.includes(REDACTION),
   );
 
-  // The one prompt the send could be, however the server redacted it.
-  return newest.length === 1 ? [] : pending;
+  return redacted.length === 1 ? [] : pending;
 }

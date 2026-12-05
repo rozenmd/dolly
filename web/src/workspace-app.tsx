@@ -998,16 +998,38 @@ export function WorkspaceApp() {
     try {
       const response = await sent;
 
+      // The submission the server admitted (202): its queue item carries the same id.
+      const ack = Schema.decodeUnknownOption(
+        Schema.fromJsonString(
+          Schema.Struct({
+            submissionId: Schema.optional(Schema.Number),
+            promptedAt: Schema.optional(Schema.Number),
+          }),
+        ),
+      )(response);
+
       // Acknowledged: it is no longer being sent, only not yet in the transcript.
       setSendingPrompts((current) =>
-        current.map((item) => (item.requestId === requestId ? { ...item, acked: true } : item)),
+        current.map((item) =>
+          item.requestId === requestId
+            ? {
+                ...item,
+                acked: true,
+                ...Option.match(ack, {
+                  onNone: () => ({}),
+                  onSome: (body) =>
+                    body.submissionId === undefined ? {} : { submissionId: body.submissionId },
+                }),
+              }
+            : item,
+        ),
       );
 
       // The owner's prompt is the one thing that moves a session up the sidebar, at the time the
       // server recorded; a retry the server already had reports the original time.
-      const promptedAt = Schema.decodeUnknownOption(
-        Schema.fromJsonString(Schema.Struct({ promptedAt: Schema.optional(Schema.Number) })),
-      )(response).pipe(Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)));
+      const promptedAt = ack.pipe(
+        Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)),
+      );
 
       updateSessions((current) =>
         current.map((item) =>

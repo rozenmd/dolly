@@ -1329,6 +1329,9 @@ export function Composer({
   async function submit() {
     if ((!content.trim() && !attachments.length) || pending || input.reading) return;
 
+    // Only a draft that came back from a failed send reuses its request ID: the server then takes
+    // it once however many times it is retried. Every new send gets a fresh one, even the same
+    // words again, or the server would admit the second send as the first.
     const requestId =
       retry?.content === content &&
       retry.session === draftKey &&
@@ -1337,9 +1340,7 @@ export function Composer({
         ? retry.requestId
         : crypto.randomUUID();
 
-    // A retry of the same draft reuses its request ID even if the run ended meanwhile, so a send
-    // the server already took is never taken twice.
-    setRetry({ content, requestId, session: draftKey, attachments });
+    setRetry(null);
 
     // The composer clears now, not when the server answers: the message shows in the conversation
     // as it goes, and the owner can type the next one. `send` puts it back if it never lands.
@@ -1349,14 +1350,11 @@ export function Composer({
     // The conversation scrolls to the just-sent message; its image preview would be in the way.
     closeImagePreview();
 
-    if (await onSend(content, requestId, attachments)) {
-      setRetry(null);
-
-      return;
-    }
+    if (await onSend(content, requestId, attachments)) return;
 
     // Nothing the owner typed since is ever replaced: their words stay, and the failed message
-    // goes back below them, with its attachments. A resubmission reuses its request ID.
+    // goes back below them, with its attachments. What went back is a retry from here on.
+    setRetry({ content, requestId, session: draftKey, attachments });
     setDrafts((values) => {
       const typed = values[draftKey] ?? "";
 

@@ -221,6 +221,7 @@ test("keeps an already-running turn's reply while the steer is pending", async (
   );
 
   // Queued as a steer before the boundary places it: the steer's own bubble, not a second copy.
+  // The submission the 202 admitted (sent.length at the time) is the queue item's id.
   fixture.gates[0].release();
   fixture.push({
     entries: [userEntry(1, "Start"), assistantEntry(2, "Working on it")],
@@ -352,4 +353,83 @@ test("shows an attached image with the pending message and only once it lands", 
   const message = page.getByRole("article", { name: "user message" });
   await expect(message).toHaveCount(1);
   await expect(message.getByRole("img", { name: "shot.png" })).toBeVisible();
+});
+
+test("a queued steer with the same words never passes for a failed send", async ({ page }) => {
+  // The running turn already holds a "Continue"; this send says the same and fails. Matching the
+  // queue by text would call it delivered and lose the draft.
+  const fixture = await mock(
+    page,
+    {
+      entries: [userEntry(1, "Start")],
+      docs: {
+        "pi.live": { run: {} },
+        "pi.inbox": { items: [{ id: 9, mode: "steer", content: "Continue" }] },
+      },
+    },
+    () => ({ status: 502, error: "Request failed; check Worker logs" }),
+  );
+
+  const { prompt, steer, pending } = await open(page, 1280);
+
+  await prompt.fill("Continue");
+  await steer.click();
+  await expect(pending).toHaveCount(1);
+
+  fixture.gates[0].release();
+  await expect(page.getByText("Request failed; check Worker logs")).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  await expect(prompt).toHaveValue("Continue");
+  await expect(page.getByRole("article", { name: "steering message" })).toContainText("Continue");
+});
+
+test("leaves the second send pending when only the first entry has arrived", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { prompt, send, pending } = await open(page, 390);
+
+  await prompt.fill("one");
+  await send.click();
+  await expect(pending).toHaveCount(1);
+
+  await prompt.fill("two");
+  await send.click();
+  await expect(pending).toHaveCount(2);
+
+  // The first lands and the second request goes out, still unanswered.
+  fixture.gates[0].release();
+  await expect.poll(() => fixture.sent.map((item) => item.content)).toEqual(["one", "two"]);
+  fixture.push({ entries: [userEntry(1, "one")], docs: {} });
+
+  await expect(pending).toHaveCount(1);
+  await expect(pending).toContainText("two");
+
+  fixture.gates[1].release();
+  fixture.push({ entries: [userEntry(1, "one"), userEntry(2, "two")], docs: {} });
+  await expect(pending).toHaveCount(0);
+  const messages = page.getByRole("article", { name: "user message" });
+  await expect(messages).toHaveCount(2);
+  await expect(messages.nth(1)).toContainText("two");
+});
+
+test("sends the same words twice under their own request IDs", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { prompt, send, pending } = await open(page, 1280);
+
+  await prompt.fill("Continue");
+  await send.click();
+  await prompt.fill("Continue");
+  await send.click();
+  await expect(pending).toHaveCount(2);
+
+  fixture.gates[0].release();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  fixture.gates[1].release();
+
+  const [first, second] = fixture.sent;
+
+  expect(first?.requestId).not.toBe(second?.requestId);
+
+  fixture.push({ entries: [userEntry(1, "Continue"), userEntry(2, "Continue")], docs: {} });
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByRole("article", { name: "user message" })).toHaveCount(2);
 });
