@@ -26,10 +26,27 @@ scopes even when the body has only one scope. A `304 Not Modified` carries the s
 Responses carry `ETag: "<version>:<scope>"`. Send it back as `If-None-Match` to get a `304` with no
 body when that scope is unchanged. The version is shared by every scope, so a write invalidates all
 of them; the scope in the tag prevents a token for one body from answering for another. A request
-without `If-None-Match` always builds a fresh list.
+without `If-None-Match` always returns a current list.
 
 ## One row
 
 `GET /api/sessions/:id/row` returns the same row shape for one session, including sessions in a
 scope the sidebar has not loaded. It returns `404` when the session does not exist. The older
 `GET /api/sessions/:id` remains the session transcript endpoint.
+
+## How the server serves it
+
+The rows are built once per session and stored in the owner Agent's SQLite (`session_list`, one row
+per session, indexed for each scope), so a request reads one indexed SELECT and the in-memory
+roll-ups instead of every session's transcript, workspace and metadata. None of this is visible to a
+client: the rows, their fields, order, counts and versions are what a live build produces.
+
+- A writer (`sessionsChanged`) marks its sessions dirty in the same request; the next list rebuilds
+  them before serving, and a background pass rebuilds the rest. A dirty row is never served.
+- `failed`, `question` and `pr_ready` attention, the status line and the pull request summary are
+  stored with the row, so serving does not read `pi.live` or the pull summary cache per session. A
+  cached pull readiness that expires marks the rows that depended on it.
+- The first use after a deploy, a row-shape change or a change to the owner's secrets fills the
+  table in the background; until it is complete a request serves a live build, as before.
+- After each stored response the server rebuilds the oldest-built rows and compares them with a live
+  build, healing any difference and logging `session_list_drift` with field names only.
