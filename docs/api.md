@@ -50,3 +50,7 @@ client: the rows, their fields, order, counts and versions are what a live build
   table in the background; until it is complete a request serves a live build, as before.
 - After each stored response the server rebuilds the oldest-built rows and compares them with a live
   build, healing any difference and logging `session_list_drift` with field names only.
+- A request rebuilds at most 50 dirty rows itself. A change that invalidates more (every row after a
+  secret or row-shape change, or a writer that does not know its sessions) is served by the live
+  build that request always did, and the dirty rows are rebuilt in background slices, so no request
+  ever rebuilds the whole table.

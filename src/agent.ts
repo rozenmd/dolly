@@ -304,7 +304,7 @@ import {
   type SessionListCounts,
   type SessionRowContext,
 } from "./session-list";
-import { assembleServed, SessionListStore } from "./session-list-store";
+import { assembleServed, DIRTY_LIMIT, DRAIN_SLICE, SessionListStore } from "./session-list-store";
 import { pullSummaryKey, type CachedPullSummary, type PullRef } from "./pull-summary";
 import { recordSessionStatus, type PendingWork } from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
@@ -5506,6 +5506,9 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     globals: ListGlobals,
   ): Promise<SavedSession[]> {
+    // The marks this build covers: anything a writer marks while it reads stays dirty.
+    const upto = this.sessionList.dirtySnapshot();
+
     const listed = await listSessions(
       this.harness,
       this.ctx.storage,
@@ -5538,6 +5541,7 @@ export class Agent extends DurableObject<Env> {
         listed.built,
         scope === "all" && only === undefined,
         this.sessionsVersion,
+        upto,
       );
     } catch (error) {
       console.warn("session_list_store_failed", exceptionDetails(error));
@@ -5563,8 +5567,21 @@ export class Agent extends DurableObject<Env> {
     // other dirty sessions keep their marks for the next full list.
     if (only !== undefined) return this.storedRow(only, globals);
 
-    // Never serve a dirty row: a writer marked its session, so build it before the read.
-    if (this.sessionList.dirtyCount() > 0) {
+    // Never serve a dirty row: a writer marked its session, so build it before the read. Above
+    // DIRTY_LIMIT (a global writer, a secret or row-version change) one request must not rebuild
+    // the whole table: it serves the live build it always did, which stores what it builds and
+    // leaves the rest to the background drain.
+    const dirty = this.sessionList.dirtyCount();
+
+    if (dirty > DIRTY_LIMIT) {
+      const sessions = await this.liveSessions(scope, only, globals);
+
+      this.ctx.waitUntil(this.sessionListMaintenance(globals.redaction));
+
+      return sessions;
+    }
+
+    if (dirty > 0) {
       await this.beginPass(globals);
       await this.sessionList.rebuildDirty(this.sessionsVersion);
 
@@ -5595,11 +5612,12 @@ export class Agent extends DurableObject<Env> {
 
     if (conversationId === undefined) return [];
 
+    const upto = this.sessionList.dirtySnapshot();
     const built = await this.buildStoredRow(conversationId);
 
     if (!built) return [];
 
-    this.sessionList.put(built, this.sessionsVersion);
+    this.sessionList.putRebuilt(built, this.sessionsVersion, upto);
     this.listCounts = this.sessionList.counts();
     this.nextListExpiry = this.sessionList.expiry();
 
@@ -5804,6 +5822,11 @@ export class Agent extends DurableObject<Env> {
 
         return;
       }
+
+      // A large dirty set (a global writer, a secret or row-version change) is drained here, in
+      // slices, instead of in one request.
+      for (let slices = 1; this.sessionList.dirtyCount() > DIRTY_LIMIT && slices <= 2; slices++)
+        await this.sessionList.rebuildDirty(this.sessionsVersion, DRAIN_SLICE);
 
       const sweep = await this.sessionList.sweep(this.sessionsVersion);
 

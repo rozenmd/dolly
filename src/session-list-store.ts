@@ -38,9 +38,20 @@ export const FILL_SLICE = 50;
 /** Conversations one presence slice checks for a row the store never heard of. */
 export const PRESENCE_SLICE = 200;
 
+/**
+ * Most dirty rows one list request rebuilds itself. Above it (a global writer, a secret change, a
+ * row-version change) a request serves the live build it always did and the dirty rows are
+ * rebuilt in background slices, so no request ever rebuilds the whole table.
+ */
+export const DIRTY_LIMIT = 50;
+
+/** Dirty rows one background pass rebuilds before it returns to the sweep and the presence guard. */
+export const DRAIN_SLICE = 50;
+
 const VERSION_KEY = "row-shape";
 const REDACTION_KEY = "redaction";
 const FILLED_KEY = "filled";
+const MARK_KEY = "dirty-mark";
 const FILL_CURSOR_KEY = "session-list:fill-cursor";
 const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
 
@@ -174,8 +185,31 @@ export class SessionListStore {
     return this.ready(redaction);
   }
 
+  /**
+   * The newest mark issued so far. A drain takes this before it builds anything and clears only
+   * the marks at or before it, so a writer that marks the same session while its row is being
+   * built keeps its mark, and the next list rebuilds the row again.
+   */
+  dirtySnapshot() {
+    return Number(this.meta(MARK_KEY) ?? 0);
+  }
+
+  /**
+   * The next mark. Marks order strictly (one counter, never the clock), so two writes in the same
+   * millisecond still order, and a repeated mark always supersedes the older one for that session
+   * (`ON CONFLICT ... DO UPDATE`): a mark is never dropped by being repeated.
+   */
+  private nextMark() {
+    const mark = this.dirtySnapshot() + 1;
+
+    this.setMeta(MARK_KEY, String(mark));
+
+    return mark;
+  }
+
   /** Mark these sessions' rows for rebuild. Unknown IDs cost nothing but a build that finds none. */
-  markDirty(ids: Iterable<string>, now = this.deps.now()) {
+  markDirty(ids: Iterable<string>) {
+    const mark = this.nextMark();
     let marked = 0;
 
     // One transaction for the whole batch, through the storage API (SQL BEGIN is refused).
@@ -183,9 +217,10 @@ export class SessionListStore {
       for (const id of ids)
         if (id)
           marked += this.sql.exec(
-            "INSERT OR IGNORE INTO session_list_dirty (id, at) VALUES (?, ?)",
+            `INSERT INTO session_list_dirty (id, at) VALUES (?, ?)
+             ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
             id,
-            now,
+            mark,
           ).rowsWritten;
     });
 
@@ -193,19 +228,22 @@ export class SessionListStore {
   }
 
   /** A change that does not know its sessions: every stored row is rebuilt. */
-  markAllDirty(now = this.deps.now()) {
+  markAllDirty() {
     this.sql.exec(
-      "INSERT OR IGNORE INTO session_list_dirty (id, at) SELECT conversation_id, ? FROM session_list",
-      now,
+      `INSERT INTO session_list_dirty (id, at) SELECT conversation_id, ? FROM session_list
+       WHERE true
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
     );
   }
 
   /** A pull request changed: only the rows showing it are rebuilt. */
-  markPullDirty(key: string, now = this.deps.now()) {
+  markPullDirty(key: string) {
     this.sql.exec(
-      `INSERT OR IGNORE INTO session_list_dirty (id, at)
-       SELECT conversation_id, ? FROM session_list WHERE pull_key = ?`,
-      now,
+      `INSERT INTO session_list_dirty (id, at)
+       SELECT conversation_id, ? FROM session_list WHERE pull_key = ?
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
       key,
     );
   }
@@ -216,18 +254,19 @@ export class SessionListStore {
    * many rows it marked, so a caller that compares the table with a live build can skip when the
    * difference is only this.
    */
-  syncRunning(live: Iterable<string>, now = this.deps.now()) {
+  syncRunning(live: Iterable<string>) {
     const ids = [...live];
     const placeholders = ids.map(() => "?").join(",");
     let marked = 0;
 
     // Rows that were running and are not any more (a run ended without a writer reaching us).
     marked += this.sql.exec(
-      `INSERT OR IGNORE INTO session_list_dirty (id, at)
+      `INSERT INTO session_list_dirty (id, at)
        SELECT conversation_id, ? FROM session_list WHERE running = 1${
          ids.length ? ` AND conversation_id NOT IN (${placeholders})` : ""
-       }`,
-      now,
+       }
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
       ...ids,
     ).rowsWritten;
 
@@ -237,7 +276,7 @@ export class SessionListStore {
         .toArray()[0];
 
       // A session that started running, or one the table has no row for yet.
-      if (row?.running === 0 || row === undefined) marked += this.markDirty([id], now);
+      if (row?.running === 0 || row === undefined) marked += this.markDirty([id]);
     }
 
     return marked;
@@ -249,10 +288,11 @@ export class SessionListStore {
    */
   markExpired(now = this.deps.now()) {
     return this.sql.exec(
-      `INSERT OR IGNORE INTO session_list_dirty (id, at)
+      `INSERT INTO session_list_dirty (id, at)
        SELECT conversation_id, ? FROM session_list
-       WHERE ready_expires IS NOT NULL AND ready_expires <= ?`,
-      now,
+       WHERE ready_expires IS NOT NULL AND ready_expires <= ?
+       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+      this.nextMark(),
       now,
     ).rowsWritten;
   }
@@ -305,12 +345,19 @@ export class SessionListStore {
   }
 
   /**
-   * The row is now what a list would serve, so the IDs that marked it are no longer dirty. Called
-   * with the IDs the caller drained: a writer that marks the session while its build is in flight
-   * keeps its mark, and the next list rebuilds it again.
+   * The row is now what a list would serve, so the marks this build covers are no longer dirty.
+   * `upto` is the snapshot the build started from: a writer that marked the same session while
+   * that build was in flight is newer than it, keeps its mark, and the next list rebuilds again.
    */
-  private clearDirty(ids: readonly string[]) {
-    for (const id of ids) if (id) this.sql.exec("DELETE FROM session_list_dirty WHERE id = ?", id);
+  private clearDirty(ids: readonly string[], upto: number) {
+    for (const id of ids)
+      if (id) this.sql.exec("DELETE FROM session_list_dirty WHERE id = ? AND at <= ?", id, upto);
+  }
+
+  /** Store one row a caller built from `upto`, clearing only the marks that predate it. */
+  putRebuilt(built: BuiltSessionRow, version: number, upto: number) {
+    this.put(built, version);
+    this.clearDirty([built.conversationId, built.row.id], upto);
   }
 
   /** Store a batch of rows in one transaction. */
@@ -475,9 +522,13 @@ export class SessionListStore {
    * Rebuild every row the dirty set names, before a list is served. The IDs are whichever the
    * writer had: a public sidebar ID, a conversation ID, or a conversation with no row yet.
    */
-  async rebuildDirty(version: number) {
+  async rebuildDirty(version: number, budget = -1) {
+    const upto = this.dirtySnapshot();
+    // SQLite reads `LIMIT -1` as no limit, which is what an unbounded drain wants.
+    const limit = Number.isFinite(budget) ? budget : -1;
+
     const ids = this.sql
-      .exec<{ id: string }>("SELECT id FROM session_list_dirty ORDER BY at ASC")
+      .exec<{ id: string }>("SELECT id FROM session_list_dirty ORDER BY at ASC LIMIT ?", limit)
       .toArray()
       .map((row) => row.id);
 
@@ -491,12 +542,12 @@ export class SessionListStore {
 
       if (built) {
         this.put(built, version);
-        this.clearDirty([id, conversationId]);
+        this.clearDirty([id, conversationId, built.row.id], upto);
         rebuilt += 1;
       } else {
         // Nothing to show for it: the conversation is gone, so its row goes too.
         this.remove(conversationId);
-        this.clearDirty([id]);
+        this.clearDirty([id], upto);
       }
     }
 
@@ -514,6 +565,7 @@ export class SessionListStore {
    * stopped. Returns whether every conversation has a row now.
    */
   async fillSlice(budget = FILL_SLICE, version = 0) {
+    const upto = this.dirtySnapshot();
     const start = await this.deps.storage.get<ConversationId>(FILL_CURSOR_KEY);
     let built = 0;
     let cursor: Cursor | undefined;
@@ -533,7 +585,7 @@ export class SessionListStore {
 
         if (row) {
           this.put(row, version);
-          this.clearDirty([String(id), row.row.id]);
+          this.clearDirty([String(id), row.row.id], upto);
         }
 
         built += 1;
@@ -566,6 +618,15 @@ export class SessionListStore {
       slices += 1;
 
       // Let other work in this object run between slices (as transcript-index.ts does).
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      if (slices > 10_000) return false;
+    }
+
+    // Rows a secret or row-version change invalidated are rebuilt here too: the completion
+    // marker must not land while the table still holds rows built from other inputs.
+    while (this.dirtyCount() > 0) {
+      await this.rebuildDirty(version(), DRAIN_SLICE);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       if (slices > 10_000) return false;
@@ -666,9 +727,14 @@ export class SessionListStore {
     builts: readonly BuiltSessionRow[],
     complete: boolean,
     version: number,
+    /** The dirty snapshot taken when the live build started reading. */
+    upto: number,
   ) {
     this.putAll(builts, version);
-    this.clearDirty(builts.flatMap((row) => [row.conversationId, row.row.id]));
+    this.clearDirty(
+      builts.flatMap((row) => [row.conversationId, row.row.id]),
+      upto,
+    );
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
     this.setMeta(REDACTION_KEY, redaction);
 
