@@ -11,9 +11,15 @@ import {
 import { sessionAttention } from "./attention";
 import { ConversationWorkspace, isReadOnly } from "./workspace";
 import { redact } from "./diagnostics";
-import type { SavedSession, SessionScope } from "./session-contracts";
+import type { PullRequestState, SavedSession, SessionScope } from "./session-contracts";
 import { SessionIndex } from "./coordination";
 import { sessionMetadataKey, type SessionMetadata } from "./model-defaults";
+import {
+  pullReadyDeadline,
+  pullReadySince,
+  pullSummaryKey,
+  type CachedPullSummary,
+} from "./pull-summary";
 import { AutomationRunDoc } from "./automations";
 import { sessionActivity } from "./session-activity";
 import { GitHubThreads } from "./github-inbox";
@@ -118,6 +124,26 @@ async function backfillPromptedAt(
 }
 
 const LIVE_STATUSES = ["running", "waiting", "sleeping"] as const;
+
+/** Sessions with live, non-background work: the running dot, and the only ones with activity. */
+export async function runningSessions(harness: Harness) {
+  return harness.commit(async (tx) => {
+    const live = new Set<ConversationId>();
+
+    for (const status of LIVE_STATUSES) {
+      let cursor: Cursor | undefined;
+
+      do {
+        const page = await tx.scanTasks({ status, background: false }, 100, cursor);
+
+        for (const task of page.items) live.add(task.conversationId);
+        cursor = page.next;
+      } while (cursor);
+    }
+
+    return live;
+  }, BACKGROUND_CONTEXT);
+}
 
 type TranscriptSummary = {
   tip: EntryId;
@@ -301,6 +327,285 @@ export type SessionListCounts = {
   pinned: number;
 };
 
+/** An empty roll-up, for a store or a caller with no rows yet. */
+export const NO_COUNTS: SessionListCounts = {
+  active: 0,
+  archived: 0,
+  reviews: 0,
+  all: 0,
+  pinned: 0,
+};
+
+/**
+ * The redaction inputs a row was built with (agent.ts titleSecrets: the credentials and MCP
+ * secrets `redact()` is applied against). A row built against different secrets may still hold a
+ * value that is a secret now, so every stored row is rebuilt when this changes.
+ */
+export async function redactionFingerprint(secrets: readonly string[]) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(JSON.stringify(secrets)),
+  );
+
+  return Array.from(new Uint8Array(digest)).join(",");
+}
+
+/**
+ * Everything one row needs from the listing it belongs to, read once per build pass: the public
+ * IDs, the live sessions and the automatic reviews are the same for every row.
+ */
+export type SessionRowContext = {
+  harness: Harness;
+  storage: DurableObjectStorage;
+  /** The owner's secrets, as every saved title, status and activity line is redacted against. */
+  secrets: readonly string[];
+  /** {@link redactionFingerprint} of `secrets`, part of every saved transcript summary's key. */
+  redaction: string;
+  /** Public sidebar IDs by canonical conversation ID. */
+  aliases: ReadonlyMap<ConversationId, string>;
+  /** Sessions with live work (agent.ts running), for the running dot and its activity line. */
+  running: ReadonlySet<ConversationId>;
+  /** Titles for automatic pull request reviews, by canonical conversation ID. */
+  reviews: ReadonlyMap<string, string>;
+  /** The chief of staff's session id: the sessions it spawns start workspaces of their own. */
+  chief?: string | undefined;
+  /** The chief's display name (owner settings), which replaces its title. */
+  chiefTitle?: string | undefined;
+  /** Whether the one-time `promptedAt` backfill still applies (PROMPTED_BACKFILL_KEY unset). */
+  backfill: boolean;
+  /** What may wake a session by itself, for its status's `waitingOn`. */
+  pending: (conversationId: ConversationId) => Promise<PendingWork>;
+  /** Records that building a row wrote a migration marker or a first sighting (listMutated). */
+  state: { mutated: boolean };
+};
+
+/** Values the live listing already read for a page, so building its rows costs no extra reads. */
+export type RowPreload = {
+  /** The conversation's newest entry ID (`tx.latestEntryId`). */
+  tip?: EntryId | undefined;
+  /** The conversation that owns this one (Pi's ownership edge), absent at the top level. */
+  parent?: ConversationId | undefined;
+  /** The saved transcript summary: `null` proves there is none. */
+  summary?: TranscriptSummary | null;
+  /** The pull request this session opened (`session-created-pr:<id>`). */
+  createdPull?: PullRequestRef | undefined;
+  /** The session's saved status line (`session-status:<id>`). */
+  status?: SessionStatus | undefined;
+  /** Pull summaries read for this page, by key; a missing key means no cached read. */
+  pulls?: ReadonlyMap<string, CachedPullSummary> | undefined;
+  /** Now, when the caller preloaded `pulls`: decides readiness freshness for the whole page. */
+  now?: number | undefined;
+};
+
+/** Every session's owner edge and recorded workspace, as `withWorkspaces` walks them. */
+export type SessionLineage = ReadonlyMap<string, { parentId?: string; workspaceId?: string }>;
+
+/**
+ * One row, exactly as the list serves it, plus what the stored-row table is indexed by. `row` is
+ * the row before {@link withWorkspaces}: `workspaceId` is the session's own recorded workspace,
+ * and `sidebarParentId` depends on which other rows a scope serves.
+ */
+export type BuiltSessionRow = {
+  conversationId: string;
+  row: SavedSession;
+  /** The automatic review of a pull request (GitHubThreads), which the reviews scope holds. */
+  review: boolean;
+  /** An unarchived pinned review: the startup projection. */
+  pinned: boolean;
+  /** The session's own recorded workspace (metadata.workspaceId), for the lineage roll-up. */
+  workspaceId?: string;
+  /** The row's pull request summary key, so a pull change rebuilds just the rows showing it. */
+  pullKey?: string;
+  /** When the row's cached readiness stops being trusted (pull-summary.ts). */
+  readyExpires?: number;
+  /** The cached pull read the row was built from, for the refresh queue's staleness order. */
+  pullChecked?: number;
+  pullState?: PullRequestState;
+};
+
+/**
+ * Build one session's list row. This is the only place a row is built: the live listing and the
+ * stored-row table both come through here, so a served row and its stored copy cannot differ.
+ * The row is redacted with `ctx.secrets` as it is built, exactly as before.
+ */
+export async function buildSessionRow(
+  ctx: SessionRowContext,
+  conversationId: ConversationId,
+  preload: RowPreload = {},
+): Promise<BuiltSessionRow | undefined> {
+  const { storage, harness, secrets, state } = ctx;
+  const conversation = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
+
+  if (!conversation) return undefined;
+
+  const metadata = await storage.get<SessionMetadata>(sessionMetadataKey(conversationId));
+  // The live listing already has both from its page scan; any other build reads them together.
+
+  const current =
+    preload.tip === undefined || !("parent" in preload)
+      ? await harness.commit(
+          async (tx) => ({
+            tip: await tx.latestEntryId(conversationId),
+            parent: (await tx.conversation(conversationId))?.owner?.conversationId,
+          }),
+          BACKGROUND_CONTEXT,
+        )
+      : undefined;
+
+  const tip = preload.tip ?? current?.tip;
+  const parent = "parent" in preload ? preload.parent : current?.parent;
+  const live = ctx.running.has(conversationId);
+  const now = preload.now ?? Date.now();
+
+  // `"key" in preload` separates "the page proved there is none" from "not preloaded".
+  const [createdPull, status] = await Promise.all([
+    "createdPull" in preload
+      ? Promise.resolve(preload.createdPull)
+      : storage.get<PullRequestRef>(`session-created-pr:${conversationId}`),
+    "status" in preload
+      ? Promise.resolve(preload.status)
+      : storage.get<SessionStatus>(sessionStatusKey(conversationId)),
+  ]);
+
+  const transcript = await summarizeTranscript(
+    conversation,
+    storage,
+    tip,
+    secrets,
+    ctx.redaction,
+    "summary" in preload ? preload.summary : undefined,
+  );
+
+  const [agent, workspace, automation, activity] = await Promise.all([
+    conversation.agent(BACKGROUND_CONTEXT),
+    harness.snapshot(ConversationWorkspace, conversationId, BACKGROUND_CONTEXT),
+    harness.snapshot(AutomationRunDoc, conversationId, BACKGROUND_CONTEXT),
+    // Only running sessions say what they are doing; it costs a few newest entries.
+    live ? sessionActivity(harness, conversationId, secrets).catch(() => undefined) : undefined,
+  ]);
+
+  // Read now, not when the run ended: waits and schedules end without an answered run too.
+  const waits = (status || createdPull) && waitingOn(await ctx.pending(conversationId));
+
+  // The pull request the row shows, its cached read (GitHub's state, title and diff size) and
+  // whether that read still says it is ready to merge (attention.ts's pr_ready).
+  const pull = createdPull ?? transcript?.pullRequest;
+
+  const key = pull && pullSummaryKey(pull);
+
+  const cached = key
+    ? preload.pulls
+      ? preload.pulls.get(key)
+      : await storage.get<CachedPullSummary>(key)
+    : undefined;
+
+  // Needs attention (attention.ts): never while running, nor for what the owner has seen.
+  const attention = live
+    ? undefined
+    : sessionAttention({
+        running: false,
+        failed: await runFailure(harness, storage, conversationId, secrets, state),
+        question: status?.ask ? { at: status.at, text: redact(status.ask, secrets) } : undefined,
+        // Only a PR it opened, once it no longer waits on CI or another session: a pr_checks wait
+        // settles only after the automatic review has posted.
+        pullReadySince:
+          createdPull && (waits === "owner" || waits === "schedule")
+            ? pullReadySince(cached, now)
+            : undefined,
+        // Opening the session, or the owner prompting it (promptedAt), sees it.
+        seenAt: Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0),
+      });
+
+  const review = ctx.reviews.has(String(conversationId));
+  const run = automation?.run;
+  const parentId = parent && (ctx.aliases.get(parent) ?? String(parent));
+  const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
+
+  // Workers are listed by creation until the owner prompts one, so only the sessions a
+  // workspace ordered by (roots, the chief's, and workers kept as tabs) keep their order.
+  const promptedAt =
+    metadata?.promptedAt ??
+    (ctx.backfill && (!parentId || parentId === ctx.chief || metadata?.kept) && updatedAt
+      ? await backfillPromptedAt(storage, conversationId, updatedAt, state)
+      : undefined);
+
+  const deadline = pullReadyDeadline(cached, now);
+
+  const row: SavedSession = {
+    id: ctx.aliases.get(conversationId) ?? String(conversationId),
+    ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
+    ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
+    model: agent.model?.modelId ?? "Existing session",
+    thinkingLevel: agent.thinkingLevel,
+    ...(metadata?.speed && { speed: metadata.speed }),
+    ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
+    ...(metadata?.workerModel && { workerModel: metadata.workerModel }),
+    ...(metadata?.workerThinkingLevel && {
+      workerThinkingLevel: metadata.workerThinkingLevel,
+    }),
+    ...(metadata?.workerSpeed && { workerSpeed: metadata.workerSpeed }),
+    ...(metadata?.workerAutoFallback !== undefined && {
+      workerAutoFallback: metadata.workerAutoFallback,
+    }),
+    title:
+      (metadata?.title && redact(metadata.title, secrets)) ||
+      ctx.reviews.get(String(conversationId)) ||
+      transcript?.title ||
+      "Untitled session",
+    repository: workspace?.config?.repository ?? "",
+    ref: workspace?.config?.ref,
+    updatedAt,
+    ...(promptedAt !== undefined && { promptedAt }),
+    archived: metadata?.archived ?? false,
+    ...(metadata?.pinnedAt && { pinnedAt: metadata.pinnedAt }),
+    ...(parentId && { parentId }),
+    ...(parent && metadata?.kept && { kept: true }),
+    ...(metadata?.orchestrator && { orchestrator: true }),
+    ...(metadata?.orchestrator && transcript?.title && { area: transcript.title }),
+    ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
+    // Automatic reviews (github-inbox.ts admitGitHub) are the read-only sessions that no
+    // automation run started; read-only automation runs stay in the sidebar, and so do
+    // the chief's read-only (ask) delegations, which start workspaces of their own.
+    ...(isReadOnly(workspace) &&
+      !run &&
+      !(parentId && parentId === ctx.chief) && { automation: "review" as const }),
+    running: live,
+    ...(activity && { activity }),
+    // Saved redacted; redact again so a secret added since stays hidden too.
+    ...(status &&
+      waits && {
+        status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
+      }),
+    pullRequest: pull && cached ? { ...pull, ...cached.summary } : pull,
+    ...(attention && { attention }),
+  };
+
+  return {
+    conversationId: String(conversationId),
+    // The chief is titled by its name, never by its prompts.
+    row:
+      row.id === ctx.chief && ctx.chiefTitle ? { ...row, chief: true, title: ctx.chiefTitle } : row,
+    review,
+    pinned: review && !(metadata?.archived ?? false) && metadata?.pinnedAt !== undefined,
+    ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
+    ...(key && { pullKey: key }),
+    ...(key && deadline !== undefined && { readyExpires: deadline }),
+    ...(key && cached && { pullChecked: cached.checked, pullState: cached.summary.state }),
+  };
+}
+
+/** Read one pull request's cached summary into `into`, once per build pass. */
+async function readPullCache(
+  storage: DurableObjectStorage,
+  into: Map<string, CachedPullSummary>,
+  key: string,
+) {
+  if (into.has(key)) return;
+  const cached = await storage.get<CachedPullSummary>(key);
+
+  if (cached) into.set(key, cached);
+}
+
 /** Discover history, not just sessions created after this feature was deployed. */
 export async function listSessions(
   harness: Harness,
@@ -310,14 +615,18 @@ export async function listSessions(
   pending: (conversationId: ConversationId) => Promise<PendingWork>,
   /** The chief of staff's session id: the sessions it spawns start workspaces of their own. */
   chief?: string,
-  /** When a pull request was first seen ready to merge on its current head (attention.ts). */
-  pullReadySince?: (pull: PullRequestRef) => Promise<number | undefined>,
   /** Which disjoint sidebar slice to build. `all` is the historical response. */
   scope: SessionScope = "all",
   /** Build one row for a deep link, without the doc reads of every other session. */
   only?: string,
+  /** The chief's display name, which replaces its title. */
+  chiefTitle?: string,
 ): Promise<{
   sessions: SavedSession[];
+  /** Every row this pass built, for the stored-row table: a full scope builds them all. */
+  built: BuiltSessionRow[];
+  /** The owner edge and recorded workspace of every scanned session, not just the served ones. */
+  lineage: SessionLineage;
   mutated: boolean;
   counts: SessionListCounts;
 }> {
@@ -340,28 +649,9 @@ export async function listSessions(
     start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
   } while (start);
 
-  const redaction = Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(secrets))),
-    ),
-  ).join(",");
+  const redaction = await redactionFingerprint(secrets);
 
-  const running = await harness.commit(async (tx) => {
-    const live = new Set<ConversationId>();
-
-    for (const status of LIVE_STATUSES) {
-      let cursor: Cursor | undefined;
-
-      do {
-        const page = await tx.scanTasks({ status, background: false }, 100, cursor);
-
-        for (const task of page.items) live.add(task.conversationId);
-        cursor = page.next;
-      } while (cursor);
-    }
-
-    return live;
-  }, BACKGROUND_CONTEXT);
+  const running = await runningSessions(harness);
 
   const backfill = !(await storage.get(PROMPTED_BACKFILL_KEY));
 
@@ -369,7 +659,22 @@ export async function listSessions(
     (await harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads,
   );
 
-  const sessions: SavedSession[] = [];
+  const context: SessionRowContext = {
+    harness,
+    storage,
+    secrets,
+    redaction,
+    aliases,
+    running,
+    reviews,
+    chief,
+    chiefTitle,
+    backfill,
+    pending,
+    state,
+  };
+
+  const built: BuiltSessionRow[] = [];
   let cursor: Cursor | undefined;
 
   do {
@@ -454,126 +759,37 @@ export async function listSessions(
       ),
     ]);
 
+    // The pull requests these rows show, read in batches too: the cache supplies GitHub's state
+    // and title, and its readiness decides a row's pr_ready attention.
+    const pulls = new Map<string, CachedPullSummary>();
+
+    for (const { record } of included) {
+      const pull =
+        createdPulls.get(`session-created-pr:${record.id}`) ??
+        summaries.get(transcriptSummaryKey(record.id))?.pullRequest;
+
+      if (pull) await readPullCache(storage, pulls, pullSummaryKey(pull));
+    }
+
+    const now = Date.now();
+
     // Keep cold backfill bounded without serializing every storage read across all sessions.
     for (let offset = 0; offset < included.length; offset += 8) {
       const batch = await Promise.all(
-        included.slice(offset, offset + 8).map(async ({ record, tip }) => {
-          const conversation = await harness.conversation(record.id, BACKGROUND_CONTEXT);
-
-          if (!conversation) return;
-
-          const live = running.has(record.id);
-          const metadata = metadataByKey.get(sessionMetadataKey(record.id));
-
-          const [agent, workspace, transcript, createdPull, automation, activity, status] =
-            await Promise.all([
-              conversation.agent(BACKGROUND_CONTEXT),
-              harness.snapshot(ConversationWorkspace, record.id, BACKGROUND_CONTEXT),
-              summarizeTranscript(
-                conversation,
-                storage,
-                tip,
-                secrets,
-                redaction,
-                summaries.get(transcriptSummaryKey(record.id)) ?? null,
-              ),
-              createdPulls.get(`session-created-pr:${record.id}`),
-              harness.snapshot(AutomationRunDoc, record.id, BACKGROUND_CONTEXT),
-              // Only running sessions say what they are doing; it costs a few newest entries.
-              live
-                ? sessionActivity(harness, record.id, secrets).catch(() => undefined)
-                : undefined,
-              statuses.get(sessionStatusKey(record.id)),
-            ]);
-
-          // Read now, not when the run ended: waits and schedules end without an answered run too.
-          const waits = (status || createdPull) && waitingOn(await pending(record.id));
-
-          // Needs attention (attention.ts): never while running, nor for what the owner has seen.
-          const attention = live
-            ? undefined
-            : sessionAttention({
-                running: false,
-                failed: await runFailure(harness, storage, record.id, secrets, state),
-                question: status?.ask
-                  ? { at: status.at, text: redact(status.ask, secrets) }
-                  : undefined,
-                // Only a PR it opened, once it no longer waits on CI or another session: a
-                // pr_checks wait settles only after the automatic review has posted.
-                pullReadySince:
-                  createdPull && (waits === "owner" || waits === "schedule")
-                    ? await pullReadySince?.(createdPull)
-                    : undefined,
-                // Opening the session, or the owner prompting it (promptedAt), sees it.
-                seenAt: Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0),
-              });
-
-          const run = automation?.run;
-
-          const parent = record.owner?.conversationId;
-          const parentId = parent && (aliases.get(parent) ?? String(parent));
-          const updatedAt = Math.max(transcript?.updatedAt ?? 0, metadata?.createdAt ?? 0);
-
-          // Workers are listed by creation until the owner prompts one, so only the sessions a
-          // workspace ordered by (roots, the chief's, and workers kept as tabs) keep their order.
-          const promptedAt =
-            metadata?.promptedAt ??
-            (backfill && (!parentId || parentId === chief || metadata?.kept) && updatedAt
-              ? await backfillPromptedAt(storage, record.id, updatedAt, state)
-              : undefined);
-
-          return {
-            id: aliases.get(record.id) ?? String(record.id),
-            ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
-            ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
-            model: agent.model?.modelId ?? "Existing session",
-            thinkingLevel: agent.thinkingLevel,
-            ...(metadata?.speed && { speed: metadata.speed }),
-            ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
-            ...(metadata?.workerModel && { workerModel: metadata.workerModel }),
-            ...(metadata?.workerThinkingLevel && {
-              workerThinkingLevel: metadata.workerThinkingLevel,
-            }),
-            ...(metadata?.workerSpeed && { workerSpeed: metadata.workerSpeed }),
-            ...(metadata?.workerAutoFallback !== undefined && {
-              workerAutoFallback: metadata.workerAutoFallback,
-            }),
-            title:
-              (metadata?.title && redact(metadata.title, secrets)) ||
-              reviews.get(String(record.id)) ||
-              transcript?.title ||
-              "Untitled session",
-            repository: workspace?.config?.repository ?? "",
-            ref: workspace?.config?.ref,
-            updatedAt,
-            ...(promptedAt !== undefined && { promptedAt }),
-            archived: metadata?.archived ?? false,
-            ...(metadata?.pinnedAt && { pinnedAt: metadata.pinnedAt }),
-            ...(parentId && { parentId }),
-            ...(parent && metadata?.kept && { kept: true }),
-            ...(metadata?.orchestrator && { orchestrator: true }),
-            ...(metadata?.orchestrator && transcript?.title && { area: transcript.title }),
-            ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
-            // Automatic reviews (github-inbox.ts admitGitHub) are the read-only sessions that no
-            // automation run started; read-only automation runs stay in the sidebar, and so do
-            // the chief's read-only (ask) delegations, which start workspaces of their own.
-            ...(isReadOnly(workspace) &&
-              !run &&
-              !(parentId && parentId === chief) && { automation: "review" as const }),
-            running: live,
-            ...(activity && { activity }),
-            // Saved redacted; redact again so a secret added since stays hidden too.
-            ...(status &&
-              waits && {
-                status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
-              }),
-            pullRequest: createdPull ?? transcript?.pullRequest,
-            ...(attention && { attention }),
-          } satisfies SavedSession;
-        }),
+        included.slice(offset, offset + 8).map(({ record, tip }) =>
+          buildSessionRow(context, record.id, {
+            tip,
+            parent: record.owner?.conversationId,
+            summary: summaries.get(transcriptSummaryKey(record.id)) ?? null,
+            createdPull: createdPulls.get(`session-created-pr:${record.id}`),
+            status: statuses.get(sessionStatusKey(record.id)),
+            pulls,
+            now,
+          }),
+        ),
       );
 
-      for (const session of batch) if (session) sessions.push(session);
+      for (const row of batch) if (row) built.push(row);
     }
 
     cursor = page.next;
@@ -587,9 +803,13 @@ export async function listSessions(
   }
 
   return {
-    sessions: withWorkspaces(sessions, chief, lineage).sort(
-      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
-    ),
+    sessions: withWorkspaces(
+      built.map(({ row }) => row),
+      chief,
+      lineage,
+    ).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+    built,
+    lineage,
     mutated: state.mutated,
     counts,
   };
@@ -603,8 +823,43 @@ export async function listSessions(
 export function withWorkspaces(
   sessions: readonly SavedSession[],
   chief?: string,
-  lineage: ReadonlyMap<string, { parentId?: string; workspaceId?: string }> = new Map(),
+  lineage: SessionLineage = new Map(),
 ): SavedSession[] {
+  const resolved = resolveWorkspaces(sessions, chief, lineage);
+
+  return sessions.map((session) => {
+    const workspace = resolved.get(session.id);
+
+    if (!workspace) return session;
+
+    return {
+      ...session,
+      workspaceId: workspace.workspaceId,
+      ...(workspace.sidebarParentId !== undefined &&
+        workspace.sidebarParentId !== session.parentId && {
+          sidebarParentId: workspace.sidebarParentId,
+        }),
+    };
+  });
+}
+
+/**
+ * The scope-dependent workspace fields of each row in `sessions`: the workspace it belongs to
+ * (its root's, or its own ID when it was recorded before workspaces existed) and, when the scope
+ * leaves some of its ancestors out, the nearest one that is in it (`sidebarParentId`). The walk
+ * uses `lineage`, which covers every session, not just the served ones.
+ */
+export function resolveWorkspaces(
+  sessions: readonly {
+    id: string;
+    parentId?: string | undefined;
+    workspaceId?: string | undefined;
+  }[],
+  chief?: string,
+  lineage: SessionLineage = new Map(),
+): Map<string, { workspaceId: string; sidebarParentId?: string }> {
+  type Node = { id: string; parentId?: string | undefined; workspaceId?: string | undefined };
+
   const byId = new Map(sessions.map((session) => [session.id, session]));
 
   const info = (id: string) => {
@@ -617,7 +872,7 @@ export function withWorkspaces(
     return session ? { parentId: session.parentId, workspaceId: session.workspaceId } : undefined;
   };
 
-  const rootOf = (session: SavedSession) => {
+  const rootOf = (session: Node) => {
     let id = session.id;
 
     let current = info(id) ?? {
@@ -639,7 +894,7 @@ export function withWorkspaces(
     return { id, workspaceId: current.workspaceId ?? id };
   };
 
-  const sidebarParentOf = (session: SavedSession) => {
+  const sidebarParentOf = (session: Node) => {
     let parent = info(session.id)?.parentId ?? session.parentId;
 
     const seen = new Set([session.id]);
@@ -651,15 +906,45 @@ export function withWorkspaces(
     }
   };
 
-  return sessions.map((session) => {
+  const resolved = new Map<string, { workspaceId: string; sidebarParentId?: string }>();
+
+  for (const session of sessions) {
     const root = rootOf(session);
     const sidebarParent = sidebarParentOf(session);
 
-    return {
-      ...session,
+    resolved.set(session.id, {
       workspaceId: root.workspaceId,
-      ...(sidebarParent &&
-        sidebarParent !== session.parentId && { sidebarParentId: sidebarParent }),
-    };
-  });
+      ...(sidebarParent !== undefined && { sidebarParentId: sidebarParent }),
+    });
+  }
+
+  return resolved;
+}
+
+/**
+ * Names of the fields that differ between two lists of the same rows, never their values: the
+ * drift check's output, so a log line can say what moved without saying what it said.
+ */
+export function driftFields(before: readonly SavedSession[], after: readonly SavedSession[]) {
+  const old = new Map(before.map((row) => [row.id, row]));
+  const fresh = new Map(after.map((row) => [row.id, row]));
+  const fields = new Set<string>();
+
+  for (const id of new Set([...old.keys(), ...fresh.keys()])) {
+    const left = old.get(id);
+    const right = fresh.get(id);
+
+    if (!left || !right) {
+      fields.add("rows");
+      continue;
+    }
+
+    // SAFETY: these are the keys of two SavedSession rows, so each indexes both.
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)]) as Set<keyof SavedSession>;
+
+    for (const key of keys)
+      if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) fields.add(key);
+  }
+
+  return fields.size ? [...fields].sort() : [];
 }
