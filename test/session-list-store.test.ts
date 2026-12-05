@@ -219,13 +219,13 @@ it("keeps a mark made while that row was being rebuilt", async () => {
 
 it("serves a live build instead of rebuilding the whole table in one request", async () => {
   const ids = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    const created: string[] = [];
+    const created: ConversationId[] = [];
 
     await agent["harness"].commit(async (tx) => {
       for (let index = 0; index < 60; index++) {
         const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
 
-        created.push(String(id));
+        created.push(id);
         await tx.appendEntry(id, {
           kind: "pi.input",
           model: [{ role: "user", content: `Bounded ${index}`, timestamp: 100 + index }],
@@ -239,7 +239,7 @@ it("serves a live build instead of rebuilding the whole table in one request", a
   // Half the sessions archived, written without a writer so their rows keep the old choice.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     for (const id of ids.slice(30))
-      await state.storage.put(sessionMetadataKey(Number(id) as ConversationId), { archived: true });
+      await state.storage.put(sessionMetadataKey(id), { archived: true });
   });
 
   await list();
