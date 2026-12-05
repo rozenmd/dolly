@@ -226,6 +226,69 @@ test("a pinned review appears in a fresh browser without loading every review", 
   expect(requested).not.toContain("reviews");
 });
 
+test("refreshes a review's pin state when another device unpins it", async ({ page }) => {
+  const work = {
+    id: "unpin-work",
+    title: "Unpin work",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 2,
+    archived: false,
+  };
+
+  let pinned = true;
+
+  let version = 10;
+
+  const review = () => ({
+    id: "unpin-review",
+    title: "Review example/project#13",
+    model: "gpt-6-sol",
+    repository: "",
+    updatedAt: 1,
+    archived: false,
+    automation: "review" as const,
+    ...(pinned && { pinnedAt: 1_000 }),
+  });
+
+  const counts = { active: 1, archived: 0, reviews: 1, all: 2 };
+
+  await page.route("**/api/sessions*", (route) => {
+    const scope = new URL(route.request().url()).searchParams.get("scope") ?? "all";
+    let rows = [work, review()];
+
+    if (scope === "active") rows = [work];
+
+    if (scope === "pinned") rows = pinned ? [review()] : [];
+
+    if (scope === "archived") rows = [];
+
+    return route.fulfill({
+      json: rows,
+      headers: {
+        ETag: `"${version}:${scope}"`,
+        "X-Dolly-Counts": JSON.stringify(counts),
+        "X-Dolly-Pinned": pinned ? "1" : "0",
+      },
+    });
+  });
+
+  await page.goto("/workspace/unpin-review/session/unpin-review");
+  const pinnedList = page.getByRole("navigation", { name: "Pinned workspaces", exact: true });
+
+  await expect(pinnedList).toContainText("Review example/project#13");
+  await page
+    .getByRole("navigation", { name: "Workspaces", exact: true })
+    .locator(".workspace-row")
+    .filter({ hasText: "Unpin work" })
+    .click();
+  pinned = false;
+  version = 11;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+
+  await expect(pinnedList).toHaveCount(0);
+});
+
 test("a pinned review stays in the sidebar after another session is opened", async ({ page }) => {
   await page.goto("/workspace/review-1/session/review-1");
 

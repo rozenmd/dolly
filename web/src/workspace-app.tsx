@@ -116,6 +116,7 @@ export function WorkspaceApp() {
   // active scope's in-flight refresh or its cached cache key.
   const scopeVersions = useRef(new Map<ListScope, number>());
   const scopeRequests = useRef(new Set<ListScope>());
+  const staleScopes = useRef(new Set<ListScope>());
   const archivedIds = useRef<Set<string>>(new Set());
   const reviewIds = useRef<Set<string>>(new Set());
   const pinnedIds = useRef<Set<string>>(new Set());
@@ -625,10 +626,21 @@ export function WorkspaceApp() {
       (scope !== "reviews" && reviewIds.current.has(id)) ||
       (scope !== "pinned" && pinnedIds.current.has(id));
 
+    const unpinnedReviews = new Set(
+      scope === "pinned"
+        ? [...previous].filter((id) => !ids.has(id) && reviewIds.current.has(id))
+        : [],
+    );
+
     updateSessions((current) => [
-      ...current.filter(
-        (row) => !ids.has(row.id) && (!previous.has(row.id) || ownedElsewhere(row.id)),
-      ),
+      ...current
+        .filter((row) => !ids.has(row.id) && (!previous.has(row.id) || ownedElsewhere(row.id)))
+        .map((row) => {
+          if (!unpinnedReviews.has(row.id)) return row;
+          const { pinnedAt: _pinnedAt, ...rest } = row;
+
+          return rest;
+        }),
       ...rows,
     ]);
 
@@ -646,7 +658,18 @@ export function WorkspaceApp() {
       }
 
       reviewIds.current = ids;
-    } else pinnedIds.current = ids;
+    } else {
+      pinnedIds.current = ids;
+
+      // A review that left Pinned but is still owned by Reviews needs its latest pin/archive
+      // state from the server; keeping the old shared row would leave it stuck in Pinned.
+      if (unpinnedReviews.size > 0) {
+        if (scopeRequests.current.has("reviews")) {
+          staleScopes.current.add("reviews");
+          scopeVersions.current.delete("reviews");
+        } else void loadScope("reviews", true);
+      }
+    }
   }
 
   /** Invalidate loaded scopes after a structural change, refreshing what must stay in sight. */
@@ -700,6 +723,8 @@ export function WorkspaceApp() {
         });
     } finally {
       scopeRequests.current.delete(scope);
+
+      if (staleScopes.current.delete(scope)) void loadScope(scope, true);
     }
   }
 
