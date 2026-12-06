@@ -19,6 +19,7 @@ import { attempt, OperationError } from "./operations";
 import {
   pruneSlackChief,
   SLACK_ENTRY_KIND,
+  SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
   type SlackEntryData,
 } from "./slack-chief";
@@ -521,14 +522,16 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
             targets.set(slackThreadKey(thread.channel, thread.threadTs), { ...thread, answer });
 
           // A carried thread with a message in this run too is claimed once: whichever of its
-          // delivery and this reply claims second only takes :eyes: off.
+          // delivery and this reply claims second only takes :eyes: off. One carried past the
+          // quiet window gets nothing: this answer may be to a private web message.
           for (const [key, carried] of Object.entries(state.carried))
-            targets.set(key, {
-              channel: carried.channel,
-              threadTs: carried.threadTs,
-              answer,
-              messages: carried.messages,
-            });
+            if (now - carried.at < SLACK_THREAD_QUIET_MS)
+              targets.set(key, {
+                channel: carried.channel,
+                threadTs: carried.threadTs,
+                answer,
+                messages: carried.messages,
+              });
 
           state.carried = {};
 

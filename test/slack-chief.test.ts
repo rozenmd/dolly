@@ -15,7 +15,12 @@ import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { CONNECTIONS_TOOL_TURN_REFUSAL } from "../src/connections-tool";
 import { ingress } from "../src/ingress";
 import { MCP_REFUSAL } from "../src/mcp";
-import { slackSenderAllowed, type SlackSenderCheck } from "../src/slack-chief";
+import {
+  SLACK_THREAD_QUIET_MS,
+  SlackChiefThreads,
+  slackSenderAllowed,
+  type SlackSenderCheck,
+} from "../src/slack-chief";
 import { markdownToSlack, splitSlackMessage } from "../src/slack-events";
 import { SlackThreads } from "../src/slack-inbox";
 import { SlackIngress } from "../src/slack-ingress";
@@ -389,6 +394,16 @@ it("formats tables and nested lists for Slack and splits long replies at safe bo
   }
 
   expect(chunks.join("\n").match(/line \d/g)).toHaveLength(6);
+
+  // Content written straight after the backticks is no language tag: the long first line goes
+  // into the body and every chunk still fits, so splitting always finishes.
+  const opener = `\`\`\`${"{".repeat(200)}\nend\n\`\`\``;
+  const split = splitSlackMessage(opener, 80);
+
+  for (const chunk of split) expect(chunk.length).toBeLessThanOrEqual(80);
+
+  expect(split.join("").replaceAll(/[^{]/g, "")).toHaveLength(200);
+  expect(split.at(-1)).toContain("end");
 });
 
 it("delivers a DM into the chief, not a new session, and answers in its thread", async () => {
@@ -668,4 +683,59 @@ it("posts a long reply in order and resumes after a failed chunk without repeati
     paragraph("c"),
   ]);
   await expect.poll(() => posted.at(-1)?.method, { timeout: 5_000 }).toBe("reactions.remove");
+}, 30_000);
+
+/** The chief's Slack state, read from the live harness. */
+async function chiefThreads() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async () =>
+    harnesses.at(-1)!.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
+  );
+}
+
+it("records an origin only for a delivered message, and a follow-up keeps a child a child", async () => {
+  const { replies, chief } = fake();
+  const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const otherId = (await other.json<{ id: string }>()).id;
+
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  // Follow up with the child it just spawned, by the id the spawn result named.
+  chief.push((body) => {
+    const child = /Spawned task \\`([^`\\]+)\\`/.exec(body)?.[1] ?? "missing";
+
+    return claude({ tool: "send_to_session", input: { id: child, message: "Also check CI" } });
+  });
+  // Refused: nothing to send. It must not subscribe the thread to that session's reports.
+  chief.push(tool("send_to_session", { id: otherId, message: "   " }), text("On it."));
+
+  await dm("900.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  const origins = Object.values((await chiefThreads())?.origins ?? {});
+  expect(origins).toEqual([{ threads: ["D0DM:900.1"], at: expect.any(Number), child: true }]);
+}, 40_000);
+
+it("never posts a web-only answer to a thread carried past the quiet window", async () => {
+  const { replies, chiefBodies, posted } = fake();
+
+  await dm("950.1", "hello");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+
+  // A channel thread carried from an empty run more than seven days ago, never answered since.
+  await runInDurableObject(env.AGENT.getByName("owner"), async () =>
+    harnesses.at(-1)!.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      state.carried["C0OLD:1.1"] = {
+        channel: "C0OLD",
+        threadTs: "1.1",
+        messages: ["1.1"],
+        at: Date.now() - SLACK_THREAD_QUIET_MS - 60_000,
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await webPrompt("a private question");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
+  await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
+  expect(posted.some((call) => call.body.channel === "C0OLD")).toBe(false);
+  expect(replies()).toHaveLength(1);
 }, 30_000);

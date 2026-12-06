@@ -3569,12 +3569,13 @@ export class Agent extends DurableObject<Env> {
 
     await this.harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
-      const previous = state.origins[source.key]?.threads ?? [];
+      const previous = state.origins[source.key];
 
       state.origins[source.key] = {
-        threads: [...new Set([...previous, ...threads])],
+        threads: [...new Set([...(previous?.threads ?? []), ...threads])],
         at: Date.now(),
-        ...(source.child && { child: true }),
+        // A follow-up to a spawned task keeps it a child: its origin still ends at retirement.
+        ...((source.child || previous?.child) && { child: true }),
       };
     }, BACKGROUND_CONTEXT);
   }
@@ -3608,7 +3609,9 @@ export class Agent extends DurableObject<Env> {
           Schema.decodeUnknownOption(SendArguments)(call.arguments),
         )?.id;
 
-        if (!target || json?.ok === false) return undefined;
+        // Only a delivery receipt: a refused send (an empty message, an unknown or unreachable
+        // session) returns its reason as plain text, and must not subscribe the thread.
+        if (!target || !/^Delivery `[^`]+` status=/.test(output)) return undefined;
 
         const conversation = await Effect.runPromise(this.conversation(target)).catch(() =>
           Option.none(),

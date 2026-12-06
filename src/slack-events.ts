@@ -325,8 +325,11 @@ export const SLACK_CHUNK = 3_900;
 function cut(line: string, size: number) {
   const out: string[] = [];
 
-  for (let offset = 0; offset < line.length; offset += size)
-    out.push(line.slice(offset, offset + size));
+  // A positive step, whatever the caller's budget: the loop must always reach the end.
+  const step = Math.max(1, size);
+
+  for (let offset = 0; offset < line.length; offset += step)
+    out.push(line.slice(offset, offset + step));
 
   return out;
 }
@@ -367,8 +370,11 @@ export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
       }
 
       const newline = part.indexOf("\n");
-      const opener = newline < 0 ? "```" : part.slice(0, newline + 1);
-      const body = part.slice(opener.length, -3).replace(/\n$/, "");
+      const first = newline < 0 ? "```" : part.slice(0, newline + 1);
+      // A language tag is short. A long first line is content written after the backticks: keep
+      // it in the body and reopen with a bare fence, so every message has room for content.
+      const opener = first.length <= 32 ? first : "```\n";
+      const body = part.slice(first.length <= 32 ? first.length : 3, -3).replace(/\n$/, "");
       const room = limit - opener.length - 4;
 
       for (const run of packLines(body.split("\n"), room))
