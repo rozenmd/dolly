@@ -33,6 +33,7 @@ import { EFFORTS, ModelPicker, SPEEDS, effortName, modelName, speedName } from "
 import { Picker } from "./picker";
 import { Input, Modal } from "./ui";
 import { UsageLimits } from "./usage";
+import { SLACK_SENDER_RULE, slackSenderHelp } from "../../../src/slack-message";
 
 type Connected = Extract<AuthState["github"], { connected: true }>;
 
@@ -662,7 +663,6 @@ export function SlackSettings() {
   const [enabled, setEnabled] = useState(true);
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
-  const [defaultRepository, setDefaultRepository] = useState("");
   const [saved, setSaved] = useState(false);
   const [copied, setCopied] = useState(false);
   const { pending, run, alert } = useAction();
@@ -670,7 +670,6 @@ export function SlackSettings() {
   function load(next: SlackStatus) {
     setStatus(next);
     setEnabled(next.configured ? next.enabled : true);
-    setDefaultRepository(next.defaultRepository ?? "");
   }
 
   useEffect(() => {
@@ -702,10 +701,7 @@ export function SlackSettings() {
     event.preventDefault();
     setSaved(false);
     void run(async () => {
-      const body: ApiBody = {
-        enabled,
-        defaultRepository: defaultRepository.trim(),
-      };
+      const body: ApiBody = { enabled };
 
       // Empty secret fields keep the saved values.
       if (botToken.trim()) body.botToken = botToken.trim();
@@ -725,7 +721,7 @@ export function SlackSettings() {
   return (
     <Section
       title="Slack"
-      description="DM dolly or @-mention it in a channel to start or continue a session in that thread."
+      description="DM dolly or @-mention it in a channel to ask your chief of staff. It answers in that thread."
     >
       {loadError && (
         <p role="alert" className="error-text">
@@ -840,17 +836,6 @@ export function SlackSettings() {
           <strong>Basic Information</strong> → <strong>App Credentials</strong> →{" "}
           <strong>Signing Secret</strong> (choose Show).
         </p>
-        <label htmlFor="slack-default-repository">Default repository</label>
-        <Input
-          id="slack-default-repository"
-          name="defaultRepository"
-          placeholder="owner/repo"
-          value={defaultRepository}
-          onChange={(event) => setDefaultRepository(event.target.value)}
-        />
-        <p className="field-help">
-          An enrolled repository for DMs, and for mentions dolly cannot match to a repository.
-        </p>
         <label className="checkbox-row">
           <input
             type="checkbox"
@@ -942,7 +927,7 @@ type TeammateDraft = {
 };
 
 /**
- * Who may start sessions from Slack. Slack only proves a sender's member ID, so each person is a
+ * Who may message the chief of staff from Slack. Slack only proves a sender's member ID, so each person is a
  * GitHub login with the Slack member ID that stands for them.
  */
 function SlackTeammates({
@@ -1060,9 +1045,10 @@ function SlackTeammates({
         <p className="field-help">No teammates yet.</p>
       )}
       <p className="field-help">
-        {members.length
-          ? "Only teammates with a Slack member ID can start sessions from Slack, and sessions name who asked. Anyone in your workspace can reply in a thread that already has a session."
-          : "Anyone in your workspace can start sessions. Add a Slack member ID to a teammate to limit it to them."}{" "}
+        {slackSenderHelp(
+          SLACK_SENDER_RULE,
+          members.some((member) => member.slackId),
+        )}{" "}
         People who can run /dolly commands appear here automatically.
       </p>
       {alert}

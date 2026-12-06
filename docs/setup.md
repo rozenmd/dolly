@@ -188,13 +188,14 @@ If you had **Review new pull requests** turned on in Settings > GitHub before re
 4. In the Slack app, open **Install App**. Choose **Install to Workspace**.
 5. Copy the **Bot User OAuth Token**. Paste it into **Bot token** in Dolly.
 6. In the Slack app, open **Basic Information > App Credentials**. Copy the **Signing Secret**. Paste it into **Signing secret** in Dolly.
-7. Optional: enter a **Default repository**, as `owner/repo`.
-8. Choose **Save**.
-9. In the Slack app, open **Event Subscriptions**. Choose **Retry** next to the events URL.
-10. Invite the bot to the channels that it must read.
-11. Under **Teammates**, choose **Add Slack ID** next to each person who may start sessions, or **Add teammate** for someone else. In Slack, open their profile, choose **⋮**, then **Copy member ID**. While nobody has a Slack member ID, everyone in the workspace can start sessions.
+7. Choose **Save**.
+8. In the Slack app, open **Event Subscriptions**. Choose **Retry** next to the events URL.
+9. Invite the bot to the channels that it must read.
+10. Under **Teammates**, choose **Add Slack ID** next to each person who may message Dolly from Slack, or **Add teammate** for someone else. In Slack, open their profile, choose **⋮**, then **Copy member ID**. Until someone has a Slack member ID, Dolly ignores Slack messages. It also ignores messages from anyone else, and in channels shared with other organizations.
 
-**Check:** Dolly shows **Connected to** your workspace. Send the bot a DM. Dolly replies in the thread.
+Every DM to the bot and every mention of it goes to your chief of staff, the one session at the top of the sidebar. It shows there as **From Slack** with the sender's name and where they wrote. The chief answers in the Slack thread. When it hands work to another session, schedules a check-back or waits on CI, its later answer goes to the same thread too, for up to 7 days after the thread's last message. On turns that a Slack message starts, the chief can't manage automations or connections. Those tools act only on messages that you type in the web app.
+
+**Check:** Dolly shows **Connected to** your workspace. Send the bot a DM. The chief of staff answers in the thread.
 
 ## 7. Optional: use Claude instead of ChatGPT
 

@@ -208,9 +208,94 @@ export function slackPromptText(text: string, botUserId: string | null) {
     .trim();
 }
 
-/** Slack mrkdwn from model Markdown: bold, links, headings and strike-through. Code is left alone. */
+/** A Markdown table row's cells, or undefined for a line that isn't one. */
+function tableCells(line: string) {
+  const trimmed = line.trim();
+
+  if (!trimmed.startsWith("|") || trimmed.length < 2) return undefined;
+
+  return trimmed
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((cell) =>
+      cell
+        .trim()
+        .replace(/\*\*(.+?)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1"),
+    );
+}
+
+const isSeparator = (cells: readonly string[]) =>
+  cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
+
+/** Slack has no tables: each Markdown table becomes a code block with aligned columns. */
+function tablesToCode(markdown: string) {
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  let fenced = false;
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? "";
+
+    if (line.trimStart().startsWith("```")) fenced = !fenced;
+
+    const header = fenced ? undefined : tableCells(line);
+    const separator = header && tableCells(lines[index + 1] ?? "");
+
+    if (!header || !separator || !isSeparator(separator)) {
+      out.push(line);
+      continue;
+    }
+
+    const rows = [header];
+    let next = index + 2;
+
+    for (; next < lines.length; next++) {
+      const cells = tableCells(lines[next] ?? "");
+
+      if (!cells) break;
+      rows.push(cells);
+    }
+
+    index = next - 1;
+    const columns = Math.max(...rows.map((row) => row.length));
+
+    const widths = Array.from({ length: columns }, (_, column) =>
+      Math.max(...rows.map((row) => [...(row[column] ?? "")].length)),
+    );
+
+    const render = (row: readonly string[]) =>
+      widths
+        .map((width, column) => {
+          const cell = row[column] ?? "";
+
+          return cell + " ".repeat(width - [...cell].length);
+        })
+        .join("  ")
+        .trimEnd();
+
+    out.push(
+      "```",
+      render(header),
+      widths.map((width) => "-".repeat(width)).join("  "),
+      ...rows.slice(1).map(render),
+      "```",
+    );
+  }
+
+  return out.join("\n");
+}
+
+/** Slack drops leading spaces, so every two of a list item's indent become an em space. */
+const indent = (spaces: string) =>
+  "\u2003".repeat(Math.ceil(spaces.replace(/\t/g, "  ").length / 2));
+
+/**
+ * Slack mrkdwn from model Markdown: bold, links, headings, strike-through, nested lists (their
+ * indent kept), and tables as aligned code blocks. Code is left alone.
+ */
 export function markdownToSlack(markdown: string) {
-  return markdown
+  return tablesToCode(markdown)
     .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
     .map((part, index) =>
       index % 2
@@ -224,7 +309,100 @@ export function markdownToSlack(markdown: string) {
             .replace(/__(.+?)__/g, "*$1*")
             .replace(/~~(.+?)~~/g, "~$1~")
             .replace(/!?\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "<$2|$1>")
-            .replace(/^(\s*)[-*]\s+/gm, "$1• "),
+            .replace(/^([ \t]*)[-*+]\s+/gm, (_, spaces: string) => `${indent(spaces)}• `)
+            .replace(
+              /^([ \t]+)(\d+[.)]\s+)/gm,
+              (_, spaces: string, marker: string) => `${indent(spaces)}${marker}`,
+            ),
     )
     .join("");
 }
+
+/** Under Slack's recommended message length, so long replies are not collapsed or cut. */
+export const SLACK_CHUNK = 3_900;
+
+/** Cut a line too long for one message into pieces of `size`. */
+function cut(line: string, size: number) {
+  const out: string[] = [];
+
+  // A positive step, whatever the caller's budget: the loop must always reach the end.
+  const step = Math.max(1, size);
+
+  for (let offset = 0; offset < line.length; offset += step)
+    out.push(line.slice(offset, offset + step));
+
+  return out;
+}
+
+/** Lines into runs of at most `room` units, a newline apart. */
+function packLines(lines: readonly string[], room: number) {
+  const out: string[] = [];
+  let current: string | undefined;
+
+  for (const line of lines)
+    for (const piece of line.length > room ? cut(line, room) : [line]) {
+      if (current !== undefined && current.length + 1 + piece.length > room) {
+        out.push(current);
+        current = undefined;
+      }
+
+      current = current === undefined ? piece : `${current}\n${piece}`;
+    }
+
+  if (current !== undefined) out.push(current);
+
+  return out;
+}
+
+/**
+ * Split Slack text into messages of at most `limit` UTF-16 units, at paragraph boundaries where it
+ * can, then lines, then hard. A code block split across messages is closed at the end of one and
+ * reopened at the start of the next, so each message renders on its own. Nothing is dropped.
+ */
+export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
+  const pieces: string[] = [];
+
+  for (const [index, part] of text.split(/(```[\s\S]*?```)/g).entries()) {
+    if (index % 2) {
+      if (part.length <= limit) {
+        pieces.push(part);
+        continue;
+      }
+
+      const newline = part.indexOf("\n");
+      const first = newline < 0 ? "```" : part.slice(0, newline + 1);
+      // A language tag is short. A long first line is content written after the backticks: keep
+      // it in the body and reopen with a bare fence, so every message has room for content.
+      const opener = first.length <= 32 ? first : "```\n";
+      const body = part.slice(first.length <= 32 ? first.length : 3, -3).replace(/\n$/, "");
+      const room = limit - opener.length - 4;
+
+      for (const run of packLines(body.split("\n"), room))
+        pieces.push(`${opener}${opener.endsWith("\n") ? "" : "\n"}${run}\n\`\`\``);
+
+      continue;
+    }
+
+    for (const paragraph of part.split(/\n{2,}/)) {
+      const trimmed = paragraph.replace(/^\n+|\n+$/g, "");
+
+      if (trimmed.trim()) pieces.push(...packLines(trimmed.split("\n"), limit));
+    }
+  }
+
+  // Pack the pieces back together, a blank line apart, as long as each message fits.
+  const messages: string[] = [];
+
+  for (const piece of pieces) {
+    const last = messages.at(-1);
+
+    if (last !== undefined && last.length + 2 + piece.length <= limit)
+      messages[messages.length - 1] = `${last}\n\n${piece}`;
+    else messages.push(piece);
+  }
+
+  return messages;
+}
+
+/** A Markdown answer as the Slack messages that post it, in order; none for an empty answer. */
+export const slackChunks = (markdown: string) => splitSlackMessage(markdownToSlack(markdown));

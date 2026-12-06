@@ -889,6 +889,16 @@ select.input {
   color: var(--muted);
   font-size: 12px;
 }
+/* "From Slack · name · #channel": a long name or channel is cut short, never widening the row. */
+.prompt-meta {
+  max-width: 100%;
+}
+.prompt-origin {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .prompt-bubble {
   /* Right-aligned flex items size to their content, so a long unwrapped code line would push
      the bubble out past the left edge. Cap it at the column; code blocks scroll instead. */

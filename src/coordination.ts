@@ -97,7 +97,7 @@ type Child = {
   notifiedAt?: number;
 };
 
-const Children = defineDoc<{ children: Record<string, Child> }>({
+export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
   scope: "conversation",

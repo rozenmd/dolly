@@ -2,11 +2,12 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
-  configure,
   defineDoc,
   defineTask,
   type ConversationId,
+  type EntryId,
   type Harness,
+  type NextTaskState,
   type SettledSubmissionRecord,
   type TaskId,
   type Tx,
@@ -15,9 +16,15 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import { exceptionDetails } from "./diagnostics";
 import { attempt, OperationError } from "./operations";
-import type { SlackDelivery } from "./slack-events";
-import type { IntakeAgent } from "./model-defaults";
-import { ConversationWorkspace, workspaceConfig, type WorkspaceInput } from "./workspace";
+import {
+  pruneSlackChief,
+  SLACK_ENTRY_KIND,
+  SLACK_THREAD_QUIET_MS,
+  SlackChiefThreads,
+  type SlackEntryData,
+} from "./slack-chief";
+import { slackChiefText } from "./slack-message";
+import { slackChunks, type SlackDelivery } from "./slack-events";
 
 /** Slack thread (`channel:threadTs`) → its Dolly conversation and the messages delivered to it. */
 export const SlackThreads = defineDoc<{
@@ -32,30 +39,36 @@ export const SlackThreads = defineDoc<{
 
 export type SlackPrepared = {
   content: string | ({ type: "text"; text: string } | ImageContent)[];
-  workspace: typeof WorkspaceInput.Type | null;
+  /** The input's entry data: where and from whom, for the transcript's label. */
+  entry: SlackEntryData;
 };
+
+/** The phases every reply passes through once its answer is known: claimed, then posted. */
+type Posting =
+  | { phase: "claim"; text: string; answer: string }
+  | { phase: "reply"; chunks: string[]; sent: number; attempts: number };
 
 type Checkpoint =
   | { phase: "acknowledge" }
   | { phase: "prepare" }
-  | { phase: "announce"; content: SlackPrepared["content"] }
-  | { phase: "deliver"; content: SlackPrepared["content"] }
-  | { phase: "reply"; text: string; attempts: number };
+  | { phase: "deliver"; content: SlackPrepared["content"]; entry: SlackEntryData }
+  | Posting
+  | { phase: "done" };
 
 export interface SlackHost {
-  /** Route, download attachments and build the prompt. Runs once per message; its result is checkpointed. */
-  prepare(input: SlackDelivery, isNew: boolean): Effect.Effect<SlackPrepared, OperationError>;
-  /** Post `text` in the thread. */
+  /** Name the sender, download images and build the chief's input. Runs once per message. */
+  prepare(input: SlackDelivery): Effect.Effect<SlackPrepared, OperationError>;
+  /** Post one already-formatted message in the thread. */
+  post(thread: SlackThread, text: string): Effect.Effect<void, OperationError>;
+  /** Post a Markdown answer in the thread, every chunk (review notices of older Slack sessions). */
   reply(thread: SlackThread, text: string): Effect.Effect<void, OperationError>;
   /** Whether Slack is configured and enabled now; Settings can turn it off with the token kept. */
   enabled(): Effect.Effect<boolean, OperationError>;
   /** Add or remove the :eyes: reaction that shows a message has been picked up. */
-  working(input: SlackDelivery, on: boolean): Effect.Effect<void, OperationError>;
-  /** Tell the thread which Dolly session now owns it. */
-  announce(input: SlackDelivery, conversationId: string): Effect.Effect<void, OperationError>;
+  working(message: SlackMessage, on: boolean): Effect.Effect<void, OperationError>;
 }
 
-/** Reactions and the session link are courtesy signals: a failure is logged, never retried into a duplicate. */
+/** Reactions are courtesy signals: a failure is logged, never retried into a duplicate. */
 const bestEffort = (event: string, effect: Effect.Effect<void, OperationError>) =>
   effect.pipe(
     Effect.catchTag("OperationError", (error) =>
@@ -63,16 +76,23 @@ const bestEffort = (event: string, effect: Effect.Effect<void, OperationError>) 
     ),
   );
 
-type TaskInput = SlackDelivery & { isNew: boolean };
-
 /** A Slack thread a session answers in. */
 export type SlackThread = { channel: string; threadTs: string };
+
+/** One Slack message, for its :eyes: reaction. */
+export type SlackMessage = { channel: string; ts: string };
 
 /** What a settled turn posts back to Slack: only the text after the last tool call. */
 async function answerText(tx: Tx, settled: SettledSubmissionRecord) {
   if (settled.status === "unanswered" || settled.type !== "input")
     return "Run failed: the request ended without an answer.";
-  const entry = await tx.entry(AssistantEntry, settled.answer);
+
+  return entryAnswer(tx, settled.answer);
+}
+
+/** An answer entry's text: its last assistant message's text, or why that run failed. */
+async function entryAnswer(tx: Tx, answer: EntryId) {
+  const entry = await tx.entry(AssistantEntry, answer);
   const messages = (entry?.model ?? []).filter((message) => message.role === "assistant");
   const last = messages.at(-1);
 
@@ -86,9 +106,88 @@ async function answerText(tx: Tx, settled: SettledSubmissionRecord) {
   return failure ? `Run failed: ${failure}` : text;
 }
 
-export function slackDelivery(host: Omit<SlackHost, "enabled">) {
-  return defineTask<TaskInput, Checkpoint, null>({
-    name: "app.slack-delivery",
+const MAX_REPLY_ATTEMPTS = 4;
+
+/**
+ * Claim an answer for a thread, once: the direct reply to a Slack message and a relayed later
+ * answer can name the same answer and thread, and two messages from one thread can share a run.
+ * Returns the chunks to post, or undefined when the thread already has (or needs no) answer.
+ */
+async function claim(tx: Tx, thread: SlackThread, answer: string, text: string, now: number) {
+  const state = await tx.doc(SlackChiefThreads);
+  const key = slackThreadKey(thread.channel, thread.threadTs);
+  const claimKey = `${answer}:${key}`;
+
+  if (state.replied[claimKey] !== undefined) return undefined;
+
+  state.replied[claimKey] = now;
+  state.threads[key] = { ...thread, at: now };
+
+  return text.trim() ? slackChunks(text) : undefined;
+}
+
+type ReplyCheckpoint = Extract<Posting, { phase: "reply" }>;
+
+/**
+ * Post the next claimed chunk. Each accepted chunk is checkpointed before the next, so a retry
+ * resumes after the last one Slack accepted instead of posting it again.
+ */
+const postStep = (host: Pick<SlackHost, "post">, thread: SlackThread, at: ReplyCheckpoint) =>
+  Effect.gen(function* () {
+    const chunk = at.chunks[at.sent];
+
+    const result =
+      chunk === undefined
+        ? Result.succeed(undefined)
+        : yield* host.post(thread, chunk).pipe(Effect.result);
+
+    if (Result.isSuccess(result))
+      return at.sent + 1 < at.chunks.length
+        ? { kind: "next" as const, checkpoint: { ...at, sent: at.sent + 1, attempts: 0 } }
+        : { kind: "done" as const };
+
+    yield* Effect.logError({
+      event: "slack_reply_failed",
+      error: exceptionDetails(result.failure),
+      details: result.failure.details,
+    });
+
+    if (at.attempts >= MAX_REPLY_ATTEMPTS)
+      return { kind: "failed" as const, message: result.failure.message };
+
+    return {
+      kind: "retry" as const,
+      at: Date.now() + 2 ** at.attempts * 5000,
+      checkpoint: { ...at, attempts: at.attempts + 1 },
+    };
+  });
+
+type Step = Effect.Success<ReturnType<typeof postStep>>;
+
+/** The task state a posting step leads to (a retry sleeps instead). */
+function afterStep(step: Exclude<Step, { kind: "retry" }>): NextTaskState<ReplyCheckpoint, null> {
+  switch (step.kind) {
+    case "next":
+      return { status: "running", checkpoint: step.checkpoint };
+
+    case "done":
+      return { status: "terminal", outcome: { status: "completed", result: null } };
+
+    case "failed":
+      return {
+        status: "terminal",
+        outcome: { status: "failed", error: { message: step.message } },
+      };
+  }
+}
+
+/**
+ * One Slack message to the chief: :eyes: on receipt, its input submitted to the chief as a web
+ * prompt is (folded into a running turn), and the answer to that input posted in its thread.
+ */
+export function slackDelivery(host: Omit<SlackHost, "enabled" | "reply">) {
+  return defineTask<SlackDelivery, Checkpoint, null>({
+    name: "app.slack-chief-delivery",
     version: 1,
     initial: () => ({ phase: "acknowledge" }),
     phases: {
@@ -108,56 +207,24 @@ export function slackDelivery(host: Omit<SlackHost, "enabled">) {
       prepare: (task, runtime, context) =>
         Effect.runPromise(
           Effect.gen(function* () {
-            const prepared = yield* host.prepare(task.input, task.input.isNew).pipe(
+            const prepared = yield* host.prepare(task.input).pipe(
               Effect.catchTag("OperationError", (error) =>
                 Effect.logError({
                   event: "slack_prepare_failed",
                   error: exceptionDetails(error),
-                }).pipe(
-                  Effect.as({
-                    content: task.input.text,
-                    workspace: null,
-                  } satisfies SlackPrepared),
-                ),
+                }).pipe(Effect.as(fallbackPrepared(task.input))),
               ),
             );
 
             yield* attempt("slack.prepared", () =>
-              runtime.commit(async (tx) => {
-                if (prepared.workspace) {
-                  const state = await tx.doc(ConversationWorkspace, task.conversationId);
-
-                  // Routing only chooses the checkout for a new thread; it never moves existing work.
-                  if (!state.config)
-                    state.config = workspaceConfig(prepared.workspace, String(task.conversationId));
-                }
-
-                return {
-                  status: "running",
-                  checkpoint: { phase: "announce", content: prepared.content },
-                };
-              }, context),
-            );
-          }),
-          { signal: context.abortSignal },
-        ),
-      // A new thread hears which session took it, then loses :eyes:; follow-ups keep it until answered.
-      announce: (task, runtime, context) =>
-        Effect.runPromise(
-          Effect.gen(function* () {
-            if (task.input.isNew) {
-              yield* bestEffort(
-                "slack_announce_failed",
-                host.announce(task.input, String(task.conversationId)),
-              );
-              yield* bestEffort("slack_working_failed", host.working(task.input, false));
-            }
-
-            yield* attempt("slack.announced", () =>
               runtime.commit(
                 () => ({
                   status: "running",
-                  checkpoint: { phase: "deliver", content: task.state.checkpoint.content },
+                  checkpoint: {
+                    phase: "deliver",
+                    content: prepared.content,
+                    entry: prepared.entry,
+                  },
                 }),
                 context,
               ),
@@ -172,26 +239,38 @@ export function slackDelivery(host: Omit<SlackHost, "enabled">) {
               runtime.conversation(task.conversationId, context),
             );
 
-            if (!conversation) return yield* Effect.die("Slack conversation missing");
+            if (!conversation) return yield* Effect.die("Chief conversation missing");
+
+            const { content, entry } = task.state.checkpoint;
 
             const submission = yield* attempt("slack.submit", () =>
               conversation.submit(
                 {
                   type: "input",
-                  content: task.state.checkpoint.content,
+                  content,
                   requestId: `slack:${task.input.channel}:${task.input.ts}`,
-                  whenBusy: "followUp",
+                  // As a web prompt: a running turn takes it at its next step boundary.
+                  whenBusy: "steer",
+                  entry: { kind: SLACK_ENTRY_KIND, data: entry },
                 },
                 context,
               ),
             );
 
             const settled = yield* attempt("slack.wait", () => submission.wait(context));
+
             yield* attempt("slack.checkpoint", () =>
               runtime.commit(
                 async (tx) => ({
                   status: "running",
-                  checkpoint: { phase: "reply", text: await answerText(tx, settled), attempts: 0 },
+                  checkpoint: {
+                    phase: "claim",
+                    text: await answerText(tx, settled),
+                    answer:
+                      settled.status === "done" && settled.type === "input"
+                        ? String(settled.answer)
+                        : `unanswered:${settled.id}`,
+                  },
                 }),
                 context,
               ),
@@ -199,62 +278,272 @@ export function slackDelivery(host: Omit<SlackHost, "enabled">) {
           }),
           { signal: context.abortSignal },
         ),
+      claim: (task, runtime, context) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const { text, answer } = task.state.checkpoint;
+
+            yield* attempt("slack.claim", () =>
+              runtime.commit(async (tx) => {
+                // Nothing to say, as when a steer cut the run short before the model said
+                // anything: the chief's run-end relay carries the thread, and its :eyes:, to the
+                // next answer (slackRelay).
+                if (!text.trim())
+                  return {
+                    status: "terminal",
+                    outcome: { status: "completed", result: null },
+                  } as const;
+
+                const claimed = await claim(tx, task.input, answer, text, Date.now());
+
+                return claimed
+                  ? {
+                      status: "running",
+                      checkpoint: { phase: "reply", chunks: claimed, sent: 0, attempts: 0 },
+                    }
+                  : { status: "running", checkpoint: { phase: "done" } };
+              }, context),
+            );
+          }),
+          { signal: context.abortSignal },
+        ),
       reply: (task, runtime, context) =>
         Effect.runPromise(
           Effect.gen(function* () {
-            const text = task.state.checkpoint.text;
+            const step = yield* postStep(host, task.input, task.state.checkpoint);
 
-            const result = text
-              ? yield* host.reply(task.input, text).pipe(Effect.result)
-              : Result.succeed(undefined);
-
-            if (Result.isSuccess(result)) {
-              if (!task.input.isNew)
-                yield* bestEffort("slack_working_failed", host.working(task.input, false));
-
-              yield* attempt("slack.replied", () =>
-                runtime.commit(
-                  () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                  context,
-                ),
+            if (step.kind === "retry")
+              return yield* attempt("slack.retry", () =>
+                runtime.sleepUntil(step.at, step.checkpoint, context),
               );
 
-              return;
-            }
+            // :eyes: comes off once the answer is posted, or posting has finally failed.
+            if (step.kind !== "next")
+              yield* bestEffort("slack_working_failed", host.working(task.input, false));
 
-            yield* Effect.logError({
-              event: "slack_reply_failed",
-              error: exceptionDetails(result.failure),
-              details: result.failure.details,
-            });
-
-            if (task.state.checkpoint.attempts >= 4) {
-              if (!task.input.isNew)
-                yield* bestEffort("slack_working_failed", host.working(task.input, false));
-
-              yield* attempt("slack.failed", () =>
-                runtime.commit(
-                  () => ({
-                    status: "terminal",
-                    outcome: { status: "failed", error: { message: result.failure.message } },
-                  }),
-                  context,
-                ),
-              );
-
-              return;
-            }
-
-            yield* attempt("slack.retry", () =>
-              runtime.sleepUntil(
-                Date.now() + 2 ** task.state.checkpoint.attempts * 5000,
-                { ...task.state.checkpoint, attempts: task.state.checkpoint.attempts + 1 },
+            yield* attempt("slack.posted", () => runtime.commit(() => afterStep(step), context));
+          }),
+          { signal: context.abortSignal },
+        ),
+      // Already answered in this thread (or nothing to say): only :eyes: comes off.
+      done: (task, runtime, context) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* bestEffort("slack_working_failed", host.working(task.input, false));
+            yield* attempt("slack.done", () =>
+              runtime.commit(
+                () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
                 context,
               ),
             );
           }),
           { signal: context.abortSignal },
         ),
+    },
+    abort: (_, runtime, context) =>
+      runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+  });
+}
+
+/** The chief's input when preparing failed (Slack unreachable for the name or images). */
+function fallbackPrepared(input: SlackDelivery): SlackPrepared {
+  const place = input.kind === "direct_message" ? "DM" : "a channel";
+
+  return {
+    content: slackChiefText({ text: input.text, name: null, user: input.user, place, skipped: [] }),
+    entry: {
+      channel: input.channel,
+      threadTs: input.threadTs,
+      ts: input.ts,
+      userId: input.user,
+      name: null,
+      place,
+    },
+  };
+}
+
+/**
+ * A later answer of the chief for one Slack thread: the run's answer entry, and the thread's
+ * messages whose :eyes: come off with it (a carried thread's).
+ */
+export type SlackChiefReplyInput = SlackThread & { answer: EntryId; messages?: string[] };
+
+/**
+ * Posts a later answer of the chief (to a worker's report, a scheduled prompt, a wait's wake-up)
+ * in a thread that started the work. No reactions: there is no Slack message to react to. Skipped
+ * when Slack has been turned off since.
+ */
+export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "working">) {
+  /** :eyes: off the carried messages this answer closes. */
+  const unmark = (input: SlackChiefReplyInput) =>
+    Effect.forEach(
+      input.messages ?? [],
+      (ts) =>
+        bestEffort("slack_working_failed", host.working({ channel: input.channel, ts }, false)),
+      { discard: true },
+    );
+
+  return defineTask<
+    SlackChiefReplyInput,
+    ReplyCheckpoint | { phase: "start" } | { phase: "unmark" },
+    null
+  >({
+    name: "app.slack-chief-reply",
+    version: 1,
+    initial: () => ({ phase: "start" }),
+    phases: {
+      start: (task, runtime, context) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const enabled = yield* host.enabled().pipe(Effect.orElseSucceed(() => true));
+
+            if (!enabled) {
+              yield* Effect.logInfo({ event: "slack_chief_reply_skipped_disabled" });
+
+              return yield* attempt("slack.chief.disabled", () =>
+                runtime.commit(
+                  () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                  context,
+                ),
+              );
+            }
+
+            yield* attempt("slack.chief.claim", () =>
+              runtime.commit(async (tx) => {
+                const { answer, channel, threadTs } = task.input;
+
+                const text = await entryAnswer(tx, answer);
+
+                const chunks = await claim(
+                  tx,
+                  { channel, threadTs },
+                  String(answer),
+                  text,
+                  Date.now(),
+                );
+
+                return chunks
+                  ? {
+                      status: "running" as const,
+                      checkpoint: { phase: "reply" as const, chunks, sent: 0, attempts: 0 },
+                    }
+                  : { status: "running" as const, checkpoint: { phase: "unmark" as const } };
+              }, context),
+            );
+          }),
+          { signal: context.abortSignal },
+        ),
+      reply: (task, runtime, context) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const step = yield* postStep(host, task.input, task.state.checkpoint);
+
+            if (step.kind === "retry")
+              return yield* attempt("slack.chief.retry", () =>
+                runtime.sleepUntil(step.at, step.checkpoint, context),
+              );
+
+            if (step.kind !== "next") yield* unmark(task.input);
+
+            yield* attempt("slack.chief.posted", () =>
+              runtime.commit(() => afterStep(step), context),
+            );
+          }),
+          { signal: context.abortSignal },
+        ),
+      // Already answered in this thread (the steered message's own reply): only :eyes: comes off.
+      unmark: (task, runtime, context) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* unmark(task.input);
+            yield* attempt("slack.chief.unmarked", () =>
+              runtime.commit(
+                () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                context,
+              ),
+            );
+          }),
+          { signal: context.abortSignal },
+        ),
+    },
+    abort: (_, runtime, context) =>
+      runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+  });
+}
+
+/** What the chief's run-end relay is given: the run's answer and the Slack threads it concerns. */
+export type SlackRelayInput = {
+  answer: EntryId;
+  /** Threads the answer reaches through a recorded origin, beyond the run's own Slack messages. */
+  threads: SlackThread[];
+  /** The run's own Slack messages, which their delivery tasks answer when there is text. */
+  direct: (SlackThread & { ts: string })[];
+};
+
+/**
+ * Asked for by the chief's `afterRun` when a run concerns Slack. It only starts one background
+ * reply per thread, so the chief isn't held busy while Slack is posted, and runs before the next
+ * run starts. A run that ended without text (a steer cut it short before the model said anything)
+ * carries its threads to the next answer instead, keeping their :eyes:; the next run with text
+ * answers every carried thread, once (claim).
+ */
+export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
+  return defineTask<SlackRelayInput, { phase: "relay" }, null>({
+    name: "app.slack-chief-relay",
+    version: 1,
+    initial: () => ({ phase: "relay" }),
+    phases: {
+      relay: (task, runtime, context) =>
+        runtime.commit(async (tx) => {
+          const { answer, threads, direct } = task.input;
+          const state = await tx.doc(SlackChiefThreads);
+          const now = Date.now();
+
+          if (!(await entryAnswer(tx, answer))) {
+            for (const thread of [...threads, ...direct]) {
+              const key = slackThreadKey(thread.channel, thread.threadTs);
+              const carried = state.carried[key];
+              const ts: string[] = "ts" in thread ? [String(thread.ts)] : [];
+
+              state.carried[key] = {
+                channel: thread.channel,
+                threadTs: thread.threadTs,
+                messages: [...new Set([...(carried?.messages ?? []), ...ts])],
+                at: now,
+              };
+            }
+
+            return { status: "terminal", outcome: { status: "completed", result: null } };
+          }
+
+          const targets = new Map<string, SlackChiefReplyInput>();
+
+          for (const thread of threads)
+            targets.set(slackThreadKey(thread.channel, thread.threadTs), { ...thread, answer });
+
+          // A carried thread with a message in this run too is claimed once: whichever of its
+          // delivery and this reply claims second only takes :eyes: off. One carried past the
+          // quiet window gets nothing: this answer may be to a private web message.
+          for (const [key, carried] of Object.entries(state.carried))
+            if (now - carried.at < SLACK_THREAD_QUIET_MS)
+              targets.set(key, {
+                channel: carried.channel,
+                threadTs: carried.threadTs,
+                answer,
+                messages: carried.messages,
+              });
+
+          state.carried = {};
+
+          for (const input of targets.values())
+            await tx.createTask(reply, input, {
+              conversationId: task.conversationId,
+              ownership: { kind: "conversation" },
+              background: true,
+            });
+
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }, context),
     },
     abort: (_, runtime, context) =>
       runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
@@ -382,45 +671,39 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
 export const slackThreadKey = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 
 /**
- * Durably admit one Slack message before acknowledging Slack. A message in a thread already linked
- * to a session steers it from anyone in the workspace; a new thread must come from a listed member
- * (when any are listed).
+ * Durably admit one Slack message to the chief before acknowledging Slack: a delivery task in the
+ * chief's conversation, recorded once per Slack message so Slack's retries are not admitted again.
  */
-export const admitSlack = Effect.fn("Slack.admit")(function* (
+export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
   harness: Harness,
   delivery: ReturnType<typeof slackDelivery>,
+  chief: ConversationId,
   event: SlackDelivery,
-  options: { members: readonly string[]; agent: IntakeAgent },
 ) {
   return yield* attempt("slack.intake", () =>
     harness.commit(async (tx) => {
-      const state = await tx.doc(SlackThreads);
-      const key = slackThreadKey(event.channel, event.threadTs);
-      let thread = state.threads[key];
-      const receipt = thread?.events[event.ts];
+      const state = await tx.doc(SlackChiefThreads);
+      const now = Date.now();
+      const receipt = slackThreadKey(event.channel, event.ts);
 
-      if (receipt) return { status: "duplicate" as const, id: String(thread.id) };
+      if (state.events[receipt] !== undefined) return { status: "duplicate" as const };
 
-      if (!thread && options.members.length && !options.members.includes(event.user))
-        return { status: "forbidden" as const };
+      pruneSlackChief(state, now);
 
-      const isNew = !thread;
+      const taskId = await tx.createTask(delivery, event, {
+        conversationId: chief,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
 
-      if (!thread) {
-        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, conversation.id, options.agent);
-        thread = { id: conversation.id, events: {} };
-      }
+      state.events[receipt] = now;
+      state.threads[slackThreadKey(event.channel, event.threadTs)] = {
+        channel: event.channel,
+        threadTs: event.threadTs,
+        at: now,
+      };
 
-      const taskId = await tx.createTask(
-        delivery,
-        { ...event, isNew },
-        { conversationId: thread.id, ownership: { kind: "conversation" }, background: true },
-      );
-
-      state.threads[key] = { id: thread.id, events: { ...thread.events, [event.ts]: taskId } };
-
-      return { status: "accepted" as const, id: String(thread.id), taskId: String(taskId), isNew };
+      return { status: "accepted" as const, taskId: String(taskId) };
     }, BACKGROUND_CONTEXT),
   );
 });
