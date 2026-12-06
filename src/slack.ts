@@ -34,7 +34,8 @@ export const SlackSetup = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: Schema.optional(BotToken),
   signingSecret: Schema.optional(SigningSecret),
-  defaultRepository: Schema.Union([Repository, Schema.Literal("")]),
+  /** No longer read (Slack messages go to the chief of staff); kept when omitted. */
+  defaultRepository: Schema.optional(Schema.Union([Repository, Schema.Literal("")])),
 });
 
 /** The whole teammate list, saved on its own so editing one person never touches the credentials. */
@@ -46,10 +47,11 @@ export const SlackProfile = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: BotToken,
   signingSecret: SigningSecret,
-  /** Who may start sessions. Empty or unset means every sender admitted by routing. */
+  /** Who may message the chief of staff from Slack (SLACK_SENDER_RULE decides what empty means). */
   members: Schema.optional(SlackMembers),
   /** Profiles saved before `members` held a single allowed sender. */
   allowedUserId: Schema.optional(Schema.NullOr(SlackId)),
+  /** Where the per-thread Slack sessions of older versions checked out; no longer read. */
   defaultRepository: Schema.NullOr(Repository),
   teamId: Schema.String,
   teamName: Schema.String,
@@ -63,10 +65,6 @@ export function slackMembers(profile: SlackProfile): readonly SlackMember[] {
   if (profile.members) return profile.members;
 
   return profile.allowedUserId ? [{ slackId: profile.allowedUserId, github: null }] : [];
-}
-
-export function slackMember(profile: SlackProfile, slackId: string) {
-  return slackMembers(profile).find((member) => member.slackId === slackId) ?? null;
 }
 
 const SlackResponse = Schema.Struct({ ok: Schema.Boolean, error: Schema.optional(Schema.String) });
@@ -150,7 +148,10 @@ export const configureSlack = Effect.fn("Slack.configure")(function* (
     signingSecret,
     // Reconnecting keeps the teammates; they are edited separately.
     members: saved ? slackMembers(saved) : [],
-    defaultRepository: input.defaultRepository || null,
+    defaultRepository:
+      input.defaultRepository === undefined
+        ? (saved?.defaultRepository ?? null)
+        : input.defaultRepository || null,
     teamId: identity.value.team_id,
     teamName: identity.value.team,
     botUserId: identity.value.user_id,
@@ -208,15 +209,6 @@ export const readPublicBaseUrl = (storage: DurableObjectStorage) =>
   attempt("slack.base-url.read", () => storage.get<string>(PUBLIC_BASE_URL_KEY)).pipe(
     Effect.map((url) => url ?? null),
   );
-
-/** The thread reply that names the session a new Slack thread started. */
-export function slackSessionAnnouncement(publicBaseUrl: string | null, conversationId: string) {
-  const link = publicBaseUrl
-    ? `<${publicBaseUrl.replace(/\/+$/, "")}/session/${encodeURIComponent(conversationId)}|this session>`
-    : "this session";
-
-  return `Created and started working on ${link}`;
-}
 
 const isRepeatedReaction = Schema.is(
   Schema.Struct({ error: Schema.Literals(["already_reacted", "no_reaction"]) }),
@@ -304,63 +296,19 @@ export const slackUserName = Effect.fn("Slack.userName")(function* (token: strin
   return name.replace(/\s+/g, " ").slice(0, 80) || null;
 });
 
-/** Who sent a message, as the prompt names them: the Slack name, mention and attributed login. */
-export function slackSenderLabel(user: string, name: string | null, member: SlackMember | null) {
-  const details = [`<@${user}>`, ...(member?.github ? [`GitHub @${member.github}`] : [])].join(
-    ", ",
-  );
-
-  return name ? `${name} (${details})` : details;
-}
-
-/** Post (part of) a reply to a thread. Slack caps text at 40,000 characters. */
+/** Post one message in a thread. Callers split long text first (slack-events.ts splitSlackMessage). */
 export const postSlackReply = Effect.fn("Slack.reply")(function* (
   token: string,
   channel: string,
   threadTs: string,
   text: string,
 ) {
-  for (let offset = 0; offset < Math.max(text.length, 1); offset += 38_000)
-    yield* slackApi(token, "chat.postMessage", {
-      channel,
-      thread_ts: threadTs,
-      text: text.slice(offset, offset + 38_000) || " ",
-      unfurl_links: false,
-    });
-});
-
-const Replies = Schema.Struct({
-  messages: Schema.Array(
-    Schema.Struct({
-      user: Schema.optional(Schema.String),
-      bot_id: Schema.optional(Schema.String),
-      text: Schema.optional(Schema.String),
-    }),
-  ),
-});
-
-/** Bounded earlier thread text for routing a mention. */
-export const slackThreadContext = Effect.fn("Slack.threadContext")(function* (
-  token: string,
-  channel: string,
-  threadTs: string,
-) {
-  const json = yield* slackApi(token, "conversations.replies", {
+  yield* slackApi(token, "chat.postMessage", {
     channel,
-    ts: threadTs,
-    limit: 20,
+    thread_ts: threadTs,
+    text: text || " ",
+    unfurl_links: false,
   });
-
-  const replies = yield* Schema.decodeUnknownEffect(Replies)(json).pipe(
-    Effect.orElseSucceed(() => ({ messages: [] })),
-  );
-
-  return replies.messages
-    .map(
-      (message) => `${message.bot_id ? "bot" : (message.user ?? "someone")}: ${message.text ?? ""}`,
-    )
-    .join("\n")
-    .slice(-1500);
 });
 
 /** Image attachments are read with the bot token: at most six, skipping any over 4 MiB. */

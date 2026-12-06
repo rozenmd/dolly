@@ -25,7 +25,7 @@ import {
 export const AUTOMATION_TOOL_NAME = "automations";
 
 export const AUTOMATION_TOOL_TURN_REFUSAL =
-  "The automations tool acts only on a message the owner typed in the web app, and this turn was started by something else (a review handoff, a scheduled prompt, a CI result or another session's message). Ask the owner to request the change in a message of their own, or in Settings > Automations.";
+  "The automations tool acts only on a message the owner typed in the web app, and this turn was started by something else (a Slack message, a review handoff, a scheduled prompt, a CI result or another session's message). Ask the owner to request the change in a message of their own, or in Settings > Automations.";
 
 /** How many of the owner's latest messages a conversation remembers as theirs. */
 export const OWNER_INPUTS_KEPT = 50;

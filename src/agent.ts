@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
   configure,
@@ -22,7 +22,10 @@ import {
   type EntryRecord,
   type InboxItem,
   type InputSubmissionDraft,
+  type RunSummary,
+  type Storage,
   type ToolExecutionResult,
+  type ToolHookCall,
   type ToolRegistration,
   type Wake,
 } from "@earendil-works/pi-durable";
@@ -39,6 +42,7 @@ import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
 import { compactionSettings } from "./compaction";
 import {
+  Children,
   Coordination,
   indexSession,
   SessionIndex,
@@ -118,10 +122,28 @@ import {
 } from "./shell-job";
 import { followShellJob, shellJobWaitTask } from "./shell-job-wait";
 import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from "./github-inbox";
-import { admitSlack, slackDelivery, slackNotice } from "./slack-inbox";
+import {
+  admitSlackToChief,
+  slackChiefReply,
+  slackDelivery,
+  slackNotice,
+  slackRelay,
+  slackThreadKey,
+  type SlackThread,
+} from "./slack-inbox";
 import { SlackHostService } from "./slack-host";
 import {
+  decodeSlackEntry,
+  originKey,
+  SLACK_ENTRY_KIND,
+  SLACK_SENDER_RULE,
+  SlackChiefThreads,
+  slackSenderAllowed,
+  threadLive,
+} from "./slack-chief";
+import {
   configureSlack,
+  postSlackReply,
   readSlackProfile,
   readPublicBaseUrl,
   rememberPublicBaseUrl,
@@ -416,6 +438,46 @@ const PRESENCE_INTERVAL_MS = 30_000;
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
 
+/** The chief's recent submissions read to find which source each of a run's inputs came from. */
+const SLACK_SUBMISSIONS_SCANNED = 200;
+
+/** The chief's tools whose later report may answer a Slack thread (slack-chief.ts). */
+const SLACK_ORIGIN_TOOLS = new Set([
+  "spawn_task",
+  "send_to_session",
+  "schedule_prompt",
+  "wait_for",
+]);
+
+/** The JSON results of schedule_prompt, wait_for and send_to_session, as far as origins need. */
+const OriginResult = Schema.Struct({
+  id: Schema.optional(Schema.String),
+  ok: Schema.optional(Schema.Boolean),
+});
+
+const SendArguments = Schema.Struct({ id: Schema.String });
+
+/** The reply to a Slack message nothing can answer. */
+const SLACK_NO_MODEL =
+  "No model is connected to Dolly, so I can't answer yet. Connect a subscription in Dolly's settings and send this again.";
+
+/** An input entry: a typed message, or an application's own kind (a Slack message, say). */
+const isInput = (entry: EntryRecord) =>
+  (entry.kind === "pi.user" || !entry.kind.startsWith("pi.")) &&
+  (entry.model ?? []).some((message) => message.role === "user");
+
+/** The text of an input entry's user messages. */
+const inputText = (entry: EntryRecord) =>
+  (entry.model ?? [])
+    .flatMap((message) =>
+      message.role !== "user"
+        ? []
+        : Predicate.isString(message.content)
+          ? [message.content]
+          : message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+    )
+    .join("\n");
+
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
@@ -511,24 +573,39 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
     },
   });
+  /** One Slack mention or DM, delivered to the chief and answered in its thread (slack-chief.ts). */
   private readonly slackTask = slackDelivery({
-    prepare: (input, isNew) =>
-      Effect.flatMap(SlackHostService, (host) => host.prepare(input, isNew)).pipe(
+    prepare: (input) =>
+      Effect.flatMap(SlackHostService, (host) => host.prepare(input)).pipe(
         Effect.provide(this.slackServices),
       ),
-    reply: (input, text) =>
-      Effect.flatMap(SlackHostService, (host) => host.reply(input, text)).pipe(
+    post: (thread, text) =>
+      Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
         Effect.provide(this.slackServices),
       ),
     working: (input, on) =>
       Effect.flatMap(SlackHostService, (host) => host.working(input, on)).pipe(
         Effect.provide(this.slackServices),
       ),
-    announce: (input, conversationId) =>
-      Effect.flatMap(SlackHostService, (host) => host.announce(input, conversationId)).pipe(
+  });
+  /** A later answer of the chief, posted in the Slack thread that started the work. */
+  private readonly slackReplyTask = slackChiefReply({
+    post: (thread, text) =>
+      Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
+        Effect.provide(this.slackServices),
+      ),
+    working: (message, on) =>
+      Effect.flatMap(SlackHostService, (host) => host.working(message, on)).pipe(
+        Effect.provide(this.slackServices),
+      ),
+    enabled: () =>
+      Effect.flatMap(SlackHostService, (host) => host.enabled()).pipe(
         Effect.provide(this.slackServices),
       ),
   });
+  private readonly slackRelayTask = slackRelay(this.slackReplyTask);
+  /** Pi's storage, for reads Tx doesn't offer (a conversation's submissions by request id). */
+  private piStorage!: Storage;
   private readonly steerInterrupts = new SteerInterrupts();
   /**
    * Foreground shell commands running now, by conversation, each with how to move it to the
@@ -720,9 +797,8 @@ export class Agent extends DurableObject<Env> {
     );
     this.slackServices = SlackHostService.layer({
       storage: ctx.storage,
-      credentials: this.credentials,
       screenshots: env.SCREENSHOTS,
-    }).pipe(Layer.provide(this.services));
+    });
     void ctx
       .blockConcurrencyWhile(() => Effect.runPromise(this.initialize()))
       .then(() => {
@@ -1517,6 +1593,8 @@ export class Agent extends DurableObject<Env> {
         this.shellJobTask,
         this.githubTask,
         this.slackTask,
+        this.slackReplyTask,
+        this.slackRelayTask,
         this.slackNoticeTask,
         this.checkpointTask,
       ],
@@ -1539,13 +1617,23 @@ export class Agent extends DurableObject<Env> {
 
             const sandboxes = workspaceSandboxes(state, String(api.conversationId));
 
-            return sandboxes.length
-              ? {
-                  tasks: [
-                    runEndTask(this.checkpointTask, { sandboxes, turnId: String(run.answer) }),
-                  ],
-                }
-              : undefined;
+            // The chief's answer to a source with a Slack origin goes to that thread too.
+            const relay = await this.slackRelayFor(run, api.conversationId, context).catch(
+              (error) => {
+                console.warn("slack.relay", error);
+
+                return undefined;
+              },
+            );
+
+            const tasks = [
+              ...(sandboxes.length
+                ? [runEndTask(this.checkpointTask, { sandboxes, turnId: String(run.answer) })]
+                : []),
+              ...(relay ? [relay] : []),
+            ];
+
+            return tasks.length ? { tasks } : undefined;
           },
           beforeRequest: async ({ messages }, api, context) => {
             // A turn can work for minutes without touching a checkout (model calls, MCP, a long
@@ -1635,6 +1723,9 @@ export class Agent extends DurableObject<Env> {
               ? { block: STEER_TOOL_SKIP }
               : undefined,
           afterTool: async (call, result, api, context) => {
+            await this.recordSlackOrigin(call, result, api.conversationId).catch((error) =>
+              console.warn("slack.origin", error),
+            );
             await this.captureSetupFailure(result, api.conversationId);
             await this.captureToolFailure(
               call,
@@ -1722,6 +1813,8 @@ export class Agent extends DurableObject<Env> {
     const storage = yield* attempt("pi.storage.open", () =>
       openDurableObjectSqliteStorage(this.ctx.storage),
     );
+
+    this.piStorage = storage;
 
     this.harness = yield* attempt("pi.open", () =>
       Harness.open(
@@ -3358,6 +3451,235 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /** Whether `id` is the chief of staff's conversation. */
+  private async isChief(id: ConversationId) {
+    return (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id;
+  }
+
+  /** The request id of each of a conversation's recent inputs, by the entry it placed. */
+  private async requestIds(id: ConversationId) {
+    const page = await this.piStorage.scanSubmissions(
+      { conversationId: id, order: "descending" },
+      SLACK_SUBMISSIONS_SCANNED,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    return new Map(
+      page.items.flatMap((record) =>
+        record.entry !== undefined && record.requestId ? [[record.entry, record.requestId]] : [],
+      ),
+    );
+  }
+
+  /**
+   * The Slack threads some of the chief's inputs answer (slack-chief.ts): a Slack message's own
+   * thread (`direct`), and the live threads recorded for the source of any other input
+   * (`relayed`): a task it spawned, a session it messaged, a prompt it scheduled, a wait.
+   */
+  private async slackThreadsOf(id: ConversationId, entries: readonly EntryRecord[]) {
+    const direct = new Set<string>();
+    const relayed = new Set<string>();
+    const messages: (SlackThread & { ts: string })[] = [];
+
+    if (!entries.length) return { direct, relayed, messages };
+
+    const [state, children, requests] = await Promise.all([
+      this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
+      this.harness.snapshot(Children, id, BACKGROUND_CONTEXT),
+      this.requestIds(id),
+    ]);
+
+    const now = Date.now();
+
+    for (const entry of entries) {
+      if (entry.kind === SLACK_ENTRY_KIND) {
+        const data = decodeSlackEntry(entry.data);
+
+        if (data) {
+          direct.add(slackThreadKey(data.channel, data.threadTs));
+          messages.push({ channel: data.channel, threadTs: data.threadTs, ts: data.ts });
+        }
+
+        continue;
+      }
+
+      const key = originKey(requests.get(entry.id), inputText(entry));
+      const origin = key && state?.origins[key];
+
+      if (!state || !origin) continue;
+
+      // A spawned task's reports reach the thread only while the chief still keeps the task.
+      if (
+        origin.child &&
+        !Object.values(children?.children ?? {}).some((child) => key === `session:${child.id}`)
+      )
+        continue;
+
+      for (const thread of origin.threads) if (threadLive(state, thread, now)) relayed.add(thread);
+    }
+
+    return { direct, relayed, messages };
+  }
+
+  /** The inputs the chief's current run is answering, oldest first. */
+  private async pendingInputs(id: ConversationId) {
+    const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
+
+    if (!conversation) return [];
+    const records = new Map<EntryId, EntryRecord>();
+
+    const inputs = await unanswered(async (cursor) => {
+      const page = await conversation.entries(
+        { order: "descending" },
+        50,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+
+      for (const entry of page.items) records.set(entry.id, entry);
+
+      return page;
+    });
+
+    return (inputs ?? []).flatMap((entry) => records.get(entry) ?? []).reverse();
+  }
+
+  /**
+   * When the chief, in a run answering Slack threads, starts something that will report back (a
+   * spawned task, a message to a session, a scheduled prompt, a wait), record those threads as
+   * its origin, so the run its report starts answers there too. From the tool's own arguments
+   * and result, never the model's text.
+   */
+  private async recordSlackOrigin(
+    call: ToolHookCall,
+    result: ToolExecutionResult,
+    id: ConversationId,
+  ) {
+    if (!SLACK_ORIGIN_TOOLS.has(call.name) || result.isError || !(await this.isChief(id))) return;
+
+    const source = await this.originSource(call, result);
+
+    if (!source) return;
+
+    const { direct, relayed } = await this.slackThreadsOf(id, await this.pendingInputs(id));
+    const threads = [...new Set([...direct, ...relayed])];
+
+    if (!threads.length) return;
+
+    await this.harness.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      const previous = state.origins[source.key];
+
+      state.origins[source.key] = {
+        threads: [...new Set([...(previous?.threads ?? []), ...threads])],
+        at: Date.now(),
+        // A follow-up to a spawned task keeps it a child: its origin still ends at retirement.
+        ...((source.child || previous?.child) && { child: true }),
+      };
+    }, BACKGROUND_CONTEXT);
+  }
+
+  /** The origin key a successful origin tool call names (slack-chief.ts originKey). */
+  private async originSource(call: ToolHookCall, result: ToolExecutionResult) {
+    const text = (result.output ?? []).flatMap((block) =>
+      block.type === "text" ? [block.text] : [],
+    );
+
+    const output = text.join("\n");
+
+    const json = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Schema.fromJsonString(OriginResult))(output),
+    );
+
+    switch (call.name) {
+      case "spawn_task": {
+        const spawned = /^Spawned task `([^`]+)`/.exec(output)?.[1];
+
+        if (!spawned) return undefined;
+
+        const conversation =
+          (await this.ctx.storage.get<ConversationId>(`session:${spawned}`)) ?? spawned;
+
+        return { key: `session:${conversation}`, child: true };
+      }
+
+      case "send_to_session": {
+        const target = Option.getOrUndefined(
+          Schema.decodeUnknownOption(SendArguments)(call.arguments),
+        )?.id;
+
+        // Only a delivery receipt: a refused send (an empty message, an unknown or unreachable
+        // session) returns its reason as plain text, and must not subscribe the thread.
+        if (!target || !/^Delivery `[^`]+` status=/.test(output)) return undefined;
+
+        const conversation = await Effect.runPromise(this.conversation(target)).catch(() =>
+          Option.none(),
+        );
+
+        return Option.isSome(conversation)
+          ? { key: `session:${conversation.value.id}`, child: false }
+          : undefined;
+      }
+
+      case "schedule_prompt":
+        return json?.id ? { key: `schedule:${json.id}`, child: false } : undefined;
+
+      case "wait_for":
+        return json?.id ? { key: `wait:${json.id}`, child: false } : undefined;
+      default:
+        return undefined;
+    }
+  }
+
+  /**
+   * The run-end task that posts the chief's answer to the Slack threads its inputs' sources came
+   * from, beyond the ones a Slack message in the run already answers. Undefined for any other run.
+   */
+  private async slackRelayFor(run: RunSummary, id: ConversationId, context: Context) {
+    if (run.reason !== "answer" || !(await this.isChief(id))) return undefined;
+
+    const conversation = await this.harness.conversation(id, context);
+
+    if (!conversation) return undefined;
+
+    const entries: EntryRecord[] = [];
+    let cursor: Cursor | undefined;
+
+    do {
+      const page = await conversation.entries(
+        { minEntryId: run.first, maxEntryId: run.last, order: "ascending" },
+        50,
+        cursor,
+        context,
+      );
+
+      entries.push(...page.items.filter(isInput));
+      cursor = page.next;
+    } while (cursor);
+
+    const { direct, relayed, messages } = await this.slackThreadsOf(id, entries);
+
+    // slackThreadKey: Slack channel ids never contain a colon.
+    const threads = [...relayed].flatMap((thread) =>
+      direct.has(thread)
+        ? []
+        : [
+            {
+              channel: thread.slice(0, thread.indexOf(":")),
+              threadTs: thread.slice(thread.indexOf(":") + 1),
+            },
+          ],
+    );
+
+    // Threads an earlier run carried (it ended without text) wait for this run's answer.
+    const carried = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+
+    return threads.length || messages.length || Object.keys(carried?.carried ?? {}).length
+      ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
+      : undefined;
+  }
+
   /** Slack's Events API. Every request must carry a valid v0 signature; without a profile all fail closed. */
   slackEvents(body: ArrayBuffer, timestamp: string, signature: string) {
     return Effect.runPromise(
@@ -3383,7 +3705,7 @@ export class Agent extends DurableObject<Env> {
         if (parsed.type === "ignored" || !profile.enabled) return { status: 200 as const };
         const event = parsed.event;
 
-        // Slack Connect partners must not start, steer or answer sessions.
+        // Slack Connect partners must not reach the chief, start, steer or answer anything.
         if (
           isExternalSlackSender({
             senderTeamId: slackEventSenderTeam(event),
@@ -3393,11 +3715,25 @@ export class Agent extends DurableObject<Env> {
         )
           return { status: 200 as const };
 
-        const access = yield* this.modelAccess;
+        const threadTs = event.thread_ts ?? event.ts;
 
-        if (!Object.values(access.connected).some(Boolean)) return { status: 503 as const };
+        const chiefThreads = yield* attempt("slack.chief.threads", () =>
+          this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
+        );
 
-        const agent = yield* this.intakeAgent(access);
+        // Who may drive the chief from Slack: one rule, switched by SLACK_SENDER_RULE.
+        const decision = slackSenderAllowed(SLACK_SENDER_RULE, {
+          user: event.user,
+          members: slackMembers(profile).map((member) => member.slackId),
+          sharedChannel: parsed.sharedChannel,
+          knownThread: chiefThreads?.threads[slackThreadKey(event.channel, threadTs)] !== undefined,
+        });
+
+        if (!decision.ok) {
+          yield* Effect.logInfo({ event: "slack_sender_refused", reason: decision.reason });
+
+          return { status: 200 as const };
+        }
 
         const text = slackPromptText(event.text ?? "", profile.botUserId);
 
@@ -3416,26 +3752,44 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (!text && !files.length) return { status: 200 as const };
+
+        const access = yield* this.modelAccess;
+
+        const chief = Object.values(access.connected).some(Boolean)
+          ? yield* attempt("slack.chief", () => this.ensureChief())
+          : undefined;
+
+        // Nothing could answer: say so in the thread rather than leaving the message unread.
+        if (!chief) {
+          yield* postSlackReply(profile.botToken, event.channel, threadTs, SLACK_NO_MODEL).pipe(
+            Effect.catchTag("OperationError", (error) =>
+              Effect.logWarning({ event: "slack_no_model_reply_failed", error: error.message }),
+            ),
+          );
+
+          return { status: 200 as const };
+        }
+
         yield* this.arm({ active: true });
 
-        const admitted = yield* admitSlack(
+        const admitted = yield* admitSlackToChief(
           this.harness,
           this.slackTask,
+          chief.conversation,
           {
             kind: parsed.kind,
             channel: event.channel,
             ts: event.ts,
-            threadTs: event.thread_ts ?? event.ts,
+            threadTs,
             user: event.user,
             text: text.slice(0, 16_384),
             reply: event.thread_ts !== undefined,
             files,
           },
-          { members: slackMembers(profile).map((member) => member.slackId), agent },
         );
 
-        // A Slack thread's first delivery creates the row; later replies move its activity.
-        if (admitted.status === "accepted") this.sessionsChanged("writer:slack", [admitted.id]);
+        // Its delivery runs the chief: its row moves as it would for a web prompt.
+        if (admitted.status === "accepted") this.sessionsChanged("writer:slack", [chief.session]);
 
         return { status: 200 as const };
       }).pipe(

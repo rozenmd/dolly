@@ -624,7 +624,14 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
                 <time dateTime={new Date(turn.prompt.at).toISOString()}>
                   {ago(turn.prompt.at, now)}
                 </time>
-                <span>You</span>
+                {turn.prompt.slack ? (
+                  <span className="prompt-origin">
+                    From Slack · {turn.prompt.slack.name} ·{" "}
+                    {turn.prompt.slack.place === "a channel" ? "channel" : turn.prompt.slack.place}
+                  </span>
+                ) : (
+                  <span>You</span>
+                )}
               </div>
             )}
             {Boolean(turn.prompt.images?.length) && (
