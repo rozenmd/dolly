@@ -14,6 +14,7 @@ import { SPEEDS, type Speed } from "../../../src/model-capabilities";
 import { parseScheduledMessage } from "../../../src/schedule-message";
 import { parseCiWaitMessage, type CiWaitOutcome } from "../../../src/ci-wait-message";
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
+import { slackMessageBody } from "../../../src/slack-message";
 import { stepDetail } from "../../../src/tool-activity";
 import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
@@ -206,6 +207,8 @@ export type Turn = {
     };
     /** Another session's send_to_session (a worker's report, or a session's message): shown as a card linking it. */
     sessionMessage?: SessionMessage;
+    /** Sent from Slack to the chief of staff: who sent it, and "DM" or the channel. */
+    slack?: { name: string; place: string };
   };
   items: TurnItem[];
   answer?: { id: string; text: string };
@@ -221,6 +224,15 @@ export type Turn = {
   failure?: typeof RunFailure.Type;
   retry?: { readonly at: number; readonly error: string };
 };
+
+/** The `app.slack` entry kind (slack-chief.ts SLACK_ENTRY_KIND) and the data the label needs. */
+const SLACK_ENTRY = "app.slack";
+
+const SlackOrigin = Schema.Struct({
+  userId: Schema.String,
+  name: Schema.NullOr(Schema.String),
+  place: Schema.String,
+});
 
 /** A screenshot-only message has no text; label it so the queue row is not blank. */
 function queuedText(content: typeof QueuedInput.Type.content) {
@@ -529,6 +541,11 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
   }
 
   for (const entry of snapshot.entries) {
+    const slack =
+      entry.kind === SLACK_ENTRY
+        ? Option.getOrUndefined(Schema.decodeUnknownOption(SlackOrigin)(entry.data))
+        : undefined;
+
     const fallback =
       entry.kind === "dolly.fallback"
         ? Option.getOrUndefined(Schema.decodeUnknownOption(FallbackNote)(entry.data))
@@ -545,6 +562,12 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
     for (const [index, message] of (entry.model ?? []).entries())
       add(message, `${entry.id}-${index}`);
     const turn = turns.at(-1);
+
+    // A Slack message to the chief: labelled with its sender and place, shown without its header.
+    if (slack && turn?.prompt && turn.id === `${entry.id}-0`) {
+      turn.prompt.slack = { name: slack.name ?? slack.userId, place: slack.place };
+      turn.prompt.text = slackMessageBody(turn.prompt.text);
+    }
 
     if (turn) entryTurns.set(entry.id, turn);
   }

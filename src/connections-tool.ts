@@ -29,7 +29,7 @@ export const CONNECTIONS_TOOL_REFUSAL =
   "The connections tool is only available in sessions the owner starts from the web app. Automation runs, sessions spawned by another session, read-only sessions, and Slack or GitHub threads can't change Settings > Connections.";
 
 export const CONNECTIONS_TOOL_TURN_REFUSAL =
-  "The connections tool acts only on a message the owner typed in the web app, and this turn was started by something else (a review handoff, a scheduled prompt, a CI result or another session's message). Ask the owner to request the change in a message of their own, or in Settings > Connections.";
+  "The connections tool acts only on a message the owner typed in the web app, and this turn was started by something else (a Slack message, a review handoff, a scheduled prompt, a CI result or another session's message). Ask the owner to request the change in a message of their own, or in Settings > Connections.";
 
 /** What the owner does next for a server in this state. */
 export function nextStep(server: McpConnection | undefined) {

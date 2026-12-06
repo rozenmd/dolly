@@ -1,0 +1,671 @@
+import { Harness } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { env } from "cloudflare:workers";
+import {
+  SELF,
+  abortAllDurableObjects,
+  createExecutionContext,
+  reset,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { AUTOMATION_TOOL_TURN_REFUSAL } from "../src/automation-tool";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import { CONNECTIONS_TOOL_TURN_REFUSAL } from "../src/connections-tool";
+import { ingress } from "../src/ingress";
+import { MCP_REFUSAL } from "../src/mcp";
+import { slackSenderAllowed, type SlackSenderCheck } from "../src/slack-chief";
+import { markdownToSlack, splitSlackMessage } from "../src/slack-events";
+import { SlackThreads } from "../src/slack-inbox";
+import { SlackIngress } from "../src/slack-ingress";
+import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
+
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+
+/** A Slack event's or a tool call's fields. */
+type Fields = Record<string, Json>;
+
+const signingSecret = "0123456789abcdef0123456789abcdef";
+const botToken = "xoxb-1111-2222-abcdefghijkl";
+const claudeToken = `sk-ant-oat01-${"a".repeat(64)}`;
+const slackEntry = new SlackIngress(createExecutionContext(), env);
+const githubEntry = { fetch: async () => new Response(null, { status: 404 }) };
+
+const profile = {
+  enabled: true,
+  botToken,
+  signingSecret,
+  members: [
+    { slackId: "UOWNER", github: "octocat" },
+    { slackId: "UPARTNER", github: null },
+  ],
+  defaultRepository: null,
+  teamId: "THOME",
+  teamName: "Home",
+  botUserId: "UBOT",
+};
+
+async function sign(body: string, timestamp: number) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(signingSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+
+  const signed = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`v0:${timestamp}:${body}`),
+  );
+
+  return `v0=${Array.from(new Uint8Array(signed), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Deliver one Slack event through the real ingress Worker and its signature check. */
+async function slack(event: Fields, envelope: Fields = {}) {
+  const body = JSON.stringify({ type: "event_callback", team_id: "THOME", ...envelope, event });
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const response = await ingress.request(
+    "https://ingress/slack/events",
+    {
+      method: "POST",
+      headers: {
+        "X-Slack-Request-Timestamp": String(timestamp),
+        "X-Slack-Signature": await sign(body, timestamp),
+      },
+      body,
+    },
+    { INGRESS: githubEntry, SLACK: slackEntry },
+  );
+
+  expect(response.status).toBe(200);
+}
+
+const dm = (ts: string, text: string, extra: Fields = {}) =>
+  slack({
+    type: "message",
+    channel_type: "im",
+    channel: "D0DM",
+    user: "UOWNER",
+    team: "THOME",
+    text,
+    ts,
+    ...extra,
+  });
+
+const mention = (ts: string, text: string, extra: Fields = {}) =>
+  slack({
+    type: "app_mention",
+    channel: "C0CHAN",
+    user: "UOWNER",
+    team: "THOME",
+    text: `<@UBOT> ${text}`,
+    ts,
+    ...extra,
+  });
+
+/** A Claude Messages stream: text, or one tool call. */
+function claude(content: { text: string } | { tool: string; input: Fields }) {
+  const block =
+    "text" in content
+      ? { type: "text", text: "" }
+      : { type: "tool_use", id: `toolu_${crypto.randomUUID()}`, name: content.tool, input: {} };
+
+  const delta =
+    "text" in content
+      ? { type: "text_delta", text: content.text }
+      : { type: "input_json_delta", partial_json: JSON.stringify(content.input) };
+
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: `msg_${crypto.randomUUID()}`,
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    { type: "content_block_start", index: 0, content_block: block },
+    { type: "content_block_delta", index: 0, delta },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "text" in content ? "end_turn" : "tool_use", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+const text = (value: string) => () => claude({ text: value });
+
+const tool =
+  (name: string, input: Fields = {}) =>
+  () =>
+    claude({ tool: name, input });
+
+type Reply = (body: string) => Response | Promise<Response>;
+
+type Posted = { method: string; body: Record<string, string> };
+
+/**
+ * Fake Slack and Claude. The chief's model requests take `chief` in order, a worker's take
+ * `worker`; either falls back to a plain answer. `failPosts` fails that many chat.postMessage
+ * calls whose text starts with the given prefix.
+ */
+function fake() {
+  const posted: Posted[] = [];
+  const chiefBodies: string[] = [];
+  const workerBodies: string[] = [];
+  const chief: Reply[] = [];
+  const worker: Reply[] = [];
+  const failPosts = new Map<string, number>();
+  const workerIds = new Set<string>();
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "slack.com") {
+      const method = parsed.pathname.slice(5);
+      const body = JSON.parse(String(init?.body ?? "{}"));
+
+      if (method === "users.info")
+        return Response.json({ ok: true, user: { profile: { display_name: "Ada Owner" } } });
+
+      if (method === "conversations.info")
+        return Response.json({ ok: true, channel: { name: "eng" } });
+
+      if (method === "chat.postMessage")
+        for (const [prefix, left] of failPosts)
+          if (left > 0 && String(body.text).startsWith(prefix)) {
+            failPosts.set(prefix, left - 1);
+            posted.push({ method: "failed", body });
+
+            return Response.json({ ok: false, error: "ratelimited" });
+          }
+
+      posted.push({ method, body });
+
+      return Response.json({ ok: true, ts: "9.9" });
+    }
+
+    if (parsed.hostname === "api.anthropic.com") {
+      const body = String(init?.body);
+
+      const previous = /"previous_message_id":"([^"]+)"/.exec(body)?.[1];
+
+      // A continued thread sends only the new messages: whose it is follows from its last id.
+      const isWorker =
+        body.includes("You are a worker session delegated") ||
+        (previous !== undefined && workerIds.has(previous));
+
+      (isWorker ? workerBodies : chiefBodies).push(body);
+
+      const reply = isWorker
+        ? (worker.shift() ?? text("Worker done"))
+        : (chief.shift() ?? text("Done"));
+
+      const stream = await (await reply(body)).text();
+      const id = /"id":"(msg_[^"]+)"/.exec(stream)?.[1];
+
+      if (isWorker && id) workerIds.add(id);
+
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+
+    throw new Error(`Unexpected request to ${parsed.hostname}`);
+  });
+
+  const replies = () => posted.filter((call) => call.method === "chat.postMessage");
+
+  return { posted, replies, chief, worker, chiefBodies, workerBodies, failPosts };
+}
+
+const open = Harness.open;
+let harnesses: Harness[] = [];
+const realNow = Date.now.bind(Date);
+
+beforeEach(async () => {
+  harnesses = [];
+  vi.spyOn(Harness, "open").mockImplementation(async (...args) => {
+    const harness = await open(...args);
+    harnesses.push(harness);
+
+    return harness;
+  });
+  await reset();
+  await signIn();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("slack:profile", profile);
+    await state.storage.put("credential:anthropic", { type: "api_key", key: claudeToken });
+    await state.storage.delete("credential:openai");
+    await state.storage.delete("settings:default-model");
+    await state.storage.delete(CHIEF_KEY);
+  });
+});
+
+afterEach(async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async () => {
+    await harnesses.at(-1)?.close(BACKGROUND_CONTEXT);
+  });
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+});
+
+async function chiefRecord() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
+    state.storage.get<ChiefRecord>(CHIEF_KEY),
+  );
+}
+
+async function sessionCount() {
+  const response = await SELF.fetch("https://worker/api/sessions", { headers });
+
+  return (await response.json<unknown[]>()).length;
+}
+
+/** The chief's transcript entries, as the web app reads them. */
+async function chiefEntries() {
+  const record = await chiefRecord();
+  const response = await SELF.fetch(`https://worker/api/sessions/${record?.session}`, { headers });
+
+  return (await response.json<{ entries: { kind: string; data?: unknown; model?: unknown[] }[] }>())
+    .entries;
+}
+
+/** Send the chief a message in the web app, as the owner. */
+async function webPrompt(content: string) {
+  const record = await chiefRecord();
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${record?.session}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+  });
+
+  expect(response.status).toBeLessThan(300);
+}
+
+/** Move the clock `ms` past real time and fire the Agent's alarm. */
+async function advance(ms: number) {
+  const now = realNow();
+  vi.spyOn(Date, "now").mockImplementation(() => now + ms);
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+}
+
+const gate = () => {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+
+  return { open, opened };
+};
+
+it("decides who may drive the chief from Slack under either rule", () => {
+  const check = (change: Partial<SlackSenderCheck>): SlackSenderCheck => ({
+    user: "UOWNER",
+    members: ["UOWNER"],
+    sharedChannel: false,
+    knownThread: false,
+    ...change,
+  });
+
+  const cases: [Partial<SlackSenderCheck>, string, string][] = [
+    // [check, rule A ("listed"), rule B ("workspace")]
+    [{}, "ok", "ok"],
+    [{ user: "USTRANGER" }, "not_listed", "not_listed"],
+    [{ members: [] }, "no_members", "ok"],
+    [{ user: "USTRANGER", knownThread: true }, "not_listed", "ok"],
+    [{ sharedChannel: true }, "shared_channel", "ok"],
+  ];
+
+  const outcome = (decision: ReturnType<typeof slackSenderAllowed>) =>
+    decision.ok ? "ok" : decision.reason;
+
+  for (const [change, listed, workspace] of cases) {
+    expect(outcome(slackSenderAllowed("listed", check(change))), JSON.stringify(change)).toBe(
+      listed,
+    );
+    expect(outcome(slackSenderAllowed("workspace", check(change))), JSON.stringify(change)).toBe(
+      workspace,
+    );
+  }
+});
+
+it("formats tables and nested lists for Slack and splits long replies at safe boundaries", () => {
+  expect(
+    markdownToSlack(
+      "## Status\n\n| PR | State |\n| --- | :---: |\n| **#12** | merged |\n| #7 | open |\n\n- top\n  - nested\n    - deeper\n\nSee [the docs](https://example.com).",
+    ),
+  ).toBe(
+    [
+      "*Status*",
+      "",
+      "```",
+      "PR   State",
+      "---  ------",
+      "#12  merged",
+      "#7   open",
+      "```",
+      "",
+      "• top",
+      " • nested",
+      "  • deeper",
+      "",
+      "See <https://example.com|the docs>.",
+    ].join("\n"),
+  );
+
+  // Paragraphs are packed while they fit; nothing is dropped or truncated.
+  const paragraphs = ["a".repeat(60), "b".repeat(60), "c".repeat(60)].join("\n\n");
+  expect(splitSlackMessage(paragraphs, 130)).toEqual([
+    `${"a".repeat(60)}\n\n${"b".repeat(60)}`,
+    "c".repeat(60),
+  ]);
+
+  // A code block too long for one message is closed and reopened, never cut inside the fence.
+  const code = `\`\`\`ts\n${Array.from({ length: 6 }, (_, line) => `line ${line} ${"x".repeat(20)}`).join("\n")}\n\`\`\``;
+  const chunks = splitSlackMessage(code, 80);
+  expect(chunks.length).toBeGreaterThan(1);
+
+  for (const chunk of chunks) {
+    expect(chunk.length).toBeLessThanOrEqual(80);
+    expect(chunk.startsWith("```ts\n")).toBe(true);
+    expect(chunk.endsWith("\n```")).toBe(true);
+  }
+
+  expect(chunks.join("\n").match(/line \d/g)).toHaveLength(6);
+});
+
+it("delivers a DM into the chief, not a new session, and answers in its thread", async () => {
+  const { posted, replies, chiefBodies } = fake();
+  // Listing sessions creates the chief, as the web app does on first use.
+  const before = await sessionCount();
+  expect(await chiefRecord()).toBeDefined();
+
+  await dm("100.1", "<@UBOT> what is **this**?");
+  // Slack's retry of the same message is admitted once.
+  await dm("100.1", "<@UBOT> what is **this**?");
+
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  await expect.poll(() => posted.at(-1)?.method, { timeout: 5_000 }).toBe("reactions.remove");
+
+  expect(posted.map((call) => [call.method, call.body.name ?? call.body.text])).toEqual([
+    ["reactions.add", "eyes"],
+    ["chat.postMessage", "Done"],
+    ["reactions.remove", "eyes"],
+  ]);
+  expect(replies()[0]?.body).toMatchObject({ channel: "D0DM", thread_ts: "100.1" });
+
+  // No Slack session was started or mapped.
+  expect(await sessionCount()).toBe(before);
+
+  const mapped = await runInDurableObject(env.AGENT.getByName("owner"), async () =>
+    harnesses.at(-1)!.snapshot(SlackThreads, BACKGROUND_CONTEXT),
+  );
+
+  expect(Object.keys(mapped?.threads ?? {})).toEqual([]);
+
+  // The model reads a one-line header, then the message.
+  expect(chiefBodies).toHaveLength(1);
+  expect(chiefBodies[0]).toContain(
+    JSON.stringify("[Slack message from Ada Owner (<@UOWNER>) in a DM]\n\nwhat is **this**?").slice(
+      1,
+      -1,
+    ),
+  );
+  expect(chiefBodies[0]).not.toContain("Other people in this channel");
+
+  // The transcript keeps where it came from for the web app's label.
+  const entries = await chiefEntries();
+  expect(entries.find((entry) => entry.kind === "app.slack")?.data).toEqual({
+    channel: "D0DM",
+    threadTs: "100.1",
+    ts: "100.1",
+    userId: "UOWNER",
+    name: "Ada Owner",
+    place: "DM",
+  });
+}, 30_000);
+
+it("tells the chief when a channel can read the reply, and names files it can't attach", async () => {
+  const { replies, chiefBodies } = fake();
+
+  await mention("110.1", "look at this", {
+    files: [
+      {
+        id: "F1",
+        name: "notes.txt",
+        mimetype: "text/plain",
+        url_private: "https://files.slack.com/notes.txt",
+      },
+    ],
+  });
+
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({ channel: "C0CHAN", thread_ts: "110.1" });
+  expect(chiefBodies[0]).toContain(
+    JSON.stringify(
+      "[Slack message from Ada Owner (<@UOWNER>) in #eng]\nOther people in this channel can read your reply.\n\nlook at this\n\nNot attached (only images are supported): notes.txt",
+    ).slice(1, -1),
+  );
+}, 30_000);
+
+it("admits only listed members under the default rule, and never partners or shared channels", async () => {
+  const { posted, replies, chiefBodies } = fake();
+
+  await dm("200.1", "first");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+
+  // Unlisted, even replying in a thread the chief has taken; another team; a shared channel.
+  await dm("201.1", "hi", { user: "USTRANGER" });
+  await dm("202.1", "more", { user: "USTRANGER", thread_ts: "200.1" });
+  await dm("203.1", "hi", { team: "TOTHER" });
+  await slack(
+    {
+      type: "app_mention",
+      channel: "C0SHARED",
+      user: "UOWNER",
+      team: "THOME",
+      text: "hi",
+      ts: "205.1",
+    },
+    { is_ext_shared_channel: true },
+  );
+  // A listed teammate may.
+  await dm("206.1", "from a teammate", { user: "UPARTNER" });
+
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
+  const reached = chiefBodies.join("\n");
+  expect(reached).toContain("from a teammate");
+  expect(reached).not.toContain("USTRANGER");
+  expect(posted.some((call) => call.body.channel === "C0SHARED")).toBe(false);
+
+  // An empty members list admits nobody.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("slack:profile", { ...profile, members: [] });
+  });
+  const count = posted.length;
+  await dm("207.1", "anyone?");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(posted.length).toBe(count);
+}, 30_000);
+
+it("says in the thread when no model is connected", async () => {
+  const { replies } = fake();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+
+  await dm("300.1", "hello");
+
+  expect(replies()).toHaveLength(1);
+  expect(replies()[0]?.body.text).toContain("No model is connected");
+  expect(await chiefRecord()).toBeUndefined();
+});
+
+it("folds Slack and web messages into a running turn and answers each Slack thread once", async () => {
+  const { replies, chief, chiefBodies, posted } = fake();
+  const hold = gate();
+
+  // The first turn calls a tool and is held there while two more messages arrive.
+  chief.push(async () => {
+    await hold.opened;
+
+    return claude({ tool: "dolly", input: { action: "usage" } });
+  });
+  chief.push(text("Answer to all three"), text("Web only answer"));
+
+  await dm("400.1", "thread A");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(1);
+  await webPrompt("from the web app");
+  await mention("401.1", "thread B");
+  hold.open();
+
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
+  // The steers cut the silent first request short; the next request reads all three.
+  expect(chiefBodies[1]).toContain("thread A");
+  expect(chiefBodies[1]).toContain("from the web app");
+  expect(chiefBodies[1]).toContain("thread B");
+  // Thread A keeps its :eyes: until its answer is posted.
+  await expect
+    .poll(
+      () =>
+        posted.findIndex(
+          (call) => call.method === "reactions.remove" && call.body.channel === "D0DM",
+        ),
+      { timeout: 5_000 },
+    )
+    .toBeGreaterThan(
+      posted.findIndex(
+        (call) => call.method === "chat.postMessage" && call.body.channel === "D0DM",
+      ),
+    );
+  expect(
+    replies()
+      .map((call) => [call.body.channel, call.body.thread_ts, call.body.text])
+      .sort(),
+  ).toEqual([
+    ["C0CHAN", "401.1", "Answer to all three"],
+    ["D0DM", "400.1", "Answer to all three"],
+  ]);
+
+  // A turn with no Slack message in it is never posted to Slack.
+  await webPrompt("just the web");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(3);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(replies()).toHaveLength(2);
+}, 30_000);
+
+it("posts the chief's answer to a spawned task's report in the thread that asked", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const hold = gate();
+
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push(text("A worker is on it."), text("The worker found the cause."));
+
+  // The worker reports back once the chief has answered Slack.
+  let parent = "";
+  worker.push(async () => {
+    await hold.opened;
+
+    return claude({
+      tool: "send_to_session",
+      input: { id: parent, message: "Cause: a race in setup." },
+    });
+  });
+  worker.push(text("Reported."));
+
+  await dm("500.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  expect(replies()[0]?.body.text).toBe("A worker is on it.");
+  parent = String((await chiefRecord())?.session);
+  hold.open();
+
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(chiefBodies.at(-1)).toContain("Cause: a race in setup.");
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "500.1",
+    text: "The worker found the cause.",
+  });
+}, 40_000);
+
+it("posts the answer to a prompt the chief scheduled from Slack in that thread", async () => {
+  const { replies, chief } = fake();
+
+  chief.push(tool("schedule_prompt", { in_minutes: 5, prompt: "Check the deploy" }));
+  chief.push(text("I'll check in five minutes."), text("The deploy finished."));
+
+  await mention("600.1", "check the deploy in 5 minutes");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+
+  await abortAllDurableObjects();
+  await advance(6 * 60_000);
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "C0CHAN",
+    thread_ts: "600.1",
+    text: "The deploy finished.",
+  });
+}, 30_000);
+
+it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only tools", async () => {
+  const { replies, chief, chiefBodies } = fake();
+
+  chief.push(
+    tool("dolly", { action: "list_sessions" }),
+    tool("mcp", { code: "return 1 + 1" }),
+    tool("automations", { action: "list" }),
+    tool("connections", { action: "list" }),
+    text("Checked."),
+  );
+
+  await dm("700.1", "what's running?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  // Each request carries only the newest messages (the provider keeps the thread), so read all.
+  const last = chiefBodies.join("\n");
+  // list_sessions answered: the chief is a web-app session, so it may read others.
+  expect(last).toContain(String.raw`\"chief\":true`);
+  expect(last).not.toContain(MCP_REFUSAL.slice(0, 40));
+  expect(last).toContain(AUTOMATION_TOOL_TURN_REFUSAL.slice(0, 60));
+  expect(last).toContain(CONNECTIONS_TOOL_TURN_REFUSAL.slice(0, 60));
+  expect(chiefBodies[0]).not.toContain("MCP servers are not available in this session");
+}, 30_000);
+
+it("posts a long reply in order and resumes after a failed chunk without repeating one", async () => {
+  const { replies, chief, failPosts, posted } = fake();
+  const paragraph = (letter: string) => letter.repeat(3_000);
+
+  chief.push(text([paragraph("a"), paragraph("b"), paragraph("c")].join("\n\n")));
+  failPosts.set("b", 1);
+
+  await dm("800.1", "write a lot");
+  await expect
+    .poll(() => posted.some((call) => call.method === "failed"), { timeout: 15_000 })
+    .toBe(true);
+
+  await advance(10_000);
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(3);
+  expect(replies().map((call) => call.body.text)).toEqual([
+    paragraph("a"),
+    paragraph("b"),
+    paragraph("c"),
+  ]);
+  await expect.poll(() => posted.at(-1)?.method, { timeout: 5_000 }).toBe("reactions.remove");
+}, 30_000);

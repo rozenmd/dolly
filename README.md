@@ -12,13 +12,13 @@ It runs on the ChatGPT or Claude subscription you already pay for. You don't nee
 
 - Close your laptop: sessions run on Cloudflare, not in your terminal. Work survives restarts, and your files are saved at the end of every turn.
 
-- Start from anywhere: use the web app, a Slack DM or @-mention, or comment `/dolly fix the failing test` on a pull request. Add the **Review pull requests** automation in Settings > Automations and Dolly reviews each new PR and each push with inline comments, with a prompt and model you choose; findings on a PR a Dolly session opened go back to that session to fix. Your sessions show up on every device you sign in from.
+- Start from anywhere: use the web app, a Slack DM or @-mention to your chief of staff, or comment `/dolly fix the failing test` on a pull request. Add the **Review pull requests** automation in Settings > Automations and Dolly reviews each new PR and each push with inline comments, with a prompt and model you choose; findings on a PR a Dolly session opened go back to that session to fix. Your sessions show up on every device you sign in from.
 
 - Direct a team: agents delegate tasks to child sessions with `spawn_task`, which share the parent's checkout or get their own, and end their turn with `wait_for kind=session_turn`. A child reports back with `send_to_session`, and Dolly appends facts computed from its transcript; if a child's run dies, the parent is told. Coordinator mode, in the model menu, has a session delegate instead of doing the work itself.
 
 - Let it check back on its own: agents schedule their own follow-ups and wait on CI. "Push it and tell me when checks pass" is one prompt.
 
-- Bring your tools: add remote MCP servers (Linear, Sentry, your own) in Settings > Connections, signing in with OAuth or an API key. Or paste a server's plain URL (no tokens or query string) into a session and ask Dolly to add it; you still sign in yourself, and remove servers, in Settings. Sessions you start from the web app use them in code mode, as opencode does: the model writes a short program that searches and calls the servers' tools and returns only what it needs (Slack, GitHub and review sessions can't use them). Servers must use HTTPS, and their credentials stay in the Worker.
+- Bring your tools: add remote MCP servers (Linear, Sentry, your own) in Settings > Connections, signing in with OAuth or an API key. Or paste a server's plain URL (no tokens or query string) into a session and ask Dolly to add it; you still sign in yourself, and remove servers, in Settings. Sessions you start from the web app use them in code mode, as opencode does: the model writes a short program that searches and calls the servers' tools and returns only what it needs (GitHub, review and older Slack-started sessions can't use them). Servers must use HTTPS, and their credentials stay in the Worker.
 
 ## Ask for proof
 
