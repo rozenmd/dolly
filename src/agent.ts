@@ -8054,10 +8054,8 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        const children = yield* this.coordination.list(parent.value.id);
-        const child = children.children.find((candidate) => candidate.id === childId);
-
-        if (!child) return { error: "Not a direct child of this session" };
+        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+          return { error: "Not a direct child of this session" };
 
         const target = yield* this.conversation(childId);
 
@@ -8110,9 +8108,7 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        const children = yield* this.coordination.list(parent.value.id);
-
-        if (!children.children.some((candidate) => candidate.id === childId))
+        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
           return { error: "Not a direct child of this session" };
 
         const status = yield* this.coordination.status(parent.value.id, childId);

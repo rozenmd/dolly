@@ -203,34 +203,44 @@ async function digestOf(text: string) {
 const samePrompt = (child: Child, prompt: string, digest: string) =>
   child.digest === undefined ? child.content === prompt : child.digest === digest;
 
+type LiveTaskId = Awaited<ReturnType<Tx["scanTasks"]>>["items"][number]["id"];
+
 /**
- * The direct children of `parent` that are working, or have a working session under them: read
- * from the live tasks, not by visiting every child, so a session with hundreds of finished
- * children costs no more than one with a few. A task read: before the commit's first table write.
+ * The direct children of `parent` that are working, or have a working session under them, each
+ * with the live tasks that keep it working: read from the live tasks, not by visiting every
+ * child, so a session with hundreds of finished children costs no more than one with a few. By
+ * ownership, so a child no longer in Children (one an older version retired) can appear: callers
+ * match it against the children they list. A task read: before the commit's first table write.
  */
 export async function workingChildren(tx: Tx, parent: ConversationId) {
-  const working = new Set<string>();
-  const seen = new Set<string>();
+  const working = new Map<string, LiveTaskId[]>();
+  // Each conversation's child of `parent`, or null when it is under none.
+  const under = new Map<string, string | null>();
 
-  const visit = async (id: ConversationId) => {
-    if (seen.has(String(id))) return;
+  const childOf = async (id: ConversationId) => {
+    const known = under.get(String(id));
 
-    seen.add(String(id));
+    if (known !== undefined) return known;
 
     // Up the ownership chain to the child of `parent` it sits under, if any.
     let current: ConversationId | undefined = id;
+    let found: string | null = null;
 
     for (let hops = 0; current !== undefined && hops <= MAX_SPAWN_DEPTH; hops++) {
       const owner = await parentOf(tx, current);
 
       if (owner !== undefined && String(owner) === String(parent)) {
-        working.add(String(current));
+        found = String(current);
 
-        return;
+        break;
       }
 
       current = owner;
     }
+
+    under.set(String(id), found);
+
+    return found;
   };
 
   for (const status of LIVE)
@@ -243,7 +253,12 @@ export async function workingChildren(tx: Tx, parent: ConversationId) {
       do {
         const page = await tx.scanTasks(query, 100, cursor);
 
-        for (const task of page.items) await visit(task.conversationId);
+        for (const task of page.items) {
+          const child = await childOf(task.conversationId);
+
+          if (child !== null) working.set(child, [...(working.get(child) ?? []), task.id]);
+        }
+
         cursor = page.next;
       } while (cursor);
     }
@@ -847,9 +862,11 @@ export class Coordination {
 
     const now = this.now();
 
-    const subtree = yield* attempt("target.subtree", () =>
-      subtreeOf(this.harness, target, context),
-    );
+    // A direct child is busy while anything under it runs; any other recipient (a worker's
+    // parent, whose subtree holds the reporting worker itself) only while it runs.
+    const subtree = reached.child
+      ? yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context))
+      : [target];
 
     const status = yield* attempt("target.deliver", () =>
       conversation.commit(async (tx) => {
@@ -926,6 +943,19 @@ export class Coordination {
     return evidence;
   });
 
+  /** Whether `id` is one of `parent`'s direct children: listed or not, however many it has. */
+  isChild = Effect.fn("Coordination.isChild")(function* (
+    this: Coordination,
+    parent: ConversationId,
+    id: string,
+  ) {
+    const state = yield* attempt("children.read", () =>
+      this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT),
+    );
+
+    return findChild(state, id) !== undefined;
+  });
+
   list = Effect.fn("Coordination.list")(function* (this: Coordination, parent: ConversationId) {
     const state = yield* attempt("children.read", () =>
       this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT),
@@ -951,7 +981,7 @@ export class Coordination {
         state: working.has(String(child.id)) ? ("running" as const) : ("idle" as const),
       })),
       total: all.length,
-      running: working.size,
+      running: all.filter((child) => working.has(String(child.id))).length,
       ...(all.length > shown.length && { notShown: all.length - shown.length }),
     };
   });

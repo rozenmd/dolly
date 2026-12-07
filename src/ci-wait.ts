@@ -40,8 +40,14 @@ export const OWN_PULL_PROMPT =
 
 const MINUTE = 60_000;
 
-/** A no-id session_turn wait names at most this many idle children, and counts the rest. */
+/** A session_turn wait names at most this many sessions in a list, and counts the rest. */
 const IDLE_NAMED = 20;
+
+/** Session ids for a message: at most IDLE_NAMED of them, then how many more. */
+const sessionList = (ids: readonly ConversationId[]) =>
+  ids.length > IDLE_NAMED
+    ? `${ids.slice(0, IDLE_NAMED).join(", ")} and ${ids.length - IDLE_NAMED} more`
+    : ids.join(", ");
 
 const DEFAULT_TIMEOUT_MINUTES = 120;
 const MAX_TIMEOUT_MINUTES = 24 * 60;
@@ -155,9 +161,15 @@ type WaitResult = { outcome: CiWaitOutcome };
 
 /**
  * The sessions whose turn end a session_turn wait watches: `sessionId`, plus `others` when it
- * watches several and wakes on whichever ends first.
+ * watches several and wakes on whichever ends first. `children`: they are the waiting session's
+ * own working children (a wait with no session named), watched through the live tasks.
  */
-type SessionTarget = { kind: "session_turn"; sessionId: ConversationId; others?: ConversationId[] };
+type SessionTarget = {
+  kind: "session_turn";
+  sessionId: ConversationId;
+  others?: ConversationId[];
+  children?: true;
+};
 
 const watchedIds = (target: SessionTarget) => [target.sessionId, ...(target.others ?? [])];
 
@@ -271,7 +283,7 @@ const short = (sha: string) => sha.slice(0, 7);
 export function describeTarget(target: CiTarget | SessionTarget) {
   if (target.kind === "session_turn")
     return target.others?.length
-      ? `the first turn to end among sessions ${watchedIds(target).join(", ")}`
+      ? `the first turn to end among sessions ${sessionList(watchedIds(target))}`
       : `session ${target.sessionId}'s turn`;
 
   if (target.kind === "pr_checks") return `${target.repository}#${target.number} checks`;
@@ -1260,6 +1272,60 @@ async function awaitTurnEnd(
   }
 }
 
+/**
+ * awaitTurnEnd for a session's own working children, all at once: one read of the live tasks per
+ * change instead of a subtree walk per child, so watching hundreds costs about what watching one
+ * does. The first of `ids` with nothing live under it ends the watch.
+ */
+async function awaitChildTurnEnd(
+  harness: Harness,
+  ids: readonly ConversationId[],
+  waiter: ConversationId,
+  deadlineAt: number,
+  now: number,
+  context: Context,
+): Promise<{ id: ConversationId; watched: "idle" | "timed_out" }> {
+  const stop = new AbortController();
+
+  const timeout = new Promise<"timed_out">((resolve) => {
+    const timer = setTimeout(() => resolve("timed_out"), Math.max(0, deadlineAt - now));
+    stop.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  });
+
+  // One wait per live task, kept across rounds so a long run isn't subscribed to again.
+  const settling = new Map<string, Promise<void>>();
+
+  try {
+    for (;;) {
+      const working = await harness.commit((tx) => workingChildren(tx, waiter), context);
+      const ended = ids.find((id) => !working.has(String(id)));
+
+      if (ended !== undefined) return { id: ended, watched: "idle" };
+
+      for (const id of ids)
+        for (const task of working.get(String(id)) ?? [])
+          if (!settling.has(String(task))) {
+            const settled = harness.waitForTask(task, context).then(
+              () => {},
+              () => {},
+            );
+
+            settling.set(
+              String(task),
+              settled.then(() => {
+                settling.delete(String(task));
+              }),
+            );
+          }
+
+      if ((await Promise.race([timeout, ...settling.values()])) === "timed_out")
+        return { id: ids[0] ?? waiter, watched: "timed_out" };
+    }
+  } finally {
+    stop.abort();
+  }
+}
+
 const TURN_OUTCOME: Record<TurnOutcome, { wake: CiWaitOutcome; describe: string }> = {
   idle: { wake: "finished", describe: "idle (turn finished)" },
   failed: { wake: "failed", describe: "failed (the run ended on an error)" },
@@ -1275,8 +1341,11 @@ async function sessionTurnWake(
   target: ConversationId,
   watched: "idle" | "missing" | "timed_out",
   context: Context,
-  /** The other sessions the same wait watched, and the session that waited. */
-  also?: { others: ConversationId[]; waiter: ConversationId },
+  /**
+   * The other sessions the same wait watched, the session that waited, and whether they are its
+   * own children (then read together from the live tasks).
+   */
+  also?: { others: ConversationId[]; waiter: ConversationId; children?: boolean },
 ) {
   const conversation = await harness.conversation(target, context);
 
@@ -1343,20 +1412,47 @@ async function sessionTurnWake(
   // Several sessions were watched: say where each of the rest stands, so one whose turn ended at
   // the same moment isn't missed when the wait is registered again.
   if (also?.others.length) {
+    const children = also.children
+      ? await harness.commit((tx) => workingChildren(tx, also.waiter), context)
+      : undefined;
+
+    const isWorking = async (id: ConversationId) => {
+      if (children) return children.has(String(id));
+
+      const ids = (await subtreeOf(harness, id, context)).filter(
+        (session) => String(session) !== String(also.waiter),
+      );
+
+      return (await harness.commit((tx) => workingIn(tx, ids), context)) !== undefined;
+    };
+
+    // Those that ended too are named first, as they need reading; at most IDLE_NAMED in all.
     const states = await Promise.all(
-      also.others.map(async (id) => {
-        const ids = (await subtreeOf(harness, id, context)).filter(
-          (session) => String(session) !== String(also.waiter),
-        );
-
-        const working = await harness.commit((tx) => workingIn(tx, ids), context);
-
-        return `\`${id}\` ${working === undefined ? "idle: its turn ended too, read it with task_status" : "still working"}`;
-      }),
+      also.others.map(async (id) => ({ id, working: await isWorking(id) })),
     );
 
+    const ordered = [
+      ...states.filter((state) => !state.working),
+      ...states.filter((state) => state.working),
+    ];
+
+    const shown = ordered
+      .slice(0, IDLE_NAMED)
+      .map(
+        ({ id, working }) =>
+          `\`${id}\` ${working ? "still working" : "idle: its turn ended too, read it with task_status"}`,
+      );
+
+    const rest = ordered.slice(IDLE_NAMED);
+    const restIdle = rest.filter((state) => !state.working).length;
+
+    if (rest.length)
+      shown.push(
+        `${rest.length} more (${rest.length - restIdle} still working, ${restIdle} idle; list_children shows them)`,
+      );
+
     lines.push(
-      `The same wait also watched: ${states.join("; ")}. To wait for the next one, call wait_for kind session_turn again (with no session_id it watches your working children).`,
+      `The same wait also watched: ${shown.join("; ")}. To wait for the next one, call wait_for kind session_turn again (with no session_id it watches your working children).`,
     );
   }
 
@@ -1387,21 +1483,33 @@ function sessionTurnTask(getHarness: () => Harness, sessions: () => SessionWatch
             context,
           ).then((watched) => ({ id, watched }));
 
-        const first = await new Promise<Awaited<ReturnType<typeof watch>>>((resolve, reject) => {
-          let timedOut = 0;
+        const children = task.input.target.children === true;
 
-          for (const id of ids)
-            watch(id).then((result) => {
-              if (result.watched !== "timed_out") resolve(result);
-              else if (++timedOut === ids.length) resolve({ id: target, watched: "timed_out" });
-            }, reject);
-        });
+        const first: { id: ConversationId; watched: "idle" | "missing" | "timed_out" } = children
+          ? await awaitChildTurnEnd(
+              harness,
+              ids,
+              runtime.conversationId,
+              task.input.deadlineAt,
+              runtime.now(),
+              context,
+            )
+          : await new Promise<Awaited<ReturnType<typeof watch>>>((resolve, reject) => {
+              let timedOut = 0;
+
+              for (const id of ids)
+                watch(id).then((result) => {
+                  if (result.watched !== "timed_out") resolve(result);
+                  else if (++timedOut === ids.length) resolve({ id: target, watched: "timed_out" });
+                }, reject);
+            });
 
         const others = ids.filter((id) => String(id) !== String(first.id));
 
         const wake = await sessionTurnWake(harness, sessions(), first.id, first.watched, context, {
           others,
           waiter: runtime.conversationId,
+          children,
         });
 
         const conversation = await runtime.conversation(runtime.conversationId, context);
@@ -1572,7 +1680,11 @@ export class CiWaiter {
     const several = targets.length > 1 || !input.session_id?.trim() || !!input.session_ids?.length;
     const busy: ConversationId[] = [];
 
-    if (several)
+    // Implicit children were just read as working from the live tasks: no walk per child.
+    const implicit = !named.length;
+
+    if (implicit) busy.push(...targets);
+    else if (several)
       for (const target of targets) {
         const ids = await subtreeOfTarget(target);
 
@@ -1606,13 +1718,14 @@ export class CiWaiter {
       kind: "session_turn",
       sessionId: target,
       ...(others.length && { others }),
+      ...(implicit && { children: true as const }),
     };
 
-    const subtree = (await Promise.all(watched.map(subtreeOfTarget))).flat();
+    const subtree = implicit ? [] : (await Promise.all(watched.map(subtreeOfTarget))).flat();
 
     const registered = await conversation.commit(async (tx) => {
       // Task reads come before the commit's first table write.
-      const working = (await workingIn(tx, subtree)) !== undefined;
+      const working = implicit || (await workingIn(tx, subtree)) !== undefined;
       const waits = await tx.doc(CiWaits, conversationId);
       const previous = waits.current?.taskId;
 
