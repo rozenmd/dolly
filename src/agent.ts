@@ -5750,6 +5750,8 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
+    const started = performance.now();
+
     // During a rolling update an older worker may still send one version instead of a list.
     const offered = Array.isArray(validators) ? validators : [validators];
     const clientVersions = offered.every(Number.isSafeInteger) ? offered : [];
@@ -5766,16 +5768,16 @@ export class Agent extends DurableObject<Env> {
     if (conditional && held && Date.now() - held.builtAt < SESSIONS_TRUST_MS && !due && !verify)
       return { version, notModified: true, counts: held.counts };
 
-    const authoritative =
-      cold || !!(held && (due || Date.now() - held.builtAt >= SESSIONS_TRUST_MS));
+    // A PR-readiness deadline (`due`) only makes the cache stale; it must not turn the request
+    // into an uncached live build. The stored path marks a bounded expiry batch instead.
+    const authoritative = cold || !!(held && Date.now() - held.builtAt >= SESSIONS_TRUST_MS);
 
-    const { sessions, counts, mutated, mutationCause, expiresAt } = await this.buildSessions(
-      scope,
-      undefined,
-      authoritative,
-    );
+    const built = await this.buildSessions(scope, undefined, authoritative);
+    const buildMs = performance.now() - started;
+    const { sessions, counts, mutated, mutationCause, expiresAt } = built;
 
     const body = JSON.stringify(sessions);
+    const encodedAt = performance.now();
     this.invalidatePendingRows();
 
     const bump = () =>
@@ -5794,6 +5796,7 @@ export class Agent extends DurableObject<Env> {
     const filled = this.sessionsCache.get(scope);
     const baseline = filled?.version === version ? filled : undefined;
     const proof = listProof(this.ctx.storage, scope, body, counts);
+    const proofAt = performance.now();
     let reason: "drift" | "expired" | "no_baseline" | undefined;
     let notModified = false;
 
@@ -5841,6 +5844,21 @@ export class Agent extends DurableObject<Env> {
       expiresAt,
       builtAt: !verify && !authoritative && held ? held.builtAt : Date.now(),
     });
+
+    if (!verify)
+      console.info("session_list_page", {
+        event: "session_list_page",
+        scope,
+        path: built.path ?? "stored",
+        reason: built.reason,
+        rows: sessions.length,
+        dirty: this.sessionList.dirtyCount(),
+        buildMs: Math.max(0, Math.round(buildMs)),
+        encodeMs: Math.max(0, Math.round(encodedAt - started - buildMs)),
+        proofMs: Math.max(0, Math.round(proofAt - encodedAt)),
+        totalMs: this.elapsedMs(started),
+        notModified,
+      });
 
     return notModified
       ? { version, counts, notModified }
@@ -5982,11 +6000,21 @@ export class Agent extends DurableObject<Env> {
     globals: ListGlobals,
   ): Promise<SessionListSnapshot> {
     // The running dot changes without a write (a run starts or ends), so compare the live task
-    // graph with the stored flag and rebuild the rows it disagrees about.
-    this.sessionList.syncRunning(await this.runningIds());
+    // graph with the stored flag and rebuild the rows it disagrees about. Read the budget after
+    // this async scan: a writer can mark another row while it yields.
+    const running = await this.runningIds();
+
+    // A request may mark rows only up to DIRTY_LIMIT: beyond that the table would serve from the
+    // live fallback, so one list would turn every expiring PR row into a whole-table rebuild.
+    // The rest wait for the next request or the background drain.
+    let dirtyBudget = Math.max(0, DIRTY_LIMIT - this.sessionList.dirtyCount());
+
+    if (dirtyBudget > 0) this.sessionList.syncRunning(running, dirtyBudget);
 
     // A cached pull readiness that expired may no longer show `pr_ready` (attention.ts).
-    this.sessionList.markExpired(Date.now());
+    dirtyBudget = Math.max(0, DIRTY_LIMIT - this.sessionList.dirtyCount());
+
+    if (dirtyBudget > 0) this.sessionList.markExpired(Date.now(), dirtyBudget);
 
     // One row for a deep link: its build below is the rebuild a dirty row would get, and the
     // other dirty sessions keep their marks for the next full list.
@@ -6534,19 +6562,47 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
-      const complete = await this.sessionList.fillSlice(
-        MAINTENANCE_FILL_ROWS,
-        this.sessionsVersion,
-        redaction,
-        this.rowBuilder(pass),
-        budget,
-      );
+      let scanned = this.sessionList.fillScanComplete();
+      let rebuilt = 0;
+
+      if (!scanned) {
+        scanned = await this.sessionList.fillSlice(
+          MAINTENANCE_FILL_ROWS,
+          this.sessionsVersion,
+          redaction,
+          this.rowBuilder(pass),
+          budget,
+        );
+
+        if (scanned) this.sessionList.markFillScanned();
+      }
+
+      // The scan only proves every conversation was visited once. A writer can mark a row after
+      // the scan's snapshot, so drain in bounded slices before publishing completion; otherwise a
+      // completed fill with 1,000 dirty rows immediately sends every list to the live fallback.
+      if (scanned && this.sessionList.dirtyCount() > DIRTY_LIMIT) {
+        const remaining = MAINTENANCE_BUDGET_MS - (performance.now() - started);
+
+        if (remaining > 0)
+          rebuilt = await this.sessionList.rebuildDirty(
+            this.sessionsVersion,
+            redaction,
+            MAINTENANCE_DRAIN_ROWS,
+            this.rowBuilder(pass),
+            remaining,
+          );
+      }
+
+      const complete = scanned && this.sessionList.dirtyCount() <= DIRTY_LIMIT;
+
+      if (complete) this.sessionList.setFilled();
 
       console.info("session_list_fill", {
         event: "session_list_fill",
-        phase: complete ? "completed" : "progress",
+        phase: complete ? "completed" : scanned ? "draining" : "progress",
         rows: this.sessionList.size(),
         dirty: this.sessionList.dirtyCount(),
+        rebuilt,
         durationMs: this.elapsedMs(started),
         restarts: this.sessionListFillRun.restarts,
         complete,

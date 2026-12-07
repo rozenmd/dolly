@@ -80,6 +80,7 @@ const REDACTION_KEY = "redaction";
 const FILLED_KEY = "filled";
 const MARK_KEY = "dirty-mark";
 const FILL_CURSOR_KEY = "session-list:fill-cursor";
+const FILL_SCAN_KEY = "session-list:fill-scanned";
 const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
 const FILL_ACTIVE_KEY = "fill-active";
 const FILL_RESTARTS_KEY = "fill-restarts";
@@ -240,6 +241,24 @@ export class SessionListStore {
     this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILL_ACTIVE_KEY);
   }
 
+  /**
+   * The conversation scan finished, but a writer may have marked rows after the scan's snapshot.
+   * Keep filling until those marks are at or below DIRTY_LIMIT; only then is the table ready.
+   */
+  markFillScanned() {
+    this.setMeta(FILL_SCAN_KEY, "1");
+  }
+
+  fillScanComplete() {
+    return this.meta(FILL_SCAN_KEY) !== undefined;
+  }
+
+  /** Publish completion and forget the scan marker. */
+  setFilled(now = this.deps.now()) {
+    this.setMeta(FILLED_KEY, String(now));
+    this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILL_SCAN_KEY);
+  }
+
   /** Whether every row was built by this shape and against these secrets, and the fill finished. */
   ready(redaction: string) {
     return (
@@ -344,29 +363,47 @@ export class SessionListStore {
    * many rows it marked, so a caller that compares the table with a live build can skip when the
    * difference is only this.
    */
-  syncRunning(live: Iterable<string>) {
+  syncRunning(live: Iterable<string>, limit = Infinity) {
     const ids = [...live];
     const placeholders = ids.map(() => "?").join(",");
+    let remaining = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : -1;
     let marked = 0;
 
-    // Rows that were running and are not any more (a run ended without a writer reaching us).
-    marked += this.sql.exec(
-      `INSERT INTO session_list_dirty (id, at)
-       SELECT conversation_id, ? FROM session_list WHERE running = 1${
-         ids.length ? ` AND conversation_id NOT IN (${placeholders})` : ""
-       }
-       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
-      this.nextMark(),
-      ...ids,
-    ).rowsWritten;
+    if (remaining !== 0)
+      // Rows that were running and are not any more (a run ended without a writer reaching us).
+      // A row already waiting for a rebuild needs no newer mark: moving its mark forward would
+      // make an in-flight fill unable to clear it.
+      marked += this.sql.exec(
+        `INSERT INTO session_list_dirty (id, at)
+         SELECT conversation_id, ? FROM session_list WHERE running = 1${
+           ids.length ? ` AND conversation_id NOT IN (${placeholders})` : ""
+         } AND NOT EXISTS (
+           SELECT 1 FROM session_list_dirty d
+           WHERE d.id = session_list.conversation_id OR d.id = session_list.public_id
+         )
+         LIMIT ?`,
+        this.nextMark(),
+        ...ids,
+        remaining,
+      ).rowsWritten;
+
+    remaining = remaining < 0 ? -1 : Math.max(0, remaining - marked);
 
     for (const id of ids) {
+      if (remaining === 0) break;
+
       const row = this.sql
         .exec<{ running: number }>("SELECT running FROM session_list WHERE conversation_id = ?", id)
         .toArray()[0];
 
       // A session that started running, or one the table has no row for yet.
-      if (row?.running === 0 || row === undefined) marked += this.markDirty([id]);
+      if ((row?.running === 0 || row === undefined) && !this.dirtyFor(String(id))) {
+        const added = this.markDirty([id]);
+
+        marked += added;
+
+        if (remaining > 0) remaining = Math.max(0, remaining - added);
+      }
     }
 
     return marked;
@@ -376,14 +413,23 @@ export class SessionListStore {
    * Rows whose cached pull readiness expired: their `pr_ready` attention may no longer stand
    * (attention.ts READY_FRESH_MS). Cheap: one indexed range query per list response.
    */
-  markExpired(now = this.deps.now()) {
+  markExpired(now = this.deps.now(), limit = Infinity) {
+    const budget = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : -1;
+
+    if (budget === 0) return 0;
+
     return this.sql.exec(
       `INSERT INTO session_list_dirty (id, at)
        SELECT conversation_id, ? FROM session_list
        WHERE ready_expires IS NOT NULL AND ready_expires <= ?
-       ON CONFLICT (id) DO UPDATE SET at = excluded.at`,
+       AND NOT EXISTS (
+         SELECT 1 FROM session_list_dirty d
+         WHERE d.id = session_list.conversation_id OR d.id = session_list.public_id
+       )
+       LIMIT ?`,
       this.nextMark(),
       now,
+      budget,
     ).rowsWritten;
   }
 
@@ -830,7 +876,7 @@ export class SessionListStore {
       return false;
 
     this.setMeta(REDACTION_KEY, redaction);
-    this.setMeta(FILLED_KEY, String(this.deps.now()));
+    this.markFillScanned();
     await this.deps.storage.delete(FILL_CURSOR_KEY);
 
     return true;
@@ -890,7 +936,7 @@ export class SessionListStore {
 
     this.setMeta(REDACTION_KEY, redaction);
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
-    this.setMeta(FILLED_KEY, String(this.deps.now()));
+    this.setFilled();
 
     return true;
   }
@@ -1024,7 +1070,12 @@ export class SessionListStore {
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
     this.setMeta(REDACTION_KEY, redaction);
 
-    if (complete) this.setMeta(FILLED_KEY, String(this.deps.now()));
+    if (complete) {
+      // A writer can mark a row after the build's snapshot. A full live build is then a completed
+      // scan, not a ready table: let the bounded fill drain the remaining marks.
+      if (this.dirtyCount() <= DIRTY_LIMIT) this.setFilled();
+      else this.markFillScanned();
+    }
 
     return true;
   }

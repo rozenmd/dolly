@@ -893,6 +893,240 @@ it("drives a dirty fill to ready from the alarm with no further list requests", 
   }
 });
 
+it("keeps draining a completed scan until concurrent marks are below the limit", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const ids = await agent["harness"].commit(async (tx) => {
+      const created: ConversationId[] = [];
+
+      for (let index = 0; index < 120; index++)
+        created.push((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt(globals.redaction);
+
+    const pass = await agent["beginPass"](globals, true);
+
+    pass.fill = true;
+
+    let built = 0;
+
+    const build = async (id: ConversationId) => {
+      const row = await agent["buildStoredRow"](id, pass);
+
+      // A writer marks a row after the scan's snapshot; its mark is newer than the snapshot and
+      // cannot be cleared by this scan.
+      agent["sessionList"].markDirty([String(ids[built])]);
+      built += 1;
+
+      return row;
+    };
+
+    const scanned = await agent["sessionList"].fillSlice(
+      500,
+      agent["sessionsVersion"],
+      globals.redaction,
+      build,
+    );
+
+    const afterScan = {
+      scanned,
+      scanComplete: agent["sessionList"].fillScanComplete(),
+      filled: agent["sessionList"].ready(globals.redaction),
+      dirty: agent["sessionList"].dirtyCount(),
+    };
+
+    let calls = 0;
+
+    while (!agent["sessionList"].ready(globals.redaction) && calls < 10) {
+      await agent["fillTask"](globals.redaction, globals);
+      calls += 1;
+    }
+
+    const served = await agent["storedSessions"]("all", undefined, globals);
+
+    return {
+      afterScan,
+      calls,
+      ready: agent["sessionList"].ready(globals.redaction),
+      dirty: agent["sessionList"].dirtyCount(),
+      path: served.path,
+      rows: served.sessions.length,
+    };
+  });
+
+  expect(result.afterScan).toEqual({
+    scanned: true,
+    scanComplete: true,
+    filled: false,
+    dirty: 120,
+  });
+  expect(result.calls).toBeGreaterThan(1);
+  expect(result.ready).toBe(true);
+  expect(result.dirty).toBe(0);
+  expect(result.path).toBe("stored");
+  expect(result.rows).toBe(120);
+});
+
+it("does not publish a full live build ready with a writer backlog", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const ids = await agent["harness"].commit(async (tx) => {
+      const created: ConversationId[] = [];
+
+      for (let index = 0; index < 120; index++)
+        created.push((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    const globals = await agent["listGlobals"]();
+    const refresh = agent["refreshPullsFrom"].bind(agent);
+
+    // A writer marks rows after the full live build took its dirty snapshot.
+    agent["refreshPullsFrom"] = async (rows) => {
+      agent["sessionList"].markDirty(ids.map(String));
+      await refresh(rows);
+    };
+
+    await agent["liveSessions"]("all", undefined, globals);
+    agent["refreshPullsFrom"] = refresh;
+
+    const afterLive = {
+      ready: agent["sessionList"].ready(globals.redaction),
+      scanComplete: agent["sessionList"].fillScanComplete(),
+      dirty: agent["sessionList"].dirtyCount(),
+    };
+
+    let calls = 0;
+
+    while (!agent["sessionList"].ready(globals.redaction) && calls < 10) {
+      await agent["fillTask"](globals.redaction, globals);
+      calls += 1;
+    }
+
+    const afterFill = {
+      ready: agent["sessionList"].ready(globals.redaction),
+      dirty: agent["sessionList"].dirtyCount(),
+      running: state.storage.sql
+        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM session_list WHERE running = 1")
+        .toArray()[0]?.count,
+      expired: state.storage.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM session_list WHERE ready_expires IS NOT NULL AND ready_expires <= ?",
+          Date.now(),
+        )
+        .toArray()[0]?.count,
+    };
+
+    const served = await agent["storedSessions"]("all", undefined, globals);
+
+    return {
+      afterLive,
+      afterFill,
+      calls,
+      ready: agent["sessionList"].ready(globals.redaction),
+      dirty: agent["sessionList"].dirtyCount(),
+      path: served.path,
+      rows: served.sessions.length,
+    };
+  });
+
+  expect(result.afterLive).toEqual({ ready: false, scanComplete: true, dirty: 120 });
+  expect(result.afterFill).toEqual({ ready: true, dirty: 20, running: 0, expired: 0 });
+  expect(result.calls).toBeGreaterThan(1);
+  expect(result.ready).toBe(true);
+  expect(result.dirty).toBe(0);
+  expect(result.path).toBe("stored");
+  expect(result.rows).toBe(120);
+});
+
+it("rechecks the dirty budget after the async running scan", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const ids = await agent["harness"].commit(async (tx) => {
+      const created: ConversationId[] = [];
+
+      for (let index = 0; index < 120; index++)
+        created.push((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    const globals = await agent["listGlobals"]();
+
+    await agent["liveSessions"]("all", undefined, globals);
+
+    // 49 marks, two rows whose stored running flag needs clearing. The running scan itself
+    // marks one more row, leaving exactly one budget slot at the old (pre-scan) value.
+    agent["sessionList"].markDirty(ids.slice(2, 51).map(String));
+    state.storage.sql.exec(
+      "UPDATE session_list SET running = 1 WHERE conversation_id IN (?, ?)",
+      String(ids[0]),
+      String(ids[1]),
+    );
+    const runningIds = agent["runningIds"];
+
+    agent["runningIds"] = async () => {
+      agent["sessionList"].markDirty([String(ids[0])]);
+
+      return [];
+    };
+
+    try {
+      const served = await agent["storedSessions"]("all", undefined, globals);
+
+      return {
+        path: served.path,
+        dirty: agent["sessionList"].dirtyCount(),
+        rows: served.sessions.length,
+      };
+    } finally {
+      agent["runningIds"] = runningIds;
+    }
+  });
+
+  expect(result.path).toBe("stored");
+  expect(result.dirty).toBe(0);
+  expect(result.rows).toBe(120);
+});
+
+it("keeps a mass expiry on the stored path by bounding request-path marks", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const ids = await agent["harness"].commit(async (tx) => {
+      const created: ConversationId[] = [];
+
+      for (let index = 0; index < 120; index++)
+        created.push((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    const globals = await agent["listGlobals"]();
+
+    await agent["liveSessions"]("all", undefined, globals);
+
+    // Every cached PR readiness expires together. Before the bound this marked all 120 rows and
+    // sent the next list through the full live fallback.
+    state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+
+    const served = await agent["storedSessions"]("all", undefined, globals);
+
+    return {
+      ids: ids.length,
+      path: served.path,
+      rows: served.sessions.length,
+      dirty: agent["sessionList"].dirtyCount(),
+    };
+  });
+
+  expect(result.ids).toBe(120);
+  expect(result.path).toBe("stored");
+  expect(result.rows).toBe(120);
+  expect(result.dirty).toBe(0);
+});
+
 async function list() {
   const response = await SELF.fetch("https://worker/api/sessions", { headers });
 

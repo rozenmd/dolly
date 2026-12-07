@@ -285,6 +285,22 @@ suite("session list benchmark", async () => {
         };
       }
 
+      // A mass PR-readiness expiry: one list must not turn every expired row into a full live
+      // fallback. The request marks a bounded batch, rebuilds it, and still serves stored.
+      state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+      Object.assign(counts, counter());
+      const expiryStart = performance.now();
+      const expired = await agent["storedSessions"]("all", undefined, globals);
+      const expiryMs = performance.now() - expiryStart;
+
+      const expiry = {
+        ms: expiryMs,
+        path: expired.path,
+        dirty: agent["sessionList"].dirtyCount(),
+        rows: expired.sessions.length,
+        counts: { ...counts },
+      };
+
       // The cost of a deploy that changes the row shape: every row is rebuilt before the table is
       // served again (the fill above is the same work, in slices).
       agent["sessionList"].markAllDirty();
@@ -338,6 +354,7 @@ suite("session list benchmark", async () => {
         warmCounts,
         scopes,
         stored,
+        expiry,
         fill: { ms: fillMs, filled, rows: fillRows },
         chunk: { ms: chunkMs, rows: chunkRows, counts: chunkCounts },
         backfill: { ms: backfillMs, rows: backfillRows, counts: backfillCounts },
