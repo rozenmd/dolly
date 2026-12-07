@@ -3492,6 +3492,10 @@ export class Agent extends DurableObject<Env> {
 
     const now = Date.now();
 
+    const childKeys = new Set(
+      Object.values(children?.children ?? {}).map((child) => `session:${child.id}`),
+    );
+
     for (const entry of entries) {
       if (entry.kind === SLACK_ENTRY_KIND) {
         const data = decodeSlackEntry(entry.data);
@@ -3510,11 +3514,7 @@ export class Agent extends DurableObject<Env> {
       if (!state || !origin) continue;
 
       // A spawned task's reports reach the thread only while the chief still keeps the task.
-      if (
-        origin.child &&
-        !Object.values(children?.children ?? {}).some((child) => key === `session:${child.id}`)
-      )
-        continue;
+      if (origin.child && !childKeys.has(key)) continue;
 
       for (const thread of origin.threads) if (threadLive(state, thread, now)) relayed.add(thread);
     }

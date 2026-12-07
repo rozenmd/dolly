@@ -58,6 +58,51 @@ export const MAX_SPAWN_DEPTH = 2;
 /** list_children and the children HTTP route show at most this many, newest first, and a count. */
 export const CHILDREN_LISTED = 50;
 
+/**
+ * A session's Children document keeps at most this many children, and at most CHILDREN_BYTES of
+ * them: it is one stored value (2 MB at most), rewritten on every spawn and read on every list,
+ * wait and status. A spawn past either bound forgets the oldest settled children (pruneChildren).
+ */
+export const CHILDREN_KEPT = 500;
+export const CHILDREN_BYTES = 256 * 1024;
+
+const recordBytes = (key: string, child: unknown) => key.length + JSON.stringify(child).length + 4;
+
+/**
+ * Forget the oldest settled children while the document is past CHILDREN_KEPT or CHILDREN_BYTES.
+ * A child still working (or with work under it) is never forgotten, nor is `keep`. A forgotten
+ * child stays a session: it leaves list_children and the HTTP children routes, task_status and
+ * send_to_session reach it only as any other session, cancel_task and a no-id wait no longer
+ * cover it, a retry of its requestId spawns anew, and a Slack thread stops hearing its reports.
+ */
+export function pruneChildren(
+  state: ChildrenState,
+  working: ReadonlyMap<string, unknown>,
+  keep: string,
+) {
+  const entries = Object.entries(state.children);
+  let count = entries.length;
+  let bytes = entries.reduce((sum, [key, child]) => sum + recordBytes(key, child), 0);
+  const pruned: string[] = [];
+
+  if (count <= CHILDREN_KEPT && bytes <= CHILDREN_BYTES) return pruned;
+
+  entries.sort(([, a], [, b]) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+
+  for (const [key, child] of entries) {
+    if (count <= CHILDREN_KEPT && bytes <= CHILDREN_BYTES) break;
+
+    if (key === keep || working.has(String(child.id))) continue;
+
+    bytes -= recordBytes(key, child);
+    count--;
+    delete state.children[key];
+    pruned.push(String(child.id));
+  }
+
+  return pruned;
+}
+
 /** A worker that reported this recently doesn't need the server repeating it. */
 const REPORT_GRACE_MS = 2 * 60_000;
 
@@ -513,11 +558,15 @@ export class Coordination {
     return this.deps.now?.() ?? Date.now();
   }
 
-  /** Whether a session or any session under it is working. */
+  /**
+   * Whether a session or any session under it is working: from the live tasks, so a session with
+   * hundreds of children costs no more than one with none.
+   */
   private async subtreeWorking(id: ConversationId, context: Context) {
-    const ids = await subtreeOf(this.harness, id, context);
-
-    return (await this.harness.commit((tx) => workingIn(tx, ids), context)) !== undefined;
+    return this.harness.commit(
+      async (tx) => (await isWorking(tx, id)) || (await workingChildren(tx, id)).size > 0,
+      context,
+    );
   }
 
   private async link(id: string) {
@@ -724,6 +773,13 @@ export class Coordination {
             error: `spawn_task refused: this session is already ${depth} spawn hops from a human-created session (max ${MAX_SPAWN_DEPTH}). Do the work here, or report back to your parent instead of delegating further.`,
           };
 
+        // At a bound, which children are working: a task read, so before the first write.
+        const crowded =
+          Object.keys(state.children).length >= CHILDREN_KEPT ||
+          JSON.stringify(state.children).length >= CHILDREN_BYTES - 1024;
+
+        const working = crowded ? await workingChildren(tx, parent) : undefined;
+
         const anchor = await tx.createTask(Anchor, null, {
           ownership: { kind: "conversation" },
           background: true,
@@ -781,6 +837,8 @@ export class Coordination {
           mode,
           createdAt: now,
         };
+
+        if (working) pruneChildren(state, working, key);
         spawned = child.id;
 
         return { ok: true, taskId: String(child.id), model, url: "", createdAt: now };
