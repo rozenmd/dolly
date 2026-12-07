@@ -730,7 +730,7 @@ export class Agent extends DurableObject<Env> {
     },
     title: (id) => this.sessionTitle(id),
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
-    retiresSettledChildren: async (id) =>
+    childrenAskOwner: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
     workerSettings: (id) => this.workerSettings(id),
     modelUnavailable: (model) =>
@@ -3492,6 +3492,10 @@ export class Agent extends DurableObject<Env> {
 
     const now = Date.now();
 
+    const childKeys = new Set(
+      Object.values(children?.children ?? {}).map((child) => `session:${child.id}`),
+    );
+
     for (const entry of entries) {
       if (entry.kind === SLACK_ENTRY_KIND) {
         const data = decodeSlackEntry(entry.data);
@@ -3510,11 +3514,7 @@ export class Agent extends DurableObject<Env> {
       if (!state || !origin) continue;
 
       // A spawned task's reports reach the thread only while the chief still keeps the task.
-      if (
-        origin.child &&
-        !Object.values(children?.children ?? {}).some((child) => key === `session:${child.id}`)
-      )
-        continue;
+      if (origin.child && !childKeys.has(key)) continue;
 
       for (const thread of origin.threads) if (threadLive(state, thread, now)) relayed.add(thread);
     }
@@ -3574,7 +3574,7 @@ export class Agent extends DurableObject<Env> {
       state.origins[source.key] = {
         threads: [...new Set([...(previous?.threads ?? []), ...threads])],
         at: Date.now(),
-        // A follow-up to a spawned task keeps it a child: its origin still ends at retirement.
+        // A follow-up to a spawned task keeps it a child: its origin ends if it leaves Children.
         ...((source.child || previous?.child) && { child: true }),
       };
     }, BACKGROUND_CONTEXT);
@@ -7983,6 +7983,7 @@ export class Agent extends DurableObject<Env> {
 
         // Titles are the task's first line, which can carry a secret like any other text.
         return {
+          ...listed,
           children: listed.children.map((child) => ({
             ...child,
             title: redact(child.title, secrets),
@@ -8053,10 +8054,8 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        const children = yield* this.coordination.list(parent.value.id);
-        const child = children.children.find((candidate) => candidate.id === childId);
-
-        if (!child) return { error: "Not a direct child of this session" };
+        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+          return { error: "Not a direct child of this session" };
 
         const target = yield* this.conversation(childId);
 
@@ -8109,9 +8108,7 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        const children = yield* this.coordination.list(parent.value.id);
-
-        if (!children.children.some((candidate) => candidate.id === childId))
+        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
           return { error: "Not a direct child of this session" };
 
         const status = yield* this.coordination.status(parent.value.id, childId);

@@ -188,9 +188,7 @@ describe("session transcript", () => {
       ),
     ).toBe("abc");
     expect(spawnedThreadId("spawn_task", "done", '{"id":"old","model":"gpt-6-sol"}')).toBe("old");
-    expect(
-      spawnedThreadId("spawn_task", "done", "Child limit reached (32 per session)"),
-    ).toBeNull();
+    expect(spawnedThreadId("spawn_task", "done", "Session not found")).toBeNull();
     expect(spawnedThreadId("spawn_task", "running", "Spawned task `abc`")).toBeNull();
   });
 
