@@ -730,7 +730,7 @@ export class Agent extends DurableObject<Env> {
     },
     title: (id) => this.sessionTitle(id),
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
-    retiresSettledChildren: async (id) =>
+    childrenAskOwner: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
     workerSettings: (id) => this.workerSettings(id),
     modelUnavailable: (model) =>
@@ -3574,7 +3574,7 @@ export class Agent extends DurableObject<Env> {
       state.origins[source.key] = {
         threads: [...new Set([...(previous?.threads ?? []), ...threads])],
         at: Date.now(),
-        // A follow-up to a spawned task keeps it a child: its origin still ends at retirement.
+        // A follow-up to a spawned task keeps it a child: its origin ends if it leaves Children.
         ...((source.child || previous?.child) && { child: true }),
       };
     }, BACKGROUND_CONTEXT);
@@ -7983,6 +7983,7 @@ export class Agent extends DurableObject<Env> {
 
         // Titles are the task's first line, which can carry a secret like any other text.
         return {
+          ...listed,
           children: listed.children.map((child) => ({
             ...child,
             title: redact(child.title, secrets),

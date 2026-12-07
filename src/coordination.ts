@@ -55,11 +55,8 @@ import {
 /** A session at this spawn depth may not spawn further: a spawned child may spawn one grandchild. */
 export const MAX_SPAWN_DEPTH = 2;
 
-/** Children working at once. Each is a model run and often a sandbox, so this is bounded. */
-export const MAX_WORKING = 8;
-
-/** Children one session may start over its lifetime, or keep at once if it retires settled ones. */
-export const MAX_CHILDREN = 32;
+/** list_children and the children HTTP route show at most this many, newest first, and a count. */
+export const CHILDREN_LISTED = 50;
 
 /** A worker that reported this recently doesn't need the server repeating it. */
 const REPORT_GRACE_MS = 2 * 60_000;
@@ -71,8 +68,6 @@ const BEACON_THROTTLE_MS = 10 * 60_000;
 const EVIDENCE_SCAN_ENTRIES = 2_000;
 
 export type ChildMode = "ask" | "code" | "scratch";
-
-const WORKING_LIMIT = `${MAX_WORKING} child sessions are already working. Wait for one with wait_for kind session_turn, or stop one with cancel_task.`;
 
 /** Pi's ownership edges are authoritative for ancestry and recursive cancellation. */
 export const SessionIndex = defineDoc<{ ids: Record<string, ConversationId> }>({
@@ -86,8 +81,16 @@ export const SessionIndex = defineDoc<{ ids: Record<string, ConversationId> }>({
 type Child = {
   id: ConversationId;
   model: string;
-  /** The task as the parent wrote it, without the worker briefing. */
-  content: string;
+  /**
+   * The task as the parent wrote it, without the worker briefing. Only children recorded before
+   * titles and digests: a session may have hundreds of children, and every prompt kept here would
+   * grow this one document past what a stored value may hold.
+   */
+  content?: string;
+  /** The task's first line, as list_children and the sidebar title it. */
+  title?: string;
+  /** SHA-256 of the task, so a retry with the same requestId is matched to it. */
+  digest?: string;
   /** Absent for children started before modes existed: they had their own checkout. */
   mode?: ChildMode;
   createdAt?: number;
@@ -186,6 +189,67 @@ const findChild = (state: ChildrenState | undefined, id: ConversationId | string
   Object.values(state?.children ?? {}).find((child) => String(child.id) === String(id));
 
 const title = (content: string) => content.trim().split("\n")[0]?.slice(0, 80) ?? "";
+
+/** A child's title, from its record of either shape. */
+const titleOf = (child: Child) => child.title ?? title(child.content ?? "");
+
+async function digestOf(text: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Whether a stored child is the one `prompt` asked for. */
+const samePrompt = (child: Child, prompt: string, digest: string) =>
+  child.digest === undefined ? child.content === prompt : child.digest === digest;
+
+/**
+ * The direct children of `parent` that are working, or have a working session under them: read
+ * from the live tasks, not by visiting every child, so a session with hundreds of finished
+ * children costs no more than one with a few. A task read: before the commit's first table write.
+ */
+export async function workingChildren(tx: Tx, parent: ConversationId) {
+  const working = new Set<string>();
+  const seen = new Set<string>();
+
+  const visit = async (id: ConversationId) => {
+    if (seen.has(String(id))) return;
+
+    seen.add(String(id));
+
+    // Up the ownership chain to the child of `parent` it sits under, if any.
+    let current: ConversationId | undefined = id;
+
+    for (let hops = 0; current !== undefined && hops <= MAX_SPAWN_DEPTH; hops++) {
+      const owner = await parentOf(tx, current);
+
+      if (owner !== undefined && String(owner) === String(parent)) {
+        working.add(String(current));
+
+        return;
+      }
+
+      current = owner;
+    }
+  };
+
+  for (const status of LIVE)
+    for (const query of [
+      { status, background: false },
+      { status, kind: DELIVERY },
+    ]) {
+      let cursor: Parameters<Tx["scanTasks"]>[2];
+
+      do {
+        const page = await tx.scanTasks(query, 100, cursor);
+
+        for (const task of page.items) await visit(task.conversationId);
+        cursor = page.next;
+      } while (cursor);
+    }
+
+  return working;
+}
 
 const LIVE = ["pending", "running", "waiting", "sleeping", "completing"] as const;
 
@@ -374,10 +438,10 @@ export type CoordinationDeps = {
   /** A session's title, as the sidebar shows it. */
   title?: (id: ConversationId) => Promise<string | undefined>;
   /**
-   * Whether a session at the child cap forgets its settled children instead of refusing: the
-   * chief of staff, which delegates for as long as the instance lives.
+   * Whether a session's children keep ask_owner: the chief of staff's, whose delegations start
+   * workspaces of their own. Other workers hand decisions to their parent.
    */
-  retiresSettledChildren?: (id: ConversationId) => Promise<boolean>;
+  childrenAskOwner?: (id: ConversationId) => Promise<boolean>;
   /**
    * The owner's worker settings for a session's new children (Agent.workerSettings): the model
    * they get when spawn_task names none, if it is usable now, and their effort, speed and
@@ -432,19 +496,6 @@ export class Coordination {
 
   private now() {
     return this.deps.now?.() ?? Date.now();
-  }
-
-  /** Each direct child of `parent` with the sessions under it, keyed by child id. */
-  private async subtrees(parent: ConversationId | undefined, context: Context) {
-    const subtrees = new Map<string, ConversationId[]>();
-
-    if (parent === undefined) return subtrees;
-    const state = await this.harness.snapshot(Children, parent, context);
-
-    for (const child of Object.values(state?.children ?? {}))
-      subtrees.set(String(child.id), await subtreeOf(this.harness, child.id, context));
-
-    return subtrees;
   }
 
   /** Whether a session or any session under it is working. */
@@ -522,7 +573,7 @@ export class Coordination {
 
     const record = findChild(await this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT), id);
 
-    return record ? title(record.content) : undefined;
+    return record ? titleOf(record) : undefined;
   };
 
   spawn = Effect.fn("Coordination.spawn")(function* (
@@ -617,11 +668,11 @@ export class Coordination {
     }
 
     const now = this.now();
-    const subtrees = yield* attempt("children.subtrees", () => this.subtrees(parent, context));
+    const digest = yield* Effect.promise(() => digestOf(input.prompt));
 
-    const retires = yield* attempt(
-      "children.retire",
-      async () => (await this.deps.retiresSettledChildren?.(parent)) === true,
+    const keepsAskOwner = yield* attempt(
+      "children.ask_owner",
+      async () => (await this.deps.childrenAskOwner?.(parent)) === true,
     );
 
     // The child this call created, not one an earlier call with the same requestId did.
@@ -638,7 +689,7 @@ export class Coordination {
 
           // A retry that names no model gets the child it created, even if the default it
           // resolved to (the worker model or the parent's model) has changed since.
-          return existing.content === input.prompt &&
+          return samePrompt(existing, input.prompt, digest) &&
             (input.model === undefined || existing.model === model)
             ? {
                 ok: true,
@@ -657,25 +708,6 @@ export class Coordination {
             ok: false,
             error: `spawn_task refused: this session is already ${depth} spawn hops from a human-created session (max ${MAX_SPAWN_DEPTH}). Do the work here, or report back to your parent instead of delegating further.`,
           };
-
-        const full = Object.keys(state.children).length >= MAX_CHILDREN;
-
-        if (full && !retires)
-          return { ok: false, error: `Child limit reached (${MAX_CHILDREN} per session)` };
-
-        // Task reads come before the commit's first table write.
-        let working = 0;
-        const settled: string[] = [];
-
-        for (const [key, child] of Object.entries(state.children))
-          if (await workingIn(tx, subtrees.get(String(child.id)) ?? [child.id])) working++;
-          else settled.push(key);
-
-        if (working >= MAX_WORKING) return { ok: false, error: WORKING_LIMIT };
-
-        // At most MAX_WORKING children are working, so this frees most of the cap. A retired
-        // child stays a session the chief can reach by id; it only leaves this list.
-        if (full) for (const key of settled) delete state.children[key];
 
         const anchor = await tx.createTask(Anchor, null, {
           ownership: { kind: "conversation" },
@@ -709,7 +741,7 @@ export class Coordination {
 
         // Only top-level sessions flag the owner (attention.ts): a worker's decisions go to its
         // parent. The chief's delegations start workspaces of their own, so they keep it.
-        if (!retires)
+        if (!keepsAskOwner)
           (await tx.doc(AgentDoc, child.id)).modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
 
         await tx.createTask(
@@ -729,7 +761,8 @@ export class Coordination {
         state.children[key] = {
           id: child.id,
           model,
-          content: input.prompt,
+          title: title(input.prompt),
+          digest,
           mode,
           createdAt: now,
         };
@@ -814,22 +847,13 @@ export class Coordination {
 
     const now = this.now();
 
-    // A follow-up that starts an idle child's run takes one of the parent's working slots.
-    const subtrees = yield* attempt("children.subtrees", () =>
-      this.subtrees(reached.child ? caller : undefined, context),
+    const subtree = yield* attempt("target.subtree", () =>
+      subtreeOf(this.harness, target, context),
     );
 
     const status = yield* attempt("target.deliver", () =>
       conversation.commit(async (tx) => {
-        const busy = await workingIn(tx, subtrees.get(String(target)) ?? [target]);
-
-        if (!busy && reached.child) {
-          let working = 0;
-
-          for (const ids of subtrees.values()) if (await workingIn(tx, ids)) working++;
-
-          if (working >= MAX_WORKING) return "full" as const;
-        }
+        const busy = await workingIn(tx, subtree);
 
         await conversation.submit(tx, {
           type: "input",
@@ -847,8 +871,6 @@ export class Coordination {
         return busy ? ("steered" as const) : ("started" as const);
       }, context),
     );
-
-    if (status === "full") return { ok: false as const, error: WORKING_LIMIT };
 
     return {
       ok: true as const,
@@ -909,20 +931,28 @@ export class Coordination {
       this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT),
     );
 
-    const children = Object.values(state?.children ?? {});
+    // Newest first, a page of them: a session may have spawned hundreds.
+    const all = Object.values(state?.children ?? {}).sort(
+      (a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0),
+    );
+
+    const shown = all.slice(0, CHILDREN_LISTED);
 
     const working = yield* attempt("children.working", () =>
-      Promise.all(children.map((child) => this.subtreeWorking(child.id, BACKGROUND_CONTEXT))),
+      this.harness.commit((tx) => workingChildren(tx, parent), BACKGROUND_CONTEXT),
     );
 
     return {
-      children: children.map((child, index) => ({
+      children: shown.map((child) => ({
         id: String(child.id),
         model: child.model,
-        title: title(child.content),
+        title: titleOf(child),
         mode: child.mode ?? "code",
-        state: working[index] ? ("running" as const) : ("idle" as const),
+        state: working.has(String(child.id)) ? ("running" as const) : ("idle" as const),
       })),
+      total: all.length,
+      running: working.size,
+      ...(all.length > shown.length && { notShown: all.length - shown.length }),
     };
   });
 
@@ -952,7 +982,7 @@ export class Coordination {
         this.subtreeWorking(target, context),
         this.harness.commit((tx) => parentOf(tx, target), context),
         conversation.agent(context),
-        reached.child ? Promise.resolve(title(reached.child.content)) : this.deps.title?.(target),
+        reached.child ? Promise.resolve(titleOf(reached.child)) : this.deps.title?.(target),
       ]),
     );
 
@@ -1092,7 +1122,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Limits: ${MAX_WORKING} children working at once, ${MAX_CHILDREN} per session. Model: normally omit it. The child then runs on the worker model the owner set for this session, or on your own model when none is set; it also gets the owner's worker effort and speed. Pass model only when the owner asks for a specific model for this task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). Model: normally omit it. The child then runs on the worker model the owner set for this session, or on your own model when none is set; it also gets the owner's worker effort and speed. Pass model only when the owner asks for a specific model for this task.`,
         parameters: obj({
           prompt: str({
             minLength: 1,
@@ -1223,8 +1253,7 @@ export class Coordination {
       }),
       defineTool({
         name: "list_children",
-        description:
-          "List the tasks this session spawned: id, model, mode, task title, and whether each is running or idle.",
+        description: `List the tasks this session spawned, newest first: id, model, mode, task title, and whether each is running or idle. At most ${CHILDREN_LISTED} are listed; total and running count them all, and notShown says how many older ones were left out.`,
         parameters: obj({}),
         replay: "safe",
         execute: async (_, api, context) =>

@@ -49,7 +49,7 @@ export type ChiefThread = { channel: string; threadTs: string; at: number };
 export type SlackOrigin = {
   threads: string[];
   at: number;
-  /** A task the chief spawned: the origin ends when the chief forgets (retires) it. */
+  /** A task the chief spawned: the origin ends if it is no longer among the chief's children. */
   child?: boolean;
 };
 
