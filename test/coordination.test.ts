@@ -869,10 +869,12 @@ it("keeps delegating past 32 finished children and past 8 working at once", asyn
 
   mockFetch(async (_, init) => (block ? blocked(init) : answer()));
   const parent = await root();
+  const finished: string[] = [];
 
   // No lifetime cap: finished children never use up a session's ability to delegate.
-  for (let count = 0; count < 33; count++) {
+  for (let count = 0; count < 52; count++) {
     const child = await spawn(parent, `Task ${count}`);
+    finished.push(child.id);
     await idle(parent, child.id);
   }
 
@@ -886,13 +888,102 @@ it("keeps delegating past 32 finished children and past 8 working at once", asyn
     await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
   ).json<{ children: { id: string; state: string }[]; total: number; running: number }>();
 
-  expect(listed.total).toBe(45);
+  expect(listed.total).toBe(64);
   expect(listed.running).toBe(12);
   expect(listed.children.slice(0, 12).map((child) => child.id)).toEqual(
     busy.map((child) => child.id).reverse(),
   );
   expect(listed.children.slice(0, 12).every((child) => child.state === "running")).toBe(true);
+
+  // The first child is past the listing's 50, and still a child: its status and a follow-up.
+  const first = finished[0] ?? "";
+  expect(listed.children.map((child) => child.id)).not.toContain(first);
+  expect(
+    (await SELF.fetch(`https://worker/api/sessions/${parent}/children/${first}`, { headers }))
+      .status,
+  ).toBe(200);
+
+  const followUp = await post(`${parent}/children/${first}/messages`, {
+    content: "One more thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(followUp.status).toBe(202);
+  expect(await followUp.json()).toEqual({ id: first, status: "started" });
 }, 120_000);
+
+it("tells a running worker its report to an idle parent started a turn, not steered one", async () => {
+  let output: string | undefined;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (!request.first.includes("Report job")) return answer("Ack");
+
+    if (!request.outputs.length)
+      return toolCall("send_to_session", {
+        id: parentIn(request.first) ?? "",
+        message: "Done",
+      });
+
+    output = request.outputs[0];
+
+    return answer("Reported");
+  });
+
+  const parent = await root();
+  await spawn(parent, "Report job");
+
+  // The worker is mid-run as it reports, but the parent is not: a new turn starts there.
+  await expect.poll(() => output, { timeout: 8000 }).toBeDefined();
+  expect(output).toMatch(/^Delivery `tool:[^`]+` status=started: It was idle/);
+});
+
+it("bounds a no-id session_turn wait on 25 working children, and wakes on the first to finish", async () => {
+  let release = false;
+  let seen: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Busy 0")) {
+      await expect.poll(() => release, { timeout: 15_000 }).toBe(true);
+
+      return answer("First done");
+    }
+
+    if (request.first.includes("Busy ")) return blocked(init);
+
+    seen = request.outputs;
+
+    if (request.last.includes("[Session wait")) return answer("Ack");
+
+    if (!request.last.includes("WAIT_ANY")) return answer("Hi");
+
+    if (request.recent.length) return answer("Waiting");
+
+    return toolCall("wait_for", { kind: "session_turn" }, "wait");
+  });
+
+  const parent = await root();
+  const busy: string[] = [];
+
+  for (let count = 0; count < 25; count++) busy.push((await spawn(parent, `Busy ${count}`)).id);
+
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
+  expect(seen[0]).toContain('"now":"when the first of 25 sessions finishes its turn');
+  expect(seen[0]).toContain(`${busy.slice(0, 20).join(", ")} and 5 more`);
+  expect(seen[0]).not.toContain(busy[20]);
+
+  release = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 15_000 }).toBe(1);
+  const [wake] = await sessionWakes(parent);
+  expect(wake?.headline).toBe(`Session \`${busy[0]}\` ("${TEST_TITLE}") is idle (turn finished).`);
+  expect(wake?.trigger).toContain(`\`${busy[1]}\` still working`);
+  expect(wake?.trigger).toContain("4 more (4 still working, 0 idle; list_children shows them)");
+  expect(wake?.trigger).not.toContain(busy[24]);
+}, 60_000);
 
 /** Record `count` finished children under `parent` directly, as many earlier spawns would have. */
 async function seedChildren(parent: string, count: number) {
