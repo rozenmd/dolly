@@ -74,6 +74,53 @@ it("reports one bounded reason per conditional 200 without echoing headers", asy
   expect(log).not.toHaveBeenCalled();
 });
 
+it("keeps a readiness-expired warm list on the bounded stored path", async () => {
+  const owner = env.AGENT.getByName("owner");
+
+  const setting = await runInDurableObject(owner, async (agent) => {
+    const previous = agent["env"].DOLLY_TEST;
+
+    agent["env"].DOLLY_TEST = "0";
+
+    return previous;
+  });
+
+  try {
+    const first = await list(undefined, "all");
+    const tag = first.headers.get("ETag")!;
+
+    await runInDurableObject(owner, async (agent, state) => {
+      const held = agent["sessionsCache"].get("all");
+
+      if (!held) throw new Error("the warm list cache was not built");
+
+      held.expiresAt = Date.now() - 1;
+      state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+    });
+
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    const second = await list(tag, "all");
+
+    // The stored refresh proves the same rows; a 304 after that refresh is valid. What matters
+    // is that the due request did not take the full live path.
+    expect([200, 304]).toContain(second.status);
+
+    const page = log.mock.calls.find(([message]) => message === "session_list_page")?.[1];
+
+    expect(page).toMatchObject({ event: "session_list_page", scope: "all", path: "stored" });
+    expect(
+      log.mock.calls.some(
+        ([message, entry]) =>
+          message === "session_list_serve" && entry?.path === "live_fallback",
+      ),
+    ).toBe(false);
+  } finally {
+    await runInDurableObject(owner, async (agent) => {
+      agent["env"].DOLLY_TEST = setting;
+    });
+  }
+});
+
 it("rebuilds only the requested scope after restart before returning a bodyless 304", async () => {
   const first = await list();
   const tag = first.headers.get("ETag")!;

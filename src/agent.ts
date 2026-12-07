@@ -5768,8 +5768,9 @@ export class Agent extends DurableObject<Env> {
     if (conditional && held && Date.now() - held.builtAt < SESSIONS_TRUST_MS && !due && !verify)
       return { version, notModified: true, counts: held.counts };
 
-    const authoritative =
-      cold || !!(held && (due || Date.now() - held.builtAt >= SESSIONS_TRUST_MS));
+    // A PR-readiness deadline (`due`) only makes the cache stale; it must not turn the request
+    // into an uncached live build. The stored path marks a bounded expiry batch instead.
+    const authoritative = cold || !!(held && Date.now() - held.builtAt >= SESSIONS_TRUST_MS);
 
     const built = await this.buildSessions(scope, undefined, authoritative);
     const buildMs = performance.now() - started;
@@ -5998,14 +5999,17 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     globals: ListGlobals,
   ): Promise<SessionListSnapshot> {
+    // The running dot changes without a write (a run starts or ends), so compare the live task
+    // graph with the stored flag and rebuild the rows it disagrees about. Read the budget after
+    // this async scan: a writer can mark another row while it yields.
+    const running = await this.runningIds();
+
     // A request may mark rows only up to DIRTY_LIMIT: beyond that the table would serve from the
     // live fallback, so one list would turn every expiring PR row into a whole-table rebuild.
     // The rest wait for the next request or the background drain.
     let dirtyBudget = Math.max(0, DIRTY_LIMIT - this.sessionList.dirtyCount());
 
-    // The running dot changes without a write (a run starts or ends), so compare the live task
-    // graph with the stored flag and rebuild the rows it disagrees about.
-    if (dirtyBudget > 0) this.sessionList.syncRunning(await this.runningIds(), dirtyBudget);
+    if (dirtyBudget > 0) this.sessionList.syncRunning(running, dirtyBudget);
 
     // A cached pull readiness that expired may no longer show `pr_ready` (attention.ts).
     dirtyBudget = Math.max(0, DIRTY_LIMIT - this.sessionList.dirtyCount());

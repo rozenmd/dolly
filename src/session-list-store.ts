@@ -1070,7 +1070,12 @@ export class SessionListStore {
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
     this.setMeta(REDACTION_KEY, redaction);
 
-    if (complete) this.setFilled();
+    if (complete) {
+      // A writer can mark a row after the build's snapshot. A full live build is then a completed
+      // scan, not a ready table: let the bounded fill drain the remaining marks.
+      if (this.dirtyCount() <= DIRTY_LIMIT) this.setFilled();
+      else this.markFillScanned();
+    }
 
     return true;
   }
