@@ -66,7 +66,7 @@ export const CHILDREN_LISTED = 50;
 export const CHILDREN_KEPT = 500;
 export const CHILDREN_BYTES = 256 * 1024;
 
-const recordBytes = (key: string, child: unknown) => key.length + JSON.stringify(child).length + 4;
+const recordBytes = (key: string, child: Child) => key.length + JSON.stringify(child).length + 4;
 
 /**
  * Forget the oldest settled children while the document is past CHILDREN_KEPT or CHILDREN_BYTES.
