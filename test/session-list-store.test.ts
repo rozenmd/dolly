@@ -1066,19 +1066,25 @@ it("rechecks the dirty budget after the async running scan", async () => {
       String(ids[0]),
       String(ids[1]),
     );
+    const runningIds = agent["runningIds"];
+
     agent["runningIds"] = async () => {
       agent["sessionList"].markDirty([String(ids[0])]);
 
       return [];
     };
 
-    const served = await agent["storedSessions"]("all", undefined, globals);
+    try {
+      const served = await agent["storedSessions"]("all", undefined, globals);
 
-    return {
-      path: served.path,
-      dirty: agent["sessionList"].dirtyCount(),
-      rows: served.sessions.length,
-    };
+      return {
+        path: served.path,
+        dirty: agent["sessionList"].dirtyCount(),
+        rows: served.sessions.length,
+      };
+    } finally {
+      agent["runningIds"] = runningIds;
+    }
   });
 
   expect(result.path).toBe("stored");
