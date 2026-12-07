@@ -1629,3 +1629,53 @@ it("times a wait on working children out on the first of them", async () => {
 
   expect({ ...result, id: String(result.id) }).toEqual({ id: first.id, watched: "timed_out" });
 });
+
+it("names every session of an explicit session_ids wait, past the 20 a no-id wait names", async () => {
+  let release = false;
+  let named: string[] = [];
+  let seen: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Listed 0")) {
+      await expect.poll(() => release, { timeout: 15_000 }).toBe(true);
+
+      return answer("First done");
+    }
+
+    if (request.first.includes("Listed ")) return blocked(init);
+
+    seen = request.outputs;
+
+    if (request.last.includes("[Session wait")) return answer("Ack");
+
+    if (!request.last.includes("WAIT_LIST")) return answer("Hi");
+
+    if (request.recent.length) return answer("Waiting");
+
+    return sse({
+      type: "function_call",
+      id: "fc_named",
+      call_id: "call_named",
+      name: "wait_for",
+      arguments: JSON.stringify({ kind: "session_turn", session_ids: named }),
+    });
+  });
+
+  const parent = await root();
+
+  for (let count = 0; count < 24; count++) named.push((await spawn(parent, `Listed ${count}`)).id);
+
+  named = [...named];
+  await post(`${parent}/messages`, { content: "WAIT_LIST", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
+  expect(seen[0]).toContain(`among sessions ${named.join(", ")}"`);
+
+  release = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 15_000 }).toBe(1);
+  const [wake] = await sessionWakes(parent);
+
+  for (const id of named.slice(1)) expect(wake?.trigger).toContain(`\`${id}\` still working`);
+  expect(wake?.trigger).not.toContain("list_children shows them");
+}, 60_000);

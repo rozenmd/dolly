@@ -283,7 +283,7 @@ const short = (sha: string) => sha.slice(0, 7);
 export function describeTarget(target: CiTarget | SessionTarget) {
   if (target.kind === "session_turn")
     return target.others?.length
-      ? `the first turn to end among sessions ${sessionList(watchedIds(target))}`
+      ? `the first turn to end among sessions ${target.children ? sessionList(watchedIds(target)) : watchedIds(target).join(", ")}`
       : `session ${target.sessionId}'s turn`;
 
   if (target.kind === "pr_checks") return `${target.repository}#${target.number} checks`;
@@ -1436,14 +1436,17 @@ async function sessionTurnWake(
       ...states.filter((state) => state.working),
     ];
 
+    // Only the implicit children are capped: an explicit list (at most 32) is shown in full.
+    const limit = also.children ? IDLE_NAMED : ordered.length;
+
     const shown = ordered
-      .slice(0, IDLE_NAMED)
+      .slice(0, limit)
       .map(
         ({ id, working }) =>
           `\`${id}\` ${working ? "still working" : "idle: its turn ended too, read it with task_status"}`,
       );
 
-    const rest = ordered.slice(IDLE_NAMED);
+    const rest = ordered.slice(limit);
     const restIdle = rest.filter((state) => !state.working).length;
 
     if (rest.length)
@@ -1696,8 +1699,8 @@ export class CiWaiter {
     const idle = [...idleChildren, ...(several ? targets.filter((id) => !busy.includes(id)) : [])];
 
     const idleShown = {
-      idle: idle.slice(-IDLE_NAMED).map(String),
-      ...(idle.length > IDLE_NAMED && { idleCount: idle.length }),
+      idle: (implicit ? idle.slice(-IDLE_NAMED) : idle).map(String),
+      ...(implicit && idle.length > IDLE_NAMED && { idleCount: idle.length }),
     };
 
     if (several && !busy.length)
