@@ -893,6 +893,41 @@ it("drives a dirty fill to ready from the alarm with no further list requests", 
   }
 });
 
+it("keeps a mass expiry on the stored path by bounding request-path marks", async () => {
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const ids = await agent["harness"].commit(async (tx) => {
+      const created: ConversationId[] = [];
+
+      for (let index = 0; index < 120; index++)
+        created.push((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    const globals = await agent["listGlobals"]();
+
+    await agent["liveSessions"]("all", undefined, globals);
+
+    // Every cached PR readiness expires together. Before the bound this marked all 120 rows and
+    // sent the next list through the full live fallback.
+    state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+
+    const served = await agent["storedSessions"]("all", undefined, globals);
+
+    return {
+      ids: ids.length,
+      path: served.path,
+      rows: served.sessions.length,
+      dirty: agent["sessionList"].dirtyCount(),
+    };
+  });
+
+  expect(result.ids).toBe(120);
+  expect(result.path).toBe("stored");
+  expect(result.rows).toBe(120);
+  expect(result.dirty).toBe(0);
+});
+
 async function list() {
   const response = await SELF.fetch("https://worker/api/sessions", { headers });
 
