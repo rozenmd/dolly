@@ -896,7 +896,7 @@ it("keeps delegating past 32 finished children and past 8 working at once", asyn
 
 /** Record `count` finished children under `parent` directly, as many earlier spawns would have. */
 async function seedChildren(parent: string, count: number) {
-  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const harness = agent["harness"];
     const alias = await agent["ctx"].storage.get<ConversationId>(`session:${parent}`);
     const index = await harness.snapshot(SessionIndex, BACKGROUND_CONTEXT);
@@ -904,17 +904,23 @@ async function seedChildren(parent: string, count: number) {
 
     if (!conversation) throw new Error("Session missing");
 
-    await harness.commit(async (tx) => {
+    return harness.commit(async (tx) => {
       const state = await tx.doc(Children, conversation);
+      const ids: string[] = [];
 
-      for (let index = 0; index < count; index++)
+      for (let index = 0; index < count; index++) {
+        const child = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        ids.push(String(child.id));
         state.children[`seed-${index}`] = {
-          id: (900_000 + index) as unknown as ConversationId,
+          id: child.id,
           model: "gpt-6-sol",
           title: `Seeded task ${index}`,
           mode: "scratch",
           createdAt: 1_000 + index,
         };
+      }
+
+      return ids;
     }, BACKGROUND_CONTEXT);
   });
 }
@@ -937,7 +943,7 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
   });
 
   const parent = await root();
-  await seedChildren(parent, 100);
+  const seeded = await seedChildren(parent, 100);
 
   // HTTP: newest first, at most 50, with the total.
   const listed = await (
@@ -947,8 +953,8 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
   expect(listed.total).toBe(100);
   expect(listed.children).toHaveLength(50);
   expect(listed.notShown).toBe(50);
-  expect(listed.children[0]?.id).toBe("900099");
-  expect(listed.children.at(-1)?.id).toBe("900050");
+  expect(listed.children[0]?.id).toBe(seeded[99]);
+  expect(listed.children.at(-1)?.id).toBe(seeded[50]);
 
   await post(`${parent}/messages`, { content: "CHECK_CHILDREN", requestId: crypto.randomUUID() });
   await expect.poll(() => seen.length, { timeout: 15_000 }).toBe(2);
@@ -961,7 +967,8 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
   // Nothing is working, so nothing is registered, and the idle ones are counted, not all listed.
   expect(wait).toContain('"waiting_on":"nothing"');
   expect(wait).toContain('"idleCount":100');
-  expect(wait?.match(/9000\d\d/g)).toHaveLength(20);
+  // The newest 20 by id, oldest of them first.
+  expect(wait).toContain(`"idle":${JSON.stringify(seeded.slice(80))}`);
 }, 30_000);
 
 it("shares the parent's checkout by default and isolates it on request", async () => {

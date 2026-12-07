@@ -309,7 +309,7 @@ it("follows up on a web session by the id list_sessions reports", async () => {
   expect(bodies.slice(2).some((body) => body.includes("Status on the bug?"))).toBe(true);
 });
 
-it("keeps delegating past the child cap by forgetting settled children", async () => {
+it("keeps delegating and remembering every child past 32", async () => {
   mockFetch(async () => answer());
   const [chief] = chiefOf(await list());
 
@@ -319,6 +319,14 @@ it("keeps delegating past the child cap by forgetting settled children", async (
     });
 
     return (await response.json<{ children: { id: string; state: string }[] }>()).children;
+  };
+
+  const total = async () => {
+    const response = await SELF.fetch(`https://worker/api/sessions/${chief!.id}/children`, {
+      headers,
+    });
+
+    return (await response.json<{ total: number }>()).total;
   };
 
   const spawned: string[] = [];
@@ -339,10 +347,9 @@ it("keeps delegating past the child cap by forgetting settled children", async (
       .toBe(true);
   }
 
-  // The newest children are kept; the earlier, settled ones were forgotten at the cap.
-  const kept = (await children()).map((child) => child.id);
-  expect(kept.length).toBeLessThanOrEqual(32);
-  expect(kept).toContain(spawned.at(-1));
+  // No cap and no retirement: every child is kept, so its reports and status stay reachable.
+  expect(await total()).toBe(40);
+  expect((await children()).map((child) => child.id)).toEqual(spawned.toReversed());
 }, 60_000);
 
 it("has no coordinator mode, and ignores the flag in older session metadata", async () => {
