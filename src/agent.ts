@@ -5844,19 +5844,20 @@ export class Agent extends DurableObject<Env> {
       builtAt: !verify && !authoritative && held ? held.builtAt : Date.now(),
     });
 
-    console.info("session_list_page", {
-      event: "session_list_page",
-      scope,
-      path: built.path ?? "stored",
-      reason: built.reason,
-      rows: sessions.length,
-      dirty: this.sessionList.dirtyCount(),
-      buildMs: Math.max(0, Math.round(buildMs)),
-      encodeMs: Math.max(0, Math.round(encodedAt - started - buildMs)),
-      proofMs: Math.max(0, Math.round(proofAt - encodedAt)),
-      totalMs: this.elapsedMs(started),
-      notModified,
-    });
+    if (!verify)
+      console.info("session_list_page", {
+        event: "session_list_page",
+        scope,
+        path: built.path ?? "stored",
+        reason: built.reason,
+        rows: sessions.length,
+        dirty: this.sessionList.dirtyCount(),
+        buildMs: Math.max(0, Math.round(buildMs)),
+        encodeMs: Math.max(0, Math.round(encodedAt - started - buildMs)),
+        proofMs: Math.max(0, Math.round(proofAt - encodedAt)),
+        totalMs: this.elapsedMs(started),
+        notModified,
+      });
 
     return notModified
       ? { version, counts, notModified }
