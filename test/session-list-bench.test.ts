@@ -292,6 +292,7 @@ suite("session list benchmark", async () => {
       const expiryStart = performance.now();
       const expired = await agent["storedSessions"]("all", undefined, globals);
       const expiryMs = performance.now() - expiryStart;
+
       const expiry = {
         ms: expiryMs,
         path: expired.path,
