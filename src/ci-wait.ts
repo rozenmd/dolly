@@ -1277,7 +1277,7 @@ async function awaitTurnEnd(
  * change instead of a subtree walk per child, so watching hundreds costs about what watching one
  * does. The first of `ids` with nothing live under it ends the watch.
  */
-async function awaitChildTurnEnd(
+export async function awaitChildTurnEnd(
   harness: Harness,
   ids: readonly ConversationId[],
   waiter: ConversationId,

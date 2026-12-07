@@ -9,7 +9,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { parseSessionMessage } from "../src/child-report-message";
 import { parseCiWaitMessage } from "../src/ci-wait-message";
-import { Children, SessionIndex } from "../src/coordination";
+import type { Agent } from "../src/agent";
+import { awaitChildTurnEnd } from "../src/ci-wait";
+import { CHILDREN_BYTES, CHILDREN_KEPT, Children, SessionIndex } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
 
 let roots: string[] = [];
@@ -985,15 +987,22 @@ it("bounds a no-id session_turn wait on 25 working children, and wakes on the fi
   expect(wake?.trigger).not.toContain(busy[24]);
 }, 60_000);
 
+/** The conversation behind a session id, inside the owner object. */
+async function conversationIn(agent: Agent, id: string) {
+  const harness = agent["harness"];
+  const alias = await agent["ctx"].storage.get<ConversationId>(`session:${id}`);
+  const index = await harness.snapshot(SessionIndex, BACKGROUND_CONTEXT);
+  const conversation = index?.ids[String(alias ?? id)];
+
+  if (!conversation) throw new Error("Session missing");
+
+  return { harness, conversation };
+}
+
 /** Record `count` finished children under `parent` directly, as many earlier spawns would have. */
 async function seedChildren(parent: string, count: number) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    const harness = agent["harness"];
-    const alias = await agent["ctx"].storage.get<ConversationId>(`session:${parent}`);
-    const index = await harness.snapshot(SessionIndex, BACKGROUND_CONTEXT);
-    const conversation = index?.ids[String(alias ?? parent)];
-
-    if (!conversation) throw new Error("Session missing");
+    const { harness, conversation } = await conversationIn(agent, parent);
 
     return harness.commit(async (tx) => {
       const state = await tx.doc(Children, conversation);
@@ -1457,3 +1466,166 @@ it("checks the subscription of the model a child will actually get, and keeps re
   // Naming a different model for the same request is still a conflict.
   expect((await post(`${parent}/children`, { ...body, model: "gpt-5.5" })).status).toBe(409);
 }, 20000);
+
+/** The parent's Children document: its children and its size as stored. */
+async function childrenDoc(parent: string) {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+    const state = await harness.snapshot(Children, conversation, BACKGROUND_CONTEXT);
+
+    return {
+      ids: Object.values(state?.children ?? {}).map((child) => String(child.id)),
+      bytes: JSON.stringify(state ?? {}).length,
+    };
+  });
+}
+
+/** Write `count` settled records under `parent` straight into Children, each `size` bytes. */
+async function seedRecords(parent: string, count: number, legacy: boolean) {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+
+    await harness.commit(async (tx) => {
+      const settled = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const state = await tx.doc(Children, conversation);
+
+      for (let index = 0; index < count; index++)
+        state.children[`old-${index}`] = {
+          id: settled.id,
+          model: "gpt-6-sol",
+          // The shape before this change kept the whole prompt; the current one a title and digest.
+          ...(legacy
+            ? { content: `Old task ${index}\n${"x".repeat(30_000)}` }
+            : { title: `Old task ${index} `.padEnd(80, "x"), digest: "f".repeat(64) }),
+          mode: "code",
+          createdAt: 2_000 + index,
+        };
+    }, BACKGROUND_CONTEXT);
+  });
+}
+
+it("keeps the Children document bounded near a stored value's 2 MB, never forgetting working children", async () => {
+  let block = true;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    return block && request.first.includes("Held") ? blocked(init) : answer();
+  });
+
+  // About 1.8 MB of current-shape records, the size about 7,700 spawns leave: unbounded, a few
+  // hundred more spawns would pass the 2 MB a stored value may hold.
+  const parent = await root();
+  const held = await spawn(parent, "Held");
+  await seedRecords(parent, 7_700, false);
+  expect((await childrenDoc(parent)).bytes).toBeGreaterThan(1_800_000);
+
+  // The held child is the oldest by far, but working, so it stays.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+
+    await harness.commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+      const record = Object.values(state.children).find((child) => String(child.id) === held.id);
+
+      if (record) record.createdAt = 1;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const next = await spawn(parent, "Next");
+  const after = await childrenDoc(parent);
+
+  expect(after.ids).toHaveLength(CHILDREN_KEPT);
+  expect(after.ids).toContain(held.id);
+  expect(after.ids).toContain(next.id);
+  expect(after.bytes).toBeLessThanOrEqual(CHILDREN_BYTES);
+  expect(
+    (await SELF.fetch(`https://worker/api/sessions/${parent}/children/${held.id}`, { headers }))
+      .status,
+  ).toBe(200);
+
+  // Records from before this change hold whole prompts: the byte bound prunes those too.
+  const legacy = await root();
+  await seedRecords(legacy, 60, true);
+  expect((await childrenDoc(legacy)).bytes).toBeGreaterThan(1_800_000);
+  await spawn(legacy, "After old ones");
+  expect((await childrenDoc(legacy)).bytes).toBeLessThanOrEqual(CHILDREN_BYTES);
+  block = false;
+}, 120_000);
+
+it("keeps a no-id wait on a child whose own run ended while its grandchild works", async () => {
+  const go = { child: false, grand: false };
+  let childDone = false;
+  let seen: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Grand job")) {
+      await expect.poll(() => go.grand, { timeout: 15_000 }).toBe(true);
+
+      return answer("Grand result");
+    }
+
+    if (request.first.includes("Child job")) {
+      if (!request.outputs.length) return toolCall("spawn_task", { prompt: "Grand job" }, "spawn");
+
+      if (request.serialized.includes("[Worker report") || request.serialized.includes("[Session"))
+        return answer("Ack");
+
+      await expect.poll(() => go.child, { timeout: 15_000 }).toBe(true);
+      childDone = true;
+
+      return answer("Child run over");
+    }
+
+    seen = request.outputs;
+
+    if (request.last.includes("[Session wait")) return answer("Ack");
+
+    if (!request.last.includes("WAIT_ANY")) return answer("Hi");
+
+    if (request.recent.length) return answer("Waiting");
+
+    return toolCall("wait_for", { kind: "session_turn" }, "wait");
+  });
+
+  const parent = await root();
+  const child = await spawn(parent, "Child job");
+
+  await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
+  await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
+  expect(seen[0]).toContain(`"waiting_on":"session ${child.id}'s turn"`);
+
+  // The child's own run ends, which settles a task the wait watched, but its grandchild works on:
+  // the wait reads the live tasks again and keeps waiting.
+  go.child = true;
+  await expect.poll(() => childDone, { timeout: 8000 }).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  expect(await sessionWakes(parent)).toHaveLength(0);
+  expect(await childState(parent, child.id)).toBe("running");
+
+  go.grand = true;
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 15_000 }).toBe(1);
+  expect((await sessionWakes(parent))[0]?.headline).toBe(
+    `Session \`${child.id}\` ("${TEST_TITLE}") is idle (turn finished).`,
+  );
+}, 60_000);
+
+it("times a wait on working children out on the first of them", async () => {
+  mockFetch(async (_, init) => blocked(init));
+  const parent = await root();
+  const first = await spawn(parent, "Held one");
+  const second = await spawn(parent, "Held two");
+
+  const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+    const index = await harness.snapshot(SessionIndex, BACKGROUND_CONTEXT);
+    const ids = [first.id, second.id].flatMap((id) => index?.ids[id] ?? []);
+    const now = Date.now();
+
+    return awaitChildTurnEnd(harness, ids, conversation, now + 300, now, BACKGROUND_CONTEXT);
+  });
+
+  expect({ ...result, id: String(result.id) }).toEqual({ id: first.id, watched: "timed_out" });
+});
