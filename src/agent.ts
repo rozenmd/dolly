@@ -6557,19 +6557,47 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
-      const complete = await this.sessionList.fillSlice(
-        MAINTENANCE_FILL_ROWS,
-        this.sessionsVersion,
-        redaction,
-        this.rowBuilder(pass),
-        budget,
-      );
+      let scanned = this.sessionList.fillScanComplete();
+      let rebuilt = 0;
+
+      if (!scanned) {
+        scanned = await this.sessionList.fillSlice(
+          MAINTENANCE_FILL_ROWS,
+          this.sessionsVersion,
+          redaction,
+          this.rowBuilder(pass),
+          budget,
+        );
+
+        if (scanned) this.sessionList.markFillScanned();
+      }
+
+      // The scan only proves every conversation was visited once. A writer can mark a row after
+      // the scan's snapshot, so drain in bounded slices before publishing completion; otherwise a
+      // completed fill with 1,000 dirty rows immediately sends every list to the live fallback.
+      if (scanned && this.sessionList.dirtyCount() > DIRTY_LIMIT) {
+        const remaining = MAINTENANCE_BUDGET_MS - (performance.now() - started);
+
+        if (remaining > 0)
+          rebuilt = await this.sessionList.rebuildDirty(
+            this.sessionsVersion,
+            redaction,
+            MAINTENANCE_DRAIN_ROWS,
+            this.rowBuilder(pass),
+            remaining,
+          );
+      }
+
+      const complete = scanned && this.sessionList.dirtyCount() <= DIRTY_LIMIT;
+
+      if (complete) this.sessionList.setFilled();
 
       console.info("session_list_fill", {
         event: "session_list_fill",
-        phase: complete ? "completed" : "progress",
+        phase: complete ? "completed" : scanned ? "draining" : "progress",
         rows: this.sessionList.size(),
         dirty: this.sessionList.dirtyCount(),
+        rebuilt,
         durationMs: this.elapsedMs(started),
         restarts: this.sessionListFillRun.restarts,
         complete,

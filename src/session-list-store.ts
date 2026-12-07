@@ -80,6 +80,7 @@ const REDACTION_KEY = "redaction";
 const FILLED_KEY = "filled";
 const MARK_KEY = "dirty-mark";
 const FILL_CURSOR_KEY = "session-list:fill-cursor";
+const FILL_SCAN_KEY = "session-list:fill-scanned";
 const PRESENCE_CURSOR_KEY = "session-list:presence-cursor";
 const FILL_ACTIVE_KEY = "fill-active";
 const FILL_RESTARTS_KEY = "fill-restarts";
@@ -238,6 +239,24 @@ export class SessionListStore {
 
   endFillRun() {
     this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILL_ACTIVE_KEY);
+  }
+
+  /**
+   * The conversation scan finished, but a writer may have marked rows after the scan's snapshot.
+   * Keep filling until those marks are at or below DIRTY_LIMIT; only then is the table ready.
+   */
+  markFillScanned() {
+    this.setMeta(FILL_SCAN_KEY, "1");
+  }
+
+  fillScanComplete() {
+    return this.meta(FILL_SCAN_KEY) !== undefined;
+  }
+
+  /** Publish completion and forget the scan marker. */
+  setFilled(now = this.deps.now()) {
+    this.setMeta(FILLED_KEY, String(now));
+    this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILL_SCAN_KEY);
   }
 
   /** Whether every row was built by this shape and against these secrets, and the fill finished. */
@@ -857,7 +876,7 @@ export class SessionListStore {
       return false;
 
     this.setMeta(REDACTION_KEY, redaction);
-    this.setMeta(FILLED_KEY, String(this.deps.now()));
+    this.markFillScanned();
     await this.deps.storage.delete(FILL_CURSOR_KEY);
 
     return true;
@@ -917,7 +936,7 @@ export class SessionListStore {
 
     this.setMeta(REDACTION_KEY, redaction);
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
-    this.setMeta(FILLED_KEY, String(this.deps.now()));
+    this.setFilled();
 
     return true;
   }
@@ -1051,7 +1070,7 @@ export class SessionListStore {
     this.setMeta(VERSION_KEY, String(ROW_VERSION));
     this.setMeta(REDACTION_KEY, redaction);
 
-    if (complete) this.setMeta(FILLED_KEY, String(this.deps.now()));
+    if (complete) this.setFilled();
 
     return true;
   }
