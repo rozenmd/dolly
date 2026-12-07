@@ -110,8 +110,7 @@ it("keeps a readiness-expired warm list on the bounded stored path", async () =>
     expect(page).toMatchObject({ event: "session_list_page", scope: "all", path: "stored" });
     expect(
       log.mock.calls.some(
-        ([message, entry]) =>
-          message === "session_list_serve" && entry?.path === "live_fallback",
+        ([message, entry]) => message === "session_list_serve" && entry?.path === "live_fallback",
       ),
     ).toBe(false);
   } finally {
