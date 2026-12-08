@@ -5,6 +5,7 @@ import { headers, signIn } from "./session";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
+import { Coordination } from "../src/coordination";
 
 /**
  * Pi's Anthropic adapter keeps only a tool schema's root properties/required, because Anthropic
@@ -429,6 +430,7 @@ const ToolChangeMessage = Schema.Struct({
             description: Schema.String,
             input_schema: Schema.Struct({
               properties: Schema.Record(Schema.String, Schema.Unknown),
+              required: Schema.optional(Schema.Array(Schema.String)),
             }),
           }),
         }),
@@ -549,11 +551,12 @@ it("offers an existing Claude session the deployed tool definitions on its next 
 
 /**
  * spawn_task no longer takes a model: the owner sets a worker's model, and a call that names one is
- * refused. A session keeps the declaration its transcript saved, so a deploy must reach an existing
- * Claude session's next turn. Rewrite the saved declaration to the version before the deploy, and
- * check the redefinition Claude is offered.
+ * refused. A session keeps the declaration its transcript saved, so a deploy reaches an existing
+ * Claude session's next turn as an inline redefinition. Rewrite the saved declaration to the
+ * version before the deploy, then check that what Claude is offered is the current declaration: the
+ * test fails if the redefinition stops being sent at all, not only if it is stale.
  */
-it("offers an existing Claude session the current spawn_task, with no model, on its next turn", async () => {
+it("re-sends spawn_task's current declaration to an existing Claude session after a deploy", async () => {
   const requests: { tools?: AnthropicTool[]; messages: unknown[] }[] = [];
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -653,11 +656,25 @@ it("offers an existing Claude session the current spawn_task, with no model, on 
   );
 
   expect(redefined).toHaveLength(1);
-  expect(Object.keys(redefined[0]?.input_schema.properties ?? {}).sort()).toEqual([
-    "branch",
-    "isolatedWorktree",
-    "mode",
-    "prompt",
-    "repo",
-  ]);
+
+  // The declaration this build registers, so the redefinition must carry exactly this: its fields,
+  // its required ones and its description. It fails if no redefinition is sent, and if the one
+  // sent is a stale declaration.
+  const current = new Coordination(() => {
+    throw new Error("spawn_task's declaration needs no harness");
+  })
+    .tools()
+    .find((tool) => tool.name === "spawn_task");
+
+  expect(current).toBeDefined();
+
+  // SAFETY: the tool registers pi-schema's obj(), a JSON Schema object; its annotation is `object`.
+  const parameters = current?.parameters as
+    | { properties: unknown; required?: readonly string[] }
+    | undefined;
+
+  expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).not.toContain("model");
+  expect(redefined[0]?.description).toBe(current?.description);
+  expect(redefined[0]?.input_schema.properties).toEqual(parameters?.properties);
+  expect(redefined[0]?.input_schema.required).toEqual(parameters?.required);
 });
