@@ -7,6 +7,7 @@ import { GITHUB_APP_READ_PERMISSIONS } from "../src/github-permissions";
 import { GitHubRequest } from "../src/github-contracts";
 import { GitHub } from "../src/github";
 import { pruneSnapshots } from "../src/github-comments";
+import { extractImages } from "../src/github-images";
 import { storeImages } from "../src/images";
 import * as Effect from "effect/Effect";
 import { headers, signIn } from "./session";
@@ -4779,4 +4780,237 @@ it("shows a capped URL in the text block and fetches the whole one", async () =>
   expect(page.images[0].url).toHaveLength(513);
   expect(page.images[0].image).toMatch(/^r2:\/\/screenshots\/png\//);
   expect(requested).toContain(long);
+});
+
+it("finds images in a 1 MiB body without scanning to its end per candidate", () => {
+  const closed = "![x](https://assets.example.com/x.png)";
+  // Unclosed candidates, then thousands of images on one line: each used to scan to the end (or
+  // the start) of the body for every candidate, which is quadratic, and one body is a megabyte.
+
+  const bodies = [
+    "![a](".repeat(Math.ceil((1024 * 1024) / 5)),
+    `${closed} `.repeat(Math.ceil((1024 * 1024) / (closed.length + 1))),
+  ];
+
+  const unclosed = performance.now();
+
+  expect(extractImages(bodies[0]!)).toEqual([]);
+  expect(performance.now() - unclosed).toBeLessThan(1_000);
+
+  // One long line of images: the caption lookup must not walk back to the body's start each time.
+  const oneLine = performance.now();
+  const found = extractImages(bodies[1]!);
+
+  expect(found.length).toBeGreaterThan(10_000);
+  expect(performance.now() - oneLine).toBeLessThan(1_000);
+});
+
+it("skips an image inside an HTML comment, so GitHub's rendered count cannot line up with it", async () => {
+  await connect();
+
+  const number = 69;
+
+  const description = [
+    "<!-- ![hidden](https://public-test.r2.dev/hidden.png) -->",
+    "![real](https://public-test.r2.dev/real.png)",
+  ].join("\n");
+
+  const pull = { ...pullDetails, number, body: description };
+
+  await env.PR_SCREENSHOTS.put("real.png", pngBytes, {
+    httpMetadata: { contentType: "image/png" },
+  });
+
+  const requested: string[] = [];
+  mockFetch(async (url, init) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init?.headers);
+    requested.push(target.href);
+
+    if (target.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (target.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (target.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (target.pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (target.pathname === `/repos/${repository}/pulls/${number}`)
+      return headers.get("accept") === "application/vnd.github.full+json"
+        ? Response.json({
+            // Two rendered pictures: counting the hidden one would line the counts up and attach
+            // the wrong screenshot at its position.
+            body_html:
+              '<p><img src="https://private-user-images.githubusercontent.com/5/hidden.png?jwt=a"></p>' +
+              '<p><img src="https://private-user-images.githubusercontent.com/5/real.png?jwt=b"></p>',
+          })
+        : Response.json(pull);
+
+    if (
+      target.pathname === `/repos/${repository}/issues/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (target.pathname === "/graphql") return Response.json({ data: null });
+
+    if (target.hostname === "private-user-images.githubusercontent.com")
+      return imageResponse(pngBytes, "image/png");
+
+    throw new Error(`Unexpected request ${target.href}`);
+  });
+
+  const [page] = await readImages(number);
+
+  // Only the real image is listed, and it came from R2 at the URL as written, not from a signed
+  // URL chosen by position.
+  expect(page.total).toBe(1);
+  expect(page.images[0]).toMatchObject({
+    url: "https://public-test.r2.dev/real.png",
+    mime_type: "image/png",
+    image: expect.stringMatching(/^r2:\/\/screenshots\/png\//),
+  });
+  expect(requested.some((url) => url.includes("jwt="))).toBe(false);
+});
+
+it("redacts a stored secret that a refused image URL put in the skip reason", async () => {
+  await connect();
+
+  const number = 71;
+  const secret = "sk-test-secret-0123456789";
+  const pull = { ...pullDetails, number, body: `![x](https:///${secret})` };
+
+  mockFetch(async (url) => {
+    const { pathname } = new URL(String(url));
+
+    if (pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (pathname === `/repos/${repository}/pulls/${number}`) return Response.json(pull);
+
+    if (
+      pathname === `/repos/${repository}/issues/${number}/comments` ||
+      pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (pathname === "/graphql") return Response.json({ data: null });
+
+    throw new Error(`Unexpected request ${url}`);
+  });
+
+  const reply = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
+    Effect.runPromise(
+      Effect.flatMap(GitHub, (github) =>
+        github.execute(
+          { operation: { action: "list_pull_request_images", repository, number } },
+          { secrets: [secret] },
+        ),
+      ).pipe(Effect.provide(GitHub.layer(state.storage, env))),
+    ),
+  );
+
+  const images =
+    reply.ok && reply.result.kind === "pull_request_images" ? reply.result.data.images : [];
+
+  const listed = JSON.stringify(images);
+
+  // The fetch refused the URL and its message is quoted in the result: the secret is not.
+  expect(images[0]?.skipped).toBe("Refusing to fetch the single-label host [redacted]");
+  expect(listed).not.toContain(secret);
+});
+
+it("drops the oldest read when the cursor cache is full, and keeps a conversation read again", async () => {
+  await connect();
+
+  const [cursorLimit, lastLimit] = [64, 32];
+  const commentReads: number[] = [];
+
+  mockFetch(async (url) => {
+    const { pathname } = new URL(String(url));
+    const comments = /^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/.exec(pathname);
+
+    if (pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (comments) {
+      commentReads.push(Number(comments[1]));
+
+      return Response.json([]);
+    }
+
+    if (pathname.endsWith("/comments") || pathname.endsWith("/reviews")) return Response.json([]);
+
+    if (pathname === "/graphql") return Response.json({ data: null });
+
+    if (/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(pathname))
+      return Response.json({ ...pullDetails, number: Number(pathname.split("/").at(-1)) });
+
+    throw new Error(`Unexpected request ${url}`);
+  });
+
+  const read = async (number: number) =>
+    (await execute({ action: "list_pull_request_comments", repository, number })).json<{
+      ok: boolean;
+      result?: { data: { cursor: string } };
+      message?: string;
+    }>();
+
+  const swear = async (number: number, cursor: string) =>
+    (await execute({ action: "list_pull_request_comments", repository, number, cursor })).json<{
+      ok: boolean;
+      message?: string;
+    }>();
+
+  // Filling the cursor cache past its limit drops the oldest read, saying so rather than pretending
+  // the cursor belonged somewhere else.
+  const first = await read(80);
+
+  for (let number = 81; number <= 80 + cursorLimit; number++)
+    expect((await read(number)).ok).toBe(true);
+
+  expect(await swear(80, first.result!.data.cursor)).toMatchObject({
+    ok: false,
+    message: expect.stringContaining(`dropped when more than ${cursorLimit} reads`),
+  });
+
+  // A conversation read again while its read is still held moves to the newest slot, so the next
+  // eviction spares it: its images are read without asking GitHub for the conversation again.
+  expect((await read(300)).ok).toBe(true);
+
+  for (let number = 301; number <= 300 + lastLimit - 1; number++)
+    expect((await read(number)).ok).toBe(true);
+
+  expect((await read(300)).ok).toBe(true);
+  expect((await read(400)).ok).toBe(true);
+
+  commentReads.length = 0;
+  expect(
+    await (await execute({ action: "list_pull_request_images", repository, number: 300 })).json(),
+  ).toMatchObject({ ok: true });
+  expect(commentReads).toEqual([]);
 });

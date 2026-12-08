@@ -9,10 +9,12 @@ import { decodeEntities } from "./web-fetch";
  * path accepts, a Dolly screenshot key in R2) and never sends the installation token off
  * api.github.com.
  *
- * Extraction is linear in the length of the body and bounded per candidate: a regular expression
- * over an untrusted body backtracks quadratically on input like `![[[[[…]` (65 KB of it took
- * seconds), and every description read runs this. Nothing here scans a body more than a constant
- * number of times, and no candidate is parsed past its own cap.
+ * Extraction costs a constant multiple of the body's length: a regular expression over an
+ * untrusted body backtracks quadratically on input like `![[[[[…]` (65 KB of it took seconds), and
+ * every description read runs this, so the scan is a couple of passes over the text and every
+ * per-candidate search happens inside a slice bounded by that candidate's own cap (a few kilobytes
+ * at most), never by the body's length. Ranges GitHub hides (fenced blocks, code spans, HTML
+ * comments) are skipped too, because nothing inside them becomes a visible picture.
  */
 
 /** Images one call fetches. A page is small so the model is not asked to look at a whole album. */
@@ -109,11 +111,18 @@ export function renderedMediaType(kind: ImagePlacement["kind"]): string {
     : "application/vnd.github.full+json";
 }
 
-/**
- * The ranges of a body GitHub renders as code, where an image is shown as text and never becomes
- * an <img>: fenced blocks (``` or ~~~) and inline code spans. Sorted and non-overlapping.
- */
-function codeRanges(body: string): Array<[number, number]> {
+/** How far a `<!--` may reach for its `-->`: a body of them still costs one bounded look each. */
+const MAX_COMMENT_CHARS = 8_192;
+
+/** The ranges of a body GitHub hides, where an image never becomes an <img>. */
+function hiddenRanges(body: string): Array<[number, number]> {
+  const fences = fenceRanges(body);
+
+  return merge([...fences, ...commentRanges(body), ...inlineSpans(body, fences)]);
+}
+
+/** Fenced blocks (``` or ~~~): their contents are shown as text, never as pictures. */
+function fenceRanges(body: string): Array<[number, number]> {
   const fences: Array<[number, number]> = [];
   let line = 0;
 
@@ -148,7 +157,20 @@ function codeRanges(body: string): Array<[number, number]> {
     line = end;
   }
 
-  return merge([...fences, ...inlineSpans(body, merge(fences))]);
+  return merge(fences);
+}
+
+/** HTML comments: a hidden image must not count towards what GitHub's rendering shows. */
+function commentRanges(body: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+
+  for (let at = body.indexOf("<!--"); at !== -1; at = body.indexOf("<!--", at + 4)) {
+    const close = indexOfWithin(body, "-->", at + 4, MAX_COMMENT_CHARS);
+
+    ranges.push([at, close === -1 ? Math.min(body.length, at + 4 + MAX_COMMENT_CHARS) : close + 3]);
+  }
+
+  return ranges;
 }
 
 /** A fence marker at the start of the line at `start`, if that line opens or closes one. */
@@ -293,19 +315,23 @@ function caption(text: string) {
   return cut && /[\p{L}\p{N}]/u.test(cut) ? cut : undefined;
 }
 
-/** `needle` within `limit` characters of `from`: one candidate never scans a whole body. */
+/**
+ * `needle` within `limit` characters of `from`. The search runs inside a slice of the body, so one
+ * candidate never scans to the end of a body: a body with thousands of unclosed candidates would
+ * otherwise cost a pass each.
+ */
 function indexOfWithin(body: string, needle: string, from: number, limit: number) {
-  const found = body.indexOf(needle, from);
+  const found = body.slice(from, from + limit + needle.length).indexOf(needle);
 
-  return found !== -1 && found - from <= limit ? found : -1;
+  return found === -1 ? -1 : from + found;
 }
 
-/** The start of the line holding `at`, searched at most one caption line back. */
+/** The start of the line holding `at`, searched inside one caption line's slice. */
 function lineStart(body: string, at: number) {
   const floor = Math.max(0, at - MAX_CAPTION_LINE_CHARS);
-  const found = body.lastIndexOf("\n", at - 1);
+  const found = body.slice(floor, at).lastIndexOf("\n");
 
-  return found >= floor ? found + 1 : floor;
+  return found === -1 ? floor : floor + found + 1;
 }
 
 /** The line an image is on, else the nearest prose line above it, else below it. */
@@ -427,11 +453,11 @@ function imgAt(body: string, at: number) {
 export function extractImages(
   body: string,
 ): Array<{ url: string; alt?: string; caption?: string }> {
-  const code = codeRanges(body);
+  const hidden = hiddenRanges(body);
   const found: Array<{ at: number; end: number; url: string; alt?: string }> = [];
 
   for (let at = body.indexOf("!["); at !== -1; at = body.indexOf("![", at + 2)) {
-    if (covered(code, at)) continue;
+    if (covered(hidden, at)) continue;
     const image = markdownAt(body, at);
 
     if (image) found.push(image);
@@ -440,7 +466,7 @@ export function extractImages(
   for (let at = body.indexOf("<"); at !== -1; at = body.indexOf("<", at + 1)) {
     if (body.slice(at, at + 4).toLowerCase() !== "<img") continue;
 
-    if (covered(code, at)) continue;
+    if (covered(hidden, at)) continue;
     const image = imgAt(body, at);
 
     if (image) found.push(image);

@@ -2565,7 +2565,7 @@ function makeGitHub(
           ? yield* dollyImage(origin.key)
           : yield* hostedImage(image, origin.kind, rendered, secrets);
 
-      if (!read.ok) return { ...entry, skipped: read.reason };
+      if (!read.ok) return { ...entry, skipped: shownImageUrl(read.reason, secrets) };
 
       const stored = yield* attempt("github.image.store", () =>
         storeImages(images.SCREENSHOTS, [{ mimeType: read.mimeType, data: read.data }]),
@@ -2942,8 +2942,7 @@ function makeGitHub(
       )
         return yield* new OperationError({
           operation: "github.comments",
-          message:
-            "This cursor expired (a read's pages last 10 minutes) or belongs to another pull request or filter. Call list_pull_request_comments again without cursor for a fresh read.",
+          message: `This cursor expired (a read's pages last 10 minutes), belongs to another pull request or filter, or was dropped when more than ${MAX_COMMENT_SNAPSHOTS} reads were held at once. Call list_pull_request_comments again without cursor for a fresh read.`,
           details: null,
         });
 
