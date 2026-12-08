@@ -10,6 +10,7 @@ import { mockFetch } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -569,4 +570,56 @@ it("gives the chief of staff's new workers its worker model and effort, as for a
     workerThinkingLevel: "low",
   });
   expect(await spawn()).toMatchObject({ model: "gpt-5.5", thinkingLevel: "low" });
+});
+
+/** A spawn_task declaration as a model request carries it, with the names of its properties. */
+const SpawnTaskDeclaration = Schema.Struct({
+  name: Schema.Literal("spawn_task"),
+  parameters: Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }),
+});
+
+/** The sorted property names of every spawn_task declaration a model request body offers. */
+function spawnTaskProperties(body: string) {
+  const offered: string[][] = [];
+
+  const visit = (value: unknown) => {
+    if (Array.isArray(value)) value.forEach(visit);
+    else if (typeof value === "object" && value !== null) {
+      const declaration = Option.getOrUndefined(
+        Schema.decodeUnknownOption(SpawnTaskDeclaration)(value),
+      );
+
+      if (declaration) offered.push(Object.keys(declaration.parameters.properties).sort());
+      Object.values(value).forEach(visit);
+    }
+  };
+
+  visit(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown))(body));
+
+  return offered;
+}
+
+it("offers the chief, an orchestrator and an ordinary session a spawn_task with no model, effort or speed", async () => {
+  const [chief] = chiefOf(await list());
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true }),
+  });
+
+  expect(created.status).toBe(201);
+  const lead = (await created.json<{ id: string }>()).id;
+  const work = await createSession();
+  const bodies = mockModel();
+
+  for (const [index, id] of [chief!.id, lead, work].entries()) {
+    await send(id, `Hello ${index}`);
+    await expect.poll(() => bodies.length).toBe(index + 1);
+
+    // The only arguments the model is offered: nothing names a worker's model, effort or speed.
+    expect(spawnTaskProperties(bodies[index] ?? "")).toEqual([
+      ["branch", "isolatedWorktree", "mode", "prompt", "repo"],
+    ]);
+  }
 });

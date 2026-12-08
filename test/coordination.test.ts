@@ -92,7 +92,12 @@ function blocked(init: RequestInit | undefined, onAbort?: () => void) {
 }
 
 const ModelRequest = Schema.fromJsonString(
-  Schema.Struct({ model: Schema.String, input: Schema.Array(Schema.Unknown) }),
+  Schema.Struct({
+    model: Schema.String,
+    input: Schema.Array(Schema.Unknown),
+    reasoning: Schema.optional(Schema.Unknown),
+    service_tier: Schema.optional(Schema.Unknown),
+  }),
 );
 
 const TextBlock = Schema.Struct({ type: Schema.Literal("text"), text: Schema.String });
@@ -128,7 +133,13 @@ async function modelRequest(init: RequestInit | undefined) {
       Option.toArray(Schema.decodeUnknownOption(ToolOutput)(item)).map((output) => output.output),
     );
 
-  return { model: request.model, serialized, first, outputs, last, recent };
+  // The thinking effort and service tier the request asks for, when it asks for any.
+  const effort = Option.getOrUndefined(
+    Schema.decodeUnknownOption(Schema.Struct({ effort: Schema.String }))(request.reasoning),
+  )?.effort;
+  const tier = Schema.is(Schema.String)(request.service_tier) ? request.service_tier : undefined;
+
+  return { model: request.model, serialized, first, outputs, last, recent, effort, tier };
 }
 
 async function post(path: string, body: Record<string, string | undefined>) {
@@ -1379,6 +1390,139 @@ it("gives spawn_task's children the worker model when the model passes none", as
   // The child's own model requests run on the worker model, not the parent's.
   await expect.poll(() => models, { timeout: 8000 }).toEqual(["gpt-6-sol"]);
 }, 20000);
+
+it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
+  const attempts = [
+    { prompt: "Worker job A", model: "gpt-6.2-sol" },
+    { prompt: "Worker job B", thinkingLevel: "max" },
+    { prompt: "Worker job C", speed: "fast" },
+  ];
+
+  let outputs: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    // Only the parent's requests are counted: a child that an accepted call created answers here.
+    if (request.first.includes("Worker job")) return answer("Worker done");
+
+    const done = request.recent.length;
+
+    // Each attempt is refused in turn; the model's next request carries that refusal.
+    if (done < attempts.length)
+      return toolCall("spawn_task", attempts[done] ?? {}, `refuse_${done}`);
+
+    outputs = request.recent;
+
+    return answer("Refused");
+  });
+
+  const parent = await root();
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Delegate",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect.poll(() => outputs.length, { timeout: 8000 }).toBe(attempts.length);
+
+  // Each refusal names the field and where the owner sets it, and spawns nothing.
+  expect(outputs[0]).toContain("spawn_task refused");
+  expect(outputs[0]).toContain("model");
+  expect(outputs[1]).toContain("thinkingLevel");
+  expect(outputs[2]).toContain("speed");
+  for (const output of outputs) {
+    expect(output).toContain("Workers");
+    expect(spawned([output])).toBeUndefined();
+  }
+
+  const listed = await (
+    await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
+  ).json<{ total: number }>();
+
+  expect(listed.total).toBe(0);
+}, 20000);
+
+it("runs spawn_task workers on the owner's worker model, effort and speed, and on the parent's model at the owner's default effort when none is set", async () => {
+  const runs: { task: string; model: string; effort?: string; tier?: string }[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+    const task = /Worker job [AB]/.exec(request.first)?.[0];
+
+    if (task) {
+      if (!runs.some((run) => run.task === task))
+        runs.push({ task, model: request.model, effort: request.effort, tier: request.tier });
+
+      return answer("Worker done");
+    }
+
+    if (request.recent.length) return answer("Delegated");
+
+    const delegate = /Delegate ([AB])/.exec(request.last)?.[1];
+
+    return delegate
+      ? toolCall("spawn_task", { prompt: `Worker job ${delegate}` }, `spawn_${delegate}`)
+      : answer("Hi");
+  });
+
+  // The owner's default effort for new sessions: what a worker gets when none is set.
+  const defaults = await SELF.fetch("https://worker/api/settings/model", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ thinkingLevel: "low" }),
+  });
+
+  expect(defaults.status).toBe(200);
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: "gpt-6-luna", thinkingLevel: "high" }),
+  });
+
+  expect(created.status).toBe(201);
+  const parent = (await created.json<{ id: string }>()).id;
+  roots.push(parent);
+
+  const send = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${parent}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  // No worker settings: the parent's own model, at the owner's default effort rather than the
+  // parent's own "high", and at standard speed.
+  expect((await send("Delegate A")).status).toBe(202);
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(1);
+  expect(runs[0]).toEqual({ task: "Worker job A", model: "gpt-6-luna", effort: "low" });
+
+  // Once the parent's turn has ended, the owner sets the workers' model, effort and speed.
+  await expect
+    .poll(async () => JSON.stringify(await (await SELF.fetch(`https://worker/api/sessions/${parent}`, { headers })).json()), { timeout: 8000 })
+    .toContain("Delegated");
+
+  const set = await SELF.fetch(`https://worker/api/sessions/${parent}/settings`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ workerModel: "gpt-6.2-sol", workerThinkingLevel: "high", workerSpeed: "fast" }),
+  });
+
+  expect(set.status).toBe(200);
+
+  expect((await send("Delegate B")).status).toBe(202);
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
+
+  // With them set, the worker runs on exactly those, whatever the parent runs on.
+  expect(runs[1]).toEqual({
+    task: "Worker job B",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    tier: "priority",
+  });
+}, 30000);
 
 it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {
   mockFetch(async () => answer());
