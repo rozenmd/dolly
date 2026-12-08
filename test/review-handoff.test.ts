@@ -1652,9 +1652,8 @@ function claudeReply(text: string) {
   );
 }
 
-it("keeps a review automation on its own model or the owner's fallback when it runs out, never a third model", async () => {
-  // Every provider is connected, so anything other than the automation's model or the owner's
-  // fallback would be a model Dolly picked by itself.
+/** Connect Claude and OpenCode Go beside ChatGPT, so no model choice is forced by what's connected. */
+async function connectEveryProvider() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
     await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
@@ -1663,31 +1662,38 @@ it("keeps a review automation on its own model or the owner's fallback when it r
       fetchedAt: Date.now(),
     });
   });
+}
 
-  const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({ model: "gpt-6-sol" }),
-  });
+/** The review automation's runs, newest first: the row where an owner looks for a review's outcome. */
+const reviewRuns = async () => {
+  const { automations } = await (
+    await SELF.fetch("https://worker/api/automations", { headers })
+  ).json<{
+    automations: { id: string; runs: { sessionId?: string; status?: string; error?: string }[] }[];
+  }>();
 
-  expect(updated.status).toBe(200);
+  return automations.find((automation) => automation.id === reviewAutomation)?.runs ?? [];
+};
 
+/** A session as the sidebar lists it: the model and effort it is running on now. */
+const sessionRow = async (id: string) =>
+  (
+    await (
+      await SELF.fetch("https://worker/api/sessions", { headers })
+    ).json<{ id: string; model: string; thinkingLevel?: string }[]>()
+  ).find((session) => session.id === id);
+
+/**
+ * Answer every model request with `reply` once GitHub's and Slack's own requests are answered by
+ * the file's fakes, recording each model host: anything at a third host would be a model Dolly
+ * picked by itself.
+ */
+function recordModelHosts(reply: (host: string) => Response) {
   const hosts: string[] = [];
   const base = vi.mocked(globalThis.fetch);
   const original = base.getMockImplementation();
 
   if (!original) throw new Error("The model fake is not installed");
-
-  const usageLimit = () =>
-    Response.json(
-      {
-        error: {
-          type: "usage_limit_reached",
-          message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
-        },
-      },
-      { status: 429 },
-    );
 
   base.mockImplementation(async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -1698,26 +1704,40 @@ it("keeps a review automation on its own model or the owner's fallback when it r
 
     hosts.push(url.hostname);
 
-    return url.hostname === "api.anthropic.com" ? claudeReply("Reviewed.") : usageLimit();
+    return reply(url.hostname);
   });
 
-  const runs = async () => {
-    const { automations } = await (
-      await SELF.fetch("https://worker/api/automations", { headers })
-    ).json<{
-      automations: { id: string; runs: { sessionId?: string; status?: string }[] }[];
-    }>();
+  return hosts;
+}
 
-    return automations.find((automation) => automation.id === reviewAutomation)?.runs ?? [];
-  };
+/** What ChatGPT answers once the subscription's usage limit is reached. */
+const usageLimit = () =>
+  Response.json(
+    {
+      error: {
+        type: "usage_limit_reached",
+        message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
+      },
+    },
+    { status: 429 },
+  );
 
-  const sessionModel = async (id: string) => {
-    const sessions = await (
-      await SELF.fetch("https://worker/api/sessions", { headers })
-    ).json<{ id: string; model: string }[]>();
+it("keeps a review automation on its own model or the owner's fallback when it runs out, never a third model", async () => {
+  // Every provider is connected, so anything other than the automation's model or the owner's
+  // fallback would be a model Dolly picked by itself.
+  await connectEveryProvider();
 
-    return sessions.find((session) => session.id === id)?.model;
-  };
+  const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ model: "gpt-6-sol", thinkingLevel: "high" }),
+  });
+
+  expect(updated.status).toBe(200);
+
+  const hosts = recordModelHosts((host) =>
+    host === "api.anthropic.com" ? claudeReply("Reviewed.") : usageLimit(),
+  );
 
   // No fallback saved: the review fails on its own model, and reaches no other provider.
   const firstHead = "c".repeat(40);
@@ -1725,13 +1745,24 @@ it("keeps a review automation on its own model or the owner's fallback when it r
   github.heads["61"] = firstHead;
   expect(await pullRequestHook("opened", 61, firstHead)).toBe(202);
 
-  await expect.poll(async () => (await runs())[0]?.sessionId, { timeout: 20_000 }).toBeDefined();
+  await expect
+    .poll(async () => (await reviewRuns())[0]?.sessionId, { timeout: 20_000 })
+    .toBeDefined();
 
-  const first = (await runs())[0]!.sessionId!;
+  const first = (await reviewRuns())[0]!.sessionId!;
 
-  await expect.poll(async () => sessionModel(first), { timeout: 20_000 }).toBe("gpt-6-sol");
-  // The run stops visibly on its own model: the transcript says why, and no other provider ran.
+  // The review's outcome is visible where the owner looks for it: its run failed with the reason,
+  // the session stayed on its own model at its own effort, and the transcript says what to change.
+  await expect
+    .poll(async () => (await reviewRuns())[0]?.status, { timeout: 20_000 })
+    .toBe("failed");
+  expect((await reviewRuns())[0]?.error).toBeTruthy();
+  await expect
+    .poll(async () => (await sessionRow(first))?.model, { timeout: 20_000 })
+    .toBe("gpt-6-sol");
+  expect(await sessionRow(first)).toMatchObject({ model: "gpt-6-sol", thinkingLevel: "high" });
   await expect.poll(() => transcript(first), { timeout: 20_000 }).toContain("No fallback is set");
+  expect(await transcript(first)).toContain("Settings > Models");
   expect(hosts).toEqual(["api.openai.com"]);
 
   // The owner's fallback: the next review moves onto it, at the effort saved with it, and no further.
@@ -1756,14 +1787,91 @@ it("keeps a review automation on its own model or the owner's fallback when it r
 
   // A different review session from the first, however the run ends.
   await expect
-    .poll(async () => (await runs())[0]?.sessionId !== first && (await runs())[0]?.sessionId, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () =>
+        (await reviewRuns())[0]?.sessionId !== first && (await reviewRuns())[0]?.sessionId,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBeTruthy();
 
-  const second = (await runs())[0]!.sessionId!;
+  const second = (await reviewRuns())[0]!.sessionId!;
 
-  await expect.poll(async () => sessionModel(second), { timeout: 20_000 }).toBe("claude-opus-5-5");
+  // The session runs on exactly the saved fallback, at the effort saved with it, not the review's.
+  await expect
+    .poll(async () => (await sessionRow(second))?.model, { timeout: 20_000 })
+    .toBe("claude-opus-5-5");
+  expect(await sessionRow(second)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
   // The model was asked and the fallback answered: no third provider was contacted.
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
+}, 60_000);
+
+it("refuses a review whose model can't run, and starts it on the owner's fallback when one is set", async () => {
+  // Claude and Go are connected too, so a review that starts anywhere but the saved fallback
+  // would be a model Dolly picked by itself.
+  await connectEveryProvider();
+
+  const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ model: "gpt-6-sol", thinkingLevel: "high" }),
+  });
+
+  expect(updated.status).toBe(200);
+
+  const hosts = recordModelHosts(() => claudeReply("Reviewed on the fallback"));
+
+  // ChatGPT goes away, so the review automation's own model can't run.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  // No fallback: the review is refused, nothing starts, and no provider is asked.
+  const firstHead = "e".repeat(40);
+
+  github.heads["63"] = firstHead;
+  expect(await pullRequestHook("opened", 63, firstHead)).toBe(503);
+  expect(await reviewRuns()).toEqual([]);
+  expect(hosts).toEqual([]);
+
+  // The owner's saved fallback: the review starts on it, at the effort saved with it, and only there.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          fallbackModel: "claude-opus-5-5",
+          fallbackThinkingLevel: "low",
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  const secondHead = "f".repeat(40);
+
+  github.heads["63"] = secondHead;
+  expect(await pullRequestHook("opened", 63, secondHead)).toBe(202);
+
+  await expect
+    .poll(async () => (await reviewRuns())[0]?.sessionId, { timeout: 20_000 })
+    .toBeDefined();
+
+  const sessionId = (await reviewRuns())[0]!.sessionId!;
+
+  await expect
+    .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
+    .toBe("claude-opus-5-5");
+  expect(await sessionRow(sessionId)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
+  await expect
+    .poll(() => transcript(sessionId), { timeout: 20_000 })
+    .toContain("Reviewed on the fallback");
+  expect(hosts).toEqual(["api.anthropic.com"]);
 }, 60_000);
