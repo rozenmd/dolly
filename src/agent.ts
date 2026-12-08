@@ -4807,10 +4807,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Records a session that starts on its fallback rather than moving onto it mid-run: the state it
-   * returns from, when it may return, and the entry saying so. Every start path calls this — a new
-   * session, a worker, GitHub and Slack intake, an automation run, an automatic review — so no
-   * start can be left without the record. A session that already records a fallback is left alone:
-   * a later delivery to it, or a run that already switched, is not a second start.
+   * returns from, when it may return, and the entry saying so. GitHub and Slack intake, automation
+   * runs and automatic reviews start here; a new session or a spawned worker writes its own
+   * metadata in a transaction and then records the entry with `fallbackNote`. A session that
+   * already records a fallback is left alone: a later delivery to it, or a run that already
+   * switched, is not a second start.
    */
   private startOnFallback(
     conversationId: ConversationId,
@@ -5057,18 +5058,29 @@ export class Agent extends DurableObject<Env> {
 
       if (!stored || stored.fellBackTo === undefined) return stored;
 
-      const { fellBackTo: to, ...metadata } = stored;
-
       const fallback =
-        metadata.fallback === undefined
-          ? await this.legacyFallback(conversationId, to, metadata.speed)
+        stored.fallback === undefined
+          ? await this.legacyFallback(conversationId, stored.fellBackTo, stored.speed)
           : undefined;
 
-      const migrated: SessionMetadata = { ...metadata, ...(fallback && { fallback }) };
+      // One transaction for the drop and the record, and only over what is still there: a setting
+      // written while the transcript was read (promptedAt, a worker choice) is not overwritten.
+      return this.ctx.storage.transaction(async (tx) => {
+        const current = await tx.get<LegacyFallbackSession>(key);
 
-      await this.ctx.storage.put(key, migrated);
+        if (!current || current.fellBackTo === undefined) return current ?? stored;
 
-      return migrated;
+        const { fellBackTo: _legacy, ...metadata } = current;
+
+        const migrated: SessionMetadata = {
+          ...metadata,
+          ...(metadata.fallback === undefined && fallback && { fallback }),
+        };
+
+        await tx.put(key, migrated);
+
+        return migrated;
+      });
     });
 
   /**
