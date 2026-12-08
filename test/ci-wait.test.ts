@@ -1304,6 +1304,9 @@ it("opening a pull request subscribes the session to its checks, unasked", async
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
   expect(wakes[0]).toContain("failed · PR #8");
   expect(wakes[0]).toContain("This is the pull request you opened in this session.");
+  // The session marks the pull request ready before it calls it ready: a draft never is.
+  expect(wakes[0]).toContain("then mark it ready with github mark_pull_request_ready");
+  expect(wakes[0]).toContain("a pull request in draft is not ready however green its checks are");
 });
 
 it("opening a pull request leaves an explicit wait in place", async () => {
