@@ -386,7 +386,7 @@ export function ModelsSettings() {
         />
       )}
       {chatgpt && codex && (
-        <div className="connection-row">
+        <div className="connection-row chatgpt-sign-in-row">
           <span className="connection-label">
             ChatGPT models use
             <span className="muted">
