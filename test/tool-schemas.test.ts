@@ -135,13 +135,22 @@ it("sends Claude every tool's arguments as root properties", async () => {
     expect(tool?.description).toContain("names_private_repository");
   }
 
-  // Opening and finishing a pull request: it opens as a draft and is marked ready only when ready.
+  // Opening and finishing a pull request: it opens as a draft, and only what the tool enforces is
+  // stated (the reviewer's findings are guidance the gate can't check, so they stay out).
+  expect(byName.github?.description).toContain("not ready for a person to review or merge");
+  expect(byName.github?.description).toContain("checks have passed on the latest head");
+  expect(byName.github?.description).toContain(
+    "no review thread from a trusted author is unresolved",
+  );
+  expect(byName.github?.description).toContain("convert_pull_request_to_draft");
+  // The workspace tool opens the draft and points at the github operation for the rest.
+  expect(byName.workspace?.description).toContain("opens the pull request as a draft");
+  expect(byName.workspace?.description).toContain(
+    "see github mark_pull_request_ready for when it is ready",
+  );
+
   for (const tool of [byName.github, byName.workspace]) {
-    expect(tool?.description).toContain("not ready for a person to review or merge");
-    expect(tool?.description).toContain("mark_pull_request_ready");
-    expect(tool?.description).toContain("checks have passed on the latest head");
-    expect(tool?.description).toContain("no review thread is unresolved");
-    expect(tool?.description).toContain("convert_pull_request_to_draft");
+    expect(tool?.description).not.toContain("findings are applied");
   }
 
   expect(byName.papercuts?.input_schema).toMatchObject({

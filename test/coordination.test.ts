@@ -997,8 +997,11 @@ it("bounds a no-id session_turn wait on 25 working children, and wakes on the fi
   await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
   await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
   expect(seen[0]).toContain('"now":"when the first of 25 sessions finishes its turn');
-  expect(seen[0]).toContain(`${busy.slice(0, 20).join(", ")} and 5 more`);
-  expect(seen[0]).not.toContain(busy[20]);
+  // Assert the list, not the whole reply: an ISO timeout like ...:33.252Z can contain an id, which
+  // made the "not" below fail whenever a 3-digit id matched the milliseconds.
+  const waitingOn = /"waiting_on":"([^"]*)"/.exec(seen[0] ?? "")?.[1] ?? "";
+  expect(waitingOn).toContain(`${busy.slice(0, 20).join(", ")} and 5 more`);
+  expect(waitingOn).not.toContain(busy[20]);
 
   release = true;
   await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 15_000 }).toBe(1);
@@ -1153,7 +1156,7 @@ it("shares the parent's checkout by default and isolates it on request", async (
   expect(draft).toContain("opens as a draft");
   expect(draft).toContain("not ready for a person to review or merge");
   expect(draft).toContain("github mark_pull_request_ready only when its checks have passed");
-  expect(draft).toContain("no review thread is unresolved");
+  expect(draft).toContain("no review thread from a trusted author is unresolved");
   expect(draft).toContain("convert_pull_request_to_draft when it stops being ready");
   // And it reports "ready" only once it has marked it ready.
   expect(draft).toContain("only when it is ready as above and marked ready");
