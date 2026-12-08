@@ -1382,6 +1382,13 @@ it("opens a review with the pull request's state, never a merge claim the state 
       opens: "Checks are still running on aaaaaaa: not ready to merge.",
     },
     {
+      // Bold, as a reviewer may write it, is the same claim.
+      number: 37,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "**Safe to merge.** Nothing else to say.",
+      opens: "Draft: not ready to merge. Nothing else to say.",
+    },
+    {
       // GitHub hasn't worked out yet whether it merges: no claim either.
       number: 36,
       facts: { draft: false, mergeable: "UNKNOWN", checks: [{ state: "SUCCESS", count: 1 }] },

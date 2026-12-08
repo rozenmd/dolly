@@ -195,8 +195,13 @@ export function reviewStateLine(state: ReviewPostState): string | undefined {
   return `${joined[0]!.toUpperCase()}${joined.slice(1)}: not ready to merge.`;
 }
 
-/** A merge-readiness claim an automatic review may open with; the state line replaces it. */
-const MERGE_CLAIM = /^\s*(?:✅\s*)?(?:safe to merge|safe once\b[^\n]*?)(?=[.!]|\n|$)[.!]?\s*/i;
+/**
+ * A merge-readiness claim an automatic review may open with, bold or not: "Safe to merge", or the
+ * conditional "Safe once the P1 below is fixed", which runs to the end of its sentence. The state
+ * line replaces it; the review's other words are kept.
+ */
+const MERGE_CLAIM =
+  /^\s*\*{0,2}\s*(?:✅\s*)?(?:safe to merge(?=[.!;,\n*]|$)[.!;,]?|safe once\b[^\n]*?(?=[.!\n*]|$)[.!]?)\s*\*{0,2}\s*/i;
 
 /**
  * The body to post: the state line first when the pull request isn't ready, in place of any
