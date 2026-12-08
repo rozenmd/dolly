@@ -67,6 +67,51 @@ const answer = (text: string) =>
     content: [{ type: "output_text", text, annotations: [] }],
   });
 
+/** A one-line Claude answer over SSE. */
+function claudeReply(text: string) {
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: "msg_claude",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/** What ChatGPT answers once the subscription's usage limit is reached. */
+const usageLimit = () =>
+  Response.json(
+    {
+      error: {
+        type: "usage_limit_reached",
+        message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
+      },
+    },
+    { status: 429 },
+  );
+
 /** A JSON request body or tool argument. */
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -133,6 +178,12 @@ async function read(id: string) {
 
 const transcript = async (id: string) => (await api(`/sessions/${id}`)).text();
 
+/** A session as the sidebar lists it: the model and effort it is running on now. */
+const sessionRow = async (id: string) =>
+  (
+    await (await api("/sessions")).json<{ id: string; model: string; thinkingLevel?: string }[]>()
+  ).find((session) => session.id === id);
+
 const realNow = Date.now.bind(Date);
 
 /** Set the shared isolate's clock to `at` and fire the Agent's alarm. */
@@ -167,6 +218,18 @@ function model(reply: (body: string, request: Request) => Response | Promise<Res
 }
 
 const sessionIds: string[] = [];
+
+/** Connect Claude and OpenCode Go beside ChatGPT, so no model choice is forced by what's connected. */
+async function connectEveryProvider() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
+    await state.storage.put("opencode-go:models", {
+      ids: ["deepseek-v4.1"],
+      fetchedAt: Date.now(),
+    });
+  });
+}
 
 /** Sign in and connect ChatGPT, valid for a month from the (possibly simulated) clock. */
 async function connect() {
@@ -432,6 +495,242 @@ it("records a run that cannot start, and one whose model fails", async () => {
   expect(after.runs[0]).toMatchObject({ trigger: "schedule", status: "failed" });
   expect(after.runs[0]?.error).toContain("Connect ChatGPT");
   expect(after.nextRunAt).toBe(due + 3_600_000);
+});
+
+it("keeps a run on its own model or the owner's fallback when it runs out, never a third model", async () => {
+  // Every provider is connected, so any model other than the automation's or the owner's
+  // fallback would be one Dolly picked by itself.
+  await connectEveryProvider();
+
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    hosts.push(url.hostname);
+
+    return url.hostname === "api.openai.com" ? usageLimit() : claudeReply("Automation finished");
+  });
+
+  const { id } = await create({
+    name: "Usage",
+    prompt: "Do the thing",
+    model: "gpt-6-sol",
+    thinkingLevel: "high",
+  });
+
+  // No fallback saved: the run fails on its own model, at no other provider.
+  const first = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const firstSession = (await first.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(firstSession);
+
+  await expect
+    .poll(async () => (await read(id)).runs[0]?.status, { timeout: 15_000 })
+    .toBe("failed");
+  expect(hosts).toEqual(["api.openai.com"]);
+  // It fails visibly on its own model: the run's row says so, the transcript says why and where
+  // to set a fallback, and the session stays where it was.
+  expect((await read(id)).runs[0]?.error).toBeTruthy();
+  await expect
+    .poll(() => transcript(firstSession), { timeout: 15_000 })
+    .toContain("No fallback is set");
+  expect(await transcript(firstSession)).toContain("Settings > Models");
+  expect(await sessionRow(firstSession)).toMatchObject({
+    model: "gpt-6-sol",
+    thinkingLevel: "high",
+  });
+
+  // The owner's saved fallback, at the effort saved with it: the next run moves onto exactly that.
+  expect(
+    (
+      await api("/settings/model", "PUT", {
+        fallbackModel: "claude-opus-5-5",
+        fallbackThinkingLevel: "low",
+      })
+    ).status,
+  ).toBe(200);
+  hosts.length = 0;
+
+  const second = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const secondSession = (await second.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(secondSession);
+
+  // The run's session moves onto the saved fallback and answers there; nothing else is asked.
+  await expect
+    .poll(() => transcript(secondSession), { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  await expect.poll(() => hosts.length, { timeout: 15_000 }).toBe(2);
+  expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
+  // The run goes on where the session moved to: the fallback answers, at its saved effort, not the
+  // effort the automation had. (The run's row records the attempt the usage limit ended; the
+  // session's answer is where the run went on.)
+  expect(await transcript(secondSession)).toContain("Automation finished");
+  expect(await sessionRow(secondSession)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
+}, 60_000);
+
+it("refuses a run whose automation model can't run, instead of using the owner's default", async () => {
+  model(() => answer("Should not run"));
+
+  const { id } = await create({
+    name: "Claude only",
+    prompt: "Check the repository",
+    model: "claude-opus-5-5",
+  });
+
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+  expect(run.status).toBe(409);
+
+  const error = await run.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Connect your Claude subscription first");
+});
+
+it("starts a run only on the owner's saved fallback when its own model can't run, and refuses it when none is", async () => {
+  // Claude and Go are connected too, so anything but the saved fallback would be a model Dolly
+  // picked by itself.
+  await connectEveryProvider();
+
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    hosts.push(url.hostname);
+
+    return claudeReply("Ran on the fallback");
+  });
+
+  // ChatGPT goes away, so the automation's own model can't run.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  const { id } = await create({
+    name: "Unusable",
+    prompt: "Do the thing",
+    model: "gpt-6-sol",
+    thinkingLevel: "high",
+  });
+
+  // No fallback: the run is refused, naming its model and where to set one, at no provider.
+  const refused = await api(`/automations/${id}/run`, "POST", {
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused.status).toBe(409);
+
+  const error = await refused.text();
+
+  expect(error).toContain("gpt-6-sol can't run");
+  expect(error).toContain("Settings > Models");
+  expect(hosts).toEqual([]);
+  expect((await read(id)).runs).toEqual([]);
+
+  // The owner's saved fallback: the run starts on it, at the effort saved with it, and nowhere else.
+  expect(
+    (
+      await api("/settings/model", "PUT", {
+        fallbackModel: "claude-opus-5-5",
+        fallbackThinkingLevel: "low",
+      })
+    ).status,
+  ).toBe(200);
+
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+  expect(run.status).toBe(202);
+  const sessionId = (await run.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(sessionId);
+
+  await expect
+    .poll(async () => (await read(id)).runs[0]?.status, { timeout: 15_000 })
+    .toBe("succeeded");
+  expect(await transcript(sessionId)).toContain("Ran on the fallback");
+  expect(hosts).toEqual(["api.anthropic.com"]);
+  expect(await sessionRow(sessionId)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
+}, 60_000);
+
+it("refuses an automation's fallback at the start when auto-fallback is off", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    hosts.push(url.hostname);
+
+    return url.hostname === "api.openai.com" ? usageLimit() : claudeReply("Should not run");
+  });
+
+  expect(
+    (await api("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5", autoFallback: false }))
+      .status,
+  ).toBe(200);
+
+  const { id } = await create({ name: "Off", prompt: "Do the thing", model: "gpt-6-sol" });
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const sessionId = (await run.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(sessionId);
+
+  await expect
+    .poll(async () => (await read(id)).runs[0]?.status, { timeout: 15_000 })
+    .toBe("failed");
+  expect(hosts).toEqual(["api.openai.com"]);
+  await expect
+    .poll(() => transcript(sessionId), { timeout: 15_000 })
+    .toContain("Auto-fallback is off");
+}, 60_000);
+
+it("refuses an automation whose model can't run at the start, instead of using its fallback while auto-fallback is off", async () => {
+  // Claude is not connected, so the automation's own model can't run. The owner's fallback is on
+  // the connected provider, and auto-fallback is off: the run is refused at the start, naming the
+  // model and the switch, and nothing runs.
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    hosts.push(new URL(input instanceof Request ? input.url : String(input)).hostname);
+
+    return answer("Should not run");
+  });
+
+  expect(
+    (await api("/settings/model", "PUT", { fallbackModel: "gpt-6-sol", autoFallback: false }))
+      .status,
+  ).toBe(200);
+
+  const { id } = await create({
+    name: "Start off",
+    prompt: "Do the thing",
+    model: "claude-opus-5-5",
+  });
+
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+  expect(run.status).toBe(409);
+
+  const error = await run.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Auto-fallback is off");
+
+  // No run, no session and no provider: the refusal is at the start.
+  expect((await read(id)).runs).toEqual([]);
+  expect(hosts).toEqual([]);
 });
 
 it("starts read-only runs on the read-only tool allowlist in a read-only checkout", async () => {

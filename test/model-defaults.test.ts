@@ -4,7 +4,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
-import { Live, Snapshot } from "../src/transcript";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -29,55 +28,6 @@ type Listed = {
 const listed = async (id: string) =>
   (await (await call("/sessions")).json<Listed[]>()).find((session) => session.id === id);
 
-const read = async (id: string) =>
-  Schema.decodeUnknownSync(Snapshot)(await (await call(`/sessions/${id}`)).json());
-
-/** A one-line Claude answer over SSE. */
-function claudeReply(text: string) {
-  const events = [
-    {
-      type: "message_start",
-      message: {
-        id: "msg_claude",
-        type: "message",
-        role: "assistant",
-        model: "claude-sonnet-5-5",
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 10, output_tokens: 0 },
-      },
-    },
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-    { type: "content_block_stop", index: 0 },
-    {
-      type: "message_delta",
-      delta: { stop_reason: "end_turn", stop_sequence: null },
-      usage: { output_tokens: 1 },
-    },
-    { type: "message_stop" },
-  ];
-
-  return new Response(
-    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-    { headers: { "content-type": "text/event-stream" } },
-  );
-}
-
-/** What ChatGPT answers once the subscription's usage limit is reached. */
-const usageLimit = () =>
-  Response.json(
-    {
-      error: {
-        type: "usage_limit_reached",
-        code: "subscription_sharing_usage_limit_exceeded",
-        message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
-      },
-    },
-    { status: 429 },
-  );
-
 beforeEach(async () => {
   await reset();
   await signIn();
@@ -101,12 +51,14 @@ it("saves default effort, speed and auto-fallback and starts new sessions with t
   });
 
   expect(saved.status).toBe(200);
-  expect(await saved.json()).toEqual({
+  expect(await saved.json()).toMatchObject({
     model: null,
     effective: "gpt-6-luna",
+    usable: true,
     thinkingLevel: "high",
     speed: "fast",
     autoFallback: false,
+    fallback: { model: null, usable: true },
     ultrafastAvailable: false,
   });
 
@@ -159,7 +111,7 @@ it("saves default effort, speed and auto-fallback and starts new sessions with t
     autoFallback: null,
   });
 
-  expect(await restored.json()).toEqual({
+  expect(await restored.json()).toMatchObject({
     model: null,
     effective: "gpt-6-luna",
     thinkingLevel: "medium",
@@ -274,107 +226,3 @@ it("keeps each session's effort to what its model accepts", async () => {
     thinkingLevel: "high",
   });
 });
-
-it("switches to the other subscription when usage runs out and finishes the turn there", async () => {
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
-  });
-
-  const hosts: string[] = [];
-
-  mockFetch(async (url) => {
-    const host = new URL(String(url)).hostname;
-    hosts.push(host);
-
-    return host === "api.openai.com" ? usageLimit() : claudeReply("Finished on Claude");
-  });
-
-  const { id } = await (
-    await call("/sessions", "POST", { model: "gpt-6-sol" })
-  ).json<{
-    id: string;
-  }>();
-
-  expect(
-    (
-      await call(`/sessions/${id}/messages`, "POST", {
-        content: "hi",
-        requestId: crypto.randomUUID(),
-      })
-    ).status,
-  ).toBe(202);
-
-  await expect
-    .poll(
-      async () =>
-        (await read(id)).entries
-          .flatMap((entry) => entry.model ?? [])
-          .some((message) => message.role === "assistant" && message.stopReason === "stop"),
-      { timeout: 10_000 },
-    )
-    .toBe(true);
-
-  const snapshot = await read(id);
-  const note = snapshot.entries.find((entry) => entry.kind === "dolly.fallback");
-  // opensession's routing: Opus is the first equal-tier destination on the other subscription.
-  expect(note?.data).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
-  expect(Schema.decodeUnknownSync(Live)(snapshot.docs["pi.live"]).runFailure).toBeUndefined();
-  expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
-}, 30_000);
-
-it("stays on the exhausted model when auto-fallback is off, and never bounces back", async () => {
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
-  });
-
-  const hosts: string[] = [];
-
-  mockFetch(async (url) => {
-    hosts.push(new URL(String(url)).hostname);
-
-    // Both subscriptions are out.
-    return hosts.at(-1) === "api.openai.com"
-      ? usageLimit()
-      : Response.json(
-          {
-            type: "error",
-            error: {
-              type: "invalid_request_error",
-              message: "You've hit your session limit · resets 12:50pm (UTC)",
-            },
-          },
-          { status: 400 },
-        );
-  });
-
-  const failed = async (id: string) =>
-    Schema.decodeUnknownSync(Live)((await read(id)).docs["pi.live"]).runFailure?.reason;
-
-  const off = await (
-    await call("/sessions", "POST", { model: "gpt-6-sol", autoFallback: false })
-  ).json<{ id: string }>();
-
-  await call(`/sessions/${off.id}/messages`, "POST", {
-    content: "hi",
-    requestId: crypto.randomUUID(),
-  });
-  await expect.poll(() => failed(off.id), { timeout: 4000 }).toBe("model_error");
-  expect(hosts).toEqual(["api.openai.com"]);
-  expect(await listed(off.id)).toMatchObject({ model: "gpt-6-sol" });
-
-  hosts.length = 0;
-  const on = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
-  await call(`/sessions/${on.id}/messages`, "POST", {
-    content: "hi",
-    requestId: crypto.randomUUID(),
-  });
-  await expect
-    .poll(() => hosts, { timeout: 10_000 })
-    .toEqual(["api.openai.com", "api.anthropic.com"]);
-  await expect.poll(() => failed(on.id), { timeout: 4000 }).toBe("model_error");
-  // Claude ran out too, but the session fell back to it, so it doesn't switch back.
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
-  expect(await listed(on.id)).toMatchObject({ model: "claude-opus-5-5" });
-}, 30_000);

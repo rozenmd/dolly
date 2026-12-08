@@ -542,6 +542,56 @@ it("runs a /dolly command with only Claude connected", async () => {
   ).toBe(202);
 });
 
+it("refuses a /dolly command at intake when its model can't run and auto-fallback is off", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+  });
+
+  const hosts: string[] = [];
+
+  mockFetch(async (url) => {
+    hosts.push(new URL(String(url)).hostname);
+
+    return Response.json({ error: { message: "Should not run" } }, { status: 500 });
+  });
+
+  // The saved default is ChatGPT's and ChatGPT is disconnected. The fallback is Claude, which is
+  // connected, but auto-fallback is off: the command is refused at intake, never moved onto it.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          model: "gpt-6-sol",
+          fallbackModel: "claude-opus-5-5",
+          autoFallback: false,
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 7 },
+        comment: { ...payload.comment, id: 700 },
+      })
+    ).status,
+  ).toBe(503);
+
+  // No session was started for it, and no model provider was asked: the ingress's own GitHub
+  // lookups are the only requests.
+  expect(
+    await (await SELF.fetch("https://worker/api/sessions", { headers })).json<{ id: string }[]>(),
+  ).toEqual([]);
+  expect(hosts.filter((host) => host !== "api.github.com")).toEqual([]);
+});
+
 const sha = "a".repeat(40);
 
 const pullRequest = {

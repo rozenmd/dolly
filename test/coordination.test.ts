@@ -1309,6 +1309,8 @@ function configure(
     workerModel?: string | number | null;
     workerThinkingLevel?: string;
     workerSpeed?: string;
+    workerFallbackModel?: string | null;
+    workerFallbackThinkingLevel?: string | null;
   },
 ) {
   return SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
@@ -1741,7 +1743,7 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and a
   });
 }, 30000);
 
-it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {
+it("validates the worker model and refuses children when its subscription is gone", async () => {
   mockFetch(async () => answer());
   const parent = await root();
 
@@ -1781,14 +1783,32 @@ it("validates the worker model and falls back to the parent's model when its sub
 
   expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
 
-  // The subscription is disconnected later: the spawn still succeeds, on the parent's model.
+  // The subscription is disconnected later: with no worker fallback the spawn is refused with the
+  // reason. A child never takes the parent's model in place of its worker model, and the choice
+  // stays saved for when the subscription is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
-  expect((await spawn(parent, "Falls back")).model).toBe((await listed(parent)).model);
-  expect((await spawn(orchestrator, "Falls back too")).model).toBe(
-    (await listed(orchestrator)).model,
-  );
+
+  for (const [session, model] of [
+    [parent, "claude-opus-5-5"],
+    [orchestrator, "claude-sonnet-5-5"],
+  ] as const) {
+    const blocked = await post(`${session}/children`, {
+      content: "Refused",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(blocked.status).not.toBe(202);
+    expect(await blocked.text()).toContain(`${model} can't run`);
+  }
+
+  // The worker fallback takes its place: children start on it, not on either parent's model.
+  for (const id of [parent, orchestrator])
+    expect((await configure(id, { workerFallbackModel: "gpt-6-sol" })).status).toBe(200);
+
+  expect((await spawn(parent, "Falls back")).model).toBe("gpt-6-sol");
+  expect((await spawn(orchestrator, "Falls back too")).model).toBe("gpt-6-sol");
 }, 20000);
 
 it("checks the subscription of the model a child will actually get, and keeps retries idempotent", async () => {

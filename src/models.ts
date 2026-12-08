@@ -111,7 +111,10 @@ export type Speed = typeof Speed.Type;
 
 export const DEFAULT_SPEED: Speed = "standard";
 
-/** Sessions switch to the other subscription when theirs runs out unless the owner turns it off. */
+/**
+ * Sessions move onto the owner's fallback model when their own can't run, unless the owner turns
+ * this off. It only enables the fallback: with none chosen, nothing switches (model-defaults.ts).
+ */
 export const DEFAULT_AUTO_FALLBACK = true;
 
 /**
@@ -123,11 +126,15 @@ export const DefaultModelSetting = Schema.Struct({
   thinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   speed: Schema.optional(Schema.NullOr(Speed)),
   autoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  /** The model a session moves onto when its own can't run; null clears it (no fallback). */
+  fallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
+  fallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
+  fallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
 }).check(
   Schema.makeFilter((setting) =>
     Object.values(setting).some((value) => value !== undefined)
       ? undefined
-      : "Expected model, thinkingLevel, speed or autoFallback",
+      : "Expected model, thinkingLevel, speed, autoFallback or a fallback setting",
   ),
 );
 
@@ -146,6 +153,10 @@ export const SessionSettings = Schema.Struct({
   workerThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   workerSpeed: Schema.optional(Schema.NullOr(Speed)),
   workerAutoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  /** The worker fallback: what new children run on when their worker model can't run. */
+  workerFallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
+  workerFallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
+  workerFallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
 }).check(
   Schema.makeFilter((settings) =>
     Object.values(settings).some((value) => value !== undefined)
@@ -165,6 +176,10 @@ export const NewSession = Schema.Struct({
   workerThinkingLevel: Schema.optional(ThinkingLevel),
   workerSpeed: Schema.optional(Speed),
   workerAutoFallback: Schema.optional(Schema.Boolean),
+  /** The worker fallback: what the new workers run on when their worker model can't run. */
+  workerFallbackModel: Schema.optional(SessionModel),
+  workerFallbackThinkingLevel: Schema.optional(ThinkingLevel),
+  workerFallbackSpeed: Schema.optional(Speed),
   workspace: Schema.optional(WorkspaceInput),
   /** Start the session in this existing workspace instead of a new one. */
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),

@@ -89,4 +89,13 @@ export const PromptIndex = Schema.Struct({
 });
 
 /** `dolly.fallback` entry data: the session ran out of usage on `from` and moved to `to`. */
-export const FallbackNote = Schema.Struct({ from: Schema.String, to: Schema.String });
+/** A model switch Dolly made, or the return to the configured model: `text` says it in plain words. */
+export const FallbackNote = Schema.Struct({
+  from: Schema.String,
+  to: Schema.String,
+  returned: Schema.optional(Schema.Boolean),
+  text: Schema.optional(Schema.String),
+});
+
+/** Why a run could not go on: no fallback is set, the fallback can't run, or auto-fallback is off. */
+export const ModelNotice = Schema.Struct({ model: Schema.String, text: Schema.String });

@@ -352,7 +352,8 @@ function DefaultModelSetting() {
     };
   }, []);
 
-  const unavailable = setting?.model != null && setting.model !== setting.effective;
+  // The saved default can't run (its subscription isn't connected): sessions use the fallback or are refused.
+  const unavailable = setting?.usable === false;
 
   const save = (change: DefaultModelChange, failure: string) =>
     void run(async () => {
@@ -366,8 +367,8 @@ function DefaultModelSetting() {
           Default model
           <span className="muted">
             {setting
-              ? unavailable
-                ? `Using ${modelName(setting.effective)} until that subscription is connected`
+              ? unavailable && setting.model
+                ? `${modelName(setting.model)} can't run until its subscription is connected`
                 : `New sessions use ${modelName(setting.effective)} unless you pick another`
               : "Loading…"}
           </span>
@@ -424,11 +425,86 @@ function DefaultModelSetting() {
           trigger={<span>{setting ? speedName(setting.speed) : "…"}</span>}
         />
       </div>
+      <div className="connection-row">
+        <span className="connection-label">
+          Fallback model
+          <span className="muted">
+            {!setting
+              ? "Loading…"
+              : setting.fallback.model
+                ? setting.fallback.usable
+                  ? "Sessions move onto it when their model runs out of usage or can't run"
+                  : `${modelName(setting.fallback.model)} can't run until its subscription is connected`
+                : "None: a session whose model runs out stops with a notice"}
+          </span>
+        </span>
+        <ModelPicker
+          id="fallback-model"
+          value={setting?.fallback.model ?? ""}
+          defaultLabel="None"
+          disabled={!setting || pending}
+          onChange={(model) =>
+            save({ fallbackModel: model || null }, "Could not save the fallback model.")
+          }
+        />
+      </div>
+      <div className="connection-row">
+        <span className="connection-label">
+          Fallback effort
+          <span className="muted">
+            How hard the fallback thinks; the model's default when unset
+          </span>
+        </span>
+        <Picker
+          id="fallback-effort"
+          label="Fallback effort"
+          className="model-picker"
+          align="end"
+          value={setting?.fallback.thinkingLevel ?? ""}
+          options={[
+            { value: "", label: "Default" },
+            ...EFFORTS.filter((option) => option.value !== "minimal"),
+          ]}
+          disabled={!setting || pending}
+          onChange={(thinkingLevel) =>
+            save(
+              { fallbackThinkingLevel: thinkingLevel || null },
+              "Could not save the fallback effort.",
+            )
+          }
+          trigger={
+            <span>{setting ? effortName(setting.fallback.thinkingLevel ?? "medium") : "…"}</span>
+          }
+        />
+      </div>
+      <div className="connection-row">
+        <span className="connection-label">
+          Fallback speed
+          <span className="muted">Used on a fallback that serves faster ChatGPT tiers</span>
+        </span>
+        <Picker
+          id="fallback-speed"
+          label="Fallback speed"
+          className="model-picker"
+          align="end"
+          value={setting?.fallback.speed ?? "standard"}
+          options={SPEEDS.filter(
+            (value) => value !== "ultrafast" || setting?.ultrafastAvailable,
+          ).map((value) => ({ value, label: speedName(value) }))}
+          disabled={!setting || pending}
+          onChange={(value) => {
+            const speed = SPEEDS.find((option) => option === value);
+
+            if (speed) save({ fallbackSpeed: speed }, "Could not save the fallback speed.");
+          }}
+          trigger={<span>{setting ? speedName(setting.fallback.speed ?? "standard") : "…"}</span>}
+        />
+      </div>
       <label className="connection-row">
         <span className="connection-label">
           Auto-fallback
           <span className="muted">
-            Switch to the other subscription when a session runs out of usage
+            Move a session onto the fallback model when its model runs out of usage or can't run
           </span>
         </span>
         <input

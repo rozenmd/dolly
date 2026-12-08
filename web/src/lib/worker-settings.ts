@@ -9,6 +9,10 @@ export type WorkerSettings = {
   workerThinkingLevel?: string | undefined;
   workerSpeed?: Speed | undefined;
   workerAutoFallback?: boolean | undefined;
+  /** What the workers run on when their model can't run, with the effort and speed saved with it. */
+  workerFallbackModel?: string | undefined;
+  workerFallbackThinkingLevel?: string | undefined;
+  workerFallbackSpeed?: Speed | undefined;
 };
 
 /** A change to them; `null` clears a field back to Inherit. */
@@ -17,6 +21,9 @@ export type WorkerChange = {
   workerThinkingLevel?: string | null;
   workerSpeed?: Speed | null;
   workerAutoFallback?: boolean | null;
+  workerFallbackModel?: string | null;
+  workerFallbackThinkingLevel?: string | null;
+  workerFallbackSpeed?: Speed | null;
 };
 
 /** Clears every worker setting: new workers start as they did before any was set. */
@@ -25,6 +32,9 @@ export const WORKER_RESET = {
   workerThinkingLevel: null,
   workerSpeed: null,
   workerAutoFallback: null,
+  workerFallbackModel: null,
+  workerFallbackThinkingLevel: null,
+  workerFallbackSpeed: null,
 } as const satisfies WorkerChange;
 
 /**
@@ -72,7 +82,10 @@ export function resolveWorkers(
     settings.workerModel === undefined &&
     settings.workerThinkingLevel === undefined &&
     settings.workerSpeed === undefined &&
-    settings.workerAutoFallback === undefined;
+    settings.workerAutoFallback === undefined &&
+    settings.workerFallbackModel === undefined &&
+    settings.workerFallbackThinkingLevel === undefined &&
+    settings.workerFallbackSpeed === undefined;
 
   return { model, resolved, effort, unset };
 }

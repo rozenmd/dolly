@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
@@ -12,6 +13,38 @@ import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
 
 const token = `sk-ant-oat01-${"b".repeat(64)}`;
+
+const openaiAccess = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** A Codex Responses SSE stream answering `text`, in the shape test/titles.ts uses. */
+function codex(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_title",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    { type: "response.created", response: { id: "resp_title", status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_title",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
 
 type ClaudeRequest = {
   model: string;
@@ -162,6 +195,76 @@ it("retitles a session on the cheapest model of the default provider", async () 
   // The session keeps running on its own model.
   expect((await sessions()).find((session) => session.id === id)?.model).toBe("claude-sonnet-5-5");
 });
+
+it("titles a session on a connected provider when the saved default's subscription is disconnected", async () => {
+  const titleRequests: { url: string; model: string }[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const body = await request.text();
+
+    if (body.includes("short title")) {
+      const { model } = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Schema.Struct({ model: Schema.String })),
+      )(body);
+
+      titleRequests.push({ url: request.url, model });
+
+      return codex("Titled on the connected provider");
+    }
+
+    return codex("Done");
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access: openaiAccess,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  // The saved default is Claude with a GPT fallback; both subscriptions are connected now.
+  const saved = await SELF.fetch("https://worker/api/settings/model", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ model: "claude-opus-5-5", fallbackModel: "gpt-6.2-sol" }),
+  });
+
+  expect(saved.status).toBe(200);
+
+  // Claude goes away: a new session starts on the fallback, and its title must still be generated.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: "{}",
+  });
+
+  const { id } = await created.json<{ id: string }>();
+  expect((await sessions()).find((session) => session.id === id)?.model).toBe("gpt-6.2-sol");
+
+  await runOnce(id, "Fix the checkout bug\nIt fails one run in ten");
+
+  await expect
+    .poll(async () => (await sessions()).find((session) => session.id === id)?.title, {
+      timeout: 10_000,
+    })
+    .toBe("Titled on the connected provider");
+
+  // Claude is disconnected, so the fixed one-shot uses the connected provider's cheapest model.
+  expect(titleRequests).toHaveLength(1);
+  expect(titleRequests[0]?.url).toContain("api.openai.com");
+  expect(titleRequests[0]?.model).toBe("gpt-6-luna");
+
+  // Naming the session never moves it: it is still on the fallback its run started on.
+  expect((await sessions()).find((session) => session.id === id)?.model).toBe("gpt-6.2-sol");
+}, 30_000);
 
 /** Claude answers each turn with `reply`; title requests are counted and get `title`. */
 function titledModel(title: () => Response) {

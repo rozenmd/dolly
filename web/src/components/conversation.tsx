@@ -979,9 +979,19 @@ function WorkLog({ turn, now }: { turn: Turn; now: number }) {
               <p className="fallback-note" role="note">
                 <ArrowsRightLeftIcon aria-hidden="true" />
                 <span>
-                  Switched to <strong>{modelName(item.to)}</strong>: {modelName(item.from)} ran out
-                  of usage
+                  {item.text ?? (
+                    <>
+                      Switched to <strong>{modelName(item.to)}</strong>: {modelName(item.from)} ran
+                      out of usage
+                    </>
+                  )}
                 </span>
+              </p>
+            )}
+            {item.kind === "notice" && (
+              <p className="fallback-note" role="alert">
+                <ArrowsRightLeftIcon aria-hidden="true" />
+                <span>{item.text}</span>
               </p>
             )}
             {item.kind === "steps" && <StepGroup id={item.id} steps={item.steps} now={now} />}

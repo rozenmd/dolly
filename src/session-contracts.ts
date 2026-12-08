@@ -24,6 +24,10 @@ export const SavedSession = Schema.Struct({
   workerThinkingLevel: Schema.optional(Schema.String),
   workerSpeed: Schema.optional(Schema.Literals(SPEEDS)),
   workerAutoFallback: Schema.optional(Schema.Boolean),
+  /** The worker fallback: what new children run on when their worker model can't run. */
+  workerFallbackModel: Schema.optional(Schema.String),
+  workerFallbackThinkingLevel: Schema.optional(Schema.String),
+  workerFallbackSpeed: Schema.optional(Schema.Literals(SPEEDS)),
   title: Schema.String,
   repository: Schema.String,
   /** The chief of staff (chief.ts): one per instance, titled by its name, never archived. */

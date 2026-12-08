@@ -503,7 +503,7 @@ app.put("/api/settings/model", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected model (a catalog model), thinkingLevel, speed (standard or fast) or autoFallback; null restores a built-in default",
+                "Expected model (a catalog model), thinkingLevel, speed (standard or fast), autoFallback, or fallbackModel, fallbackThinkingLevel and fallbackSpeed; null restores a built-in default or clears the fallback",
             }),
         ),
       );

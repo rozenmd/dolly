@@ -46,7 +46,10 @@ it("keeps API authentication and JSON responses separate from frontend routing",
   });
 
   expect(authorized.status).toBe(409);
-  expect(await authorized.json()).toEqual({ error: "Connect ChatGPT first" });
+  expect(await authorized.json()).toEqual({
+    error:
+      "gpt-6-luna can't run: Connect ChatGPT first. Set a fallback model in Settings > Models, or choose another model.",
+  });
 
   const unknown = await SELF.fetch("https://worker/api/missing", { headers });
 
