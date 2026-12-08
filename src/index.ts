@@ -380,7 +380,12 @@ app.get("/api/auth/codex", (c) =>
     Effect.gen(function* () {
       const agent = yield* AgentApi;
 
-      return c.json(yield* agent.pollCodexLogin);
+      const polled = yield* agent.pollCodexLogin;
+
+      // ChatGPT refusing the grant is the person's answer, not a server failure: answer 4xx with
+      // the reason so the dialog can stop and show it. The message names the OAuth code only;
+      // tokens and the user's code stay in the Worker.
+      return polled.state === "refused" ? c.json({ error: polled.reason }, 400) : c.json(polled);
     }),
   ),
 );

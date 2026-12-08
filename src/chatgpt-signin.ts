@@ -9,10 +9,11 @@ import * as Schema from "effect/Schema";
  * - "codex": the Codex sign-in (codex-login.ts), the ChatGPT-plan client the Codex CLI uses, which
  *   calls the Codex backend at chatgpt.com/backend-api.
  *
- * Both may be connected at once; this saved choice decides which one requests go out with. The
- * default is the connected app, so an account that only ever signed in there gets exactly what it
- * had before this choice existed. A choice whose credential is signed out falls back to the
- * connected app, so signing out never leaves ChatGPT models pointed at nothing.
+ * Both may be connected at once, and this saved choice decides between them — but only while both
+ * credentials are stored: an account with one connected uses that one. The default is the connected
+ * app, so an account that only ever signed in there gets exactly what it had before this choice
+ * existed. Signing one out falls back to the other, so ChatGPT models are never left pointed at a
+ * credential that is gone.
  */
 export const ChatGPTSignIn = Schema.Literals(["connected-app", "codex"]);
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowTopRightOnSquareIcon } from "@heroicons/react/16/solid";
-import { codexLogin, type CodexStatus } from "../lib/api";
+import { codexLogin, RequestError, type CodexStatus } from "../lib/api";
 import { duration } from "../lib/time";
 import { DeviceCode } from "./ui";
 
@@ -38,6 +38,12 @@ export function CodexLogin({
     setError("");
 
     if (next.state === "connected") connected.current();
+
+    // The route normally answers a refusal with a 4xx; a status saying so is handled the same way.
+    if (next.state === "refused") {
+      setPaused(true);
+      setError(next.reason);
+    }
   }
 
   async function start() {
@@ -105,9 +111,13 @@ export function CodexLogin({
         (cause) => {
           if (!active || cancelled.current) return;
 
+          // A 4xx is ChatGPT's answer (the code was denied or expired), so stop and say it;
+          // anything else may be transient and is retried a few times first.
+          const answered = cause instanceof RequestError && cause.status < 500;
+
           failures.current += 1;
 
-          if (failures.current >= maxPollFailures) {
+          if (answered || failures.current >= maxPollFailures) {
             setPaused(true);
             setError(cause instanceof Error ? cause.message : "Could not check Codex sign-in.");
           } else setStatus({ ...awaiting });

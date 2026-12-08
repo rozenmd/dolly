@@ -940,6 +940,8 @@ export async function completeChatGPTLogin(callbackUrl: string) {
  */
 export const CodexStatus = Schema.Union([
   Schema.Struct({ state: Schema.Literals(["connected", "not_connected", "expired"]) }),
+  /** The device route answered and refused the code the person entered. */
+  Schema.Struct({ state: Schema.Literal("refused"), reason: Schema.String }),
   Schema.Struct({
     state: Schema.Literal("awaiting_code"),
     verificationUri: Schema.String,

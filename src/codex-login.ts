@@ -82,6 +82,8 @@ const OAuthFailure = Schema.Struct({
 
 export type LoginStatus =
   | { readonly state: "connected" | "not_connected" | "expired" }
+  /** ChatGPT answered the device grant and refused it; the code is dropped, the reason is shown. */
+  | { readonly state: "refused"; readonly reason: string }
   | {
       readonly state: "awaiting_code";
       readonly verificationUri: string;
@@ -230,7 +232,10 @@ export class CodexProtocol extends Context.Service<
 
           return yield* new OperationError({
             operation: "device.poll",
-            message: `Codex returned HTTP ${response.status}${Option.match(code, { onNone: () => "", onSome: (reason) => ` (${reason})` })}`,
+            message: `ChatGPT did not approve this sign-in${Option.match(code, {
+              onNone: () => "",
+              onSome: (reason) => ` (${reason})`,
+            })}. Start again for a new code.`,
             details: { status: response.status },
           });
         }, bounded),
@@ -396,7 +401,23 @@ export const pollLogin = Effect.gen(function* () {
       const next = { ...device, nextPollAt: now + Math.max(1, device.interval) * 1000 };
 
       yield* attempt("login.write", () => account.storage.put(LOGIN_KEY, next));
-      const result = yield* protocol.poll(device);
+
+      // A refusal is final, not worth retrying: drop the code so the page starts over, and hand the
+      // route the reason (the message names the OAuth code, never a token or the user's code).
+      const polled = yield* protocol.poll(device).pipe(
+        Effect.map((polled) => ({ refused: false as const, polled })),
+        Effect.catchTag("OperationError", (error) =>
+          error.operation === "device.poll"
+            ? Effect.andThen(
+                attempt("login.delete", () => account.storage.delete(LOGIN_KEY)),
+                Effect.succeed({ refused: true as const, reason: error.message }),
+              )
+            : Effect.fail(error),
+        ),
+      );
+
+      if (polled.refused) return { state: "refused", reason: polled.reason };
+      const result = polled.polled;
 
       if (result.kind === "authorized") {
         const tokens = yield* protocol.exchange(result.authorization);
@@ -482,7 +503,7 @@ export const USER_AGENT = "dolly/1.0 (+https://github.com/rozenmd/dolly)";
  * instead.
  */
 export const blockedMessage = (status: number, kind: "HTML" | "text") =>
-  `Codex returned HTTP ${status} ${kind} instead of a model response. This may be an upstream edge block: OpenAI has rejected Codex requests that come from a Cloudflare Worker. Use Sign in with ChatGPT (the connected-app sign-in) instead.`;
+  `Codex returned HTTP ${status} ${kind} instead of a model response. This may be an upstream edge block: OpenAI has rejected Codex requests that come from a Cloudflare Worker. Sign in with ChatGPT (the connected-app sign-in) is the other route onto the plan, and it is unaffected.`;
 
 const htmlPage = (contentType: string | null, body: string) =>
   (contentType ?? "").toLowerCase().includes("text/html") ||

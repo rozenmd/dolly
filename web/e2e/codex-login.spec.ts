@@ -271,3 +271,95 @@ test("uses the Codex sign-in when it is the only one connected", async ({ page }
   await expect(page.getByLabel("ChatGPT models use")).toHaveCount(0);
   await expect(page.getByText("ChatGPT (Codex sign-in)")).toBeVisible();
 });
+
+/**
+ * A code ChatGPT refuses (denied or expired): the route answers 4xx with the reason, and the dialog
+ * shows it on the first failed poll instead of retrying five times and reporting a generic failure.
+ */
+test("shows a refused device grant at once, with its reason", async ({ page }) => {
+  const github = {
+    connected: true,
+    owner: "octocat",
+    appSlug: "dolly-test",
+    installUrl: "https://github.com/apps/dolly-test/installations/new",
+    settingsUrl: "https://github.com/settings/apps/dolly-test",
+    ingress: "https://dolly-ingress.example.workers.dev/hooks/github",
+    senders: ["octocat"],
+  };
+
+  const reason =
+    "ChatGPT did not approve this sign-in (access_denied). Start again for a new code.";
+
+  let started = false;
+  let polls = 0;
+
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const method = route.request().method();
+
+    if (path === "/api/auth")
+      return route.fulfill({ json: { github, ownerClaimed: true, user: { login: "octocat" } } });
+
+    if (path === "/api/auth/chatgpt") return route.fulfill({ json: { state: "not_connected" } });
+
+    if (path === "/api/auth/chatgpt/sign-in")
+      return route.fulfill({ json: { signIn: "connected-app", active: "connected-app" } });
+
+    if (path === "/api/auth/codex") {
+      if (method === "DELETE") return route.fulfill({ json: { state: "not_connected" } });
+
+      if (method === "POST") {
+        started = true;
+
+        return route.fulfill({
+          json: {
+            state: "awaiting_code",
+            verificationUri: "https://auth.openai.com/codex/device",
+            userCode: "ABCD-1234",
+            expiresAt: Date.now() + 900_000,
+            pollAfterSeconds: 1,
+          },
+        });
+      }
+
+      if (!started) return route.fulfill({ json: { state: "not_connected" } });
+
+      polls += 1;
+
+      return route.fulfill({ status: 400, json: { error: reason } });
+    }
+
+    if (path === "/api/auth/anthropic")
+      return route.fulfill({ json: { connected: false, transport: "direct" } });
+
+    if (path === "/api/auth/opencode-go") return route.fulfill({ json: { connected: false } });
+
+    if (path === "/api/settings/model")
+      return route.fulfill({
+        json: {
+          model: null,
+          effective: "gpt-6-luna",
+          thinkingLevel: "medium",
+          speed: "standard",
+          autoFallback: true,
+          ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
+        },
+      });
+
+    if (path === "/api/usage") return route.fulfill({ json: { providers: [] } });
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
+
+    return route.fulfill({ status: 404, json: { error: "unexpected" } });
+  });
+
+  await page.goto("/settings/models", { waitUntil: "networkidle" });
+  await page.getByLabel("Codex connection").getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("ABCD-1234")).toBeVisible();
+
+  await expect(page.getByRole("alert")).toContainText("access_denied");
+  // One poll, not five: the 4xx is ChatGPT's answer, so the dialog stops asking.
+  expect(polls).toBe(1);
+});

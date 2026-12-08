@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type * as Schema from "effect/Schema";
+import * as Schema from "effect/Schema";
 import type { Credential, Message } from "@earendil-works/pi-ai";
 import type { Env as WorkerEnv } from "../src/env";
 import { headers, signIn } from "./session";
@@ -52,6 +52,10 @@ const dueDevice = () =>
 
     await state.storage.put("login:codex", { ...stored, nextPollAt: 0 });
   });
+
+/** Every URL a mocked `fetch` was asked for, in order. */
+const urls = (fetch: { mock: { calls: unknown[][] } }) =>
+  fetch.mock.calls.map((call) => String(call[0]));
 
 const stored = (key: string) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => state.storage.get(key));
@@ -104,6 +108,30 @@ afterEach(async () => {
 });
 
 describe("Codex sign-in", () => {
+  it("answers a refused device grant with its reason, without the code or a token", async () => {
+    deviceSignIn();
+    await start();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      json({ error: "access_denied" }, 400),
+    );
+
+    await dueDevice();
+    const refused = await SELF.fetch("https://worker/api/auth/codex", { headers });
+
+    expect(refused.status).toBe(400);
+    const { error } = await refused.json<{ error: string }>();
+
+    expect(error).toContain("ChatGPT did not approve this sign-in");
+    expect(error).toContain("access_denied");
+    // What the person typed and the Worker's own device id stay out of the answer.
+    expect(error).not.toContain("ABCD-1234");
+    expect(error).not.toContain("private-device");
+
+    // The refused code is dropped rather than polled again and again.
+    expect(await status()).toEqual({ state: "not_connected" });
+  });
+
   it("shows a device code, stores its own credential and signs out", async () => {
     const fetch = deviceSignIn();
 
@@ -538,6 +566,71 @@ describe("both sign-ins connected", () => {
     );
   });
 
+  it("moves to Codex when the connected app signs out while chosen", async () => {
+    await connectApp();
+    await connectCodex();
+
+    // The saved choice is still the connected app, and the next message goes there.
+    const appFetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => reply("From app"));
+
+    await ask(
+      "connected-app",
+      {
+        type: "oauth",
+        access: appAccess,
+        refresh: "app-refresh",
+        expires: Date.now() + 3_600_000,
+        clientId: "app_dolly_registered",
+        scopes: ["chatgpt.tokens.use.direct"],
+      },
+      { onPayload: () => undefined },
+    );
+
+    expect(urls(appFetch)).toContain("https://api.openai.com/v1/responses");
+
+    // Signing the connected app out leaves Codex as the only credential: it becomes the route,
+    // even though the saved choice still says connected-app.
+    expect(
+      (await SELF.fetch("https://worker/api/auth/chatgpt", { method: "DELETE", headers })).status,
+    ).toBe(200);
+    expect(await chose()).toEqual({ signIn: "connected-app", active: "codex" });
+
+    const codexFetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => reply("From Codex"));
+
+    const sentFrom = urls(codexFetch).length;
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+    const { id } = await created.json<{ id: string }>();
+
+    expect(
+      (
+        await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ content: "hi", requestId: crypto.randomUUID() }),
+        })
+      ).status,
+    ).toBe(202);
+
+    await expect
+      .poll(
+        async () =>
+          await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text(),
+        { timeout: 4000 },
+      )
+      .toContain("From Codex");
+    // The message went to the Codex backend, not to the connected app's endpoint.
+    const sent = urls(codexFetch).slice(sentFrom);
+
+    expect(sent).toContain("https://chatgpt.com/backend-api/codex/responses");
+    expect(sent).not.toContain("https://api.openai.com/v1/responses");
+  });
+
   it("rejects a sign-in that is not one of the two", async () => {
     const response = await put("codex-cli");
 
@@ -653,6 +746,34 @@ describe("moving between the two routes", () => {
 
   const user = { role: "user" as const, content: "hi", timestamp: Date.now() };
 
+  /** The tool result that answers the turn's call: its id must still pair with the call's. */
+  const result = {
+    role: "toolResult" as const,
+    toolCallId: "call_1|item_1",
+    toolName: "shell",
+    content: [{ type: "text" as const, text: "file.txt" }],
+    isError: false,
+    timestamp: Date.now(),
+  };
+
+  const Payload = Schema.Struct({
+    input: Schema.Array(
+      Schema.Struct({
+        type: Schema.optional(Schema.String),
+        call_id: Schema.optional(Schema.String),
+        encrypted_content: Schema.optional(Schema.String),
+      }),
+    ),
+  });
+
+  const body = (payload: string) =>
+    Schema.decodeUnknownSync(Schema.fromJsonString(Payload))(payload);
+
+  const ids = (payload: string, type: string) =>
+    body(payload)
+      .input.filter((item) => item.type === type)
+      .map((item) => item.call_id);
+
   it("does not replay a connected-app turn's encrypted reasoning to the Codex backend", async () => {
     const payloads: string[] = [];
 
@@ -668,16 +789,17 @@ describe("moving between the two routes", () => {
         signIn: "codex",
       },
       {
-        messages: [user, signed("openai-responses", '{"encrypted_content":"app-only"}')],
+        messages: [user, signed("openai-responses", '{"encrypted_content":"app-only"}'), result],
         onPayload: (payload) => payloads.push(payload),
       },
     );
 
     expect(payloads).toHaveLength(1);
     expect(payloads[0]).not.toContain("app-only");
-    // The answer and the tool call of that turn still replay.
+    // The answer and the tool call of that turn still replay, and the result still answers it.
     expect(payloads[0]).toContain("Earlier answer");
-    expect(payloads[0]).toContain("shell");
+    expect(ids(payloads[0] ?? "", "function_call")).toEqual(["call_1"]);
+    expect(ids(payloads[0] ?? "", "function_call_output")).toEqual(["call_1"]);
   });
 
   it("does not replay a Codex turn's encrypted reasoning to the connected app", async () => {
@@ -696,7 +818,11 @@ describe("moving between the two routes", () => {
         scopes: ["chatgpt.tokens.use.direct"],
       },
       {
-        messages: [user, signed("openai-codex-responses", '{"encrypted_content":"codex-only"}')],
+        messages: [
+          user,
+          signed("openai-codex-responses", '{"encrypted_content":"codex-only"}'),
+          result,
+        ],
         onPayload: (payload) => payloads.push(payload),
       },
     );
@@ -704,7 +830,35 @@ describe("moving between the two routes", () => {
     expect(payloads).toHaveLength(1);
     expect(payloads[0]).not.toContain("codex-only");
     expect(payloads[0]).toContain("Earlier answer");
-    expect(payloads[0]).toContain("shell");
+    expect(ids(payloads[0] ?? "", "function_call")).toEqual(["call_1"]);
+    expect(ids(payloads[0] ?? "", "function_call_output")).toEqual(["call_1"]);
+  });
+
+  it("still sends a turn's encrypted reasoning on the route that produced it", async () => {
+    const payloads: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply("Done"));
+
+    await ask(
+      "connected-app",
+      {
+        type: "oauth",
+        access: appAccess,
+        refresh: "app-refresh",
+        expires: Date.now() + 3_600_000,
+        clientId: "app_dolly_registered",
+        scopes: ["chatgpt.tokens.use.direct"],
+      },
+      {
+        messages: [user, signed("openai-responses", '{"encrypted_content":"same-route"}'), result],
+        onPayload: (payload) => payloads.push(payload),
+      },
+    );
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]).toContain("same-route");
+    expect(ids(payloads[0] ?? "", "function_call")).toEqual(["call_1"]);
+    expect(ids(payloads[0] ?? "", "function_call_output")).toEqual(["call_1"]);
   });
 });
 
