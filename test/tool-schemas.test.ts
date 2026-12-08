@@ -135,6 +135,15 @@ it("sends Claude every tool's arguments as root properties", async () => {
     expect(tool?.description).toContain("names_private_repository");
   }
 
+  // Opening and finishing a pull request: it opens as a draft and is marked ready only when ready.
+  for (const tool of [byName.github, byName.workspace]) {
+    expect(tool?.description).toContain("not ready for a person to review or merge");
+    expect(tool?.description).toContain("mark_pull_request_ready");
+    expect(tool?.description).toContain("checks have passed on the latest head");
+    expect(tool?.description).toContain("no review thread is unresolved");
+    expect(tool?.description).toContain("convert_pull_request_to_draft");
+  }
+
   expect(byName.papercuts?.input_schema).toMatchObject({
     required: ["action"],
     properties: {
