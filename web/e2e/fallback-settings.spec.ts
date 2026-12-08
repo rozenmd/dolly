@@ -242,11 +242,14 @@ for (const viewport of [
     await page.locator("#fallback-speed").click();
     await page.getByRole("option", { name: "Fast" }).click();
 
-    expect(value.changes).toEqual([
-      { fallbackModel: "claude-opus-5-5" },
-      { fallbackThinkingLevel: "low" },
-      { fallbackSpeed: "fast" },
-    ]);
+    // Each choice is its own save: wait for the last one to land rather than racing its request.
+    await expect
+      .poll(() => value.changes)
+      .toEqual([
+        { fallbackModel: "claude-opus-5-5" },
+        { fallbackThinkingLevel: "low" },
+        { fallbackSpeed: "fast" },
+      ]);
 
     // Saved on the server: a fresh load shows the fallback with its own effort and speed.
     await page.reload({ waitUntil: "networkidle" });
@@ -323,10 +326,12 @@ for (const viewport of [
     await page.getByRole("option", { name: "Low" }).click();
 
     // The worker fallback is the session's own settings: the right route, the right keys.
-    expect(value.workerChanges).toEqual([
-      { id: "orch", body: { workerFallbackModel: "claude-opus-5-5" } },
-      { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
-    ]);
+    await expect
+      .poll(() => value.workerChanges)
+      .toEqual([
+        { id: "orch", body: { workerFallbackModel: "claude-opus-5-5" } },
+        { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
+      ]);
 
     // Saved on the server: reopening the menu shows both.
     await openWorkers(page);
