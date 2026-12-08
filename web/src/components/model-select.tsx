@@ -170,7 +170,10 @@ type List = "model" | "effort" | "speed";
 type WorkerList = `workers-${List}`;
 
 /** The root menu, the Workers view, or one list open in place. */
-type View = "root" | "workers" | List | WorkerList;
+/** The Workers menu's fallback lists: what new workers run on when their worker model can't run. */
+type WorkerFallbackList = "workers-fallback-model" | "workers-fallback-effort" | "workers-fallback-speed";
+
+type View = "root" | "workers" | List | WorkerList | WorkerFallbackList;
 
 type Row =
   | {
@@ -223,7 +226,7 @@ export type WorkersControl = {
   onChange: (change: WorkerChange) => void;
 };
 
-const FALLBACK_HINT = "Switch subscriptions when usage runs out";
+const FALLBACK_HINT = "Move onto the fallback when a model runs out of usage";
 
 const parentOf = (view: View): View | null =>
   view === "root" ? null : view.startsWith("workers-") ? "workers" : "root";
@@ -473,6 +476,32 @@ export function ModelControl({
             popup: "listbox",
           },
           {
+            key: "workers-fallback-model",
+            kind: "list",
+            label: "Fallback",
+            value: workers.settings.workerFallbackModel
+              ? modelName(workers.settings.workerFallbackModel)
+              : "None",
+            target: "workers-fallback-model",
+            popup: "listbox",
+          },
+          {
+            key: "workers-fallback-effort",
+            kind: "list",
+            label: "Fallback effort",
+            value: effortName(workers.settings.workerFallbackThinkingLevel ?? "medium"),
+            target: "workers-fallback-effort",
+            popup: "listbox",
+          },
+          {
+            key: "workers-fallback-speed",
+            kind: "list",
+            label: "Fallback speed",
+            value: speedName(workers.settings.workerFallbackSpeed ?? "standard"),
+            target: "workers-fallback-speed",
+            popup: "listbox",
+          },
+          {
             key: "workers-fallback",
             kind: "toggle",
             label: "Auto-fallback",
@@ -497,7 +526,7 @@ export function ModelControl({
     if (next) set?.(next);
   };
 
-  function listFor(list: List | WorkerList): ListView {
+  function listFor(list: List | WorkerList | WorkerFallbackList): ListView {
     if (list === "model")
       return { options: models, selected: model, label: "Model", name: "Model", choose: onModel };
 
@@ -549,6 +578,37 @@ export function ModelControl({
         label: "Workers effort",
         name: "Workers thinking effort",
         choose: (value) => change({ workerThinkingLevel: value }),
+      };
+
+    // The worker fallback: the model its workers run on when theirs can't run, and its effort and speed.
+    const fallback = workers?.settings.workerFallbackModel ?? "";
+    const fallbackTarget = fallback || target;
+
+    if (list === "workers-fallback-model")
+      return {
+        options: all.map((option) => (option.value === "" ? { ...option, label: "None" } : option)),
+        selected: fallback,
+        label: "Fallback",
+        name: "Workers fallback model",
+        choose: (value) => change({ workerFallbackModel: value || null }),
+      };
+
+    if (list === "workers-fallback-effort")
+      return {
+        options: [{ value: "", label: "Default" }, ...effortsFor(fallbackTarget)],
+        selected: workers?.settings.workerFallbackThinkingLevel ?? "",
+        label: "Fallback effort",
+        name: "Workers fallback thinking effort",
+        choose: (value) => change({ workerFallbackThinkingLevel: value || null }),
+      };
+
+    if (list === "workers-fallback-speed")
+      return {
+        options: speedsFor(fallbackTarget),
+        selected: workers?.settings.workerFallbackSpeed ?? "standard",
+        label: "Fallback speed",
+        name: "Workers fallback speed",
+        choose: (value) => chooseSpeed(value, (next) => change({ workerFallbackSpeed: next })),
       };
 
     return {

@@ -646,9 +646,10 @@ it("falls back from a saved Go model the account's list no longer allows", async
     effective: "opencode-go/glm-5.3",
     usable: false,
   });
-  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
-    model: "opencode-go/qwen3.8-max",
-  });
+  // A new session doesn't silently take another model: it is refused with the reason.
+  const newSession = await call("/sessions", "POST", {});
+  expect(newSession.status).toBe(409);
+  expect(await newSession.text()).toContain("opencode-go/glm-5.3 can't run");
 
   // A session already on GLM is told to pick another model rather than failing upstream.
   const sent = await call(`/sessions/${id}/messages`, "POST", {

@@ -518,6 +518,8 @@ test("one composer pill switches the session's model, effort, speed and fallback
     speed: "standard",
     autoFallback: true,
     ultrafastAvailable: false,
+    usable: true,
+    fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
   };
 
   await page.route("**/api/**", (route) => {
