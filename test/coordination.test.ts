@@ -1292,7 +1292,15 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
 });
 
 /** Change a session's settings, as the composer does. */
-function configure(id: string, body: { model?: string; workerModel?: string | number | null }) {
+function configure(
+  id: string,
+  body: {
+    model?: string;
+    workerModel?: string | number | null;
+    workerFallbackModel?: string | null;
+    workerFallbackThinkingLevel?: string | null;
+  },
+) {
   return SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
     method: "PUT",
     headers,
@@ -1577,7 +1585,8 @@ it("validates the worker model and refuses children when its subscription is gon
   expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
 
   // The subscription is disconnected later: with no worker fallback the spawn is refused with the
-  // reason. A child never takes the parent's model in place of its worker model.
+  // reason. A child never takes the parent's model in place of its worker model, and the choice
+  // stays saved for when the subscription is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -1594,6 +1603,13 @@ it("validates the worker model and refuses children when its subscription is gon
     expect(blocked.status).not.toBe(202);
     expect(await blocked.text()).toContain(`${model} can't run`);
   }
+
+  // The worker fallback takes its place: children start on it, not on either parent's model.
+  for (const id of [parent, orchestrator])
+    expect((await configure(id, { workerFallbackModel: "gpt-6-sol" })).status).toBe(200);
+
+  expect((await spawn(parent, "Falls back")).model).toBe("gpt-6-sol");
+  expect((await spawn(orchestrator, "Falls back too")).model).toBe("gpt-6-sol");
 }, 20000);
 
 it("checks the subscription of the model a child will actually get, and keeps retries idempotent", async () => {

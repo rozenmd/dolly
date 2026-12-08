@@ -1618,3 +1618,152 @@ it("a review automation made to replace a deleted one doesn't run reviews queued
   expect(reviewPrompts.join("\n")).not.toContain("Replacement review instructions.");
   expect((await reviewSandboxes(24, [pushed]))[0]?.pin).toBeUndefined();
 }, 60_000);
+
+/** A one-line Claude answer over SSE. */
+function claudeReply(text: string) {
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: "msg_review",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+it("keeps a review automation on its own model or the owner's fallback when it runs out, never a third model", async () => {
+  // Every provider is connected, so anything other than the automation's model or the owner's
+  // fallback would be a model Dolly picked by itself.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
+    await state.storage.put("opencode-go:models", {
+      ids: ["deepseek-v4.1"],
+      fetchedAt: Date.now(),
+    });
+  });
+
+  const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ model: "gpt-6-sol" }),
+  });
+
+  expect(updated.status).toBe(200);
+
+  const hosts: string[] = [];
+  const base = vi.mocked(globalThis.fetch);
+  const original = base.getMockImplementation();
+
+  if (!original) throw new Error("The model fake is not installed");
+
+  const usageLimit = () =>
+    Response.json(
+      {
+        error: {
+          type: "usage_limit_reached",
+          message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
+        },
+      },
+      { status: 429 },
+    );
+
+  base.mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    // GitHub and Slack are the same fakes as every other test in this file.
+    if (url.hostname === "api.github.com" || url.hostname === "slack.com")
+      return original(input, init);
+
+    hosts.push(url.hostname);
+
+    return url.hostname === "api.anthropic.com" ? claudeReply("Reviewed.") : usageLimit();
+  });
+
+  const runs = async () => {
+    const { automations } = await (
+      await SELF.fetch("https://worker/api/automations", { headers })
+    ).json<{
+      automations: { id: string; runs: { sessionId?: string; status?: string }[] }[];
+    }>();
+
+    return automations.find((automation) => automation.id === reviewAutomation)?.runs ?? [];
+  };
+
+  const sessionModel = async (id: string) => {
+    const sessions = await (
+      await SELF.fetch("https://worker/api/sessions", { headers })
+    ).json<{ id: string; model: string }[]>();
+
+    return sessions.find((session) => session.id === id)?.model;
+  };
+
+  // No fallback saved: the review fails on its own model, and reaches no other provider.
+  const firstHead = "c".repeat(40);
+
+  github.heads["61"] = firstHead;
+  expect(await pullRequestHook("opened", 61, firstHead)).toBe(202);
+
+  await expect.poll(async () => (await runs())[0]?.sessionId, { timeout: 20_000 }).toBeDefined();
+
+  const first = (await runs())[0]!.sessionId!;
+
+  await expect.poll(async () => sessionModel(first), { timeout: 20_000 }).toBe("gpt-6-sol");
+  // The run stops visibly on its own model: the transcript says why, and no other provider ran.
+  await expect.poll(() => transcript(first), { timeout: 20_000 }).toContain("No fallback is set");
+  expect(hosts).toEqual(["api.openai.com"]);
+
+  // The owner's fallback: the next review moves onto it, at the effort saved with it, and no further.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          fallbackModel: "claude-opus-5-5",
+          fallbackThinkingLevel: "low",
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  hosts.length = 0;
+  const secondHead = "d".repeat(40);
+
+  github.heads["62"] = secondHead;
+  expect(await pullRequestHook("opened", 62, secondHead)).toBe(202);
+
+  // A different review session from the first, however the run ends.
+  await expect
+    .poll(async () => (await runs())[0]?.sessionId !== first && (await runs())[0]?.sessionId, {
+      timeout: 20_000,
+    })
+    .toBeTruthy();
+
+  const second = (await runs())[0]!.sessionId!;
+
+  await expect.poll(async () => sessionModel(second), { timeout: 20_000 }).toBe("claude-opus-5-5");
+  // The model was asked and the fallback answered: no third provider was contacted.
+  expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
+}, 60_000);

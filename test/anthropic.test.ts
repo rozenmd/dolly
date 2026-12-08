@@ -412,11 +412,11 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   });
 
   const builtIn = {
+    usable: true,
     thinkingLevel: "medium",
     speed: "standard",
     autoFallback: true,
     ultrafastAvailable: false,
-    usable: true,
     fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
   };
 
@@ -441,8 +441,13 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   );
 
   const refused = await call("/sessions", "POST", {});
+
   expect(refused.status).toBe(409);
-  expect(await refused.text()).toContain("claude-opus-5-5 can't run");
+
+  const error = await refused.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Connect your Claude subscription first");
 
   await call("/auth/anthropic", "PUT", { token });
   // The setting survives Durable Object restarts.

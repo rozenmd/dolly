@@ -182,7 +182,7 @@ import {
   NewSession,
   SessionSettings,
   DefaultModelSetting,
-  PROVIDER_NAMES,
+  MODEL_PROVIDERS,
   type Connected,
 } from "./models";
 import {
@@ -2585,7 +2585,9 @@ export class Agent extends DurableObject<Env> {
     const configured = effectiveDefaultModel(stored.model, connected, goModels);
 
     // Titles use the provider a new session actually starts on: the default's fallback while the
-    // default can't run.
+    // default can't run. A title is a fixed, cheap helper call, not a session's model choice, so
+    // when that provider is disconnected too, any connected provider's cheapest model names the
+    // session rather than the title failing; it never moves the session or picks its model.
     const start = startModel(
       configured,
       fallbackChoice(stored),
@@ -2595,14 +2597,17 @@ export class Agent extends DurableObject<Env> {
       stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
     );
 
-    const defaultProvider = modelProvider("model" in start ? start.model : configured);
+    const configuredProvider = modelProvider("model" in start ? start.model : configured);
 
-    if (!connected[defaultProvider])
-      return {
-        error: `Connect ${defaultProvider === "anthropic" ? "Claude" : PROVIDER_NAMES[defaultProvider]} to generate titles`,
-      };
+    const titleProvider = [
+      configuredProvider,
+      ...MODEL_PROVIDERS.filter((candidate) => candidate !== configuredProvider),
+    ].find((candidate) => connected[candidate]);
 
-    const modelId = titleModel(defaultProvider, connected, goModels, (id) => {
+    if (!titleProvider)
+      return { error: "Connect ChatGPT, Claude or OpenCode Go to generate titles" };
+
+    const modelId = titleModel(titleProvider, connected, goModels, (id) => {
       const cost = this.models.getModel(modelProvider(id), id)?.cost;
 
       return cost && cost.input + cost.output;
@@ -4900,17 +4905,20 @@ export class Agent extends DurableObject<Env> {
 
         // With no worker model saved, children run on the parent's configured model: the one it
         // returns to while it is on its own fallback, never the fallback itself.
-        const saved = metadata?.workerModel ?? metadata?.fallback?.from;
+        const configured = metadata?.workerModel ?? metadata?.fallback?.from;
 
-        if (saved === undefined) return settings;
+        if (configured === undefined) return settings;
+
+        const autoFallback =
+          metadata?.workerAutoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
         const start = startModel(
-          saved,
+          configured,
           fallback,
           connected,
           goModels,
           "this session's Workers menu",
-          metadata?.workerAutoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+          autoFallback,
         );
 
         if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
@@ -5267,10 +5275,10 @@ export class Agent extends DurableObject<Env> {
         const { connected, goModels } = yield* this.modelAccess;
         const defaults = yield* this.storedDefaults();
         const defaultModel = effectiveDefaultModel(defaults.model, connected, goModels);
-
-        // The owner's default starts the session, or its fallback when it can't run; a model picked here is refused.
         const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
+        // The owner's default starts the session, or its fallback when it can't run and
+        // auto-fallback is on; a model picked here is refused.
         const start =
           model === undefined
             ? startModel(
@@ -7673,7 +7681,8 @@ export class Agent extends DurableObject<Env> {
         // A fallback that has come due goes back to the configured model before this run starts.
         yield* Effect.promise(() => this.returnFromFallback(conversation.value.id));
 
-        // A model that can't run now: the owner's fallback takes this run, or the message is refused.
+        // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
+        // with it off, or no fallback, the message is refused. A start never bypasses the switch.
         const defaults = yield* this.storedDefaults();
         const meta = yield* this.sessionMetadata(conversation.value.id);
         const choice = meta?.spawned === true ? meta.fallbackTarget : fallbackChoice(defaults);

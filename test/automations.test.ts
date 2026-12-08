@@ -67,6 +67,51 @@ const answer = (text: string) =>
     content: [{ type: "output_text", text, annotations: [] }],
   });
 
+/** A one-line Claude answer over SSE. */
+function claudeReply(text: string) {
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: "msg_claude",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/** What ChatGPT answers once the subscription's usage limit is reached. */
+const usageLimit = () =>
+  Response.json(
+    {
+      error: {
+        type: "usage_limit_reached",
+        message: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
+      },
+    },
+    { status: 429 },
+  );
+
 /** A JSON request body or tool argument. */
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -433,6 +478,118 @@ it("records a run that cannot start, and one whose model fails", async () => {
   expect(after.runs[0]?.error).toContain("Connect ChatGPT");
   expect(after.nextRunAt).toBe(due + 3_600_000);
 });
+
+it("keeps a run on its own model or the owner's fallback when it runs out, never a third model", async () => {
+  // Every provider is connected, so any model other than the automation's or the owner's
+  // fallback would be one Dolly picked by itself.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
+    await state.storage.put("opencode-go:models", {
+      ids: ["deepseek-v4.1"],
+      fetchedAt: Date.now(),
+    });
+  });
+
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    hosts.push(url.hostname);
+
+    return url.hostname === "api.openai.com" ? usageLimit() : claudeReply("Automation finished");
+  });
+
+  const { id } = await create({ name: "Usage", prompt: "Do the thing", model: "gpt-6-sol" });
+
+  // No fallback saved: the run fails on its own model, at no other provider.
+  const first = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const firstSession = (await first.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(firstSession);
+
+  await expect
+    .poll(async () => (await read(id)).runs[0]?.status, { timeout: 15_000 })
+    .toBe("failed");
+  expect(hosts).toEqual(["api.openai.com"]);
+  // It fails visibly on its own model: the transcript says why, and no other provider ran.
+  await expect
+    .poll(() => transcript(firstSession), { timeout: 15_000 })
+    .toContain("No fallback is set");
+
+  // The owner's saved fallback: the next run moves onto it, and stops there.
+  expect((await api("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+    200,
+  );
+  hosts.length = 0;
+
+  const second = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const secondSession = (await second.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(secondSession);
+
+  // The run's session moves onto the saved fallback and answers there; nothing else is asked.
+  await expect
+    .poll(() => transcript(secondSession), { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  await expect.poll(() => hosts.length, { timeout: 15_000 }).toBe(2);
+  expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
+}, 60_000);
+
+it("refuses a run whose automation model can't run, instead of using the owner's default", async () => {
+  model(() => answer("Should not run"));
+
+  const { id } = await create({
+    name: "Claude only",
+    prompt: "Check the repository",
+    model: "claude-opus-5-5",
+  });
+
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+  expect(run.status).toBe(409);
+
+  const error = await run.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Connect your Claude subscription first");
+});
+
+it("refuses an automation's fallback at the start when auto-fallback is off", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    hosts.push(url.hostname);
+
+    return url.hostname === "api.openai.com" ? usageLimit() : claudeReply("Should not run");
+  });
+
+  expect(
+    (await api("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5", autoFallback: false }))
+      .status,
+  ).toBe(200);
+
+  const { id } = await create({ name: "Off", prompt: "Do the thing", model: "gpt-6-sol" });
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  const sessionId = (await run.json<{ sessionId: string }>()).sessionId;
+
+  sessionIds.push(sessionId);
+
+  await expect
+    .poll(async () => (await read(id)).runs[0]?.status, { timeout: 15_000 })
+    .toBe("failed");
+  expect(hosts).toEqual(["api.openai.com"]);
+  await expect
+    .poll(() => transcript(sessionId), { timeout: 15_000 })
+    .toContain("Auto-fallback is off");
+}, 60_000);
 
 it("starts read-only runs on the read-only tool allowlist in a read-only checkout", async () => {
   model(() => answer("Read it"));

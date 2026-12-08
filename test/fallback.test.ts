@@ -352,6 +352,59 @@ it("refuses a fallback that's switched off by auto-fallback, and names the switc
   expect(notice?.text).toContain("Auto-fallback is off");
 }, 30_000);
 
+it("refuses a start on an unusable model when auto-fallback is off, naming the model, and switches nothing", async () => {
+  await connectClaude();
+  const hosts: string[] = [];
+
+  mockFetch(async (url) => {
+    hosts.push(new URL(String(url)).hostname);
+
+    return claudeReply("Should not run");
+  });
+
+  // The owner saves a fallback but switches auto-fallback off: it may never take a run.
+  const saved = await call("/settings/model", "PUT", {
+    model: "gpt-6-sol",
+    fallbackModel: "claude-opus-5-5",
+    autoFallback: false,
+  });
+
+  expect(saved.status).toBe(200);
+
+  // A new session starts on the saved default while it can run.
+  const created = await call("/sessions", "POST", {});
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{ id: string }>();
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+
+  // ChatGPT goes away: starting a new session is refused, not moved onto the fallback.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  const refused = await call("/sessions", "POST", {});
+  expect(refused.status).toBe(409);
+
+  const error = await refused.text();
+  expect(error).toContain("gpt-6-sol can't run");
+  expect(error).toContain("Auto-fallback is off");
+
+  // The next message to a session already on that model is refused at the start too, at no provider.
+  const message = await call(`/sessions/${id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(message.status).not.toBe(202);
+
+  const messageError = await message.text();
+
+  expect(messageError).toContain("Auto-fallback is off");
+  expect(messageError).toContain("gpt-6-sol");
+  expect(hosts).toEqual([]);
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+}, 30_000);
+
 it("names both models and stops when the fallback runs out too: no chain", async () => {
   await connectClaude();
   await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
