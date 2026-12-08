@@ -447,3 +447,42 @@ it("refuses children when their saved worker model can't run and no worker fallb
     thinkingLevel: "low",
   });
 });
+
+it("gives a grandchild the worker model its parent is configured on, not the fallback it started on", async () => {
+  const credential = { type: "api_key", key: "test-claude-key" };
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", credential);
+  });
+
+  const parent = await root({ model: "gpt-6-luna" });
+  expect(
+    (
+      await configure(parent, {
+        workerModel: "claude-opus-5-5",
+        workerFallbackModel: "gpt-6-sol",
+      })
+    ).status,
+  ).toBe(200);
+
+  // Claude goes away: the child starts on the worker fallback, and is configured on the worker
+  // model it returns to, so its own children are not pinned to the fallback.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+  });
+
+  const child = await spawn(parent);
+
+  expect(child.model).toBe("gpt-6-sol");
+  expect(await listed(child.id)).toMatchObject({
+    model: "gpt-6-sol",
+    workerModel: "claude-opus-5-5",
+  });
+
+  // Claude is back: the grandchild runs on the model the child is configured on.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", credential);
+  });
+
+  expect((await spawn(child.id)).model).toBe("claude-opus-5-5");
+}, 30_000);
