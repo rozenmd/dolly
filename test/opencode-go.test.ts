@@ -699,17 +699,22 @@ it("accepts a Go worker model only while the account's list allows it", async ()
 
   // GLM leaves the list: with no worker fallback the spawn is refused, never moved onto the parent's model.
   await saveKey(["qwen3.8-max"]);
+
   const refused = await call(`/sessions/${id}/children`, "POST", {
     content: "Worker job",
     requestId: crypto.randomUUID(),
   });
+
   expect(refused.status).not.toBe(202);
   expect(await refused.text()).toContain("opencode-go/glm-5.3 can't run");
 
   // A worker fallback takes its place.
   expect(
-    (await call(`/sessions/${id}/settings`, "PUT", { workerFallbackModel: "opencode-go/qwen3.8-max" }))
-      .status,
+    (
+      await call(`/sessions/${id}/settings`, "PUT", {
+        workerFallbackModel: "opencode-go/qwen3.8-max",
+      })
+    ).status,
   ).toBe(200);
   expect(await spawn()).toBe("opencode-go/qwen3.8-max");
 

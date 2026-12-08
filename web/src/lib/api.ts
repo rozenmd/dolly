@@ -575,7 +575,11 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         : undefined;
 
     if (notice)
-      current(String(entry.id)).items.push({ kind: "notice", id: String(entry.id), text: notice.text });
+      current(String(entry.id)).items.push({
+        kind: "notice",
+        id: String(entry.id),
+        text: notice.text,
+      });
 
     for (const [index, message] of (entry.model ?? []).entries())
       add(message, `${entry.id}-${index}`);

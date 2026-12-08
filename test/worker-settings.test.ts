@@ -282,7 +282,10 @@ it("refuses children when their saved worker model can't run and no worker fallb
   });
 
   const parent = await root({ model: "gpt-6-luna" });
-  expect((await configure(parent, { workerModel: "claude-opus-5-5", workerThinkingLevel: "off" })).status).toBe(200);
+  expect(
+    (await configure(parent, { workerModel: "claude-opus-5-5", workerThinkingLevel: "off" }))
+      .status,
+  ).toBe(200);
 
   // Claude goes away: nothing stands in for the worker model, so the spawn is refused. It is not
   // moved onto the parent's model, and the choice stays saved for when Claude is back.
@@ -305,8 +308,12 @@ it("refuses children when their saved worker model can't run and no worker fallb
 
   // The worker fallback takes its place: children start on it, at the effort saved with it.
   expect(
-    (await configure(parent, { workerFallbackModel: "gpt-6-sol", workerFallbackThinkingLevel: "low" }))
-      .status,
+    (
+      await configure(parent, {
+        workerFallbackModel: "gpt-6-sol",
+        workerFallbackThinkingLevel: "low",
+      })
+    ).status,
   ).toBe(200);
 
   expect(await listed((await spawn(parent)).id)).toMatchObject({

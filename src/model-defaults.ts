@@ -67,11 +67,14 @@ export type StoredDefaults = {
 
 export async function readDefaults(storage: DurableObjectStorage): Promise<StoredDefaults> {
   const values = await storage.get(Object.values(KEYS));
-  const text = (key: string) => {
-    const value = values.get(key);
 
-    return typeof value === "string" && value ? value : null;
-  };
+  const text = (key: string) =>
+    Option.getOrNull(
+      Option.filter(
+        Schema.decodeUnknownOption(Schema.String)(values.get(key)),
+        (value) => value !== "",
+      ),
+    );
 
   return {
     model: text(KEYS.model),
@@ -208,7 +211,9 @@ export function startModel(
   if (fallback && modelAvailable(fallback.model, connected, goModels))
     return { model: fallback.model, fallback: { from: configured, reason } };
 
-  const fallbackReason = fallback ? modelUnavailable(fallback.model, connected, goModels) : undefined;
+  const fallbackReason = fallback
+    ? modelUnavailable(fallback.model, connected, goModels)
+    : undefined;
 
   return {
     error: fallback
@@ -355,7 +360,11 @@ export const providerOf = (model: string): ModelProvider | undefined =>
 export const fallbackChoice = (stored: StoredDefaults): FallbackChoice | undefined =>
   stored.fallbackModel === null
     ? undefined
-    : { model: stored.fallbackModel, thinkingLevel: stored.fallbackThinkingLevel, speed: stored.fallbackSpeed };
+    : {
+        model: stored.fallbackModel,
+        thinkingLevel: stored.fallbackThinkingLevel,
+        speed: stored.fallbackSpeed,
+      };
 
 /** A spawned worker's fallback: the worker fallback its parent had saved, or undefined. */
 export const workerFallbackChoice = (
@@ -420,7 +429,9 @@ export const returnEntry = (state: FallbackState) => ({
   thinkingLevel: state.returnThinkingLevel,
   returned: true,
   text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${
-    state.reason === "usage" ? "the usage limit's reset time has passed" : "the wait before retrying it has passed"
+    state.reason === "usage"
+      ? "the usage limit's reset time has passed"
+      : "the wait before retrying it has passed"
   }.`,
 });
 

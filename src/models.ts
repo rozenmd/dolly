@@ -176,6 +176,10 @@ export const NewSession = Schema.Struct({
   workerThinkingLevel: Schema.optional(ThinkingLevel),
   workerSpeed: Schema.optional(Speed),
   workerAutoFallback: Schema.optional(Schema.Boolean),
+  /** The worker fallback: what the new workers run on when their worker model can't run. */
+  workerFallbackModel: Schema.optional(SessionModel),
+  workerFallbackThinkingLevel: Schema.optional(ThinkingLevel),
+  workerFallbackSpeed: Schema.optional(Speed),
   workspace: Schema.optional(WorkspaceInput),
   /** Start the session in this existing workspace instead of a new one. */
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),

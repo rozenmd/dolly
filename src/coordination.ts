@@ -809,6 +809,7 @@ export class Coordination {
       ...(worker.speed !== undefined && { speed: worker.speed }),
       ...(worker.autoFallback !== undefined && { autoFallback: worker.autoFallback }),
       spawned: true,
+      // SAFETY: a saved fallback effort is kept as the owner saved it; fallbackEffort checks it against the model when the fallback runs.
       ...(worker.fallback && {
         fallbackTarget: {
           model: worker.fallback.model,

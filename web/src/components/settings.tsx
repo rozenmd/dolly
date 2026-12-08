@@ -443,13 +443,17 @@ function DefaultModelSetting() {
           value={setting?.fallback.model ?? ""}
           defaultLabel="None"
           disabled={!setting || pending}
-          onChange={(model) => save({ fallbackModel: model || null }, "Could not save the fallback model.")}
+          onChange={(model) =>
+            save({ fallbackModel: model || null }, "Could not save the fallback model.")
+          }
         />
       </div>
       <div className="connection-row">
         <span className="connection-label">
           Fallback effort
-          <span className="muted">How hard the fallback thinks; the model's default when unset</span>
+          <span className="muted">
+            How hard the fallback thinks; the model's default when unset
+          </span>
         </span>
         <Picker
           id="fallback-effort"
@@ -463,9 +467,14 @@ function DefaultModelSetting() {
           ]}
           disabled={!setting || pending}
           onChange={(thinkingLevel) =>
-            save({ fallbackThinkingLevel: thinkingLevel || null }, "Could not save the fallback effort.")
+            save(
+              { fallbackThinkingLevel: thinkingLevel || null },
+              "Could not save the fallback effort.",
+            )
           }
-          trigger={<span>{setting ? effortName(setting.fallback.thinkingLevel ?? "medium") : "…"}</span>}
+          trigger={
+            <span>{setting ? effortName(setting.fallback.thinkingLevel ?? "medium") : "…"}</span>
+          }
         />
       </div>
       <div className="connection-row">
@@ -479,9 +488,9 @@ function DefaultModelSetting() {
           className="model-picker"
           align="end"
           value={setting?.fallback.speed ?? "standard"}
-          options={SPEEDS.filter((value) => value !== "ultrafast" || setting?.ultrafastAvailable).map(
-            (value) => ({ value, label: speedName(value) }),
-          )}
+          options={SPEEDS.filter(
+            (value) => value !== "ultrafast" || setting?.ultrafastAvailable,
+          ).map((value) => ({ value, label: speedName(value) }))}
           disabled={!setting || pending}
           onChange={(value) => {
             const speed = SPEEDS.find((option) => option === value);

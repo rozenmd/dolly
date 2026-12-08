@@ -146,7 +146,9 @@ const FALLBACK_DEFAULT_EFFORT: Effort = "medium";
 export function fallbackEffort(model: string, saved?: string | null): Effort {
   const supported = modelEfforts(model);
 
-  if (saved && (supported as readonly string[]).includes(saved)) return saved as Effort;
+  const kept = supported.find((level) => level === saved);
+
+  if (kept) return kept;
 
   const rank = (level: Effort) => ALL_EFFORTS.indexOf(level);
   const atOrBelow = supported.filter((level) => rank(level) <= rank(FALLBACK_DEFAULT_EFFORT));
@@ -235,6 +237,7 @@ export function resetAt(errorMessage: string, now: number): number | undefined {
   if (claude) {
     const hour = (Number(claude[1]) % 12) + (claude[3]?.toLowerCase() === "pm" ? 12 : 0);
     const day = new Date(now);
+
     const at = Date.UTC(
       day.getUTCFullYear(),
       day.getUTCMonth(),

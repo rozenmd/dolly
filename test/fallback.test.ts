@@ -6,7 +6,7 @@ import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
 import { fallbackEffort, modelError, resetAt } from "../src/model-capabilities";
-import { FALLBACK_ENTRY, MODEL_NOTICE_ENTRY } from "../src/model-defaults";
+import { FALLBACK_ENTRY, MODEL_NOTICE_ENTRY, type SessionMetadata } from "../src/model-defaults";
 
 /**
  * Fallback is the owner's choice (model-defaults.ts): nothing moves a session onto a model the owner
@@ -29,13 +29,26 @@ const read = async (id: string) =>
   Schema.decodeUnknownSync(Snapshot)(await (await call(`/sessions/${id}`)).json());
 
 const listed = async (id: string) =>
-  (await (await call("/sessions")).json<{ id: string; model: string; thinkingLevel?: string }[]>()).find(
-    (session) => session.id === id,
-  );
+  (
+    await (await call("/sessions")).json<{ id: string; model: string; thinkingLevel?: string }[]>()
+  ).find((session) => session.id === id);
 
 /** The entries a session's transcript holds of one kind. */
+const Note = Schema.Struct({
+  from: Schema.optional(Schema.String),
+  to: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  reason: Schema.optional(Schema.String),
+  thinkingLevel: Schema.optional(Schema.String),
+  returned: Schema.optional(Schema.Boolean),
+  text: Schema.optional(Schema.String),
+});
+
+/** The notes of one kind a session's transcript holds. */
 const entriesOf = async (id: string, kind: string) =>
-  (await read(id)).entries.filter((entry) => entry.kind === kind).map((entry) => entry.data as Record<string, unknown>);
+  (await read(id)).entries
+    .filter((entry) => entry.kind === kind)
+    .map((entry) => Schema.decodeUnknownSync(Note)(entry.data));
 
 const runFailed = async (id: string) =>
   Schema.decodeUnknownSync(Live)((await read(id)).docs["pi.live"]).runFailure?.reason;
@@ -103,7 +116,10 @@ const claudeLimit = () =>
   Response.json(
     {
       type: "error",
-      error: { type: "invalid_request_error", message: "You've hit your session limit · resets 12:50pm (UTC)" },
+      error: {
+        type: "invalid_request_error",
+        message: "You've hit your session limit · resets 12:50pm (UTC)",
+      },
     },
     { status: 400 },
   );
@@ -119,10 +135,11 @@ const setReturnAt = (id: string, returnAt: number) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const conversation = await state.storage.get<string>(`session:${id}`);
     const key = `session-meta:${conversation}`;
-    const metadata = await state.storage.get<Record<string, unknown>>(key);
-    const fallback = metadata?.fallback as Record<string, unknown> | undefined;
+    const metadata = await state.storage.get<SessionMetadata>(key);
+    const fallback = metadata?.fallback;
 
-    await state.storage.put(key, { ...metadata, fallback: { ...fallback, returnAt } });
+    if (fallback)
+      await state.storage.put(key, { ...metadata, fallback: { ...fallback, returnAt } });
   });
 
 /** Sends a message and waits until the run has ended, answered or failed. */
@@ -134,9 +151,7 @@ async function send(id: string, content = "hi") {
 }
 
 const answered = async (id: string, text: string) =>
-  expect
-    .poll(async () => JSON.stringify(await read(id)), { timeout: 20_000 })
-    .toContain(text);
+  expect.poll(async () => JSON.stringify(await read(id)), { timeout: 20_000 }).toContain(text);
 
 beforeEach(async () => {
   await reset();
@@ -166,7 +181,10 @@ it("ends a run on a usage limit with a notice when no fallback is set, and does 
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeReply("Should not run");
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-luna" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-luna" })
+  ).json<{ id: string }>();
+
   await send(id);
 
   await expect.poll(() => runFailed(id), { timeout: 20_000 }).toBe("model_error");
@@ -184,6 +202,7 @@ it("ends a run on a usage limit with a notice when no fallback is set, and does 
 
 it("switches to exactly the saved fallback, at the effort saved with it, whatever the session's effort", async () => {
   await connectClaude();
+
   const saved = await call("/settings/model", "PUT", {
     fallbackModel: "claude-opus-5-5",
     fallbackThinkingLevel: "medium",
@@ -212,7 +231,12 @@ it("switches to exactly the saved fallback, at the effort saved with it, whateve
 
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
   const [note] = await entriesOf(id, FALLBACK_ENTRY);
-  expect(note).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5", thinkingLevel: "medium", reason: "usage" });
+  expect(note).toMatchObject({
+    from: "gpt-6-sol",
+    to: "claude-opus-5-5",
+    thinkingLevel: "medium",
+    reason: "usage",
+  });
   expect(note?.text).toContain("reached its usage limit");
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "medium" });
 }, 30_000);
@@ -228,7 +252,10 @@ it("retries an overloaded 429 instead of treating it as a usage limit, then fall
     return hosts.at(-1) === "api.openai.com" ? overloaded() : claudeReply("Finished on Claude");
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
   await send(id);
   await answered(id, "Finished on Claude");
 
@@ -252,7 +279,10 @@ it("does not switch on an overloaded 429 when no fallback is set: it fails visib
     return overloaded();
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
   await send(id);
   await expect.poll(() => runFailed(id), { timeout: 50_000 }).toBe("model_error");
 
@@ -275,14 +305,21 @@ it("never selects a model other than the session's own or the owner's fallback, 
   });
 
   // Auto-fallback on, no fallback chosen: the session stays where it is.
-  const bare = await (await call("/sessions", "POST", { model: "gpt-6-luna", autoFallback: true })).json<{ id: string }>();
+  const bare = await (
+    await call("/sessions", "POST", { model: "gpt-6-luna", autoFallback: true })
+  ).json<{ id: string }>();
+
   await send(bare.id);
   await expect.poll(() => runFailed(bare.id), { timeout: 20_000 }).toBe("model_error");
   expect(await listed(bare.id)).toMatchObject({ model: "gpt-6-luna" });
 
   // The owner's fallback is the only model a session can move onto.
   await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
-  const chosen = await (await call("/sessions", "POST", { model: "gpt-6-luna" })).json<{ id: string }>();
+
+  const chosen = await (
+    await call("/sessions", "POST", { model: "gpt-6-luna" })
+  ).json<{ id: string }>();
+
   await send(chosen.id);
   await answered(chosen.id, "Finished on Claude");
 
@@ -326,7 +363,10 @@ it("names both models and stops when the fallback runs out too: no chain", async
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeLimit();
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
   await send(id);
   await expect.poll(() => runFailed(id), { timeout: 20_000 }).toBe("model_error");
 
@@ -350,7 +390,10 @@ it("returns to the configured model once its wait has passed, and falls back aga
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeReply("Finished on Claude");
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
   await send(id);
   await answered(id, "Finished on Claude");
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
@@ -361,14 +404,22 @@ it("returns to the configured model once its wait has passed, and falls back aga
   await send(id, "again");
 
   await expect
-    .poll(async () => (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true).length, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () =>
+        (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true).length,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBe(1);
   await expect
-    .poll(async () => (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === false).length, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () =>
+        (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === false).length,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBe(2);
 
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
@@ -386,7 +437,10 @@ it("keeps the session on its fallback until the wait has passed", async () => {
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeReply("Finished on Claude");
   });
 
-  const { id } = await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json<{ id: string }>();
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
   await send(id);
   await answered(id, "Finished on Claude");
 
@@ -429,7 +483,10 @@ it("starts a session on its fallback when its own model can't run, and refuses i
   expect(hosts).toEqual([]);
 
   // With a fallback: the session starts on it, at the effort saved with it, and records what it returns to.
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5", fallbackThinkingLevel: "low" });
+  await call("/settings/model", "PUT", {
+    fallbackModel: "claude-opus-5-5",
+    fallbackThinkingLevel: "low",
+  });
   await send(id);
   await answered(id, "Finished on Claude");
 
@@ -449,6 +506,7 @@ it("refuses a fallback that is not a catalogued model's saved effort, and runs a
 
 it("classifies each provider's failures: usage, transient and other", () => {
   const now = Date.UTC(2026, 11, 8, 10, 0, 0);
+
   const cases: [Parameters<typeof modelError>[0], string, ReturnType<typeof modelError>][] = [
     // ChatGPT: the usage limit, with the time it resets in seconds.
     [
@@ -456,36 +514,84 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}',
       { kind: "usage", resetsAt: now + 3_600_000 },
     ],
-    ["openai", "subscription_sharing_usage_limit_exceeded: The usage limit has been reached", { kind: "usage", resetsAt: undefined }],
+    [
+      "openai",
+      "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
+      { kind: "usage", resetsAt: undefined },
+    ],
     // ChatGPT's per-minute rate limit is a bare rate limit: retried, not a usage limit.
     ["openai", "Rate limit reached for requests", { kind: "transient" }],
     // A 429 the service sends while overloaded is transient.
-    ["openai", '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}', { kind: "transient" }],
+    [
+      "openai",
+      '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}',
+      { kind: "transient" },
+    ],
     ["openai", '503 {"error":{"message":"Service unavailable"}}', { kind: "transient" }],
     ["openai", "fetch failed", { kind: "transient" }],
-    ["openai", '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}', { kind: "other" }],
-    ["openai", '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: temperature"}}', { kind: "other" }],
+    [
+      "openai",
+      '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}',
+      { kind: "other" },
+    ],
+    [
+      "openai",
+      '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: temperature"}}',
+      { kind: "other" },
+    ],
     // Claude: the session limit, with its reset time (UTC), and the credit limit.
     [
       "anthropic",
       "You've hit your session limit · resets 12:50pm (UTC)",
       { kind: "usage", resetsAt: Date.UTC(2026, 11, 8, 12, 50) },
     ],
-    ["anthropic", "You're out of usage credits. Run /usage-credits to keep using Fable 5.1", { kind: "usage", resetsAt: undefined }],
-    ["anthropic", '{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests exceeded"}}', { kind: "transient" }],
-    ["anthropic", '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', { kind: "transient" }],
-    ["anthropic", '{"type":"error","error":{"type":"api_error","message":"Internal server error"}}', { kind: "transient" }],
-    ["anthropic", '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', { kind: "other" }],
-    ["anthropic", '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be positive"}}', { kind: "other" }],
+    [
+      "anthropic",
+      "You're out of usage credits. Run /usage-credits to keep using Fable 5.1",
+      { kind: "usage", resetsAt: undefined },
+    ],
+    [
+      "anthropic",
+      '{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests exceeded"}}',
+      { kind: "transient" },
+    ],
+    [
+      "anthropic",
+      '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+      { kind: "transient" },
+    ],
+    [
+      "anthropic",
+      '{"type":"error","error":{"type":"api_error","message":"Internal server error"}}',
+      { kind: "transient" },
+    ],
+    [
+      "anthropic",
+      '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+      { kind: "other" },
+    ],
+    [
+      "anthropic",
+      '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be positive"}}',
+      { kind: "other" },
+    ],
     // OpenCode Go: "rate-limited" once its window is used up; a bare 429 is transient; 403 without a plan is other.
-    ["opencode-go", "429 rate-limited: the 5-hour limit is used up", { kind: "usage", resetsAt: undefined }],
+    [
+      "opencode-go",
+      "429 rate-limited: the 5-hour limit is used up",
+      { kind: "usage", resetsAt: undefined },
+    ],
     ["opencode-go", "429 Too many requests", { kind: "transient" }],
     ["opencode-go", '403 {"error":"EntitlementError: subscription required"}', { kind: "other" }],
     ["opencode-go", "401 Unauthorized", { kind: "other" }],
   ];
 
   for (const [provider, message, expected] of cases)
-    expect([provider, message, modelError(provider, message, now)]).toEqual([provider, message, expected]);
+    expect([provider, message, modelError(provider, message, now)]).toEqual([
+      provider,
+      message,
+      expected,
+    ]);
 });
 
 it("reads a reset time only from a payload that gives one", () => {

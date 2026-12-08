@@ -1700,6 +1700,7 @@ export class Agent extends DurableObject<Env> {
             // A fallback runs at the speed saved with it; the session keeps its own for when it returns.
             const speed =
               metadata?.fallback?.to === model.id ? metadata.fallback.speed : metadata?.speed;
+
             const plan = speed === "ultrafast" ? await this.chatgptPlan() : undefined;
 
             const tiered =
@@ -1716,6 +1717,7 @@ export class Agent extends DurableObject<Env> {
 
             if (message.stopReason !== "error") {
               this.transientFailures.delete(key);
+
               return;
             }
 
@@ -1738,7 +1740,8 @@ export class Agent extends DurableObject<Env> {
             const settle = (continued: Promise<boolean>) =>
               this.ctx.waitUntil(
                 continued.then(async (moved) => {
-                  if (!moved) await this.coordination.notifyParentOfFailedRun(api.conversationId, error);
+                  if (!moved)
+                    await this.coordination.notifyParentOfFailedRun(api.conversationId, error);
                 }),
               );
 
@@ -1759,11 +1762,15 @@ export class Agent extends DurableObject<Env> {
               const failures = (this.transientFailures.get(key) ?? 0) + 1;
 
               this.transientFailures.set(key, failures);
+
               if (piRetries && failures <= TRANSIENT_RETRIES) return;
 
               this.transientFailures.delete(key);
               settle(
-                this.fallBack(api.conversationId, message, { reason: "unavailable", piRetries: false }),
+                this.fallBack(api.conversationId, message, {
+                  reason: "unavailable",
+                  piRetries: false,
+                }),
               );
 
               return;
@@ -2865,7 +2872,10 @@ export class Agent extends DurableObject<Env> {
           this.sessionListWake ??
           (this.sessionList.needsBackgroundWork() ? now + FILL_INTERVAL_MS : Infinity);
 
-        const fallbackAt = Math.min(Infinity, ...[...this.fallbackReturns.values()].map((entry) => entry.at));
+        const fallbackAt = Math.min(
+          Infinity,
+          ...[...this.fallbackReturns.values()].map((entry) => entry.at),
+        );
 
         const at = Math.min(harnessAt ?? Infinity, automationAt, sessionListAt, fallbackAt);
 
@@ -2885,7 +2895,7 @@ export class Agent extends DurableObject<Env> {
         // Fallbacks whose return time has passed go back to their configured model.
         const now = Date.now();
 
-        for (const [key, entry] of [...this.fallbackReturns])
+        for (const [key, entry] of this.fallbackReturns)
           if (entry.at <= now) {
             this.fallbackReturns.delete(key);
             yield* Effect.promise(() => this.returnFromFallback(entry.id, now));
@@ -4528,7 +4538,14 @@ export class Agent extends DurableObject<Env> {
     this.storedDefaults().pipe(
       Effect.map((stored): IntakeAgent | { error: string } => {
         const configured = effectiveDefaultModel(stored.model, connected, goModels);
-        const start = startModel(configured, fallbackChoice(stored), connected, goModels, "Settings > Models");
+
+        const start = startModel(
+          configured,
+          fallbackChoice(stored),
+          connected,
+          goModels,
+          "Settings > Models",
+        );
 
         if ("error" in start) return start;
 
@@ -4607,8 +4624,10 @@ export class Agent extends DurableObject<Env> {
       const { connected, goModels } = yield* this.modelAccess;
       const worker = metadata?.spawned === true;
       const where = worker ? "this session's Workers menu" : "Settings > Models";
+
       const ranOut =
         cause.reason === "usage" ? "reached its usage limit" : "was unavailable after its retries";
+
       const refuse = (text: string) =>
         this.noticeEntry(conversationId, from, text).pipe(Effect.as(false));
 
@@ -4669,7 +4688,11 @@ export class Agent extends DurableObject<Env> {
         speed: target.speed ?? DEFAULT_SPEED,
       };
 
-      yield* this.enterFallback(conversationId, state, fallbackEffort(target.model, target.thinkingLevel));
+      yield* this.enterFallback(
+        conversationId,
+        state,
+        fallbackEffort(target.model, target.thinkingLevel),
+      );
 
       // Pi retries a failure it classes as retryable, now on the fallback; otherwise the run goes on.
       if (cause.piRetries) return true;
@@ -4755,7 +4778,10 @@ export class Agent extends DurableObject<Env> {
    * the first run after that time starts on the configured model. A configured model that still
    * can't run waits another wait, as a fallback that runs out again does.
    */
-  private async returnFromFallback(conversationId: ConversationId, now = Date.now()): Promise<void> {
+  private async returnFromFallback(
+    conversationId: ConversationId,
+    now = Date.now(),
+  ): Promise<void> {
     const key = String(conversationId);
 
     const program = Effect.gen({ self: this }, function* () {
@@ -4764,11 +4790,13 @@ export class Agent extends DurableObject<Env> {
 
       if (!state) {
         this.fallbackReturns.delete(key);
+
         return;
       }
 
       if (state.returnAt > now) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+
         return;
       }
 
@@ -4784,6 +4812,7 @@ export class Agent extends DurableObject<Env> {
           false,
         );
         this.fallbackReturns.set(key, { id: conversationId, at: returnAt });
+
         return;
       }
 
@@ -4793,6 +4822,7 @@ export class Agent extends DurableObject<Env> {
 
       if (!conversation) {
         this.fallbackReturns.delete(key);
+
         return;
       }
 
@@ -4855,7 +4885,13 @@ export class Agent extends DurableObject<Env> {
 
         if (saved === undefined) return settings;
 
-        const start = startModel(saved, fallback, connected, goModels, "this session's Workers menu");
+        const start = startModel(
+          saved,
+          fallback,
+          connected,
+          goModels,
+          "this session's Workers menu",
+        );
 
         if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
 
@@ -4945,6 +4981,7 @@ export class Agent extends DurableObject<Env> {
         // A spawned worker's only fallback is the worker fallback its parent had at the spawn.
         if (start.spawned && metadata?.spawned === undefined) {
           patch.spawned = true;
+
           if (start.fallbackTarget) patch.fallbackTarget = start.fallbackTarget;
         }
 
@@ -5214,7 +5251,13 @@ export class Agent extends DurableObject<Env> {
         // The owner's default starts the session, or its fallback when it can't run; a model picked here is refused.
         const start =
           model === undefined
-            ? startModel(defaultModel, fallbackChoice(defaults), connected, goModels, "Settings > Models")
+            ? startModel(
+                defaultModel,
+                fallbackChoice(defaults),
+                connected,
+                goModels,
+                "Settings > Models",
+              )
             : undefined;
 
         if (start && "error" in start) return { error: start.error };
@@ -5222,7 +5265,9 @@ export class Agent extends DurableObject<Env> {
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
         const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
-        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(start?.model ?? model ?? defaultModel).pipe(
+        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(
+          start?.model ?? model ?? defaultModel,
+        ).pipe(
           Effect.mapError(
             () =>
               new OperationError({
@@ -5235,7 +5280,8 @@ export class Agent extends DurableObject<Env> {
 
         const provider = modelProvider(modelId);
 
-        const requestedLevel = input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+        const requestedLevel =
+          input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
 
         const thinkingLevel = start?.fallback
           ? fallbackEffort(modelId, defaults.fallbackThinkingLevel)
@@ -5270,6 +5316,11 @@ export class Agent extends DurableObject<Env> {
             ),
           }),
           ...(input.workerSpeed && { workerSpeed: input.workerSpeed }),
+          ...(input.workerFallbackModel && { workerFallbackModel: input.workerFallbackModel }),
+          ...(input.workerFallbackThinkingLevel && {
+            workerFallbackThinkingLevel: input.workerFallbackThinkingLevel,
+          }),
+          ...(input.workerFallbackSpeed && { workerFallbackSpeed: input.workerFallbackSpeed }),
           ...(input.workerAutoFallback !== undefined && {
             workerAutoFallback: input.workerAutoFallback,
           }),
@@ -5369,7 +5420,14 @@ export class Agent extends DurableObject<Env> {
       };
 
     const configured = automation.model ?? effectiveDefaultModel(stored.model, connected, goModels);
-    const start = startModel(configured, fallbackChoice(stored), connected, goModels, "Settings > Models");
+
+    const start = startModel(
+      configured,
+      fallbackChoice(stored),
+      connected,
+      goModels,
+      "Settings > Models",
+    );
 
     if ("error" in start) return start;
 

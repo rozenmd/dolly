@@ -171,7 +171,10 @@ type WorkerList = `workers-${List}`;
 
 /** The root menu, the Workers view, or one list open in place. */
 /** The Workers menu's fallback lists: what new workers run on when their worker model can't run. */
-type WorkerFallbackList = "workers-fallback-model" | "workers-fallback-effort" | "workers-fallback-speed";
+type WorkerFallbackList =
+  | "workers-fallback-model"
+  | "workers-fallback-effort"
+  | "workers-fallback-speed";
 
 type View = "root" | "workers" | List | WorkerList | WorkerFallbackList;
 
