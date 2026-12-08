@@ -193,7 +193,7 @@ type PullFacts = {
 let pullFacts: PullFacts = {
   draft: false,
   mergeable: "MERGEABLE",
-  checks: [],
+  checks: [{ state: "SUCCESS", count: 1 }],
 };
 
 /** The posting code's readiness read fails like a GitHub outage while set. */
@@ -778,7 +778,7 @@ beforeEach(async () => {
   handoffs = [];
   reviewPrompts = [];
   pullBody = "Makes parse() accept a config file.";
-  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [] };
+  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] };
   pullSummaryDown = false;
   slackPosts = [];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1372,8 +1372,35 @@ it("opens a review with the pull request's state, never a merge claim the state 
     {
       number: 32,
       facts: { draft: false, mergeable: "CONFLICTING", checks: [] },
-      answer: "Safe to merge.",
-      opens: "Conflicts with its base: not ready to merge.",
+      answer: "Safe to merge. The parser change looks right.",
+      opens:
+        "Conflicts with its base and no checks have run on aaaaaaa: not ready to merge. The parser change looks right.",
+    },
+    {
+      // Nothing verified the head: no checks is not a pass either.
+      number: 38,
+      facts: { draft: false, mergeable: "MERGEABLE", checks: [] },
+      answer: "Safe to merge. Nothing else to say.",
+      opens: "No checks have run on aaaaaaa: not ready to merge. Nothing else to say.",
+    },
+    {
+      // A claim can sit anywhere in the first sentence, and none may survive.
+      number: 39,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe to merge 🎉",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 40,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Verdict: Safe to merge — nice work.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 44,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "No blocking findings in this diff. Safe to merge after the P1 is fixed.",
+      opens: "Draft: not ready to merge. No blocking findings in this diff.",
     },
     {
       number: 33,
@@ -1389,11 +1416,13 @@ it("opens a review with the pull request's state, never a merge claim the state 
       opens: "Draft: not ready to merge. Nothing else to say.",
     },
     {
-      // GitHub hasn't worked out yet whether it merges: no claim either.
+      // GitHub hasn't worked out yet whether it merges: a caveat after the reviewer's words, whose
+      // own claim still goes.
       number: 36,
       facts: { draft: false, mergeable: "UNKNOWN", checks: [{ state: "SUCCESS", count: 1 }] },
-      answer: "Safe to merge.",
-      opens: "GitHub hasn't worked out whether it merges cleanly: not ready to merge.",
+      answer: "No blocking findings in this diff. Safe to merge.",
+      opens:
+        "No blocking findings in this diff. GitHub hasn't worked out whether it merges cleanly yet.",
     },
     {
       number: 34,
@@ -1430,6 +1459,7 @@ it("opens a review with the pull request's state, never a merge claim the state 
     expect(posted?.body.slice(0, item.opens.length)).toBe(item.opens);
     expect(posted?.body).not.toContain("Safe to merge");
     expect(posted?.body).not.toContain("Safe once");
+    expect(posted?.body).not.toContain("safe to merge");
   }
 }, 90_000);
 
@@ -1540,7 +1570,7 @@ it("doesn't confirm a pull request is ready when its state can't be read", async
   await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
   expect(writeResults[0]).toContain('"ok":true');
   expect(github.reviews.find((review) => review.number === 43)?.body).toBe(
-    `The pull request's state could not be read, so this review doesn't confirm it is ready to merge. Nothing else to say.\n\n<!-- dolly:automatic-review -->`,
+    `Nothing else to say. The pull request's state could not be read, so this review doesn't confirm it is ready to merge.\n\n<!-- dolly:automatic-review -->`,
   );
 }, 60_000);
 
