@@ -7926,6 +7926,7 @@ export class Agent extends DurableObject<Env> {
       // would leave the run on a model that can't run, so the configured model is tried at once.
       // If that can't run either, the run stops: the fallback never falls back again.
       const state = meta?.fallback;
+
       const unusable =
         state?.to === configured ? modelUnavailable(configured, connected, goModels) : undefined;
 
@@ -7937,6 +7938,7 @@ export class Agent extends DurableObject<Env> {
         if (!returned.returned) {
           const stillUnavailable =
             modelUnavailable(state.from, connected, goModels) ?? "it can't run right now";
+
           const returnAt = returned.state?.returnAt ?? state.returnAt;
 
           return {

@@ -56,7 +56,7 @@ const metadataOf = (id: string) =>
   });
 
 /** Puts a provider's credential in place, or removes it when no value is given. */
-const credentials = (provider: "openai" | "anthropic", value?: unknown) =>
+const credentials = (provider: "openai" | "anthropic", value?: Record<string, string | number>) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     if (value === undefined) await state.storage.delete(`credential:${provider}`);
     else await state.storage.put(`credential:${provider}`, value);
@@ -108,19 +108,6 @@ function claudeReply(text: string) {
     { headers: { "content-type": "text/event-stream" } },
   );
 }
-
-/** What Claude answers once its session limit is reached. */
-const claudeLimit = () =>
-  Response.json(
-    {
-      type: "error",
-      error: {
-        type: "invalid_request_error",
-        message: "You've hit your session limit · resets 12:50pm (UTC)",
-      },
-    },
-    { status: 400 },
-  );
 
 /** What ChatGPT answers once the subscription's usage limit is reached. */
 const usageLimit = () =>
@@ -407,6 +394,7 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
   const [note] = (await entriesOf(child, FALLBACK_ENTRY)).filter(
     (entry) => entry.returned === false,
   );
+
   expect(note).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-luna", reason: "unavailable" });
 }, 40_000);
 
