@@ -5228,7 +5228,7 @@ export class Agent extends DurableObject<Env> {
       // A migration that fails must not stop the session answering: the record stays exactly as
       // it was, and the next read tries again.
       return await this.migrateLegacyFallback(conversationId, stored, stored.fellBackTo).catch(
-        (error: unknown) => {
+        (error) => {
           console.warn("session.metadata.migrate", error);
 
           return stored;
@@ -5246,6 +5246,7 @@ export class Agent extends DurableObject<Env> {
     to: string,
   ): Promise<LegacyFallbackSession> {
     const key = sessionMetadataKey(conversationId);
+
     const fallback =
       stored.fallback === undefined
         ? await this.legacyFallback(conversationId, to, stored.speed)

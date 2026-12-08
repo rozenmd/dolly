@@ -320,6 +320,31 @@ it("stops on its fallback when neither it nor the configured model can run, nami
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 }, 40_000);
 
+it("doesn't claim the configured model can't run when the return failed for another reason", async () => {
+  const { id } = await fallBackToClaude();
+  await credentials("anthropic");
+
+  // The return can fail for a reason that isn't a model: here the session's transcript can't be
+  // read back. gpt-6-sol is connected and fine, so the refusal must not say it can't run.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const conversation = await state.storage.get<string>(`session:${id}`);
+    const metadata = await state.storage.get<SessionMetadata>(`session-meta:${conversation}`);
+    const fallback = metadata?.fallback;
+
+    agent["returnFromFallback"] = async () =>
+      fallback === undefined ? { returned: false } : { returned: false, state: fallback };
+  });
+
+  const response = await send(id, "anyone?");
+  expect(response.status).not.toBe(202);
+
+  const text = await response.text();
+  expect(text).toContain("claude-opus-5-5 can't run");
+  expect(text).toContain("the session could not be moved back to gpt-6-sol just now");
+  expect(text).not.toContain("gpt-6-sol can't run either");
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+}, 40_000);
+
 it("refuses a start when the configured model and its fallback can't run, naming both", async () => {
   expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
     200,

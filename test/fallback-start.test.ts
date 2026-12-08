@@ -1,5 +1,11 @@
 import { env } from "cloudflare:workers";
-import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import {
+  SELF,
+  reset,
+  runInDurableObject,
+  runDurableObjectAlarm,
+  abortAllDurableObjects,
+} from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -293,8 +299,11 @@ it("starts a worker on the worker fallback and says so in its transcript", async
 
   expect(await storedMetadata(id)).toMatchObject({
     fallback: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "unavailable" },
-    workerModel: "claude-opus-5-5",
   });
+
+  // A spawned worker pins no worker settings of its own: its children inherit the model, effort and
+  // speed it runs on at the time, so only the fallback it started on is recorded here.
+  expect((await storedMetadata(id))?.workerModel).toBeUndefined();
 
   // A worker that starts on its fallback says so too, once, however many times its start is recorded.
   await answered(id, "Finished on ChatGPT");
@@ -431,4 +440,148 @@ it("keeps the model a session stored with the old fellBackTo runs on when no swi
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
   expect(await entriesOf(id, FALLBACK_ENTRY)).toEqual([]);
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
+}, 40_000);
+
+it("returns an idle session that started on its fallback at the return time, with no message", async () => {
+  await connectClaude();
+  expect(
+    (
+      await call("/settings/model", "PUT", {
+        model: "gpt-6-sol",
+        fallbackModel: "claude-opus-5-5",
+        fallbackThinkingLevel: "low",
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  // ChatGPT is away when the session is created, so it starts on the fallback.
+  await credential("openai", undefined);
+
+  const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
+
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect((await storedMetadata(id))?.fallback).toMatchObject({ from: "gpt-6-sol" });
+
+  // ChatGPT comes back and the wait passes. The session has had no message since it started, so
+  // only the alarm can return it: without that, it would sit on the fallback until the owner wrote.
+  await credential("openai", openai);
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect.poll(async () => (await listed(id))?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+
+  const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
+
+  expect(returned).toHaveLength(1);
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect((await storedMetadata(id))?.fallback).toBeUndefined();
+}, 40_000);
+
+it("finds a session's old fellBackTo switch when later entries pushed it off the newest page", async () => {
+  await connectClaude();
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
+  // As the old code left it, but with more than one page of later entries: the switch that names
+  // the model it came from is no longer in the newest 50.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const harness = agent["harness"];
+    const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<StoredMetadata>(key);
+    const live = await harness.conversation(conversation, BACKGROUND_CONTEXT);
+
+    await live?.configure(
+      { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinkingLevel: "medium" },
+      BACKGROUND_CONTEXT,
+    );
+    await harness.commit(async (tx) => {
+      await tx.appendEntry(conversation, {
+        kind: FALLBACK_ENTRY,
+        data: { from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" },
+      });
+
+      for (let index = 0; index < 60; index++)
+        await tx.appendEntry(conversation, {
+          kind: FALLBACK_ENTRY,
+          data: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "usage" },
+        });
+    }, BACKGROUND_CONTEXT);
+    await state.storage.put(key, {
+      ...metadata,
+      fallback: undefined,
+      fellBackTo: "claude-opus-5-5",
+    });
+  });
+
+  // Reading its metadata migrates the old field, and the record it makes is the one the older
+  // switch names, so the session returns instead of keeping Claude as its configured model.
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { workerThinkingLevel: "high" })).status,
+  ).toBe(200);
+
+  const migrated = await storedMetadata(id);
+
+  expect(migrated?.fellBackTo).toBeUndefined();
+  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+
+  await send(id);
+  await answered(id, "Finished on ChatGPT");
+
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+  expect(
+    (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true),
+  ).toHaveLength(1);
+}, 40_000);
+
+it("keeps answering a session stored with the old fellBackTo when its migration fails", async () => {
+  await connectClaude();
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+  ).json<{ id: string }>();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const conversation = await state.storage.get<string>(`session:${id}`);
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<StoredMetadata>(key);
+
+    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-5" });
+
+    // The migration reads the transcript, and that read can fail: a legacy session must still take
+    // its owner's messages, with the record left for the next read to migrate.
+    agent["legacyFallback"] = async () => {
+      throw new Error("transcript unavailable");
+    };
+  });
+
+  await send(id);
+  await answered(id, "Finished on Claude");
+
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
 }, 40_000);
