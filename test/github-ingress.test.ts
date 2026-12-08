@@ -602,6 +602,7 @@ const pullRequest = {
   number: 8,
   pull_request: {
     draft: false,
+    user: { login: "trusted" },
     head: { sha, repo: { full_name: "example/project" } },
   },
 };
@@ -756,6 +757,42 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
         },
       });
 
+    // What the posting code reads before a review goes up: a ready pull request, so the reviewer's
+    // own verdict stands.
+    if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              isDraft: false,
+              title: "Feature",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              headRefOid: sha,
+              mergeable: "MERGEABLE",
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          checkRunCountsByState: [{ state: "SUCCESS", count: 1 }],
+                          statusContextCountsByState: [],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+              reviews: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        },
+      });
+
     // What a review reads besides the diff: the PR's description, conversation and threads.
     if (parsed.pathname === "/graphql")
       return Response.json({
@@ -802,7 +839,8 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   const automation = await created.json<ListedAutomation>();
   expect(automation).toMatchObject({ event: "pull_request", enabled: true, readOnly: true });
 
-  // Not eligible: drafts, forks, senders who may not run commands, other events and actions.
+  // Not eligible: a person's draft (it waits for ready_for_review), forks, senders who may not run
+  // commands, other events and actions.
   for (const ignored of [
     { ...pullRequest, pull_request: { ...pullRequest.pull_request, draft: true } },
     {

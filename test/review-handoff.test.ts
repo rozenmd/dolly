@@ -691,15 +691,27 @@ const transcript = async (id: string) =>
 
 const entry = new GitHubIngress(createExecutionContext(), env);
 
-/** A signed pull_request webhook for PR `number` at `sha`, sent by this App's bot. */
-async function pullRequestHook(action: string, number: number, sha: string) {
+/**
+ * A signed pull_request webhook for PR `number` at `sha`, sent by this App's bot: a draft of the
+ * session's own PR unless the test says who opened it.
+ */
+async function pullRequestHook(
+  action: string,
+  number: number,
+  sha: string,
+  pull: { draft?: boolean; user?: string } = {},
+) {
   const body = JSON.stringify({
     action,
     installation: { id: 7 },
     repository: { full_name: repository },
     sender: { login: "dolly-test[bot]", type: "Bot" },
     number,
-    pull_request: { draft: false, head: { sha, repo: { full_name: repository } } },
+    pull_request: {
+      draft: pull.draft ?? false,
+      user: { login: pull.user ?? "dolly-test[bot]" },
+      head: { sha, repo: { full_name: repository } },
+    },
   });
 
   const key = await crypto.subtle.importKey(
@@ -1399,6 +1411,63 @@ it("opens a review with the pull request's state, never a merge claim the state 
     expect(posted?.body).not.toContain("Safe once");
   }
 }, 90_000);
+
+it("reviews a session's draft pull request while it is one, and not again when it is marked ready", async () => {
+  github.number = 24;
+  await opener();
+
+  const sha = "a".repeat(40);
+
+  github.heads["24"] = sha;
+  verdicts.push("Fine.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+
+  // The session's PR opens as a draft, and is reviewed while the session still works on it.
+  expect(await pullRequestHook("opened", 24, sha, { draft: true })).toBe(202);
+  await expect.poll(() => reviewsSettled(24), { timeout: 15_000 }).toBe(true);
+  expect(reviewPrompts).toHaveLength(1);
+  expect(reviewPrompts[0]).toContain("Review PR example/project#24");
+
+  // A push to the draft while it is still one is reviewed too, so a fix round can land before
+  // anyone marks it ready.
+  const pushed = "b".repeat(40);
+
+  github.heads["24"] = pushed;
+  verdicts.push("Fixed.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+  expect(await pullRequestHook("synchronize", 24, pushed, { draft: true })).toBe(202);
+  await expect
+    .poll(() => github.reviews.filter((review) => review.number === 24).length, { timeout: 15_000 })
+    .toBe(2);
+  expect(reviewPrompts).toHaveLength(2);
+
+  // Marked ready on that same head: the review it already had, not a third one.
+  expect(await pullRequestHook("ready_for_review", 24, pushed, { draft: false })).toBe(202);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(reviewPrompts).toHaveLength(2);
+  expect(github.reviews.filter((review) => review.number === 24)).toHaveLength(2);
+}, 60_000);
+
+it("leaves a draft someone else opened alone until it is marked ready", async () => {
+  github.number = 25;
+  await opener();
+
+  const sha = "a".repeat(40);
+
+  github.heads["25"] = sha;
+
+  // A person's draft waits for ready_for_review: no review session starts for it.
+  expect(await pullRequestHook("opened", 25, sha, { draft: true, user: "trusted" })).toBe(204);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(reviewPrompts).toHaveLength(0);
+  expect(github.reviews).toEqual([]);
+
+  // Marked ready, it is reviewed.
+  verdicts.push("Fine.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+  expect(
+    await pullRequestHook("ready_for_review", 25, sha, { draft: false, user: "trusted" }),
+  ).toBe(202);
+  await expect.poll(() => reviewsSettled(25), { timeout: 15_000 }).toBe(true);
+  expect(reviewPrompts).toHaveLength(1);
+}, 60_000);
 
 it("adds the state to the review body the agent published for an unready pull request", async () => {
   const sha = "a".repeat(40);
