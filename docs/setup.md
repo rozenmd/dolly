@@ -224,6 +224,16 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 
 **Check:** with **Claude Code** selected, choose **Test**. The result says the request went through Claude Code.
 
+## 8. Fallback models
+
+Dolly never picks a model for a session. You choose the fallback. **Settings > Models** has the **Fallback model** for sessions, with the effort and speed it runs at. Each session's model menu has the **Workers** fallback for the workers it spawns, under the same menu.
+
+When a session's model runs out of usage, or can't run (its subscription is disconnected, or it stayed unavailable after Dolly's retries), the session moves onto its fallback at the effort saved with it. Overloaded and server errors are retried first, as are network failures. Credential and bad-request errors fail the run with the error. With no fallback chosen, or auto-fallback turned off, the run stops with a notice that names the model, the reason and where to set a fallback. A fallback that runs out too stops the run rather than moving on.
+
+A session goes back to the model it chose at the first run after the provider's usage reset time, or an hour after the switch when the provider gives none. A session that moved because its model was unavailable tries that model again after 15 minutes. Those waits are the defaults in `src/model-defaults.ts` (`USAGE_RETURN_MS`, `UNAVAILABLE_RETURN_MS`).
+
+Instances that had auto-fallback on before fallback models existed switch nothing until you choose one.
+
 ## 8. Optional: use OpenCode Go
 
 [OpenCode Go](https://opencode.ai/docs/console/go) is a monthly subscription to open coding models. Dolly connects to it with a Console API key.
@@ -234,13 +244,13 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 4. Dolly then reads the models the key's workspace may use (`GET /inference/go/v1/models`) and lists them under OpenCode Go. Choose **Refresh models** after changing the workspace's models; Dolly also reads the list again by itself once it is a day old.
 5. To make Go the default, set **Default model** to an OpenCode Go model. With only Go connected, new sessions use the strongest model on the list.
 
-Dolly offers the models on your list that Pi's OpenCode Go catalog describes, so it knows their API, inputs and limits. Ids it doesn't know yet, and Gemini (whose API Dolly doesn't send through Go), are listed as not offered. A saved default or automation model that drops off the list gives way to the built-in default, as for a disconnected subscription; a session on it asks you to pick another model.
+Dolly offers the models on your list that Pi's OpenCode Go catalog describes, so it knows their API, inputs and limits. Ids it doesn't know yet, and Gemini (whose API Dolly doesn't send through Go), are listed as not offered. A saved default or automation model that drops off the list is not replaced by another model. New sessions and automations on it are refused, with the reason, until you pick another model or the list allows it again; a session already on it asks you to pick another.
 
 If Dolly has never read the list for the key saved now (for example because Go was down when you saved it), it offers **DeepSeek V4.1 Flash** alone and says so in Settings. DeepSeek serves only once the workspace allows it: in the OpenCode Console, open **Privacy > Regions** and enable **Global**. Once a list has been read, a failed refresh keeps the last list and shows the error.
 
 Session titles use the cheapest model on the list when Go is the default, by Pi's prices, unless another connected subscription's title model costs less. Requests name Dolly in their User-Agent and send each conversation's id in `x-opencode-session`, as Go asks of third-party clients. **Usage limits** shows Go's 5-hour, weekly and monthly meters.
 
 - Images reach the models whose catalog entry takes images; text-only models get a placeholder.
-- Attached PDFs reach models Go serves on the Anthropic Messages or Responses APIs. Models on Chat Completions, which has no file input, see only the PDF's name. Automatic fallback onto Go only picks models that keep PDFs and images.
+- Attached PDFs reach models Go serves on the Anthropic Messages or Responses APIs. Models on Chat Completions, which has no file input, see only the PDF's name. Choose a Go model that keeps PDFs and images as a fallback if you want attached PDFs to reach it.
 
 **Check:** **Settings > Models** shows OpenCode Go as **Connected** with your models listed. Choose **Test**. The result shows a live answer from the cheapest model on the list.
