@@ -967,11 +967,12 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
 
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   // Follow up with the child it just spawned, by the id the spawn result named.
-  chief.push((body) => {
-    const child = /Spawned task \\`([^`\\]+)\\`/.exec(body)?.[1] ?? "missing";
-
-    return claude({ tool: "send_to_session", input: { id: child, message: "Also check CI" } });
-  });
+  chief.push((body) =>
+    claude({
+      tool: "send_to_session",
+      input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
+    }),
+  );
   // Refused: nothing to send. It must not subscribe the thread to that session's reports.
   chief.push(tool("send_to_session", { id: otherId, message: "   " }), text("On it."));
 
@@ -981,6 +982,13 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
   const origins = Object.values((await chiefThreads())?.origins ?? {});
   expect(origins).toEqual([
     [
+      {
+        channel: "D0DM",
+        threadTs: "900.1",
+        message: "900.1",
+        at: expect.any(Number),
+        child: true,
+      },
       {
         channel: "D0DM",
         threadTs: "900.1",

@@ -3593,6 +3593,10 @@ export class Agent extends DurableObject<Env> {
         (one) => now - one.at < SLACK_THREAD_QUIET_MS,
       );
 
+      // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
+      // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
+      const child = source.child || waiting[0]?.child;
+
       state.origins[source.key] = [
         ...waiting.slice(Math.max(0, waiting.length - (SLACK_ORIGINS_PER_SOURCE - 1))),
         {
@@ -3600,8 +3604,7 @@ export class Agent extends DurableObject<Env> {
           threadTs: message.threadTs,
           message: message.ts,
           at: now,
-          // A follow-up to a spawned task keeps it a child: its link ends if it leaves Children.
-          ...(source.child && { child: true }),
+          ...(child && { child: true }),
         },
       ];
     }, BACKGROUND_CONTEXT);
