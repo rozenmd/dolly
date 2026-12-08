@@ -581,19 +581,22 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
 
     return claude({ tool: "dolly", input: { action: "usage" } });
   });
-  chief.push(text("Answer to all three"), text("Web only answer"));
+  chief.push(text("Answer to all four"), text("Web only answer"));
 
   await dm("400.1", "thread A");
   await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(1);
   await webPrompt("from the web app");
   await mention("401.1", "thread B");
+  // Thread A asks again, so the folded turn answers the thread the silent run was answering.
+  await dm("400.2", "thread A again", { thread_ts: "400.1" });
   hold.open();
 
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
-  // The steers cut the silent first request short; the next request reads all three.
+  // The steers cut the silent first request short; the next request reads all four.
   expect(chiefBodies[1]).toContain("thread A");
   expect(chiefBodies[1]).toContain("from the web app");
   expect(chiefBodies[1]).toContain("thread B");
+  expect(chiefBodies[1]).toContain("thread A again");
   // Thread A keeps its :eyes: until its answer is posted.
   await expect
     .poll(
@@ -613,8 +616,8 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
       .map((call) => [call.body.channel, call.body.thread_ts, call.body.text])
       .sort(),
   ).toEqual([
-    ["C0CHAN", "401.1", "Answer to all three"],
-    ["D0DM", "400.1", "Answer to all three"],
+    ["C0CHAN", "401.1", "Answer to all four"],
+    ["D0DM", "400.1", "Answer to all four"],
   ]);
 
   // A turn with no Slack message in it is never posted to Slack.
