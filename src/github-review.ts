@@ -211,21 +211,61 @@ export function reviewStateCaveat(state: ReviewPostState): string | undefined {
     : "GitHub hasn't worked out whether it merges cleanly yet.";
 }
 
-/** A merge-readiness claim, wherever it sits in a sentence: "Safe to merge", "safe once fixed". */
-const MERGE_CLAIM = /safe\s+(?:to merge|once)/i;
+/**
+ * A positive merge-readiness claim, wherever it sits in a sentence and however it is written:
+ * "Safe to merge", "Ready to merge", "Good to merge", "safe-to-merge". It may wrap a line.
+ */
+const MERGE_CLAIM = /\b(?:safe|ready|good)[\s-]+to[\s-]+merge\b/gi;
+
+/** Before a claim, the words that make it a denial rather than a claim: "not safe to merge". */
+const NEGATED_CLAIM = /\b(?:not|never|isn'?t|aren'?t|wasn'?t|weren'?t|no longer)\b[^.!?;]*$/i;
+
+/** A sentence holding nothing but the claim: punctuation, emphasis and emoji don't count. */
+const ONLY_PUNCTUATION = /^[\s\p{P}\p{S}]*$/u;
+
+/** What a sentence that says something else too keeps in place of its claim. */
+const NOT_READY = "not ready to merge";
 
 /**
- * The reviewer's words without the merge-readiness claims in its first line. A claim can turn up
- * anywhere in it ("Safe to merge 🎉", "Verdict: Safe to merge", "No blocking findings. Safe to
- * merge after the P1"), and none may survive into a review of a pull request that isn't ready.
+ * `sentence` with its merge-readiness claim gone, or "" when it was nothing but the claim. A
+ * sentence that carries anything else keeps it: the claim is replaced by "not ready to merge", so a
+ * finding in the same sentence survives. A denial ("It is not safe to merge until…") is not a
+ * claim and is left exactly as written, as is a conditional "safe once the P1 is fixed".
+ */
+function withoutClaim(sentence: string) {
+  if (ONLY_PUNCTUATION.test(sentence.replace(MERGE_CLAIM, ""))) return "";
+
+  return sentence.replace(MERGE_CLAIM, (claim: string, offset: number, whole: string) =>
+    NEGATED_CLAIM.test(whole.slice(0, offset)) ? claim : NOT_READY,
+  );
+}
+
+/**
+ * The reviewer's words without a merge-readiness claim of its own, across the lines above the first
+ * blank line (the verdict sits there, and a claim may wrap). Nothing else goes: a claim next to a
+ * finding is replaced, and a sentence that is only other text is kept as written.
  */
 function withoutMergeClaims(body: string) {
-  const [first = "", ...rest] = body.split("\n");
-  // Emphasis markers sit between a sentence's full stop and the space after it ("**Safe.** Yes").
-  const sentences = first.split(/(?<=[.!?][*_]{0,2})\s+/);
-  const kept = sentences.filter((sentence) => !MERGE_CLAIM.test(sentence));
+  const lines = body.split("\n");
+  const blank = lines.findIndex((line) => line.trim() === "");
+  const end = blank === -1 ? lines.length : blank;
 
-  return [kept.join(" ").trim(), ...rest].join("\n").trim();
+  // The header is one flow of text: a claim wrapped over two lines is the same claim.
+  const header = lines
+    .slice(0, end)
+    .join("\n")
+    .replace(/\s*\n\s*/g, " ")
+    .trim();
+
+  // Emphasis markers sit between a sentence's full stop and the space after it ("**Safe.** Yes").
+  const sentences = header.split(/(?<=[.!?][*_]{0,2})\s+/);
+
+  const kept = sentences
+    .map(withoutClaim)
+    .filter((sentence) => sentence !== "")
+    .join(" ");
+
+  return [kept, ...lines.slice(end)].join("\n").trim();
 }
 
 /**

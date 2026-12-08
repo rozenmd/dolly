@@ -1362,7 +1362,14 @@ it("never publishes a review of a head that moved while it ran", async () => {
 
 it("opens a review with the pull request's state, never a merge claim the state contradicts", async () => {
   // Each case: what the posting code reads, the review's own answer, and the line that must lead.
-  const cases = [
+  const cases: {
+    number: number;
+    facts: PullFacts;
+    answer: string;
+    opens: string;
+    /** The reviewer's own words that must survive as written: a denial, or a conditional. */
+    keeps?: string;
+  }[] = [
     {
       number: 31,
       facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
@@ -1391,16 +1398,75 @@ it("opens a review with the pull request's state, never a merge claim the state 
       opens: "Draft: not ready to merge.",
     },
     {
+      // A claim with anything else in its sentence takes the claim out, and nothing else.
       number: 40,
       facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "Verdict: Safe to merge — nice work.",
-      opens: "Draft: not ready to merge.",
+      opens: "Draft: not ready to merge. Verdict: not ready to merge — nice work.",
     },
     {
       number: 44,
       facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "No blocking findings in this diff. Safe to merge after the P1 is fixed.",
-      opens: "Draft: not ready to merge. No blocking findings in this diff.",
+      opens:
+        "Draft: not ready to merge. No blocking findings in this diff. not ready to merge after the P1 is fixed.",
+    },
+    {
+      // The prompt's own conditional wording is not a merge claim: it stays as written.
+      number: 45,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe once the P1 below is fixed.",
+      opens: "Draft: not ready to merge. Safe once the P1 below is fixed.",
+      keeps: "Safe once the P1 below is fixed.",
+    },
+    {
+      // Nor is a denial one: rewriting it would change what the reviewer said.
+      number: 46,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "It is not safe to merge until the P1 is fixed.",
+      opens: "Draft: not ready to merge. It is not safe to merge until the P1 is fixed.",
+      keeps: "It is not safe to merge until the P1 is fixed.",
+    },
+    {
+      // A finding sharing the sentence with a claim survives; only the claim goes.
+      number: 47,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise safe to merge.",
+      opens:
+        "Draft: not ready to merge. The auth bypass at src/auth.ts:12 is a real hole, but otherwise not ready to merge.",
+    },
+    {
+      // The other ways a reviewer says it, and the claim on a line of its own.
+      number: 48,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Ready to merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 49,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Good to merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 50,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "safe-to-merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      // Wrapped over two lines, it is the same claim.
+      number: 51,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe\nto merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      // And a second header line, above the first blank line.
+      number: 52,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Findings on the diff so far: none.\nSafe to merge.",
+      opens: "Draft: not ready to merge. Findings on the diff so far: none.",
     },
     {
       number: 33,
@@ -1436,7 +1502,8 @@ it("opens a review with the pull request's state, never a merge claim the state 
       },
       answer: "Safe once the P1 below is fixed.",
       opens:
-        "Draft, conflicts with its base and checks are failing on aaaaaaa: not ready to merge.",
+        "Draft, conflicts with its base and checks are failing on aaaaaaa: not ready to merge. Safe once the P1 below is fixed.",
+      keeps: "Safe once the P1 below is fixed.",
     },
   ];
 
@@ -1457,9 +1524,11 @@ it("opens a review with the pull request's state, never a merge claim the state 
 
     expect(posted?.body).toContain(`\n\n<!-- dolly:automatic-review -->`);
     expect(posted?.body.slice(0, item.opens.length)).toBe(item.opens);
-    expect(posted?.body).not.toContain("Safe to merge");
-    expect(posted?.body).not.toContain("Safe once");
-    expect(posted?.body).not.toContain("safe to merge");
+    // No positive claim survives, in any wording, next to any other text ("not ready to merge"
+    // is the replacement, not a claim).
+    expect(posted?.body).not.toMatch(/(?<!not )(?:safe|ready|good)[\s-]+to[\s-]+merge/i);
+
+    if (item.keeps) expect(posted?.body).toContain(item.keeps);
   }
 }, 90_000);
 
