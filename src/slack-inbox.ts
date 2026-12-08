@@ -613,12 +613,12 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
           if (!text) {
             for (const thread of direct) {
               const key = slackThreadKey(thread.channel, thread.threadTs);
+              const carried = state.carried[key];
 
-              // Work this thread's messages routed answers it: that report is still coming, so
-              // the thread is carried to it rather than answered by a line that would be wrong.
-              if (thread.routed) {
-                const carried = state.carried[key];
-
+              // Work this thread's messages routed answers it, and a thread already owed that
+              // report is still owed it: that one post is the thread's answer, so this message
+              // joins the carry rather than being answered by Dolly's line now.
+              if (thread.routed || carried !== undefined) {
                 state.carried[key] = {
                   channel: thread.channel,
                   threadTs: thread.threadTs,

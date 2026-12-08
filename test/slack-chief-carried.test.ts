@@ -571,6 +571,80 @@ it("carries the thread when the cut-short turn routed work, and the report answe
     .toEqual(["1900.1", "1900.2"]);
 }, 60_000);
 
+it("joins a message a silent run answered to the carry its thread already has", async () => {
+  const { replies, chief, worker, chiefBodies, posted } = fake();
+  const hold = gate();
+  const report = gate();
+
+  // A thread's first message routes work and its run is cut short, so the thread waits for the
+  // report. A later message in it is then answered by a silent run that routes nothing: it must
+  // join that carry, not be told no answer is coming while the report is still on its way.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push(async () => {
+    await hold.opened;
+
+    return claude({ tool: "dolly", input: { action: "usage" } });
+  });
+  chief.push(text("A private answer"));
+  chief.push(text(""));
+  chief.push(text("The worker found the cause."));
+
+  let parent = "";
+
+  worker.push(async () => {
+    await report.opened;
+
+    return claude({
+      tool: "send_to_session",
+      input: { id: parent, message: "Cause: a race in setup." },
+    });
+  });
+  worker.push(text("Reported."));
+
+  await dm("1970.1", "first question");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
+  parent = String((await chiefRecord())?.session);
+  await webPrompt("a private steer");
+  hold.open();
+
+  await expect
+    .poll(async () => (await chiefThreads())?.carried["D0DM:1970.1"]?.messages, {
+      timeout: 15_000,
+    })
+    .toEqual(["1970.1"]);
+
+  // The next message in the thread is answered by a run with nothing to post, and no work routed.
+  await chiefRunEnded("A private answer");
+  await dm("1970.2", "second question", { thread_ts: "1970.1" });
+
+  await expect
+    .poll(async () => (await chiefThreads())?.carried["D0DM:1970.1"]?.messages, {
+      timeout: 15_000,
+    })
+    .toEqual(["1970.1", "1970.2"]);
+  expect(replies()).toHaveLength(0);
+
+  // The report is the thread's one answer, and takes both :eyes: off with it.
+  report.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1970.1",
+    text: "The worker found the cause.",
+  });
+  await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove")
+          .map((call) => call.body.timestamp)
+          .sort(),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1970.1", "1970.2"]);
+}, 60_000);
+
 it("carries a thread one silent run answered two of its messages, since it routed work", async () => {
   const { replies, chief, worker, chiefBodies, posted } = fake();
   const hold = gate();
