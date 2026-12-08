@@ -263,10 +263,10 @@ test("uses the Codex sign-in when it is the only one connected", async ({ page }
 
   await page.goto("/settings/models", { waitUntil: "networkidle" });
 
-  await expect(page.getByLabel("Codex connection")).toContainText(
-    "Signed in, and ChatGPT models use it",
-  );
+  await expect(page.getByLabel("Codex connection")).toContainText("Signed in");
   await expect(page.getByLabel("ChatGPT connection")).toContainText("Not signed in");
+  // The page says which sign-in runs ChatGPT models, and offers no empty picker.
+  await expect(page.getByText("The Codex sign-in, the only one connected")).toBeVisible();
   // One sign-in connected, so there is nothing to choose and no empty picker.
   await expect(page.getByLabel("ChatGPT models use")).toHaveCount(0);
   await expect(page.getByText("ChatGPT (Codex sign-in)")).toBeVisible();
