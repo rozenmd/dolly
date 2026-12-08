@@ -271,6 +271,29 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
+  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  expect(bodies[0]).toContain("For work no orchestrator covers");
+  expect(bodies[0]).toContain("cheap to start");
+  expect(bodies[0]).toContain("own fresh worker");
+  expect(bodies[0]).toContain("in parallel");
+  expect(bodies[0]).toContain(
+    "Never queue a new job behind a busy worker or hand one a list of jobs",
+  );
+  expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
+  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  // Follow-ups go to the session that owns the work; a separate job on its branch goes fresh.
+  expect(bodies[0]).toContain("the task, pull request, branch or thread it already owns");
+  expect(bodies[0]).toContain("its failing checks and review findings included");
+  expect(bodies[0]).toContain("a separate job on that branch");
+  expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
+  expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
+  // A worker joining an existing pull request takes `branch`, and shares its files.
+  expect(bodies[0]).toContain("`branch` set to its branch");
+  expect(bodies[0]).toContain("split the files between them");
+  expect(bodies[0]).toContain("merge or rebase onto it");
+  expect(bodies[0]).not.toContain(
+    "send it the follow-up with send_to_session instead of starting another",
+  );
   expect(bodies[0]).toContain("without registering a session_turn wait on the orchestrator");
   expect(bodies[0]).toContain("arm a deadline check with schedule_prompt");
   expect(bodies[0]).toContain("cancel it with cancel_scheduled_prompt when the callback arrives");
@@ -517,6 +540,28 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   expect(bodies[0]).not.toContain("Do small, quick things");
+  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  expect(bodies[0]).toContain("cheap to start");
+  expect(bodies[0]).toContain("own fresh worker");
+  expect(bodies[0]).toContain("in parallel");
+  expect(bodies[0]).toContain(
+    "Never queue a new job behind a busy worker or hand one a list of jobs",
+  );
+  expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
+  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  // Follow-ups go to the worker that owns the work; a separate job on its branch goes fresh.
+  expect(bodies[0]).toContain("the task, pull request or branch it already owns");
+  expect(bodies[0]).toContain("its failing checks and review findings included");
+  expect(bodies[0]).toContain("a separate job on that branch");
+  expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
+  expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
+  // A worker joining an existing pull request takes `branch`, and shares its files.
+  expect(bodies[0]).toContain("`branch` set to its branch");
+  expect(bodies[0]).toContain("split the files between them");
+  expect(bodies[0]).toContain("merge or rebase onto it");
+  expect(bodies[0]).not.toContain(
+    "send it the follow-up with send_to_session instead of starting another",
+  );
 
   // Other sessions get no briefing.
   await send(work, "Fix the bug");

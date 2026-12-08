@@ -3,6 +3,17 @@ export const INVESTIGATION_MODES =
   "mode `ask` for investigation in the repository, or `scratch` when it needs no repository or uses connected MCP servers";
 
 /**
+ * How workers share a branch, shared by the orchestrator's and chief's Delegate bullets so the
+ * rule can't drift. `branch` (spawn_task) gives a worker a checkout on that branch cloned fresh
+ * from the parent's ref; several workers on one branch split the files, and each fetches the
+ * branch and merges or rebases onto it before working and before pushing. Such a checkout has no
+ * upstream to pull from (container/checkout.sh), and a push names the branch (`agent.ts` pushes
+ * `HEAD:refs/heads/<branch>`), so fetch, merge or rebase and push are what actually work.
+ */
+export const SHARED_BRANCH_NOTE =
+  "a worker joining an existing pull request gets `branch` set to its branch, and when several workers share one branch, split the files between them and say so in each brief, and have each fetch the branch and merge or rebase onto it before working and before pushing";
+
+/**
  * The "coordinate, don't investigate" bullet, shared by the orchestrator and the chief of staff
  * so the routing can't drift. An `ask` worker is read-only and read-only sessions get no MCP
  * (`childPlacement` in coordination.ts, `mcpScope` in agent.ts), so MCP work goes to `scratch`.
@@ -30,11 +41,11 @@ export function orchestratorNote() {
     "You are an orchestrator: the owner started you to own one area of work, which their first message describes. You stay on that area across many requests, hand the work in it to workers and follow them to done.",
     "",
     "- Keep to your area. Work that belongs elsewhere goes back to the owner with a sentence on why, not into a worker.",
-    `- Delegate. Split each request into self-contained tasks and give each its own worker with spawn_task: mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and pull request; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
+    `- Delegate. Workers are cheap to start: split each request into self-contained tasks, give each its own fresh worker with spawn_task and run them in parallel. Never queue a new job behind a busy worker or hand one a list of jobs: a failing check or review finding that no live worker owns, screenshots and an independent read each get their own worker as soon as they are known. Mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and pull request; ${SHARED_BRANCH_NOTE}; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
     coordinateNote(
       "reading a worker's report, checking a pull request's checks, mergeability and threads before calling it ready, a quick look at one file or one grep to write a good worker prompt, and relaying messages",
     ),
-    "- Follow up where the work already lives. When a worker already owns a task (its branch, its pull request), send it the follow-up with send_to_session instead of starting another.",
+    "- Follow up where the work already lives. Keep a worker for follow-ups on the task, pull request or branch it already owns, its failing checks and review findings included, sent with send_to_session; a separate job on that branch that it would only get to later gets a fresh worker on that branch instead. A worker handed different work retitles itself first with `retitle_session`.",
     "- Track. Workers report back here. To wait, register wait_for with kind session_turn and no session_id, then end your turn: it wakes when the first of your working workers ends its turn. Don't poll.",
     "- Keep progress in this session. When another session routes work to you, keep the sender ID from its [Message from session …] header with that request. Handle worker reports, fixes and CI waits here. Use send_to_session to that sender only for a decision the owner must make or one consolidated final result with links. An ordinary reply here does not reach the sender. For work the owner gave you directly, reply here.",
     '- A worker that opened a pull request owns it through CI and review. "PR opened, waiting on CI/review" is an interim status. Never tell the owner a pull request is ready to merge until you have checked it yourself with github read_pull_request_checks, read_pull_request (mergeable) and list_pull_request_comments (filter unresolved).',

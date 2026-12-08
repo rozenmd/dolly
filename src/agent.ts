@@ -135,11 +135,15 @@ import { SlackHostService } from "./slack-host";
 import {
   decodeSlackEntry,
   originKey,
+  originThread,
+  type SlackOrigin,
   SLACK_ENTRY_KIND,
+  SLACK_ORIGINS_PER_SOURCE,
   SLACK_SENDER_RULE,
+  SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
+  slackOriginOf,
   slackSenderAllowed,
-  threadLive,
 } from "./slack-chief";
 import {
   configureSlack,
@@ -457,19 +461,11 @@ const STREAM_TAG = "stream";
 /** The chief's recent submissions read to find which source each of a run's inputs came from. */
 const SLACK_SUBMISSIONS_SCANNED = 200;
 
-/** The chief's tools whose later report may answer a Slack thread (slack-chief.ts). */
-const SLACK_ORIGIN_TOOLS = new Set([
-  "spawn_task",
-  "send_to_session",
-  "schedule_prompt",
-  "wait_for",
-]);
+/** The chief's tools whose later report may answer the Slack message it was routed from. */
+const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
-/** The JSON results of schedule_prompt, wait_for and send_to_session, as far as origins need. */
-const OriginResult = Schema.Struct({
-  id: Schema.optional(Schema.String),
-  ok: Schema.optional(Schema.Boolean),
-});
+/** One Slack message's identity: its ts is unique within its channel, not across channels. */
+const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -3606,15 +3602,17 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The Slack threads some of the chief's inputs answer (slack-chief.ts): a Slack message's own
-   * thread (`direct`), and the live threads recorded for the source of any other input
-   * (`relayed`): a task it spawned, a session it messaged, a prompt it scheduled, a wait.
+   * thread (`direct`, answered by its own delivery), and the thread of the Slack message that
+   * routed work to the source of any other input (`relayed`, answered once). `origins` names the
+   * recorded links those inputs used, so the answer consumes them.
    */
   private async slackThreadsOf(id: ConversationId, entries: readonly EntryRecord[]) {
     const direct = new Set<string>();
     const relayed = new Set<string>();
     const messages: (SlackThread & { ts: string })[] = [];
+    const origins: string[] = [];
 
-    if (!entries.length) return { direct, relayed, messages };
+    if (!entries.length) return { direct, relayed, messages, origins: [] };
 
     const [state, children, requests] = await Promise.all([
       this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
@@ -3641,17 +3639,25 @@ export class Agent extends DurableObject<Env> {
       }
 
       const key = originKey(requests.get(entry.id), inputText(entry));
-      const origin = key && state?.origins[key];
+      // The oldest message waiting for this source: a link the run records later can never be
+      // the one its own answer uses.
+      const origin = key ? state?.origins[key]?.[0] : undefined;
 
-      if (!state || !origin) continue;
+      if (!state || !key || !origin) continue;
 
-      // A spawned task's reports reach the thread only while the chief still keeps the task.
+      // A spawned task's reports reach the thread only while the chief still keeps the task, and
+      // a link that was never used stops working at the same age as a quiet thread.
       if (origin.child && !childKeys.has(key)) continue;
 
-      for (const thread of origin.threads) if (threadLive(state, thread, now)) relayed.add(thread);
+      if (now - origin.at >= SLACK_THREAD_QUIET_MS) continue;
+
+      const thread = originThread(origin);
+
+      origins.push(key);
+      relayed.add(slackThreadKey(thread.channel, thread.threadTs));
     }
 
-    return { direct, relayed, messages };
+    return { direct, relayed, messages, origins: [...new Set(origins)] };
   }
 
   /** The inputs the chief's current run is answering, oldest first. */
@@ -3678,10 +3684,13 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * When the chief, in a run answering Slack threads, starts something that will report back (a
-   * spawned task, a message to a session, a scheduled prompt, a wait), record those threads as
-   * its origin, so the run its report starts answers there too. From the tool's own arguments
-   * and result, never the model's text.
+   * When the chief, in a run answering a Slack message, hands work to another session (a spawned
+   * task, a message to one), record that message as the work's origin, so the run its report
+   * starts answers there once. From the tool's own arguments and result, never the model's text.
+   *
+   * Only the message the turn answered links the work: a turn answering several threads, or a
+   * turn answering no Slack message at all, records nothing, so answering one thread's report can
+   * never subscribe a new session to that thread too.
    */
   private async recordSlackOrigin(
     call: ToolHookCall,
@@ -3694,21 +3703,81 @@ export class Agent extends DurableObject<Env> {
 
     if (!source) return;
 
-    const { direct, relayed } = await this.slackThreadsOf(id, await this.pendingInputs(id));
-    const threads = [...new Set([...direct, ...relayed])];
+    const { messages } = await this.slackThreadsOf(id, await this.pendingInputs(id));
+    const message = slackOriginOf(messages);
 
-    if (!threads.length) return;
+    if (!message) {
+      // Nothing in this turn answers a Slack message: a web turn, a report, or one answering
+      // several threads. Whatever this source still owed an older message goes, because its next
+      // report may be the answer to this turn's work rather than to that message.
+      await this.harness.commit(async (tx) => {
+        const state = await tx.doc(SlackChiefThreads);
+
+        delete state.origins[source.key];
+      }, BACKGROUND_CONTEXT);
+
+      return;
+    }
 
     await this.harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
-      const previous = state.origins[source.key];
+      const now = Date.now();
 
-      state.origins[source.key] = {
-        threads: [...new Set([...(previous?.threads ?? []), ...threads])],
-        at: Date.now(),
-        // A follow-up to a spawned task keeps it a child: its origin ends if it leaves Children.
-        ...((source.child || previous?.child) && { child: true }),
-      };
+      // Queued behind whatever this source still owes: a message asked for earlier is answered
+      // first, and a report from this turn cannot claim the link this turn records.
+      const waiting = (state.origins[source.key] ?? []).filter(
+        (one) => now - one.at < SLACK_THREAD_QUIET_MS,
+      );
+
+      // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
+      // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
+      const child = source.child || waiting[0]?.child;
+
+      state.origins[source.key] = [
+        ...waiting.slice(Math.max(0, waiting.length - (SLACK_ORIGINS_PER_SOURCE - 1))),
+        {
+          channel: message.channel,
+          threadTs: message.threadTs,
+          message: message.ts,
+          at: now,
+          ...(child && { child: true }),
+        },
+      ];
+    }, BACKGROUND_CONTEXT);
+  }
+
+  /**
+   * Delete the links a run's answer uses, before the next run starts: a Slack message is owed one
+   * later answer, so every link it recorded goes with the answer it gets. Doing it here rather
+   * than in the relay task keeps a report that arrives while the relay is still running from
+   * being posted a second time.
+   *
+   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
+   * this run sits behind it, so one answer cannot use up the work it has just handed over.
+   */
+  private async consumeSlackOrigins(keys: readonly string[]) {
+    if (!keys.length) return;
+
+    await this.harness.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      const used = new Set<string>();
+
+      for (const key of keys) {
+        const [oldest] = state.origins[key] ?? [];
+
+        // A ts is only unique within its channel: Slack numbers can repeat across channels.
+        if (oldest) used.add(slackOriginId(oldest));
+      }
+
+      // The same Slack message routed to several sources is used up for all of them.
+      for (const [key, waiting] of Object.entries(state.origins)) {
+        const [oldest] = waiting;
+
+        if (!oldest || !used.has(slackOriginId(oldest))) continue;
+
+        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        else delete state.origins[key];
+      }
     }, BACKGROUND_CONTEXT);
   }
 
@@ -3719,10 +3788,6 @@ export class Agent extends DurableObject<Env> {
     );
 
     const output = text.join("\n");
-
-    const json = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Schema.fromJsonString(OriginResult))(output),
-    );
 
     switch (call.name) {
       case "spawn_task": {
@@ -3754,11 +3819,6 @@ export class Agent extends DurableObject<Env> {
           : undefined;
       }
 
-      case "schedule_prompt":
-        return json?.id ? { key: `schedule:${json.id}`, child: false } : undefined;
-
-      case "wait_for":
-        return json?.id ? { key: `wait:${json.id}`, child: false } : undefined;
       default:
         return undefined;
     }
@@ -3790,7 +3850,7 @@ export class Agent extends DurableObject<Env> {
       cursor = page.next;
     } while (cursor);
 
-    const { direct, relayed, messages } = await this.slackThreadsOf(id, entries);
+    const { direct, relayed, messages, origins } = await this.slackThreadsOf(id, entries);
 
     // slackThreadKey: Slack channel ids never contain a colon.
     const threads = [...relayed].flatMap((thread) =>
@@ -3804,10 +3864,21 @@ export class Agent extends DurableObject<Env> {
           ],
     );
 
-    // Threads an earlier run carried (it ended without text) wait for this run's answer.
-    const carried = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+    // A thread an earlier run carried (it ended without text) is owed to the Slack message that
+    // run was answering: only a run answering a message in that thread may claim it. An expired
+    // one still asks for a task, which clears it without posting.
+    const carried = Object.values(
+      (await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT))?.carried ?? {},
+    ).some(
+      (thread) =>
+        direct.has(slackThreadKey(thread.channel, thread.threadTs)) ||
+        Date.now() - thread.at >= SLACK_THREAD_QUIET_MS,
+    );
 
-    return threads.length || messages.length || Object.keys(carried?.carried ?? {}).length
+    // Used before the relay runs, so nothing the next run answers can reuse them.
+    await this.consumeSlackOrigins(origins);
+
+    return threads.length || messages.length || carried
       ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
       : undefined;
   }
