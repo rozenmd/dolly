@@ -55,8 +55,17 @@ const metadataOf = (id: string) =>
     return state.storage.get<SessionMetadata>(`session-meta:${conversation}`);
   });
 
+/** A provider credential as the Agent stores it. */
+type Credential = {
+  type: string;
+  access?: string;
+  refresh?: string;
+  expires?: number;
+  key?: string;
+};
+
 /** Puts a provider's credential in place, or removes it when no value is given. */
-const credentials = (provider: "openai" | "anthropic", value?: unknown) =>
+const credentials = (provider: "openai" | "anthropic", value?: Credential) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     if (value === undefined) await state.storage.delete(`credential:${provider}`);
     else await state.storage.put(`credential:${provider}`, value);
@@ -110,7 +119,7 @@ function claudeReply(text: string) {
 }
 
 /** What Claude answers once its session limit is reached. */
-const claudeLimit = () =>
+const _claudeLimit = () =>
   Response.json(
     {
       type: "error",
@@ -407,7 +416,12 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
   const [note] = (await entriesOf(child, FALLBACK_ENTRY)).filter(
     (entry) => entry.returned === false,
   );
-  expect(note).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-luna", reason: "unavailable" });
+
+  expect(note).toMatchObject({
+    from: "claude-opus-5-5",
+    to: "gpt-6-luna",
+    reason: "unavailable",
+  });
 }, 40_000);
 
 it("refuses an owner's follow-up while auto-fallback is off, even with a worker fallback saved", async () => {
