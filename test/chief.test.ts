@@ -78,7 +78,7 @@ function expectDraftRule(briefing: string, subject: string) {
   expect(briefing).toContain("review's and the independent read's findings are applied");
   expect(briefing).toContain("no review thread from a trusted author is unresolved");
   expect(briefing).toContain("convert_pull_request_to_draft when it stops being ready");
-  expect(briefing).toContain(`or tell the ${subject} to, only after verifying that yourself`);
+  expect(briefing).toContain(`or tell the ${subject} to, only after`);
 }
 
 async function connectChatGPT() {
@@ -273,6 +273,8 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
     "before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn",
   );
   expectDraftRule(bodies[0], "task");
+  // The chief marks a task's pull request ready only after verifying that itself.
+  expect(bodies[0]).toContain("only after verifying that yourself");
   // It may mark a task's pull request ready, but "ready" means the same in a message and on GitHub.
   expect(bodies[0]).toContain("on GitHub mean the same thing");
   // The reads live in the re-read bullet; the one thing it can't say is which mergeability blocks.
@@ -563,7 +565,12 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   // A worker's pull request opens as a draft and the orchestrator marks it ready itself.
   expectDraftRule(bodies[0], "worker");
   expect(bodies[0]).toContain("on GitHub mean the same thing");
-  // The reads and "check it yourself before calling it ready" live in the re-read bullet.
+  // It checks the pull request itself before telling the owner it is ready: every check, the
+  // mergeability (conflicting or unknown is not ready) and the unresolved threads.
+  expect(bodies[0]).toContain("never tell the owner a pull request is ready to merge on less");
+  expect(bodies[0]).toContain(
+    "its checks, mergeability (conflicting or unknown is not ready) and unresolved threads",
+  );
   expect(bodies[0]).toContain("before calling an open one ready, also read_pull_request_checks");
   // Investigations go to workers, never into the orchestrator's own turn.
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
