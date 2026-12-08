@@ -4792,10 +4792,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Records a session that starts on its fallback rather than moving onto it mid-run: the state it
-   * returns from, when it may return, and the entry saying so. Every start path calls this — a new
-   * session, a worker, GitHub and Slack intake, an automation run, an automatic review — so no
-   * start can be left without the record. A session that already records a fallback is left alone:
-   * a later delivery to it, or a run that already switched, is not a second start.
+   * returns from, when it may return, and the entry saying so. GitHub and Slack intake, automation
+   * runs and automatic reviews start here; a new session or a spawned worker writes its own
+   * metadata in a transaction and then records the entry with `fallbackNote`. A session that
+   * already records a fallback is left alone: a later delivery to it, or a run that already
+   * switched, is not a second start.
    */
   private startOnFallback(
     conversationId: ConversationId,
