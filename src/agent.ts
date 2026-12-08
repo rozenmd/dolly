@@ -3190,9 +3190,9 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.services),
         Effect.result,
       ),
-    );
+    ).catch(() => undefined);
 
-    if (Result.isFailure(read)) return "unread";
+    if (read === undefined || Result.isFailure(read)) return "unread";
     const { draft, mergeable, checks, head } = read.success.readiness;
     const state: ReviewPostState = { draft, mergeable, checks, head, reviewed: sha };
 

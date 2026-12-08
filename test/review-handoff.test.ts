@@ -196,6 +196,9 @@ let pullFacts: PullFacts = {
   checks: [],
 };
 
+/** The posting code's readiness read fails like a GitHub outage while set. */
+let pullSummaryDown = false;
+
 /** What Dolly posted to Slack's Web API. */
 let slackPosts: {
   method: string;
@@ -314,7 +317,10 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       });
 
     // The posting code's readiness read, before an automatic review goes up.
-    if (query.includes("isDraft")) return Response.json(pullSummary(variables.number));
+    if (query.includes("isDraft"))
+      return pullSummaryDown
+        ? Response.json({ message: "Unavailable" }, { status: 503 })
+        : Response.json(pullSummary(variables.number));
 
     return Response.json({ data: { repository: { pullRequest: pullReview(variables.number) } } });
   }
@@ -773,6 +779,7 @@ beforeEach(async () => {
   reviewPrompts = [];
   pullBody = "Makes parse() accept a config file.";
   pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [] };
+  pullSummaryDown = false;
   slackPosts = [];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
@@ -1493,6 +1500,33 @@ it("adds the state to the review body the agent published for an unready pull re
   expect(writeResults[0]).toContain('"ok":true');
   expect(github.reviews.find((review) => review.number === 41)?.body).toBe(
     `Draft: not ready to merge. The cache change is sound.\n\n<!-- dolly:automatic-review -->`,
+  );
+}, 60_000);
+
+it("doesn't confirm a pull request is ready when its state can't be read", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 43;
+  github.heads["43"] = sha;
+  await opener();
+  // The readiness read fails, as it would in a GitHub outage: never a pass.
+  pullSummaryDown = true;
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 43,
+      commit_id: sha,
+      body: "Safe to merge. Nothing else to say.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 43, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 43)?.body).toBe(
+    `The pull request's state could not be read, so this review doesn't confirm it is ready to merge. Nothing else to say.\n\n<!-- dolly:automatic-review -->`,
   );
 }, 60_000);
 
