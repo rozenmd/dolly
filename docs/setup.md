@@ -193,7 +193,20 @@ If you had **Review new pull requests** turned on in Settings > GitHub before re
 9. Invite the bot to the channels that it must read.
 10. Under **Teammates**, choose **Add Slack ID** next to each person who may message Dolly from Slack, or **Add teammate** for someone else. In Slack, open their profile, choose **⋮**, then **Copy member ID**. Until someone has a Slack member ID, Dolly ignores Slack messages. It also ignores messages from anyone else, and in channels shared with other organizations.
 
-Every DM to the bot and every mention of it goes to your chief of staff, the one session at the top of the sidebar. It shows there as **From Slack** with the sender's name and where they wrote. The chief answers in the Slack thread. If, in that turn, it hands work to another session and the session reports back, that one report is posted in the thread as well; nothing else is. Later turns of that session, a web-chat message, a check-back the chief scheduled, a wait that wakes it and an automation all stay in the web app, even when they happen right after a Slack message. On turns that a Slack message starts, the chief can't manage automations or connections. Those tools act only on messages that you type in the web app.
+Every DM to the bot and every mention of it goes to your chief of staff, the one session at the top of the sidebar. It shows there as **From Slack** with the sender's name and where they wrote. The chief answers in the Slack thread. If, in that turn, it hands work to another session, that session's first report is posted in the thread as well; nothing else is. Later reports, a web-chat message, a check-back the chief scheduled, a wait that wakes it and an automation all stay in the web app, even when they happen right after a Slack message. On turns that a Slack message starts, the chief can't manage automations or connections. Those tools act only on messages that you type in the web app.
+
+A thread gets your reply, and later answers only from work that one of its own messages routed. What that means in practice:
+
+- An interim report spends the later answer: the final result, and any report after it, stay in the web app.
+- When one Slack message sends work to two sessions, the first report uses the message up for both: one later answer is posted, from whichever session reports first.
+- When two Slack messages send work to the same session, each report answers the oldest message still waiting: the first report answers the first message, the next report the next.
+- When the chief answers a routed report by delegating again, nothing further reaches Slack: that turn answered no Slack message, so the new work isn't linked to one.
+- If a later turn that no Slack message started hands that session work, its waiting Slack messages are dropped: the report on that work stays in the web app.
+- If a turn ends with no text to post (a newer message steered it before it answered), the thread keeps its :eyes: and the next message in that thread gets the answer, once; a turn that answers no message there doesn't post, and the carry expires after 7 quiet days.
+- The posted text is the chief's whole answer for that turn, so it can also cover other messages it answered in the same turn.
+- Two different Slack messages in one thread can each yield one later answer.
+- If posting to Slack fails after its retries, the result isn't re-sent: it stays in the web app, and a log event records the failure.
+- Posting to Slack is covered by tests with a mocked transport.
 
 **Check:** Dolly shows **Connected to** your workspace. Send the bot a DM. The chief of staff answers in the thread.
 
