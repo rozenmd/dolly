@@ -732,6 +732,77 @@ it("posts a routed session's result once, and nothing from its later reports", a
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
+it("answers a Slack message once when its work is routed twice to one session", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+
+  // The spawned session reports when it is asked to; its other turns say nothing worth posting.
+  const report = (body: string) => {
+    if (body.includes("report the first result"))
+      return claude({ tool: "send_to_session", input: { id: parent, message: "First finding" } });
+
+    if (body.includes("report the second result"))
+      return claude({ tool: "send_to_session", input: { id: parent, message: "Second finding" } });
+
+    return claude({ text: "Ready" });
+  };
+
+  worker.push(...Array.from({ length: 8 }, () => report));
+
+  // One turn of the chief routes the same Slack message's work to the same session twice.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push((body) =>
+    claude({
+      tool: "send_to_session",
+      input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
+    }),
+  );
+  chief.push(text("A worker is on it."), text("The worker found the cause."));
+
+  await dm("1500.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({ channel: "D0DM", thread_ts: "1500.1" });
+
+  // Handed over twice in one turn, the message is queued for that session once.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
+    [
+      {
+        channel: "D0DM",
+        threadTs: "1500.1",
+        message: "1500.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
+  ]);
+
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  const ask = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${child}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  // The first report is the message's one routed answer.
+  expect((await ask("report the first result")).status).toBeLessThan(300);
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1500.1",
+    text: "The worker found the cause.",
+  });
+
+  // Its second report has no link left to use: nothing more is posted in the thread.
+  expect((await ask("report the second result")).status).toBeLessThan(300);
+  await expect.poll(() => chiefBodies.join("\n"), { timeout: 20_000 }).toContain("Second finding");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(2);
+}, 40_000);
+
 it("posts nothing for work handed on while answering a routed report", async () => {
   const { replies, chief, worker, chiefBodies } = fake();
   const parent = await chiefSession();
@@ -828,12 +899,26 @@ it("posts one later answer when a Slack turn routes work to two sessions", async
   await dm("1400.1", "check both");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
+  // Each session holds one link to the one message: whichever reports first uses it up.
+  const link = {
+    channel: "D0DM",
+    threadTs: "1400.1",
+    message: "1400.1",
+    at: expect.any(Number),
+    child: true,
+  };
+
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([[link], [link]]);
+
   firstDone.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
   expect(replies().map((call) => call.body.text)).toEqual([
     "Two workers are on it.",
     "One is done.",
   ]);
+
+  // The first report took the message's one later answer: neither session is owed another.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([]);
 
   secondDone.open();
   await expect
@@ -964,7 +1049,7 @@ async function chiefThreads() {
 }
 
 it("records an origin only for a delivered message, and a follow-up keeps a child a child", async () => {
-  const { replies, chief } = fake();
+  const { replies, chief, chiefBodies } = fake();
   const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
   const otherId = (await other.json<{ id: string }>()).id;
 
@@ -982,8 +1067,31 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
   await dm("900.1", "why is the test flaky?");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
-  const origins = Object.values((await chiefThreads())?.origins ?? {});
-  expect(origins).toEqual([
+  // The message was handed over twice in that turn, and is queued for the session once.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
+    [
+      {
+        channel: "D0DM",
+        threadTs: "900.1",
+        message: "900.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
+  ]);
+
+  // A later message in that thread hands the same child more work: it is queued behind the
+  // first, and a follow-up to a task the chief spawned keeps it a child.
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  chief.push(tool("send_to_session", { id: child, message: "Check the CI log too" }));
+  chief.push(text("Asked them to check the CI log."));
+
+  await dm("900.2", "also check the CI log", { thread_ts: "900.1" });
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
     [
       {
         channel: "D0DM",
@@ -995,7 +1103,7 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
       {
         channel: "D0DM",
         threadTs: "900.1",
-        message: "900.1",
+        message: "900.2",
         at: expect.any(Number),
         child: true,
       },

@@ -465,7 +465,8 @@ const SLACK_SUBMISSIONS_SCANNED = 200;
 const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
 /** One Slack message's identity: its ts is unique within its channel, not across channels. */
-const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
+const slackOriginId = (origin: Pick<SlackOrigin, "channel" | "message">) =>
+  `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -3701,6 +3702,13 @@ export class Agent extends DurableObject<Env> {
       const waiting = (state.origins[source.key] ?? []).filter(
         (one) => now - one.at < SLACK_THREAD_QUIET_MS,
       );
+
+      // One turn may hand the same Slack message to the same source twice (a spawned task, then
+      // a message to it). The message is queued once already, and a second link would let its
+      // second report post a second answer: a Slack message gets one routed result.
+      const messageId = slackOriginId({ channel: message.channel, message: message.ts });
+
+      if (waiting.some((one) => slackOriginId(one) === messageId)) return;
 
       // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
       // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
