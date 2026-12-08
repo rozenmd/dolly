@@ -3874,7 +3874,6 @@ function makeGitHub(
   /** A head commit's check runs and commit statuses, as CI waits and the ready gate read them. */
   const headChecks = Effect.fn("GitHub.headChecks")(function* (repository: string, sha: string) {
     const root = `/repos/${repository}`;
-    const connected = yield* read();
 
     const [runs, status] = yield* Effect.all([
       ciRead(repository, `${root}/commits/${sha}/check-runs?per_page=100`).pipe(
@@ -3903,6 +3902,7 @@ function makeGitHub(
 
   const pullChecks = Effect.fn("GitHub.pullChecks")(function* (repository: string, number: number) {
     const root = `/repos/${repository}`;
+    const connected = yield* read();
 
     const pull = yield* ciRead(repository, `${root}/pulls/${number}`).pipe(
       Effect.flatMap(decode(PullHead)),
