@@ -733,6 +733,9 @@ export class Agent extends DurableObject<Env> {
     childrenAskOwner: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
     workerSettings: (id) => this.workerSettings(id),
+    // Its own speed and auto-fallback, as its model menu shows them: what a spawned worker's own
+    // child starts with, when the worker has no worker settings of its own.
+    ownSettings: (id) => this.ownSettings(id),
     modelUnavailable: (model) =>
       Effect.runPromise(
         this.modelAccess.pipe(
@@ -4615,6 +4618,27 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * What a spawned worker with no worker settings of its own gives its own children
+   * (Coordination.spawn): its speed and auto-fallback, as its own model menu shows them. Its model
+   * and effort are read from its agent, so nothing is copied into hidden state and a change the
+   * owner makes to the worker reaches the next child it spawns.
+   */
+  private ownSettings(
+    conversationId: ConversationId,
+  ): Promise<Pick<WorkerSettings, "speed" | "autoFallback">> {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const metadata = yield* this.sessionMetadata(conversationId);
+
+        return {
+          ...(metadata?.speed && { speed: metadata.speed }),
+          ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
+        } satisfies WorkerSettings;
+      }).pipe(Effect.catch(() => Effect.succeed({} satisfies WorkerSettings))),
+    );
+  }
+
   private sessionMetadata = (conversationId: ConversationId) =>
     attempt("session.metadata.read", () =>
       this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId)),
@@ -4663,11 +4687,9 @@ export class Agent extends DurableObject<Env> {
    * write their own metadata keep or replace it with the same moment.
    */
   /**
-   * Record the worker settings a spawned child starts with (and when it was created), each only
-   * where its metadata has none yet: both the spawn and the child's first delivery call this, so a
-   * repeat changes nothing, nor overrides a choice made since. Its own workers get what it runs on
-   * — the model and effort it started with, and its speed and auto-fallback — so a grandchild runs
-   * on the same worker model at the same effort and speed, not on the owner's defaults.
+   * Record the worker speed and auto-fallback a spawned child starts with (and when it was
+   * created), each only where its metadata has none yet: both the spawn and the child's first
+   * delivery call this, so a repeat changes nothing, nor overrides a choice made since.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
     return this.ctx.storage
@@ -4684,19 +4706,6 @@ export class Agent extends DurableObject<Env> {
 
         if (metadata?.autoFallback === undefined && start.autoFallback !== undefined)
           patch.autoFallback = start.autoFallback;
-
-        // What a child of this one starts with, as this one started.
-        if (metadata?.workerModel === undefined && start.model !== undefined)
-          patch.workerModel = start.model;
-
-        if (metadata?.workerThinkingLevel === undefined && start.thinkingLevel !== undefined)
-          patch.workerThinkingLevel = start.thinkingLevel;
-
-        if (metadata?.workerSpeed === undefined && start.speed !== undefined)
-          patch.workerSpeed = start.speed;
-
-        if (metadata?.workerAutoFallback === undefined && start.autoFallback !== undefined)
-          patch.workerAutoFallback = start.autoFallback;
 
         if (!Object.keys(patch).length) return false;
         await tx.put(key, { ...metadata, ...patch });

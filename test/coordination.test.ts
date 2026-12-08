@@ -1300,7 +1300,10 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
 });
 
 /** Change a session's settings, as the composer does. */
-function configure(id: string, body: { model?: string; workerModel?: string | number | null }) {
+function configure(
+  id: string,
+  body: { model?: string; thinkingLevel?: string; workerModel?: string | number | null },
+) {
   return SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
     method: "PUT",
     headers,
@@ -1584,20 +1587,16 @@ it("spawns on the owner's model, not the model a replayed spawn_task call still 
   });
 }, 20000);
 
-it("runs spawn_task workers on the owner's worker model, effort and speed, and a child's own delegation the same", async () => {
+it("runs spawn_task workers on the owner's worker model, effort and speed, and on the parent's model at the owner's default effort when none is set", async () => {
   const runs: { task: string; model: string; effort?: string; tier?: string }[] = [];
 
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
-    const task = /Worker job [AB]|Grandchild job/.exec(request.first)?.[0];
+    const task = /Worker job [AB]/.exec(request.first)?.[0];
 
     if (task) {
       if (!runs.some((run) => run.task === task))
         runs.push({ task, model: request.model, effort: request.effort, tier: request.tier });
-
-      // A spawned child may delegate one further level: it delegates on its first turn.
-      if (task === "Worker job B" && request.outputs.length === 0)
-        return toolCall("spawn_task", { prompt: "Grandchild job" }, "spawn_grandchild");
 
       return answer("Worker done");
     }
@@ -1667,7 +1666,7 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and a
   expect(set.status).toBe(200);
 
   expect((await send("Delegate B")).status).toBe(202);
-  await expect.poll(() => runs.length, { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
 
   // With them set, the worker runs on exactly those, whatever the parent runs on.
   expect(runs[1]).toEqual({
@@ -1676,16 +1675,103 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and a
     effort: "high",
     tier: "priority",
   });
+}, 30000);
 
-  // That worker's own delegation inherits the same worker settings, not the owner's defaults:
-  // without them a grandchild would start at the owner's "low" effort and standard speed.
-  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(3);
-  expect(runs[2]).toEqual({
-    task: "Grandchild job",
+it("starts a spawned worker's own children on its current model, effort and speed, and follows a change to them", async () => {
+  const runs: { task: string; model: string; effort?: string; tier?: string }[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+    const grandchild = /Grandchild job (\d)/.exec(request.first)?.[1];
+
+    if (grandchild) {
+      const task = `Grandchild job ${grandchild}`;
+
+      if (!runs.some((run) => run.task === task))
+        runs.push({ task, model: request.model, effort: request.effort, tier: request.tier });
+
+      return answer("Grandchild done");
+    }
+
+    // A spawned worker delegates on each turn the owner starts on it; the owner's session delegates
+    // it once. The worker's first turn starts from its briefing, the second from the owner's message.
+    if (request.first.includes("Worker job")) {
+      if (request.recent.length > 0) return answer("Worker done");
+
+      const job = request.last.includes("More") ? 2 : 1;
+
+      return toolCall("spawn_task", { prompt: `Grandchild job ${job}` }, `spawn_grandchild_${job}`);
+    }
+
+    if (request.recent.length > 0) return answer("Delegated");
+
+    return toolCall("spawn_task", { prompt: "Worker job" }, "spawn_worker");
+  });
+
+  // The owner's default effort: what a session with no worker effort gets, and what the worker's
+  // own child must not fall back to.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ thinkingLevel: "low" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  const parent = await root();
+  expect((await configure(parent, { workerModel: "gpt-6.2-sol" })).status).toBe(200);
+
+  // Give the parent a worker effort and speed, so the worker it spawns starts at "high", fast.
+  const settings = await SELF.fetch(`https://worker/api/sessions/${parent}/settings`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ workerThinkingLevel: "high", workerSpeed: "fast" }),
+  });
+
+  expect(settings.status).toBe(200);
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Delegate",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The worker runs on the parent's worker model, effort and speed, and its own child starts where
+  // it starts: nothing was copied into the worker's settings, it hands down its current ones.
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(1);
+  expect(runs[0]).toEqual({
+    task: "Grandchild job 1",
     model: "gpt-6.2-sol",
     effort: "high",
     tier: "priority",
   });
+
+  const children = await (
+    await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
+  ).json<{ children: { id: string }[] }>();
+
+  const worker = children.children[0]?.id ?? "";
+
+  expect(worker).not.toBe("");
+
+  // The owner changes the worker's own model and effort, as its model menu does.
+  expect((await configure(worker, { model: "gpt-5.5", thinkingLevel: "low" })).status).toBe(200);
+  await idle(parent, worker);
+
+  const followUp = await post(`${parent}/children/${worker}/messages`, {
+    content: "More",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(followUp.status).toBe(202);
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
+
+  // The next child follows the change: the worker's current model and effort, not the ones it was
+  // spawned with, and still at its own speed.
+  expect(runs[1]).toMatchObject({ task: "Grandchild job 2", model: "gpt-5.5", effort: "low" });
 }, 30000);
 
 it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {

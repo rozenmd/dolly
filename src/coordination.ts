@@ -35,7 +35,7 @@ import {
   type WorkspaceState,
 } from "./workspace";
 import { SessionModel, modelProvider, type Speed } from "./models";
-import { normalizeEffort, type Effort } from "./model-capabilities";
+import { normalizeEffort } from "./model-capabilities";
 import { attempt } from "./operations";
 import {
   sessionNoticeMessage,
@@ -185,15 +185,8 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 
 const DELIVERY = "app.child-delivery";
 
-/**
- * The worker settings a child starts with, its own run's included: the model and thinking effort it
- * runs on, and the speed and auto-fallback it starts with. They are also the worker settings of its
- * own children, so a grandchild runs on the same worker model at the same effort and speed; the
- * owner's choice reaches every depth of a delegation, not just the first.
- */
-export type ChildStart = Pick<WorkerSettings, "model" | "speed" | "autoFallback"> & {
-  thinkingLevel?: Effort;
-};
+/** The worker speed and auto-fallback a child starts with (CoordinationDeps.workerSettings). */
+export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback">;
 
 /**
  * Admits a child's first message. A conversation created in a commit can't take a submission in
@@ -201,9 +194,9 @@ export type ChildStart = Pick<WorkerSettings, "model" | "speed" | "autoFallback"
  * admits it in its own. Deliveries from before reports went through send_to_session waited for the
  * answer here; rerun after an upgrade, they are admitted once more under the same request id.
  *
- * `start` carries the worker settings in the task's durable input, and `prepare` records them
- * beside the child before its prompt goes in, so a restart between the spawn's commit and its
- * metadata write can't start the child without them. `prepare` must be idempotent.
+ * `start` carries the worker speed and auto-fallback in the task's durable input, and `prepare`
+ * records them beside the child before its prompt goes in, so a restart between the spawn's
+ * commit and its metadata write can't start the child without them. `prepare` must be idempotent.
  */
 const deliveryTask = (prepare?: (child: ConversationId, start: ChildStart) => Promise<void>) =>
   defineTask<
@@ -538,6 +531,12 @@ export type CoordinationDeps = {
    */
   workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
   /**
+   * The speed and auto-fallback a session runs with itself (Agent.sessionMetadata): what a spawned
+   * worker's own child starts with when the worker has no worker settings of its own. Its model and
+   * effort are read from its agent instead.
+   */
+  ownSettings?: (id: ConversationId) => Promise<Pick<WorkerSettings, "speed" | "autoFallback">>;
+  /**
    * Why a child can't run on `model` now (its subscription isn't connected, or the account's
    * OpenCode Go list doesn't allow it), or undefined when it can.
    */
@@ -807,21 +806,41 @@ export class Coordination {
       ? yield* attempt("parent.worker_settings", () => readWorker(parent))
       : {};
 
+    // A spawned worker with no worker settings of its own hands its own current settings down: what
+    // the owner sees and changes in its own model menu, not a copy frozen into its metadata. A
+    // top-level session, an orchestrator or the chief keeps today's resolution instead.
+    const readOwn = this.deps.ownSettings;
+
+    const spawner =
+      Object.keys(worker).length === 0 && readOwn !== undefined
+        ? yield* attempt("parent.owner", () =>
+            this.harness.commit((tx) => parentOf(tx, parent), context),
+          )
+        : undefined;
+
+    const own =
+      spawner !== undefined && readOwn !== undefined
+        ? {
+            thinkingLevel: agent.thinkingLevel,
+            ...(yield* attempt("parent.own_settings", () => readOwn(parent))),
+          }
+        : undefined;
+
     const model = yield* Schema.decodeUnknownEffect(SessionModel)(
       owner.model ?? worker.model ?? agent.model?.modelId,
     ).pipe(Effect.orDie);
 
     // Picked for one model, the effort may meet another here: normalise it as the composer does.
-    const thinkingLevel =
-      worker.thinkingLevel === undefined ? undefined : normalizeEffort(model, worker.thinkingLevel);
+    const effort = worker.thinkingLevel ?? own?.thinkingLevel;
 
-    // The worker settings its own children get, the same ones it starts with: a grandchild runs on
-    // this child's model at its effort and speed, whatever the session above it has changed to.
+    const thinkingLevel = effort === undefined ? undefined : normalizeEffort(model, effort);
+
+    const speed = worker.speed ?? own?.speed;
+    const autoFallback = worker.autoFallback ?? own?.autoFallback;
+
     const start: ChildStart = {
-      model,
-      ...(thinkingLevel !== undefined && { thinkingLevel }),
-      ...(worker.speed !== undefined && { speed: worker.speed }),
-      ...(worker.autoFallback !== undefined && { autoFallback: worker.autoFallback }),
+      ...(speed !== undefined && { speed }),
+      ...(autoFallback !== undefined && { autoFallback }),
     };
 
     const unavailable = this.deps.modelUnavailable;
@@ -1348,7 +1367,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset it starts at the owner's default effort, and where its worker speed is unset it runs at standard speed. A child's own children inherit the same worker model, effort and speed. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset it starts at the owner's default effort, and where its worker speed is unset it runs at standard speed. A spawned worker with no worker settings of its own passes its own current model, effort and speed to its own children, so they start where it starts and follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
