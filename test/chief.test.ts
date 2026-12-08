@@ -277,12 +277,13 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("give each self-contained piece of work its own fresh session");
   expect(bodies[0]).toContain("Never queue a job behind a busy worker or hand one a list of jobs");
   expect(bodies[0]).toContain(
-    "a failing check, a review finding, screenshots and an independent read each get their own worker as soon as they are known",
+    "a failing check or review finding that no live worker owns, screenshots and an independent read each get their own worker as soon as they are known",
   );
   // A session is kept for follow-ups on its own branch or pull request, and retitles for other work.
   expect(bodies[0]).toContain(
-    "Keep a session for follow-ups on the branch or pull request it already owns",
+    "Keep a session for follow-ups on the branch, pull request or Slack thread it already owns",
   );
+  expect(bodies[0]).toContain("its failing checks and review findings included");
   expect(bodies[0]).toContain("a session handed different work retitles itself first");
   expect(bodies[0]).not.toContain(
     "send it the follow-up with send_to_session instead of starting another",
@@ -540,11 +541,13 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
     "give each its own fresh worker with spawn_task and run them in parallel",
   );
   expect(bodies[0]).toContain("Never queue a job behind a busy worker or hand one a list of jobs");
+  expect(bodies[0]).toContain("that no live worker owns, screenshots and an independent read");
   expect(bodies[0]).toContain("each get their own worker as soon as they are known");
   // It keeps a worker for follow-ups on its own pull request or branch, and retitles for other work.
   expect(bodies[0]).toContain(
     "Keep a worker for follow-ups on the pull request or branch it already owns",
   );
+  expect(bodies[0]).toContain("its failing checks and review findings included");
   expect(bodies[0]).toContain("a worker handed different work retitles itself first");
   // Workers sharing one branch get their files split in their briefs and pull before pushing.
   expect(bodies[0]).toContain(
