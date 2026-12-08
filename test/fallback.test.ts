@@ -610,6 +610,46 @@ it("titles new sessions on the fallback's provider while the saved default can't
     .toBe(TEST_TITLE);
 }, 30_000);
 
+it("titles a session on a connected provider when the saved default and its fallback can't run", async () => {
+  await connectClaude();
+
+  // A session on Claude, while the saved default is ChatGPT's.
+  const created = await call("/sessions", "POST", { model: "claude-opus-5-5" });
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{ id: string }>();
+
+  // ChatGPT goes away, so neither the saved default nor its fallback can run: there is nothing a
+  // new session could start on. A title is a utility call, not a session's model, so it still uses
+  // a connected provider's cheapest title model rather than leaving the session untitled.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+  expect(
+    (
+      await call("/settings/model", "PUT", {
+        model: "gpt-6-sol",
+        fallbackModel: "gpt-6-sol",
+        autoFallback: true,
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async () => claudeReply("Finished on Claude"));
+
+  await send(id, "Plan the billing migration");
+  await answered(id, "Finished on Claude");
+
+  await expect
+    .poll(
+      async () =>
+        (await (await call("/sessions")).json<{ id: string; title?: string }[]>()).find(
+          (session) => session.id === id,
+        )?.title,
+      { timeout: 10_000 },
+    )
+    .toBe(TEST_TITLE);
+}, 30_000);
+
 it("refuses a fallback that is not a catalogued model's saved effort, and runs at the default below Medium", async () => {
   expect(fallbackEffort("gpt-6.2-sol", "off")).toBe("medium");
   expect(fallbackEffort("gpt-6.2-sol", "max")).toBe("max");

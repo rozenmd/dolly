@@ -2584,10 +2584,11 @@ export class Agent extends DurableObject<Env> {
     const secrets = await this.titleSecrets();
     const configured = effectiveDefaultModel(stored.model, connected, goModels);
 
-    // Titles use the provider a new session actually starts on: the default's fallback while the
-    // default can't run. A title is a fixed, cheap helper call, not a session's model choice, so
-    // when that provider is disconnected too, any connected provider's cheapest model names the
-    // session rather than the title failing; it never moves the session or picks its model.
+    // Titles prefer the provider a new session actually starts on: the default's fallback while
+    // the default can't run. A title is a utility call, not a session's model, so when that
+    // provider is disconnected too, any connected provider's cheapest title model names the
+    // session rather than the title failing. It never moves a session or picks its model, so it
+    // is not a "third model": the session keeps running where it was.
     const start = startModel(
       configured,
       fallbackChoice(stored),
@@ -2661,9 +2662,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Name a session from its first and latest prompts with one tool-less call on the cheapest
-   * model of the owner's default model provider (opensession's generated titles). Never touches
-   * the session's own model or transcript.
+   * Name a session from its first and latest prompts with one tool-less call on a connected
+   * provider's cheapest title model, preferring the provider new sessions start on (opensession's
+   * generated titles). Never touches the session's own model or transcript.
    */
   private async retitleSession(conversationId: ConversationId, automatic = false) {
     const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
