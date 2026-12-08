@@ -483,6 +483,40 @@ it("names the parent session's Workers menu when a worker with no fallback can't
   expect(text).not.toContain("Settings > Models");
 }, 40_000);
 
+it("points a follow-up at Settings when the session it reaches is not a spawned worker", async () => {
+  await connectClaude();
+
+  mockFetch(async () => claudeReply("Worker done"));
+
+  const parent = await root();
+  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+
+  const child = await spawn(parent);
+  await answered(child, "Worker done");
+  await idle(parent, child);
+
+  // A child from before a worker was marked as spawned: the follow-up still reaches it, but its
+  // settings are its own, so the refusal must not send the owner to a parent's Workers menu.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    // A child's id is its conversation id; only a session's own id has an alias.
+    const conversation = (await state.storage.get<string>(`session:${child}`)) ?? child;
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<SessionMetadata>(key);
+
+    await state.storage.put(key, { ...metadata, spawned: undefined });
+  });
+
+  await credentials("anthropic");
+
+  const response = await followedUp(parent, child, "More");
+  expect(response.status).not.toBe(202);
+
+  const text = await response.text();
+  expect(text).toContain("claude-opus-5-5 can't run");
+  expect(text).toContain("Set a fallback model in Settings > Models");
+  expect(text).not.toContain("Workers menu");
+}, 40_000);
+
 it("never names a model as its own fallback", async () => {
   // The owner saves the same model as both the default and its fallback, then ChatGPT goes away.
   expect(

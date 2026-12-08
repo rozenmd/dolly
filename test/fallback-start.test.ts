@@ -318,6 +318,23 @@ it("starts a worker on the worker fallback and says so in its transcript", async
   });
   expect(notes[0]?.text).toContain("claude-opus-5-5 was unavailable after its retries");
   expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+
+  // Its return is scheduled like a switch's, so an idle worker goes back to the model it is
+  // configured on at the return time, without the owner's next message.
+  await connectClaude();
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect
+    .poll(async () => (await listed(id))?.model, { timeout: 15_000 })
+    .toBe("claude-opus-5-5");
+  expect(
+    (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true),
+  ).toHaveLength(1);
 }, 40_000);
 
 it("returns a session stored with the old fellBackTo to the model its switch names", async () => {
@@ -583,5 +600,89 @@ it("keeps answering a session stored with the old fellBackTo when its migration 
   await answered(id, "Finished on Claude");
 
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
+}, 40_000);
+
+it("returns an idle session on its fallback after the object was evicted and lost its in-memory returns", async () => {
+  await connectClaude();
+  expect(
+    (
+      await call("/settings/model", "PUT", {
+        model: "gpt-6-sol",
+        fallbackModel: "claude-opus-5-5",
+        fallbackThinkingLevel: "low",
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  await credential("openai", undefined);
+
+  const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
+
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+
+  // A usage-limit wait outlives the object: the in-memory return times are gone, and only the
+  // stored record and the alarm remain. The return must still happen at its time.
+  await abortAllDurableObjects();
+  await credential("openai", openai);
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect.poll(async () => (await listed(id))?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+
+  const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
+
+  expect(returned).toHaveLength(1);
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect((await storedMetadata(id))?.fallback).toBeUndefined();
+}, 40_000);
+
+it("scans a session's transcript once when its migration keeps failing", async () => {
+  await connectClaude();
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+  ).json<{ id: string }>();
+
+  let scans = 0;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const conversation = await state.storage.get<string>(`session:${id}`);
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<StoredMetadata>(key);
+
+    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-5" });
+
+    agent["legacyFallback"] = async () => {
+      scans += 1;
+      throw new Error("transcript unavailable");
+    };
+  });
+
+  // Two reads: the first scans the transcript and fails, the second answers from the record.
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { workerThinkingLevel: "high" })).status,
+  ).toBe(200);
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { workerThinkingLevel: "low" })).status,
+  ).toBe(200);
+
+  expect(scans).toBe(1);
   expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
 }, 40_000);

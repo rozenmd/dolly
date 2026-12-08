@@ -716,6 +716,12 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded: 20 requests per minute"}}',
       { kind: "transient" },
     ],
+    // A per-day or per-month quota metric is the subscription's usage, not a throttle.
+    [
+      "openai",
+      'Quota exceeded for quota metric "tokens per day" and limit "Tokens per day" of service "generativelanguage.googleapis.com"',
+      { kind: "usage", resetsAt: undefined },
+    ],
     // ChatGPT's per-minute rate limit is a bare rate limit: retried, not a usage limit.
     ["openai", "Rate limit reached for requests", { kind: "transient" }],
     // A 429 with nothing in its body is still just a rate limit.

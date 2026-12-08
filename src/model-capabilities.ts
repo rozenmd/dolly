@@ -202,9 +202,10 @@ const RATE_LIMIT = /rate[ _-]?limit|too many requests|\b429\b/;
  * A short-window quota: Google-shaped bodies say "Quota exceeded for quota metric 'Generate
  * requests per minute'", which the usage-limit wordings below would otherwise read as an
  * exhausted quota. It is a throttle, retried like any rate limit. Checked before those wordings
- * rather than inside them, so `quota exceeded` can't win.
+ * rather than inside them, so `quota exceeded` can't win. Only a per-minute or per-second window
+ * counts: a per-day or per-month quota metric is the subscription's usage, not a throttle.
  */
-const THROTTLE = /quota metric|per[ _-]minute|per[ _-]second/;
+const THROTTLE = /per[ _-]minute|per[ _-]second/;
 
 /**
  * Classify a failed response's error text. Pure, so the classifier is tested on the payloads each

@@ -367,8 +367,11 @@ export const UNAVAILABLE_RETURN_MS = 15 * 60_000;
 /** Pi's retries of a transient failure (overloaded, server, network) before the model counts as unavailable. */
 export const TRANSIENT_RETRIES = 3;
 
+/** The storage prefix session metadata is written under, one record per conversation. */
+export const SESSION_METADATA_PREFIX = "session-meta:";
+
 export const sessionMetadataKey = (conversationId: ConversationId) =>
-  `session-meta:${conversationId}`;
+  `${SESSION_METADATA_PREFIX}${conversationId}`;
 
 /** Whether Pi retries this failure itself; then the retry simply runs on the new model. */
 export const retriedByPi = (message: AssistantMessage) => isRetryableAssistantError(message);

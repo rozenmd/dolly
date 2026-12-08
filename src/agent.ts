@@ -412,6 +412,7 @@ import {
   readDefaults,
   RequestBody,
   retriedByPi,
+  SESSION_METADATA_PREFIX,
   sessionMetadataKey,
   writeDefaults,
   LEGACY_REVIEW_MODEL_KEY,
@@ -686,6 +687,12 @@ export class Agent extends DurableObject<Env> {
   private automationWake: number | undefined;
   /** Sessions on a fallback, and when each may return to its configured model (returnFromFallback). */
   private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
+
+  /**
+   * Sessions whose legacy migration failed in this instance. Remembered so a broken transcript is
+   * scanned once rather than on every read; a restart tries again.
+   */
+  private legacyMigrationFailed = new Set<string>();
   /** Consecutive transient failures per session: Pi retries them, and the last one falls back. */
   private transientFailures = new Map<string, number>();
   /** Fires of automation saves still committing, kept in every alarm until each save re-arms. */
@@ -855,6 +862,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
+    // The return times the alarm works from live in memory: rebuild them from the sessions' stored
+    // records before arming, so an evicted object still returns a session on time.
+    yield* this.resumeFallbackReturns().pipe(
+      Effect.catch((error) =>
+        Effect.logWarning({
+          event: "fallback_returns_resume_failed",
+          operation: error.operation,
+          details: error.details,
+        }),
+      ),
+    );
     yield* this.arm({ active: true });
 
     this.listGeneration = yield* attempt("sessions.version.restore", () =>
@@ -4922,6 +4940,43 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * Rebuilds the return times the alarm works from out of the sessions' stored records. The map is
+   * in memory, so an object evicted while a session waited on its fallback would otherwise return
+   * nothing until the owner wrote to it: this reads every session's metadata once at start and keeps
+   * the ones carrying a `fallback` record. A record stored with the old `fellBackTo` field is
+   * migrated on its next read, as before.
+   */
+  private resumeFallbackReturns = Effect.fn("Agent.resumeFallbackReturns")(function* (this: Agent) {
+    let start: string | undefined;
+
+    do {
+      const page = yield* attempt("fallback-returns.list", () =>
+        this.ctx.storage.list<SessionMetadata>({
+          prefix: SESSION_METADATA_PREFIX,
+          startAfter: start,
+          limit: 1000,
+        }),
+      );
+
+      for (const [key, metadata] of page) {
+        const fallback = metadata?.fallback;
+
+        if (fallback === undefined) continue;
+
+        // SAFETY: session metadata keys are written by sessionMetadataKey from a ConversationId.
+        const conversationId = Number(key.slice(SESSION_METADATA_PREFIX.length)) as ConversationId;
+
+        this.fallbackReturns.set(String(conversationId), {
+          id: conversationId,
+          at: fallback.returnAt,
+        });
+      }
+
+      start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+    } while (start);
+  });
+
   /** Moves a session onto `state.to` at `effort`, records the state it returns from, and writes the switch. */
   private enterFallback(conversationId: ConversationId, state: FallbackState, effort: Effort) {
     return Effect.gen({ self: this }, function* () {
@@ -5225,10 +5280,15 @@ export class Agent extends DurableObject<Env> {
 
       if (!stored || stored.fellBackTo === undefined) return stored;
 
+      // Already failed here: answer with the record as it is rather than scanning the transcript
+      // again on every read. A restart tries once more.
+      if (this.legacyMigrationFailed.has(String(conversationId))) return stored;
+
       // A migration that fails must not stop the session answering: the record stays exactly as
-      // it was, and the next read tries again.
+      // it was.
       return await this.migrateLegacyFallback(conversationId, stored, stored.fellBackTo).catch(
         (error) => {
+          this.legacyMigrationFailed.add(String(conversationId));
           console.warn("session.metadata.migrate", error);
 
           return stored;
@@ -8121,7 +8181,12 @@ export class Agent extends DurableObject<Env> {
       const meta = yield* this.sessionMetadata(conversation.id);
       const spawned = worker || meta?.spawned === true;
       const choice = spawned ? meta?.fallbackTarget : fallbackChoice(defaults);
-      const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
+
+      // The wording follows what the session is, not how the message reached it: a follow-up can
+      // name any session, and only a spawned worker has a parent session's Workers menu.
+      const where =
+        meta?.spawned === true ? "its parent session's Workers menu" : "Settings > Models";
+
       const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
       let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
 
