@@ -245,6 +245,9 @@ it("starts a session on its fallback when the saved default can't run, says so i
   await send(id);
   await answered(id, "Finished on ChatGPT");
 
+  // The run after the wait goes to the saved default: nothing was sent to the fallback's provider.
+  expect(hosts).toEqual(["api.openai.com"]);
+
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
   expect(returned).toHaveLength(1);

@@ -3418,7 +3418,9 @@ export class Agent extends DurableObject<Env> {
 
         // A session that starts on the owner's fallback records it, so it returns to its own model
         // at the provider's reset time like a session that switched at the start of a message.
-        const startedOn = admitted.duplicate ? undefined : agent.startedOn;
+        // Only a delivery that created the thread started a session: a later command on a pull
+        // request that already has one leaves its session on the model it is running on.
+        const startedOn = admitted.created ? agent.startedOn : undefined;
 
         if (startedOn)
           yield* attempt("session.fallback.start", () =>
@@ -5129,30 +5131,51 @@ export class Agent extends DurableObject<Env> {
 
       if (!stored || stored.fellBackTo === undefined) return stored;
 
-      const fallback =
-        stored.fallback === undefined
-          ? await this.legacyFallback(conversationId, stored.fellBackTo, stored.speed)
-          : undefined;
+      // A migration that fails must not stop the session answering: the record stays exactly as
+      // it was, and the next read tries again.
+      return await this.migrateLegacyFallback(conversationId, stored, stored.fellBackTo).catch(
+        (error: unknown) => {
+          console.warn("session.metadata.migrate", error);
 
-      // One transaction for the drop and the record, and only over what is still there: a setting
-      // written while the transcript was read (promptedAt, a worker choice) is not overwritten.
-      return this.ctx.storage.transaction(async (tx) => {
-        const current = await tx.get<LegacyFallbackSession>(key);
-
-        if (!current || current.fellBackTo === undefined) return current ?? stored;
-
-        const { fellBackTo: _legacy, ...metadata } = current;
-
-        const migrated: SessionMetadata = {
-          ...metadata,
-          ...(metadata.fallback === undefined && fallback && { fallback }),
-        };
-
-        await tx.put(key, migrated);
-
-        return migrated;
-      });
+          return stored;
+        },
+      );
     });
+
+  /**
+   * Turns a session stored with `fellBackTo` into one carrying an ordinary `fallback` record: the
+   * model the switch in its transcript names, due now, so the next message returns it.
+   */
+  private async migrateLegacyFallback(
+    conversationId: ConversationId,
+    stored: LegacyFallbackSession,
+    to: string,
+  ): Promise<LegacyFallbackSession> {
+    const key = sessionMetadataKey(conversationId);
+    const fallback =
+      stored.fallback === undefined
+        ? await this.legacyFallback(conversationId, to, stored.speed)
+        : undefined;
+
+    // One transaction for the drop and the record, and only over what is still there: a setting
+    // written while the transcript was read (promptedAt, a worker choice) is not overwritten.
+    return this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<LegacyFallbackSession>(key);
+
+      if (!current || current.fellBackTo === undefined) return current ?? stored;
+
+      const { fellBackTo: _legacy, ...metadata } = current;
+
+      const migrated: SessionMetadata = {
+        ...metadata,
+        ...(metadata.fallback === undefined && fallback && { fallback }),
+      };
+
+      await tx.put(key, migrated);
+
+      return migrated;
+    });
+  }
 
   /**
    * The `fallback` record a session stored with `fellBackTo` deserves: the model the switch in its
@@ -5172,34 +5195,42 @@ export class Agent extends DurableObject<Env> {
 
     const agent = await conversation.agent(BACKGROUND_CONTEXT);
 
-    const page = await conversation.entries(
-      { order: "descending" },
-      50,
-      undefined,
-      BACKGROUND_CONTEXT,
-    );
+    // Backwards through the whole transcript: the switch may be older than the newest page, and
+    // the newest one naming this model is the one that moved the session onto it.
+    let cursor: Cursor | undefined;
 
-    for (const entry of page.items) {
-      if (entry.kind !== FALLBACK_ENTRY) continue;
-
-      const switched = Option.getOrUndefined(
-        Schema.decodeUnknownOption(FallbackSwitch)(entry.data),
+    do {
+      const page = await conversation.entries(
+        { order: "descending" },
+        50,
+        cursor,
+        BACKGROUND_CONTEXT,
       );
 
-      if (switched?.to !== to) continue;
+      for (const entry of page.items) {
+        if (entry.kind !== FALLBACK_ENTRY) continue;
 
-      const now = Date.now();
+        const switched = Option.getOrUndefined(
+          Schema.decodeUnknownOption(FallbackSwitch)(entry.data),
+        );
 
-      return {
-        from: switched.from,
-        to,
-        reason: "usage",
-        at: now,
-        returnAt: now,
-        returnThinkingLevel: normalizeEffort(switched.from, agent.thinkingLevel),
-        speed: speed ?? DEFAULT_SPEED,
-      } satisfies FallbackState;
-    }
+        if (switched?.to !== to) continue;
+
+        const now = Date.now();
+
+        return {
+          from: switched.from,
+          to,
+          reason: "usage",
+          at: now,
+          returnAt: now,
+          returnThinkingLevel: normalizeEffort(switched.from, agent.thinkingLevel),
+          speed: speed ?? DEFAULT_SPEED,
+        } satisfies FallbackState;
+      }
+
+      cursor = page.next;
+    } while (cursor);
 
     return undefined;
   }
@@ -5323,9 +5354,13 @@ export class Agent extends DurableObject<Env> {
 
         await this.rowsChanged("writer:child", [String(id)]);
 
-        // A worker that starts on its fallback says so in its transcript, as a session that does.
-        if (startedOn)
+        // A worker that starts on its fallback says so in its transcript, as a session that does,
+        // and its return is scheduled, so an idle worker goes back to the model it is configured
+        // on at the return time without waiting for the owner's next message.
+        if (startedOn) {
           await Effect.runPromise(this.fallbackNote(id, startedOn.state, startedOn.effort));
+          await Effect.runPromise(this.arm({ active: true }));
+        }
       });
   }
 
@@ -5696,8 +5731,16 @@ export class Agent extends DurableObject<Env> {
         );
 
         // A session that starts on its fallback says so in its transcript, as one that moves onto
-        // it mid-run does, so the owner sees why its model isn't the one they configured.
-        if (startedOn) yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
+        // it mid-run does, so the owner sees why its model isn't the one they configured. Its
+        // return is scheduled like a switch's, so an idle session goes back on time.
+        if (startedOn) {
+          this.fallbackReturns.set(String(conversation.id), {
+            id: conversation.id,
+            at: startedOn.returnAt,
+          });
+          yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
+          yield* this.arm({ active: true });
+        }
 
         if (workspace)
           this.ctx.waitUntil(
@@ -8019,13 +8062,16 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (!returned.returned) {
-          const stillUnavailable =
-            modelUnavailable(state.from, connected, goModels) ?? "it can't run right now";
-
+          const stillUnavailable = modelUnavailable(state.from, connected, goModels);
           const returnAt = returned.state?.returnAt ?? state.returnAt;
+          const tried = `${state.from} is tried again at the first run after ${new Date(returnAt).toISOString()}.`;
 
+          // Only claim the configured model can't run when it really can't: the return can also
+          // fail for a reason that isn't the model, and the refusal must not invent one.
           return {
-            error: `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: ${state.from} can't run either: ${stillUnavailable}. ${state.from} is tried again at the first run after ${new Date(returnAt).toISOString()}. Connect one of them, or choose another fallback in ${where}.`,
+            error: stillUnavailable
+              ? `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: ${state.from} can't run either: ${stillUnavailable}. ${tried} Connect one of them, or choose another fallback in ${where}.`
+              : `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: the session could not be moved back to ${state.from} just now. ${tried}`,
           };
         }
 

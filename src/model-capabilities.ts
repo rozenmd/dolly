@@ -199,18 +199,29 @@ const TRANSIENT =
 const RATE_LIMIT = /rate[ _-]?limit|too many requests|\b429\b/;
 
 /**
+ * A short-window quota: Google-shaped bodies say "Quota exceeded for quota metric 'Generate
+ * requests per minute'", which the usage-limit wordings below would otherwise read as an
+ * exhausted quota. It is a throttle, retried like any rate limit. Checked before those wordings
+ * rather than inside them, so `quota exceeded` can't win.
+ */
+const THROTTLE = /quota metric|per[ _-]minute|per[ _-]second/;
+
+/**
  * Classify a failed response's error text. Pure, so the classifier is tested on the payloads each
  * provider sends; `now` is for a reset time that is relative to it.
  *
- * Order matters. An overloaded service is transient whatever else the body says; an explicit
- * usage-limit wording then beats the generic transient wording, because a limit message often
- * ends in "please try again later"; only after that does a transient reading apply, and anything
- * left (credentials, permission, a bad request, a refusal) fails the run.
+ * Order matters. An overloaded service is transient whatever else the body says; a short-window
+ * quota is a throttle, not the subscription's usage; an explicit usage-limit wording then beats
+ * the generic transient wording, because a limit message often ends in "please try again later";
+ * only after that does a transient reading apply, and anything left (credentials, permission, a
+ * bad request, a refusal) fails the run.
  */
 export function modelError(provider: Provider, errorMessage: string, now = Date.now()): ModelError {
   const s = errorMessage.toLowerCase();
 
   if (SERVER_FAILURE.test(s) || SERVER_STATUS.test(s)) return { kind: "transient" };
+
+  if (THROTTLE.test(s)) return { kind: "transient" };
 
   if (usageLimitWording(provider, s))
     return { kind: "usage", resetsAt: resetAt(errorMessage, now) };
