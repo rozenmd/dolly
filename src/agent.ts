@@ -3837,13 +3837,21 @@ export class Agent extends DurableObject<Env> {
           ],
     );
 
-    // Threads an earlier run carried (it ended without text) wait for this run's answer.
-    const carried = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+    // A thread an earlier run carried (it ended without text) is owed to the Slack message that
+    // run was answering: only a run answering a message in that thread may claim it. An expired
+    // one still asks for a task, which clears it without posting.
+    const carried = Object.values(
+      (await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT))?.carried ?? {},
+    ).some(
+      (thread) =>
+        direct.has(slackThreadKey(thread.channel, thread.threadTs)) ||
+        Date.now() - thread.at >= SLACK_THREAD_QUIET_MS,
+    );
 
     // Used before the relay runs, so nothing the next run answers can reuse them.
     await this.consumeSlackOrigins(origins);
 
-    return threads.length || messages.length || Object.keys(carried?.carried ?? {}).length
+    return threads.length || messages.length || carried
       ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
       : undefined;
   }
