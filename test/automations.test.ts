@@ -591,6 +591,43 @@ it("refuses an automation's fallback at the start when auto-fallback is off", as
     .toContain("Auto-fallback is off");
 }, 60_000);
 
+it("refuses an automation whose model can't run at the start, instead of using its fallback while auto-fallback is off", async () => {
+  // Claude is not connected, so the automation's own model can't run. The owner's fallback is on
+  // the connected provider, and auto-fallback is off: the run is refused at the start, naming the
+  // model and the switch, and nothing runs.
+  const hosts: string[] = [];
+
+  mockFetch(async (input) => {
+    hosts.push(new URL(input instanceof Request ? input.url : String(input)).hostname);
+
+    return answer("Should not run");
+  });
+
+  expect(
+    (await api("/settings/model", "PUT", { fallbackModel: "gpt-6-sol", autoFallback: false }))
+      .status,
+  ).toBe(200);
+
+  const { id } = await create({
+    name: "Start off",
+    prompt: "Do the thing",
+    model: "claude-opus-5-5",
+  });
+
+  const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+  expect(run.status).toBe(409);
+
+  const error = await run.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Auto-fallback is off");
+
+  // No run, no session and no provider: the refusal is at the start.
+  expect((await read(id)).runs).toEqual([]);
+  expect(hosts).toEqual([]);
+});
+
 it("starts read-only runs on the read-only tool allowlist in a read-only checkout", async () => {
   model(() => answer("Read it"));
 
