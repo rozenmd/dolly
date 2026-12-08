@@ -136,7 +136,10 @@ export function slackOriginOf(
   return messages.reduce((newest, one) => (Number(one.ts) > Number(newest.ts) ? one : newest));
 }
 
-/** Drop quiet threads, stale origins and carries, and old receipts and claims. */
+/**
+ * Drop quiet threads, stale origins and carries, and old receipts and claims. Returns the carries
+ * it dropped: a thread that went quiet is never answered, so its messages lose their :eyes:.
+ */
 export function pruneSlackChief(state: SlackChiefState, now: number) {
   for (const [key, thread] of Object.entries(state.threads))
     if (now - thread.at >= SLACK_THREAD_QUIET_MS) delete state.threads[key];
@@ -150,12 +153,40 @@ export function pruneSlackChief(state: SlackChiefState, now: number) {
     else delete state.origins[key];
   }
 
+  const expired: CarriedThread[] = [];
+
   for (const [key, carried] of Object.entries(state.carried))
-    if (now - carried.at >= SLACK_THREAD_QUIET_MS) delete state.carried[key];
+    if (now - carried.at >= SLACK_THREAD_QUIET_MS) {
+      expired.push(carried);
+      delete state.carried[key];
+    }
 
   for (const map of [state.events, state.replied])
     for (const [key, at] of Object.entries(map))
       if (now - at >= SLACK_THREAD_QUIET_MS) delete map[key];
+
+  return expired;
+}
+
+/**
+ * Whether the work a Slack message routed is still to come: the turn answering it recorded a live
+ * origin link naming it, and the report that starts answers the thread (agent.ts). A turn cut
+ * short before it answered has routed nothing, so no report will ever post there.
+ */
+export function slackMessageRouted(
+  state: SlackChiefState | undefined,
+  message: { channel: string; threadTs: string; ts: string },
+  now: number,
+) {
+  return Object.values(state?.origins ?? {}).some((waiting) =>
+    waiting.some(
+      (origin) =>
+        origin.channel === message.channel &&
+        origin.threadTs === message.threadTs &&
+        origin.message === message.ts &&
+        now - origin.at < SLACK_THREAD_QUIET_MS,
+    ),
+  );
 }
 
 /**

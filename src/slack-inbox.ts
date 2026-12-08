@@ -363,22 +363,37 @@ function fallbackPrepared(input: SlackDelivery): SlackPrepared {
 }
 
 /**
- * A later answer of the chief for one Slack thread: the run's answer entry, and the thread's
- * messages whose :eyes: come off with it (a carried thread's).
+ * The line a Slack thread gets when the turn answering its message ended before it could answer
+ * and no work was routed from it, so nothing else will ever be posted there. Dolly's own words:
+ * no model text reaches a thread this way.
  */
-export type SlackChiefReplyInput = SlackThread & { answer: EntryId; messages?: string[] };
+export const SLACK_INTERRUPTED_TEXT =
+  "I was interrupted before I could answer this. Send it again and I'll pick it up.";
+
+/**
+ * What one later post into a Slack thread carries: the run's answer (a routed result, or the
+ * reply a carried thread was owed), Dolly's own line for a message whose turn was cut short, or
+ * nothing at all (a thread gone quiet, whose messages only lose their :eyes:).
+ */
+export type SlackChiefReplyInput = SlackThread & {
+  /** The run's answer entry, the Slack message an interrupted turn was answering, or nothing. */
+  source: { answer: EntryId } | { interrupted: string } | "none";
+  /** The thread's messages whose :eyes: come off with this post. */
+  messages: string[];
+};
 
 /**
  * Posts the one later answer a Slack message is owed: the chief's reply to the report of work it
- * routed from that message. It is only ever given a thread whose recorded link the same relay run
- * deleted, so a thread gets this answer at most once. No reactions: there is no Slack message to
- * react to. Skipped when Slack has been turned off since.
+ * routed from that message, or the line saying its turn was cut short. It is only ever given a
+ * thread whose recorded link (or carry) the same relay run deleted, so a thread gets this answer
+ * at most once. No reactions on the thread: the messages it names are the ones that had :eyes:.
+ * Skipped when Slack has been turned off since.
  */
 export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "working">) {
   /** :eyes: off the carried messages this answer closes. */
   const unmark = (input: SlackChiefReplyInput) =>
     Effect.forEach(
-      input.messages ?? [],
+      input.messages,
       (ts) =>
         bestEffort("slack_working_failed", host.working({ channel: input.channel, ts }, false)),
       { discard: true },
@@ -411,14 +426,23 @@ export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "work
 
             yield* attempt("slack.chief.claim", () =>
               runtime.commit(async (tx) => {
-                const { answer, channel, threadTs } = task.input;
+                const { source, channel, threadTs } = task.input;
 
-                const text = await entryAnswer(tx, answer);
+                // Gone quiet before this answer arrived: nothing is posted, only :eyes: comes off.
+                if (source === "none")
+                  return { status: "running" as const, checkpoint: { phase: "unmark" as const } };
+
+                const text =
+                  "interrupted" in source
+                    ? SLACK_INTERRUPTED_TEXT
+                    : await entryAnswer(tx, source.answer);
 
                 const chunks = await claim(
                   tx,
                   { channel, threadTs },
-                  String(answer),
+                  "interrupted" in source
+                    ? `interrupted:${source.interrupted}`
+                    : String(source.answer),
                   text,
                   Date.now(),
                 );
@@ -477,8 +501,11 @@ export type SlackRelayInput = {
   answer: EntryId;
   /** Threads the answer reaches through a recorded origin, beyond the run's own Slack messages. */
   threads: SlackThread[];
-  /** The run's own Slack messages, which their delivery tasks answer when there is text. */
-  direct: (SlackThread & { ts: string })[];
+  /**
+   * The run's own Slack messages, which their delivery tasks answer when there is text. `routed`
+   * says the turn handed work on from the message, so its report is the thread's answer.
+   */
+  direct: (SlackThread & { ts: string; routed: boolean })[];
 };
 
 /**
@@ -487,12 +514,13 @@ export type SlackRelayInput = {
  * run starts. The links the run used are deleted before this task starts (agent.ts), so a Slack
  * message gets its own reply and at most one answer to the work it routed, never a second one.
  *
- * A run that ended without text (a steer cut it short before the model said anything) carries the
- * thread of a Slack message it was answering to the next answer instead, keeping its :eyes:; the
- * next run that answers a message in that thread posts one reply there (claim). A run answering no
- * message in the thread leaves the carry alone, so a private answer never reaches it. A routed
- * result is not carried: it is deleted with its link, because only the work's one report was ever
- * promised to the thread.
+ * Every Slack message gets a definite outcome. A run that ended with text leaves nothing to do: its
+ * delivery answers each of its messages. A run that ended without text (a steer cut it short before
+ * the model said anything) either routed work from the message, and then carries the thread to that
+ * work's report, keeping its :eyes: (claim), or routed nothing, and then says so in one line of
+ * Dolly's own: no model text is posted that way, and no carry is left to go quiet. The result of
+ * the work a message routed is the thread's answer, so posting it closes a carry too. A carry past
+ * the quiet window is never answered: its messages only lose their :eyes:.
  */
 export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
   return defineTask<SlackRelayInput, { phase: "relay" }, null>({
@@ -506,17 +534,53 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
           const state = await tx.doc(SlackChiefThreads);
           const now = Date.now();
 
+          const create = (input: SlackChiefReplyInput) =>
+            tx.createTask(reply, input, {
+              conversationId: task.conversationId,
+              ownership: { kind: "conversation" },
+              background: true,
+            });
+
+          // Past the quiet window a thread is not owed anything: nothing is posted there, and its
+          // messages stop showing :eyes: instead of keeping them forever.
+          for (const [key, carried] of Object.entries(state.carried)) {
+            if (now - carried.at < SLACK_THREAD_QUIET_MS) continue;
+
+            delete state.carried[key];
+            await create({
+              channel: carried.channel,
+              threadTs: carried.threadTs,
+              source: "none",
+              messages: carried.messages,
+            });
+          }
+
           if (!(await entryAnswer(tx, answer))) {
             for (const thread of direct) {
               const key = slackThreadKey(thread.channel, thread.threadTs);
-              const carried = state.carried[key];
 
-              state.carried[key] = {
+              // Work this message routed answers the thread: that report is still coming, so the
+              // thread is carried to it rather than answered by a line that would be wrong.
+              if (thread.routed) {
+                const carried = state.carried[key];
+
+                state.carried[key] = {
+                  channel: thread.channel,
+                  threadTs: thread.threadTs,
+                  messages: [...new Set([...(carried?.messages ?? []), String(thread.ts)])],
+                  at: now,
+                };
+
+                continue;
+              }
+
+              // Nothing is coming: say so once, and take the :eyes: off the message.
+              await create({
                 channel: thread.channel,
                 threadTs: thread.threadTs,
-                messages: [...new Set([...(carried?.messages ?? []), String(thread.ts)])],
-                at: now,
-              };
+                source: { interrupted: String(thread.ts) },
+                messages: [String(thread.ts)],
+              });
             }
 
             return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -525,42 +589,35 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
           const targets = new Map<string, SlackChiefReplyInput>();
 
           for (const thread of threads)
-            targets.set(slackThreadKey(thread.channel, thread.threadTs), { ...thread, answer });
+            targets.set(slackThreadKey(thread.channel, thread.threadTs), {
+              ...thread,
+              source: { answer },
+              messages: [],
+            });
 
           // A carried thread is owed to the Slack message its silent run answered, so only a run
-          // that answers a message in that same thread may claim it: it posts this answer there
-          // (unless the thread's own delivery does first) and takes its :eyes: off. Any other run
-          // leaves it for the run that does, however soon it answers: a web turn, a check-back or
-          // a report is not the reply that message is owed.
+          // that answers a message in that same thread, or the result of the work that message
+          // routed, may claim it: it posts this answer there and takes its :eyes: off. Any other
+          // run leaves it for the one that does, however soon it answers: a web turn, a check-back
+          // or an unrelated report is not the reply that message is owed.
           const answered = new Set(
             direct.map((thread) => slackThreadKey(thread.channel, thread.threadTs)),
           );
 
           for (const [key, carried] of Object.entries(state.carried)) {
-            // Past the quiet window the thread is not owed anything: nothing is posted there.
-            if (now - carried.at >= SLACK_THREAD_QUIET_MS) {
-              delete state.carried[key];
+            const target = targets.get(key);
 
-              continue;
-            }
-
-            if (!answered.has(key)) continue;
+            if (!target && !answered.has(key)) continue;
 
             targets.set(key, {
-              channel: carried.channel,
-              threadTs: carried.threadTs,
-              answer,
+              ...(target ?? { channel: carried.channel, threadTs: carried.threadTs }),
+              source: { answer },
               messages: carried.messages,
             });
             delete state.carried[key];
           }
 
-          for (const input of targets.values())
-            await tx.createTask(reply, input, {
-              conversationId: task.conversationId,
-              ownership: { kind: "conversation" },
-              background: true,
-            });
+          for (const input of targets.values()) await create(input);
 
           return { status: "terminal", outcome: { status: "completed", result: null } };
         }, context),
@@ -693,10 +750,12 @@ export const slackThreadKey = (channel: string, threadTs: string) => `${channel}
 /**
  * Durably admit one Slack message to the chief before acknowledging Slack: a delivery task in the
  * chief's conversation, recorded once per Slack message so Slack's retries are not admitted again.
+ * A carry that has gone quiet on the way is dropped here, and its messages lose their :eyes:.
  */
 export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
   harness: Harness,
   delivery: ReturnType<typeof slackDelivery>,
+  reply: ReturnType<typeof slackChiefReply>,
   chief: ConversationId,
   event: SlackDelivery,
 ) {
@@ -708,7 +767,19 @@ export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
 
       if (state.events[receipt] !== undefined) return { status: "duplicate" as const };
 
-      pruneSlackChief(state, now);
+      // A thread that went quiet is never answered: nothing is posted there, and the messages it
+      // was waiting for stop showing :eyes: rather than keeping them forever.
+      for (const carried of pruneSlackChief(state, now))
+        await tx.createTask(
+          reply,
+          {
+            channel: carried.channel,
+            threadTs: carried.threadTs,
+            source: "none",
+            messages: carried.messages,
+          },
+          { conversationId: chief, ownership: { kind: "conversation" }, background: true },
+        );
 
       const taskId = await tx.createTask(delivery, event, {
         conversationId: chief,
