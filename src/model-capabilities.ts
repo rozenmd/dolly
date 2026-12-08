@@ -1,7 +1,7 @@
 /**
- * What each catalog model accepts: its reasoning efforts, speeds and fallback tier. Ported
- * from opensession (`models.ts` `modelEfforts`/`FALLBACK_TIER`/`nextFallbackModel` and
- * `openai-service-tier.ts`) so Dolly offers and routes the same way. Dependency-free, so the
+ * What each catalog model accepts: its reasoning efforts and speeds, and how a failed model response
+ * is classified for fallback. Ported from opensession (`models.ts` `modelEfforts` and
+ * `openai-service-tier.ts`) so Dolly offers the same choices. Dependency-free, so the
  * web app shares it with the Worker.
  */
 
@@ -26,6 +26,7 @@ export type GoModelInfo = {
   id: string;
   name: string;
   efforts: readonly Effort[];
+  /** Dolly's strength ordering, which picks the default Go model (model-defaults.ts defaultGoModel). */
   tier: number;
   /** Pi's price in USD per million tokens, for picking the cheapest model and the strongest. */
   cost: { input: number; output: number };
@@ -130,142 +131,120 @@ export function serviceTier(speed: Speed | undefined, model: string, plan?: stri
 }
 
 /**
- * Fallback routing tiers (higher = smarter). A session moves on automatically only to an
- * equal-or-smarter model; opensession asks a human before a downgrade, so Dolly doesn't take one.
+ * Fallback is the owner's choice (model-defaults.ts): a model, and the effort and speed saved
+ * with it. A session or worker moves onto it only there; nothing in Dolly picks a target.
  */
-const FALLBACK_TIER = new Map<string, number>(
-  Object.entries({
-    "claude-fable-5-2": 3,
-    "gpt-6.2-astra": 3,
-    "gpt-6.2-sol": 3,
-    "gpt-6-astra": 3,
-    "gpt-6.1-sol": 3,
-    "gpt-6-sol": 3,
-    "claude-opus-5-5": 3,
-    "gpt-6.1-terra": 3,
-    "gpt-5.6-terra": 3,
-    "gpt-6-luna": 3,
-    "gpt-5.5": 2,
-    "claude-sonnet-5-5": 1,
-    "claude-haiku-5-5": 0,
-  }),
-);
 
-export const fallbackTier = (model: string) =>
-  FALLBACK_TIER.get(model) ?? GO_MODELS.get(model)?.tier ?? 1;
+/** The effort a fallback runs at when none is saved: Medium, or the nearest level below it. */
+const FALLBACK_DEFAULT_EFFORT: Effort = "medium";
 
 /**
- * Fallback destinations, most desirable first. Fable is never one: its weekly credit pool is
- * the scarce thing sessions usually fall off of.
+ * The effort a fallback runs at: the one saved with it where the model accepts it, otherwise the
+ * model's default, Medium or the nearest level below it. Never a higher level, and never the
+ * effort the session had before it fell back.
  */
-const FALLBACK_DESTINATIONS = [
-  "gpt-6.2-astra",
-  "gpt-6.2-sol",
-  "claude-opus-5-5",
-  "gpt-6.1-terra",
-  "gpt-6-luna",
-  "claude-sonnet-5-5",
-  "claude-haiku-5-5",
-];
+export function fallbackEffort(model: string, saved?: string | null): Effort {
+  const supported = modelEfforts(model);
 
-/**
- * Go models a session may fall onto, after every ChatGPT and Claude model, strongest and then
- * most expensive first. Only those that keep attached PDFs and images (Anthropic Messages or
- * Responses, with image input): Chat Completions models would get only a PDF's name. Which
- * of them an account may use is up to `usable`.
- */
-const goDestinations = () =>
-  [...GO_MODELS.values()]
-    .filter((model) => model.keepsFiles)
-    .sort((a, b) => b.tier - a.tier || b.cost.output - a.cost.output || a.id.localeCompare(b.id))
-    .map((model) => model.id);
+  if (saved && (supported as readonly string[]).includes(saved)) return saved as Effort;
 
-/**
- * The model to continue on after `current` ran out, or undefined. Candidates are the destination
- * list minus models `usable` rejects (an exhausted or unconnected subscription), ordered by tier
- * and then destination order, as opensession orders them. opensession's configured fallback
- * (Opus, or Luna from Haiku) is itself a destination, and its ordering already ranks it.
- * Opensession asks a person before a downgrade; Dolly never takes one automatically.
- */
-export function nextFallbackModel(current: string, usable: (model: string) => boolean) {
-  const tier = fallbackTier(current);
+  const rank = (level: Effort) => ALL_EFFORTS.indexOf(level);
+  const atOrBelow = supported.filter((level) => rank(level) <= rank(FALLBACK_DEFAULT_EFFORT));
 
-  const destinations = [...FALLBACK_DESTINATIONS, ...goDestinations()];
-  const candidates = destinations.filter((model) => model !== current && usable(model));
-  const rank = (model: string) => destinations.indexOf(model);
-
-  const [next] = candidates
-    .filter((model) => fallbackTier(model) >= tier)
-    .sort((a, b) => fallbackTier(b) - fallbackTier(a) || rank(a) - rank(b));
-
-  return next;
+  return atOrBelow.at(-1) ?? supported[0] ?? FALLBACK_DEFAULT_EFFORT;
 }
 
 /**
- * Whether a failed response means the subscription ran out, with opensession's classifiers
- * (`runner-shared.ts` `isClaudeUsageLimitError`, `isClaudeSubscriptionError`,
- * `isCodexUsageLimitError`). Claude also reports credit-metered models (Fable) running out of
- * usage credits, and a lapsed or disabled subscription, which no retry fixes.
+ * What a failed model response means for the session that sent it (Agent.afterResponse):
+ * - `usage`: the subscription's usage limit was reached. The owner's fallback takes over, and the
+ *   session returns once the provider's reset time has passed, if it gave one.
+ * - `transient`: overloaded, a server error, a bare rate limit or a network failure. Pi retries it;
+ *   once the retries are used up the model counts as unavailable.
+ * - `other`: credentials, a bad request, a refusal. No fallback fixes it, so the run fails.
  */
-export function usageExhausted(
-  provider: "openai" | "anthropic" | "opencode-go",
-  errorMessage: string,
-) {
+export type ModelError =
+  | { kind: "usage"; resetsAt?: number }
+  | { kind: "transient" }
+  | { kind: "other" };
+
+/** The providers Dolly calls, as `modelProvider` names them. */
+export type Provider = "openai" | "anthropic" | "opencode-go";
+
+/**
+ * Wording of an overloaded, failed or unreachable service. Checked first, so a 429 whose body
+ * says the service is overloaded (or carries a server_error type) is transient, not a limit.
+ */
+const TRANSIENT =
+  /overload|server[ _]error|internal server error|service[ _]unavailable|bad gateway|gateway time-?out|temporarily unavailable|try again later|fetch failed|econnreset|econnrefused|etimedout|eai_again|enotfound|socket hang up|network error|timed? ?out/;
+
+/** An HTTP 5xx status (500, 502, 503, 504, 529) written beside "status", "code", "http" or "error". */
+const SERVER_STATUS =
+  /\b(?:status|code|http|error)\b[^\n]{0,12}\b(?:500|502|503|504|529)\b|^\s*(?:500|502|503|504|529)\b/;
+
+/** A rate limit or a 429 with nothing about a subscription's usage in it. */
+const RATE_LIMIT = /rate[ _-]?limit|too many requests|\b429\b/;
+
+/**
+ * Classify a failed response's error text. Pure, so the classifier is tested on the payloads each
+ * provider sends; `now` is for a reset time that is relative to it.
+ */
+export function modelError(provider: Provider, errorMessage: string, now = Date.now()): ModelError {
   const s = errorMessage.toLowerCase();
 
-  // OpenCode Go answers 429 once its 5-hour, weekly or monthly limit is used up (the usage
-  // endpoint calls that "rate-limited"), and 403 EntitlementError without an active Go plan.
-  if (provider === "opencode-go")
-    return (
-      openaiUsageLimit(s) ||
-      s.includes("rate-limited") ||
-      s.includes("entitlementerror") ||
-      s.includes("subscription required")
-    );
+  if (TRANSIENT.test(s) || SERVER_STATUS.test(s)) return { kind: "transient" };
 
-  if (provider === "openai") return openaiUsageLimit(s);
+  if (usageLimitWording(provider, s))
+    return { kind: "usage", resetsAt: resetAt(errorMessage, now) };
 
-  return claudeUsageLimit(s) || claudeSubscriptionError(s);
+  return RATE_LIMIT.test(s) ? { kind: "transient" } : { kind: "other" };
 }
 
-function openaiUsageLimit(s: string) {
-  return (
-    s.includes("rate limit") ||
-    s.includes("rate_limit") ||
-    s.includes("429") ||
-    s.includes("usage limit") ||
-    (s.includes("limit") && s.includes("reached")) ||
-    s.includes("too many requests")
-  );
-}
-
-function claudeUsageLimit(s: string) {
-  // "You've hit your session limit · resets 12:50pm (UTC)"
-  if (/you've (?:hit|reached) your .{0,30}limit/.test(s)) return true;
-
-  // "You're out of usage credits. Run /usage-credits to keep using Fable 5.1 …"
-  if (/out of (usage )?credits/.test(s) || s.includes("/usage-credits")) return true;
-
-  if (/claude (ai )?usage limit reached/.test(s)) return true;
-
-  if (/limit (reached|hit).{0,60}resets/.test(s)) return true;
-
-  if (s.length < 200 && /\blimit\b/.test(s) && /\bresets\b/.test(s)) return true;
-
-  if (s.includes("rate_limit_error") || s.includes("429") || s.includes("too many requests"))
+/**
+ * Explicit usage-limit wording: ChatGPT's `usage_limit_reached` (and its subscription-sharing
+ * form), Claude's "You've hit your session limit" and out-of-credits messages, and, on OpenCode
+ * Go, "rate-limited", which its usage endpoint answers once the 5-hour, weekly or monthly limit is
+ * used up.
+ */
+function usageLimitWording(provider: Provider, s: string) {
+  if (
+    /usage[_ ]limit|you(?:'|’)ve (?:hit|reached) your|you have reached your|out of (?:usage )?credits|\/usage-credits|claude (?:ai )?usage limit reached|limit (?:has been )?(?:reached|hit)[^\n]{0,80}resets?/.test(
+      s,
+    )
+  )
     return true;
 
-  return (
-    (s.includes("usage") || s.includes("rate") || s.includes("limit")) &&
-    (s.includes("exceeded") || s.includes("reached"))
-  );
+  return provider === "opencode-go" && s.includes("rate-limited");
 }
 
-function claudeSubscriptionError(s: string) {
-  return (
-    s.includes("subscription issue") ||
-    s.includes("check your subscription") ||
-    (s.includes("claude max") && s.includes("subscription")) ||
-    (s.includes("organization has disabled") && s.includes("subscription access"))
-  );
+/**
+ * When the provider's limit resets, from the payloads it sends: `resets_in_seconds` or
+ * `resets_at` (epoch seconds) in a ChatGPT error, or Claude's "resets 12:50pm (UTC)". Undefined
+ * when it gives none, so the caller uses its own wait.
+ */
+export function resetAt(errorMessage: string, now: number): number | undefined {
+  const inSeconds = /"resets_in_seconds"\s*:\s*(\d+)/.exec(errorMessage);
+
+  if (inSeconds) return now + Number(inSeconds[1]) * 1000;
+
+  const epoch = /"resets_at"\s*:\s*(\d{10,13})/.exec(errorMessage);
+
+  if (epoch) return Number(epoch[1]) < 1e12 ? Number(epoch[1]) * 1000 : Number(epoch[1]);
+
+  const claude = /resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(utc\)/i.exec(errorMessage);
+
+  if (claude) {
+    const hour = (Number(claude[1]) % 12) + (claude[3]?.toLowerCase() === "pm" ? 12 : 0);
+    const day = new Date(now);
+    const at = Date.UTC(
+      day.getUTCFullYear(),
+      day.getUTCMonth(),
+      day.getUTCDate(),
+      hour,
+      Number(claude[2] ?? 0),
+    );
+
+    return at > now ? at : at + 24 * 60 * 60 * 1000;
+  }
+
+  return undefined;
 }
