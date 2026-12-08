@@ -5,6 +5,7 @@ import {
   SELF,
   createExecutionContext,
   runInDurableObject,
+  runDurableObjectAlarm,
   abortAllDurableObjects,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -591,6 +592,277 @@ it("refuses a /dolly command at intake when its model can't run and auto-fallbac
   ).toEqual([]);
   expect(hosts.filter((host) => host !== "api.github.com")).toEqual([]);
 });
+
+it("records a command's session starting on the owner's fallback, and returns it to the saved default", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+  });
+
+  const hosts: string[] = [];
+  const github = vi.mocked(globalThis.fetch).getMockImplementation();
+
+  if (!github) throw new Error("The fetch fake is not installed");
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    // GitHub's own lookups keep the fake the rest of this file uses.
+    if (parsed.hostname === "api.github.com") return github(url, init);
+
+    hosts.push(parsed.hostname);
+
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Answered by Opus" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+
+  // The saved default is ChatGPT's and ChatGPT is disconnected; Claude is connected and is the
+  // owner's fallback, saved at Low effort.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          model: "gpt-6-sol",
+          fallbackModel: "claude-opus-5-5",
+          fallbackThinkingLevel: "low",
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 9 },
+        comment: { ...payload.comment, id: 900 },
+      })
+    ).status,
+  ).toBe(202);
+
+  // The delivery's run is queued behind the webhook: the alarm is what starts it in production.
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+
+  const row = async () =>
+    (
+      await (
+        await SELF.fetch("https://worker/api/sessions", { headers })
+      ).json<{ id: string; model: string; thinkingLevel?: string; chief?: boolean }[]>()
+    ).find((session) => !session.chief);
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-5");
+
+  const session = (await row())!;
+
+  expect(session).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(hosts.every((host) => host === "api.anthropic.com")).toBe(true);
+
+  const text = async () =>
+    (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
+
+  // A start on the fallback is recorded like a switch: the state it returns from, and the entry.
+  await expect
+    .poll(text, { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await text()).toContain("at low effort");
+
+  // ChatGPT comes back: after the wait, the command's session returns to the saved default.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+  expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+}, 25_000);
+
+it("writes no fallback record when a later command reaches a pull request that already has a session", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const github = vi.mocked(globalThis.fetch).getMockImplementation();
+
+  if (!github) throw new Error("The fetch fake is not installed");
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.github.com") return github(url, init);
+
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Answered by Opus" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+
+  // ChatGPT is connected and is the saved default when the pull request's session is created.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ model: "gpt-6-sol", fallbackModel: "claude-opus-5-5" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 11 },
+        comment: { ...payload.comment, id: 1100 },
+      })
+    ).status,
+  ).toBe(202);
+
+  const row = async () =>
+    (
+      await (
+        await SELF.fetch("https://worker/api/sessions", { headers })
+      ).json<{ id: string; model: string; chief?: boolean }[]>()
+    ).find((session) => !session.chief);
+
+  const session = (await row())!;
+
+  expect(session.model).toBe("gpt-6-sol");
+
+  // The session is given its own model, Claude, and ChatGPT goes away: the owner's default can no
+  // longer run, but this session can, so nothing about it has to switch.
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${session.id}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-5-5" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  // A second command on the same pull request: its delivery joins the session that is already
+  // there, which never started on the fallback, so it records no switch and no return.
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 11 },
+        comment: { ...payload.comment, id: 1101 },
+      })
+    ).status,
+  ).toBe(202);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+
+  const text = async () =>
+    (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
+
+  await expect.poll(text, { timeout: 15_000 }).toContain("Answered by Opus");
+
+  expect(await text()).not.toContain("Switched from");
+
+  const metadata = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const conversation = (await state.storage.get<string>(`session:${session.id}`)) ?? session.id;
+
+    return state.storage.get<{ fallback?: { from: string; to: string } }>(
+      `session-meta:${conversation}`,
+    );
+  });
+
+  expect(metadata?.fallback).toBeUndefined();
+  expect((await row())?.model).toBe("claude-opus-5-5");
+}, 30_000);
 
 const sha = "a".repeat(40);
 

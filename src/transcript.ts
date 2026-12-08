@@ -88,7 +88,6 @@ export const PromptIndex = Schema.Struct({
   ),
 });
 
-/** `dolly.fallback` entry data: the session ran out of usage on `from` and moved to `to`. */
 /** A model switch Dolly made, or the return to the configured model: `text` says it in plain words. */
 export const FallbackNote = Schema.Struct({
   from: Schema.String,
