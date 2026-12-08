@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type * as Schema from "effect/Schema";
-import type { Credential } from "@earendil-works/pi-ai";
+import type { Credential, Message } from "@earendil-works/pi-ai";
 import type { Env as WorkerEnv } from "../src/env";
 import { headers, signIn } from "./session";
 
@@ -183,7 +183,15 @@ describe("Codex sign-in", () => {
 const ask = (
   signIn: "connected-app" | "codex",
   credential: Credential,
-  key = signIn === "codex" ? "openai-codex" : "openai",
+  {
+    key = signIn === "codex" ? "openai-codex" : "openai",
+    messages = [{ role: "user", content: "hi", timestamp: Date.now() }],
+    onPayload,
+  }: {
+    key?: string;
+    messages?: Message[];
+    onPayload?: (payload: string) => void;
+  } = {},
 ) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const { createModels } = await import("@earendil-works/pi-ai/models");
@@ -204,8 +212,13 @@ const ask = (
 
     return models.completeSimple(
       model,
-      { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
-      { sessionId: "conv-1" },
+      { messages },
+      {
+        sessionId: "conv-1",
+        onPayload: (payload) => {
+          onPayload?.(JSON.stringify(payload));
+        },
+      },
     );
   });
 
@@ -342,6 +355,28 @@ describe("Codex requests", () => {
     expect(message.errorMessage).not.toContain("DOCTYPE");
   });
 
+  it("names a plain-text edge refusal too, not only an HTML page", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response("error code: 1020", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+    );
+
+    const message = await ask("codex", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+      signIn: "codex",
+    });
+
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toContain("HTTP 403 text instead of a model response");
+    expect(message.errorMessage).not.toContain("1020");
+  });
+
   it("keeps a Codex usage limit and its reset time classifiable", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       json(
@@ -443,17 +478,39 @@ describe("both sign-ins connected", () => {
     expect(await status()).toMatchObject({ state: "connected" });
   };
 
-  const connectApp = () =>
-    runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put("credential:openai", {
-        type: "oauth",
-        access: appAccess,
-        refresh: "app-refresh",
-        expires: Date.now() + 3_600_000,
-        clientId: "app_dolly_registered",
-        scopes: ["chatgpt.tokens.use.direct"],
-      });
-    });
+  /** Sign in the connected app the way its own flow does, pasting the redirected address back. */
+  const connectApp = async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      json({
+        access_token: appAccess,
+        refresh_token: "app-refresh",
+        expires_in: 3600,
+        scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+      }),
+    );
+
+    const awaiting = await (
+      await SELF.fetch("https://worker/api/auth/chatgpt", { method: "POST", headers })
+    ).json<{ authorizeUrl: string }>();
+
+    const redirected = new URL("http://127.0.0.1:1455/auth/callback");
+
+    redirected.search = new URLSearchParams({
+      code: "private-code",
+      state: new URL(awaiting.authorizeUrl).searchParams.get("state") ?? "",
+      client_id: "app_dolly_registered",
+    }).toString();
+
+    expect(
+      (
+        await SELF.fetch("https://worker/api/auth/chatgpt", {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ callbackUrl: redirected.toString() }),
+        })
+      ).status,
+    ).toBe(200);
+  };
 
   it("uses the connected app until the owner chooses Codex, and falls back when it signs out", async () => {
     await connectApp();
@@ -503,17 +560,258 @@ describe("both sign-ins connected", () => {
       const choice = storedSignIn(await state.storage.get(CHATGPT_SIGNIN_KEY));
 
       const codex = await chatgptCredentials(new Credentials(state.storage), () =>
-        activeSignIn(choice, { codex: true }),
+        activeSignIn(choice, { app: true, codex: true }),
       ).read("openai");
 
       expect(codex).toMatchObject({ access, signIn: "codex" });
 
       // The same choice for the connected app hands Pi its own credential.
       const app = await chatgptCredentials(new Credentials(state.storage), () =>
-        activeSignIn("connected-app", { codex: true }),
+        activeSignIn("connected-app", { app: true, codex: true }),
       ).read("openai");
 
       expect(app).toMatchObject({ access: appAccess, clientId: "app_dolly_registered" });
+    });
+  });
+});
+
+describe("only a Codex sign-in", () => {
+  it("runs ChatGPT models on the Codex route without any connected-app credential", async () => {
+    deviceSignIn();
+    await start();
+    await dueDevice();
+    expect(await status()).toMatchObject({ state: "connected" });
+
+    // The saved choice is still the connected app; there is nothing to choose because the
+    // connected app's credential does not exist.
+    expect(
+      await (await SELF.fetch("https://worker/api/auth/chatgpt/sign-in", { headers })).json(),
+    ).toEqual({ signIn: "connected-app", active: "codex" });
+
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      expect(String(url)).toBe("https://chatgpt.com/backend-api/codex/responses");
+
+      return reply("Hello from Codex");
+    });
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+    const { id } = await created.json<{ id: string }>();
+
+    expect(
+      (
+        await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ content: "hi", requestId: crypto.randomUUID() }),
+        })
+      ).status,
+    ).toBe(202);
+
+    await expect
+      .poll(
+        async () =>
+          await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text(),
+        { timeout: 4000 },
+      )
+      .toContain("Hello from Codex");
+    expect(fetch).toHaveBeenCalled();
+  });
+});
+
+// Pi drops thinking a model did not produce (transform-messages.js), which keeps one endpoint's
+// encrypted reasoning out of the other's requests: the route is account-wide, so a session can move
+// between them. These tests hold that guarantee in place.
+describe("moving between the two routes", () => {
+  // SAFETY: Pi types `api` as the union of its adapters' ids; these are the two this route uses.
+  const signed = (api: "openai-responses" | "openai-codex-responses", signature: string) => ({
+    role: "assistant" as const,
+    api,
+    provider: "openai",
+    model: "gpt-6-luna",
+    content: [
+      { type: "thinking" as const, thinking: "keep it short", thinkingSignature: signature },
+      { type: "text" as const, text: "Earlier answer" },
+      {
+        type: "toolCall" as const,
+        id: "call_1|item_1",
+        name: "shell",
+        arguments: { command: "ls" },
+      },
+    ],
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "toolUse" as const,
+    timestamp: Date.now(),
+  });
+
+  const user = { role: "user" as const, content: "hi", timestamp: Date.now() };
+
+  it("does not replay a connected-app turn's encrypted reasoning to the Codex backend", async () => {
+    const payloads: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply("Done"));
+
+    await ask(
+      "codex",
+      {
+        type: "oauth",
+        access,
+        refresh: "test-refresh",
+        expires: Date.now() + 3_600_000,
+        signIn: "codex",
+      },
+      {
+        messages: [user, signed("openai-responses", '{"encrypted_content":"app-only"}')],
+        onPayload: (payload) => payloads.push(payload),
+      },
+    );
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]).not.toContain("app-only");
+    // The answer and the tool call of that turn still replay.
+    expect(payloads[0]).toContain("Earlier answer");
+    expect(payloads[0]).toContain("shell");
+  });
+
+  it("does not replay a Codex turn's encrypted reasoning to the connected app", async () => {
+    const payloads: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply("Done"));
+
+    await ask(
+      "connected-app",
+      {
+        type: "oauth",
+        access: appAccess,
+        refresh: "app-refresh",
+        expires: Date.now() + 3_600_000,
+        clientId: "app_dolly_registered",
+        scopes: ["chatgpt.tokens.use.direct"],
+      },
+      {
+        messages: [user, signed("openai-codex-responses", '{"encrypted_content":"codex-only"}')],
+        onPayload: (payload) => payloads.push(payload),
+      },
+    );
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]).not.toContain("codex-only");
+    expect(payloads[0]).toContain("Earlier answer");
+    expect(payloads[0]).toContain("shell");
+  });
+});
+
+describe("credential handling", () => {
+  it("lists the Codex credential beside Pi's own providers", async () => {
+    deviceSignIn();
+    await start();
+    await dueDevice();
+    expect(await status()).toMatchObject({ state: "connected" });
+
+    const entries = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const { Credentials } = await import("../src/credentials");
+
+      return new Credentials(state.storage).list();
+    });
+
+    expect(entries).toContainEqual({ providerId: "openai-codex", type: "oauth" });
+  });
+
+  it("refreshes a credential with the sign-in that issued it, and keeps its account", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("https://auth.openai.com/oauth/token");
+      expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toMatchObject({
+        grant_type: "refresh_token",
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        refresh_token: "test-refresh",
+      });
+
+      // A refresh response rarely repeats the id_token the account id came from.
+      return json({ access_token: "next-access", refresh_token: "next-refresh", expires_in: 3600 });
+    });
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async () => {
+      const { chatgptProvider } = await import("../src/chatgpt-login");
+      const { CodexProtocol } = await import("../src/codex-login");
+      const { Effect } = await import("effect");
+
+      // The saved choice points the other way: the credential decides its own protocol.
+      const provider = chatgptProvider(undefined, undefined, () => "connected-app");
+      const oauth = provider.auth?.oauth ?? undefined;
+
+      if (!oauth) throw new Error("expected the provider to offer an OAuth refresh");
+
+      const next = await Effect.runPromise(
+        Effect.promise(() =>
+          oauth.refresh(
+            {
+              type: "oauth",
+              access,
+              refresh: "test-refresh",
+              expires: 0,
+              signIn: "codex",
+              accountId: "acct-1",
+            },
+            new AbortController().signal,
+          ),
+        ).pipe(Effect.provide(CodexProtocol.layer)),
+      );
+
+      expect(next).toMatchObject({
+        access: "next-access",
+        refresh: "next-refresh",
+        signIn: "codex",
+        accountId: "acct-1",
+      });
+    });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("slows down when asked and names the OAuth code a device grant fails with", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async () => {
+      const { CodexProtocol } = await import("../src/codex-login");
+      const { Effect } = await import("effect");
+
+      const device = {
+        device_auth_id: "dev-1",
+        user_code: "CODE-1",
+        interval: 5,
+        expiresAt: Date.now() + 600_000,
+        nextPollAt: Date.now(),
+      };
+
+      const poll = (body: { error: string }, status: number) => {
+        vi.spyOn(globalThis, "fetch").mockImplementation(async () => json(body, status));
+
+        return Effect.runPromise(
+          Effect.provide(
+            Effect.gen(function* () {
+              const protocol = yield* CodexProtocol;
+
+              return yield* protocol.poll(device);
+            }),
+            CodexProtocol.layer,
+          ).pipe(
+            Effect.map((state) => ({ state })),
+            Effect.catch((error) => Effect.succeed({ error })),
+          ),
+        );
+      };
+
+      expect(await poll({ error: "slow_down" }, 400)).toEqual({ state: { kind: "slow_down" } });
+
+      const failed = await poll({ error: "access_denied" }, 400);
+      expect(failed).toMatchObject({
+        error: { message: expect.stringContaining("access_denied") },
+      });
     });
   });
 });

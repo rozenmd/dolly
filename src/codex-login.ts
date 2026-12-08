@@ -230,7 +230,7 @@ export class CodexProtocol extends Context.Service<
 
           return yield* new OperationError({
             operation: "device.poll",
-            message: `Codex returned HTTP ${response.status}`,
+            message: `Codex returned HTTP ${response.status}${Option.match(code, { onNone: () => "", onSome: (reason) => ` (${reason})` })}`,
             details: { status: response.status },
           });
         }, bounded),
@@ -441,13 +441,26 @@ export const logout = Effect.gen(function* () {
   );
 });
 
+/** The account a stored credential was signed in with; a refresh response may omit it. */
+const SavedAccount = Schema.Struct({ accountId: Schema.optional(Schema.String) });
+
 /** Pi's refresh hook for the Codex credential. Pi already holds the credential lock here. */
 export const refreshCredential = (credential: OAuthCredential) =>
   Effect.gen(function* () {
     const protocol = yield* CodexProtocol;
     const tokens = yield* protocol.refresh(credential.refresh);
+    const next = toCredential(tokens, yield* Clock.currentTimeMillis);
 
-    return toCredential(tokens, yield* Clock.currentTimeMillis);
+    if (next.accountId !== undefined) return next;
+
+    const saved = Option.flatMap(Schema.decodeUnknownOption(SavedAccount)(credential), (previous) =>
+      Option.fromUndefinedOr(previous.accountId),
+    );
+
+    return Option.match(saved, {
+      onNone: () => next,
+      onSome: (accountId) => ({ ...next, accountId }),
+    });
   });
 
 /** The Codex backend. Its adapter appends `/codex/responses`, the endpoint the CLI calls. */
@@ -462,17 +475,23 @@ export const ORIGINATOR = "dolly";
 export const USER_AGENT = "dolly/1.0 (+https://github.com/rozenmd/dolly)";
 
 /**
- * A refusal page instead of an API answer. OpenAI has answered Codex requests that come from a
- * Cloudflare Worker this way (README before commit ce6bec9: "OpenAI can reject Worker-originated
- * Codex requests with HTML edge-block responses"). Without this the adapter reports the whole page
- * as the error; name the likely cause instead.
+ * A refusal instead of an API answer. OpenAI has answered Codex requests that come from a
+ * Cloudflare Worker this way — an HTML page, or plain text such as "error code: 1020" (README
+ * before commit ce6bec9: "OpenAI can reject Worker-originated Codex requests with HTML edge-block
+ * responses"). Without this the adapter reports the whole page as the error; name the likely cause
+ * instead.
  */
-export const blockedMessage = (status: number) =>
-  `Codex returned HTTP ${status} HTML instead of a model response. This may be an upstream edge block: OpenAI has rejected Codex requests that come from a Cloudflare Worker. Use Sign in with ChatGPT (the connected-app sign-in) instead.`;
+export const blockedMessage = (status: number, kind: "HTML" | "text") =>
+  `Codex returned HTTP ${status} ${kind} instead of a model response. This may be an upstream edge block: OpenAI has rejected Codex requests that come from a Cloudflare Worker. Use Sign in with ChatGPT (the connected-app sign-in) instead.`;
 
 const htmlPage = (contentType: string | null, body: string) =>
   (contentType ?? "").toLowerCase().includes("text/html") ||
   /^\s*<(?:!doctype|html)/i.test(body.slice(0, 256));
+
+/** An API answer is JSON; anything else on a 403 is an edge refusing the request. */
+const apiAnswer = (contentType: string | null, body: string) =>
+  (contentType ?? "").toLowerCase().includes("application/json") ||
+  /^\s*[{[]/.test(body.slice(0, 256));
 
 /**
  * The adapter's `fetch`, with a refusal page turned into an error that says what happened. Other
@@ -486,10 +505,12 @@ export const codexFetch =
 
     if (response.ok) return response;
     const body = await response.clone().text();
+    const type = response.headers.get("content-type");
 
-    if (!htmlPage(response.headers.get("content-type"), body)) return response;
+    // A refusal page or an edge's plain-text error; a JSON body is the API answering with a limit.
+    if (response.status === 403 ? apiAnswer(type, body) : !htmlPage(type, body)) return response;
 
-    throw new Error(blockedMessage(response.status));
+    throw new Error(blockedMessage(response.status, htmlPage(type, body) ? "HTML" : "text"));
   };
 
 /** The same model, addressed to the Codex backend. Pi's adapters differ only in the API they tag. */

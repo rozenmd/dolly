@@ -343,7 +343,14 @@ export function ModelsSettings() {
         <span className={`status-dot ${codex ? "idle" : ""}`} />
         <span className="connection-label">
           Codex
-          <span className="muted">{codex ? "Signed in" : "Not signed in"}</span>
+          <span className="muted">
+            {/* Alone, this sign-in is what ChatGPT models run on; there is no choice to show. */}
+            {codex
+              ? chatgpt
+                ? "Signed in"
+                : "Signed in, and ChatGPT models use it"
+              : "Not signed in"}
+          </span>
         </span>
         {codex ? (
           <button

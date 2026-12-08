@@ -484,7 +484,7 @@ export function chatgptProvider(
   wrapStream: (fn: ResponsesStream) => ResponsesStream = (fn) => fn,
   signIn: () => ChatGPTSignIn = () => "connected-app",
 ) {
-  /** Refresh with the protocol of the sign-in that issued the credential. */
+  /** Refresh with the protocol of the sign-in that issued this credential, not the live choice. */
   const refresh = (credential: OAuthCredential): Promise<OAuthCredential> => {
     const failed = (operation: string) => (error: OperationError) =>
       new OperationError({
@@ -493,7 +493,7 @@ export function chatgptProvider(
         details: exceptionDetails(error, [credential.access, credential.refresh]),
       });
 
-    if (signIn() === "codex")
+    if (credential.signIn === "codex")
       return Effect.runPromise(
         refreshCodexCredential(credential).pipe(
           Effect.provide(CodexProtocol.layer),

@@ -315,5 +315,6 @@ it("reports the Codex sign-in's limits from its response headers, then live from
   expect(JSON.stringify(live)).not.toContain(codexAccess);
 
   await call("/auth/codex", "DELETE");
-  expect((await usage())["openai-codex"]).toMatchObject({ connected: false, usage: null });
+  // Signed out, the row is gone: an account that never connected it sees the report it saw before.
+  expect(await usage()).not.toHaveProperty("openai-codex");
 });

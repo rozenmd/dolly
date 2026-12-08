@@ -216,8 +216,6 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
         limits: [{ name: "5h", usedPercent: 30, remainingPercent: 70 }],
       },
       { provider: "opencode-go", connected: false, limits: [] },
-      // The Codex sign-in's row: not connected here, so no limits.
-      { provider: "openai-codex", connected: false, limits: [] },
     ],
   });
   expect(refreshed).toMatchObject({
@@ -226,7 +224,6 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
       { provider: "openai", connected: true, limits: [] },
       { provider: "anthropic", source: "live", limits: [{ name: "5h", usedPercent: 42 }] },
       { provider: "opencode-go", connected: false, limits: [] },
-      { provider: "openai-codex", connected: false, limits: [] },
     ],
   });
   expect(refreshed).not.toHaveProperty("refreshSkipped");

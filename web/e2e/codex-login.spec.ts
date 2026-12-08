@@ -189,3 +189,85 @@ test("connects Codex beside Sign in with ChatGPT, chooses between them and signs
   await expect(page.getByLabel("ChatGPT models use")).toHaveCount(0);
   expect(signedOut).toBe(1);
 });
+
+/**
+ * A Codex-only account: the saved choice still says connected app, but there is no connected-app
+ * credential, so ChatGPT models run on the Codex route and the page offers no choice to make.
+ */
+test("uses the Codex sign-in when it is the only one connected", async ({ page }) => {
+  const github = {
+    connected: true,
+    owner: "octocat",
+    appSlug: "dolly-test",
+    installUrl: "https://github.com/apps/dolly-test/installations/new",
+    settingsUrl: "https://github.com/settings/apps/dolly-test",
+    ingress: "https://dolly-ingress.example.workers.dev/hooks/github",
+    senders: ["octocat"],
+  };
+
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/auth")
+      return route.fulfill({ json: { github, ownerClaimed: true, user: { login: "octocat" } } });
+
+    if (path === "/api/auth/chatgpt") return route.fulfill({ json: { state: "not_connected" } });
+
+    if (path === "/api/auth/chatgpt/sign-in")
+      return route.fulfill({ json: { signIn: "connected-app", active: "codex" } });
+
+    if (path === "/api/auth/codex") return route.fulfill({ json: { state: "connected" } });
+
+    if (path === "/api/auth/anthropic")
+      return route.fulfill({ json: { connected: false, transport: "direct" } });
+
+    if (path === "/api/auth/opencode-go") return route.fulfill({ json: { connected: false } });
+
+    if (path === "/api/settings/model")
+      return route.fulfill({
+        json: {
+          model: null,
+          effective: "gpt-6-luna",
+          thinkingLevel: "medium",
+          speed: "standard",
+          autoFallback: true,
+          ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
+        },
+      });
+
+    if (path === "/api/usage")
+      return route.fulfill({
+        json: {
+          providers: [
+            { providerId: "openai", connected: true, usage: null },
+            { providerId: "anthropic", connected: false, usage: null },
+            {
+              providerId: "openai-codex",
+              connected: true,
+              usage: {
+                windows: [{ label: "5h", usedPercent: 40, resetsAt: Date.now() + 3_600_000 }],
+                observedAt: Date.now(),
+                source: "headers",
+              },
+            },
+          ],
+        },
+      });
+
+    if (path === "/api/sessions") return route.fulfill({ json: [] });
+
+    return route.fulfill({ status: 404, json: { error: "unexpected" } });
+  });
+
+  await page.goto("/settings/models", { waitUntil: "networkidle" });
+
+  await expect(page.getByLabel("Codex connection")).toContainText(
+    "Signed in, and ChatGPT models use it",
+  );
+  await expect(page.getByLabel("ChatGPT connection")).toContainText("Not signed in");
+  // One sign-in connected, so there is nothing to choose and no empty picker.
+  await expect(page.getByLabel("ChatGPT models use")).toHaveCount(0);
+  await expect(page.getByText("ChatGPT (Codex sign-in)")).toBeVisible();
+});

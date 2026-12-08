@@ -256,6 +256,7 @@ import {
   startLogin as startCodexLogin,
 } from "./codex-login";
 import {
+  CHATGPT_CREDENTIAL,
   CHATGPT_SIGNIN_KEY,
   type ChatGPTSignIn,
   type ChatGPTSignInChange,
@@ -671,10 +672,11 @@ export class Agent extends DurableObject<Env> {
   private claudeTransport: ClaudeTransport = DEFAULT_CLAUDE_TRANSPORT;
   /**
    * Which ChatGPT sign-in ChatGPT models use (chatgpt-signin.ts): the owner's choice, read once at
-   * start and kept in step with the setting, plus whether a Codex credential is stored, so a
-   * signed-out choice falls back to the connected app.
+   * start and kept in step with the setting, plus which credentials are stored. Only one connected
+   * means that one runs ChatGPT models, whatever is saved.
    */
   private chatgptSignInChoice: ChatGPTSignIn = DEFAULT_CHATGPT_SIGNIN;
+  private chatgptConnected = false;
   private codexConnected = false;
   private readonly claudeCode: ClaudeCodeRoute = {
     active: () => this.claudeTransport === "claude-code",
@@ -937,6 +939,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     this.chatgptSignInChoice = storedSignIn(signIn);
+    this.chatgptConnected = Option.isSome(yield* this.credentials.get(CHATGPT_CREDENTIAL));
     this.codexConnected = Option.isSome(yield* this.credentials.get(CODEX_CREDENTIAL));
 
     // Pi reads request auth by provider id: this store picks the sign-in the owner chose.
@@ -4627,7 +4630,10 @@ export class Agent extends DurableObject<Env> {
   }
   completeLogin(input: typeof LoginCallback.Type) {
     return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
-      if (result.state === "connected") this.sessionsChanged("writer:credentials");
+      if (result.state === "connected") {
+        this.chatgptConnected = true;
+        this.sessionsChanged("writer:credentials");
+      }
 
       return result;
     });
@@ -4635,18 +4641,22 @@ export class Agent extends DurableObject<Env> {
   logout() {
     return Effect.runPromise(
       Effect.provide(logout, this.services).pipe(
-        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
+        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, CHATGPT_CREDENTIAL))),
       ),
     ).then((result) => {
+      this.chatgptConnected = false;
       this.sessionsChanged("writer:credentials");
 
       return result;
     });
   }
 
-  /** Which sign-in ChatGPT requests use right now: the owner's choice while Codex is connected. */
+  /** Which sign-in ChatGPT requests use right now: the saved choice while both are connected. */
   private activeChatGPTSignIn(): ChatGPTSignIn {
-    return activeSignIn(this.chatgptSignInChoice, { codex: this.codexConnected });
+    return activeSignIn(this.chatgptSignInChoice, {
+      app: this.chatgptConnected,
+      codex: this.codexConnected,
+    });
   }
 
   chatgptSignInStatus(): ChatGPTSignInStatus {

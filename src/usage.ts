@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
-import type { Credentials } from "./credentials";
+import { CODEX_CREDENTIAL, type Credentials } from "./credentials";
 import { MODEL_PROVIDERS, type ModelProvider } from "./models";
 
 /** One rolling subscription limit, e.g. Claude's 5-hour or weekly window. */
@@ -421,7 +421,11 @@ export async function usageReport(
     const credential = Option.getOrUndefined(await Effect.runPromise(credentials.get(providerId)));
 
     if (!credential) {
-      reports.push({ providerId, connected: false, usage: null });
+      // The Codex sign-in's row exists only while it is connected, so an account that never
+      // connected it sees the usage report it saw before.
+      if (providerId !== CODEX_CREDENTIAL)
+        reports.push({ providerId, connected: false, usage: null });
+
       continue;
     }
 

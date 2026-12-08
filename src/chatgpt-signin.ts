@@ -30,6 +30,10 @@ export const ChatGPTSignInChange = Schema.Struct({ signIn: ChatGPTSignIn });
 
 export type ChatGPTSignInChange = typeof ChatGPTSignInChange.Type;
 
+/** The two credential slots. The Codex one lives in credentials.ts's store. */
+export const CHATGPT_CREDENTIAL = "openai";
+export const CODEX_CREDENTIAL = "openai-codex";
+
 /** The saved choice; an absent or unreadable value means the connected app, as before. */
 export function storedSignIn(value: Schema.Json | undefined): ChatGPTSignIn {
   return Option.getOrElse(
@@ -38,12 +42,21 @@ export function storedSignIn(value: Schema.Json | undefined): ChatGPTSignIn {
   );
 }
 
-/** The sign-in requests actually use: the owner's choice while its credential is stored. */
+/**
+ * The sign-in requests actually use. An account with only one credential connected uses that one,
+ * whatever is saved: the saved choice only decides when both are connected, so a Codex-only
+ * account is not left pointed at a credential it does not have. With neither connected the choice
+ * is answered, so a model that needs ChatGPT still reports that it must be connected.
+ */
 export function activeSignIn(
   choice: ChatGPTSignIn,
-  connected: { readonly codex: boolean },
+  connected: { readonly app: boolean; readonly codex: boolean },
 ): ChatGPTSignIn {
-  return choice === "codex" && connected.codex ? "codex" : "connected-app";
+  if (connected.app && connected.codex) return choice;
+
+  if (connected.codex) return "codex";
+
+  return "connected-app";
 }
 
 /** What Settings shows: the owner's choice, and which sign-in is in use right now. */
