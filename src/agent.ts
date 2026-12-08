@@ -3583,6 +3583,30 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
   }
 
+  /**
+   * Delete the links a run's answer uses, before the next run starts: a Slack message is owed one
+   * later answer, so every link it recorded goes with the answer it gets. Doing it here rather
+   * than in the relay task keeps a report that arrives while the relay is still running from
+   * being posted a second time.
+   */
+  private async consumeSlackOrigins(keys: readonly string[]) {
+    if (!keys.length) return;
+
+    await this.harness.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      const used = new Set<string>();
+
+      for (const key of keys) {
+        const origin = state.origins[key];
+
+        if (origin) used.add(origin.message);
+      }
+
+      for (const [key, origin] of Object.entries(state.origins))
+        if (keys.includes(key) || used.has(origin.message)) delete state.origins[key];
+    }, BACKGROUND_CONTEXT);
+  }
+
   /** The origin key a successful origin tool call names (slack-chief.ts originKey). */
   private async originSource(call: ToolHookCall, result: ToolExecutionResult) {
     const text = (result.output ?? []).flatMap((block) =>
@@ -3669,11 +3693,11 @@ export class Agent extends DurableObject<Env> {
     // Threads an earlier run carried (it ended without text) wait for this run's answer.
     const carried = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
 
-    return threads.length ||
-      messages.length ||
-      origins.length ||
-      Object.keys(carried?.carried ?? {}).length
-      ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages, origins })
+    // Used before the relay runs, so nothing the next run answers can reuse them.
+    await this.consumeSlackOrigins(origins);
+
+    return threads.length || messages.length || Object.keys(carried?.carried ?? {}).length
+      ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
       : undefined;
   }
 

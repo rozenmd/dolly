@@ -787,6 +787,59 @@ it("posts nothing for work handed on while answering a routed report", async () 
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
+it("posts one later answer when a Slack turn routes work to two sessions", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const firstDone = gate();
+  const secondDone = gate();
+
+  // The turn spawns two tasks. The first to report is the message's one later answer.
+  const report = async (body: string) => {
+    if (body.includes("First child is done")) return claude({ text: "Reported." });
+
+    if (body.includes("Second child is done")) return claude({ text: "Reported." });
+
+    if (body.includes("First child")) {
+      await firstDone.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "First child is done" },
+      });
+    }
+
+    await secondDone.opened;
+
+    return claude({
+      tool: "send_to_session",
+      input: { id: parent, message: "Second child is done" },
+    });
+  };
+
+  worker.push(report, report, report, report);
+
+  chief.push(tool("spawn_task", { prompt: "First child", mode: "scratch" }));
+  chief.push(tool("spawn_task", { prompt: "Second child", mode: "scratch" }));
+  chief.push(text("Two workers are on it."), text("One is done."), text("The other is done too."));
+
+  await dm("1400.1", "check both");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  firstDone.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(replies().map((call) => call.body.text)).toEqual([
+    "Two workers are on it.",
+    "One is done.",
+  ]);
+
+  secondDone.open();
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("Second child is done");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(2);
+}, 40_000);
+
 it("answers only the thread that routed the work when two Slack messages reach one session", async () => {
   const { replies, chief, worker, chiefBodies } = fake();
   const parent = await chiefSession();
