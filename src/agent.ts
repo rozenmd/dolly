@@ -688,6 +688,9 @@ export class Agent extends DurableObject<Env> {
   /** Sessions on a fallback, and when each may return to its configured model (returnFromFallback). */
   private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
 
+  /** The return running now, by conversation: one at a time, so a cold start writes one entry. */
+  private fallbackReturning = new Map<string, Promise<FallbackReturn>>();
+
   /**
    * Sessions whose legacy migration failed in this instance. Remembered so a broken transcript is
    * scanned once rather than on every read; a restart tries again.
@@ -852,6 +855,22 @@ export class Agent extends DurableObject<Env> {
         // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
         ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
 
+        // The return index a session moved onto before it existed; runs once, and re-arms the alarm
+        // itself when it finds one, so it never holds up the start.
+        ctx.waitUntil(
+          Effect.runPromise(
+            this.backfillFallbackReturns().pipe(
+              Effect.catch((error) =>
+                Effect.logWarning({
+                  event: "fallback_backfill_failed",
+                  operation: error.operation,
+                  details: error.details,
+                }),
+              ),
+            ),
+          ),
+        );
+
         // Index sessions from before transcript search, a slice at a time; resumes after eviction.
         ctx.waitUntil(
           this.transcripts.backfill().catch((error) => console.warn("transcripts.backfill", error)),
@@ -862,17 +881,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
-    // The return times the alarm works from live in memory: rebuild them from the sessions' stored
-    // records before arming, so an evicted object still returns a session on time.
-    yield* this.resumeFallbackReturns().pipe(
-      Effect.catch((error) =>
-        Effect.logWarning({
-          event: "fallback_returns_resume_failed",
-          operation: error.operation,
-          details: error.details,
-        }),
-      ),
-    );
+    // The return times the alarm works from live in memory: rebuild them from their index before
+    // arming, so an evicted object still returns a session on time. Start-up reads the index only,
+    // never the sessions' metadata.
+    yield* Effect.promise(() => this.resumeFallbackReturns());
     yield* this.arm({ active: true });
 
     this.listGeneration = yield* attempt("sessions.version.restore", () =>
@@ -4941,17 +4953,63 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Rebuilds the return times the alarm works from out of the sessions' stored records. The map is
-   * in memory, so an object evicted while a session waited on its fallback would otherwise return
-   * nothing until the owner wrote to it: this reads every session's metadata once at start and keeps
-   * the ones carrying a `fallback` record. A record stored with the old `fellBackTo` field is
-   * migrated on its next read, as before.
+   * Rebuilds the in-memory return times from their index: one key per session waiting on its
+   * fallback, holding the time it may return. Start-up reads only this prefix, never the sessions'
+   * metadata. The rebuilt table is assigned in one step, so a list that fails part-way leaves it as
+   * it was rather than half-filled.
    */
-  private resumeFallbackReturns = Effect.fn("Agent.resumeFallbackReturns")(function* (this: Agent) {
+  private async resumeFallbackReturns() {
+    const rebuilt = new Map<string, { id: ConversationId; at: number }>();
+    let start: string | undefined;
+    let current: string | undefined;
+
+    try {
+      do {
+        const page = await this.ctx.storage.list<number>({
+          prefix: FALLBACK_RETURN_PREFIX,
+          startAfter: start,
+          limit: 1000,
+        });
+
+        for (const [key, at] of page) {
+          current = key;
+
+          // SAFETY: return keys are written by fallbackReturnKey from a ConversationId.
+          const conversationId = Number(key.slice(FALLBACK_RETURN_PREFIX.length)) as ConversationId;
+
+          rebuilt.set(String(conversationId), { id: conversationId, at });
+        }
+
+        start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+      } while (start);
+    } catch (error) {
+      console.warn("fallback-returns.resume", current, error);
+
+      return;
+    }
+
+    for (const [key, entry] of rebuilt) this.fallbackReturns.set(key, entry);
+  }
+
+  /**
+   * Writes the return index from the sessions' metadata once, for sessions that moved onto a
+   * fallback before the index existed, then marks itself done. It runs deferred, after start-up, and
+   * re-arms the alarm when it finds a session waiting: the index is the only thing later starts read.
+   */
+  private backfillFallbackReturns = Effect.fn("Agent.backfillFallbackReturns")(function* (
+    this: Agent,
+  ) {
+    const marked = yield* attempt("fallback-backfill.read", () =>
+      this.ctx.storage.get<boolean>(FALLBACK_BACKFILL_KEY),
+    );
+
+    if (marked === true) return;
+
+    const found: { conversationId: ConversationId; at: number }[] = [];
     let start: string | undefined;
 
     do {
-      const page = yield* attempt("fallback-returns.list", () =>
+      const page = yield* attempt("fallback-backfill.list", () =>
         this.ctx.storage.list<SessionMetadata>({
           prefix: SESSION_METADATA_PREFIX,
           startAfter: start,
@@ -4967,14 +5025,24 @@ export class Agent extends DurableObject<Env> {
         // SAFETY: session metadata keys are written by sessionMetadataKey from a ConversationId.
         const conversationId = Number(key.slice(SESSION_METADATA_PREFIX.length)) as ConversationId;
 
-        this.fallbackReturns.set(String(conversationId), {
-          id: conversationId,
-          at: fallback.returnAt,
-        });
+        found.push({ conversationId, at: fallback.returnAt });
       }
 
       start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
     } while (start);
+
+    for (const { conversationId, at } of found) {
+      yield* attempt("fallback-backfill.write", () =>
+        this.ctx.storage.put(fallbackReturnKey(conversationId), at),
+      );
+      this.fallbackReturns.set(String(conversationId), { id: conversationId, at });
+    }
+
+    yield* attempt("fallback-backfill.mark", () =>
+      this.ctx.storage.put(FALLBACK_BACKFILL_KEY, true),
+    );
+
+    if (found.length) yield* this.arm({ active: true });
   });
 
   /** Moves a session onto `state.to` at `effort`, records the state it returns from, and writes the switch. */
@@ -5090,13 +5158,47 @@ export class Agent extends DurableObject<Env> {
     because?: string,
   ): Promise<FallbackReturn> {
     const key = String(conversationId);
+    const inFlight = this.fallbackReturning.get(key);
+
+    // One return per conversation at a time: on a cold start the alarm and the owner's first
+    // message can both find the same due return, and two runs would write two "returned" entries.
+    if (inFlight) {
+      const joined = await inFlight;
+
+      // A caller whose fallback can't run needs the configured model tried, and the run it joined
+      // may not have tried it: run again now that it is done.
+      if (because === undefined || joined.returned) return joined;
+    }
+
+    let run: Promise<FallbackReturn>;
+
+    run = this.runFallbackReturn(conversationId, now, because).finally(() => {
+      if (this.fallbackReturning.get(key) === run) this.fallbackReturning.delete(key);
+    });
+    this.fallbackReturning.set(key, run);
+
+    return run;
+  }
+
+  /** The body of `returnFromFallback`: one run per conversation at a time (see the guard above). */
+  private async runFallbackReturn(
+    conversationId: ConversationId,
+    now: number,
+    because?: string,
+  ): Promise<FallbackReturn> {
+    const key = String(conversationId);
 
     const program = Effect.gen({ self: this }, function* () {
       const metadata = yield* this.sessionMetadata(conversationId);
       const state = metadata?.fallback;
 
       if (!state) {
-        this.fallbackReturns.delete(key);
+        // Only a session the table thought was waiting can have left an index key behind: a message
+        // to a session that never fell back writes nothing.
+        if (this.fallbackReturns.delete(key))
+          yield* attempt("session.fallback.return.clear", () =>
+            this.ctx.storage.delete(fallbackReturnKey(conversationId)),
+          );
 
         return { returned: false } satisfies FallbackReturn;
       }
@@ -5270,8 +5372,8 @@ export class Agent extends DurableObject<Env> {
    * is due now and the return rules take the session back at its next message. A session whose
    * transcript no longer says keeps the model it runs on as the model the owner configured: the old
    * code wrote the metadata before the entry, so a restart could leave exactly that. Each session is
-   * migrated the first time one of these reads sees it; nothing scans the sessions an instance
-   * stored.
+   * migrated the first time one of these reads sees it; the only bulk read of stored sessions is the
+   * one-time return-index backfill at start (`backfillFallbackReturns`).
    */
   private sessionMetadata = (conversationId: ConversationId) =>
     attempt("session.metadata.read", async () => {
@@ -5413,6 +5515,12 @@ export class Agent extends DurableObject<Env> {
         // An `undefined` field reads back as unset, which clears that setting.
         if (changed.length) await tx.put(key, { ...current, ...patch });
 
+        // The return index follows the fallback record: written with it, dropped when it is cleared.
+        if (changed.includes("fallback")) {
+          if (patch.fallback === undefined) await tx.delete(fallbackReturnKey(conversationId));
+          else await tx.put(fallbackReturnKey(conversationId), patch.fallback.returnAt);
+        }
+
         return {
           accepted: true,
           visible: configured || changed.some((key) => key !== "autoTitled"),
@@ -5474,6 +5582,7 @@ export class Agent extends DurableObject<Env> {
 
           patch.fallback = state;
           this.fallbackReturns.set(String(id), { id, at: state.returnAt });
+          await tx.put(fallbackReturnKey(id), state.returnAt);
           // The effort it runs at on the fallback, as the spawn resolved it (Coordination.spawn).
           startedOn = {
             state,
@@ -5875,6 +5984,9 @@ export class Agent extends DurableObject<Env> {
             id: conversation.id,
             at: startedOn.returnAt,
           });
+          yield* attempt("session.fallback.return", () =>
+            this.ctx.storage.put(fallbackReturnKey(conversation.id), startedOn.returnAt),
+          );
           yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
           yield* this.arm({ active: true });
         }
@@ -8158,12 +8270,11 @@ export class Agent extends DurableObject<Env> {
    * the owner's fallback for it when that can run, or the model it returns to when the fallback it
    * is on can't run any more. A session already on its fallback goes back to its configured model
    * straight away when that can run; with both unusable the message is refused, naming both and
-   * when the configured model is next tried. `worker` is the owner's follow-up to a spawned
-   * worker: only the worker fallback it started with may take over, never the owner's own.
+   * when the configured model is next tried. A spawned worker takes its parent's worker fallback;
+   * any other session takes the owner's, whatever route the message reached it by.
    */
   private messageStart(
     conversation: StreamConversation,
-    worker: boolean,
   ): Effect.Effect<{ error: string } | { started: true }, OperationError> {
     return Effect.gen({ self: this }, function* () {
       const { connected, goModels } = yield* this.modelAccess;
@@ -8179,13 +8290,12 @@ export class Agent extends DurableObject<Env> {
       // with it off, or no fallback, the message is refused. A start never bypasses the switch.
       const defaults = yield* this.storedDefaults();
       const meta = yield* this.sessionMetadata(conversation.id);
-      const spawned = worker || meta?.spawned === true;
+      // What the session is decides both which fallback may take the run and where the refusal
+      // points: a spawned worker has its parent session's worker fallback and Workers menu, and any
+      // other session — whatever route the message took — has the owner's own.
+      const spawned = meta?.spawned === true;
       const choice = spawned ? meta?.fallbackTarget : fallbackChoice(defaults);
-
-      // The wording follows what the session is, not how the message reached it: a follow-up can
-      // name any session, and only a spawned worker has a parent session's Workers menu.
-      const where =
-        meta?.spawned === true ? "its parent session's Workers menu" : "Settings > Models";
+      const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
 
       const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
       let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
@@ -8262,7 +8372,7 @@ export class Agent extends DurableObject<Env> {
 
         // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
         // with it off, or no fallback, the message is refused. A start never bypasses the switch.
-        const start = yield* this.messageStart(conversation.value, false);
+        const start = yield* this.messageStart(conversation.value);
 
         if ("error" in start) return { error: start.error };
 
@@ -9084,7 +9194,7 @@ export class Agent extends DurableObject<Env> {
         // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
         // armed, so a refusal moves no one else's wakeup.
         if (Option.isSome(target)) {
-          const start = yield* this.messageStart(target.value, true);
+          const start = yield* this.messageStart(target.value);
 
           if ("error" in start) return { error: start.error };
         }
@@ -9252,6 +9362,16 @@ export class Agent extends DurableObject<Env> {
 type PiMessage = NonNullable<EntryRecord["model"]>[number];
 
 const INTERRUPT_KEY_PREFIX = "interrupt:";
+
+/** One key per session waiting on its fallback, holding the time it may return. */
+const FALLBACK_RETURN_PREFIX = "fallback-return:";
+
+/** The marker saying the one-time backfill of the return index has run. */
+const FALLBACK_BACKFILL_KEY = "fallback-returns:backfilled";
+
+/** The storage key marking a conversation's pending return. */
+const fallbackReturnKey = (conversationId: ConversationId) =>
+  `${FALLBACK_RETURN_PREFIX}${conversationId}`;
 
 /** Log an interrupt a restart could not finish; its marker stays for the next start. */
 const logInterruptFailure = (error: OperationError) =>

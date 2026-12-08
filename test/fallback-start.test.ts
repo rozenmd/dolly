@@ -7,6 +7,7 @@ import {
   abortAllDurableObjects,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
@@ -326,12 +327,10 @@ it("starts a worker on the worker fallback and says so in its transcript", async
   const later = Date.now() + 16 * 60_000;
   const now = vi.spyOn(Date, "now").mockImplementation(() => later);
 
-  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
   now.mockRestore();
 
-  await expect
-    .poll(async () => (await listed(id))?.model, { timeout: 15_000 })
-    .toBe("claude-opus-5-5");
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
   expect(
     (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true),
   ).toHaveLength(1);
@@ -492,10 +491,10 @@ it("returns an idle session that started on its fallback at the return time, wit
   const later = Date.now() + 16 * 60_000;
   const now = vi.spyOn(Date, "now").mockImplementation(() => later);
 
-  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
   now.mockRestore();
 
-  await expect.poll(async () => (await listed(id))?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
 
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
@@ -635,10 +634,10 @@ it("returns an idle session on its fallback after the object was evicted and los
   const later = Date.now() + 16 * 60_000;
   const now = vi.spyOn(Date, "now").mockImplementation(() => later);
 
-  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
   now.mockRestore();
 
-  await expect.poll(async () => (await listed(id))?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
 
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
@@ -685,4 +684,86 @@ it("scans a session's transcript once when its migration keeps failing", async (
 
   expect(scans).toBe(1);
   expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
+}, 40_000);
+
+it("reads only the return index at start, never every session's metadata", async () => {
+  // No session on a fallback: the index is empty, and a start must still read only that prefix.
+  await (await call("/sessions", "POST", {})).json<{ id: string }>();
+
+  const prefixes: string[] = [];
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const storage = agent["ctx"].storage;
+    const list = storage.list.bind(storage);
+
+    // SAFETY: the stub keeps `list`'s signature and forwards to the real one.
+    storage.list = (async (options?: { prefix?: string }) => {
+      prefixes.push(options?.prefix ?? "");
+
+      return list(options);
+    }) as typeof storage.list;
+
+    await Effect.runPromise(agent["initialize"]());
+  });
+
+  expect(prefixes).toContain("fallback-return:");
+  expect(prefixes).not.toContain("session-meta:");
+}, 40_000);
+
+it("backfills the return index from the stored sessions once, then leaves it alone", async () => {
+  await connectClaude();
+  expect(
+    (
+      await call("/settings/model", "PUT", {
+        model: "gpt-6-sol",
+        fallbackModel: "claude-opus-5-5",
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async () => claudeReply("Finished on Claude"));
+
+  await credential("openai", undefined);
+
+  const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
+
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+
+  // As an instance that moved the session onto its fallback before the index existed left it: the
+  // record, and no index key. The marker is cleared too, so the next start is the one that backfills.
+  const conversation = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const cid = (await state.storage.get<ConversationId>(`session:${id}`))!;
+    const key = `session-meta:${cid}`;
+    const metadata = await state.storage.get<StoredMetadata>(key);
+    const fallback = metadata?.fallback;
+
+    await state.storage.delete(`fallback-return:${cid}`);
+    await state.storage.delete("fallback-returns:backfilled");
+    await state.storage.put(key, { ...metadata, fallback: { ...fallback!, returnAt: 1_000 } });
+
+    return cid;
+  });
+
+  const scans: string[] = [];
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const storage = agent["ctx"].storage;
+    const list = storage.list.bind(storage);
+
+    // SAFETY: the stub keeps `list`'s signature and forwards to the real one.
+    storage.list = (async (options?: { prefix?: string }) => {
+      if ((options?.prefix ?? "").startsWith("session-meta:")) scans.push(options?.prefix ?? "");
+
+      return list(options);
+    }) as typeof storage.list;
+
+    await Effect.runPromise(agent["backfillFallbackReturns"]());
+    await Effect.runPromise(agent["backfillFallbackReturns"]());
+
+    // The first run wrote the index entry from the record; the second did nothing.
+    expect(await state.storage.get(`fallback-return:${conversation}`)).toBe(1_000);
+    expect(await state.storage.get("fallback-returns:backfilled")).toBe(true);
+  });
+
+  expect(scans).toHaveLength(1);
 }, 40_000);

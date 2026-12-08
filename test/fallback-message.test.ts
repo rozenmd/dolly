@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -515,6 +516,33 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   expect(text).toContain("claude-opus-5-5 can't run");
   expect(text).toContain("Set a fallback model in Settings > Models");
   expect(text).not.toContain("Workers menu");
+}, 40_000);
+
+it("writes one return entry when two returns find the same due time", async () => {
+  const { id } = await fallBackToClaude();
+  await setReturnAt(id, Date.now() - 1_000);
+
+  // A cold start can have the alarm and the owner's first message find the same due return: the
+  // two runs must not both reconfigure the session and write a "returned" entry.
+  const results = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    // SAFETY: the storage key was written by sessionMetadataKey from a ConversationId.
+    const conversation = Number(
+      (await state.storage.get<string>(`session:${id}`))!,
+    ) as ConversationId;
+
+    return await Promise.all([
+      agent["returnFromFallback"](conversation, Date.now()),
+      agent["returnFromFallback"](conversation, Date.now()),
+    ]);
+  });
+
+  expect(results.map((result) => result.returned)).toEqual([true, true]);
+
+  const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
+
+  expect(returned).toHaveLength(1);
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect((await metadataOf(id))?.fallback).toBeUndefined();
 }, 40_000);
 
 it("never names a model as its own fallback", async () => {
