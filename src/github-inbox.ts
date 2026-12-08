@@ -601,6 +601,7 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         return {
           status: 202 as const,
           id: String(legacy.id),
+          conversation: legacy.id,
           taskId: String(legacyReceipt),
           duplicate: true,
         };
@@ -612,6 +613,7 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         return {
           status: 202 as const,
           id: String(thread.id),
+          conversation: thread.id,
           taskId: String(receipt),
           duplicate: true,
         };
@@ -657,6 +659,7 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       return {
         status: 202 as const,
         id: String(thread.id),
+        conversation: thread.id,
         taskId: String(taskId),
         duplicate: false,
       };

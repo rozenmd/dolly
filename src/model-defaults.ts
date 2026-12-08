@@ -234,6 +234,12 @@ export function startModel(
 export type IntakeAgent = {
   model: { provider: ModelProvider; modelId: string };
   thinkingLevel: Effort;
+  /**
+   * Set when the session starts on the owner's fallback because its configured model can't run:
+   * the state it returns from, written with the switch by `Agent.startOnFallback`, so a start
+   * records what a mid-run switch records.
+   */
+  startedOn?: FallbackState;
 };
 
 /** What `GET /api/settings/model` reports: saved choices and what a new session uses now. */

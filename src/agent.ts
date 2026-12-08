@@ -2333,7 +2333,8 @@ export class Agent extends DurableObject<Env> {
     this.automations = new Automations({
       harness: () => this.harness,
       agent: (automation) => this.automationAgent(automation),
-      started: (conversationId, automation) => this.automationStarted(conversationId, automation),
+      started: (conversationId, automation, agent) =>
+        this.automationStarted(conversationId, automation, agent),
       prearm: async (at) => {
         const token = {};
 
@@ -3403,6 +3404,17 @@ export class Agent extends DurableObject<Env> {
 
         // A new review/work session is a new row (and an existing row's latest delivery moves).
         if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);
+
+        // A session that starts on the owner's fallback records it, so it returns to its own model
+        // at the provider's reset time like a session that switched at the start of a message.
+        const startedOn = admitted.duplicate ? undefined : agent.startedOn;
+
+        if (startedOn)
+          yield* attempt("session.fallback.start", () =>
+            Effect.runPromise(
+              this.startOnFallback(admitted.conversation, startedOn, agent.thinkingLevel),
+            ),
+          );
 
         // Acknowledge on GitHub straight away. Best effort: the task is already queued.
         if (!admitted.duplicate)
@@ -4569,11 +4581,23 @@ export class Agent extends DurableObject<Env> {
 
         if ("error" in start) return start;
 
+        const effort = start.fallback
+          ? fallbackEffort(start.model, stored.fallbackThinkingLevel)
+          : normalizeEffort(start.model, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL);
+
         return {
           model: { provider: modelProvider(start.model), modelId: start.model },
-          thinkingLevel: start.fallback
-            ? fallbackEffort(start.model, stored.fallbackThinkingLevel)
-            : normalizeEffort(start.model, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+          thinkingLevel: effort,
+          // It starts on the fallback: what it returns from, so the start is recorded like a switch.
+          ...(start.fallback && {
+            startedOn: fallbackStart(
+              start.fallback.from,
+              start.model,
+              "unavailable",
+              normalizeEffort(configured, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+              stored.fallbackSpeed,
+            ),
+          }),
         };
       }),
     );
@@ -4760,6 +4784,54 @@ export class Agent extends DurableObject<Env> {
       );
       yield* this.patchSessionMetadata(conversationId, { fallback: state }, undefined, true);
       this.fallbackReturns.set(String(conversationId), { id: conversationId, at: state.returnAt });
+      yield* this.fallbackNote(conversationId, state, effort);
+
+      return true;
+    });
+  }
+
+  /**
+   * Records a session that starts on its fallback rather than moving onto it mid-run: the state it
+   * returns from, when it may return, and the entry saying so. Every start path calls this — a new
+   * session, a worker, GitHub and Slack intake, an automation run, an automatic review — so no
+   * start can be left without the record. A session that already records a fallback is left alone:
+   * a later delivery to it, or a run that already switched, is not a second start.
+   */
+  private startOnFallback(
+    conversationId: ConversationId,
+    startedOn: FallbackState,
+    effort: Effort,
+  ) {
+    return Effect.gen({ self: this }, function* () {
+      const written = yield* this.patchSessionMetadata(
+        conversationId,
+        { fallback: startedOn },
+        (current) => current?.fallback === undefined,
+        true,
+      );
+
+      if (!written) return false;
+
+      this.fallbackReturns.set(String(conversationId), {
+        id: conversationId,
+        at: startedOn.returnAt,
+      });
+      yield* this.fallbackNote(conversationId, startedOn, effort);
+      yield* this.arm({ active: true });
+
+      return true;
+    });
+  }
+
+  /** The transcript entry for a session that starts on, or moves onto, its fallback. */
+  private fallbackNote(conversationId: ConversationId, state: FallbackState, effort: Effort) {
+    return Effect.gen({ self: this }, function* () {
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) return;
+
       yield* attempt("session.fallback.note", () =>
         conversation.submit(
           {
@@ -4769,9 +4841,7 @@ export class Agent extends DurableObject<Env> {
           BACKGROUND_CONTEXT,
         ),
       );
-
-      return true;
-    });
+    }).pipe(Effect.ignore);
   }
 
   /** Writes why a run couldn't go on to the transcript, beside the failed run. */
@@ -5482,19 +5552,34 @@ export class Agent extends DurableObject<Env> {
 
     const modelId = start.model;
 
+    // The effort the automation runs at when it is not on its fallback; the fallback's is its own.
+    const configuredEffort =
+      automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+
     return {
       model: { provider: modelProvider(modelId), modelId },
       thinkingLevel: start.fallback
         ? fallbackEffort(modelId, stored.fallbackThinkingLevel)
-        : normalizeEffort(
-            modelId,
-            automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
-          ),
+        : normalizeEffort(modelId, configuredEffort),
+      // It starts on the fallback: what it returns from, so the start is recorded like a switch.
+      ...(start.fallback && {
+        startedOn: fallbackStart(
+          start.fallback.from,
+          modelId,
+          "unavailable",
+          normalizeEffort(configured, configuredEffort),
+          stored.fallbackSpeed,
+        ),
+      }),
     };
   }
 
   /** A run's session is named after its automation and shows up in sidebars at once. */
-  private async automationStarted(conversationId: ConversationId, automation: Automation) {
+  private async automationStarted(
+    conversationId: ConversationId,
+    automation: Automation,
+    agent: IntakeAgent,
+  ) {
     const key = sessionMetadataKey(conversationId);
     const metadata = await this.ctx.storage.get<SessionMetadata>(key);
 
@@ -5505,6 +5590,12 @@ export class Agent extends DurableObject<Env> {
       title: automation.name,
     } satisfies SessionMetadata);
     this.sessionsChanged("writer:automation", [String(conversationId)]);
+
+    // A run that starts on the owner's fallback records it, and returns to its own model later.
+    if (agent.startedOn)
+      await Effect.runPromise(
+        this.startOnFallback(conversationId, agent.startedOn, agent.thinkingLevel),
+      );
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
