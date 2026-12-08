@@ -10,6 +10,8 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { AUTOMATION_TOOL_TURN_REFUSAL } from "../src/automation-tool";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { CONNECTIONS_TOOL_TURN_REFUSAL } from "../src/connections-tool";
@@ -24,6 +26,7 @@ import {
 import { markdownToSlack, splitSlackMessage } from "../src/slack-events";
 import { SlackThreads } from "../src/slack-inbox";
 import { SlackIngress } from "../src/slack-ingress";
+import { Live, Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
@@ -284,13 +287,48 @@ async function sessionCount() {
   return (await response.json<unknown[]>()).length;
 }
 
-/** The chief's transcript entries, as the web app reads them. */
-async function chiefEntries() {
+/** The chief's session snapshot, as the web app reads it. */
+async function chiefSnapshot() {
   const record = await chiefRecord();
   const response = await SELF.fetch(`https://worker/api/sessions/${record?.session}`, { headers });
 
-  return (await response.json<{ entries: { kind: string; data?: unknown; model?: unknown[] }[] }>())
-    .entries;
+  return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(await response.text());
+}
+
+/** The chief's transcript entries, as the web app reads them. */
+async function chiefEntries() {
+  return (await chiefSnapshot()).entries;
+}
+
+/**
+ * Wait until the chief's run has ended with `answer` in its transcript, then let a short settle
+ * pass. A test asserting that nothing was posted must not race the run it is about: a wait that
+ * starts when the request is seen can end before the answer, or the relay after it, happens.
+ */
+async function chiefAnswered(answer: string) {
+  await expect
+    .poll(
+      async () => {
+        const snapshot = await chiefSnapshot();
+
+        const live = Option.getOrUndefined(
+          Schema.decodeUnknownOption(Live)(snapshot.docs["pi.live"]),
+        );
+
+        return (
+          live !== undefined &&
+          live.run === undefined &&
+          snapshot.entries.some((entry) =>
+            (entry.model ?? []).some((message) => JSON.stringify(message.content).includes(answer)),
+          )
+        );
+      },
+      { timeout: 20_000 },
+    )
+    .toBe(true);
+
+  // The run-end relay and the reply it starts run after the run itself.
+  await new Promise((resolve) => setTimeout(resolve, 500));
 }
 
 /** Send the chief a message in the web app, as the owner. */
@@ -584,8 +622,7 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
 
   // A turn with no Slack message in it is never posted to Slack.
   await webPrompt("just the web");
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(3);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chiefAnswered("Web only answer");
   expect(replies()).toHaveLength(2);
 }, 30_000);
 
@@ -634,25 +671,23 @@ async function chiefSession() {
 const spawnedId = (body: string) => /Spawned task `([^`]+)`/.exec(body)?.[1];
 
 it("posts nothing when a check-back the chief scheduled during a Slack turn runs", async () => {
-  const { replies, chief, chiefBodies } = fake();
+  const { replies, chief } = fake();
 
   chief.push(tool("schedule_prompt", { in_minutes: 5, prompt: "Check the deploy" }));
   chief.push(text("I'll check in five minutes."), text("The deploy finished."));
 
   await mention("600.1", "check the deploy in 5 minutes");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
-  const requests = chiefBodies.length;
 
   await abortAllDurableObjects();
   await advance(6 * 60_000);
   // The check-back did run in the chief; only its answer stays out of Slack.
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chiefAnswered("The deploy finished.");
   expect(replies()).toHaveLength(1);
 }, 30_000);
 
 it("posts nothing when a wait the chief armed during a Slack turn wakes it", async () => {
-  const { replies, chief, worker, chiefBodies } = fake();
+  const { replies, chief, worker } = fake();
 
   // The Slack turn spawns a child and waits on its turn end.
   chief.push((body) => {
@@ -667,24 +702,21 @@ it("posts nothing when a wait the chief armed during a Slack turn wakes it", asy
 
   await dm("1200.1", "watch the child");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
-  // The wake-up reached the chief and it answered there.
-  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBeGreaterThan(1);
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  // The Slack turn is over; nothing it armed may reach the thread after this run.
+  await chiefAnswered("Watching it.");
   expect(replies()).toHaveLength(1);
 }, 40_000);
 
 it("posts no web-chat answer to a thread that had a Slack message earlier", async () => {
-  const { replies, chief, chiefBodies } = fake();
+  const { replies, chief } = fake();
 
   chief.push(text("Hello."), text("Web only."));
 
   await dm("1100.1", "hello");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
-  const requests = chiefBodies.length;
 
   await webPrompt("just the web");
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chiefAnswered("Web only.");
   expect(replies()).toHaveLength(1);
 }, 30_000);
 
@@ -727,13 +759,12 @@ it("posts a routed session's result once, and nothing from its later reports", a
 
   expect(again.status).toBeLessThan(300);
 
-  await expect.poll(() => chiefBodies.join("\n"), { timeout: 20_000 }).toContain("Second finding");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("It also found a second thing.");
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
 it("posts nothing for work handed on while answering a routed report", async () => {
-  const { replies, chief, worker, chiefBodies } = fake();
+  const { replies, chief, worker } = fake();
   const parent = await chiefSession();
   const direct = gate();
   const routed = gate();
@@ -783,15 +814,12 @@ it("posts nothing for work handed on while answering a routed report", async () 
   unrelated.open();
 
   // B's report, handed on while answering A, is answered in the chief and does not reach Slack.
-  await expect
-    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
-    .toContain("B: a private update");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("B is done too.");
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
 it("posts one later answer when a Slack turn routes work to two sessions", async () => {
-  const { replies, chief, worker, chiefBodies } = fake();
+  const { replies, chief, worker } = fake();
   const parent = await chiefSession();
   const firstDone = gate();
   const secondDone = gate();
@@ -836,10 +864,7 @@ it("posts one later answer when a Slack turn routes work to two sessions", async
   ]);
 
   secondDone.open();
-  await expect
-    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
-    .toContain("Second child is done");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("The other is done too.");
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
@@ -906,7 +931,7 @@ it("answers each Slack message that routed work to one session, oldest first, on
       ["C0CHAN", "2001.1", "The first is done."],
       ["D0DM", "2000.1", "The second is done."],
     ]);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chiefAnswered("The second is done.");
   expect(replies()).toHaveLength(4);
 }, 40_000);
 
@@ -1047,7 +1072,7 @@ it("drops a Slack link when a later turn hands the session work that Slack did n
   await expect
     .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
     .toContain("X: web work done");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("Good.");
   expect(replies()).toHaveLength(1);
 }, 40_000);
 
