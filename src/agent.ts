@@ -3509,6 +3509,7 @@ export class Agent extends DurableObject<Env> {
       // A spawned task's reports reach the thread only while the chief still keeps the task, and
       // a link that was never used stops working at the same age as a quiet thread.
       if (origin.child && !childKeys.has(key)) continue;
+
       if (now - origin.at >= SLACK_THREAD_QUIET_MS) continue;
 
       const thread = originThread(origin);

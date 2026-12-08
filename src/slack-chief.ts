@@ -93,6 +93,8 @@ export const SlackChiefThreads = defineDoc<SlackChiefState>({
    * migrated: a thread receives only what was routed to it after this version, which is safer
    * than guessing which old link was still meant for one more answer.
    */
+  // SAFETY: the stored value is this document's own version 1 state; only the shape of `origins`
+  // and `carried` changed, and both are replaced here rather than read.
   migrate: (value) => ({ ...(value as SlackChiefState), origins: {}, carried: {} }),
   checkpointWhen: () => false,
 });

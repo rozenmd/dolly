@@ -713,17 +713,18 @@ it("posts a routed session's result once, and nothing from its later reports", a
 
   // The same session reports again in a later turn. The chief answers it in the web app only.
   const child = spawnedId(chiefBodies.join("\n"));
-  expect(child).toBeDefined();
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
   const again = await SELF.fetch(`https://worker/api/sessions/${child}/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify({ content: "anything else?", requestId: crypto.randomUUID() }),
   });
+
   expect(again.status).toBeLessThan(300);
 
-  await expect
-    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
-    .toContain("Second finding");
+  await expect.poll(() => chiefBodies.join("\n"), { timeout: 20_000 }).toContain("Second finding");
   await new Promise((resolve) => setTimeout(resolve, 1_000));
   expect(replies()).toHaveLength(2);
 }, 40_000);
@@ -753,7 +754,10 @@ it("posts nothing for work handed on while answering a routed report", async () 
 
     await direct.opened;
 
-    return claude({ tool: "send_to_session", input: { id: parent, message: "A: the cause is a race" } });
+    return claude({
+      tool: "send_to_session",
+      input: { id: parent, message: "A: the cause is a race" },
+    });
   };
 
   // The child reports once, then again: only the first report is the Slack message's result.
@@ -761,7 +765,10 @@ it("posts nothing for work handed on while answering a routed report", async () 
 
   chief.push(tool("spawn_task", { prompt: "Child A", mode: "scratch" }));
   chief.push(text("A worker is on it."));
-  chief.push(tool("spawn_task", { prompt: "Child B", mode: "scratch" }), text("A found the cause."));
+  chief.push(
+    tool("spawn_task", { prompt: "Child B", mode: "scratch" }),
+    text("A found the cause."),
+  );
   chief.push(text("B is done too."));
 
   await dm("1300.1", "why is the test flaky?");
@@ -791,7 +798,10 @@ it("answers only the thread that routed the work when two Slack messages reach o
     async () => {
       await routed.opened;
 
-      return claude({ tool: "send_to_session", input: { id: parent, message: "A: both are done" } });
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "A: both are done" },
+      });
     },
     text("Reported."),
   );
@@ -804,7 +814,9 @@ it("answers only the thread that routed the work when two Slack messages reach o
 
   // A second Slack message in another thread hands more work to the same session.
   const child = spawnedId(chiefBodies.join("\n"));
-  expect(child).toBeDefined();
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
   chief.push(() =>
     claude({ tool: "send_to_session", input: { id: child, message: "Also check CI" } }),
   );

@@ -369,9 +369,10 @@ function fallbackPrepared(input: SlackDelivery): SlackPrepared {
 export type SlackChiefReplyInput = SlackThread & { answer: EntryId; messages?: string[] };
 
 /**
- * Posts a later answer of the chief (to a worker's report, a scheduled prompt, a wait's wake-up)
- * in a thread that started the work. No reactions: there is no Slack message to react to. Skipped
- * when Slack has been turned off since.
+ * Posts the one later answer a Slack message is owed: the chief's reply to the report of work it
+ * routed from that message. It is only ever given a thread whose recorded link the same relay run
+ * deleted, so a thread gets this answer at most once. No reactions: there is no Slack message to
+ * react to. Skipped when Slack has been turned off since.
  */
 export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "working">) {
   /** :eyes: off the carried messages this answer closes. */
