@@ -2262,6 +2262,73 @@ export class Agent extends DurableObject<Env> {
           .then(() => this.ctx.storage.put("migration:ask-owner-tool", true)),
       );
 
+    // #276 pinned a spawned worker's resolved worker settings onto the child, where the owner can't
+    // see or change them: the Workers control is only on orchestrators and the chief. The pins also
+    // stop the worker's own settings from carrying down to its children. Clear them from spawned
+    // children (every conversation with an owner) only; top-level sessions, orchestrators and the
+    // chief keep worker settings the owner chose for them.
+    if (
+      !(yield* attempt("worker-pins.migration.read", () =>
+        this.ctx.storage.get("migration:worker-pins"),
+      ))
+    )
+      yield* attempt("worker-pins.migration.update", async () => {
+        let cursor: Cursor | undefined;
+
+        do {
+          const page = await this.harness.commit(
+            (tx) => tx.scanConversations({}, 100, cursor),
+            BACKGROUND_CONTEXT,
+          );
+
+          const children = page.items.filter(({ owner }) => owner !== undefined);
+          const cleared: ConversationId[] = [];
+
+          // A bounded batch per transaction, like the scan pages above: each child's metadata is
+          // read and rewritten only when it still carries a pin.
+          for (let offset = 0; offset < children.length; offset += 50) {
+            const ids = children.slice(offset, offset + 50).map(({ id }) => id);
+
+            await this.ctx.storage.transaction(async (tx) => {
+              const metadata = await tx.get<SessionMetadata>(ids.map(sessionMetadataKey));
+
+              for (const id of ids) {
+                const key = sessionMetadataKey(id);
+                const saved = metadata.get(key);
+
+                if (!saved) continue;
+
+                const {
+                  workerModel,
+                  workerThinkingLevel,
+                  workerSpeed,
+                  workerAutoFallback,
+                  ...rest
+                } = saved;
+
+                if (
+                  workerModel === undefined &&
+                  workerThinkingLevel === undefined &&
+                  workerSpeed === undefined &&
+                  workerAutoFallback === undefined
+                )
+                  continue;
+
+                await tx.put(key, rest);
+                cleared.push(id);
+              }
+            });
+          }
+
+          // Worker settings are part of a listed row (session-list.ts); rebuild the ones that changed.
+          if (cleared.length) await this.rowsChanged("writer:metadata", cleared.map(String));
+
+          cursor = page.next;
+        } while (cursor);
+
+        await this.ctx.storage.put("migration:worker-pins", true);
+      });
+
     this.automations = new Automations({
       harness: () => this.harness,
       agent: (automation) => this.automationAgent(automation),
