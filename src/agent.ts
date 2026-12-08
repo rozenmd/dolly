@@ -173,7 +173,7 @@ import {
   GitHubReply,
   MAX_REVIEW_BODY,
 } from "./github-contracts";
-import { stampAutomaticReview } from "./github-review";
+import { reviewBody, stampAutomaticReview, type ReviewPostState } from "./github-review";
 import {
   ChildRequest,
   ChildMessage,
@@ -550,9 +550,21 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly githubTask = githubDelivery({
+    // A review the agent didn't publish is posted from its answer, so it gets the same state line:
+    // an answer that opens with "Safe to merge" is still never posted on an unready PR.
     reply: (event, text) =>
-      Effect.flatMap(GitHub, (github) => github.reply(event, text)).pipe(
-        Effect.provide(this.services),
+      Effect.promise(() =>
+        "kind" in event
+          ? this.reviewState(event.repository, event.number, event.sha).then((state) =>
+              reviewBody(text, state),
+            )
+          : Promise.resolve(text),
+      ).pipe(
+        Effect.flatMap((body) =>
+          Effect.flatMap(GitHub, (github) => github.reply(event, body)).pipe(
+            Effect.provide(this.services),
+          ),
+        ),
       ),
     finished: (event) =>
       Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
@@ -3159,6 +3171,43 @@ export class Agent extends DurableObject<Env> {
   /** Automatic reviews being published, by `repository#number@sha`: one at a time per head. */
   private readonly reviewPublishes = new Map<string, Promise<typeof GitHubReply.Type>>();
 
+  /** What the poster last read about a head it reviews, so both posting paths agree on its state. */
+  private readonly reviewStates = new Map<string, ReviewPostState>();
+
+  /**
+   * What the pull request looks like now, for the verdict line an automatic review opens with
+   * (github-review.ts reviewBody): a draft, a conflict with the base, unsettled checks or a head
+   * that moved must never be posted as "Safe to merge". A read that fails is never a pass either.
+   * Read once per head: the review's own post and the fallback that posts its answer share it.
+   */
+  private async reviewState(
+    repository: string,
+    number: number,
+    sha: string,
+  ): Promise<ReviewPostState> {
+    const key = `${repository.toLowerCase()}#${number}@${sha.toLowerCase()}`;
+    const cached = this.reviewStates.get(key);
+
+    if (cached) return cached;
+
+    const read = await Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.pullRequestSummary(repository, number)).pipe(
+        Effect.provide(this.services),
+        Effect.result,
+      ),
+    );
+
+    if (Result.isFailure(read)) return "unread";
+    const { draft, mergeable, checks, head } = read.success.readiness;
+    const state: ReviewPostState = { draft, mergeable, checks, head, reviewed: sha };
+
+    // Reviews are rare; this only keeps a long-lived object from holding every head it ever saw.
+    if (this.reviewStates.size > 50) this.reviewStates.clear();
+    this.reviewStates.set(key, state);
+
+    return state;
+  }
+
   /**
    * An automatic review's one review of its head. Attempts for the same head run one at a time,
    * and each first asks GitHub whether this App already reviewed that commit, so a repeated call,
@@ -3193,10 +3242,16 @@ export class Agent extends DurableObject<Env> {
             message: `This review of ${op.repository}#${op.number} at ${op.commit_id} is already on GitHub. Don't publish another; finish with your summary.`,
           };
 
-        // Stamped so this head's review is told apart from GitHub's records of thread replies.
+        // Opened with the pull request's own state, then stamped so this head's review is told
+        // apart from GitHub's records of thread replies.
+        const state = await this.reviewState(op.repository, op.number, op.commit_id);
+
         return this.githubExecute({
           ...input,
-          operation: { ...op, body: stampAutomaticReview(op.body, MAX_REVIEW_BODY) },
+          operation: {
+            ...op,
+            body: stampAutomaticReview(reviewBody(op.body, state), MAX_REVIEW_BODY),
+          },
         });
       });
 

@@ -287,6 +287,8 @@ const PullHead = Schema.Struct({
   merged: Schema.optional(Schema.Boolean),
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.Boolean),
+  /** Who opened it: this App's bot for a Dolly session's pull request. */
+  user: Schema.optional(Schema.Struct({ login: Schema.String })),
   mergeable: Schema.optional(Schema.NullOr(Schema.Boolean)),
   mergeable_state: Schema.optional(Schema.String),
   base: Schema.optional(Schema.Struct({ ref: Schema.String })),
@@ -838,8 +840,9 @@ export type PullChecks = {
   headSha: string;
   checks: CiCheck[];
   /**
-   * Whether the automatic review would skip this PR whatever its automation says: a draft, or a
-   * head branch in another repository (github-webhook.ts reviewEvent). Unset when unknown.
+   * Whether the automatic review would skip this PR whatever its automation says: a draft this App
+   * did not open (a session's PR is reviewed while it is a draft), or a head branch in another
+   * repository (github-webhook.ts reviewEvent). Unset when unknown.
    */
   unreviewable?: boolean;
   /** Whether the head merges cleanly into the base (see mergeability). Unset when not read. */
@@ -3564,6 +3567,7 @@ function makeGitHub(
 
   const pullChecks = Effect.fn("GitHub.pullChecks")(function* (repository: string, number: number) {
     const root = `/repos/${repository}`;
+    const connected = yield* read();
 
     const pull = yield* ciRead(repository, `${root}/pulls/${number}`).pipe(
       Effect.flatMap(decode(PullHead)),
@@ -3605,12 +3609,17 @@ function makeGitHub(
 
     if (pull.base) result.baseRef = pull.base.ref;
 
-    // As reviewEvent decides: a head in another repository, or a deleted one (null), isn't reviewed.
+    // As reviewEvent decides: a head in another repository, or a deleted one (null), isn't reviewed,
+    // and a draft is reviewed only while this App opened it (a session's PR is reviewed as a draft).
     const fork =
       pull.head.repo !== undefined &&
       pull.head.repo?.full_name.toLowerCase() !== repository.toLowerCase();
 
-    if (pull.draft === true || fork) result.unreviewable = true;
+    const sessionOwned =
+      pull.user !== undefined &&
+      pull.user.login.toLowerCase() === `${connected.app.slug}[bot]`.toLowerCase();
+
+    if ((pull.draft === true && !sessionOwned) || fork) result.unreviewable = true;
 
     return result;
   });

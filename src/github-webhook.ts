@@ -51,6 +51,8 @@ const ReviewEvent = Schema.Struct({
   number: Id,
   pull_request: Schema.Struct({
     draft: Schema.optional(Schema.Boolean),
+    /** Who opened the pull request: this App's bot for a Dolly session's. */
+    user: Schema.optional(Schema.Struct({ login: Actor })),
     head: Schema.Struct({
       sha: Sha,
       repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
@@ -376,7 +378,9 @@ export const verifyWebhook = Effect.fn("GitHub.verifyWebhook")(function* (
  * branch of the same repository. Every push is reviewed, so a fix gets its own review (the review
  * loop, see review-handoff.ts). The App opens the PRs Dolly sessions create, and those sessions were already
  * admitted, so its own PRs are reviewed like an allowed sender's. Other bots never are.
- * Drafts wait for ready_for_review; forks are never reviewed automatically.
+ * A draft is reviewed while it is one when this App opened it: a session's pull request opens as a
+ * draft, and its workers need the findings before it is marked ready. A draft someone else opened
+ * waits for ready_for_review. Forks are never reviewed automatically.
  */
 function reviewEvent(
   profile: typeof WebhookProfile.Type,
@@ -387,7 +391,7 @@ function reviewEvent(
     Schema.decodeUnknownOption(Schema.fromJsonString(ReviewEvent))(text),
   );
 
-  if (!value || value.pull_request.draft) return undefined;
+  if (!value) return undefined;
   const repository = value.repository.full_name.toLowerCase();
 
   if (value.pull_request.head.repo?.full_name.toLowerCase() !== repository) return undefined;
@@ -400,6 +404,13 @@ function reviewEvent(
       : profile.senders.some((login) => login.toLowerCase() === sender);
 
   if (!allowed) return undefined;
+
+  // A session's pull request opens as a draft and is reviewed while it is one; another author's
+  // draft is left alone until they mark it ready.
+  const session =
+    bot !== undefined && value.pull_request.user?.login.toLowerCase() === bot.toLowerCase();
+
+  if (value.pull_request.draft && !session) return undefined;
 
   const review: typeof GitHubReview.Type = {
     kind: "review",

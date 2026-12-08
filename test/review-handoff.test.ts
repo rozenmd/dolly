@@ -180,6 +180,22 @@ let reviewPrompts: string[] = [];
 /** The description GitHub reports for every pull request. */
 let pullBody = "";
 
+/**
+ * What the posting code's readiness read (GitHub.pullRequestSummary) reports: a ready pull request
+ * (mergeable, with passing checks) unless a test says otherwise.
+ */
+type PullFacts = {
+  draft: boolean;
+  mergeable: string;
+  checks: { state: string; count: number }[];
+};
+
+let pullFacts: PullFacts = {
+  draft: false,
+  mergeable: "MERGEABLE",
+  checks: [],
+};
+
 /** What Dolly posted to Slack's Web API. */
 let slackPosts: {
   method: string;
@@ -296,6 +312,9 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       return Response.json({
         data: { repository: { pullRequest: { reviewThreads: laterThreads(variables.number) } } },
       });
+
+    // The posting code's readiness read, before an automatic review goes up.
+    if (query.includes("isDraft")) return Response.json(pullSummary(variables.number));
 
     return Response.json({ data: { repository: { pullRequest: pullReview(variables.number) } } });
   }
@@ -493,6 +512,43 @@ function pullReview(number: number) {
     },
   };
 }
+
+/**
+ * What GitHub's GraphQL API reports for PR `number` to the posting code's readiness read
+ * (github.ts pullRequestSummary): its draft state, mergeability and the head's check counts.
+ */
+const pullSummary = (number: number) => ({
+  data: {
+    repository: {
+      pullRequest: {
+        state: "OPEN",
+        isDraft: pullFacts.draft,
+        title: "Change",
+        additions: 1,
+        deletions: 0,
+        changedFiles: 1,
+        headRefOid: github.heads[String(number)] ?? "a".repeat(40),
+        mergeable: pullFacts.mergeable,
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  contexts: {
+                    checkRunCountsByState: pullFacts.checks,
+                    statusContextCountsByState: [],
+                  },
+                },
+              },
+            },
+          ],
+        },
+        reviews: { nodes: [] },
+        reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+      },
+    },
+  },
+});
 
 /** GraphQL's id for the newest review Dolly stored on PR `number`, as a comment's review. */
 function currentReview(number: number) {
@@ -704,6 +760,7 @@ beforeEach(async () => {
   handoffs = [];
   reviewPrompts = [];
   pullBody = "Makes parse() accept a config file.";
+  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [] };
   slackPosts = [];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
@@ -1282,6 +1339,119 @@ it("never publishes a review of a head that moved while it ran", async () => {
   await expect.poll(() => reviewsSettled(16), { timeout: 15_000 }).toBe(true);
   expect(github.reviews).toEqual([]);
   expect(handoffs).toEqual([]);
+}, 60_000);
+
+it("opens a review with the pull request's state, never a merge claim the state contradicts", async () => {
+  // Each case: what the posting code reads, the review's own answer, and the line that must lead.
+  const cases = [
+    {
+      number: 31,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe to merge. Nothing else to say.",
+      opens: "Draft: not ready to merge. Nothing else to say.",
+    },
+    {
+      number: 32,
+      facts: { draft: false, mergeable: "CONFLICTING", checks: [] },
+      answer: "Safe to merge.",
+      opens: "Conflicts with its base: not ready to merge.",
+    },
+    {
+      number: 33,
+      facts: { draft: false, mergeable: "MERGEABLE", checks: [{ state: "IN_PROGRESS", count: 1 }] },
+      answer: "Safe to merge.",
+      opens: "Checks are still running on aaaaaaa: not ready to merge.",
+    },
+    {
+      number: 34,
+      facts: {
+        draft: true,
+        mergeable: "CONFLICTING",
+        checks: [
+          { state: "FAILURE", count: 1 },
+          { state: "SUCCESS", count: 1 },
+        ],
+      },
+      answer: "Safe once the P1 below is fixed.",
+      opens:
+        "Draft, conflicts with its base and checks are failing on aaaaaaa: not ready to merge.",
+    },
+  ];
+
+  for (const item of cases) {
+    github.number = item.number;
+    github.heads[String(item.number)] = "a".repeat(40);
+    pullFacts = item.facts;
+    verdicts.push(`${item.answer}\nVERDICT: verdict=comment blocking=0 findings=0 confidence=4`);
+    expect(await pullRequestHook("opened", item.number, "a".repeat(40))).toBe(202);
+    await expect
+      .poll(() => github.reviews.filter((review) => review.number === item.number).length, {
+        timeout: 15_000,
+      })
+      .toBe(1);
+    await expect.poll(() => reviewsSettled(item.number), { timeout: 15_000 }).toBe(true);
+
+    const posted = github.reviews.find((review) => review.number === item.number);
+
+    expect(posted?.body).toContain(`\n\n<!-- dolly:automatic-review -->`);
+    expect(posted?.body.slice(0, item.opens.length)).toBe(item.opens);
+    expect(posted?.body).not.toContain("Safe to merge");
+    expect(posted?.body).not.toContain("Safe once");
+  }
+}, 90_000);
+
+it("adds the state to the review body the agent published for an unready pull request", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 41;
+  github.heads["41"] = sha;
+  await opener();
+  // A draft, so the tool's own review body is rewritten before it is posted.
+  pullFacts = { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] };
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 41,
+      commit_id: sha,
+      body: "Safe to merge. The cache change is sound.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 41, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 41)?.body).toBe(
+    `Draft: not ready to merge. The cache change is sound.\n\n<!-- dolly:automatic-review -->`,
+  );
+}, 60_000);
+
+it("keeps a ready pull request's verdict as the reviewer wrote it", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 42;
+  github.heads["42"] = sha;
+  await opener();
+  // Mergeable, not a draft, its checks passed: the reviewer's own verdict stands.
+  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 2 }] };
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 42,
+      commit_id: sha,
+      body: "Safe to merge. No blocking findings in this diff.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 42, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 42)?.body).toBe(
+    `Safe to merge. No blocking findings in this diff.\n\n<!-- dolly:automatic-review -->`,
+  );
 }, 60_000);
 
 it("stops after the round cap with one comment on the PR and one wrap-up, and leaves PRs no session opened alone", async () => {
