@@ -1382,6 +1382,13 @@ it("opens a review with the pull request's state, never a merge claim the state 
       opens: "Checks are still running on aaaaaaa: not ready to merge.",
     },
     {
+      // GitHub hasn't worked out yet whether it merges: no claim either.
+      number: 36,
+      facts: { draft: false, mergeable: "UNKNOWN", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe to merge.",
+      opens: "GitHub hasn't worked out whether it merges cleanly: not ready to merge.",
+    },
+    {
       number: 34,
       facts: {
         draft: true,

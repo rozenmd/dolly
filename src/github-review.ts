@@ -156,9 +156,9 @@ function checkVerdict(checks: PullReadiness["checks"]): "failed" | "pending" | "
 
 /**
  * The line an automatic review opens with when the pull request is not ready to merge: a draft, a
- * conflict with its base, checks that failed or are still running on the reviewed head, or a head
- * that moved while the review ran. Undefined when it is ready, where the reviewer's own verdict
- * stands.
+ * conflict with its base (or a mergeability GitHub hasn't worked out yet), checks that failed or
+ * are still running on the reviewed head, or a head that moved while the review ran. Undefined when
+ * it is ready, where the reviewer's own verdict stands.
  *
  * This is written by the posting code, not the model, on purpose: a review of a draft, a conflicted
  * pull request or one whose checks are unsettled must never open with "Safe to merge", whatever the
@@ -175,6 +175,8 @@ export function reviewStateLine(state: ReviewPostState): string | undefined {
   if (state.draft) parts.push("draft");
 
   if (state.mergeable?.toUpperCase() === "CONFLICTING") parts.push("conflicts with its base");
+  else if (state.mergeable?.toUpperCase() !== "MERGEABLE")
+    parts.push("GitHub hasn't worked out whether it merges cleanly");
 
   // Another head has other checks: only the reviewed head's say anything about this review.
   if (state.head === state.reviewed) {
