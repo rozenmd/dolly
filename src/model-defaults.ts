@@ -327,12 +327,13 @@ export type SessionMetadata = {
   attentionSeenAt?: number;
   /**
    * The effort new children start with, normalised for each child's model when it spawns; absent,
-   * a child keeps the owner's default effort for new sessions, as before worker settings.
+   * a child keeps the owner's default effort for new sessions, as before worker settings. A spawned
+   * worker with none of its own hands its own current effort down instead (Coordination.spawn).
    */
   workerThinkingLevel?: Effort;
-  /** New children's speed; absent, standard. */
+  /** New children's speed; absent, standard (a spawned worker passes its own down instead). */
   workerSpeed?: Speed;
-  /** New children's auto-fallback; absent, the owner's default. */
+  /** New children's auto-fallback; absent, the owner's default (a spawned worker passes its own). */
   workerAutoFallback?: boolean;
 };
 
