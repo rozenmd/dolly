@@ -460,6 +460,7 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
     (
       await configure(parent, {
         workerModel: "claude-opus-5-5",
+        workerThinkingLevel: "low",
         workerFallbackModel: "gpt-6-sol",
       })
     ).status,
@@ -486,7 +487,12 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
   const grandchild = await spawn(child.id);
 
   expect(grandchild.model).toBe("claude-opus-5-5");
-  expect(await listed(grandchild.id)).toMatchObject({ model: "claude-opus-5-5" });
+  // And at the effort the child returns to ("low", the worker effort it was started with), not the
+  // effort it is on while its fallback runs.
+  expect(await listed(grandchild.id)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
 }, 30_000);
 
 /** The fallback record a session holds: the model it returns to, and the one it is on. */
