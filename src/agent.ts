@@ -5034,18 +5034,29 @@ export class Agent extends DurableObject<Env> {
 
       if (!stored || stored.fellBackTo === undefined) return stored;
 
-      const { fellBackTo: to, ...metadata } = stored;
-
       const fallback =
-        metadata.fallback === undefined
-          ? await this.legacyFallback(conversationId, to, metadata.speed)
+        stored.fallback === undefined
+          ? await this.legacyFallback(conversationId, stored.fellBackTo, stored.speed)
           : undefined;
 
-      const migrated: SessionMetadata = { ...metadata, ...(fallback && { fallback }) };
+      // One transaction for the drop and the record, and only over what is still there: a setting
+      // written while the transcript was read (promptedAt, a worker choice) is not overwritten.
+      return this.ctx.storage.transaction(async (tx) => {
+        const current = await tx.get<LegacyFallbackSession>(key);
 
-      await this.ctx.storage.put(key, migrated);
+        if (!current || current.fellBackTo === undefined) return current ?? stored;
 
-      return migrated;
+        const { fellBackTo: _legacy, ...metadata } = current;
+
+        const migrated: SessionMetadata = {
+          ...metadata,
+          ...(metadata.fallback === undefined && fallback && { fallback }),
+        };
+
+        await tx.put(key, migrated);
+
+        return migrated;
+      });
     });
 
   /**
