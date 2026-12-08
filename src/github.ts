@@ -249,6 +249,8 @@ const CheckRunOutput = Schema.NullOr(
 );
 
 const CheckRuns = Schema.Struct({
+  /** Every check run on the commit, so a page knows whether more follow. */
+  total_count: Schema.optional(Schema.Number),
   check_runs: Schema.Array(
     Schema.Struct({
       /** For GitHub Actions, the check run id is the job id read_job_log takes. */
@@ -599,6 +601,10 @@ const REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: In
 /** Thread pages read at most, so a pathological PR can't stall a review. */
 const MAX_THREAD_PAGES = 20;
 
+/** Check runs GitHub serves in one page, and the pages a head's checks are read over. */
+const CHECKS_PER_PAGE = 100;
+const MAX_CHECK_PAGES = 10;
+
 /** Whether each review thread is resolved or outdated, keyed by its first comment's REST id. */
 const THREAD_STATES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -877,14 +883,18 @@ export type CiCheck = {
   url?: string;
 };
 
-/** A completed check run's conclusions that mean it did not pass, as a gate words them. */
-const UNPASSED_CONCLUSIONS = new Set(["neutral", "skipped"]);
+/** A completed check run's conclusions that neither pass nor fail: the same rule pullReady uses. */
+const NEUTRAL_CONCLUSIONS = new Set(["neutral", "skipped"]);
 
 /**
  * Why a head commit's checks do not count as verified: one phrase per check that isn't a pass, or
- * a single phrase when the head has no checks at all. Only a completed check run whose conclusion
- * is `success`, or a commit status whose state is `success`, passes. A check waiting for a
- * person's approval is not a pass: nobody has approved that run yet.
+ * a single phrase when the head has no checks at all. A completed check run passes with `success`,
+ * `neutral` or `skipped` (the rule attention.ts pullReady applies to a rollup), and a commit status
+ * passes with `success`. Pending, failed and waiting for a person's approval are not passes.
+ *
+ * It judges the checks that have reported on the head. A required check that has not reported at
+ * all yet is invisible here: Dolly doesn't read branch protection, so a check nobody has started
+ * cannot be waited for.
  */
 export function checkGaps(checks: readonly CiCheck[]): string[] {
   if (checks.length === 0)
@@ -897,17 +907,14 @@ export function checkGaps(checks: readonly CiCheck[]): string[] {
     const conclusion = check.conclusion?.toLowerCase() ?? null;
     const name = `the '${check.name}' check`;
 
-    if (conclusion === "success" || (conclusion === null && status === "success")) continue;
+    if (conclusion === "success" || NEUTRAL_CONCLUSIONS.has(conclusion ?? "")) continue;
+
+    if (conclusion === null && status === "success") continue;
 
     if (conclusion === null && (status === "failure" || status === "error"))
       gaps.push(`${name} failed (${status})`);
     else if (status === "waiting") gaps.push(`${name} is waiting for a person's approval`);
-    else if (status === "completed")
-      gaps.push(
-        UNPASSED_CONCLUSIONS.has(conclusion ?? "")
-          ? `${name} completed ${conclusion}, which is not a pass`
-          : `${name} failed (${conclusion ?? "no conclusion"})`,
-      );
+    else if (status === "completed") gaps.push(`${name} failed (${conclusion ?? "no conclusion"})`);
     else gaps.push(`${name} is still ${status}`);
   }
 
@@ -1206,16 +1213,24 @@ export function ingressHook(url: string) {
 }
 
 /**
+ * GitHub's refusal of a draft this repository can't have (its plan offers drafts in public
+ * repositories only). Matched on the sentence GitHub sends, not on the word "draft": a branch named
+ * `draft-…` or a title mentioning one must not turn a real 422 into a silent retry.
+ */
+const DRAFT_UNSUPPORTED = /draft pull requests? (?:are|is) not supported/i;
+
+/**
  * Whether a create_pull_request failure is GitHub refusing a draft because this repository can't
- * have one (its plan offers drafts in public repositories only): a 422 that names the draft, so the
- * same request without it works.
+ * have one: a 422 with that sentence, so the same request without the draft works.
  */
 export function draftUnsupported(error: OperationError) {
   const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
     error.details,
   );
 
-  return Option.isSome(status) && status.value.status === 422 && /draft/i.test(error.message);
+  return (
+    Option.isSome(status) && status.value.status === 422 && DRAFT_UNSUPPORTED.test(error.message)
+  );
 }
 
 /**
@@ -2564,7 +2579,14 @@ function makeGitHub(
     number: number,
     pull: typeof PullHead.Type,
   ) {
-    const problems = checkGaps(yield* headChecks(repository, pull.head.sha));
+    const head = yield* headChecks(repository, pull.head.sha);
+    const problems = checkGaps(head.checks);
+
+    // A partial list of checks can't say they all passed: refuse on the limit rather than pass.
+    if (!head.complete)
+      problems.push(
+        `its head has more than ${MAX_CHECK_PAGES * CHECKS_PER_PAGE} check runs, more than this check reads, so which of them passed is unknown`,
+      );
 
     const merges = mergeability(pull.mergeable, pull.mergeable_state);
 
@@ -2578,9 +2600,11 @@ function makeGitHub(
     const { readiness } = yield* pullRequestSummary(repository, number);
     const threads = readiness.trustedThreads;
 
+    // Pull request reads stop at the first 100 review threads; a longer conversation is a limit,
+    // not a transient failure, so say so instead of asking for another try.
     if (!readiness.threadsComplete)
       problems.push(
-        "not every review thread could be read, so an unresolved finding may be hidden: try again",
+        "it has more review threads than this check reads (the first 100), so it can't rule out an unresolved finding: review the open threads on GitHub and resolve them",
       );
     else if (threads > 0)
       problems.push(
@@ -3189,6 +3213,19 @@ function makeGitHub(
             ok: false,
             code: "not_ready",
             message: `Not marking ${op.repository}#${op.number} ready: ${problems.join("; ")}. Fix these and call mark_pull_request_ready again.`,
+          };
+
+        // The gate verified one head; a push while it read would take a commit that is no longer
+        // the pull request's out of draft. Checked last, right before the write.
+        const current = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
+          Effect.flatMap(decode(PullHead)),
+        );
+
+        if (current.head.sha !== pull.head.sha)
+          return {
+            ok: false,
+            code: "head_moved",
+            message: `A new commit was pushed to ${op.repository}#${op.number} while checking (the head is now ${current.head.sha}, was ${pull.head.sha}): a new commit was pushed while checking; try again.`,
           };
       }
 
@@ -3871,21 +3908,34 @@ function makeGitHub(
     return yield* api(path, token);
   });
 
-  /** A head commit's check runs and commit statuses, as CI waits and the ready gate read them. */
+  /**
+   * A head commit's check runs, every page of them, and its commit statuses. `complete` says every
+   * check run was read: a head with more than {@link MAX_CHECK_PAGES} pages of them is a limit the
+   * ready gate refuses on rather than passing on a partial list.
+   */
   const headChecks = Effect.fn("GitHub.headChecks")(function* (repository: string, sha: string) {
     const root = `/repos/${repository}`;
+    const runs: Array<(typeof CheckRuns.Type)["check_runs"][number]> = [];
+    let complete = false;
 
-    const [runs, status] = yield* Effect.all([
-      ciRead(repository, `${root}/commits/${sha}/check-runs?per_page=100`).pipe(
-        Effect.flatMap(decode(CheckRuns)),
-      ),
-      ciRead(repository, `${root}/commits/${sha}/status`).pipe(
-        Effect.flatMap(decode(CombinedStatus)),
-      ),
-    ]);
+    for (let page = 1; page <= MAX_CHECK_PAGES && !complete; page++) {
+      const listing = yield* ciRead(
+        repository,
+        `${root}/commits/${sha}/check-runs?per_page=100&page=${page}`,
+      ).pipe(Effect.flatMap(decode(CheckRuns)));
 
-    return [
-      ...runs.check_runs.map((run) => ({
+      runs.push(...listing.check_runs);
+      complete =
+        listing.check_runs.length < CHECKS_PER_PAGE ||
+        (listing.total_count !== undefined && runs.length >= listing.total_count);
+    }
+
+    const status = yield* ciRead(repository, `${root}/commits/${sha}/status`).pipe(
+      Effect.flatMap(decode(CombinedStatus)),
+    );
+
+    const checks = [
+      ...runs.map((run) => ({
         name: run.name,
         status: run.status.toLowerCase(),
         conclusion: run.conclusion?.toLowerCase() ?? null,
@@ -3898,6 +3948,8 @@ function makeGitHub(
         url: entry.target_url ?? undefined,
       })),
     ] satisfies CiCheck[];
+
+    return { checks, complete };
   });
 
   const pullChecks = Effect.fn("GitHub.pullChecks")(function* (repository: string, number: number) {
@@ -3908,7 +3960,7 @@ function makeGitHub(
       Effect.flatMap(decode(PullHead)),
     );
 
-    const checks = yield* headChecks(repository, pull.head.sha);
+    const { checks } = yield* headChecks(repository, pull.head.sha);
 
     const state: PullRequestState =
       pull.merged || pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open";
