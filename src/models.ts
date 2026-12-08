@@ -133,8 +133,8 @@ export const DefaultModelSetting = Schema.Struct({
 
 /**
  * Per-session changes from the composer; each applies from the next model request.
- * The `worker*` fields are what spawn_task gives this session's new children: `workerModel` when the
- * call names no model, and the worker effort, speed and auto-fallback for every child. `null` clears
+ * The `worker*` fields are what this session's new children (spawn_task) start with: `workerModel` as
+ * their model, and the worker effort, speed and auto-fallback for every child. `null` clears
  * one, so children get what they did before it was set.
  */
 export const SessionSettings = Schema.Struct({
@@ -159,7 +159,7 @@ export const NewSession = Schema.Struct({
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
-  /** The model spawn_task gives this session's new children; absent inherits its own. */
+  /** The model this session's new children (spawn_task) start on; absent inherits its own. */
   workerModel: Schema.optional(SessionModel),
   /** Effort, speed and auto-fallback for its new children; absent keeps what children get today. */
   workerThinkingLevel: Schema.optional(ThinkingLevel),

@@ -712,8 +712,8 @@ it("accepts a Go worker model only while the account's list allows it", async ()
   ).toBe(409);
 }, 20_000);
 
-it("refuses a spawn_task model the account's Go list doesn't allow", async () => {
-  await saveKey(["kimi-k3.1-pro"]);
+it("refuses a spawn_task that names a model, even one the account's list allows, and creates no child", async () => {
+  await saveKey(["kimi-k3.1-pro", "glm-5.3"]);
   const bodies: string[] = [];
 
   mockFetch(async (input, init) => {
@@ -741,8 +741,9 @@ it("refuses a spawn_task model the account's Go list doesn't allow", async () =>
     .toContain("Could not spawn.");
 
   // The tool answered with the refusal, and no child was started.
-  expect(bodies[1]).toContain("isn't in your OpenCode Go models");
+  expect(bodies[1]).toContain("spawn_task refused");
   expect(bodies[1]).not.toContain("Spawned task");
+  expect((await (await call(`/sessions/${id}/children`)).json<{ total: number }>()).total).toBe(0);
 });
 
 it("refuses a send_to_session follow-up to a child on a Go model the list no longer allows", async () => {
