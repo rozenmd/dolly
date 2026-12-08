@@ -5064,6 +5064,9 @@ export class Agent extends DurableObject<Env> {
    * on the same worker model at the same effort and speed, not on the owner's defaults.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
+    // The fallback a child starts on: recorded in the same write, and noted once it commits.
+    let startedOn: { state: FallbackState; effort: Effort } | undefined;
+
     return this.ctx.storage
       .transaction(async (tx) => {
         const key = sessionMetadataKey(id);
@@ -5102,14 +5105,22 @@ export class Agent extends DurableObject<Env> {
         }
 
         if (start.startedOn && metadata?.fallback === undefined) {
-          patch.fallback = fallbackStart(
+          const state = fallbackStart(
             start.startedOn.from,
             start.startedOn.to,
             "unavailable",
             start.startedOn.returnThinkingLevel,
             start.fallbackTarget?.speed,
           );
-          this.fallbackReturns.set(String(id), { id, at: patch.fallback.returnAt });
+
+          patch.fallback = state;
+          this.fallbackReturns.set(String(id), { id, at: state.returnAt });
+          startedOn = {
+            state,
+            effort:
+              start.thinkingLevel ??
+              fallbackEffort(start.startedOn.to, start.fallbackTarget?.thinkingLevel),
+          };
         }
 
         if (!Object.keys(patch).length) return false;
@@ -5118,7 +5129,13 @@ export class Agent extends DurableObject<Env> {
         return true;
       })
       .then(async (changed) => {
-        if (changed) await this.rowsChanged("writer:child", [String(id)]);
+        if (!changed) return;
+
+        await this.rowsChanged("writer:child", [String(id)]);
+
+        // A worker that starts on its fallback says so in its transcript, as a session that does.
+        if (startedOn)
+          await Effect.runPromise(this.fallbackNote(id, startedOn.state, startedOn.effort));
       });
   }
 
@@ -5487,6 +5504,10 @@ export class Agent extends DurableObject<Env> {
             ...worker,
           } satisfies SessionMetadata),
         );
+
+        // A session that starts on its fallback says so in its transcript, as one that moves onto
+        // it mid-run does, so the owner sees why its model isn't the one they configured.
+        if (startedOn) yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
 
         if (workspace)
           this.ctx.waitUntil(
