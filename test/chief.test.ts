@@ -271,20 +271,26 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
-  // Workers are cheap, so each separate job gets its own and they run in parallel: never a queue
-  // behind a busy worker and never a list of jobs for one.
-  expect(bodies[0]).toContain("Workers are cheap to start");
-  expect(bodies[0]).toContain("give each self-contained piece of work its own fresh session");
-  expect(bodies[0]).toContain("Never queue a job behind a busy worker or hand one a list of jobs");
+  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  expect(bodies[0]).toContain("For work no orchestrator covers");
+  expect(bodies[0]).toContain("cheap to start");
+  expect(bodies[0]).toContain("own fresh worker");
+  expect(bodies[0]).toContain("in parallel");
   expect(bodies[0]).toContain(
-    "a failing check or review finding that no live worker owns, screenshots and an independent read each get their own worker as soon as they are known",
+    "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
-  // A session is kept for follow-ups on its own branch or pull request, and retitles for other work.
-  expect(bodies[0]).toContain(
-    "Keep a session for follow-ups on the branch, pull request or Slack thread it already owns",
-  );
+  expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
+  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  // Follow-ups go to the session that owns the work; a separate job on its branch goes fresh.
+  expect(bodies[0]).toContain("the task, pull request, branch or thread it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");
-  expect(bodies[0]).toContain("a session handed different work retitles itself first");
+  expect(bodies[0]).toContain("a separate job on that branch");
+  expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
+  expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
+  // A worker joining an existing pull request takes `branch`, and shares its files.
+  expect(bodies[0]).toContain("`branch` set to its branch");
+  expect(bodies[0]).toContain("split the files between them");
+  expect(bodies[0]).toContain("merge or rebase onto it");
   expect(bodies[0]).not.toContain(
     "send it the follow-up with send_to_session instead of starting another",
   );
@@ -534,25 +540,25 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   expect(bodies[0]).not.toContain("Do small, quick things");
-  // Workers are cheap, so each separate job gets its own fresh one, in parallel: never a queue
-  // behind a busy worker and never a list of jobs for one.
-  expect(bodies[0]).toContain("Workers are cheap to start");
+  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  expect(bodies[0]).toContain("cheap to start");
+  expect(bodies[0]).toContain("own fresh worker");
+  expect(bodies[0]).toContain("in parallel");
   expect(bodies[0]).toContain(
-    "give each its own fresh worker with spawn_task and run them in parallel",
+    "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
-  expect(bodies[0]).toContain("Never queue a job behind a busy worker or hand one a list of jobs");
-  expect(bodies[0]).toContain("that no live worker owns, screenshots and an independent read");
-  expect(bodies[0]).toContain("each get their own worker as soon as they are known");
-  // It keeps a worker for follow-ups on its own pull request or branch, and retitles for other work.
-  expect(bodies[0]).toContain(
-    "Keep a worker for follow-ups on the pull request or branch it already owns",
-  );
+  expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
+  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  // Follow-ups go to the worker that owns the work; a separate job on its branch goes fresh.
+  expect(bodies[0]).toContain("the task, pull request or branch it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");
-  expect(bodies[0]).toContain("a worker handed different work retitles itself first");
-  // Workers sharing one branch get their files split in their briefs and pull before pushing.
-  expect(bodies[0]).toContain(
-    "When several workers share one branch, split the files between them and say so in each brief, and have each pull before pushing",
-  );
+  expect(bodies[0]).toContain("a separate job on that branch");
+  expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
+  expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
+  // A worker joining an existing pull request takes `branch`, and shares its files.
+  expect(bodies[0]).toContain("`branch` set to its branch");
+  expect(bodies[0]).toContain("split the files between them");
+  expect(bodies[0]).toContain("merge or rebase onto it");
   expect(bodies[0]).not.toContain(
     "send it the follow-up with send_to_session instead of starting another",
   );
