@@ -242,6 +242,9 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
       workerThinkingLevel: null,
       workerSpeed: null,
       workerAutoFallback: null,
+      workerFallbackModel: null,
+      workerFallbackThinkingLevel: null,
+      workerFallbackSpeed: null,
     },
   });
 });
