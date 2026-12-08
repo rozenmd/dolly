@@ -130,6 +130,17 @@ async function connectClaude() {
   });
 }
 
+/** Connects OpenCode Go with a list read just now, so no background read of the list starts. */
+async function connectGo() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
+    await state.storage.put("opencode-go:models", {
+      ids: ["deepseek-v4.1"],
+      fetchedAt: Date.now(),
+    });
+  });
+}
+
 /** Moves a session's stored return time, as if the provider's reset time had passed. */
 const setReturnAt = (id: string, returnAt: number) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -296,6 +307,7 @@ it("does not switch on an overloaded 429 when no fallback is set: it fails visib
 
 it("never selects a model other than the session's own or the owner's fallback, with every provider connected", async () => {
   await connectClaude();
+  await connectGo();
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -326,6 +338,9 @@ it("never selects a model other than the session's own or the owner's fallback, 
   const moved = (await entriesOf(chosen.id, FALLBACK_ENTRY)).map((note) => note.to);
   expect(moved).toEqual(["claude-opus-5-5"]);
   expect(await listed(chosen.id)).toMatchObject({ model: "claude-opus-5-5" });
+
+  // OpenCode Go is connected and runnable throughout, and nothing was ever sent to it.
+  expect(hosts).not.toContain("opencode.ai");
 }, 40_000);
 
 it("refuses a fallback that's switched off by auto-fallback, and names the switch", async () => {
@@ -506,7 +521,7 @@ it("keeps the session on its fallback until the wait has passed", async () => {
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 }, 40_000);
 
-it("starts a session on its fallback when its own model can't run, and refuses it when neither can", async () => {
+it("starts a session on its fallback when its own model can't run, and refuses the message while no fallback is set", async () => {
   await connectClaude();
   const hosts: string[] = [];
 
