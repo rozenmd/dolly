@@ -7,12 +7,12 @@
  * which would reclassify it as Slack-rooted and strip its tools; its Slack state lives in
  * `SlackChiefThreads` below instead.
  *
- * Later answers (a worker's report, a scheduled prompt, a wait's wake-up) reach the thread through
- * recorded origins, never by reading the model's text: when the chief, in a run answering a Slack
- * thread, spawns a task, messages a session, schedules a prompt or registers a wait, agent.ts
- * records that thread against the source (`originKey`). A later input from that source is matched
- * by its submission's request id, which only the server writes, and the run it joins posts its
- * answer to the thread too.
+ * Later answers (a worker's report) reach the thread through recorded origins, never by reading
+ * the model's text: when the chief, in a run answering a Slack message, spawns a task or messages
+ * a session, agent.ts records that message as the origin of the work it handed over (`originKey`).
+ * The report the work sends back is matched by the server-written request id it carries, the run
+ * it starts posts its answer to that message's thread, and the record is deleted as it is used:
+ * one Slack message, at most one later answer.
  */
 import { defineDoc, type EntryRecord } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
@@ -40,18 +40,34 @@ export type SlackEntryData = typeof SlackEntryData.Type;
 export const decodeSlackEntry = (data: EntryRecord["data"]) =>
   Option.getOrUndefined(Schema.decodeUnknownOption(SlackEntryData)(data));
 
-/** How long a thread keeps receiving the chief's later answers after its last message or post. */
+/**
+ * How long what Dolly knows about a Slack thread outlives its last message or post: which threads
+ * are known, a thread carried to the next answer, receipts, and a recorded origin that was never
+ * used. It is not how long the chief keeps posting there: a later answer needs a recorded origin,
+ * and that is used once (agent.ts, slack-inbox.ts).
+ */
 export const SLACK_THREAD_QUIET_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type ChiefThread = { channel: string; threadTs: string; at: number };
 
-/** A source of later input (a spawned task, a session, a scheduled prompt, a wait) → its threads. */
+/** A source of later input (a spawned task, a session it messaged) → the Slack message it serves. */
 export type SlackOrigin = {
-  threads: string[];
+  /** The Slack channel and thread of the message the work was routed from. */
+  channel: string;
+  threadTs: string;
+  /** The ts of that Slack message: the link's identity, consumed by the one answer it sends. */
+  message: string;
   at: number;
   /** A task the chief spawned: the origin ends if it is no longer among the chief's children. */
   child?: boolean;
 };
+
+/**
+ * How many Slack messages one source may have waiting for an answer. A report answers the oldest
+ * first; a source asked for more than this stops linking the oldest, so those messages get no
+ * later answer instead of an answer meant for another message.
+ */
+export const SLACK_ORIGINS_PER_SOURCE = 8;
 
 /** A Slack thread whose run ended with nothing to say, and the messages still showing :eyes:. */
 export type CarriedThread = { channel: string; threadTs: string; messages: string[]; at: number };
@@ -61,7 +77,11 @@ export type SlackChiefState = {
   threads: Record<string, ChiefThread>;
   /** `channel:ts` of each admitted Slack message → when, so a Slack retry is admitted once. */
   events: Record<string, number>;
-  origins: Record<string, SlackOrigin>;
+  /**
+   * `session:<id>` of work the chief handed over → the Slack messages that asked for it, oldest
+   * first. A report answers the oldest, the message whose work is the one reporting.
+   */
+  origins: Record<string, SlackOrigin[]>;
   /** `answer:thread` → when that answer was claimed for that thread, so it is posted once. */
   replied: Record<string, number>;
   /**
@@ -74,28 +94,59 @@ export type SlackChiefState = {
 
 export const SlackChiefThreads = defineDoc<SlackChiefState>({
   kind: "app.slack-chief-threads",
-  version: 1,
+  version: 2,
   scope: "session",
   initial: () => ({ threads: {}, events: {}, origins: {}, replied: {}, carried: {} }),
+  /**
+   * Version 1 remembered every live thread of a Slack turn against a source and never used the
+   * link up, so any later answer of the chief could reach Slack. Those links are dropped, not
+   * migrated: a thread receives only what was routed to it after this version, which is safer
+   * than guessing which old link was still meant for one more answer. Everything else is kept,
+   * including a carried thread: version 1 already stored those in the shape version 2 reads, and
+   * clearing them would leave a message with no direct reply and its :eyes: reaction forever.
+   */
+  // SAFETY: the stored value is this document's own version 1 state; only the shape of `origins`
+  // changed, and it is replaced here rather than read. Every other field is unchanged in version 2.
+  migrate: (value) => ({ ...(value as SlackChiefState), origins: {} }),
   checkpointWhen: () => false,
 });
 
-/** Whether a thread may still receive later answers. */
-export const threadLive = (state: SlackChiefState, key: string, now: number) => {
-  const thread = state.threads[key];
+/** The Slack thread a recorded origin answers. */
+export const originThread = (origin: SlackOrigin) => ({
+  channel: origin.channel,
+  threadTs: origin.threadTs,
+});
 
-  return thread !== undefined && now - thread.at < SLACK_THREAD_QUIET_MS;
-};
+/**
+ * The Slack message a turn's routed work belongs to: the newest message of the turn's Slack
+ * inputs, when they all came from one thread. A turn that answered several threads at once does
+ * not say which one asked for the work, so it records none: a thread never receives an answer
+ * that a different thread's message caused.
+ */
+export function slackOriginOf(
+  messages: readonly { channel: string; threadTs: string; ts: string }[],
+) {
+  if (!messages.length) return undefined;
 
-/** Drop quiet threads, the origins left with none, and old receipts and claims. */
+  const [first] = messages;
+
+  if (!messages.every((one) => one.channel === first.channel && one.threadTs === first.threadTs))
+    return undefined;
+
+  return messages.reduce((newest, one) => (Number(one.ts) > Number(newest.ts) ? one : newest));
+}
+
+/** Drop quiet threads, stale origins and carries, and old receipts and claims. */
 export function pruneSlackChief(state: SlackChiefState, now: number) {
   for (const [key, thread] of Object.entries(state.threads))
     if (now - thread.at >= SLACK_THREAD_QUIET_MS) delete state.threads[key];
 
-  for (const [key, origin] of Object.entries(state.origins)) {
-    const live = origin.threads.filter((thread) => threadLive(state, thread, now));
+  // An origin is used once and deleted when it is; an unused one still stops being live, so a
+  // report that arrives long after its Slack message cannot reopen the thread.
+  for (const [key, waiting] of Object.entries(state.origins)) {
+    const live = waiting.filter((origin) => now - origin.at < SLACK_THREAD_QUIET_MS);
 
-    if (live.length) origin.threads = live;
+    if (live.length) state.origins[key] = live;
     else delete state.origins[key];
   }
 
@@ -109,20 +160,13 @@ export function pruneSlackChief(state: SlackChiefState, now: number) {
 
 /**
  * The source a later input came from, by its submission's request id (which only the server
- * writes): a scheduled prompt, a wait's wake-up, or a session's message or failure notice. A
- * session's message is attributed by the fixed header the server wrote above it, and only under
- * coordination's `session-message:` request id, so text typed elsewhere can't claim a sender.
+ * writes): a session's report, or its failure notice. A report is attributed by the fixed header
+ * the server wrote above it, and only under coordination's `session-message:` request id, so text
+ * typed elsewhere can't claim a sender. Other inputs (a scheduled prompt, a wait, an automation)
+ * have no source a Slack message asked for, and never answer a thread.
  */
 export function originKey(requestId: string | undefined, text: string) {
   if (!requestId) return undefined;
-
-  const scheduled = /^schedule:(.+)$/.exec(requestId);
-
-  if (scheduled) return `schedule:${scheduled[1]}`;
-
-  const wait = /^(?:ci-wait|session-wait):(.+)$/.exec(requestId);
-
-  if (wait) return `wait:${wait[1]}`;
 
   const failure = /^worker-failure:([^:]+):/.exec(requestId);
 
