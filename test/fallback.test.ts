@@ -3,7 +3,7 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
-import { mockFetch } from "./titles";
+import { TEST_TITLE, mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
 import { fallbackEffort, modelError, resetAt } from "../src/model-capabilities";
 import { FALLBACK_ENTRY, MODEL_NOTICE_ENTRY, type SessionMetadata } from "../src/model-defaults";
@@ -495,6 +495,67 @@ it("starts a session on its fallback when its own model can't run, and refuses i
   const [note] = await entriesOf(id, FALLBACK_ENTRY);
   expect(note).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" });
 }, 40_000);
+
+it("doesn't start a session on its fallback while auto-fallback is off", async () => {
+  await connectClaude();
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  const hosts: string[] = [];
+
+  mockFetch(async (url) => {
+    hosts.push(new URL(String(url)).hostname);
+
+    return claudeReply("Should not run");
+  });
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol", autoFallback: false })
+  ).json<{ id: string }>();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  const refused = await call(`/sessions/${id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused.status).not.toBe(202);
+  const text = await refused.text();
+  expect(text).toContain("gpt-6-sol can't run");
+  expect(text).toContain("Auto-fallback is off");
+  expect(hosts).toEqual([]);
+  expect(await entriesOf(id, FALLBACK_ENTRY)).toEqual([]);
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+}, 30_000);
+
+it("titles new sessions on the fallback's provider while the saved default can't run", async () => {
+  await connectClaude();
+  await call("/settings/model", "PUT", { model: "gpt-6-sol", fallbackModel: "claude-opus-5-5" });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  mockFetch(async () => claudeReply("Finished on Claude"));
+
+  const created = await call("/sessions", "POST", {});
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{ id: string }>();
+
+  await send(id, "Plan the billing migration\nWith a rollback plan");
+  await answered(id, "Finished on Claude");
+
+  await expect
+    .poll(
+      async () =>
+        (await (await call("/sessions")).json<{ id: string; title?: string }[]>()).find(
+          (session) => session.id === id,
+        )?.title,
+      { timeout: 10_000 },
+    )
+    .toBe(TEST_TITLE);
+}, 30_000);
 
 it("refuses a fallback that is not a catalogued model's saved effort, and runs at the default below Medium", async () => {
   expect(fallbackEffort("gpt-6.2-sol", "off")).toBe("medium");

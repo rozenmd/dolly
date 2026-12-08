@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { resetStorage } from "./storage";
+import type { SessionMetadata } from "../src/model-defaults";
 
 /**
  * The worker settings beside the worker model: the effort, speed and auto-fallback an
@@ -320,4 +321,36 @@ it("refuses children when their saved worker model can't run and no worker fallb
     model: "gpt-6-sol",
     thinkingLevel: "low",
   });
+});
+
+it("starts children on the parent's configured model, not the fallback the parent is on", async () => {
+  const parent = await root({ model: "gpt-6-luna" });
+
+  // The parent was configured for gpt-6-sol and is on its fallback, gpt-6-luna, until it returns.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const conversation = await state.storage.get<string>(`session:${parent}`);
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<SessionMetadata>(key);
+    const now = Date.now();
+
+    await state.storage.put(key, {
+      ...metadata,
+      fallback: {
+        from: "gpt-6-sol",
+        to: "gpt-6-luna",
+        reason: "usage",
+        at: now,
+        returnAt: now + 3_600_000,
+        returnThinkingLevel: "medium",
+        speed: "standard",
+      },
+    });
+  });
+
+  const child = await spawn(parent);
+
+  await expect
+    .poll(() => requests.find((request) => request.task === child.task)?.model, { timeout: 4000 })
+    .toBe("gpt-6-sol");
+  expect(await listed(child.id)).toMatchObject({ model: "gpt-6-sol" });
 });

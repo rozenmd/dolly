@@ -1536,7 +1536,7 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
   });
 }, 30000);
 
-it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {
+it("validates the worker model and refuses children when its subscription is gone", async () => {
   mockFetch(async () => answer());
   const parent = await root();
 
@@ -1576,14 +1576,24 @@ it("validates the worker model and falls back to the parent's model when its sub
 
   expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
 
-  // The subscription is disconnected later: the spawn still succeeds, on the parent's model.
+  // The subscription is disconnected later: with no worker fallback the spawn is refused with the
+  // reason. A child never takes the parent's model in place of its worker model.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
-  expect((await spawn(parent, "Falls back")).model).toBe((await listed(parent)).model);
-  expect((await spawn(orchestrator, "Falls back too")).model).toBe(
-    (await listed(orchestrator)).model,
-  );
+
+  for (const [session, model] of [
+    [parent, "claude-opus-5-5"],
+    [orchestrator, "claude-sonnet-5-5"],
+  ] as const) {
+    const blocked = await post(`${session}/children`, {
+      content: "Refused",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(blocked.status).not.toBe(202);
+    expect(await blocked.text()).toContain(`${model} can't run`);
+  }
 }, 20000);
 
 it("checks the subscription of the model a child will actually get, and keeps retries idempotent", async () => {

@@ -2582,7 +2582,20 @@ export class Agent extends DurableObject<Env> {
 
     const { connected, goModels } = access;
     const secrets = await this.titleSecrets();
-    const defaultProvider = modelProvider(effectiveDefaultModel(stored.model, connected, goModels));
+    const configured = effectiveDefaultModel(stored.model, connected, goModels);
+
+    // Titles use the provider a new session actually starts on: the default's fallback while the
+    // default can't run.
+    const start = startModel(
+      configured,
+      fallbackChoice(stored),
+      connected,
+      goModels,
+      "Settings > Models",
+      stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+    );
+
+    const defaultProvider = modelProvider("model" in start ? start.model : configured);
 
     if (!connected[defaultProvider])
       return {
@@ -4545,6 +4558,7 @@ export class Agent extends DurableObject<Env> {
           connected,
           goModels,
           "Settings > Models",
+          stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
         );
 
         if ("error" in start) return start;
@@ -4862,14 +4876,17 @@ export class Agent extends DurableObject<Env> {
    * What a session's worker settings give its new children (Coordination.spawn). The saved worker
    * model is used while it runs; when it can't, the session's worker fallback is, and with none the
    * spawn is refused with the reason, so a child never takes the parent's model. With no worker
-   * model saved, children run on the parent's model, as they always have. The effort, speed and
-   * auto-fallback are passed as saved, and the fallback is what a child keeps.
+   * model saved, children run on the parent's model, as they always have, but on the model it is
+   * configured for while it runs on its own fallback. A worker fallback is used only while
+   * auto-fallback permits it. The effort, speed and auto-fallback are passed as saved, and the
+   * fallback is what a child keeps.
    */
   private workerSettings(conversationId: ConversationId): Promise<WorkerSettings> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const metadata = yield* this.sessionMetadata(conversationId);
         const { connected, goModels } = yield* this.modelAccess;
+        const defaults = yield* this.storedDefaults();
         const fallback = workerFallbackChoice(metadata);
 
         const settings: WorkerSettings = {
@@ -4881,7 +4898,9 @@ export class Agent extends DurableObject<Env> {
           ...(fallback && { fallback }),
         };
 
-        const saved = metadata?.workerModel;
+        // With no worker model saved, children run on the parent's configured model: the one it
+        // returns to while it is on its own fallback, never the fallback itself.
+        const saved = metadata?.workerModel ?? metadata?.fallback?.from;
 
         if (saved === undefined) return settings;
 
@@ -4891,6 +4910,7 @@ export class Agent extends DurableObject<Env> {
           connected,
           goModels,
           "this session's Workers menu",
+          metadata?.workerAutoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
         );
 
         if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
@@ -5249,6 +5269,8 @@ export class Agent extends DurableObject<Env> {
         const defaultModel = effectiveDefaultModel(defaults.model, connected, goModels);
 
         // The owner's default starts the session, or its fallback when it can't run; a model picked here is refused.
+        const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
+
         const start =
           model === undefined
             ? startModel(
@@ -5257,13 +5279,13 @@ export class Agent extends DurableObject<Env> {
                 connected,
                 goModels,
                 "Settings > Models",
+                autoFallback,
               )
             : undefined;
 
         if (start && "error" in start) return { error: start.error };
 
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
-        const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
         const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(
           start?.model ?? model ?? defaultModel,
@@ -5427,6 +5449,7 @@ export class Agent extends DurableObject<Env> {
       connected,
       goModels,
       "Settings > Models",
+      stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
     );
 
     if ("error" in start) return start;
@@ -7655,7 +7678,15 @@ export class Agent extends DurableObject<Env> {
         const meta = yield* this.sessionMetadata(conversation.value.id);
         const choice = meta?.spawned === true ? meta.fallbackTarget : fallbackChoice(defaults);
         const configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
-        const start = startModel(configured, choice, connected, goModels, "Settings > Models");
+
+        const start = startModel(
+          configured,
+          choice,
+          connected,
+          goModels,
+          "Settings > Models",
+          meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+        );
 
         if ("error" in start) return { error: start.error };
 

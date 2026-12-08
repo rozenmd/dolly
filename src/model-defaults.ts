@@ -194,8 +194,9 @@ export type StartModel =
 
 /**
  * Where a session or worker starts: its configured model while that runs now; otherwise the
- * owner's fallback when one is set and runs now; otherwise an error that names the model, why it
- * can't run, and where to set a fallback. `where` names that place for this kind of session.
+ * owner's fallback when one is set, auto-fallback permits the switch and it runs now; otherwise an
+ * error that names the model, why it can't run, and what to change. `where` names the place a
+ * fallback is set for this kind of session.
  */
 export function startModel(
   configured: string,
@@ -203,10 +204,17 @@ export function startModel(
   connected: Connected,
   goModels: readonly string[],
   where: string,
+  autoFallback: boolean,
 ): StartModel {
   const reason = modelUnavailable(configured, connected, goModels);
 
   if (!reason) return { model: configured };
+
+  // Auto-fallback only permits the switch: with it off, a set fallback is never used.
+  if (fallback && !autoFallback)
+    return {
+      error: `${configured} can't run: ${reason}. Auto-fallback is off, so it doesn't move onto its fallback, ${fallback.model}. Turn auto-fallback on, or choose another model.`,
+    };
 
   if (fallback && modelAvailable(fallback.model, connected, goModels))
     return { model: fallback.model, fallback: { from: configured, reason } };
