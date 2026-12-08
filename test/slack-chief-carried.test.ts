@@ -10,10 +10,13 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { ingress } from "../src/ingress";
 import { SlackChiefThreads } from "../src/slack-chief";
 import { SLACK_INTERRUPTED_TEXT } from "../src/slack-inbox";
+import { Live, Snapshot } from "../src/transcript";
 import { SlackIngress } from "../src/slack-ingress";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -258,19 +261,60 @@ async function chiefRecord() {
   );
 }
 
-/** The chief's transcript entries, as the web app reads them. */
-async function chiefEntries() {
+/** The chief's session snapshot, as the web app reads it. */
+async function chiefSnapshot() {
   const record = await chiefRecord();
   const response = await SELF.fetch(`https://worker/api/sessions/${record?.session}`, { headers });
 
-  return (await response.json<{ entries: { kind: string; data?: unknown; model?: unknown[] }[] }>())
-    .entries;
+  return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(await response.text());
 }
 
-/** Wait for the chief's run to finish, by the answer it left in the transcript. */
-async function chiefAnswered(answer: string) {
+/**
+ * Wait until the chief's run has ended with `answer` in its transcript. Its background tasks, such
+ * as a spawned worker still working, may run on: only the run and its answer are waited for.
+ */
+async function chiefRunEnded(answer: string) {
   await expect
-    .poll(async () => JSON.stringify(await chiefEntries()).includes(answer), { timeout: 20_000 })
+    .poll(
+      async () => {
+        const snapshot = await chiefSnapshot();
+
+        const live = Option.getOrUndefined(
+          Schema.decodeUnknownOption(Live)(snapshot.docs["pi.live"]),
+        );
+
+        return (
+          live !== undefined &&
+          live.run === undefined &&
+          snapshot.entries.some((entry) =>
+            (entry.model ?? []).some((message) => JSON.stringify(message.content).includes(answer)),
+          )
+        );
+      },
+      { timeout: 20_000 },
+    )
+    .toBe(true);
+}
+
+/**
+ * As `chiefRunEnded`, and then every task the run left in its background context has finished: the
+ * run-end relay and the Slack reply it starts post after the run. A test asserting that nothing was
+ * posted must not race the run it is about.
+ */
+async function chiefAnswered(answer: string) {
+  await chiefRunEnded(answer);
+
+  // The run-end relay and the reply it starts run after the run itself: wait until the chief's
+  // background context has no live task left, so a post that is still coming has happened.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(
+          env.AGENT.getByName("owner"),
+          async () => (await harnesses.at(-1)!.inspect(BACKGROUND_CONTEXT)).tasks.length === 0,
+        ),
+      { timeout: 20_000 },
+    )
     .toBe(true);
 }
 
@@ -462,7 +506,8 @@ it("carries the thread when the cut-short turn routed work, and the report answe
     })
     .toEqual(["1900.1"]);
 
-  await chiefAnswered("A private answer");
+  // The web prompt's answer stays in the web app: no Slack message was in that run.
+  await chiefRunEnded("A private answer");
   expect(replies()).toHaveLength(0);
 
   // The report is the thread's one answer: it closes the carry and takes the :eyes: off with it.

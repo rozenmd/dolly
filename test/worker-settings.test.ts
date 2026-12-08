@@ -460,13 +460,14 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
     (
       await configure(parent, {
         workerModel: "claude-opus-5-5",
+        workerThinkingLevel: "low",
         workerFallbackModel: "gpt-6-sol",
       })
     ).status,
   ).toBe(200);
 
   // Claude goes away: the child starts on the worker fallback, and is configured on the worker
-  // model it returns to, so its own children are not pinned to the fallback.
+  // model it returns to, so its own children run on that, not the fallback.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -474,17 +475,24 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
   const child = await spawn(parent);
 
   expect(child.model).toBe("gpt-6-sol");
-  expect(await listed(child.id)).toMatchObject({
-    model: "gpt-6-sol",
-    workerModel: "claude-opus-5-5",
-  });
+  // Nothing is pinned onto the child: what its own children start on is its own setting, resolved
+  // at each spawn, so the child shows only the model it is running on.
+  expect(await listed(child.id)).toMatchObject({ model: "gpt-6-sol" });
 
   // Claude is back: the grandchild runs on the model the child is configured on.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", credential);
   });
 
-  expect((await spawn(child.id)).model).toBe("claude-opus-5-5");
+  const grandchild = await spawn(child.id);
+
+  expect(grandchild.model).toBe("claude-opus-5-5");
+  // And at the effort the child returns to ("low", the worker effort it was started with), not the
+  // effort it is on while its fallback runs.
+  expect(await listed(grandchild.id)).toMatchObject({
+    model: "claude-opus-5-5",
+    thinkingLevel: "low",
+  });
 }, 30_000);
 
 /** The fallback record a session holds: the model it returns to, and the one it is on. */
