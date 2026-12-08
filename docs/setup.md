@@ -140,6 +140,13 @@ The first GitHub account that signs in owns this Dolly.
 3. Approve Dolly in ChatGPT. ChatGPT then opens a page that does not load.
 4. Copy the full address of that page. Paste it into Dolly and choose **Connect**.
 
+**Codex** in **Settings → Models** is a second way onto the same ChatGPT plan: the sign-in the
+Codex CLI uses. Choose **Sign in** next to Codex, open `auth.openai.com/codex/device`, enter the
+code Dolly shows and approve it. Codex is stored as its own credential, so both sign-ins can be
+connected at once; a **ChatGPT models use** choice appears when they are, and it defaults to
+**Sign in with ChatGPT**. OpenAI has been observed to reject Codex requests that come from a
+Cloudflare Worker, so **Sign in with ChatGPT** remains the supported way to connect ChatGPT.
+
 To use Claude instead, see [step 7](#7-optional-use-claude-instead-of-chatgpt).
 
 **Check:** **Connect a model** shows a check mark.

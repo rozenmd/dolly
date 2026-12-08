@@ -187,3 +187,133 @@ it("reports ChatGPT as connected without contacting OpenAI, since connected apps
   await call("/auth/chatgpt", "DELETE");
   expect((await usage())["openai"]).toMatchObject({ connected: false, usage: null });
 });
+
+/** A Codex SSE stream answering `text` with the plan's limit headers on the response. */
+function codexReply(text: string, headers: Record<string, string>) {
+  const message = {
+    type: "message",
+    id: "msg_usage",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    { type: "response.created", response: { id: "resp_usage", status: "in_progress", output: [] } },
+    {
+      type: "response.output_text.delta",
+      output_index: 0,
+      content_index: 0,
+      item_id: "msg_usage",
+      delta: text,
+    },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_usage",
+        status: "completed",
+        output: [message],
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          total_tokens: 2,
+          input_tokens_details: { cached_tokens: 0 },
+        },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream", ...headers } },
+  );
+}
+
+it("reports the Codex sign-in's limits from its response headers, then live from its usage endpoint", async () => {
+  const codexAccess = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-codex" }, exp: 9_999_999_999 }))}.signature`;
+
+  // The Codex credential and the owner's choice, as a completed sign-in would leave them.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai-codex", {
+      type: "oauth",
+      access: codexAccess,
+      refresh: "codex-refresh",
+      expires: Date.now() + 3_600_000,
+      signIn: "codex",
+      accountId: "acct-codex",
+    });
+    await state.storage.put("chatgpt:sign-in", "codex");
+  });
+  // A fresh instance reads the saved sign-in (an owner signs in through the API, which does this).
+  await abortAllDurableObjects();
+
+  const reset5h = Math.floor(Date.now() / 1000) + 2 * 3600;
+
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/wham/usage")) {
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${codexAccess}`);
+      expect(new Headers(init?.headers).get("chatgpt-account-id")).toBe("acct-codex");
+
+      return Response.json({
+        rate_limit: {
+          primary_window: {
+            used_percent: 55,
+            limit_window_seconds: 18_000,
+            reset_at: reset5h,
+          },
+          secondary_window: {
+            used_percent: 10,
+            limit_window_seconds: 604_800,
+            reset_after_seconds: 86_400,
+          },
+        },
+      });
+    }
+
+    expect(String(url)).toBe("https://chatgpt.com/backend-api/codex/responses");
+
+    return codexReply("hello", {
+      "x-codex-primary-used-percent": "40",
+      "x-codex-primary-window-minutes": "300",
+      "x-codex-primary-reset-at": String(reset5h - 1800),
+    });
+  });
+
+  const session = await (
+    await call("/sessions", "POST", { model: "gpt-6-luna" })
+  ).json<{ id: string }>();
+
+  await call(`/sessions/${session.id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect
+    .poll(async () => (await usage())["openai-codex"]?.usage?.windows.length, { timeout: 4000 })
+    .toBe(1);
+
+  const seen = (await usage())["openai-codex"];
+  expect(seen).toMatchObject({
+    connected: true,
+    usage: {
+      source: "headers",
+      windows: [{ label: "5h", usedPercent: 40, resetsAt: (reset5h - 1800) * 1000 }],
+    },
+  });
+  // The connected app keeps its own row, and has nothing to report.
+  expect((await usage())["openai"]).toMatchObject({ connected: false, usage: null });
+
+  const live = (await usage(true))["openai-codex"];
+  expect(fetch).toHaveBeenCalled();
+  expect(live?.usage).toMatchObject({
+    source: "live",
+    windows: [
+      { label: "5h", usedPercent: 55, resetsAt: reset5h * 1000 },
+      { label: "7d", usedPercent: 10 },
+    ],
+  });
+  expect(JSON.stringify(live)).not.toContain(codexAccess);
+
+  await call("/auth/codex", "DELETE");
+  expect((await usage())["openai-codex"]).toMatchObject({ connected: false, usage: null });
+});

@@ -7,6 +7,9 @@ import { attempt } from "./operations";
 import { MODEL_PROVIDERS, type Connected } from "./models";
 import type { ChatGPTSignIn } from "./chatgpt-signin";
 
+/** The Codex sign-in's credential slot: its own, beside the connected app's `openai` one. */
+export const CODEX_CREDENTIAL = "openai-codex";
+
 /** The same permit protects login, logout, and Pi's rotating-token refresh. */
 export class Account extends Context.Service<
   Account,
@@ -59,7 +62,8 @@ export class Credentials implements CredentialStore {
   secrets = Effect.gen({ self: this }, function* () {
     const secrets: string[] = [];
 
-    for (const providerId of MODEL_PROVIDERS) {
+    // Both of ChatGPT's sign-ins hold tokens; either may be the one in the transcript.
+    for (const providerId of [...MODEL_PROVIDERS, CODEX_CREDENTIAL]) {
       const credential = Option.getOrUndefined(yield* this.get(providerId));
 
       if (credential?.type === "oauth") secrets.push(credential.access, credential.refresh);
@@ -75,6 +79,9 @@ export class Credentials implements CredentialStore {
 
     for (const providerId of MODEL_PROVIDERS)
       connected[providerId] = Option.isSome(yield* this.get(providerId));
+
+    // ChatGPT's models can run on either sign-in, so either one makes them available.
+    connected.openai = connected.openai || Option.isSome(yield* this.get(CODEX_CREDENTIAL));
 
     return connected;
   });
@@ -107,7 +114,6 @@ export class Credentials implements CredentialStore {
 
 /** The credential slot of the sign-in in use for ChatGPT models, or `openai` itself. */
 const CHATGPT_PROVIDER = "openai";
-export const CODEX_CREDENTIAL = "openai-codex";
 
 /**
  * The store Pi resolves request auth from. Dolly's ChatGPT models all belong to one provider

@@ -468,7 +468,7 @@ export const USER_AGENT = "dolly/1.0 (+https://github.com/rozenmd/dolly)";
  * as the error; name the likely cause instead.
  */
 export const blockedMessage = (status: number) =>
-  `Codex answered with an HTML page (HTTP ${status}) instead of an API response. OpenAI blocks some Codex requests that come from a Cloudflare Worker; use Sign in with ChatGPT (the connected-app sign-in) instead.`;
+  `Codex returned HTTP ${status} HTML instead of a model response. This may be an upstream edge block: OpenAI has rejected Codex requests that come from a Cloudflare Worker. Use Sign in with ChatGPT (the connected-app sign-in) instead.`;
 
 const htmlPage = (contentType: string | null, body: string) =>
   (contentType ?? "").toLowerCase().includes("text/html") ||
