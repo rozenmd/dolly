@@ -798,7 +798,11 @@ it("answers a Slack message once when its work is routed twice to one session", 
       input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
     }),
   );
-  chief.push(text("A worker is on it."), text("The worker found the cause."));
+  chief.push(
+    text("A worker is on it."),
+    text("The worker found the cause."),
+    text("Nothing to add."),
+  );
 
   await dm("1500.1", "why is the test flaky?");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
@@ -840,7 +844,7 @@ it("answers a Slack message once when its work is routed twice to one session", 
   // Its second report has no link left to use: nothing more is posted in the thread.
   expect((await ask("report the second result")).status).toBeLessThan(300);
   await expect.poll(() => chiefBodies.join("\n"), { timeout: 20_000 }).toContain("Second finding");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("Nothing to add.");
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
@@ -1149,7 +1153,7 @@ it("posts no second answer when a message routed to two sessions waits behind an
   await expect
     .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
     .toContain("X: a later finding");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("X answered the second message again.");
   expect(replies().map((call) => [call.body.channel, call.body.thread_ts, call.body.text])).toEqual(
     [
       ["C0CHAN", "2301.1", "A worker is on it."],
