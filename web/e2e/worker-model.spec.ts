@@ -128,6 +128,8 @@ test.beforeEach(async ({ page }) => {
           speed: "standard",
           autoFallback: true,
           ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
         },
       });
 
