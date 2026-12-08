@@ -686,23 +686,18 @@ it("posts nothing when a check-back the chief scheduled during a Slack turn runs
   expect(replies()).toHaveLength(1);
 }, 30_000);
 
-it("posts nothing when a wait the chief armed during a Slack turn wakes it", async () => {
+it("posts nothing after a Slack turn that spawns a child and ends", async () => {
   const { replies, chief, worker } = fake();
 
-  // The Slack turn spawns a child and waits on its turn end.
-  chief.push((body) => {
-    const child = spawnedId(body);
-
-    return child
-      ? claude({ tool: "wait_for", input: { kind: "session_turn", session_id: child } })
-      : claude({ tool: "spawn_task", input: { prompt: "Child job", mode: "scratch" } });
-  });
-  chief.push(text("Watching it."), text("The child finished and needed nothing."));
+  // The Slack turn spawns a child and answers; it arms no wait, so the child's turn end does
+  // not wake the chief. Nothing the turn started may reach the thread after its run ends.
+  chief.push(tool("spawn_task", { prompt: "Child job", mode: "scratch" }));
+  chief.push(text("Watching it."));
   worker.push(text("Child finished"));
 
   await dm("1200.1", "watch the child");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
-  // The Slack turn is over; nothing it armed may reach the thread after this run.
+  // The Slack turn is over; the child finishing may answer the chief, in the web app only.
   await chiefAnswered("Watching it.");
   expect(replies()).toHaveLength(1);
 }, 40_000);
