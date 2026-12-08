@@ -34,8 +34,8 @@ import {
   workspaceConfig,
   type WorkspaceState,
 } from "./workspace";
-import { SessionModel, modelProvider, type Speed } from "./models";
-import { normalizeEffort } from "./model-capabilities";
+import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
+import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
 import {
   sessionNoticeMessage,
@@ -185,8 +185,19 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 
 const DELIVERY = "app.child-delivery";
 
-/** The worker speed and auto-fallback a child starts with (CoordinationDeps.workerSettings). */
-export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback">;
+/**
+ * The worker settings a child starts with: the speed and auto-fallback it runs at, and the worker
+ * fallback its parent had saved (`fallbackTarget`), with `startedOn` when its worker model can't run
+ * and it starts on that fallback instead. Its model and effort are not copied here: a spawned
+ * worker hands its own children the ones it runs on at the time (Coordination.spawn).
+ */
+export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
+  /** The child is a spawned worker: its only fallback is the worker fallback its parent saved. */
+  spawned?: boolean;
+  fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
+  /** The child starts on its fallback because its worker model can't run: `from` is the model it should run on. */
+  startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
+};
 
 /**
  * Admits a child's first message. A conversation created in a commit can't take a submission in
@@ -502,10 +513,17 @@ export type SpawnResult =
 
 /** What a session's worker settings give its new children; see CoordinationDeps.workerSettings. */
 export type WorkerSettings = {
+  /** The model new children start on: the saved worker model while it runs, else its fallback. */
   model?: string;
   thinkingLevel?: string;
   speed?: Speed;
   autoFallback?: boolean;
+  /** The worker fallback the owner saved for this session's children, when one is set. */
+  fallback?: { model: string; thinkingLevel?: string | null; speed?: Speed | null };
+  /** The saved worker model can't run, so children start on `fallback`, which stands in for `from`. */
+  startedOn?: { from: string; reason: string };
+  /** Why no child can start: the worker model can't run and no worker fallback takes its place. */
+  error?: string;
 };
 
 export type CoordinationDeps = {
@@ -532,11 +550,14 @@ export type CoordinationDeps = {
    */
   workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
   /**
-   * The speed and auto-fallback a session has saved for its own runs (Agent.sessionMetadata): what a
-   * spawned worker's own child starts with when the worker has no worker settings of its own. Its
-   * model and effort are read from its agent instead.
+   * The effort, speed and auto-fallback a session has saved for its own runs (Agent.ownSettings):
+   * what a spawned worker's own child starts with when the worker has no worker settings of its own.
+   * On its fallback, that effort is the one it returns to. Its model is read from its agent, and
+   * resolved by workerSettings above.
    */
-  ownSettings?: (id: ConversationId) => Promise<Pick<WorkerSettings, "speed" | "autoFallback">>;
+  ownSettings?: (
+    id: ConversationId,
+  ) => Promise<Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback">>;
   /**
    * Why a child can't run on `model` now (its subscription isn't connected, or the account's
    * OpenCode Go list doesn't allow it), or undefined when it can.
@@ -585,14 +606,19 @@ export const WORKER_CHOICE_FIELDS = [
 
 /**
  * Whether `field` names a worker's model, thinking effort, speed or fallback, which spawn_task
- * must neither offer nor accept. A rule rather than a list, so a setting added later — another
- * `worker*` name, or effort, speed or fallback spelled differently — can't slip through unguarded.
+ * must neither offer nor accept. The rule covers these name families: `model` anywhere in the
+ * name, a `worker` prefix, and `effort`, `speed`, `fallback` or `thinking` anywhere — so `modelId`,
+ * `sessionModel`, `llmModel` and `workerFoo` are refused like `model` and `workerModel` are. It is
+ * the schema's side of the guard: what guarantees a tool input cannot reach spawn is execute()'s
+ * explicit field list, not this rule.
  */
 export function isWorkerChoiceField(field: string) {
   const name = field.toLowerCase();
 
   return (
-    name === "model" || name.startsWith("worker") || /effort|speed|fallback|thinking/.test(name)
+    name.includes("model") ||
+    name.startsWith("worker") ||
+    /effort|speed|fallback|thinking/.test(name)
   );
 }
 
@@ -649,6 +675,7 @@ export function refuseWorkerChoices<Args>(parameters: JsonSchema<Args>) {
     ? Object.keys(properties).filter(isWorkerChoiceField)
     : [];
 
+  // Runs inside tools(): a guarded schema field fails tool registration for the whole session.
   if (offered.length > 0)
     throw new Error(
       `spawn_task's schema must not offer a worker's model, thinking effort or speed: it offers ${offered.join(", ")}`,
@@ -772,6 +799,11 @@ export class Coordination {
     return record ? titleOf(record) : undefined;
   };
 
+  /**
+   * Spawn a child session. `owner` is the owner's own choice for the child (its model): only the
+   * owner-only route, Agent.spawnChild (POST /api/sessions/:id/children), may pass it. spawn_task's
+   * execute never does, so a tool call cannot name a child's model.
+   */
   spawn = Effect.fn("Coordination.spawn")(function* (
     this: Coordination,
     parent: ConversationId,
@@ -807,17 +839,25 @@ export class Coordination {
       ? yield* attempt("parent.worker_settings", () => readWorker(parent))
       : {};
 
+    // A saved worker model that can't run, with no worker fallback to take its place, refuses the
+    // spawn: a child never takes the parent's model in its place.
+    if (owner.model === undefined && worker.error !== undefined)
+      return { ok: false, error: worker.error } satisfies SpawnResult;
+
     // A spawned worker with no worker settings of its own hands its own current settings down: what
-    // the owner sees and changes in its own model menu, not a copy frozen into its metadata. A
-    // top-level session, an orchestrator or the chief keeps today's resolution instead.
+    // the owner sees and changes in its own model menu, not a copy frozen into its metadata. Its
+    // model is the one it is configured on, which the worker settings above resolve (a worker on its
+    // fallback hands down the model it returns to, never the fallback it is running on), and its
+    // effort is the one it returns to. A top-level session, an orchestrator or the chief keeps
+    // today's resolution instead.
     const readOwn = this.deps.ownSettings;
 
     const spawner =
-      Object.keys(worker).length === 0 && readOwn !== undefined
-        ? yield* attempt("parent.owner", () =>
+      readOwn === undefined
+        ? undefined
+        : yield* attempt("parent.owner", () =>
             this.harness.commit((tx) => parentOf(tx, parent), context),
-          )
-        : undefined;
+          );
 
     const own =
       spawner !== undefined && readOwn !== undefined
@@ -831,10 +871,18 @@ export class Coordination {
       owner.model ?? worker.model ?? agent.model?.modelId,
     ).pipe(Effect.orDie);
 
-    // Picked for one model, the effort may meet another here: normalise it as the composer does.
+    // A child that starts on the worker fallback runs at the effort saved with it. Any other picked
+    // effort, the worker's own or the one a spawned worker hands down, may meet another model here:
+    // normalise it as the composer does.
+    const onFallback = owner.model === undefined && worker.startedOn !== undefined;
+
     const effort = worker.thinkingLevel ?? own?.thinkingLevel;
 
-    const thinkingLevel = effort === undefined ? undefined : normalizeEffort(model, effort);
+    const thinkingLevel = onFallback
+      ? fallbackEffort(model, worker.fallback?.thinkingLevel)
+      : effort === undefined
+        ? undefined
+        : normalizeEffort(model, effort);
 
     const speed = worker.speed ?? own?.speed;
     const autoFallback = worker.autoFallback ?? own?.autoFallback;
@@ -842,6 +890,28 @@ export class Coordination {
     const start: ChildStart = {
       ...(speed !== undefined && { speed }),
       ...(autoFallback !== undefined && { autoFallback }),
+      spawned: true,
+      // SAFETY: a saved fallback effort is kept as the owner saved it; fallbackEffort checks it against the model when the fallback runs.
+      ...(worker.fallback && {
+        fallbackTarget: {
+          model: worker.fallback.model,
+          ...(worker.fallback.thinkingLevel && {
+            thinkingLevel: worker.fallback.thinkingLevel as Effort,
+          }),
+          ...(worker.fallback.speed && { speed: worker.fallback.speed }),
+        },
+      }),
+      ...(onFallback &&
+        worker.startedOn && {
+          startedOn: {
+            from: worker.startedOn.from,
+            to: model,
+            returnThinkingLevel: normalizeEffort(
+              worker.startedOn.from,
+              effort ?? DEFAULT_THINKING_LEVEL,
+            ),
+          },
+        }),
     };
 
     const unavailable = this.deps.modelUnavailable;
@@ -1188,10 +1258,22 @@ export class Coordination {
       this.harness.commit((tx) => workingChildren(tx, parent), BACKGROUND_CONTEXT),
     );
 
+    // The model each child is on now: a child that fell back runs on its fallback.
+    const current = yield* attempt("children.models", () =>
+      Promise.all(
+        shown.map(async (child) => {
+          const conversation = await this.harness.conversation(child.id, BACKGROUND_CONTEXT);
+          const agent = conversation && (await conversation.agent(BACKGROUND_CONTEXT));
+
+          return agent?.model?.modelId ?? child.model;
+        }),
+      ),
+    );
+
     return {
-      children: shown.map((child) => ({
+      children: shown.map((child, index) => ({
         id: String(child.id),
-        model: child.model,
+        model: current[index] ?? child.model,
         title: titleOf(child),
         mode: child.mode ?? "code",
         state: working.has(String(child.id)) ? ("running" as const) : ("idle" as const),
@@ -1235,7 +1317,7 @@ export class Coordination {
     const facts = evidenceFromTranscript(entries);
     const state = working ? "running" : facts.lastRunError ? "error" : "done";
     const evidence = yield* this.evidence(target, state, context);
-    const model = reached.child?.model ?? agent.model?.modelId;
+    const model = agent.model?.modelId ?? reached.child?.model;
     const last = entries.at(-1)?.model?.at(-1)?.timestamp;
 
     const meta = [

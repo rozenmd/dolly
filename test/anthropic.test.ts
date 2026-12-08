@@ -412,10 +412,12 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   });
 
   const builtIn = {
+    usable: true,
     thinkingLevel: "medium",
     speed: "standard",
     autoFallback: true,
     ultrafastAvailable: false,
+    fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
   };
 
   expect(await (await call("/settings/model")).json()).toEqual({
@@ -427,15 +429,25 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   for (const body of [{}, { model: "not-a-model" }, { model: 42 }])
     expect((await call("/settings/model", "PUT", body)).status).toBe(400);
 
-  // A Claude default without a Claude subscription is saved but not yet used.
+  // A Claude default without a Claude subscription is saved and reported unusable. With no
+  // fallback set, a new session on it is refused rather than moved onto another model.
   expect(await (await call("/settings/model", "PUT", { model: "claude-opus-5-5" })).json()).toEqual(
     {
       model: "claude-opus-5-5",
-      effective: "gpt-6-luna",
+      effective: "claude-opus-5-5",
       ...builtIn,
+      usable: false,
     },
   );
-  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({ model: "gpt-6-luna" });
+
+  const refused = await call("/sessions", "POST", {});
+
+  expect(refused.status).toBe(409);
+
+  const error = await refused.text();
+
+  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("Connect your Claude subscription first");
 
   await call("/auth/anthropic", "PUT", { token });
   // The setting survives Durable Object restarts.

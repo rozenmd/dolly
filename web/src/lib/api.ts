@@ -8,6 +8,7 @@ import {
   Snapshot,
   Live,
   FallbackNote,
+  ModelNotice,
   type RunFailure,
 } from "../../../src/transcript";
 import { SPEEDS, type Speed } from "../../../src/model-capabilities";
@@ -91,6 +92,9 @@ export const Session = Schema.Struct({
   workerThinkingLevel: Schema.optional(Schema.String),
   workerSpeed: Schema.optional(Schema.Literals(SPEEDS)),
   workerAutoFallback: Schema.optional(Schema.Boolean),
+  workerFallbackModel: Schema.optional(Schema.String),
+  workerFallbackThinkingLevel: Schema.optional(Schema.String),
+  workerFallbackSpeed: Schema.optional(Schema.Literals(SPEEDS)),
 });
 
 export {
@@ -183,7 +187,8 @@ export type TurnItem =
   | { kind: "text"; id: string; text: string }
   | { kind: "steps"; id: string; steps: Step[] }
   /** The session ran out of usage on `from` and switched to `to` (auto-fallback). */
-  | { kind: "fallback"; id: string; from: string; to: string };
+  | { kind: "fallback"; id: string; from: string; to: string; returned: boolean; text?: string }
+  | { kind: "notice"; id: string; text: string };
 
 export type Turn = {
   id: string;
@@ -227,6 +232,9 @@ export type Turn = {
 
 /** The `app.slack` entry kind (slack-chief.ts SLACK_ENTRY_KIND) and the data the label needs. */
 const SLACK_ENTRY = "app.slack";
+
+/** A notice the run left: why it could not go on (src/model-defaults.ts MODEL_NOTICE_ENTRY). */
+const MODEL_NOTICE_KIND = "dolly.model-notice";
 
 const SlackOrigin = Schema.Struct({
   userId: Schema.String,
@@ -557,6 +565,20 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         id: String(entry.id),
         from: fallback.from,
         to: fallback.to,
+        returned: fallback.returned === true,
+        ...(fallback.text !== undefined && { text: fallback.text }),
+      });
+
+    const notice =
+      entry.kind === MODEL_NOTICE_KIND
+        ? Option.getOrUndefined(Schema.decodeUnknownOption(ModelNotice)(entry.data))
+        : undefined;
+
+    if (notice)
+      current(String(entry.id)).items.push({
+        kind: "notice",
+        id: String(entry.id),
+        text: notice.text,
       });
 
     for (const [index, message] of (entry.model ?? []).entries())
@@ -702,6 +724,10 @@ export type ApiBody = {
   workerThinkingLevel?: string | null;
   workerSpeed?: Speed | null;
   workerAutoFallback?: boolean | null;
+  /** The worker fallback: what new workers run on when their worker model can't run; `null` clears it. */
+  workerFallbackModel?: string | null;
+  workerFallbackThinkingLevel?: string | null;
+  workerFallbackSpeed?: Speed | null;
   /** A session's repository; `null` clears an automation's. */
   workspace?: { repository: string; ref?: string; networkHosts?: readonly string[] } | null;
   repository?: string;
@@ -753,6 +779,15 @@ export const DefaultModel = Schema.Struct({
   autoFallback: Schema.Boolean,
   /** The ChatGPT login is on a plan that serves Ultrafast (Pro). */
   ultrafastAvailable: Schema.Boolean,
+  /** Whether the saved default can run now; false while its subscription is not connected. */
+  usable: Schema.Boolean,
+  /** The fallback a session moves onto when its own model can't run, with the effort and speed saved with it. */
+  fallback: Schema.Struct({
+    model: Schema.NullOr(Schema.String),
+    thinkingLevel: Schema.NullOr(Schema.String),
+    speed: Schema.NullOr(Schema.Literals(SPEEDS)),
+    usable: Schema.Boolean,
+  }),
 });
 
 export type DefaultModel = typeof DefaultModel.Type;
@@ -763,6 +798,9 @@ export type DefaultModelChange = {
   thinkingLevel?: string | null;
   speed?: Speed | null;
   autoFallback?: boolean | null;
+  fallbackModel?: string | null;
+  fallbackThinkingLevel?: string | null;
+  fallbackSpeed?: Speed | null;
 };
 
 /** Reads the defaults for new sessions, or saves a change to them. */
@@ -1145,6 +1183,9 @@ const sessionFields = [
   "workerThinkingLevel",
   "workerSpeed",
   "workerAutoFallback",
+  "workerFallbackModel",
+  "workerFallbackThinkingLevel",
+  "workerFallbackSpeed",
   "title",
   "repository",
   "chief",
@@ -1276,6 +1317,9 @@ function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefine
       !optionalString(source.workerThinkingLevel) ||
       !optionalSpeed(source.workerSpeed) ||
       !optionalBoolean(source.workerAutoFallback) ||
+      !optionalString(source.workerFallbackModel) ||
+      !optionalString(source.workerFallbackThinkingLevel) ||
+      !optionalSpeed(source.workerFallbackSpeed) ||
       !optionalBoolean(source.chief) ||
       !optionalBoolean(source.orchestrator) ||
       !optionalString(source.area) ||

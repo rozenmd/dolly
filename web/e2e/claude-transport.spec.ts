@@ -47,6 +47,8 @@ test("switches Claude requests between the Worker and the real Claude Code", asy
           speed: "standard",
           autoFallback: true,
           ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
         },
       });
 

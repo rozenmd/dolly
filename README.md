@@ -32,7 +32,7 @@ Ask in Slack, check the screenshot on your phone and merge from GitHub. Dolly op
 
 - It deploys to your Cloudflare account, behind Cloudflare Access and GitHub sign-in.
 - Your model and GitHub credentials stay in the Worker. Sandboxes never see them, and they can only reach the hosts you allow.
-- If one subscription runs out mid-task, Dolly can switch to your other one and finish the turn.
+- If a session's model runs out of usage mid-task, Dolly can move it onto the fallback model you choose in Settings and finish the turn. Dolly never picks a fallback itself: with none chosen, the run stops with a notice.
 
 ## Get started
 

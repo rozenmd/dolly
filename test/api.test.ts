@@ -70,7 +70,10 @@ describe("Hono Worker in workerd", () => {
   it("requires a subscription before creating a session", async () => {
     const response = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "Connect ChatGPT first" });
+    expect(await response.json()).toEqual({
+      error:
+        "gpt-6-luna can't run: Connect ChatGPT first. Set a fallback model in Settings > Models, or choose another model.",
+    });
   });
   it("validates queue IDs and rejects unknown sessions", async () => {
     const routes = [

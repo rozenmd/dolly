@@ -27,7 +27,7 @@ export const GO_CATALOG: ReadonlyMap<string, Model<Api>> = new Map(
 export const OPENCODE_GO_FALLBACK_ID = "deepseek-v4.1-flash";
 
 /**
- * A rough strength tier from Pi's output price, as fallback routing ranks models (higher is
+ * A rough strength tier from Pi's output price, as the default Go model ranks them (higher is
  * smarter): $4 or more per million output tokens is 2, $1 or more is 1, cheaper is 0. Go's
  * open models never reach the subscriptions' flagships (3).
  */

@@ -567,6 +567,11 @@ export async function buildSessionRow(
     ...(metadata?.speed && { speed: metadata.speed }),
     ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
     ...(metadata?.workerModel && { workerModel: metadata.workerModel }),
+    ...(metadata?.workerFallbackModel && { workerFallbackModel: metadata.workerFallbackModel }),
+    ...(metadata?.workerFallbackThinkingLevel && {
+      workerFallbackThinkingLevel: metadata.workerFallbackThinkingLevel,
+    }),
+    ...(metadata?.workerFallbackSpeed && { workerFallbackSpeed: metadata.workerFallbackSpeed }),
     ...(metadata?.workerThinkingLevel && {
       workerThinkingLevel: metadata.workerThinkingLevel,
     }),

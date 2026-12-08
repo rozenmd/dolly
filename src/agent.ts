@@ -135,11 +135,15 @@ import { SlackHostService } from "./slack-host";
 import {
   decodeSlackEntry,
   originKey,
+  originThread,
+  type SlackOrigin,
   SLACK_ENTRY_KIND,
+  SLACK_ORIGINS_PER_SOURCE,
   SLACK_SENDER_RULE,
+  SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
+  slackOriginOf,
   slackSenderAllowed,
-  threadLive,
 } from "./slack-chief";
 import {
   configureSlack,
@@ -182,7 +186,7 @@ import {
   NewSession,
   SessionSettings,
   DefaultModelSetting,
-  PROVIDER_NAMES,
+  MODEL_PROVIDERS,
   type Connected,
 } from "./models";
 import {
@@ -377,18 +381,34 @@ import {
 } from "./self-query";
 import { SlackThreads } from "./slack-inbox";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { normalizeEffort, ultrafastPlan } from "./model-capabilities";
+import {
+  fallbackEffort,
+  modelError,
+  normalizeEffort,
+  ultrafastPlan,
+  type Effort,
+} from "./model-capabilities";
 import { guidance, GuidanceError } from "./guidance";
 import {
   defaultsView,
   effectiveDefaultModel,
-  fallbackModel,
+  fallbackChoice,
+  fallbackStart,
+  MODEL_NOTICE_ENTRY,
   modelAvailable,
+  providerOf,
+  returnEntry,
+  startModel,
+  switchEntry,
+  TRANSIENT_RETRIES,
+  UNAVAILABLE_RETURN_MS,
+  USAGE_RETURN_MS,
+  workerFallbackChoice,
+  type FallbackState,
   modelUnavailable,
   titleModel,
   withServiceTier,
   chatgptPlan,
-  quotaExhausted,
   readDefaults,
   RequestBody,
   retriedByPi,
@@ -441,19 +461,11 @@ const STREAM_TAG = "stream";
 /** The chief's recent submissions read to find which source each of a run's inputs came from. */
 const SLACK_SUBMISSIONS_SCANNED = 200;
 
-/** The chief's tools whose later report may answer a Slack thread (slack-chief.ts). */
-const SLACK_ORIGIN_TOOLS = new Set([
-  "spawn_task",
-  "send_to_session",
-  "schedule_prompt",
-  "wait_for",
-]);
+/** The chief's tools whose later report may answer the Slack message it was routed from. */
+const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
-/** The JSON results of schedule_prompt, wait_for and send_to_session, as far as origins need. */
-const OriginResult = Schema.Struct({
-  id: Schema.optional(Schema.String),
-  ok: Schema.optional(Schema.Boolean),
-});
+/** One Slack message's identity: its ts is unique within its channel, not across channels. */
+const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -657,6 +669,10 @@ export class Agent extends DurableObject<Env> {
   private automations!: Automations;
   /** The earliest pending automation fire, folded into the alarm (automations.ts). */
   private automationWake: number | undefined;
+  /** Sessions on a fallback, and when each may return to its configured model (returnFromFallback). */
+  private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
+  /** Consecutive transient failures per session: Pi retries them, and the last one falls back. */
+  private transientFailures = new Map<string, number>();
   /** Fires of automation saves still committing, kept in every alarm until each save re-arms. */
   private readonly automationSaves = new Map<object, number>();
   private readonly scheduler = new Scheduler(
@@ -733,8 +749,8 @@ export class Agent extends DurableObject<Env> {
     childrenAskOwner: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
     workerSettings: (id) => this.workerSettings(id),
-    // Its own speed and auto-fallback, as its model menu shows them: what a spawned worker's own
-    // child starts with, when the worker has no worker settings of its own.
+    // Its own effort, speed and auto-fallback, as its model menu shows them: what a spawned
+    // worker's own child starts with, when the worker has no worker settings of its own.
     ownSettings: (id) => this.ownSettings(id),
     modelUnavailable: (model) =>
       Effect.runPromise(
@@ -744,7 +760,10 @@ export class Agent extends DurableObject<Env> {
       ),
     spawned: (id, createdAt, start) => this.recordChildStart(id, start, createdAt),
     // The first delivery records them too, in case the write above was lost to a restart.
-    started: (id, start) => this.recordChildStart(id, start),
+    started: async (id, start) => {
+      await this.recordChildStart(id, start);
+      await this.returnFromFallback(id);
+    },
     // Outside spawn_task: one cheap title call beside the child's first run, never delaying it.
     // autoTitle waits for it, so a child that finishes first doesn't make a second call.
     titled: (id, prompt) => {
@@ -1605,6 +1624,7 @@ export class Agent extends DurableObject<Env> {
         hook(GenerationTask, {
           afterRun: async (run, api, context) => {
             this.stopTurnKeepAlive(api.conversationId);
+            this.ctx.waitUntil(this.returnFromFallback(api.conversationId));
             const state = await api.snapshot(ConversationWorkspace, api.conversationId, context);
 
             // Outside the run: a title costs one cheap model call and must never delay or fail it.
@@ -1676,7 +1696,10 @@ export class Agent extends DurableObject<Env> {
               sessionMetadataKey(api.conversationId),
             );
 
-            const speed = metadata?.speed;
+            // A fallback runs at the speed saved with it; the session keeps its own for when it returns.
+            const speed =
+              metadata?.fallback?.to === model.id ? metadata.fallback.speed : metadata?.speed;
+
             const plan = speed === "ultrafast" ? await this.chatgptPlan() : undefined;
 
             const tiered =
@@ -1689,7 +1712,13 @@ export class Agent extends DurableObject<Env> {
             return result ? { payload: result } : undefined;
           },
           afterResponse: async (message, api) => {
-            if (message.stopReason !== "error") return;
+            const key = String(api.conversationId);
+
+            if (message.stopReason !== "error") {
+              this.transientFailures.delete(key);
+
+              return;
+            }
 
             // Pi decides whether to retry after this hook, and whether its retries ran out isn't
             // known here, so every model error is logged: as a system entry, its repeats only
@@ -1701,17 +1730,53 @@ export class Agent extends DurableObject<Env> {
             );
 
             const error = message.errorMessage ?? "Model request failed";
+            const provider = providerOf(message.model);
+            const verdict = provider ? modelError(provider, error) : ({ kind: "other" } as const);
+            const piRetries = retriedByPi(message);
 
-            // A worker whose run dies can't report back, so its parent is told (coordination.ts).
-            if (quotaExhausted(message))
-              // Outside the generation: it reconfigures and later continues this conversation.
+            // Outside the generation: it reconfigures and later continues this conversation. A
+            // worker whose run ends without a fallback can't report back, so its parent is told.
+            const settle = (continued: Promise<boolean>) =>
               this.ctx.waitUntil(
-                this.fallBack(api.conversationId, message).then(async (continued) => {
-                  if (!continued)
+                continued.then(async (moved) => {
+                  if (!moved)
                     await this.coordination.notifyParentOfFailedRun(api.conversationId, error);
                 }),
               );
-            else if (!retriedByPi(message))
+
+            if (verdict.kind === "usage") {
+              settle(
+                this.fallBack(api.conversationId, message, {
+                  reason: "usage",
+                  resetsAt: verdict.resetsAt,
+                  piRetries,
+                }),
+              );
+
+              return;
+            }
+
+            if (verdict.kind === "transient") {
+              // Pi retries these itself; only the failure that uses up its retries counts.
+              const failures = (this.transientFailures.get(key) ?? 0) + 1;
+
+              this.transientFailures.set(key, failures);
+
+              if (piRetries && failures <= TRANSIENT_RETRIES) return;
+
+              this.transientFailures.delete(key);
+              settle(
+                this.fallBack(api.conversationId, message, {
+                  reason: "unavailable",
+                  piRetries: false,
+                }),
+              );
+
+              return;
+            }
+
+            // Credentials, a bad request or a refusal: no fallback fixes it, so the run fails.
+            if (!piRetries)
               this.ctx.waitUntil(
                 this.coordination.notifyParentOfFailedRun(api.conversationId, error),
               );
@@ -1831,6 +1896,8 @@ export class Agent extends DurableObject<Env> {
             compaction: compactionSettings(models.getModels()),
             // Every waiting steer joins at the next boundary, not one per step.
             steeringMode: "all",
+            // Pi retries overloaded, server and network failures this many times; the last one falls back.
+            retry: { enabled: true, maxRetries: TRANSIENT_RETRIES },
           },
           conversationCreated: async (tx, conversation) => {
             await indexSession(tx, conversation.id);
@@ -2581,14 +2648,33 @@ export class Agent extends DurableObject<Env> {
 
     const { connected, goModels } = access;
     const secrets = await this.titleSecrets();
-    const defaultProvider = modelProvider(effectiveDefaultModel(stored.model, connected, goModels));
+    const configured = effectiveDefaultModel(stored.model, connected, goModels);
 
-    if (!connected[defaultProvider])
-      return {
-        error: `Connect ${defaultProvider === "anthropic" ? "Claude" : PROVIDER_NAMES[defaultProvider]} to generate titles`,
-      };
+    // Titles prefer the provider a new session actually starts on: the default's fallback while
+    // the default can't run. A title is a utility call, not a session's model, so when that
+    // provider is disconnected too, any connected provider's cheapest title model names the
+    // session rather than the title failing. It never moves a session or picks its model, so it
+    // is not a "third model": the session keeps running where it was.
+    const start = startModel(
+      configured,
+      fallbackChoice(stored),
+      connected,
+      goModels,
+      "Settings > Models",
+      stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+    );
 
-    const modelId = titleModel(defaultProvider, connected, goModels, (id) => {
+    const configuredProvider = modelProvider("model" in start ? start.model : configured);
+
+    const titleProvider = [
+      configuredProvider,
+      ...MODEL_PROVIDERS.filter((candidate) => candidate !== configuredProvider),
+    ].find((candidate) => connected[candidate]);
+
+    if (!titleProvider)
+      return { error: "Connect ChatGPT, Claude or OpenCode Go to generate titles" };
+
+    const modelId = titleModel(titleProvider, connected, goModels, (id) => {
       const cost = this.models.getModel(modelProvider(id), id)?.cost;
 
       return cost && cost.input + cost.output;
@@ -2642,9 +2728,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Name a session from its first and latest prompts with one tool-less call on the cheapest
-   * model of the owner's default model provider (opensession's generated titles). Never touches
-   * the session's own model or transcript.
+   * Name a session from its first and latest prompts with one tool-less call on a connected
+   * provider's cheapest title model, preferring the provider new sessions start on (opensession's
+   * generated titles). Never touches the session's own model or transcript.
    */
   private async retitleSession(conversationId: ConversationId, automatic = false) {
     const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -2871,7 +2957,12 @@ export class Agent extends DurableObject<Env> {
           this.sessionListWake ??
           (this.sessionList.needsBackgroundWork() ? now + FILL_INTERVAL_MS : Infinity);
 
-        const at = Math.min(harnessAt ?? Infinity, automationAt, sessionListAt);
+        const fallbackAt = Math.min(
+          Infinity,
+          ...[...this.fallbackReturns.values()].map((entry) => entry.at),
+        );
+
+        const at = Math.min(harnessAt ?? Infinity, automationAt, sessionListAt, fallbackAt);
 
         yield* at === Infinity
           ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
@@ -2885,6 +2976,16 @@ export class Agent extends DurableObject<Env> {
       Effect.gen({ self: this }, function* () {
         yield* this.arm({ ...this.harness.wake(), active: true });
         this.harness.resume();
+
+        // Fallbacks whose return time has passed go back to their configured model.
+        const now = Date.now();
+
+        for (const [key, entry] of this.fallbackReturns)
+          if (entry.at <= now) {
+            this.fallbackReturns.delete(key);
+            yield* Effect.promise(() => this.returnFromFallback(entry.id, now));
+          }
+
         yield* this.fireAutomations();
         yield* Effect.promise(() => this.sessionListAlarm());
         yield* this.arm(this.harness.wake());
@@ -3544,15 +3645,17 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The Slack threads some of the chief's inputs answer (slack-chief.ts): a Slack message's own
-   * thread (`direct`), and the live threads recorded for the source of any other input
-   * (`relayed`): a task it spawned, a session it messaged, a prompt it scheduled, a wait.
+   * thread (`direct`, answered by its own delivery), and the thread of the Slack message that
+   * routed work to the source of any other input (`relayed`, answered once). `origins` names the
+   * recorded links those inputs used, so the answer consumes them.
    */
   private async slackThreadsOf(id: ConversationId, entries: readonly EntryRecord[]) {
     const direct = new Set<string>();
     const relayed = new Set<string>();
     const messages: (SlackThread & { ts: string })[] = [];
+    const origins: string[] = [];
 
-    if (!entries.length) return { direct, relayed, messages };
+    if (!entries.length) return { direct, relayed, messages, origins: [] };
 
     const [state, children, requests] = await Promise.all([
       this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
@@ -3579,17 +3682,25 @@ export class Agent extends DurableObject<Env> {
       }
 
       const key = originKey(requests.get(entry.id), inputText(entry));
-      const origin = key && state?.origins[key];
+      // The oldest message waiting for this source: a link the run records later can never be
+      // the one its own answer uses.
+      const origin = key ? state?.origins[key]?.[0] : undefined;
 
-      if (!state || !origin) continue;
+      if (!state || !key || !origin) continue;
 
-      // A spawned task's reports reach the thread only while the chief still keeps the task.
+      // A spawned task's reports reach the thread only while the chief still keeps the task, and
+      // a link that was never used stops working at the same age as a quiet thread.
       if (origin.child && !childKeys.has(key)) continue;
 
-      for (const thread of origin.threads) if (threadLive(state, thread, now)) relayed.add(thread);
+      if (now - origin.at >= SLACK_THREAD_QUIET_MS) continue;
+
+      const thread = originThread(origin);
+
+      origins.push(key);
+      relayed.add(slackThreadKey(thread.channel, thread.threadTs));
     }
 
-    return { direct, relayed, messages };
+    return { direct, relayed, messages, origins: [...new Set(origins)] };
   }
 
   /** The inputs the chief's current run is answering, oldest first. */
@@ -3616,10 +3727,13 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * When the chief, in a run answering Slack threads, starts something that will report back (a
-   * spawned task, a message to a session, a scheduled prompt, a wait), record those threads as
-   * its origin, so the run its report starts answers there too. From the tool's own arguments
-   * and result, never the model's text.
+   * When the chief, in a run answering a Slack message, hands work to another session (a spawned
+   * task, a message to one), record that message as the work's origin, so the run its report
+   * starts answers there once. From the tool's own arguments and result, never the model's text.
+   *
+   * Only the message the turn answered links the work: a turn answering several threads, or a
+   * turn answering no Slack message at all, records nothing, so answering one thread's report can
+   * never subscribe a new session to that thread too.
    */
   private async recordSlackOrigin(
     call: ToolHookCall,
@@ -3632,21 +3746,81 @@ export class Agent extends DurableObject<Env> {
 
     if (!source) return;
 
-    const { direct, relayed } = await this.slackThreadsOf(id, await this.pendingInputs(id));
-    const threads = [...new Set([...direct, ...relayed])];
+    const { messages } = await this.slackThreadsOf(id, await this.pendingInputs(id));
+    const message = slackOriginOf(messages);
 
-    if (!threads.length) return;
+    if (!message) {
+      // Nothing in this turn answers a Slack message: a web turn, a report, or one answering
+      // several threads. Whatever this source still owed an older message goes, because its next
+      // report may be the answer to this turn's work rather than to that message.
+      await this.harness.commit(async (tx) => {
+        const state = await tx.doc(SlackChiefThreads);
+
+        delete state.origins[source.key];
+      }, BACKGROUND_CONTEXT);
+
+      return;
+    }
 
     await this.harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
-      const previous = state.origins[source.key];
+      const now = Date.now();
 
-      state.origins[source.key] = {
-        threads: [...new Set([...(previous?.threads ?? []), ...threads])],
-        at: Date.now(),
-        // A follow-up to a spawned task keeps it a child: its origin ends if it leaves Children.
-        ...((source.child || previous?.child) && { child: true }),
-      };
+      // Queued behind whatever this source still owes: a message asked for earlier is answered
+      // first, and a report from this turn cannot claim the link this turn records.
+      const waiting = (state.origins[source.key] ?? []).filter(
+        (one) => now - one.at < SLACK_THREAD_QUIET_MS,
+      );
+
+      // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
+      // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
+      const child = source.child || waiting[0]?.child;
+
+      state.origins[source.key] = [
+        ...waiting.slice(Math.max(0, waiting.length - (SLACK_ORIGINS_PER_SOURCE - 1))),
+        {
+          channel: message.channel,
+          threadTs: message.threadTs,
+          message: message.ts,
+          at: now,
+          ...(child && { child: true }),
+        },
+      ];
+    }, BACKGROUND_CONTEXT);
+  }
+
+  /**
+   * Delete the links a run's answer uses, before the next run starts: a Slack message is owed one
+   * later answer, so every link it recorded goes with the answer it gets. Doing it here rather
+   * than in the relay task keeps a report that arrives while the relay is still running from
+   * being posted a second time.
+   *
+   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
+   * this run sits behind it, so one answer cannot use up the work it has just handed over.
+   */
+  private async consumeSlackOrigins(keys: readonly string[]) {
+    if (!keys.length) return;
+
+    await this.harness.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      const used = new Set<string>();
+
+      for (const key of keys) {
+        const [oldest] = state.origins[key] ?? [];
+
+        // A ts is only unique within its channel: Slack numbers can repeat across channels.
+        if (oldest) used.add(slackOriginId(oldest));
+      }
+
+      // The same Slack message routed to several sources is used up for all of them.
+      for (const [key, waiting] of Object.entries(state.origins)) {
+        const [oldest] = waiting;
+
+        if (!oldest || !used.has(slackOriginId(oldest))) continue;
+
+        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        else delete state.origins[key];
+      }
     }, BACKGROUND_CONTEXT);
   }
 
@@ -3657,10 +3831,6 @@ export class Agent extends DurableObject<Env> {
     );
 
     const output = text.join("\n");
-
-    const json = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Schema.fromJsonString(OriginResult))(output),
-    );
 
     switch (call.name) {
       case "spawn_task": {
@@ -3692,11 +3862,6 @@ export class Agent extends DurableObject<Env> {
           : undefined;
       }
 
-      case "schedule_prompt":
-        return json?.id ? { key: `schedule:${json.id}`, child: false } : undefined;
-
-      case "wait_for":
-        return json?.id ? { key: `wait:${json.id}`, child: false } : undefined;
       default:
         return undefined;
     }
@@ -3728,7 +3893,7 @@ export class Agent extends DurableObject<Env> {
       cursor = page.next;
     } while (cursor);
 
-    const { direct, relayed, messages } = await this.slackThreadsOf(id, entries);
+    const { direct, relayed, messages, origins } = await this.slackThreadsOf(id, entries);
 
     // slackThreadKey: Slack channel ids never contain a colon.
     const threads = [...relayed].flatMap((thread) =>
@@ -3744,6 +3909,9 @@ export class Agent extends DurableObject<Env> {
 
     // Threads an earlier run carried (it ended without text) wait for this run's answer.
     const carried = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+
+    // Used before the relay runs, so nothing the next run answers can reuse them.
+    await this.consumeSlackOrigins(origins);
 
     return threads.length || messages.length || Object.keys(carried?.carried ?? {}).length
       ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
@@ -4520,12 +4688,25 @@ export class Agent extends DurableObject<Env> {
     goModels: readonly string[];
   }) =>
     this.storedDefaults().pipe(
-      Effect.map((stored): IntakeAgent => {
-        const modelId = effectiveDefaultModel(stored.model, connected, goModels);
+      Effect.map((stored): IntakeAgent | { error: string } => {
+        const configured = effectiveDefaultModel(stored.model, connected, goModels);
+
+        const start = startModel(
+          configured,
+          fallbackChoice(stored),
+          connected,
+          goModels,
+          "Settings > Models",
+          stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+        );
+
+        if ("error" in start) return start;
 
         return {
-          model: { provider: modelProvider(modelId), modelId },
-          thinkingLevel: normalizeEffort(modelId, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+          model: { provider: modelProvider(start.model), modelId: start.model },
+          thinkingLevel: start.fallback
+            ? fallbackEffort(start.model, stored.fallbackThinkingLevel)
+            : normalizeEffort(start.model, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
         };
       }),
     );
@@ -4577,25 +4758,62 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Auto-fallback: when a session's subscription runs out, move it to the other subscription and
-   * keep going. The switch is written to the transcript. Pi retries some limit errors itself, and
-   * a retry already runs on the new model; otherwise the failed run is continued once it ends.
-   * A session never falls back again from a model it fell back to, so two exhausted
-   * subscriptions can't bounce it back and forth; choosing a model by hand re-arms it.
+   * Fallback (model-defaults.ts). A session moves onto the owner's fallback only, at the effort and
+   * speed saved with it, when its model runs out or is unavailable after its retries; a spawned
+   * worker moves onto the worker fallback its parent saved. With no fallback, or auto-fallback
+   * off, nothing switches: the run ends with a notice that names the model, the reason and where
+   * to set a fallback. The fallback never falls back again, and its own failure is named and stops
+   * the run. Returns whether the session goes on, on the fallback, so the run continues there.
    */
-  /** Whether the session switched model and goes on; otherwise its run ended on this failure. */
-  private async fallBack(conversationId: ConversationId, message: AssistantMessage) {
+  private async fallBack(
+    conversationId: ConversationId,
+    message: AssistantMessage,
+    cause: { reason: "usage" | "unavailable"; resetsAt?: number; piRetries: boolean },
+  ): Promise<boolean> {
     const program = Effect.gen({ self: this }, function* () {
+      const from = message.model;
       const metadata = yield* this.sessionMetadata(conversationId);
       const defaults = yield* this.storedDefaults();
+      const { connected, goModels } = yield* this.modelAccess;
+      const worker = metadata?.spawned === true;
+      const where = worker ? "this session's Workers menu" : "Settings > Models";
+
+      const ranOut =
+        cause.reason === "usage" ? "reached its usage limit" : "was unavailable after its retries";
+
+      const refuse = (text: string) =>
+        this.noticeEntry(conversationId, from, text).pipe(Effect.as(false));
+
+      if (metadata?.fallback?.to === from)
+        return yield* refuse(
+          `${from} ${ranOut}. It is the fallback for ${metadata.fallback.from}, and Dolly doesn't fall back twice, so the run stops here. ${metadata.fallback.from} is tried again at the first run after ${new Date(metadata.fallback.returnAt).toISOString()}.`,
+        );
+
       const enabled = metadata?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
-      if (!enabled || metadata?.fellBackTo === message.model) return false;
+      if (!enabled)
+        return yield* refuse(
+          `${from} ${ranOut}. Auto-fallback is off, so the run stops here. Turn it on, or choose another model.`,
+        );
 
-      const { connected, goModels } = yield* this.modelAccess;
-      const to = fallbackModel(message.model, connected, goModels);
+      const target = worker ? metadata?.fallbackTarget : fallbackChoice(defaults);
 
-      if (!to) return false;
+      if (!target)
+        return yield* refuse(
+          `${from} ${ranOut}. No fallback is set, so the run stops here. Set one in ${where}, or choose another model.`,
+        );
+
+      if (target.model === from)
+        return yield* refuse(
+          `${from} ${ranOut}, and its fallback is that same model. Choose a different fallback in ${where}.`,
+        );
+
+      const unusable = modelUnavailable(target.model, connected, goModels);
+
+      if (unusable)
+        return yield* refuse(
+          `${from} ${ranOut}, and its fallback ${target.model} can't run: ${unusable}. Connect it, or choose another fallback in ${where}.`,
+        );
 
       const conversation = yield* attempt("pi.conversation.read", () =>
         this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
@@ -4604,32 +4822,33 @@ export class Agent extends DurableObject<Env> {
       if (!conversation) return false;
 
       const agent = yield* attempt("session.model", () => conversation.agent(BACKGROUND_CONTEXT));
+      const now = Date.now();
 
-      yield* attempt("pi.session.configure", () =>
-        conversation.configure(
-          {
-            model: { provider: modelProvider(to), modelId: to },
-            // Keep the session's effort where the new model accepts it.
-            thinkingLevel: normalizeEffort(to, agent.thinkingLevel),
-          },
-          BACKGROUND_CONTEXT,
-        ),
-      );
-      yield* this.patchSessionMetadata(conversationId, { fellBackTo: to }, undefined, true);
-      yield* attempt("session.fallback.note", () =>
-        conversation.submit(
-          {
-            type: "write",
-            entry: {
-              kind: FALLBACK_ENTRY,
-              data: { from: message.model, to, reason: message.errorMessage ?? "" },
-            },
-          },
-          BACKGROUND_CONTEXT,
-        ),
+      // A usage limit's reset time is the return time, with a minute's floor so a reset that is
+      // already past can't send the session straight back to the model that just ran out.
+      const returnAt =
+        cause.reason === "usage"
+          ? Math.max(cause.resetsAt ?? now + USAGE_RETURN_MS, now + 60_000)
+          : now + UNAVAILABLE_RETURN_MS;
+
+      const state: FallbackState = {
+        from,
+        to: target.model,
+        reason: cause.reason,
+        at: now,
+        returnAt,
+        returnThinkingLevel: normalizeEffort(from, agent.thinkingLevel),
+        speed: target.speed ?? DEFAULT_SPEED,
+      };
+
+      yield* this.enterFallback(
+        conversationId,
+        state,
+        fallbackEffort(target.model, target.thinkingLevel),
       );
 
-      if (retriedByPi(message)) return true;
+      // Pi retries a failure it classes as retryable, now on the fallback; otherwise the run goes on.
+      if (cause.piRetries) return true;
 
       yield* attempt("pi.conversation.idle", () => conversation.waitForIdle(BACKGROUND_CONTEXT));
       yield* this.arm({ active: true });
@@ -4654,51 +4873,222 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /** Moves a session onto `state.to` at `effort`, records the state it returns from, and writes the switch. */
+  private enterFallback(conversationId: ConversationId, state: FallbackState, effort: Effort) {
+    return Effect.gen({ self: this }, function* () {
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) return false;
+
+      yield* attempt("pi.session.configure", () =>
+        conversation.configure(
+          {
+            model: { provider: modelProvider(state.to), modelId: state.to },
+            thinkingLevel: effort,
+          },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+      yield* this.patchSessionMetadata(conversationId, { fallback: state }, undefined, true);
+      this.fallbackReturns.set(String(conversationId), { id: conversationId, at: state.returnAt });
+      yield* attempt("session.fallback.note", () =>
+        conversation.submit(
+          {
+            type: "write",
+            entry: { kind: FALLBACK_ENTRY, data: switchEntry(state, effort) },
+          },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      return true;
+    });
+  }
+
+  /** Writes why a run couldn't go on to the transcript, beside the failed run. */
+  private noticeEntry(conversationId: ConversationId, model: string, text: string) {
+    return Effect.gen({ self: this }, function* () {
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) return;
+
+      yield* attempt("session.model.notice", () =>
+        conversation.submit(
+          { type: "write", entry: { kind: MODEL_NOTICE_ENTRY, data: { model, text } } },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+    }).pipe(Effect.ignore);
+  }
+
   /**
-   * What a session's worker settings give its new children (Coordination.spawn). The model is the
-   * saved worker model while it is usable (its subscription connected, on OpenCode Go's list);
-   * otherwise it is left out, so the child inherits the parent's model as it did before worker
-   * models, rather than failing the spawn (as an owner default whose subscription is gone gives
-   * way in effectiveDefaultModel). Effort, speed and auto-fallback are passed as saved.
+   * Moves a session back to the model it fell back from once its return time has passed. It runs
+   * when the owner sends a message, when a run ends, when a child starts and from the alarm, so
+   * the first run after that time starts on the configured model. A configured model that still
+   * can't run waits another wait, as a fallback that runs out again does.
+   */
+  private async returnFromFallback(
+    conversationId: ConversationId,
+    now = Date.now(),
+  ): Promise<void> {
+    const key = String(conversationId);
+
+    const program = Effect.gen({ self: this }, function* () {
+      const metadata = yield* this.sessionMetadata(conversationId);
+      const state = metadata?.fallback;
+
+      if (!state) {
+        this.fallbackReturns.delete(key);
+
+        return;
+      }
+
+      if (state.returnAt > now) {
+        this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+
+        return;
+      }
+
+      const { connected, goModels } = yield* this.modelAccess;
+
+      if (!modelAvailable(state.from, connected, goModels)) {
+        const returnAt = now + UNAVAILABLE_RETURN_MS;
+
+        yield* this.patchSessionMetadata(
+          conversationId,
+          { fallback: { ...state, returnAt } },
+          undefined,
+          false,
+        );
+        this.fallbackReturns.set(key, { id: conversationId, at: returnAt });
+
+        return;
+      }
+
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) {
+        this.fallbackReturns.delete(key);
+
+        return;
+      }
+
+      yield* attempt("pi.session.configure", () =>
+        conversation.configure(
+          {
+            model: { provider: modelProvider(state.from), modelId: state.from },
+            thinkingLevel: state.returnThinkingLevel,
+          },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+      yield* this.patchSessionMetadata(conversationId, { fallback: undefined }, undefined, true);
+      this.fallbackReturns.delete(key);
+      yield* attempt("session.fallback.note", () =>
+        conversation.submit(
+          { type: "write", entry: { kind: FALLBACK_ENTRY, data: returnEntry(state) } },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+    });
+
+    await Effect.runPromise(
+      program.pipe(
+        Effect.catch((error) =>
+          Effect.logError({
+            event: "model_return_failed",
+            operation: error.operation,
+            details: error.details,
+          }),
+        ),
+      ),
+    );
+  }
+
+  /**
+   * What a session's worker settings give its new children (Coordination.spawn). The saved worker
+   * model is used while it runs; when it can't, the session's worker fallback is, and with none the
+   * spawn is refused with the reason, so a child never takes the parent's model. With no worker
+   * model saved, children run on the parent's model, as they always have, but on the model it is
+   * configured for while it runs on its own fallback. A worker fallback is used only while
+   * auto-fallback permits it. The effort, speed and auto-fallback are passed as saved, and the
+   * fallback is what a child keeps.
    */
   private workerSettings(conversationId: ConversationId): Promise<WorkerSettings> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const metadata = yield* this.sessionMetadata(conversationId);
-        const saved = metadata?.workerModel;
         const { connected, goModels } = yield* this.modelAccess;
+        const defaults = yield* this.storedDefaults();
+        const fallback = workerFallbackChoice(metadata);
 
-        const usable =
-          saved !== undefined &&
-          Schema.is(SessionModel)(saved) &&
-          modelAvailable(saved, connected, goModels);
-
-        return {
-          ...(usable && { model: saved }),
+        const settings: WorkerSettings = {
           ...(metadata?.workerThinkingLevel && { thinkingLevel: metadata.workerThinkingLevel }),
           ...(metadata?.workerSpeed && { speed: metadata.workerSpeed }),
           ...(metadata?.workerAutoFallback !== undefined && {
             autoFallback: metadata.workerAutoFallback,
           }),
+          ...(fallback && { fallback }),
+        };
+
+        // With no worker model saved, children run on the parent's configured model: the one it
+        // returns to while it is on its own fallback, never the fallback itself.
+        const configured = metadata?.workerModel ?? metadata?.fallback?.from;
+
+        if (configured === undefined) return settings;
+
+        const autoFallback =
+          metadata?.workerAutoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
+
+        const start = startModel(
+          configured,
+          fallback,
+          connected,
+          goModels,
+          "this session's Workers menu",
+          autoFallback,
+        );
+
+        if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
+
+        return {
+          ...settings,
+          model: start.model,
+          ...(start.fallback && { startedOn: start.fallback }),
         } satisfies WorkerSettings;
-      }).pipe(Effect.catch(() => Effect.succeed({} satisfies WorkerSettings))),
+      }).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            error: "Dolly couldn't read this session's worker settings, so no worker was started.",
+          } satisfies WorkerSettings),
+        ),
+      ),
     );
   }
 
   /**
    * What a spawned worker with no worker settings of its own gives its own children
-   * (Coordination.spawn): the speed and auto-fallback it has saved. An absent field leaves the child
-   * at the standard speed or the owner's default auto-fallback, as the worker's own menu shows. Its
-   * model and effort are read from its agent, so nothing about them is stored on the worker.
+   * (Coordination.spawn): the effort it runs at, or returns to while it is on its fallback, and the
+   * speed and auto-fallback it has saved. An absent field leaves the child at the standard speed or
+   * the owner's default auto-fallback, as the worker's own menu shows. Its model is not read here:
+   * spawn takes that from the worker's own agent.
    */
   private ownSettings(
     conversationId: ConversationId,
-  ): Promise<Pick<WorkerSettings, "speed" | "autoFallback">> {
+  ): Promise<Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback">> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const metadata = yield* this.sessionMetadata(conversationId);
 
         return {
+          // On its fallback, the effort it hands down is the one it returns to (Coordination.spawn).
+          ...(metadata?.fallback && { thinkingLevel: metadata.fallback.returnThinkingLevel }),
           ...(metadata?.speed && { speed: metadata.speed }),
           ...(metadata?.autoFallback !== undefined && { autoFallback: metadata.autoFallback }),
         } satisfies WorkerSettings;
@@ -4774,6 +5164,24 @@ export class Agent extends DurableObject<Env> {
         if (metadata?.autoFallback === undefined && start.autoFallback !== undefined)
           patch.autoFallback = start.autoFallback;
 
+        // A spawned worker's only fallback is the worker fallback its parent had at the spawn.
+        if (start.spawned && metadata?.spawned === undefined) {
+          patch.spawned = true;
+
+          if (start.fallbackTarget) patch.fallbackTarget = start.fallbackTarget;
+        }
+
+        if (start.startedOn && metadata?.fallback === undefined) {
+          patch.fallback = fallbackStart(
+            start.startedOn.from,
+            start.startedOn.to,
+            "unavailable",
+            start.startedOn.returnThinkingLevel,
+            start.fallbackTarget?.speed,
+          );
+          this.fallbackReturns.set(String(id), { id, at: patch.fallback.returnAt });
+        }
+
         if (!Object.keys(patch).length) return false;
         await tx.put(key, { ...metadata, ...patch });
 
@@ -4832,6 +5240,9 @@ export class Agent extends DurableObject<Env> {
           workerThinkingLevel,
           workerSpeed,
           workerAutoFallback,
+          workerFallbackModel,
+          workerFallbackThinkingLevel,
+          workerFallbackSpeed,
         } = settings;
 
         // A model the session or its new workers switch to must have its subscription connected
@@ -4932,7 +5343,7 @@ export class Agent extends DurableObject<Env> {
               ...(speed !== undefined && { speed }),
               ...(autoFallback !== undefined && { autoFallback }),
               // Choosing a model by hand re-arms automatic fallback from it.
-              ...(model !== undefined && { fellBackTo: undefined }),
+              ...(model !== undefined && { fallback: undefined }),
               // New spawns only: children already started keep what they were given.
               ...(workerModel !== undefined && { workerModel: workerModel ?? undefined }),
               ...(workerLevel !== undefined && { workerThinkingLevel: workerLevel ?? undefined }),
@@ -4945,9 +5356,50 @@ export class Agent extends DurableObject<Env> {
             level !== undefined,
           );
 
+        // The worker fallback: what new children run on when their worker model can't run.
+        if (
+          workerFallbackModel !== undefined ||
+          workerFallbackThinkingLevel !== undefined ||
+          workerFallbackSpeed !== undefined
+        )
+          yield* this.patchSessionMetadata(conversation.value.id, {
+            ...(workerFallbackModel !== undefined && {
+              workerFallbackModel: workerFallbackModel ?? undefined,
+            }),
+            ...(workerFallbackThinkingLevel !== undefined && {
+              workerFallbackThinkingLevel: workerFallbackThinkingLevel ?? undefined,
+            }),
+            ...(workerFallbackSpeed !== undefined && {
+              workerFallbackSpeed: workerFallbackSpeed ?? undefined,
+            }),
+          });
+
+        // An effort picked while on a fallback is the one the session returns to.
+        if (thinkingLevel !== undefined && model === undefined) {
+          const current = yield* this.sessionMetadata(conversation.value.id);
+
+          if (current?.fallback)
+            yield* this.patchSessionMetadata(
+              conversation.value.id,
+              {
+                fallback: {
+                  ...current.fallback,
+                  returnThinkingLevel: normalizeEffort(current.fallback.from, thinkingLevel),
+                },
+              },
+              undefined,
+              false,
+            );
+        }
+
         return {
           ...(model !== undefined && { model }),
           ...(level !== undefined && { thinkingLevel: level }),
+          ...(workerFallbackModel !== undefined && { workerFallbackModel }),
+          ...(workerFallbackThinkingLevel !== undefined && {
+            workerFallbackThinkingLevel,
+          }),
+          ...(workerFallbackSpeed !== undefined && { workerFallbackSpeed }),
           ...(speed !== undefined && { speed }),
           ...(autoFallback !== undefined && { autoFallback }),
           ...(workerModel !== undefined && { workerModel }),
@@ -4981,11 +5433,29 @@ export class Agent extends DurableObject<Env> {
         const { connected, goModels } = yield* this.modelAccess;
         const defaults = yield* this.storedDefaults();
         const defaultModel = effectiveDefaultModel(defaults.model, connected, goModels);
-
-        const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
         const autoFallback = input.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
 
-        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(model ?? defaultModel).pipe(
+        // The owner's default starts the session, or its fallback when it can't run and
+        // auto-fallback is on; a model picked here is refused.
+        const start =
+          model === undefined
+            ? startModel(
+                defaultModel,
+                fallbackChoice(defaults),
+                connected,
+                goModels,
+                "Settings > Models",
+                autoFallback,
+              )
+            : undefined;
+
+        if (start && "error" in start) return { error: start.error };
+
+        const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
+
+        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(
+          start?.model ?? model ?? defaultModel,
+        ).pipe(
           Effect.mapError(
             () =>
               new OperationError({
@@ -4998,10 +5468,23 @@ export class Agent extends DurableObject<Env> {
 
         const provider = modelProvider(modelId);
 
-        const thinkingLevel = normalizeEffort(
-          modelId,
-          input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
-        );
+        const requestedLevel =
+          input.thinkingLevel ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+
+        const thinkingLevel = start?.fallback
+          ? fallbackEffort(modelId, defaults.fallbackThinkingLevel)
+          : normalizeEffort(modelId, requestedLevel);
+
+        // A session that starts on its fallback remembers the model and effort it returns to.
+        const startedOn = start?.fallback
+          ? fallbackStart(
+              start.fallback.from,
+              modelId,
+              "unavailable",
+              normalizeEffort(start.fallback.from, requestedLevel),
+              defaults.fallbackSpeed,
+            )
+          : undefined;
 
         // The session's model, and its workers' when chosen, need their subscriptions connected
         // and, on OpenCode Go, to be on the account's model list.
@@ -5021,6 +5504,11 @@ export class Agent extends DurableObject<Env> {
             ),
           }),
           ...(input.workerSpeed && { workerSpeed: input.workerSpeed }),
+          ...(input.workerFallbackModel && { workerFallbackModel: input.workerFallbackModel }),
+          ...(input.workerFallbackThinkingLevel && {
+            workerFallbackThinkingLevel: input.workerFallbackThinkingLevel,
+          }),
+          ...(input.workerFallbackSpeed && { workerFallbackSpeed: input.workerFallbackSpeed }),
           ...(input.workerAutoFallback !== undefined && {
             workerAutoFallback: input.workerAutoFallback,
           }),
@@ -5065,6 +5553,7 @@ export class Agent extends DurableObject<Env> {
             speed,
             autoFallback,
             ...(input.orchestrator && { orchestrator: true }),
+            ...(startedOn && { fallback: startedOn }),
             ...worker,
           } satisfies SessionMetadata),
         );
@@ -5118,19 +5607,29 @@ export class Agent extends DurableObject<Env> {
         error: "Connect ChatGPT, your Claude subscription or OpenCode Go to run automations",
       };
 
-    const own = automation.model;
+    const configured = automation.model ?? effectiveDefaultModel(stored.model, connected, goModels);
 
-    const modelId =
-      own && modelAvailable(own, connected, goModels)
-        ? own
-        : effectiveDefaultModel(stored.model, connected, goModels);
+    const start = startModel(
+      configured,
+      fallbackChoice(stored),
+      connected,
+      goModels,
+      "Settings > Models",
+      stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+    );
+
+    if ("error" in start) return start;
+
+    const modelId = start.model;
 
     return {
       model: { provider: modelProvider(modelId), modelId },
-      thinkingLevel: normalizeEffort(
-        modelId,
-        automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
-      ),
+      thinkingLevel: start.fallback
+        ? fallbackEffort(modelId, stored.fallbackThinkingLevel)
+        : normalizeEffort(
+            modelId,
+            automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
+          ),
     };
   }
 
@@ -7337,13 +7836,40 @@ export class Agent extends DurableObject<Env> {
 
         const { connected, goModels } = yield* this.modelAccess;
 
-        const unavailable = modelUnavailable(
-          agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
+        // A fallback that has come due goes back to the configured model before this run starts.
+        yield* Effect.promise(() => this.returnFromFallback(conversation.value.id));
+
+        // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
+        // with it off, or no fallback, the message is refused. A start never bypasses the switch.
+        const defaults = yield* this.storedDefaults();
+        const meta = yield* this.sessionMetadata(conversation.value.id);
+        const choice = meta?.spawned === true ? meta.fallbackTarget : fallbackChoice(defaults);
+        const configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
+
+        const start = startModel(
+          configured,
+          choice,
           connected,
           goModels,
+          "Settings > Models",
+          meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
         );
 
-        if (unavailable) return { error: unavailable };
+        if ("error" in start) return { error: start.error };
+
+        if (start.fallback)
+          yield* this.enterFallback(
+            conversation.value.id,
+            fallbackStart(
+              start.fallback.from,
+              start.model,
+              "unavailable",
+              normalizeEffort(configured, agent.thinkingLevel),
+              choice?.speed,
+            ),
+            fallbackEffort(start.model, choice?.thinkingLevel),
+          );
+
         yield* this.arm({ active: true });
 
         const imageBlocks = yield* attempt("screenshots.store", () =>
@@ -8101,11 +8627,14 @@ export class Agent extends DurableObject<Env> {
 
         // The model the child will get, as Coordination.spawn resolves it: an explicit one, else
         // the parent's usable worker model, else the parent's own.
+        // The worker model it would start on: the owner's worker settings decide it, and refuse it
+        // with the reason when it can't run and no worker fallback can take its place.
+        const worker = yield* Effect.promise(() => this.workerSettings(parent.value.id));
+
+        if (parsed.model === undefined && worker.error) return { error: worker.error };
+
         const unavailable = modelUnavailable(
-          parsed.model ??
-            (yield* Effect.promise(() => this.workerSettings(parent.value.id))).model ??
-            agent.model?.modelId ??
-            DEFAULT_OPENAI_MODEL,
+          parsed.model ?? worker.model ?? agent.model?.modelId ?? DEFAULT_OPENAI_MODEL,
           connected,
           goModels,
         );

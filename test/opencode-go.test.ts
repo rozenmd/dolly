@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { isTitleRequest, mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
-import { fallbackTier, modelEfforts } from "../src/model-capabilities";
+import { modelEfforts } from "../src/model-capabilities";
 import { titleModel } from "../src/model-defaults";
 import { GO_CATALOG } from "../src/opencode-go-catalog";
 
@@ -434,17 +434,21 @@ it("routes prefixed ids to OpenCode Go and keeps existing ids on their own subsc
     await (await call("/settings/model", "PUT", { model: "opencode-go/qwen3.8-max" })).json(),
   ).toMatchObject({ model: "opencode-go/qwen3.8-max", effective: "opencode-go/qwen3.8-max" });
   await call("/auth/opencode-go", "DELETE");
+
+  // A saved default that can't run is kept and reported unusable: it is never replaced by Claude.
   expect(await (await call("/settings/model")).json()).toMatchObject({
     model: "opencode-go/qwen3.8-max",
-    effective: "claude-sonnet-5-5",
+    effective: "opencode-go/qwen3.8-max",
+    usable: false,
   });
 });
 
-it("moves a Claude session that ran out of usage onto OpenCode Go when only Go is left", async () => {
+it("moves a Claude session that ran out of usage onto the OpenCode Go model the owner chose", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
   await saveKey();
+  await call("/settings/model", "PUT", { fallbackModel: "opencode-go/qwen3.8-max" });
 
   const urls: string[] = [];
 
@@ -477,8 +481,7 @@ it("moves a Claude session that ran out of usage onto OpenCode Go when only Go i
     .toContain("Finished on Go");
 
   const note = (await read(id)).entries.find((entry) => entry.kind === "dolly.fallback");
-  // Sonnet's tier moves up to Go's strongest Anthropic Messages model, where attached PDFs and
-  // images still reach it; Claude was the only other subscription.
+  // The fallback is the Go model the owner saved, reached over the Anthropic Messages API.
   expect(note?.data).toMatchObject({ from: "claude-sonnet-5-5", to: "opencode-go/qwen3.8-max" });
   expect(urls.at(-1)?.startsWith(MESSAGES_URL)).toBe(true);
 }, 40_000);
@@ -510,19 +513,10 @@ it("drops a usage refresh that finishes after the key was replaced", async () =>
   expect((await goReport())?.usage?.windows[0]).toMatchObject({ label: "5h", usedPercent: 3 });
 });
 
-it("offers each Go model the efforts Pi's catalog gives it, and a tier from its price", () => {
+it("offers each Go model the efforts Pi's catalog gives it", () => {
   for (const [id, model] of GO_CATALOG)
     expect(modelEfforts(`opencode-go/${id}`)).toEqual(getSupportedThinkingLevels(model));
 
-  // The tiers fallback routing used for the first curated models still come out the same.
-  expect(LISTED.map((id) => [id, fallbackTier(`opencode-go/${id}`)])).toEqual([
-    ["kimi-k3.1-pro", 2],
-    ["glm-5.3", 2],
-    ["qwen3.8-max", 2],
-    ["minimax-m3", 1],
-    ["qwen3.8-flash", 0],
-  ]);
-  expect(fallbackTier("opencode-go/deepseek-v4.1-flash")).toBe(0);
   expect(GO_CATALOG.has("gemini-4-argon")).toBe(false);
 });
 
@@ -646,14 +640,16 @@ it("falls back from a saved Go model the account's list no longer allows", async
   fetch.mockImplementationOnce(async () => modelList(["qwen3.8-max", "qwen3.8-flash"]));
   await goStatus("/auth/opencode-go/models", "POST");
 
-  // The default gives way to the strongest model still allowed, as for a disconnected one.
+  // A saved default the list no longer allows is kept and reported unusable, not replaced.
   expect(await (await call("/settings/model")).json()).toMatchObject({
     model: "opencode-go/glm-5.3",
-    effective: "opencode-go/qwen3.8-max",
+    effective: "opencode-go/glm-5.3",
+    usable: false,
   });
-  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
-    model: "opencode-go/qwen3.8-max",
-  });
+  // A new session doesn't silently take another model: it is refused with the reason.
+  const newSession = await call("/sessions", "POST", {});
+  expect(newSession.status).toBe(409);
+  expect(await newSession.text()).toContain("opencode-go/glm-5.3 can't run");
 
   // A session already on GLM is told to pick another model rather than failing upstream.
   const sent = await call(`/sessions/${id}/messages`, "POST", {
@@ -701,8 +697,25 @@ it("accepts a Go worker model only while the account's list allows it", async ()
 
   expect(await spawn()).toBe("opencode-go/glm-5.3");
 
-  // GLM leaves the list: children get the parent's model, as when a subscription is gone.
+  // GLM leaves the list: with no worker fallback the spawn is refused, never moved onto the parent's model.
   await saveKey(["qwen3.8-max"]);
+
+  const refused = await call(`/sessions/${id}/children`, "POST", {
+    content: "Worker job",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused.status).not.toBe(202);
+  expect(await refused.text()).toContain("opencode-go/glm-5.3 can't run");
+
+  // A worker fallback takes its place.
+  expect(
+    (
+      await call(`/sessions/${id}/settings`, "PUT", {
+        workerFallbackModel: "opencode-go/qwen3.8-max",
+      })
+    ).status,
+  ).toBe(200);
   expect(await spawn()).toBe("opencode-go/qwen3.8-max");
 
   // A new orchestrator can't start with a worker model the list doesn't allow.

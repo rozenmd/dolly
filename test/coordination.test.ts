@@ -16,8 +16,10 @@ import {
   CHILDREN_BYTES,
   CHILDREN_KEPT,
   Children,
+  Coordination,
   SessionIndex,
   WORKER_CHOICE_FIELDS,
+  isWorkerChoiceField,
   refuseWorkerChoices,
 } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
@@ -1302,7 +1304,15 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
 /** Change a session's settings, as the composer does. */
 function configure(
   id: string,
-  body: { model?: string; thinkingLevel?: string; workerModel?: string | number | null },
+  body: {
+    model?: string;
+    thinkingLevel?: string;
+    workerModel?: string | number | null;
+    workerThinkingLevel?: string;
+    workerSpeed?: string;
+    workerFallbackModel?: string | null;
+    workerFallbackThinkingLevel?: string | null;
+  },
 ) {
   return SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
     method: "PUT",
@@ -1499,9 +1509,13 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
 }, 20000);
 
 it("refuses to build spawn_task from a schema that offers a worker setting, by rule rather than list", () => {
-  // The fields known today, and names a later setting could take: the rule catches all of them.
+  // The fields known today, and names a later setting could take: the rule catches all of them,
+  // including a model spelled with a suffix or a prefix.
   const offered = [
     ...WORKER_CHOICE_FIELDS,
+    "modelId",
+    "sessionModel",
+    "llmModel",
     "workerFoo",
     "workerPreference",
     "reasoningEffort",
@@ -1513,12 +1527,26 @@ it("refuses to build spawn_task from a schema that offers a worker setting, by r
     expect(() => refuseWorkerChoices(obj({ prompt: str(), [field]: opt(str()) }))).toThrow(
       /must not offer a worker's model, thinking effort or speed: it offers .*\b\w/,
     );
+
+  // spawn_task's own fields, `mode` included, name no worker setting: the rule leaves them be.
+  for (const field of ["prompt", "repo", "branch", "isolatedWorktree", "mode"])
+    expect(isWorkerChoiceField(field)).toBe(false);
 });
 
-it("spawns on the owner's model, not the model a replayed spawn_task call still carries", async () => {
+it("builds spawn_task from the real schema, which offers no worker setting", () => {
+  // The guard runs inside tools(): a guarded field in the real schema would fail registration for
+  // every session, so building the tool from it must not throw.
+  const tools = new Coordination(() => {
+    throw new Error("building tools needs no harness");
+  }).tools();
+
+  expect(tools.map((tool) => tool.name)).toContain("spawn_task");
+});
+
+it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {
   mockFetch(async () => answer());
 
-  // The owner's default effort: what a child keeps when the worker effort is unset.
+  // The owner's default effort: what a child would keep if the worker effort were unset.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -1531,7 +1559,18 @@ it("spawns on the owner's model, not the model a replayed spawn_task call still 
 
   const parent = await root();
   const own = (await listed(parent)).model;
-  expect((await configure(parent, { workerModel: "gpt-6-sol" })).status).toBe(200);
+
+  // The owner's choice for this session's workers: a model, an effort and a speed, none of them
+  // the defaults. The checkpointed arguments below name different ones.
+  expect(
+    (
+      await configure(parent, {
+        workerModel: "gpt-6-sol",
+        workerThinkingLevel: "high",
+        workerSpeed: "fast",
+      })
+    ).status,
+  ).toBe(200);
 
   /**
    * spawn_task's execute as recovery reaches it: the arguments a build before this change
@@ -1557,34 +1596,48 @@ it("spawns on the owner's model, not the model a replayed spawn_task call still 
       return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
     });
 
+  /**
+   * What is at stake: a child's model, effort and speed are the owner's (its worker settings), never
+   * the call's. These saved values differ from the owner's on purpose, so the assertions below can
+   * fail: if execute() forwarded them, or spawn read them from its input, the child would start on
+   * these instead. Auto-fallback is a string here, as a call from before the change could hold it.
+   */
   const saved = {
     prompt: "Worker job",
     model: "gpt-6.2-sol",
     thinkingLevel: "max",
-    speed: "fast",
+    speed: "ultrafast",
     autoFallback: "true",
   };
 
-  const worker = spawned(await replay("replayed-spawn", saved));
+  const first = await replay("replayed-spawn", saved);
+  const worker = spawned(first);
   expect(worker).toBeDefined();
   expect(await listedSettings(worker ?? "")).toEqual({
     model: "gpt-6-sol",
-    thinkingLevel: "low",
-    speed: undefined,
+    thinkingLevel: "high",
+    speed: "fast",
     autoFallback: undefined,
   });
+
+  // The tool reports the child it made, on the owner's model, not on the saved one.
+  expect(first.join("\n")).toContain("model=gpt-6-sol");
+  expect(first.join("\n")).not.toContain("gpt-6.2-sol");
 
   // With no worker model, the parent's own model: never the one the saved call names.
   expect((await configure(parent, { workerModel: null })).status).toBe(200);
 
-  const inherited = spawned(await replay("replayed-spawn-too", saved));
+  const second = await replay("replayed-spawn-too", saved);
+  const inherited = spawned(second);
   expect(inherited).toBeDefined();
   expect(await listedSettings(inherited ?? "")).toEqual({
     model: own,
-    thinkingLevel: "low",
-    speed: undefined,
+    thinkingLevel: "high",
+    speed: "fast",
     autoFallback: undefined,
   });
+  expect(second.join("\n")).toContain(`model=${own}`);
+  expect(second.join("\n")).not.toContain("gpt-6.2-sol");
 }, 20000);
 
 it("runs spawn_task workers on the owner's worker model, effort and speed, and on the parent's model at the owner's default effort when none is set", async () => {
@@ -1783,7 +1836,7 @@ it("starts a spawned worker's own children on its current model, effort and spee
   });
 }, 30000);
 
-it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {
+it("validates the worker model and refuses children when its subscription is gone", async () => {
   mockFetch(async () => answer());
   const parent = await root();
 
@@ -1823,14 +1876,32 @@ it("validates the worker model and falls back to the parent's model when its sub
 
   expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
 
-  // The subscription is disconnected later: the spawn still succeeds, on the parent's model.
+  // The subscription is disconnected later: with no worker fallback the spawn is refused with the
+  // reason. A child never takes the parent's model in place of its worker model, and the choice
+  // stays saved for when the subscription is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
-  expect((await spawn(parent, "Falls back")).model).toBe((await listed(parent)).model);
-  expect((await spawn(orchestrator, "Falls back too")).model).toBe(
-    (await listed(orchestrator)).model,
-  );
+
+  for (const [session, model] of [
+    [parent, "claude-opus-5-5"],
+    [orchestrator, "claude-sonnet-5-5"],
+  ] as const) {
+    const blocked = await post(`${session}/children`, {
+      content: "Refused",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(blocked.status).not.toBe(202);
+    expect(await blocked.text()).toContain(`${model} can't run`);
+  }
+
+  // The worker fallback takes its place: children start on it, not on either parent's model.
+  for (const id of [parent, orchestrator])
+    expect((await configure(id, { workerFallbackModel: "gpt-6-sol" })).status).toBe(200);
+
+  expect((await spawn(parent, "Falls back")).model).toBe("gpt-6-sol");
+  expect((await spawn(orchestrator, "Falls back too")).model).toBe("gpt-6-sol");
 }, 20000);
 
 it("checks the subscription of the model a child will actually get, and keeps retries idempotent", async () => {
