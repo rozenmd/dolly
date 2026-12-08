@@ -15,7 +15,7 @@ import * as Schema from "effect/Schema";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { ingress } from "../src/ingress";
 import { SlackChiefThreads } from "../src/slack-chief";
-import { SLACK_INTERRUPTED_TEXT } from "../src/slack-inbox";
+import { SLACK_NO_ANSWER_TEXT } from "../src/slack-inbox";
 import { Live, Snapshot } from "../src/transcript";
 import { SlackIngress } from "../src/slack-ingress";
 import { headers, signIn } from "./session";
@@ -445,7 +445,7 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
   expect(replies()[0]?.body).toMatchObject({
     channel: "D0DM",
     thread_ts: "1800.1",
-    text: SLACK_INTERRUPTED_TEXT,
+    text: SLACK_NO_ANSWER_TEXT,
   });
   await expect
     .poll(
@@ -463,6 +463,32 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
   await chiefAnswered("A private answer");
   expect(replies()).toHaveLength(1);
 }, 40_000);
+
+it("answers a message whose run ended with an empty model answer with the same one line", async () => {
+  const { replies, chief, posted } = fake();
+
+  // No steer here: the model's own answer has no text and no tool call, so there is nothing to
+  // post and nothing was routed. The line stays neutral about why the turn ended that way.
+  chief.push(text(""));
+
+  await dm("1850.1", "status?");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1850.1",
+    text: SLACK_NO_ANSWER_TEXT,
+  });
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove")
+          .map((call) => call.body.timestamp),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1850.1"]);
+  expect((await chiefThreads())?.carried).toEqual({});
+}, 30_000);
 
 it("carries the thread when the cut-short turn routed work, and the report answers it once", async () => {
   const { replies, chief, worker, chiefBodies, posted } = fake();

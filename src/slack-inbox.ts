@@ -363,29 +363,30 @@ function fallbackPrepared(input: SlackDelivery): SlackPrepared {
 }
 
 /**
- * The line a Slack thread gets when the turn answering its message ended before it could answer
- * and no work was routed from it, so nothing else will ever be posted there. Dolly's own words:
- * no model text reaches a thread this way.
+ * The line a Slack thread gets when the turn answering its message ended with nothing to post and
+ * no work was routed from it, so nothing else will ever be posted there. Two things reach it: a
+ * steer cut the turn short before the model said anything, or the model's final answer had no
+ * text. It stays neutral about which. Dolly's own words: no model text reaches a thread this way.
  */
-export const SLACK_INTERRUPTED_TEXT =
-  "I was interrupted before I could answer this. Send it again and I'll pick it up.";
+export const SLACK_NO_ANSWER_TEXT =
+  "I didn't get to an answer for this. Send it again and I'll pick it up.";
 
 /**
  * What one later post into a Slack thread carries: the run's answer (a routed result, or the
- * reply a carried thread was owed), Dolly's own line for a message whose turn was cut short, or
- * nothing at all (a thread gone quiet, whose messages only lose their :eyes:).
+ * reply a carried thread was owed), Dolly's own line for a message whose turn ended with nothing
+ * to post, or nothing at all (a thread gone quiet, whose messages only lose their :eyes:).
  */
 export type SlackChiefReplyInput = SlackThread & {
-  /** The run's answer entry, the Slack message an interrupted turn was answering, or nothing. */
-  source: { answer: EntryId } | { interrupted: string } | "none";
+  /** The run's answer entry, the Slack message a turn ended without answering, or nothing. */
+  source: { answer: EntryId } | { unanswered: string } | "none";
   /** The thread's messages whose :eyes: come off with this post. */
   messages: string[];
 };
 
 /**
  * Posts the one later answer a Slack message is owed: the chief's reply to the report of work it
- * routed from that message, or the line saying its turn was cut short. It is only ever given a
- * thread whose recorded link (or carry) the same relay run deleted, so a thread gets this answer
+ * routed from that message, or the line saying it did not get to an answer. It is only ever given
+ * a thread whose recorded link (or carry) the same relay run deleted, so a thread gets this answer
  * at most once. No reactions on the thread: the messages it names are the ones that had :eyes:.
  * Skipped when Slack has been turned off since.
  */
@@ -433,15 +434,15 @@ export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "work
                   return { status: "running" as const, checkpoint: { phase: "unmark" as const } };
 
                 const text =
-                  "interrupted" in source
-                    ? SLACK_INTERRUPTED_TEXT
+                  "unanswered" in source
+                    ? SLACK_NO_ANSWER_TEXT
                     : await entryAnswer(tx, source.answer);
 
                 const chunks = await claim(
                   tx,
                   { channel, threadTs },
-                  "interrupted" in source
-                    ? `interrupted:${source.interrupted}`
+                  "unanswered" in source
+                    ? `unanswered:${source.unanswered}`
                     : String(source.answer),
                   text,
                   Date.now(),
@@ -515,12 +516,13 @@ export type SlackRelayInput = {
  * message gets its own reply and at most one answer to the work it routed, never a second one.
  *
  * Every Slack message gets a definite outcome. A run that ended with text leaves nothing to do: its
- * delivery answers each of its messages. A run that ended without text (a steer cut it short before
- * the model said anything) either routed work from the message, and then carries the thread to that
- * work's report, keeping its :eyes: (claim), or routed nothing, and then says so in one line of
- * Dolly's own: no model text is posted that way, and no carry is left to go quiet. The result of
- * the work a message routed is the thread's answer, so posting it closes a carry too. A carry past
- * the quiet window is never answered: its messages only lose their :eyes:.
+ * delivery answers each of its messages. A run that ended with nothing to post (a steer cut it short
+ * before the model said anything, or the model's final answer had no text) either routed work from
+ * the message, and then carries the thread to that work's report, keeping its :eyes: (claim), or
+ * routed nothing, and then says so in one line of Dolly's own: no model text is posted that way,
+ * and no carry is left to go quiet. The result of the work a message routed is the thread's answer,
+ * so posting it closes a carry too. A carry past the quiet window is never answered: its messages
+ * only lose their :eyes:.
  */
 export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
   return defineTask<SlackRelayInput, { phase: "relay" }, null>({
@@ -581,7 +583,7 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
               await create({
                 channel: thread.channel,
                 threadTs: thread.threadTs,
-                source: { interrupted: String(thread.ts) },
+                source: { unanswered: String(thread.ts) },
                 messages: [String(thread.ts)],
               });
             }
