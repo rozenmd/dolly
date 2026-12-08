@@ -7,11 +7,19 @@ import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import { obj, opt, str } from "@earendil-works/pi-schema";
 import { parseSessionMessage } from "../src/child-report-message";
 import { parseCiWaitMessage } from "../src/ci-wait-message";
 import type { Agent } from "../src/agent";
 import { awaitChildTurnEnd } from "../src/ci-wait";
-import { CHILDREN_BYTES, CHILDREN_KEPT, Children, SessionIndex } from "../src/coordination";
+import {
+  CHILDREN_BYTES,
+  CHILDREN_KEPT,
+  Children,
+  SessionIndex,
+  WORKER_CHOICE_FIELDS,
+  refuseWorkerChoices,
+} from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
 
 let roots: string[] = [];
@@ -1311,6 +1319,30 @@ async function listed(id: string) {
   return { model: session?.model, workerModel: session?.workerModel };
 }
 
+/** A session's model and own settings, as the session list reports them. */
+async function listedSettings(id: string) {
+  const sessions = await (
+    await SELF.fetch("https://worker/api/sessions", { headers })
+  ).json<
+    {
+      id: string;
+      model: string;
+      thinkingLevel?: string;
+      speed?: string;
+      autoFallback?: boolean;
+    }[]
+  >();
+
+  const session = sessions.find((candidate) => candidate.id === id);
+
+  return {
+    model: session?.model,
+    thinkingLevel: session?.thinkingLevel,
+    speed: session?.speed,
+    autoFallback: session?.autoFallback,
+  };
+}
+
 it("spawns children on the session's worker model unless the owner's request names one, for new spawns only", async () => {
   mockFetch(async () => answer());
   const parent = await root();
@@ -1393,11 +1425,23 @@ it("gives spawn_task's children the worker model when the model passes none", as
 }, 20000);
 
 it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
-  const attempts: Record<string, string>[] = [
-    { prompt: "Worker job A", model: "gpt-6.2-sol" },
-    { prompt: "Worker job B", thinkingLevel: "max" },
-    { prompt: "Worker job C", speed: "fast" },
-  ];
+  // Every guarded field, from the tool's own list: each is refused, not just a sample of them.
+  const values: Record<(typeof WORKER_CHOICE_FIELDS)[number], string> = {
+    model: "gpt-6.2-sol",
+    workerModel: "gpt-6.2-sol",
+    thinkingLevel: "max",
+    effort: "max",
+    speed: "fast",
+    autoFallback: "true",
+    workerThinkingLevel: "max",
+    workerSpeed: "fast",
+    workerAutoFallback: "true",
+  };
+
+  const attempts = WORKER_CHOICE_FIELDS.map((field) => ({
+    field,
+    arguments: { prompt: `Worker job ${field}`, [field]: values[field] },
+  }));
 
   let outputs: readonly string[] = [];
 
@@ -1410,8 +1454,11 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
     const done = request.recent.length;
 
     // Each attempt is refused in turn; the model's next request carries that refusal.
-    if (done < attempts.length)
-      return toolCall("spawn_task", attempts[done] ?? {}, `refuse_${done}`);
+    if (done < attempts.length) {
+      const attempt = attempts[done] ?? { field: "unknown", arguments: {} };
+
+      return toolCall("spawn_task", attempt.arguments, `refuse_${attempt.field}`);
+    }
 
     outputs = request.recent;
 
@@ -1428,13 +1475,15 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
   expect(sent.status).toBe(202);
   await expect.poll(() => outputs.length, { timeout: 8000 }).toBe(attempts.length);
 
-  // Each refusal names the field and where the owner sets it, and spawns nothing.
-  expect(outputs[0]).toContain("spawn_task refused");
-  expect(outputs[0]).toContain("model");
-  expect(outputs[1]).toContain("thinkingLevel");
-  expect(outputs[2]).toContain("speed");
+  // Each refusal names that field, where the owner sets it, and tells the model to spawn again
+  // without that exact field; nothing was spawned. (The message always says "model", so matching
+  // the field's own sentence is what tells the attempts apart.)
+  for (const [index, attempt] of attempts.entries()) {
+    const output = outputs[index] ?? "";
 
-  for (const output of outputs) {
+    expect(output).toContain("spawn_task refused");
+    expect(output).toContain(`it doesn't take ${attempt.field}.`);
+    expect(output).toContain(`spawn again without ${attempt.field}.`);
     expect(output).toContain("Workers");
     expect(spawned([output])).toBeUndefined();
   }
@@ -1446,16 +1495,109 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
   expect(listed.total).toBe(0);
 }, 20000);
 
-it("runs spawn_task workers on the owner's worker model, effort and speed, and on the parent's model at the owner's default effort when none is set", async () => {
+it("refuses to build spawn_task from a schema that offers a worker setting, by rule rather than list", () => {
+  // The fields known today, and names a later setting could take: the rule catches all of them.
+  const offered = [
+    ...WORKER_CHOICE_FIELDS,
+    "workerFoo",
+    "workerPreference",
+    "reasoningEffort",
+    "fallbackMode",
+    "thinkingBudget",
+  ];
+
+  for (const field of offered)
+    expect(() => refuseWorkerChoices(obj({ prompt: str(), [field]: opt(str()) }))).toThrow(
+      /must not offer a worker's model, thinking effort or speed: it offers .*\b\w/,
+    );
+});
+
+it("spawns on the owner's model, not the model a replayed spawn_task call still carries", async () => {
+  mockFetch(async () => answer());
+
+  // The owner's default effort: what a child keeps when the worker effort is unset.
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ thinkingLevel: "low" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  const parent = await root();
+  const own = (await listed(parent)).model;
+  expect((await configure(parent, { workerModel: "gpt-6-sol" })).status).toBe(200);
+
+  /**
+   * spawn_task's execute as recovery reaches it: the arguments a build before this change
+   * checkpointed, validated then, replayed without prepareArguments and without validation.
+   */
+  const replay = (taskId: string, saved: Record<string, string>) =>
+    runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const { conversation } = await conversationIn(agent, parent);
+
+      const tool = agent["coordination"]
+        .tools()
+        .find((candidate) => candidate.name === "spawn_task");
+
+      if (!tool) throw new Error("spawn_task is not registered");
+
+      // SAFETY: recovery supplies the real api, and this tool reads only these two fields of it.
+      const api = { conversationId: conversation, taskId } as never;
+
+      // The saved arguments still name fields this build's schema no longer has: exactly what a
+      // checkpoint from before the change holds, and what execute() must not act on.
+      const result = await tool.execute(saved, api, BACKGROUND_CONTEXT);
+
+      return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
+    });
+
+  const saved = {
+    prompt: "Worker job",
+    model: "gpt-6.2-sol",
+    thinkingLevel: "max",
+    speed: "fast",
+    autoFallback: "true",
+  };
+
+  const worker = spawned(await replay("replayed-spawn", saved));
+  expect(worker).toBeDefined();
+  expect(await listedSettings(worker ?? "")).toEqual({
+    model: "gpt-6-sol",
+    thinkingLevel: "low",
+    speed: undefined,
+    autoFallback: undefined,
+  });
+
+  // With no worker model, the parent's own model: never the one the saved call names.
+  expect((await configure(parent, { workerModel: null })).status).toBe(200);
+
+  const inherited = spawned(await replay("replayed-spawn-too", saved));
+  expect(inherited).toBeDefined();
+  expect(await listedSettings(inherited ?? "")).toEqual({
+    model: own,
+    thinkingLevel: "low",
+    speed: undefined,
+    autoFallback: undefined,
+  });
+}, 20000);
+
+it("runs spawn_task workers on the owner's worker model, effort and speed, and a child's own delegation the same", async () => {
   const runs: { task: string; model: string; effort?: string; tier?: string }[] = [];
 
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
-    const task = /Worker job [AB]/.exec(request.first)?.[0];
+    const task = /Worker job [AB]|Grandchild job/.exec(request.first)?.[0];
 
     if (task) {
       if (!runs.some((run) => run.task === task))
         runs.push({ task, model: request.model, effort: request.effort, tier: request.tier });
+
+      // A spawned child may delegate one further level: it delegates on its first turn.
+      if (task === "Worker job B" && request.outputs.length === 0)
+        return toolCall("spawn_task", { prompt: "Grandchild job" }, "spawn_grandchild");
 
       return answer("Worker done");
     }
@@ -1525,11 +1667,21 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
   expect(set.status).toBe(200);
 
   expect((await send("Delegate B")).status).toBe(202);
-  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBeGreaterThanOrEqual(2);
 
   // With them set, the worker runs on exactly those, whatever the parent runs on.
   expect(runs[1]).toEqual({
     task: "Worker job B",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    tier: "priority",
+  });
+
+  // That worker's own delegation inherits the same worker settings, not the owner's defaults:
+  // without them a grandchild would start at the owner's "low" effort and standard speed.
+  await expect.poll(() => runs.length, { timeout: 8000 }).toBe(3);
+  expect(runs[2]).toEqual({
+    task: "Grandchild job",
     model: "gpt-6.2-sol",
     effort: "high",
     tier: "priority",
