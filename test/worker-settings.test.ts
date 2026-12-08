@@ -486,3 +486,74 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
 
   expect((await spawn(child.id)).model).toBe("claude-opus-5-5");
 }, 30_000);
+
+/** The fallback record a session holds: the model it returns to, and the one it is on. */
+const fallbackOf = (id: string) =>
+  runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    // A web session's id is an alias for its conversation; a child's id is the conversation.
+    const conversation = (await state.storage.get<string>(`session:${id}`)) ?? id;
+
+    const metadata = await state.storage.get<{
+      fallback?: { from: string; to: string; reason: string };
+    }>(`session-meta:${conversation}`);
+
+    return metadata?.fallback;
+  });
+
+it("refuses a spawn when the model its parent is configured on can't run, and starts the worker on the worker fallback when one is set", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  mockFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    return url.hostname === "api.openai.com" ? usageLimit() : claudeReply();
+  });
+
+  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+    200,
+  );
+
+  const parent = await root({ model: "gpt-6-luna" });
+
+  expect(
+    (
+      await call(`/sessions/${parent}/messages`, "POST", {
+        content: "Move onto the fallback",
+        requestId: crypto.randomUUID(),
+      })
+    ).status,
+  ).toBe(202);
+
+  await expect
+    .poll(() => listed(parent).then((session) => session.model), { timeout: 20_000 })
+    .toBe("claude-opus-5-5");
+
+  // ChatGPT goes away: the model the parent is configured on can't run, though the fallback it is
+  // on still can. No worker model or worker fallback is saved, so no child may start.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+
+  const refused = await call(`/sessions/${parent}/children`, "POST", {
+    content: "Worker task refused",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused.status).not.toBe(202);
+  expect(await refused.text()).toContain("gpt-6-luna can't run");
+
+  // With a worker fallback, the child starts on it and returns to the model its parent is
+  // configured on, never to the fallback its parent is on.
+  expect((await configure(parent, { workerFallbackModel: "claude-opus-5-5" })).status).toBe(200);
+
+  const child = await spawn(parent);
+
+  expect(child.model).toBe("claude-opus-5-5");
+  expect(await listed(child.id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await fallbackOf(child.id)).toMatchObject({
+    from: "gpt-6-luna",
+    to: "claude-opus-5-5",
+  });
+}, 40_000);
