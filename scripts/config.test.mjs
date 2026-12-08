@@ -75,6 +75,19 @@ test("typed Cloudflare config keeps SQLite namespaces and the sandbox image", ()
   });
 });
 
+test("the Claude Code container starts on the standard-3 instance type", async () => {
+  const { CLAUDE_CODE_INSTANCE_TYPE } = await import("../src/container-instances.ts");
+
+  // 2 vCPU, 8 GiB memory and 16 GB disk, for the whole agent bridge.
+  // https://developers.cloudflare.com/containers/platform/limits/#instance-types
+  assert.equal(CLAUDE_CODE_INSTANCE_TYPE, "standard-3");
+
+  // Both containers use the durable_object scheduling policy, which takes the instance type from
+  // ctx.container.start(), not from cloudflare.config.ts.
+  const source = await readFile(new URL("../src/claude-code.ts", import.meta.url), "utf8");
+  assert.match(source, /instance: CLAUDE_CODE_INSTANCE_TYPE,/);
+});
+
 test("the sandbox test adapter retains the typed config's container link and image", async () => {
   const path = await sandboxTestConfig();
   const generated = JSON.parse(await readFile(path, "utf8"));

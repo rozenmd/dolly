@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import * as Schema from "effect/Schema";
+import { CLAUDE_CODE_INSTANCE_TYPE } from "./container-instances";
 import type { Env } from "./env";
 
 /**
@@ -86,7 +87,7 @@ export class ClaudeCode extends DurableObject<Env> {
     if (!container.running)
       container.start({
         image: container.images.claude,
-        instance: "standard-2",
+        instance: CLAUDE_CODE_INSTANCE_TYPE,
         enableInternet: false,
         env: {
           PORT: String(PORT),

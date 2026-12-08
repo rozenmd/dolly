@@ -4986,9 +4986,11 @@ export class Agent extends DurableObject<Env> {
    * write their own metadata keep or replace it with the same moment.
    */
   /**
-   * Record the worker speed and auto-fallback a spawned child starts with (and when it was
-   * created), each only where its metadata has none yet: both the spawn and the child's first
-   * delivery call this, so a repeat changes nothing, nor overrides a choice made since.
+   * Record the worker settings a spawned child starts with (and when it was created), each only
+   * where its metadata has none yet: both the spawn and the child's first delivery call this, so a
+   * repeat changes nothing, nor overrides a choice made since. Its own workers get what it runs on
+   * — the model and effort it started with, and its speed and auto-fallback — so a grandchild runs
+   * on the same worker model at the same effort and speed, not on the owner's defaults.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
     return this.ctx.storage
@@ -5005,6 +5007,21 @@ export class Agent extends DurableObject<Env> {
 
         if (metadata?.autoFallback === undefined && start.autoFallback !== undefined)
           patch.autoFallback = start.autoFallback;
+
+        // What a child of this one starts with, as this one started. A child that started on its
+        // fallback is configured on the model it returns to, not the fallback it runs on, so its
+        // own children inherit that model and resolve their fallback for themselves.
+        if (metadata?.workerModel === undefined && start.model !== undefined)
+          patch.workerModel = start.startedOn?.from ?? start.model;
+
+        if (metadata?.workerThinkingLevel === undefined && start.thinkingLevel !== undefined)
+          patch.workerThinkingLevel = start.thinkingLevel;
+
+        if (metadata?.workerSpeed === undefined && start.speed !== undefined)
+          patch.workerSpeed = start.speed;
+
+        if (metadata?.workerAutoFallback === undefined && start.autoFallback !== undefined)
+          patch.workerAutoFallback = start.autoFallback;
 
         // A spawned worker's only fallback is the worker fallback its parent had at the spawn.
         if (start.spawned && metadata?.spawned === undefined) {
@@ -8484,17 +8501,22 @@ export class Agent extends DurableObject<Env> {
         if (unavailable) return { error: unavailable };
         yield* this.arm({ active: true });
 
-        const result = yield* this.coordination.spawn(parent.value.id, {
-          prompt: parsed.content,
-          requestId: parsed.requestId,
-          ...(parsed.model !== undefined && { model: parsed.model }),
-          ...(parsed.mode !== undefined && { mode: parsed.mode }),
-          ...(parsed.repo !== undefined && { repo: parsed.repo }),
-          ...(parsed.branch !== undefined && { branch: parsed.branch }),
-          ...(parsed.isolatedWorktree !== undefined && {
-            isolatedWorktree: parsed.isolatedWorktree,
-          }),
-        });
+        const result = yield* this.coordination.spawn(
+          parent.value.id,
+          {
+            prompt: parsed.content,
+            requestId: parsed.requestId,
+            ...(parsed.mode !== undefined && { mode: parsed.mode }),
+            ...(parsed.repo !== undefined && { repo: parsed.repo }),
+            ...(parsed.branch !== undefined && { branch: parsed.branch }),
+            ...(parsed.isolatedWorktree !== undefined && {
+              isolatedWorktree: parsed.isolatedWorktree,
+            }),
+          },
+          BACKGROUND_CONTEXT,
+          // The owner's own choice: the only path that may name a child's model.
+          { model: parsed.model },
+        );
 
         return result.ok
           ? { id: result.taskId, model: result.model, url: result.url }
