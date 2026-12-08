@@ -840,22 +840,22 @@ it("posts one later answer when a Slack turn routes work to two sessions", async
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
-it("answers only the thread that routed the work when two Slack messages reach one session", async () => {
-  const { replies, chief, worker, chiefBodies } = fake();
+it("answers each Slack message that routed work to one session, oldest first, once", async () => {
+  const { replies, chief, worker, chiefBodies, workerBodies } = fake();
   const parent = await chiefSession();
   const routed = gate();
 
-  // The child finishes its first turn, takes the second Slack message's follow-up, then reports.
+  // The child is idle after its first turn, then reports twice: once while the second Slack
+  // message is still waiting, and once after the first message's answer used up its own link.
   worker.push(
     text("Ready"),
     async () => {
       await routed.opened;
 
-      return claude({
-        tool: "send_to_session",
-        input: { id: parent, message: "A: both are done" },
-      });
+      return claude({ tool: "send_to_session", input: { id: parent, message: "A: first" } });
     },
+    text("Reported."),
+    () => claude({ tool: "send_to_session", input: { id: parent, message: "A: second" } }),
     text("Reported."),
   );
 
@@ -873,21 +873,38 @@ it("answers only the thread that routed the work when two Slack messages reach o
   chief.push(() =>
     claude({ tool: "send_to_session", input: { id: child, message: "Also check CI" } }),
   );
-  chief.push(text("Asked them to check CI too."), text("Both are done."));
+  chief.push(text("Asked them to check CI too."));
+  chief.push(text("The first is done."), text("The second is done."));
 
   await dm("2000.1", "also check CI");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
 
-  // The work came from the newest message: its thread gets the result, and the first does not.
+  // The first report answers the message asked first; the second message keeps its own link.
   routed.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
-  expect(replies().map((call) => [call.body.channel, call.body.thread_ts])).toEqual([
-    ["C0CHAN", "2001.1"],
-    ["D0DM", "2000.1"],
-    ["D0DM", "2000.1"],
-  ]);
+  // Once the child's turn has finished, a new message starts a turn of its own rather than
+  // steering the one that reported.
+  await expect.poll(() => workerBodies.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(3);
+
+  const again = await SELF.fetch(`https://worker/api/sessions/${child}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "anything else?", requestId: crypto.randomUUID() }),
+  });
+
+  expect(again.status).toBeLessThan(300);
+  await expect
+    .poll(() => replies().map((call) => [call.body.channel, call.body.thread_ts, call.body.text]), {
+      timeout: 20_000,
+    })
+    .toEqual([
+      ["C0CHAN", "2001.1", "A worker is on it."],
+      ["D0DM", "2000.1", "Asked them to check CI too."],
+      ["C0CHAN", "2001.1", "The first is done."],
+      ["D0DM", "2000.1", "The second is done."],
+    ]);
   await new Promise((resolve) => setTimeout(resolve, 500));
-  expect(replies()).toHaveLength(3);
+  expect(replies()).toHaveLength(4);
 }, 40_000);
 
 it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only tools", async () => {
@@ -963,14 +980,64 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
 
   const origins = Object.values((await chiefThreads())?.origins ?? {});
   expect(origins).toEqual([
-    {
-      channel: "D0DM",
-      threadTs: "900.1",
-      message: "900.1",
-      at: expect.any(Number),
-      child: true,
-    },
+    [
+      {
+        channel: "D0DM",
+        threadTs: "900.1",
+        message: "900.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
   ]);
+}, 40_000);
+
+it("drops a Slack link when a later turn hands the session work that Slack did not ask for", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const rerouted = gate();
+
+  // The child is idle, then takes the web turn's follow-up and reports on that work only.
+  worker.push(
+    text("Ready"),
+    async () => {
+      await rerouted.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "X: web work done" },
+      });
+    },
+    text("Reported."),
+  );
+
+  chief.push(tool("spawn_task", { prompt: "Slack job", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+
+  await dm("1600.1", "check the deploy");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  chief.push(() =>
+    claude({ tool: "send_to_session", input: { id: child, message: "Here is more work" } }),
+  );
+  chief.push(text("Sent it to the worker."), text("Good."));
+
+  const requests = chiefBodies.length;
+
+  await webPrompt("something else entirely");
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBeGreaterThan(requests);
+
+  // The report answers the web turn's work, so the Slack message is owed nothing.
+  rerouted.open();
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("X: web work done");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(1);
 }, 40_000);
 
 it("never posts a web-only answer to a thread carried past the quiet window", async () => {
