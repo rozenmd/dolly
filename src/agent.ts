@@ -3733,8 +3733,11 @@ export class Agent extends DurableObject<Env> {
    * than in the relay task keeps a report that arrives while the relay is still running from
    * being posted a second time.
    *
-   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
-   * this run sits behind it, so one answer cannot use up the work it has just handed over.
+   * Only the oldest link of a source is ever read, so only that message is used up by this
+   * answer; but it goes from every source's queue, and from wherever it waits in it, because a
+   * session still owing an older message would otherwise answer this one again from a later
+   * report. A link recorded during this run sits behind the used one, so one answer cannot use up
+   * the work it has just handed over.
    */
   private async consumeSlackOrigins(keys: readonly string[]) {
     if (!keys.length) return;
@@ -3750,13 +3753,12 @@ export class Agent extends DurableObject<Env> {
         if (oldest) used.add(slackOriginId(oldest));
       }
 
-      // The same Slack message routed to several sources is used up for all of them.
+      // The same Slack message routed to several sources is used up for all of them, wherever
+      // its link waits.
       for (const [key, waiting] of Object.entries(state.origins)) {
-        const [oldest] = waiting;
+        const kept = waiting.filter((origin) => !used.has(slackOriginId(origin)));
 
-        if (!oldest || !used.has(slackOriginId(oldest))) continue;
-
-        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        if (kept.length) state.origins[key] = kept;
         else delete state.origins[key];
       }
     }, BACKGROUND_CONTEXT);
