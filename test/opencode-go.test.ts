@@ -434,9 +434,12 @@ it("routes prefixed ids to OpenCode Go and keeps existing ids on their own subsc
     await (await call("/settings/model", "PUT", { model: "opencode-go/qwen3.8-max" })).json(),
   ).toMatchObject({ model: "opencode-go/qwen3.8-max", effective: "opencode-go/qwen3.8-max" });
   await call("/auth/opencode-go", "DELETE");
+
+  // A saved default that can't run is kept and reported unusable: it is never replaced by Claude.
   expect(await (await call("/settings/model")).json()).toMatchObject({
     model: "opencode-go/qwen3.8-max",
-    effective: "claude-sonnet-5-5",
+    effective: "opencode-go/qwen3.8-max",
+    usable: false,
   });
 });
 
@@ -637,10 +640,11 @@ it("falls back from a saved Go model the account's list no longer allows", async
   fetch.mockImplementationOnce(async () => modelList(["qwen3.8-max", "qwen3.8-flash"]));
   await goStatus("/auth/opencode-go/models", "POST");
 
-  // The default gives way to the strongest model still allowed, as for a disconnected one.
+  // A saved default the list no longer allows is kept and reported unusable, not replaced.
   expect(await (await call("/settings/model")).json()).toMatchObject({
     model: "opencode-go/glm-5.3",
-    effective: "opencode-go/qwen3.8-max",
+    effective: "opencode-go/glm-5.3",
+    usable: false,
   });
   expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
     model: "opencode-go/qwen3.8-max",
@@ -692,8 +696,20 @@ it("accepts a Go worker model only while the account's list allows it", async ()
 
   expect(await spawn()).toBe("opencode-go/glm-5.3");
 
-  // GLM leaves the list: children get the parent's model, as when a subscription is gone.
+  // GLM leaves the list: with no worker fallback the spawn is refused, never moved onto the parent's model.
   await saveKey(["qwen3.8-max"]);
+  const refused = await call(`/sessions/${id}/children`, "POST", {
+    content: "Worker job",
+    requestId: crypto.randomUUID(),
+  });
+  expect(refused.status).not.toBe(202);
+  expect(await refused.text()).toContain("opencode-go/glm-5.3 can't run");
+
+  // A worker fallback takes its place.
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { workerFallbackModel: "opencode-go/qwen3.8-max" }))
+      .status,
+  ).toBe(200);
   expect(await spawn()).toBe("opencode-go/qwen3.8-max");
 
   // A new orchestrator can't start with a worker model the list doesn't allow.

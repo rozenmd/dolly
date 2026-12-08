@@ -276,29 +276,41 @@ it("records the worker speed and auto-fallback before the first prompt, even if 
   expect(await listed(child.id)).toMatchObject({ speed: "fast", autoFallback: false });
 });
 
-it("normalises the worker effort for the model workers get now, not a saved one that can't run", async () => {
+it("refuses children when their saved worker model can't run and no worker fallback is set, and uses the worker fallback when there is one", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
 
   const parent = await root({ model: "gpt-6-luna" });
-  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+  expect((await configure(parent, { workerModel: "claude-opus-5-5", workerThinkingLevel: "off" })).status).toBe(200);
 
-  // Claude goes away: workers spawn on GPT-6 Luna, which accepts None, so None is kept.
+  // Claude goes away: nothing stands in for the worker model, so the spawn is refused. It is not
+  // moved onto the parent's model, and the choice stays saved for when Claude is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
 
-  expect(await (await configure(parent, { workerThinkingLevel: "off" })).json()).toEqual({
-    workerThinkingLevel: "off",
+  const refused = await call(`/sessions/${parent}/children`, "POST", {
+    content: "Worker task refused",
+    requestId: crypto.randomUUID(),
   });
-  // The Claude choice stays saved for when it is back.
+
+  expect(refused.status).not.toBe(202);
+  expect(await refused.text()).toContain("claude-opus-5-5 can't run");
+  // Claude has no Off: the saved effort reads as High for it.
   expect(await listed(parent)).toMatchObject({
     workerModel: "claude-opus-5-5",
-    workerThinkingLevel: "off",
+    workerThinkingLevel: "high",
   });
+
+  // The worker fallback takes its place: children start on it, at the effort saved with it.
+  expect(
+    (await configure(parent, { workerFallbackModel: "gpt-6-sol", workerFallbackThinkingLevel: "low" }))
+      .status,
+  ).toBe(200);
+
   expect(await listed((await spawn(parent)).id)).toMatchObject({
-    model: "gpt-6-luna",
-    thinkingLevel: "off",
+    model: "gpt-6-sol",
+    thinkingLevel: "low",
   });
 });

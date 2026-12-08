@@ -401,9 +401,6 @@ it("keeps the session on its fallback until the wait has passed", async () => {
 
 it("starts a session on its fallback when its own model can't run, and refuses it when neither can", async () => {
   await connectClaude();
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.delete("credential:openai");
-  });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -412,20 +409,26 @@ it("starts a session on its fallback when its own model can't run, and refuses i
     return claudeReply("Finished on Claude");
   });
 
-  // No fallback: a message to a session whose ChatGPT is disconnected is refused with the reason.
   const { id } = await (
-    await call("/sessions", "POST", { model: "claude-sonnet-5-5" })
+    await call("/sessions", "POST", { model: "gpt-6-sol", thinkingLevel: "high" })
   ).json<{ id: string }>();
+
+  // ChatGPT goes away: the session's own model can't run.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.delete("credential:anthropic");
+    await state.storage.delete("credential:openai");
   });
-  const refused = await call(`/sessions/${id}/messages`, "POST", { content: "hi", requestId: crypto.randomUUID() });
+
+  // No fallback: the message is refused with the reason, and nothing runs.
+  const refused = await call(`/sessions/${id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
   expect(refused.status).not.toBe(202);
-  expect(await refused.text()).toContain("can't run");
+  expect(await refused.text()).toContain("gpt-6-sol can't run");
   expect(hosts).toEqual([]);
 
-  // With a fallback that runs: the session starts on it and records what it returns to.
-  await connectClaude();
+  // With a fallback: the session starts on it, at the effort saved with it, and records what it returns to.
   await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5", fallbackThinkingLevel: "low" });
   await send(id);
   await answered(id, "Finished on Claude");
@@ -433,7 +436,7 @@ it("starts a session on its fallback when its own model can't run, and refuses i
   expect(hosts).toEqual(["api.anthropic.com"]);
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
   const [note] = await entriesOf(id, FALLBACK_ENTRY);
-  expect(note).toMatchObject({ from: "claude-sonnet-5-5", to: "claude-opus-5-5", reason: "unavailable" });
+  expect(note).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" });
 }, 40_000);
 
 it("refuses a fallback that is not a catalogued model's saved effort, and runs at the default below Medium", async () => {
