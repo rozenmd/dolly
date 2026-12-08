@@ -489,8 +489,10 @@ export type SlackRelayInput = {
  *
  * A run that ended without text (a steer cut it short before the model said anything) carries the
  * thread of a Slack message it was answering to the next answer instead, keeping its :eyes:; the
- * next run with text answers a carried thread once (claim). A routed result is not carried: it is
- * deleted with its link, because only the work's one report was ever promised to the thread.
+ * next run that answers a message in that thread posts one reply there (claim). A run answering no
+ * message in the thread leaves the carry alone, so a private answer never reaches it. A routed
+ * result is not carried: it is deleted with its link, because only the work's one report was ever
+ * promised to the thread.
  */
 export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
   return defineTask<SlackRelayInput, { phase: "relay" }, null>({
@@ -525,19 +527,33 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
           for (const thread of threads)
             targets.set(slackThreadKey(thread.channel, thread.threadTs), { ...thread, answer });
 
-          // A carried thread with a message in this run too is claimed once: whichever of its
-          // delivery and this reply claims second only takes :eyes: off. One carried past the
-          // quiet window gets nothing: this answer may be to a private web message.
-          for (const [key, carried] of Object.entries(state.carried))
-            if (now - carried.at < SLACK_THREAD_QUIET_MS)
-              targets.set(key, {
-                channel: carried.channel,
-                threadTs: carried.threadTs,
-                answer,
-                messages: carried.messages,
-              });
+          // A carried thread is owed to the Slack message its silent run answered, so only a run
+          // that answers a message in that same thread may claim it: it posts this answer there
+          // (unless the thread's own delivery does first) and takes its :eyes: off. Any other run
+          // leaves it for the run that does, however soon it answers: a web turn, a check-back or
+          // a report is not the reply that message is owed.
+          const answered = new Set(
+            direct.map((thread) => slackThreadKey(thread.channel, thread.threadTs)),
+          );
 
-          state.carried = {};
+          for (const [key, carried] of Object.entries(state.carried)) {
+            // Past the quiet window the thread is not owed anything: nothing is posted there.
+            if (now - carried.at >= SLACK_THREAD_QUIET_MS) {
+              delete state.carried[key];
+
+              continue;
+            }
+
+            if (!answered.has(key)) continue;
+
+            targets.set(key, {
+              channel: carried.channel,
+              threadTs: carried.threadTs,
+              answer,
+              messages: carried.messages,
+            });
+            delete state.carried[key];
+          }
 
           for (const input of targets.values())
             await tx.createTask(reply, input, {
