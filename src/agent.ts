@@ -137,6 +137,7 @@ import {
   originKey,
   originThread,
   SLACK_ENTRY_KIND,
+  SLACK_ORIGINS_PER_SOURCE,
   SLACK_SENDER_RULE,
   SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
@@ -3502,7 +3503,9 @@ export class Agent extends DurableObject<Env> {
       }
 
       const key = originKey(requests.get(entry.id), inputText(entry));
-      const origin = key && state?.origins[key];
+      // The oldest message waiting for this source: a link the run records later can never be
+      // the one its own answer uses.
+      const origin = key ? state?.origins[key]?.[0] : undefined;
 
       if (!state || !key || !origin) continue;
 
@@ -3571,15 +3574,25 @@ export class Agent extends DurableObject<Env> {
 
     await this.harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
+      const now = Date.now();
 
-      state.origins[source.key] = {
-        channel: message.channel,
-        threadTs: message.threadTs,
-        message: message.ts,
-        at: Date.now(),
-        // A follow-up to a spawned task keeps it a child: its origin ends if it leaves Children.
-        ...(source.child && { child: true }),
-      };
+      // Queued behind whatever this source still owes: a message asked for earlier is answered
+      // first, and a report from this turn cannot claim the link this turn records.
+      const waiting = (state.origins[source.key] ?? []).filter(
+        (one) => now - one.at < SLACK_THREAD_QUIET_MS,
+      );
+
+      state.origins[source.key] = [
+        ...waiting.slice(Math.max(0, waiting.length - (SLACK_ORIGINS_PER_SOURCE - 1))),
+        {
+          channel: message.channel,
+          threadTs: message.threadTs,
+          message: message.ts,
+          at: now,
+          // A follow-up to a spawned task keeps it a child: its link ends if it leaves Children.
+          ...(source.child && { child: true }),
+        },
+      ];
     }, BACKGROUND_CONTEXT);
   }
 
@@ -3588,6 +3601,9 @@ export class Agent extends DurableObject<Env> {
    * later answer, so every link it recorded goes with the answer it gets. Doing it here rather
    * than in the relay task keeps a report that arrives while the relay is still running from
    * being posted a second time.
+   *
+   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
+   * this run sits behind it, so one answer cannot use up the work it has just handed over.
    */
   private async consumeSlackOrigins(keys: readonly string[]) {
     if (!keys.length) return;
@@ -3597,13 +3613,20 @@ export class Agent extends DurableObject<Env> {
       const used = new Set<string>();
 
       for (const key of keys) {
-        const origin = state.origins[key];
+        const [oldest] = state.origins[key] ?? [];
 
-        if (origin) used.add(origin.message);
+        if (oldest) used.add(oldest.message);
       }
 
-      for (const [key, origin] of Object.entries(state.origins))
-        if (keys.includes(key) || used.has(origin.message)) delete state.origins[key];
+      // The same Slack message routed to several sources is used up for all of them.
+      for (const [key, waiting] of Object.entries(state.origins)) {
+        const [oldest] = waiting;
+
+        if (!oldest || !used.has(oldest.message)) continue;
+
+        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        else delete state.origins[key];
+      }
     }, BACKGROUND_CONTEXT);
   }
 

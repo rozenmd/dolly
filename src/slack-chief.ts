@@ -62,6 +62,13 @@ export type SlackOrigin = {
   child?: boolean;
 };
 
+/**
+ * How many Slack messages one source may have waiting for an answer. A report answers the oldest
+ * first; a source asked for more than this stops linking the oldest, so those messages get no
+ * later answer instead of an answer meant for another message.
+ */
+export const SLACK_ORIGINS_PER_SOURCE = 8;
+
 /** A Slack thread whose run ended with nothing to say, and the messages still showing :eyes:. */
 export type CarriedThread = { channel: string; threadTs: string; messages: string[]; at: number };
 
@@ -70,8 +77,11 @@ export type SlackChiefState = {
   threads: Record<string, ChiefThread>;
   /** `channel:ts` of each admitted Slack message → when, so a Slack retry is admitted once. */
   events: Record<string, number>;
-  /** `session:<id>` of work the chief handed over → the Slack message that asked for it. */
-  origins: Record<string, SlackOrigin>;
+  /**
+   * `session:<id>` of work the chief handed over → the Slack messages that asked for it, oldest
+   * first. A report answers the oldest, the message whose work is the one reporting.
+   */
+  origins: Record<string, SlackOrigin[]>;
   /** `answer:thread` → when that answer was claimed for that thread, so it is posted once. */
   replied: Record<string, number>;
   /**
@@ -131,8 +141,12 @@ export function pruneSlackChief(state: SlackChiefState, now: number) {
 
   // An origin is used once and deleted when it is; an unused one still stops being live, so a
   // report that arrives long after its Slack message cannot reopen the thread.
-  for (const [key, origin] of Object.entries(state.origins))
-    if (now - origin.at >= SLACK_THREAD_QUIET_MS) delete state.origins[key];
+  for (const [key, waiting] of Object.entries(state.origins)) {
+    const live = waiting.filter((origin) => now - origin.at < SLACK_THREAD_QUIET_MS);
+
+    if (live.length) state.origins[key] = live;
+    else delete state.origins[key];
+  }
 
   for (const [key, carried] of Object.entries(state.carried))
     if (now - carried.at >= SLACK_THREAD_QUIET_MS) delete state.carried[key];
