@@ -226,7 +226,7 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 
 ## 8. Fallback models
 
-Dolly never picks a model for a session. You choose the fallback. **Settings > Models** has the **Fallback model** for sessions, with the effort and speed it runs at. Each session's model menu has the **Workers** fallback for the workers it spawns, under the same menu.
+Dolly never picks a model for a session. You choose the fallback. **Settings > Models** has the **Fallback model** for sessions, with the effort and speed it runs at. The **Workers** rows of a session's model menu set the fallback for the workers that session spawns.
 
 When a session's model runs out of usage, or can't run (its subscription is disconnected, or it stayed unavailable after Dolly's retries), the session moves onto its fallback at the effort saved with it. Overloaded and server errors are retried first, as are network failures. Credential and bad-request errors fail the run with the error. With no fallback chosen, or auto-fallback turned off, the run stops with a notice that names the model, the reason and where to set a fallback. A fallback that runs out too stops the run rather than moving on.
 
@@ -234,7 +234,7 @@ A session goes back to the model it chose at the first run after the provider's 
 
 Instances that had auto-fallback on before fallback models existed switch nothing until you choose one.
 
-## 8. Optional: use OpenCode Go
+## 9. Optional: use OpenCode Go
 
 [OpenCode Go](https://opencode.ai/docs/console/go) is a monthly subscription to open coding models. Dolly connects to it with a Console API key.
 
