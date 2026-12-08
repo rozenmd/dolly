@@ -494,6 +494,12 @@ const inputText = (entry: EntryRecord) =>
     )
     .join("\n");
 
+/** The models a `dolly.fallback` switch entry names: where a session was, and where it went. */
+const FallbackSwitch = Schema.Struct({ from: Schema.String, to: Schema.String });
+
+/** A session's metadata as an instance stored it before the owner chose the fallback. */
+type LegacyFallbackSession = SessionMetadata & { fellBackTo?: string };
+
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
@@ -5010,10 +5016,88 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * A session's metadata, migrating one stored before the owner chose the fallback. That record
+   * holds `fellBackTo`, the model the old automatic fallback moved the session onto, and nothing
+   * that names the model it came from, so on its own it would never return there and a later
+   * failure would move it onto the newly saved fallback instead: a second hop. The switch the old
+   * code wrote to the transcript names that model, so it becomes an ordinary `fallback` record that
+   * is due now and the return rules take the session back at its next message. A session whose
+   * transcript no longer says keeps the model it runs on as the model the owner configured: the old
+   * code wrote the metadata before the entry, so a restart could leave exactly that. Each session is
+   * migrated the first time one of these reads sees it; nothing scans the sessions an instance
+   * stored.
+   */
   private sessionMetadata = (conversationId: ConversationId) =>
-    attempt("session.metadata.read", () =>
-      this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId)),
+    attempt("session.metadata.read", async () => {
+      const key = sessionMetadataKey(conversationId);
+      const stored = await this.ctx.storage.get<LegacyFallbackSession>(key);
+
+      if (!stored || stored.fellBackTo === undefined) return stored;
+
+      const { fellBackTo: to, ...metadata } = stored;
+
+      const fallback =
+        metadata.fallback === undefined
+          ? await this.legacyFallback(conversationId, to, metadata.speed)
+          : undefined;
+
+      const migrated: SessionMetadata = { ...metadata, ...(fallback && { fallback }) };
+
+      await this.ctx.storage.put(key, migrated);
+
+      return migrated;
+    });
+
+  /**
+   * The `fallback` record a session stored with `fellBackTo` deserves: the model the switch in its
+   * transcript came from, at the effort it ran at, and due now so the next message returns it.
+   * Undefined when no switch names that model.
+   */
+  private async legacyFallback(
+    conversationId: ConversationId,
+    to: string,
+    speed?: FallbackState["speed"],
+  ) {
+    const conversation = await this.harness
+      .conversation(conversationId, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    if (!conversation) return undefined;
+
+    const agent = await conversation.agent(BACKGROUND_CONTEXT);
+
+    const page = await conversation.entries(
+      { order: "descending" },
+      50,
+      undefined,
+      BACKGROUND_CONTEXT,
     );
+
+    for (const entry of page.items) {
+      if (entry.kind !== FALLBACK_ENTRY) continue;
+
+      const switched = Option.getOrUndefined(
+        Schema.decodeUnknownOption(FallbackSwitch)(entry.data),
+      );
+
+      if (switched?.to !== to) continue;
+
+      const now = Date.now();
+
+      return {
+        from: switched.from,
+        to,
+        reason: "usage",
+        at: now,
+        returnAt: now,
+        returnThinkingLevel: normalizeEffort(switched.from, agent.thinkingLevel),
+        speed: speed ?? DEFAULT_SPEED,
+      } satisfies FallbackState;
+    }
+
+    return undefined;
+  }
 
   /** Merge `patch` into a session's metadata, if `when` accepts the current metadata; says if it did. */
   private patchSessionMetadata = (
@@ -5065,6 +5149,9 @@ export class Agent extends DurableObject<Env> {
    * on the same worker model at the same effort and speed, not on the owner's defaults.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
+    // The fallback a child starts on: recorded in the same write, and noted once it commits.
+    let startedOn: { state: FallbackState; effort: Effort } | undefined;
+
     return this.ctx.storage
       .transaction(async (tx) => {
         const key = sessionMetadataKey(id);
@@ -5103,14 +5190,22 @@ export class Agent extends DurableObject<Env> {
         }
 
         if (start.startedOn && metadata?.fallback === undefined) {
-          patch.fallback = fallbackStart(
+          const state = fallbackStart(
             start.startedOn.from,
             start.startedOn.to,
             "unavailable",
             start.startedOn.returnThinkingLevel,
             start.fallbackTarget?.speed,
           );
-          this.fallbackReturns.set(String(id), { id, at: patch.fallback.returnAt });
+
+          patch.fallback = state;
+          this.fallbackReturns.set(String(id), { id, at: state.returnAt });
+          startedOn = {
+            state,
+            effort:
+              start.thinkingLevel ??
+              fallbackEffort(start.startedOn.to, start.fallbackTarget?.thinkingLevel),
+          };
         }
 
         if (!Object.keys(patch).length) return false;
@@ -5119,7 +5214,13 @@ export class Agent extends DurableObject<Env> {
         return true;
       })
       .then(async (changed) => {
-        if (changed) await this.rowsChanged("writer:child", [String(id)]);
+        if (!changed) return;
+
+        await this.rowsChanged("writer:child", [String(id)]);
+
+        // A worker that starts on its fallback says so in its transcript, as a session that does.
+        if (startedOn)
+          await Effect.runPromise(this.fallbackNote(id, startedOn.state, startedOn.effort));
       });
   }
 
@@ -5488,6 +5589,10 @@ export class Agent extends DurableObject<Env> {
             ...worker,
           } satisfies SessionMetadata),
         );
+
+        // A session that starts on its fallback says so in its transcript, as one that moves onto
+        // it mid-run does, so the owner sees why its model isn't the one they configured.
+        if (startedOn) yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
 
         if (workspace)
           this.ctx.waitUntil(

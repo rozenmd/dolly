@@ -173,15 +173,27 @@ export type ModelError =
 export type Provider = "openai" | "anthropic" | "opencode-go";
 
 /**
- * Wording of an overloaded, failed or unreachable service. Checked first, so a 429 whose body
- * says the service is overloaded (or carries a server_error type) is transient, not a limit.
+ * Wording of an overloaded or failed service: the only thing checked before an explicit usage
+ * limit, so a 429 whose body says the service is overloaded (or carries a `server_error` type)
+ * stays transient even when the same body says "try again later".
  */
-const TRANSIENT =
-  /overload|server[ _]error|internal server error|service[ _]unavailable|bad gateway|gateway time-?out|temporarily unavailable|try again later|fetch failed|econnreset|econnrefused|etimedout|eai_again|enotfound|socket hang up|network error|timed? ?out/;
+const SERVER_FAILURE =
+  /overload|server[ _]busy|server[ _]error|internal[ _](?:server[ _])?error|service[ _]?unavailable|bad gateway|gateway time-?out|currently experiencing high demand|model is at capacity/;
 
 /** An HTTP 5xx status (500, 502, 503, 504, 529) written beside "status", "code", "http" or "error". */
 const SERVER_STATUS =
   /\b(?:status|code|http|error)\b[^\n]{0,12}\b(?:500|502|503|504|529)\b|^\s*(?:500|502|503|504|529)\b/;
+
+/**
+ * Everything else Pi retries: a network or stream failure, a bare rate limit, and the generic
+ * "try again later" a provider may add. Checked after the usage limit, which often carries the
+ * same "try again later" hint without being transient. The stream endings are the messages the
+ * model library itself raises when a response stream stops early (grep its `dist/api` for
+ * "stream ended"): "OpenAI Responses stream ended before a terminal response event",
+ * "Anthropic stream ended before message_stop", "<provider> stream ended without a stop reason".
+ */
+const TRANSIENT =
+  /temporarily unavailable|try again later|fetch failed|econnreset|econnrefused|etimedout|eai_again|enotfound|getaddrinfo|socket hang up|socket connection was closed|other side closed|network error|connection (?:error|refused|lost)|websocket (?:closed|error)|http2 request did not get a response|http\/?2 stream failed|stream was interrupted|stream ended before|ended without|stream disconnected before completion|pending stream has been canceled|unable to forward upstream|upstream[ _]request[ _]failed|upstream[ _]stream[ _]read[ _]error|upstream connect|reset before headers|request to \S+ failed, reason:|timed? ?out/;
 
 /** A rate limit or a 429 with nothing about a subscription's usage in it. */
 const RATE_LIMIT = /rate[ _-]?limit|too many requests|\b429\b/;
@@ -189,27 +201,45 @@ const RATE_LIMIT = /rate[ _-]?limit|too many requests|\b429\b/;
 /**
  * Classify a failed response's error text. Pure, so the classifier is tested on the payloads each
  * provider sends; `now` is for a reset time that is relative to it.
+ *
+ * Order matters. An overloaded service is transient whatever else the body says; an explicit
+ * usage-limit wording then beats the generic transient wording, because a limit message often
+ * ends in "please try again later"; only after that does a transient reading apply, and anything
+ * left (credentials, permission, a bad request, a refusal) fails the run.
  */
 export function modelError(provider: Provider, errorMessage: string, now = Date.now()): ModelError {
   const s = errorMessage.toLowerCase();
 
-  if (TRANSIENT.test(s) || SERVER_STATUS.test(s)) return { kind: "transient" };
+  if (SERVER_FAILURE.test(s) || SERVER_STATUS.test(s)) return { kind: "transient" };
 
   if (usageLimitWording(provider, s))
     return { kind: "usage", resetsAt: resetAt(errorMessage, now) };
 
-  return RATE_LIMIT.test(s) ? { kind: "transient" } : { kind: "other" };
+  return TRANSIENT.test(s) || RATE_LIMIT.test(s) ? { kind: "transient" } : { kind: "other" };
 }
 
 /**
- * Explicit usage-limit wording: ChatGPT's `usage_limit_reached` (and its subscription-sharing
- * form), Claude's "You've hit your session limit" and out-of-credits messages, and, on OpenCode
- * Go, "rate-limited", which its usage endpoint answers once the 5-hour, weekly or monthly limit is
- * used up.
+ * Explicit usage- or subscription-limit wording: ChatGPT's `usage_limit_reached` (and its
+ * subscription-sharing form), Claude's "You've hit your session limit" and out-of-credits
+ * messages, and, on OpenCode Go, "rate-limited", which its usage endpoint answers once the
+ * 5-hour, weekly or monthly limit is used up.
+ *
+ * The rest of the list is Pi's own non-retryable limit table
+ * (`node_modules/@earendil-works/pi-ai/dist/utils/retry.js`,
+ * `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`), which is what the model library refuses to retry:
+ * `GoUsageLimitError`, `FreeUsageLimitError`, "Monthly usage limit reached", "available balance",
+ * `insufficient_quota`, "out of budget", "quota exceeded", `subscription_sharing_usage_limit_exceeded`
+ * and `subscription_sharing_workplace_individual_usage_limit_exceeded`. Not mirrored from that
+ * table: bare "billing", which also appears in errors that are not a limit (an invalid billing
+ * address), and Zhipu's code 1308, whose provider Dolly never calls.
+ *
+ * These wordings come from the library, its tests and provider-shaped bodies reproduced from bug
+ * reports. Dolly has no captured live provider body (the tests drive the payloads by hand), so a
+ * provider that rewords its limit needs its new body added here.
  */
 function usageLimitWording(provider: Provider, s: string) {
   if (
-    /usage[_ ]limit|you(?:'|’)ve (?:hit|reached) your|you have reached your|out of (?:usage )?credits|\/usage-credits|claude (?:ai )?usage limit reached|limit (?:has been )?(?:reached|hit)[^\n]{0,80}resets?/.test(
+    /usage[_ ]limit|gousagelimiterror|freeusagelimiterror|available balance|insufficient_quota|quota exceeded|out of budget|you(?:'|’)ve (?:hit|reached) your|you have reached your|out of (?:usage )?credits|\/usage-credits|claude (?:ai )?usage limit reached|limit (?:has been )?(?:reached|hit)[^\n]{0,80}resets?/.test(
       s,
     )
   )
