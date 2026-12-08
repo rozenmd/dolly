@@ -121,6 +121,8 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
           speed: "standard",
           autoFallback: true,
           ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
         },
       });
 

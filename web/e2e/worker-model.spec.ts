@@ -128,6 +128,8 @@ test.beforeEach(async ({ page }) => {
           speed: "standard",
           autoFallback: true,
           ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
         },
       });
 
@@ -240,6 +242,9 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
       workerThinkingLevel: null,
       workerSpeed: null,
       workerAutoFallback: null,
+      workerFallbackModel: null,
+      workerFallbackThinkingLevel: null,
+      workerFallbackSpeed: null,
     },
   });
 });

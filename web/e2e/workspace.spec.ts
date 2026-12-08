@@ -696,6 +696,8 @@ test("connects Claude without ChatGPT, explicitly tests Worker inference, and st
           speed: "standard",
           autoFallback: true,
           ultrafastAvailable: false,
+          usable: true,
+          fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
         },
       });
 
