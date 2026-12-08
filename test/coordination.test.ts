@@ -1709,13 +1709,14 @@ it("starts a spawned worker's own children on its current model, effort and spee
   });
 
   // The owner's default effort: what a session with no worker effort gets, and what the worker's
-  // own child must not fall back to.
+  // own child must not fall back to. It differs from every effort the worker is given below, so a
+  // child that did not inherit the worker's own effort would show it.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
         method: "PUT",
         headers,
-        body: JSON.stringify({ thinkingLevel: "low" }),
+        body: JSON.stringify({ thinkingLevel: "medium" }),
       })
     ).status,
   ).toBe(200);
@@ -1757,8 +1758,11 @@ it("starts a spawned worker's own children on its current model, effort and spee
 
   expect(worker).not.toBe("");
 
-  // The owner changes the worker's own model and effort, as its model menu does.
-  expect((await configure(worker, { model: "gpt-5.5", thinkingLevel: "low" })).status).toBe(200);
+  // The owner changes the worker's own model and effort, as its model menu does. The model accepts
+  // the worker's fast speed, so the speed it keeps is visible in the child's request too.
+  expect((await configure(worker, { model: "gpt-6.1-terra", thinkingLevel: "low" })).status).toBe(
+    200,
+  );
   await idle(parent, worker);
 
   const followUp = await post(`${parent}/children/${worker}/messages`, {
@@ -1769,9 +1773,14 @@ it("starts a spawned worker's own children on its current model, effort and spee
   expect(followUp.status).toBe(202);
   await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
 
-  // The next child follows the change: the worker's current model and effort, not the ones it was
-  // spawned with, and still at its own speed.
-  expect(runs[1]).toMatchObject({ task: "Grandchild job 2", model: "gpt-5.5", effort: "low" });
+  // The next child follows the change: the worker's current model and effort (not the owner's
+  // default "medium" it would keep without inheriting), and still at the worker's own speed.
+  expect(runs[1]).toEqual({
+    task: "Grandchild job 2",
+    model: "gpt-6.1-terra",
+    effort: "low",
+    tier: "priority",
+  });
 }, 30000);
 
 it("validates the worker model and falls back to the parent's model when its subscription is gone", async () => {

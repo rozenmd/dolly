@@ -4620,9 +4620,9 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * What a spawned worker with no worker settings of its own gives its own children
-   * (Coordination.spawn): its speed and auto-fallback, as its own model menu shows them. Its model
-   * and effort are read from its agent, so nothing is copied into hidden state and a change the
-   * owner makes to the worker reaches the next child it spawns.
+   * (Coordination.spawn): the speed and auto-fallback it has saved. An absent field leaves the child
+   * at the standard speed or the owner's default auto-fallback, as the worker's own menu shows. Its
+   * model and effort are read from its agent, so nothing about them is stored on the worker.
    */
   private ownSettings(
     conversationId: ConversationId,

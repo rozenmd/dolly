@@ -527,13 +527,14 @@ export type CoordinationDeps = {
   /**
    * The owner's worker settings for a session's new children (Agent.workerSettings): the model
    * they get when no model is named, if it is usable now, and their effort, speed and
-   * auto-fallback. Each absent field leaves children as they were before worker settings.
+   * auto-fallback. Each absent field leaves children as they were before worker settings, and a
+   * spawned worker with none of its own hands its own current settings down instead (ownSettings).
    */
   workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
   /**
-   * The speed and auto-fallback a session runs with itself (Agent.sessionMetadata): what a spawned
-   * worker's own child starts with when the worker has no worker settings of its own. Its model and
-   * effort are read from its agent instead.
+   * The speed and auto-fallback a session has saved for its own runs (Agent.sessionMetadata): what a
+   * spawned worker's own child starts with when the worker has no worker settings of its own. Its
+   * model and effort are read from its agent instead.
    */
   ownSettings?: (id: ConversationId) => Promise<Pick<WorkerSettings, "speed" | "autoFallback">>;
   /**
@@ -1367,7 +1368,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset it starts at the owner's default effort, and where its worker speed is unset it runs at standard speed. A spawned worker with no worker settings of its own passes its own current model, effort and speed to its own children, so they start where it starts and follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker with no worker settings of its own passes its own current model, effort, speed and auto-fallback to its own children, so they start where it starts and follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
