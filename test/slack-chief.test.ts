@@ -1048,6 +1048,53 @@ it("drops a Slack link when a later turn hands the session work that Slack did n
   expect(replies()).toHaveLength(1);
 }, 40_000);
 
+it("tells two messages with the same ts in different channels apart", async () => {
+  const { replies, chief, worker } = fake();
+  const parent = await chiefSession();
+  const firstDone = gate();
+  const secondDone = gate();
+
+  // Both Slack messages carry ts 2100.1, in different channels: the links must not be confused.
+  const report = async (body: string) => {
+    if (body.includes("A: done")) return claude({ text: "Reported." });
+
+    if (body.includes("B: done")) return claude({ text: "Reported." });
+
+    if (body.includes("Child B")) {
+      await secondDone.opened;
+
+      return claude({ tool: "send_to_session", input: { id: parent, message: "B: done" } });
+    }
+
+    await firstDone.opened;
+
+    return claude({ tool: "send_to_session", input: { id: parent, message: "A: done" } });
+  };
+
+  worker.push(report, report, report, report);
+
+  chief.push(tool("spawn_task", { prompt: "Child A", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+  chief.push(tool("spawn_task", { prompt: "Child B", mode: "scratch" }));
+  chief.push(text("Another worker is on it."), text("A is done."), text("B is done."));
+
+  await mention("2100.1", "check the deploy");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  await dm("2100.1", "also check CI");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+
+  firstDone.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
+  secondDone.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(4);
+  expect(replies().map((call) => [call.body.channel, call.body.thread_ts])).toEqual([
+    ["C0CHAN", "2100.1"],
+    ["D0DM", "2100.1"],
+    ["C0CHAN", "2100.1"],
+    ["D0DM", "2100.1"],
+  ]);
+}, 40_000);
+
 it("never posts a web-only answer to a thread carried past the quiet window", async () => {
   const { replies, chiefBodies, posted } = fake();
 

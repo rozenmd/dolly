@@ -136,6 +136,7 @@ import {
   decodeSlackEntry,
   originKey,
   originThread,
+  type SlackOrigin,
   SLACK_ENTRY_KIND,
   SLACK_ORIGINS_PER_SOURCE,
   SLACK_SENDER_RULE,
@@ -446,6 +447,9 @@ const SLACK_SUBMISSIONS_SCANNED = 200;
 
 /** The chief's tools whose later report may answer the Slack message it was routed from. */
 const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
+
+/** One Slack message's identity: its ts is unique within its channel, not across channels. */
+const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -3629,14 +3633,15 @@ export class Agent extends DurableObject<Env> {
       for (const key of keys) {
         const [oldest] = state.origins[key] ?? [];
 
-        if (oldest) used.add(oldest.message);
+        // A ts is only unique within its channel: Slack numbers can repeat across channels.
+        if (oldest) used.add(slackOriginId(oldest));
       }
 
       // The same Slack message routed to several sources is used up for all of them.
       for (const [key, waiting] of Object.entries(state.origins)) {
         const [oldest] = waiting;
 
-        if (!oldest || !used.has(oldest.message)) continue;
+        if (!oldest || !used.has(slackOriginId(oldest))) continue;
 
         if (waiting.length > 1) state.origins[key] = waiting.slice(1);
         else delete state.origins[key];
