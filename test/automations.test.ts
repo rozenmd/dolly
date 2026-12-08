@@ -659,6 +659,28 @@ it("starts a run only on the owner's saved fallback when its own model can't run
     model: "claude-opus-5-5",
     thinkingLevel: "low",
   });
+
+  // A start on the fallback is recorded like a switch: the state it returns from, and the entry.
+  await expect
+    .poll(() => transcript(sessionId), { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await transcript(sessionId)).toContain("at low effort");
+
+  // ChatGPT comes back: after the wait, the run's session returns to the automation's own model.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+  await alarmAt(Date.now() + 16 * 60_000);
+
+  await expect
+    .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 15_000 })
+    .toBe("gpt-6-sol");
+  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
 }, 60_000);
 
 it("refuses an automation's fallback at the start when auto-fallback is off", async () => {

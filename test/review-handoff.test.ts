@@ -6,6 +6,7 @@ import {
   SELF,
   createExecutionContext,
   runInDurableObject,
+  runDurableObjectAlarm,
   abortAllDurableObjects,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -1874,4 +1875,29 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
     .poll(() => transcript(sessionId), { timeout: 20_000 })
     .toContain("Reviewed on the fallback");
   expect(hosts).toEqual(["api.anthropic.com"]);
+
+  // A start on the fallback is recorded like a switch: the state it returns from, and the entry.
+  expect(await transcript(sessionId)).toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await transcript(sessionId)).toContain("at low effort");
+
+  // ChatGPT comes back: after the wait, the review's session returns to the automation's own model.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect
+    .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
+    .toBe("gpt-6-sol");
+  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
 }, 60_000);

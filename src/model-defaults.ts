@@ -210,6 +210,12 @@ export function startModel(
 
   if (!reason) return { model: configured };
 
+  // A fallback that is the model itself can't stand in for it: say so, rather than name it twice.
+  if (fallback && fallback.model === configured)
+    return {
+      error: `${configured} can't run: ${reason}. Its fallback is that same model, so the run stops here. Choose a different fallback in ${where}, or choose another model.`,
+    };
+
   // Auto-fallback only permits the switch: with it off, a set fallback is never used.
   if (fallback && !autoFallback)
     return {
