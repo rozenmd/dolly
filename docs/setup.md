@@ -202,6 +202,7 @@ A thread gets your reply, and later answers only from work that one of its own m
 - When two Slack messages send work to the same session, each report answers the oldest message still waiting: the first report answers the first message, the next report the next.
 - When the chief answers a routed report by delegating again, nothing further reaches Slack: that turn answered no Slack message, so the new work isn't linked to one.
 - If a later turn that no Slack message started hands that session work, its waiting Slack messages are dropped: the report on that work stays in the web app.
+- If a turn ends with no text to post (a newer message steered it before it answered), the thread keeps its :eyes: and the next message in that thread gets the answer, once; a turn that answers no message there doesn't post, and the carry expires after 7 quiet days.
 - The posted text is the chief's whole answer for that turn, so it can also cover other messages it answered in the same turn.
 - Two different Slack messages in one thread can each yield one later answer.
 - If posting to Slack fails after its retries, the result isn't re-sent: it stays in the web app, and a log event records the failure.
