@@ -11,6 +11,23 @@ const github = {
   senders: ["octocat"],
 };
 
+/** What GET /api/settings/model reports, as the Settings page reads it. */
+type Defaults = {
+  model: string | null;
+  effective: string;
+  usable: boolean;
+  thinkingLevel: string;
+  speed: string;
+  autoFallback: boolean;
+  ultrafastAvailable: boolean;
+  fallback: {
+    model: string | null;
+    thinkingLevel: string | null;
+    speed: string | null;
+    usable: boolean;
+  };
+};
+
 /** The changes the Models settings send: only the fields the owner set. */
 const Change = Schema.Struct({
   fallbackModel: Schema.optional(Schema.NullOr(Schema.String)),
@@ -28,7 +45,8 @@ for (const viewport of [
     await page.setViewportSize(viewport);
 
     const saved: unknown[] = [];
-    let defaults = {
+
+    let defaults: Defaults = {
       model: null,
       effective: "gpt-6-luna",
       usable: true,
@@ -36,7 +54,12 @@ for (const viewport of [
       speed: "standard",
       autoFallback: true,
       ultrafastAvailable: false,
-      fallback: { model: null, thinkingLevel: null, speed: null, usable: true },
+      fallback: {
+        model: null,
+        thinkingLevel: null,
+        speed: null,
+        usable: true,
+      },
     };
 
     await page.route("**/api/**", (route) => {
@@ -102,5 +125,5 @@ for (const viewport of [
       { fallbackThinkingLevel: "low" },
       { fallbackSpeed: "fast" },
     ]);
-  }, 60_000);
+  });
 }
