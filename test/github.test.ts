@@ -3052,10 +3052,10 @@ type DraftGitHubOptions = {
   }[];
   /** As private repositories on some plans answer a create with a draft. */
   draftUnsupported?: boolean;
-  /** Whether the thread read covers only its first page. */
-  moreThreads?: boolean;
   /** Whether a push lands between the gate's reads of the head and its mutation. */
   moveHeadWhileChecking?: boolean;
+  /** As GitHub answers a create it refuses for another reason than a draft. */
+  createError?: { message: string; errors?: string[] };
   /** As GitHub answers a mutation that fails, with its own message. */
   mutationError?: string;
   /** Whether GitHub reports the draft state unchanged after a mark-ready mutation. */
@@ -3117,6 +3117,15 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     if (pathname === `/repos/${repository}/pulls` && init?.method === "POST") {
       creates.push(body);
 
+      if (options.createError)
+        return Response.json(
+          {
+            message: options.createError.message,
+            errors: (options.createError.errors ?? []).map((message) => ({ message })),
+          },
+          { status: 422 },
+        );
+
       if (body.draft && options.draftUnsupported)
         return Response.json(
           {
@@ -3173,6 +3182,11 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
 
     if (pathname === "/graphql") {
       const query = String(body?.query ?? "");
+      // The ready gate pages its review threads; the summary reads only the first page.
+      const paged = query.includes("reviewThreads(first: 100, after: $after)");
+      const offset = paged ? Number(body.variables?.after ?? "0") : 0;
+      const page = state.threads.slice(offset, offset + 100);
+      const moreThreads = offset + page.length < state.threads.length;
 
       const operation = query.includes("markPullRequestReadyForReview")
         ? "markPullRequestReadyForReview"
@@ -3224,8 +3238,11 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
               },
               reviews: { nodes: [] },
               reviewThreads: {
-                pageInfo: { hasNextPage: options.moreThreads === true },
-                nodes: state.threads.map((thread) => ({
+                pageInfo: {
+                  hasNextPage: moreThreads,
+                  endCursor: moreThreads ? String(offset + page.length) : null,
+                },
+                nodes: page.map((thread) => ({
                   isResolved: thread.isResolved ?? false,
                   isOutdated: thread.isOutdated ?? false,
                   comments: { nodes: [{ author: thread.author }] },
@@ -3263,7 +3280,7 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
   await connect();
   const fake = draftGitHub({ draft: false });
 
-  const { workspaceBranch, owner } = await runInDurableObject(
+  const { workspaceBranch, owner, session } = await runInDurableObject(
     env.AGENT.getByName("owner"),
     async (agent, state) => {
       const harness = agent["harness"];
@@ -3296,6 +3313,10 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
         );
       }, BACKGROUND_CONTEXT);
 
+      // The github-tool open above already recorded the link; drop it, so only the workspace
+      // path can put it back and a workspace open that recorded nothing fails the assertion.
+      await state.storage.delete(`pr-owner:${repository}#8`);
+
       expect(
         await agent["runWorkspace"](conversation.id, {
           action: "open_pull_request",
@@ -3306,7 +3327,8 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
 
       return {
         workspaceBranch: "dolly/session-51",
-        owner: await state.storage.get(`pr-owner:${repository}#8`),
+        owner: await state.storage.get<number>(`pr-owner:${repository}#8`),
+        session: conversation.id,
       };
     },
   );
@@ -3318,7 +3340,7 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
 
   // Whichever tool opened it, the session that opened the pull request is recorded: that link is
   // what lets it (and its parent, and the chief) change the draft state afterwards.
-  expect(owner).toBeDefined();
+  expect(owner).toBe(session);
 });
 
 it("opens a normal pull request, with a note, where GitHub has no drafts", async () => {
@@ -3371,13 +3393,18 @@ it("marks a pull request ready only when its head is verified", async () => {
     ],
     [{ statuses: [{ context: "ci", state: "pending" }] }, "the 'ci' check is still pending"],
     [{ checks: [] }, "no checks have run on the head commit"],
+    [
+      {
+        checks: [
+          { name: "docs", status: "completed", conclusion: "skipped" },
+          { name: "bench", status: "completed", conclusion: "neutral" },
+        ],
+      },
+      "no check on the head succeeded",
+    ],
     [{ mergeable: false, mergeableState: "dirty" }, "it conflicts with main"],
     [{ mergeable: null, mergeableState: "unknown" }, "try again shortly"],
     [{ threads: [{ author: dollyBot }] }, "1 review thread is unresolved from trusted authors"],
-    [
-      { moreThreads: true },
-      "it has more review threads than this check reads (the first 100), so it can't rule out an unresolved finding",
-    ],
   ];
 
   for (const [options, reason] of refused) {
@@ -3529,6 +3556,90 @@ it("reads every page of a head's check runs, and refuses when there are more tha
   expect(capped.mutations).toEqual([]);
 });
 
+it("pages a long review-thread list, and past the cap leaves it to a person", async () => {
+  await connect();
+
+  /** A thread a trusted author started, unresolved and current. */
+  const thread = { author: dollyBot };
+
+  // 150 unresolved threads from trusted authors: two pages, and the refusal names the count.
+  const long = draftGitHub({ draft: true, threads: Array.from({ length: 150 }, () => thread) });
+
+  const answered = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answered).toMatchObject({
+    ok: false,
+    code: "not_ready",
+    message: expect.stringContaining("150 review threads are unresolved from trusted authors"),
+  });
+  expect(long.mutations).toEqual([]);
+
+  // Past 20 pages of threads nothing can be ruled out, so a person has to mark it ready.
+  const capped = draftGitHub({
+    draft: true,
+    threads: Array.from({ length: 2_001 }, () => thread),
+  });
+
+  const refused = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(refused).toMatchObject({
+    ok: false,
+    code: "not_ready",
+    message: expect.stringContaining(
+      "it has more than 2000 review threads, more than this check reads, so an unresolved finding can't be ruled out: a person has to mark it ready",
+    ),
+  });
+  expect(capped.mutations).toEqual([]);
+});
+
+it("keeps a 422 that only mentions a draft an error, not the draft fallback", async () => {
+  await connect();
+
+  const fake = draftGitHub({
+    draftUnsupported: false,
+    createError: {
+      message: "Validation Failed",
+      errors: ["No commits between main and draft-x"],
+    },
+  });
+
+  const opened = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    return agent["githubForSession"](conversation.id, {
+      operation: { ...openDraft, branch: "draft-x" },
+    });
+  });
+
+  expect(opened).toMatchObject({ ok: false, code: "provider_error" });
+  expect(opened).toMatchObject({
+    message: expect.stringContaining("No commits between main and draft-x"),
+  });
+  // One attempt: the draft was not silently dropped and retried.
+  expect(fake.creates).toHaveLength(1);
+});
+
 it("refuses to mark ready when a push lands between its reads and the mutation", async () => {
   await connect();
   const fake = draftGitHub({ draft: true, moveHeadWhileChecking: true });
@@ -3547,9 +3658,8 @@ it("refuses to mark ready when a push lands between its reads and the mutation",
   expect(answer).toMatchObject({
     ok: false,
     code: "head_moved",
-    message: expect.stringContaining("a new commit was pushed while checking; try again"),
+    message: `A new commit was pushed to example/project#8 while checking (the head is now ${movedHead}, was ${draftHead}).`,
   });
-  expect(answer).toMatchObject({ message: expect.stringContaining(movedHead) });
   expect(fake.mutations).toEqual([]);
   expect(fake.state.draft).toBe(true);
 });

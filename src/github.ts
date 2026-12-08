@@ -696,6 +696,56 @@ const ThreadLookupResponse = Schema.Struct({
   ),
 });
 
+/**
+ * One page of a pull request's review threads with the author of each thread's first comment, for
+ * the ready gate: it needs the author to tell a trusted finding from an outsider's, and the cursor
+ * to read past the first 100 threads.
+ */
+const TRUSTED_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          isOutdated
+          comments(first: 1) { nodes { author { login __typename } } }
+        }
+      }
+    }
+  }
+}`;
+
+const TrustedThreadsResponse = Schema.Struct({
+  data: Schema.NullOr(
+    Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({
+          pullRequest: Schema.NullOr(
+            Schema.Struct({
+              reviewThreads: Schema.Struct({
+                pageInfo: Schema.Struct({
+                  hasNextPage: Schema.Boolean,
+                  endCursor: Schema.NullOr(Schema.String),
+                }),
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    isResolved: Schema.Boolean,
+                    isOutdated: Schema.Boolean,
+                    comments: Schema.Struct({
+                      nodes: Schema.Array(Schema.Struct({ author: Schema.NullOr(GraphActor) })),
+                    }),
+                  }),
+                ),
+              }),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+});
+
 const RESOLVE_THREAD_MUTATION = `mutation($thread: ID!) {
   resolveReviewThread(input: { threadId: $thread }) { thread { isResolved } }
 }`;
@@ -900,7 +950,16 @@ export function checkGaps(checks: readonly CiCheck[]): string[] {
   if (checks.length === 0)
     return ["no checks have run on the head commit, so nothing verified this change"];
 
-  const gaps: string[] = [];
+  // pullReady needs one check that actually passed, not only checks nobody ran.
+  const passed = checks.some(
+    (check) =>
+      check.conclusion?.toLowerCase() === "success" ||
+      (check.conclusion === null && check.status.toLowerCase() === "success"),
+  );
+
+  const gaps = passed
+    ? []
+    : ["no check on the head succeeded: every check that ran was skipped, neutral or unsettled"];
 
   for (const check of checks) {
     const status = check.status.toLowerCase();
@@ -2569,6 +2628,55 @@ function makeGitHub(
   });
 
   /**
+   * Unresolved review threads a trusted author started (this App, an allowed sender or another
+   * GitHub App), over every page the gate reads, and whether it read them all. The same trust rule
+   * and the same unresolved/outdated filter as pullRequestSummary, which reads only its first page.
+   */
+  const trustedThreads = Effect.fn("GitHub.trustedThreads")(function* (
+    repository: string,
+    number: number,
+  ) {
+    const connected = yield* read();
+    const token = yield* tokenFor(connected, repository, "read");
+    const { senders } = yield* webhookAccess;
+    const [owner = "", name = ""] = repository.split("/");
+    const self = `${connected.app.slug}[bot]`;
+    const allowed = new Set(senders.map((login) => login.toLowerCase()));
+
+    let count = 0;
+    let complete = false;
+    let after: string | null = null;
+
+    for (let pages = 0; pages < MAX_THREAD_PAGES && !complete; pages++) {
+      const response: typeof TrustedThreadsResponse.Type = yield* api("/graphql", token, {
+        query: TRUSTED_THREADS_QUERY,
+        variables: { owner, name, number, ...(after && { after }) },
+      }).pipe(Effect.flatMap(decode(TrustedThreadsResponse)));
+
+      const threads = response.data?.repository?.pullRequest?.reviewThreads;
+
+      if (!threads) break;
+
+      for (const thread of threads.nodes) {
+        if (thread.isResolved || thread.isOutdated) continue;
+
+        // GraphQL names an App by its slug alone; REST and the rest of Dolly use `slug[bot]`.
+        const actor = thread.comments.nodes[0]?.author ?? null;
+        const bot = actor?.__typename === "Bot";
+        const login = actor?.login ?? "ghost";
+        const author = bot && !login.endsWith("[bot]") ? `${login}[bot]` : login;
+
+        if (author === self || bot || allowed.has(author.toLowerCase())) count += 1;
+      }
+
+      complete = !threads.pageInfo.hasNextPage || !threads.pageInfo.endCursor;
+      after = threads.pageInfo.endCursor;
+    }
+
+    return { count, complete };
+  });
+
+  /**
    * Everything a pull request must hold before it may be marked ready, each problem naming what is
    * missing: every check on the head completed successfully (none at all is not a pass), GitHub
    * reports it mergeable into its base, and no review thread from a trusted author is unresolved.
@@ -2597,18 +2705,17 @@ function makeGitHub(
     else if (merges === "unknown")
       problems.push("GitHub hasn't worked out whether it merges cleanly yet: try again shortly");
 
-    const { readiness } = yield* pullRequestSummary(repository, number);
-    const threads = readiness.trustedThreads;
+    const threads = yield* trustedThreads(repository, number);
 
-    // Pull request reads stop at the first 100 review threads; a longer conversation is a limit,
-    // not a transient failure, so say so instead of asking for another try.
-    if (!readiness.threadsComplete)
+    // Past the page cap a conversation is too long to rule anything out: that is a limit a person
+    // has to settle on GitHub, not something another try or another page would fix.
+    if (!threads.complete)
       problems.push(
-        "it has more review threads than this check reads (the first 100), so it can't rule out an unresolved finding: review the open threads on GitHub and resolve them",
+        `it has more than ${MAX_THREAD_PAGES * 100} review threads, more than this check reads, so an unresolved finding can't be ruled out: a person has to mark it ready after reviewing them on GitHub`,
       );
-    else if (threads > 0)
+    else if (threads.count > 0)
       problems.push(
-        `${threads} review thread${threads === 1 ? " is" : "s are"} unresolved from trusted authors: fix what ${threads === 1 ? "it asks" : "they ask"} for and resolve ${threads === 1 ? "it" : "them"} (list_pull_request_comments with filter unresolved, then resolve_review_thread)`,
+        `${threads.count} review thread${threads.count === 1 ? " is" : "s are"} unresolved from trusted authors: fix what ${threads.count === 1 ? "it asks" : "they ask"} for and resolve ${threads.count === 1 ? "it" : "them"} (list_pull_request_comments with filter unresolved, then resolve_review_thread)`,
       );
 
     return problems;
@@ -3225,7 +3332,7 @@ function makeGitHub(
           return {
             ok: false,
             code: "head_moved",
-            message: `A new commit was pushed to ${op.repository}#${op.number} while checking (the head is now ${current.head.sha}, was ${pull.head.sha}): a new commit was pushed while checking; try again.`,
+            message: `A new commit was pushed to ${op.repository}#${op.number} while checking (the head is now ${current.head.sha}, was ${pull.head.sha}).`,
           };
       }
 
