@@ -293,6 +293,13 @@ async function chiefEntries() {
     .entries;
 }
 
+/** Wait for the chief's run to finish, by the answer it left in the transcript. */
+async function chiefAnswered(answer: string) {
+  await expect
+    .poll(async () => JSON.stringify(await chiefEntries()).includes(answer), { timeout: 20_000 })
+    .toBe(true);
+}
+
 /** Send the chief a message in the web app, as the owner. */
 async function webPrompt(content: string) {
   const record = await chiefRecord();
@@ -537,7 +544,8 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
   const { replies, chief, chiefBodies, posted } = fake();
   const hold = gate();
 
-  // The first turn calls a tool and is held there while two more messages arrive.
+  // The first turn hands work on, then calls a tool and is held there while more messages arrive.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push(async () => {
     await hold.opened;
 
@@ -546,7 +554,7 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
   chief.push(text("Answer to all four"), text("Web only answer"));
 
   await dm("400.1", "thread A");
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(1);
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
   await webPrompt("from the web app");
   await mention("401.1", "thread B");
   // Thread A asks again, so the folded turn answers the thread the silent run was answering.
@@ -555,24 +563,26 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
 
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
   // The steers cut the silent first request short; the next request reads all four.
-  expect(chiefBodies[1]).toContain("thread A");
-  expect(chiefBodies[1]).toContain("from the web app");
-  expect(chiefBodies[1]).toContain("thread B");
-  expect(chiefBodies[1]).toContain("thread A again");
-  // Thread A keeps its :eyes: until its answer is posted.
+  expect(chiefBodies[2]).toContain("thread A");
+  expect(chiefBodies[2]).toContain("from the web app");
+  expect(chiefBodies[2]).toContain("thread B");
+  expect(chiefBodies[2]).toContain("thread A again");
+  // Thread A keeps its :eyes: until its answer is posted, then both of its messages lose it.
   await expect
     .poll(
       () =>
-        posted.findIndex(
-          (call) => call.method === "reactions.remove" && call.body.channel === "D0DM",
-        ),
+        posted
+          .filter((call) => call.method === "reactions.remove" && call.body.channel === "D0DM")
+          .map((call) => call.body.timestamp)
+          .sort(),
       { timeout: 5_000 },
     )
-    .toBeGreaterThan(
-      posted.findIndex(
-        (call) => call.method === "chat.postMessage" && call.body.channel === "D0DM",
-      ),
-    );
+    .toEqual(["400.1", "400.2"]);
+  expect(
+    posted.findIndex((call) => call.method === "reactions.remove" && call.body.channel === "D0DM"),
+  ).toBeGreaterThan(
+    posted.findIndex((call) => call.method === "chat.postMessage" && call.body.channel === "D0DM"),
+  );
   expect(
     replies()
       .map((call) => [call.body.channel, call.body.thread_ts, call.body.text])
@@ -581,11 +591,11 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
     ["C0CHAN", "401.1", "Answer to all four"],
     ["D0DM", "400.1", "Answer to all four"],
   ]);
+  expect((await chiefThreads())?.carried).toEqual({});
 
   // A turn with no Slack message in it is never posted to Slack.
   await webPrompt("just the web");
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(3);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chiefAnswered("Web only answer");
   expect(replies()).toHaveLength(2);
 }, 30_000);
 
@@ -1098,7 +1108,7 @@ it("tells two messages with the same ts in different channels apart", async () =
   ]);
 }, 40_000);
 
-it("never posts a web-only answer to a thread carried past the quiet window", async () => {
+it("never posts to a thread carried past the quiet window, and takes its :eyes: off", async () => {
   const { replies, chiefBodies, posted } = fake();
 
   await dm("950.1", "hello");
@@ -1120,6 +1130,56 @@ it("never posts a web-only answer to a thread carried past the quiet window", as
   await webPrompt("a private question");
   await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
   await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
-  expect(posted.some((call) => call.body.channel === "C0OLD")).toBe(false);
+  // Nothing is posted there: the :eyes: that said Dolly was still on it comes off instead.
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove" && call.body.channel === "C0OLD")
+          .map((call) => call.body.timestamp),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1.1"]);
+  expect(
+    posted.some((call) => call.method === "chat.postMessage" && call.body.channel === "C0OLD"),
+  ).toBe(false);
   expect(replies()).toHaveLength(1);
+}, 30_000);
+
+it("takes the :eyes: off a carried thread that went quiet before the next Slack message", async () => {
+  const { replies, posted } = fake();
+
+  await dm("960.1", "hello");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+
+  // A carry nobody wrote in again, older than the quiet window: admitting the next Slack message
+  // drops it, and its :eyes: with it, without posting anything there.
+  await runInDurableObject(env.AGENT.getByName("owner"), async () =>
+    harnesses.at(-1)!.commit(async (tx) => {
+      const state = await tx.doc(SlackChiefThreads);
+      state.carried["C0OLD:1.1"] = {
+        channel: "C0OLD",
+        threadTs: "1.1",
+        messages: ["1.1", "1.2"],
+        at: Date.now() - SLACK_THREAD_QUIET_MS - 60_000,
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await dm("960.2", "again");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
+  await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove" && call.body.channel === "C0OLD")
+          .map((call) => call.body.timestamp)
+          .sort(),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1.1", "1.2"]);
+  expect(
+    posted.some((call) => call.method === "chat.postMessage" && call.body.channel === "C0OLD"),
+  ).toBe(false);
 }, 30_000);

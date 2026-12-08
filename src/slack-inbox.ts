@@ -534,6 +534,9 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
           const state = await tx.doc(SlackChiefThreads);
           const now = Date.now();
 
+          // Read before any task is created: a commit cannot read tables after its first write.
+          const text = await entryAnswer(tx, answer);
+
           const create = (input: SlackChiefReplyInput) =>
             tx.createTask(reply, input, {
               conversationId: task.conversationId,
@@ -555,7 +558,7 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
             });
           }
 
-          if (!(await entryAnswer(tx, answer))) {
+          if (!text) {
             for (const thread of direct) {
               const key = slackThreadKey(thread.channel, thread.threadTs);
 
