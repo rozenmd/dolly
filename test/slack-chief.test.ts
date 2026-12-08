@@ -301,9 +301,9 @@ async function chiefEntries() {
 }
 
 /**
- * Wait until the chief's run has ended with `answer` in its transcript, then let a short settle
- * pass. A test asserting that nothing was posted must not race the run it is about: a wait that
- * starts when the request is seen can end before the answer, or the relay after it, happens.
+ * Wait until the chief's run has ended with `answer` in its transcript, and every task the run
+ * left in its background context has finished: the run-end relay and the Slack reply it starts
+ * post after the run. A test asserting that nothing was posted must not race the run it is about.
  */
 async function chiefAnswered(answer: string) {
   await expect
@@ -327,8 +327,18 @@ async function chiefAnswered(answer: string) {
     )
     .toBe(true);
 
-  // The run-end relay and the reply it starts run after the run itself.
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  // The run-end relay and the reply it starts run after the run itself: wait until the chief's
+  // background context has no live task left, so a post that is still coming has happened.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(
+          env.AGENT.getByName("owner"),
+          async () => (await harnesses.at(-1)!.inspect(BACKGROUND_CONTEXT)).tasks.length === 0,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(true);
 }
 
 /** Send the chief a message in the web app, as the owner. */
@@ -622,6 +632,7 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
 
   // A turn with no Slack message in it is never posted to Slack.
   await webPrompt("just the web");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(3);
   await chiefAnswered("Web only answer");
   expect(replies()).toHaveLength(2);
 }, 30_000);

@@ -206,7 +206,7 @@ A thread gets your reply, and later answers only from work that one of its own m
 - The posted text is the chief's whole answer for that turn, so it can also cover other messages it answered in the same turn.
 - Two different Slack messages in one thread can each yield one later answer.
 - If posting to Slack fails after its retries, the result isn't re-sent: it stays in the web app, and a log event records the failure.
-- Posting is covered by tests with a mocked Slack transport; it hasn't been run against a real workspace.
+- Posting to Slack is covered by tests with a mocked transport.
 
 **Check:** Dolly shows **Connected to** your workspace. Send the bot a DM. The chief of staff answers in the thread.
 
