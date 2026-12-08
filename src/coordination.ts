@@ -585,14 +585,19 @@ export const WORKER_CHOICE_FIELDS = [
 
 /**
  * Whether `field` names a worker's model, thinking effort, speed or fallback, which spawn_task
- * must neither offer nor accept. A rule rather than a list, so a setting added later — another
- * `worker*` name, or effort, speed or fallback spelled differently — can't slip through unguarded.
+ * must neither offer nor accept. The rule covers these name families: `model` anywhere in the
+ * name, a `worker` prefix, and `effort`, `speed`, `fallback` or `thinking` anywhere — so `modelId`,
+ * `sessionModel`, `llmModel` and `workerFoo` are refused like `model` and `workerModel` are. It is
+ * the schema's side of the guard: what guarantees a tool input cannot reach spawn is execute()'s
+ * explicit field list, not this rule.
  */
 export function isWorkerChoiceField(field: string) {
   const name = field.toLowerCase();
 
   return (
-    name === "model" || name.startsWith("worker") || /effort|speed|fallback|thinking/.test(name)
+    name.includes("model") ||
+    name.startsWith("worker") ||
+    /effort|speed|fallback|thinking/.test(name)
   );
 }
 
@@ -649,6 +654,7 @@ export function refuseWorkerChoices<Args>(parameters: JsonSchema<Args>) {
     ? Object.keys(properties).filter(isWorkerChoiceField)
     : [];
 
+  // Runs inside tools(): a guarded schema field fails tool registration for the whole session.
   if (offered.length > 0)
     throw new Error(
       `spawn_task's schema must not offer a worker's model, thinking effort or speed: it offers ${offered.join(", ")}`,
@@ -772,6 +778,11 @@ export class Coordination {
     return record ? titleOf(record) : undefined;
   };
 
+  /**
+   * Spawn a child session. `owner` is the owner's own choice for the child (its model): only the
+   * owner-only route, Agent.spawnChild (POST /api/sessions/:id/children), may pass it. spawn_task's
+   * execute never does, so a tool call cannot name a child's model.
+   */
   spawn = Effect.fn("Coordination.spawn")(function* (
     this: Coordination,
     parent: ConversationId,
