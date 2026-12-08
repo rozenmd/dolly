@@ -1,5 +1,6 @@
 import type {
   Api,
+  Credential,
   Model,
   ProviderResponse,
   StreamFunction,
@@ -22,8 +23,17 @@ export type UsageWindow = {
   resetsAt: number | null;
 };
 
+/**
+ * Every subscription Dolly can report limits for. "openai-codex" is the same ChatGPT plan through
+ * the Codex sign-in (codex-login.ts), which reports its windows; the connected-app sign-in does
+ * not, so they are reported apart rather than mixed.
+ */
+export type UsageProvider = ModelProvider | "openai-codex";
+
+export const USAGE_PROVIDERS = [...MODEL_PROVIDERS, "openai-codex"] as const;
+
 export type ProviderUsage = {
-  providerId: ModelProvider;
+  providerId: UsageProvider;
   windows: UsageWindow[];
   /** When these numbers were observed (live fetch or last inference response). */
   observedAt: number;
@@ -31,7 +41,7 @@ export type ProviderUsage = {
 };
 
 export type UsageReport = {
-  providerId: ProviderUsage["providerId"];
+  providerId: UsageProvider;
   connected: boolean;
   usage: ProviderUsage | null;
   error?: string;
@@ -89,6 +99,34 @@ export function anthropicHeaderWindows(headers: Record<string, string>): UsageWi
   return sortWindows(windows);
 }
 
+/** Codex responses carry `x-codex-{primary,secondary}-used-percent` and window/reset headers. */
+export function codexHeaderWindows(headers: Record<string, string>, now: number): UsageWindow[] {
+  const windows: UsageWindow[] = [];
+
+  for (const slot of ["primary", "secondary"] as const) {
+    const used = numeric(headers[`x-codex-${slot}-used-percent`]);
+
+    if (used === null) continue;
+    const minutes = numeric(headers[`x-codex-${slot}-window-minutes`]);
+    const resetAt = numeric(headers[`x-codex-${slot}-reset-at`]);
+    const resetAfter = numeric(headers[`x-codex-${slot}-reset-after-seconds`]);
+    windows.push({
+      label: windowLabel(minutes, slot === "primary" ? "5h" : "7d"),
+      usedPercent: clamp(used),
+      resetsAt: resetTime(resetAt, resetAfter, now),
+    });
+  }
+
+  return windows;
+}
+
+/** An absolute reset (epoch seconds) wins over a relative one (seconds from now). */
+function resetTime(resetAt: number | null, resetAfter: number | null, now: number) {
+  if (resetAt !== null) return resetAt * 1000;
+
+  return resetAfter === null ? null : now + resetAfter * 1000;
+}
+
 const AnthropicWindow = Schema.Struct({
   utilization: Schema.Finite,
   resets_at: Schema.optional(Schema.NullOr(Schema.String)),
@@ -114,6 +152,78 @@ export function anthropicUsageWindows(body: typeof AnthropicUsage.Type): UsageWi
   }
 
   return sortWindows(windows);
+}
+
+/**
+ * The Codex backend's usage endpoint: GET chatgpt.com/backend-api/wham/usage answers
+ * `{ rate_limit: { primary_window, secondary_window } }`. Only the Codex sign-in has it; a
+ * connected-app token is answered with api.openai.com's own limits in ChatGPT's settings.
+ */
+const OptionalFinite = Schema.optional(Schema.NullOr(Schema.Finite));
+
+const CodexWindow = Schema.Struct({
+  used_percent: Schema.Finite,
+  limit_window_seconds: OptionalFinite,
+  reset_after_seconds: OptionalFinite,
+  reset_at: OptionalFinite,
+});
+
+export const CodexUsage = Schema.Struct({
+  rate_limit: Schema.Struct({
+    primary_window: Schema.optional(Schema.NullOr(CodexWindow)),
+    secondary_window: Schema.optional(Schema.NullOr(CodexWindow)),
+  }),
+});
+
+export function codexUsageWindows(body: typeof CodexUsage.Type, now: number): UsageWindow[] {
+  const windows: UsageWindow[] = [];
+
+  for (const slot of ["primary_window", "secondary_window"] as const) {
+    const window = body.rate_limit[slot];
+
+    if (!window) continue;
+    const seconds = window.limit_window_seconds ?? null;
+    const resetAt = window.reset_at ?? null;
+    const resetAfter = window.reset_after_seconds ?? null;
+    windows.push({
+      label: windowLabel(
+        seconds === null ? null : Math.round(seconds / 60),
+        slot === "primary_window" ? "5h" : "7d",
+      ),
+      usedPercent: clamp(window.used_percent),
+      resetsAt: resetTime(resetAt, resetAfter, now),
+    });
+  }
+
+  return windows;
+}
+
+const AccessTokenClaims = Schema.fromJsonString(
+  Schema.Struct({
+    "https://api.openai.com/auth": Schema.optional(
+      Schema.Struct({ chatgpt_account_id: Schema.optional(Schema.String) }),
+    ),
+  }),
+);
+
+/** The ChatGPT account id lives in the token's `https://api.openai.com/auth` claim. */
+export function chatgptAccountId(token: string): string | null {
+  const payload = token.split(".")[1];
+
+  if (!payload) return null;
+  const base64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+  let json: string;
+
+  try {
+    json = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+  } catch {
+    return null;
+  }
+
+  return Option.match(Schema.decodeUnknownOption(AccessTokenClaims)(json), {
+    onNone: () => null,
+    onSome: (claims) => claims["https://api.openai.com/auth"]?.chatgpt_account_id ?? null,
+  });
 }
 
 /** OpenCode Go's gateway: every Go API and its usage endpoint live under it. */
@@ -215,8 +325,10 @@ function sortWindows(windows: UsageWindow[]) {
 }
 
 /**
- * Remember limits reported on a real inference response; costs no extra requests. Only Claude
- * reports them: ChatGPT enforces a connected app's limit without reporting it to the app.
+ * Remember limits reported on a real inference response; costs no extra requests. Claude reports
+ * them on every response; Codex reports them on the Codex backend, which is the only route that
+ * tells Dolly what a ChatGPT plan has left. The connected-app sign-in reports nothing: ChatGPT
+ * enforces its limit in ChatGPT's settings.
  */
 export async function recordUsageHeaders(
   storage: DurableObjectStorage,
@@ -224,9 +336,11 @@ export async function recordUsageHeaders(
   headers: Record<string, string>,
   now = Date.now(),
 ) {
-  if (providerId !== "anthropic") return;
+  if (providerId !== "anthropic" && providerId !== "openai-codex") return;
   const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
-  const windows = anthropicHeaderWindows(lower);
+
+  const windows =
+    providerId === "anthropic" ? anthropicHeaderWindows(lower) : codexHeaderWindows(lower, now);
 
   if (windows.length === 0) return;
 
@@ -255,6 +369,44 @@ async function fetchAnthropicUsage(token: string): Promise<UsageWindow[]> {
 }
 
 /**
+ * The Codex sign-in's live limits: GET chatgpt.com/backend-api/wham/usage, free of charge and
+ * answered with the plan's rolling windows. `accountId` is the credential's saved ChatGPT account,
+ * or the access token's claim for a credential stored before Dolly saved it.
+ */
+async function fetchCodexUsage(
+  token: string,
+  accountId: string | null,
+  now: number,
+): Promise<UsageWindow[]> {
+  const headers = new Headers({ authorization: `Bearer ${token}` });
+
+  const account = accountId ?? chatgptAccountId(token);
+
+  if (account) headers.set("chatgpt-account-id", account);
+
+  const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+    headers,
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!response.ok) throw new Error(`ChatGPT usage returned HTTP ${response.status}`);
+
+  return codexUsageWindows(
+    Schema.decodeUnknownSync(Schema.fromJsonString(CodexUsage))(await response.text()),
+    now,
+  );
+}
+
+/** The Codex credential's saved ChatGPT account, when it has one. */
+const SavedAccount = Schema.Struct({ accountId: Schema.optional(Schema.String) });
+
+const codexAccountId = (credential: Credential) =>
+  Option.flatMap(Schema.decodeUnknownOption(SavedAccount)(credential), (saved) =>
+    Option.fromUndefinedOr(saved.accountId),
+  ).pipe(Option.getOrNull);
+
+/**
  * Current subscription limits per provider. With `refresh`, query each provider's usage
  * endpoint; otherwise (or when that fails, e.g. a setup token without the profile scope)
  * report the limits last seen on an inference response.
@@ -265,7 +417,7 @@ export async function usageReport(
 ): Promise<UsageReport[]> {
   const reports: UsageReport[] = [];
 
-  for (const providerId of MODEL_PROVIDERS) {
+  for (const providerId of USAGE_PROVIDERS) {
     const credential = Option.getOrUndefined(await Effect.runPromise(credentials.get(providerId)));
 
     if (!credential) {
@@ -284,16 +436,18 @@ export async function usageReport(
         : (credential.key ?? null);
 
     // ChatGPT has no usage endpoint for connected apps; its limits live in ChatGPT's settings.
+    // The Codex sign-in does, so its row reports live windows instead of the last ones seen.
     if (!refresh || !token || providerId === "openai") {
       reports.push({ providerId, connected: true, usage: stored });
       continue;
     }
 
     try {
-      const windows =
-        providerId === "anthropic"
-          ? await fetchAnthropicUsage(token)
-          : await fetchOpenCodeGoUsage(token);
+      const windows = await Match.value(providerId).pipe(
+        Match.when("anthropic", () => fetchAnthropicUsage(token)),
+        Match.when("openai-codex", () => fetchCodexUsage(token, codexAccountId(credential), now)),
+        Match.orElse(() => fetchOpenCodeGoUsage(token)),
+      );
 
       if (windows.length === 0) throw new Error("No usage limits reported");
       const usage: ProviderUsage = { providerId, windows, observedAt: now, source: "live" };

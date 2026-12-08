@@ -217,7 +217,7 @@ import {
   ClaudeTransport,
   DEFAULT_CLAUDE_TRANSPORT,
 } from "./claude-code";
-import { Account, Credentials } from "./credentials";
+import { Account, CODEX_CREDENTIAL, Credentials, chatgptCredentials } from "./credentials";
 import {
   recordUsageHeaders,
   rememberUsage,
@@ -248,6 +248,22 @@ import {
   logout,
   startLogin,
 } from "./chatgpt-login";
+import {
+  CodexProtocol,
+  loginStatus as codexLoginStatus,
+  logout as codexLogout,
+  pollLogin as pollCodexLogin,
+  startLogin as startCodexLogin,
+} from "./codex-login";
+import {
+  CHATGPT_SIGNIN_KEY,
+  type ChatGPTSignIn,
+  type ChatGPTSignInChange,
+  type ChatGPTSignInStatus,
+  activeSignIn,
+  DEFAULT_CHATGPT_SIGNIN,
+  storedSignIn,
+} from "./chatgpt-signin";
 import { GitHubAuth } from "./github-auth";
 import { DEV_OWNER, DEV_SESSION_TITLE, devTranscript } from "./dev-seed";
 import {
@@ -552,7 +568,9 @@ export class Agent extends DurableObject<Env> {
   private readonly webPages: WebPages;
   private readonly transcripts: TranscriptIndex;
   private readonly mcp: McpConnections;
-  private readonly services: Layer.Layer<Account | ChatGPTProtocol | GitHub | GitHubAuth>;
+  private readonly services: Layer.Layer<
+    Account | ChatGPTProtocol | CodexProtocol | GitHub | GitHubAuth
+  >;
   private readonly slackServices: Layer.Layer<SlackHostService>;
   /** Turns nobody typed in Slack (review handoffs), answered in the session's own thread. */
   private readonly slackNoticeTask = slackNotice({
@@ -651,6 +669,13 @@ export class Agent extends DurableObject<Env> {
   >();
   /** How Claude requests go out: read once at start, then kept in step with the owner's setting. */
   private claudeTransport: ClaudeTransport = DEFAULT_CLAUDE_TRANSPORT;
+  /**
+   * Which ChatGPT sign-in ChatGPT models use (chatgpt-signin.ts): the owner's choice, read once at
+   * start and kept in step with the setting, plus whether a Codex credential is stored, so a
+   * signed-out choice falls back to the connected app.
+   */
+  private chatgptSignInChoice: ChatGPTSignIn = DEFAULT_CHATGPT_SIGNIN;
+  private codexConnected = false;
   private readonly claudeCode: ClaudeCodeRoute = {
     active: () => this.claudeTransport === "claude-code",
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
@@ -839,6 +864,7 @@ export class Agent extends DurableObject<Env> {
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
+      CodexProtocol.layer,
       GitHub.layer(ctx.storage, env),
       GitHubAuth.layer(ctx.storage),
     );
@@ -905,10 +931,27 @@ export class Agent extends DurableObject<Env> {
     this.claudeTransport = Schema.is(ClaudeTransport)(transport)
       ? transport
       : DEFAULT_CLAUDE_TRANSPORT;
-    const models = createModels({ credentials: this.credentials });
+
+    const signIn = yield* attempt("settings.chatgpt-signin.read", () =>
+      this.ctx.storage.get<Schema.Json>(CHATGPT_SIGNIN_KEY),
+    );
+
+    this.chatgptSignInChoice = storedSignIn(signIn);
+    this.codexConnected = Option.isSome(yield* this.credentials.get(CODEX_CREDENTIAL));
+
+    // Pi reads request auth by provider id: this store picks the sign-in the owner chose.
+    const models = createModels({
+      credentials: chatgptCredentials(this.credentials, () => this.activeChatGPTSignIn()),
+    });
+
     this.models = models;
     models.setProvider(
-      chatgptProvider(this.usageObserver("openai"), (fn) => this.steerInterrupts.wrap(fn)),
+      chatgptProvider(
+        (headers, used) =>
+          this.usageObserver(used === "codex" ? CODEX_CREDENTIAL : "openai")(headers),
+        (fn) => this.steerInterrupts.wrap(fn),
+        () => this.activeChatGPTSignIn(),
+      ),
     );
     models.setProvider(
       claudeProvider(
@@ -4595,6 +4638,56 @@ export class Agent extends DurableObject<Env> {
         Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
       ),
     ).then((result) => {
+      this.sessionsChanged("writer:credentials");
+
+      return result;
+    });
+  }
+
+  /** Which sign-in ChatGPT requests use right now: the owner's choice while Codex is connected. */
+  private activeChatGPTSignIn(): ChatGPTSignIn {
+    return activeSignIn(this.chatgptSignInChoice, { codex: this.codexConnected });
+  }
+
+  chatgptSignInStatus(): ChatGPTSignInStatus {
+    return { signIn: this.chatgptSignInChoice, active: this.activeChatGPTSignIn() };
+  }
+
+  /** Choose which ChatGPT sign-in ChatGPT models use; applies from the next request. */
+  async setChatGPTSignIn(change: ChatGPTSignInChange): Promise<ChatGPTSignInStatus> {
+    await this.ctx.storage.put(CHATGPT_SIGNIN_KEY, change.signIn);
+    this.chatgptSignInChoice = change.signIn;
+
+    return this.chatgptSignInStatus();
+  }
+
+  codexStatus() {
+    return Effect.runPromise(Effect.provide(codexLoginStatus, this.services));
+  }
+
+  startCodexLogin() {
+    return Effect.runPromise(Effect.provide(startCodexLogin, this.services));
+  }
+
+  /** One poll of a pending Codex device code; the subscription is stored once approved. */
+  pollCodexLogin() {
+    return Effect.runPromise(Effect.provide(pollCodexLogin, this.services)).then((result) => {
+      if (result.state === "connected") {
+        this.codexConnected = true;
+        this.sessionsChanged("writer:credentials");
+      }
+
+      return result;
+    });
+  }
+
+  codexLogout() {
+    return Effect.runPromise(
+      Effect.provide(codexLogout, this.services).pipe(
+        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, CODEX_CREDENTIAL))),
+      ),
+    ).then((result) => {
+      this.codexConnected = false;
       this.sessionsChanged("writer:credentials");
 
       return result;

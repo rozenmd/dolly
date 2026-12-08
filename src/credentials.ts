@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { attempt } from "./operations";
 import { MODEL_PROVIDERS, type Connected } from "./models";
+import type { ChatGPTSignIn } from "./chatgpt-signin";
 
 /** The same permit protects login, logout, and Pi's rotating-token refresh. */
 export class Account extends Context.Service<
@@ -102,4 +103,35 @@ export class Credentials implements CredentialStore {
   delete(providerId: string) {
     return Effect.runPromise(this.locked(this.remove(providerId)).pipe(Effect.asVoid));
   }
+}
+
+/** The credential slot of the sign-in in use for ChatGPT models, or `openai` itself. */
+const CHATGPT_PROVIDER = "openai";
+export const CODEX_CREDENTIAL = "openai-codex";
+
+/**
+ * The store Pi resolves request auth from. Dolly's ChatGPT models all belong to one provider
+ * (`openai`), but its two sign-ins store separate credentials, so this answers `openai` with the
+ * one the owner's setting selects and writes a refresh back to that same slot. Every other
+ * provider is read and written as before.
+ */
+export function chatgptCredentials(
+  credentials: Credentials,
+  signIn: () => ChatGPTSignIn,
+): CredentialStore {
+  const slot = async (providerId: string) => {
+    if (providerId !== CHATGPT_PROVIDER || signIn() !== "codex") return providerId;
+
+    const codex = Option.getOrUndefined(await Effect.runPromise(credentials.get(CODEX_CREDENTIAL)));
+
+    return codex ? CODEX_CREDENTIAL : providerId;
+  };
+
+  return {
+    read: async (providerId) =>
+      Option.getOrUndefined(await Effect.runPromise(credentials.get(await slot(providerId)))),
+    modify: async (providerId, fn) => credentials.modify(await slot(providerId), fn),
+    delete: async (providerId) => credentials.delete(await slot(providerId)),
+    list: () => credentials.list(),
+  };
 }

@@ -22,6 +22,7 @@ import { AnthropicSetup, AnthropicProbe } from "./anthropic";
 import { OpenCodeGoSetup, OpenCodeGoProbe } from "./opencode-go";
 import { ClaudeTransportSetting } from "./claude-code";
 import { LoginCallback } from "./chatgpt-login";
+import { CHATGPT_SIGNIN_RULE, ChatGPTSignInChange } from "./chatgpt-signin";
 import type { Env } from "./env";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -329,6 +330,68 @@ app.delete("/api/auth/chatgpt", (c) =>
       const agent = yield* AgentApi;
 
       return c.json(yield* agent.logout);
+    }),
+  ),
+);
+
+app.get("/api/auth/chatgpt/sign-in", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const agent = yield* AgentApi;
+
+      return c.json(yield* agent.chatgptSignInStatus);
+    }),
+  ),
+);
+
+app.put("/api/auth/chatgpt/sign-in", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(ChatGPTSignInChange)),
+        Effect.mapError(() => new InvalidInput({ message: CHATGPT_SIGNIN_RULE })),
+      );
+
+      const agent = yield* AgentApi;
+
+      return c.json(yield* agent.setChatGPTSignIn(input));
+    }),
+  ),
+);
+
+// The Codex sign-in: POST starts a device code, GET polls it (and answers the status), DELETE
+// signs out. It stores its own credential, so it can be connected beside the connected app.
+app.post("/api/auth/codex", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const agent = yield* AgentApi;
+
+      return c.json(yield* agent.startCodexLogin);
+    }),
+  ),
+);
+
+app.get("/api/auth/codex", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const agent = yield* AgentApi;
+
+      return c.json(yield* agent.pollCodexLogin);
+    }),
+  ),
+);
+
+app.delete("/api/auth/codex", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const agent = yield* AgentApi;
+
+      return c.json(yield* agent.codexLogout);
     }),
   ),
 );
