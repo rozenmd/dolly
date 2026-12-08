@@ -578,23 +578,30 @@ const SpawnTaskDeclaration = Schema.Struct({
   parameters: Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }),
 });
 
+/** A JSON value, as a model request body decodes to. */
+type Json = typeof Schema.Json.Type;
+
+const JsonObject = Schema.Record(Schema.String, Schema.Json);
+
 /** The sorted property names of every spawn_task declaration a model request body offers. */
 function spawnTaskProperties(body: string) {
   const offered: string[][] = [];
 
-  const visit = (value: unknown) => {
-    if (Array.isArray(value)) value.forEach(visit);
-    else if (typeof value === "object" && value !== null) {
-      const declaration = Option.getOrUndefined(
-        Schema.decodeUnknownOption(SpawnTaskDeclaration)(value),
-      );
+  const visit = (value: Json): void => {
+    if (Array.isArray(value)) return value.forEach(visit);
 
-      if (declaration) offered.push(Object.keys(declaration.parameters.properties).sort());
-      Object.values(value).forEach(visit);
-    }
+    if (!Schema.is(JsonObject)(value)) return;
+
+    const declaration = Option.getOrUndefined(
+      Schema.decodeUnknownOption(SpawnTaskDeclaration)(value),
+    );
+
+    if (declaration) offered.push(Object.keys(declaration.parameters.properties).sort());
+
+    Object.values(value).forEach(visit);
   };
 
-  visit(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown))(body));
+  visit(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(body));
 
   return offered;
 }

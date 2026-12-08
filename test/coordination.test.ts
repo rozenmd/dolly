@@ -137,6 +137,7 @@ async function modelRequest(init: RequestInit | undefined) {
   const effort = Option.getOrUndefined(
     Schema.decodeUnknownOption(Schema.Struct({ effort: Schema.String }))(request.reasoning),
   )?.effort;
+
   const tier = Schema.is(Schema.String)(request.service_tier) ? request.service_tier : undefined;
 
   return { model: request.model, serialized, first, outputs, last, recent, effort, tier };
@@ -1310,7 +1311,7 @@ async function listed(id: string) {
   return { model: session?.model, workerModel: session?.workerModel };
 }
 
-it("spawns children on the session's worker model unless spawn_task names one, for new spawns only", async () => {
+it("spawns children on the session's worker model unless the owner's request names one, for new spawns only", async () => {
   mockFetch(async () => answer());
   const parent = await root();
   const own = (await listed(parent)).model;
@@ -1392,7 +1393,7 @@ it("gives spawn_task's children the worker model when the model passes none", as
 }, 20000);
 
 it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
-  const attempts = [
+  const attempts: Record<string, string>[] = [
     { prompt: "Worker job A", model: "gpt-6.2-sol" },
     { prompt: "Worker job B", thinkingLevel: "max" },
     { prompt: "Worker job C", speed: "fast" },
@@ -1432,6 +1433,7 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
   expect(outputs[0]).toContain("model");
   expect(outputs[1]).toContain("thinkingLevel");
   expect(outputs[2]).toContain("speed");
+
   for (const output of outputs) {
     expect(output).toContain("Workers");
     expect(spawned([output])).toBeUndefined();
@@ -1501,13 +1503,23 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
 
   // Once the parent's turn has ended, the owner sets the workers' model, effort and speed.
   await expect
-    .poll(async () => JSON.stringify(await (await SELF.fetch(`https://worker/api/sessions/${parent}`, { headers })).json()), { timeout: 8000 })
+    .poll(
+      async () =>
+        JSON.stringify(
+          await (await SELF.fetch(`https://worker/api/sessions/${parent}`, { headers })).json(),
+        ),
+      { timeout: 8000 },
+    )
     .toContain("Delegated");
 
   const set = await SELF.fetch(`https://worker/api/sessions/${parent}/settings`, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ workerModel: "gpt-6.2-sol", workerThinkingLevel: "high", workerSpeed: "fast" }),
+    body: JSON.stringify({
+      workerModel: "gpt-6.2-sol",
+      workerThinkingLevel: "high",
+      workerSpeed: "fast",
+    }),
   });
 
   expect(set.status).toBe(200);

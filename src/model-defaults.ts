@@ -229,7 +229,7 @@ export type SessionMetadata = {
    * at the time the sidebar ordered them by then (session-list.ts).
    */
   promptedAt?: number;
-  /** The model spawn_task gives new children when it names none; absent inherits this session's. */
+  /** The model new children spawn on, the owner's worker model; absent inherits this session's. */
   workerModel?: string;
   /**
    * When the owner last opened this session: needs-attention reasons (attention.ts) from before

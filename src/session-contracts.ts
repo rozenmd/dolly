@@ -18,7 +18,7 @@ export const SavedSession = Schema.Struct({
   speed: Schema.optional(Schema.Literals(SPEEDS)),
   /** Switch subscriptions when this one runs out; absent follows the owner's default. */
   autoFallback: Schema.optional(Schema.Boolean),
-  /** The model new children spawn on when spawn_task names none; absent inherits `model`. */
+  /** The model new children spawn on, the owner's worker model; absent inherits `model`. */
   workerModel: Schema.optional(Schema.String),
   /** The effort, speed and auto-fallback new children start with; absent, as without them. */
   workerThinkingLevel: Schema.optional(Schema.String),
