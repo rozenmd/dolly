@@ -546,3 +546,118 @@ it("offers an existing Claude session the deployed tool definitions on its next 
   expect(redefined[0]?.description).toContain("pass it as title");
   expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).toEqual(["title"]);
 });
+
+/**
+ * spawn_task no longer takes a model: the owner sets a worker's model, and a call that names one is
+ * refused. A session keeps the declaration its transcript saved, so a deploy must reach an existing
+ * Claude session's next turn. Rewrite the saved declaration to the version before the deploy, and
+ * check the redefinition Claude is offered.
+ */
+it("offers an existing Claude session the current spawn_task, with no model, on its next turn", async () => {
+  const requests: { tools?: AnthropicTool[]; messages: unknown[] }[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+
+    if (request.url.includes("/v1/messages")) requests.push(await request.json());
+
+    return endTurn();
+  });
+
+  const saved = await SELF.fetch("https://worker/api/auth/anthropic", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ token }),
+  });
+
+  expect(saved.status).toBe(200);
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: "claude-haiku-5-5" }),
+  });
+
+  const { id } = await created.json<{ id: string }>();
+
+  const send = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  const turns = () => requests.filter((request) => (request.tools?.length ?? 0) > 0);
+
+  expect((await send("First")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(1);
+
+  // The declaration as the build before this change saved it: spawn_task took a model.
+  const before = (value: Json): Json => {
+    if (Array.isArray(value)) return value.map(before);
+
+    if (!Schema.is(JsonObject)(value)) return value;
+
+    const entries = Object.entries(value);
+
+    if (value.name === "spawn_task" && "parameters" in value)
+      return Object.fromEntries([
+        ...entries,
+        [
+          "parameters",
+          {
+            type: "object",
+            properties: { prompt: { type: "string" }, model: { type: "string" } },
+            required: ["prompt"],
+            additionalProperties: false,
+          },
+        ],
+      ]);
+
+    return Object.fromEntries(entries.map(([key, item]) => [key, before(item)]));
+  };
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const rows = state.storage.sql
+      .exec<{ id: number; record: string }>(
+        "SELECT id, record FROM entries WHERE record LIKE '%spawn_task%'",
+      )
+      .toArray();
+
+    expect(rows.length).toBeGreaterThan(0);
+
+    for (const row of rows)
+      state.storage.sql.exec(
+        "UPDATE entries SET record = ? WHERE id = ?",
+        JSON.stringify(before(Schema.decodeUnknownSync(Schema.Json)(JSON.parse(row.record)))),
+        row.id,
+      );
+  });
+
+  // A deploy restarts the Durable Object.
+  await abortAllDurableObjects();
+
+  expect((await send("Second")).status).toBe(202);
+  await expect.poll(() => turns().length).toBe(2);
+
+  const next = turns()[1];
+
+  const redefined = (next?.messages ?? []).flatMap((message) =>
+    Option.match(Schema.decodeUnknownOption(ToolChangeMessage)(message), {
+      onNone: () => [],
+      onSome: ({ content }) =>
+        content.flatMap((block) =>
+          block.tool?.definition.name === "spawn_task" ? [block.tool.definition] : [],
+        ),
+    }),
+  );
+
+  expect(redefined).toHaveLength(1);
+  expect(Object.keys(redefined[0]?.input_schema.properties ?? {}).sort()).toEqual([
+    "branch",
+    "isolatedWorktree",
+    "mode",
+    "prompt",
+    "repo",
+  ]);
+});
