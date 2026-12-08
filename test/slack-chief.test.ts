@@ -620,24 +620,211 @@ it("posts the chief's answer to a spawned task's report in the thread that asked
   });
 }, 40_000);
 
-it("posts the answer to a prompt the chief scheduled from Slack in that thread", async () => {
-  const { replies, chief } = fake();
+/** The chief's conversation id, with the chief created (as the web app does on first use). */
+async function chiefSession() {
+  await sessionCount();
+
+  return String((await chiefRecord())?.session);
+}
+
+/** The id a spawn result names, from the transcript a model request carries. */
+const spawnedId = (body: string) => /Spawned task `([^`]+)`/.exec(body)?.[1];
+
+it("posts nothing when a check-back the chief scheduled during a Slack turn runs", async () => {
+  const { replies, chief, chiefBodies } = fake();
 
   chief.push(tool("schedule_prompt", { in_minutes: 5, prompt: "Check the deploy" }));
   chief.push(text("I'll check in five minutes."), text("The deploy finished."));
 
   await mention("600.1", "check the deploy in 5 minutes");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  const requests = chiefBodies.length;
 
   await abortAllDurableObjects();
   await advance(6 * 60_000);
-  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
-  expect(replies()[1]?.body).toMatchObject({
-    channel: "C0CHAN",
-    thread_ts: "600.1",
-    text: "The deploy finished.",
-  });
+  // The check-back did run in the chief; only its answer stays out of Slack.
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(replies()).toHaveLength(1);
 }, 30_000);
+
+it("posts nothing when a wait the chief armed during a Slack turn wakes it", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+
+  // The Slack turn spawns a child and waits on its turn end.
+  chief.push((body) =>
+    spawnedId(body)
+      ? claude({ tool: "wait_for", input: { kind: "session_turn", session_id: spawnedId(body) } })
+      : claude({ tool: "spawn_task", input: { prompt: "Child job", mode: "scratch" } }),
+  );
+  chief.push(text("Watching it."), text("The child finished and needed nothing."));
+  worker.push(text("Child finished"));
+
+  await dm("1200.1", "watch the child");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  // The wake-up reached the chief and it answered there.
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBeGreaterThan(1);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(1);
+}, 40_000);
+
+it("posts no web-chat answer to a thread that had a Slack message earlier", async () => {
+  const { replies, chief, chiefBodies } = fake();
+
+  chief.push(text("Hello."), text("Web only."));
+
+  await dm("1100.1", "hello");
+  await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
+  const requests = chiefBodies.length;
+
+  await webPrompt("just the web");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(replies()).toHaveLength(1);
+}, 30_000);
+
+it("posts a routed session's result once, and nothing from its later reports", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const routed = gate();
+  const later = gate();
+
+  // The child reports once, then again: only the first report is the Slack message's result.
+  const report = async (body: string) => {
+    if (body.includes("Second finding")) return claude({ text: "Reported." });
+
+    if (body.includes("First finding")) {
+      await later.opened;
+
+      return claude({ tool: "send_to_session", input: { id: parent, message: "Second finding" } });
+    }
+
+    await routed.opened;
+
+    return claude({ tool: "send_to_session", input: { id: parent, message: "First finding" } });
+  };
+
+  worker.push(report, report, report, report);
+
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push(text("A worker is on it."), text("The worker found the cause."));
+  chief.push(text("It also found a second thing."));
+
+  await dm("500.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body.text).toBe("A worker is on it.");
+
+  // The one routed result reaches the thread.
+  routed.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "500.1",
+    text: "The worker found the cause.",
+  });
+
+  // Its second report is answered in the chief, and does not reach Slack.
+  later.open();
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("Second finding");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(2);
+}, 40_000);
+
+it("posts nothing for work handed on while answering a routed report", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const direct = gate();
+  const routed = gate();
+  const unrelated = gate();
+
+  // Only the child the Slack turn spawned may answer the thread. While answering its report the
+  // chief hands work to another child; that child's report is not the Slack message's result.
+  const report = async (body: string) => {
+    if (body.includes("B: a private update")) return claude({ text: "Reported." });
+
+    if (body.includes("Child B")) {
+      await unrelated.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "B: a private update" },
+      });
+    }
+
+    if (body.includes("A: the cause is a race")) return claude({ text: "Reported." });
+
+    await direct.opened;
+
+    return claude({ tool: "send_to_session", input: { id: parent, message: "A: the cause is a race" } });
+  };
+
+  // The child reports once, then again: only the first report is the Slack message's result.
+  worker.push(report, report, report, report);
+
+  chief.push(tool("spawn_task", { prompt: "Child A", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+  chief.push(tool("spawn_task", { prompt: "Child B", mode: "scratch" }), text("A found the cause."));
+  chief.push(text("B is done too."));
+
+  await dm("1300.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  direct.open();
+  // A's report is the Slack message's one result.
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  routed.open();
+  unrelated.open();
+
+  // B's report, handed on while answering A, is answered in the chief and does not reach Slack.
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("B: a private update");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(2);
+}, 40_000);
+
+it("answers only the thread that routed the work when two Slack messages reach one session", async () => {
+  const { replies, chief, worker } = fake();
+  const parent = await chiefSession();
+  const later = gate();
+
+  worker.push(
+    async () => {
+      await later.opened;
+
+      return claude({ tool: "send_to_session", input: { id: parent, message: "A: both are done" } });
+    },
+    text("Reported."),
+    text("Worker done"),
+  );
+
+  chief.push(tool("spawn_task", { prompt: "Check the deploy", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+  chief.push((body) =>
+    claude({
+      tool: "send_to_session",
+      input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
+    }),
+  );
+  chief.push(text("Asked them to check CI too."), text("Both are done."));
+
+  await mention("2001.1", "check the deploy");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  await dm("2000.1", "also check CI");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+
+  // The work came from the newest message: its thread gets the result, and the first does not.
+  later.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
+  expect(replies().map((call) => [call.body.channel, call.body.thread_ts])).toEqual([
+    ["C0CHAN", "2001.1"],
+    ["D0DM", "2000.1"],
+    ["D0DM", "2000.1"],
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(replies()).toHaveLength(3);
+}, 40_000);
 
 it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only tools", async () => {
   const { replies, chief, chiefBodies } = fake();
@@ -711,7 +898,15 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
   const origins = Object.values((await chiefThreads())?.origins ?? {});
-  expect(origins).toEqual([{ threads: ["D0DM:900.1"], at: expect.any(Number), child: true }]);
+  expect(origins).toEqual([
+    {
+      channel: "D0DM",
+      threadTs: "900.1",
+      message: "900.1",
+      at: expect.any(Number),
+      child: true,
+    },
+  ]);
 }, 40_000);
 
 it("never posts a web-only answer to a thread carried past the quiet window", async () => {
