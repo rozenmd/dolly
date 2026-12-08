@@ -512,6 +512,15 @@ const StreamAttachment = Schema.Struct({ session: Schema.String });
 
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
+/** What a return from a fallback did: whether it moved, the model it moved to, and what is still in force. */
+type FallbackReturn = {
+  returned: boolean;
+  /** The configured model it moved back to, when it did. */
+  model?: string;
+  /** The fallback still in force, with the return time next tried, when it stayed. */
+  state?: FallbackState;
+};
+
 /** WebSocket close codes that may be sent explicitly; others become a normal closure. */
 function closeSocket(socket: WebSocket, code: number, reason: string) {
   const sendable = code >= 1000 && code <= 4999 && ![1004, 1005, 1006, 1015].includes(code);
@@ -4873,12 +4882,15 @@ export class Agent extends DurableObject<Env> {
    * Moves a session back to the model it fell back from once its return time has passed. It runs
    * when the owner sends a message, when a run ends, when a child starts and from the alarm, so
    * the first run after that time starts on the configured model. A configured model that still
-   * can't run waits another wait, as a fallback that runs out again does.
+   * can't run waits another wait, as a fallback that runs out again does. `because` is the reason
+   * the fallback it is on can't run: the configured model is then tried straight away rather than
+   * at the return time, since waiting would leave the session on a model that can't run.
    */
   private async returnFromFallback(
     conversationId: ConversationId,
     now = Date.now(),
-  ): Promise<void> {
+    because?: string,
+  ): Promise<FallbackReturn> {
     const key = String(conversationId);
 
     const program = Effect.gen({ self: this }, function* () {
@@ -4888,29 +4900,25 @@ export class Agent extends DurableObject<Env> {
       if (!state) {
         this.fallbackReturns.delete(key);
 
-        return;
+        return { returned: false } satisfies FallbackReturn;
       }
 
-      if (state.returnAt > now) {
+      if (state.returnAt > now && because === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
 
-        return;
+        return { returned: false, state } satisfies FallbackReturn;
       }
 
       const { connected, goModels } = yield* this.modelAccess;
 
       if (!modelAvailable(state.from, connected, goModels)) {
         const returnAt = now + UNAVAILABLE_RETURN_MS;
+        const waiting: FallbackState = { ...state, returnAt };
 
-        yield* this.patchSessionMetadata(
-          conversationId,
-          { fallback: { ...state, returnAt } },
-          undefined,
-          false,
-        );
+        yield* this.patchSessionMetadata(conversationId, { fallback: waiting }, undefined, false);
         this.fallbackReturns.set(key, { id: conversationId, at: returnAt });
 
-        return;
+        return { returned: false, state: waiting } satisfies FallbackReturn;
       }
 
       const conversation = yield* attempt("pi.conversation.read", () =>
@@ -4920,7 +4928,7 @@ export class Agent extends DurableObject<Env> {
       if (!conversation) {
         this.fallbackReturns.delete(key);
 
-        return;
+        return { returned: false, state } satisfies FallbackReturn;
       }
 
       yield* attempt("pi.session.configure", () =>
@@ -4936,20 +4944,35 @@ export class Agent extends DurableObject<Env> {
       this.fallbackReturns.delete(key);
       yield* attempt("session.fallback.note", () =>
         conversation.submit(
-          { type: "write", entry: { kind: FALLBACK_ENTRY, data: returnEntry(state) } },
+          {
+            type: "write",
+            entry: {
+              kind: FALLBACK_ENTRY,
+              data: because
+                ? {
+                    from: state.to,
+                    to: state.from,
+                    returned: true,
+                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${because}.`,
+                  }
+                : returnEntry(state),
+            },
+          },
           BACKGROUND_CONTEXT,
         ),
       );
+
+      return { returned: true, model: state.from } satisfies FallbackReturn;
     });
 
-    await Effect.runPromise(
+    return await Effect.runPromise(
       program.pipe(
         Effect.catch((error) =>
           Effect.logError({
             event: "model_return_failed",
             operation: error.operation,
             details: error.details,
-          }),
+          }).pipe(Effect.as({ returned: false } satisfies FallbackReturn)),
         ),
       ),
     );
@@ -7869,6 +7892,84 @@ export class Agent extends DurableObject<Env> {
   });
 
   /**
+   * Where a message to this session starts, and what it must switch to first: the model it is on,
+   * the owner's fallback for it when that can run, or the model it returns to when the fallback it
+   * is on can't run any more. A session already on its fallback goes back to its configured model
+   * straight away when that can run; with both unusable the message is refused, naming both and
+   * when the configured model is next tried. `worker` is the owner's follow-up to a spawned
+   * worker: only the worker fallback it started with may take over, never the owner's own.
+   */
+  private messageStart(
+    conversation: StreamConversation,
+    worker: boolean,
+  ): Effect.Effect<{ error: string } | { started: true }, OperationError> {
+    return Effect.gen({ self: this }, function* () {
+      const { connected, goModels } = yield* this.modelAccess;
+
+      // A fallback that has come due goes back to the configured model before this run starts.
+      yield* Effect.promise(() => this.returnFromFallback(conversation.id));
+
+      // Read after the return: it may have reconfigured the session back to the model it returns
+      // to, and that is the model this run starts on.
+      const agent = yield* attempt("session.model", () => conversation.agent(BACKGROUND_CONTEXT));
+
+      // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
+      // with it off, or no fallback, the message is refused. A start never bypasses the switch.
+      const defaults = yield* this.storedDefaults();
+      const meta = yield* this.sessionMetadata(conversation.id);
+      const spawned = worker || meta?.spawned === true;
+      const choice = spawned ? meta?.fallbackTarget : fallbackChoice(defaults);
+      const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
+      const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
+      let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
+
+      // A session already on its fallback whose fallback can't run: waiting for its return time
+      // would leave the run on a model that can't run, so the configured model is tried at once.
+      // If that can't run either, the run stops: the fallback never falls back again.
+      const state = meta?.fallback;
+      const unusable =
+        state?.to === configured ? modelUnavailable(configured, connected, goModels) : undefined;
+
+      if (state && unusable) {
+        const returned = yield* Effect.promise(() =>
+          this.returnFromFallback(conversation.id, Date.now(), unusable),
+        );
+
+        if (!returned.returned) {
+          const stillUnavailable =
+            modelUnavailable(state.from, connected, goModels) ?? "it can't run right now";
+          const returnAt = returned.state?.returnAt ?? state.returnAt;
+
+          return {
+            error: `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: ${state.from} can't run either: ${stillUnavailable}. ${state.from} is tried again at the first run after ${new Date(returnAt).toISOString()}. Connect one of them, or choose another fallback in ${where}.`,
+          };
+        }
+
+        configured = returned.model ?? configured;
+      }
+
+      const start = startModel(configured, choice, connected, goModels, where, autoFallback);
+
+      if ("error" in start) return { error: start.error };
+
+      if (start.fallback)
+        yield* this.enterFallback(
+          conversation.id,
+          fallbackStart(
+            start.fallback.from,
+            start.model,
+            "unavailable",
+            normalizeEffort(configured, agent.thinkingLevel),
+            choice?.speed,
+          ),
+          fallbackEffort(start.model, choice?.thinkingLevel),
+        );
+
+      return { started: true as const };
+    });
+  }
+
+  /**
    * Send the owner's message. It never queues: while a run is working it joins that turn at its
    * next step boundary (at once while the model is only thinking), and the turn's running shell
    * commands move to the background so that boundary comes now rather than when they finish.
@@ -7887,45 +7988,11 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const agent = yield* attempt("session.model", () =>
-          conversation.value.agent(BACKGROUND_CONTEXT),
-        );
-
-        const { connected, goModels } = yield* this.modelAccess;
-
-        // A fallback that has come due goes back to the configured model before this run starts.
-        yield* Effect.promise(() => this.returnFromFallback(conversation.value.id));
-
         // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
         // with it off, or no fallback, the message is refused. A start never bypasses the switch.
-        const defaults = yield* this.storedDefaults();
-        const meta = yield* this.sessionMetadata(conversation.value.id);
-        const choice = meta?.spawned === true ? meta.fallbackTarget : fallbackChoice(defaults);
-        const configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
-
-        const start = startModel(
-          configured,
-          choice,
-          connected,
-          goModels,
-          "Settings > Models",
-          meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
-        );
+        const start = yield* this.messageStart(conversation.value, false);
 
         if ("error" in start) return { error: start.error };
-
-        if (start.fallback)
-          yield* this.enterFallback(
-            conversation.value.id,
-            fallbackStart(
-              start.fallback.from,
-              start.model,
-              "unavailable",
-              normalizeEffort(configured, agent.thinkingLevel),
-              choice?.speed,
-            ),
-            fallbackEffort(start.model, choice?.thinkingLevel),
-          );
 
         yield* this.arm({ active: true });
 
@@ -8741,18 +8808,13 @@ export class Agent extends DurableObject<Env> {
 
         const target = yield* this.conversation(childId);
 
-        // The model the child is on now, as Coordination.send (and so send_to_session) judges it.
-        // Refused here, before the alarm is armed, so a refusal moves no one else's wakeup.
-        const current = Option.isSome(target)
-          ? (yield* attempt("child.model", () => target.value.agent(BACKGROUND_CONTEXT))).model
-              ?.modelId
-          : undefined;
+        // A model the child can't run now is not refused outright: its saved worker fallback takes
+        // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
+        // armed, so a refusal moves no one else's wakeup.
+        if (Option.isSome(target)) {
+          const start = yield* this.messageStart(target.value, true);
 
-        if (current) {
-          const { connected, goModels } = yield* this.modelAccess;
-          const unavailable = modelUnavailable(current, connected, goModels);
-
-          if (unavailable) return { error: unavailable };
+          if ("error" in start) return { error: start.error };
         }
 
         yield* this.arm({ active: true });
