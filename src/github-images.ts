@@ -8,10 +8,22 @@ import { decodeEntities } from "./web-fetch";
  * only finds and classifies URLs: github.ts decides what may be fetched (an address the web_fetch
  * path accepts, a Dolly screenshot key in R2) and never sends the installation token off
  * api.github.com.
+ *
+ * Extraction is linear in the length of the body and bounded per candidate: a regular expression
+ * over an untrusted body backtracks quadratically on input like `![[[[[…]` (65 KB of it took
+ * seconds), and every description read runs this. Nothing here scans a body more than a constant
+ * number of times, and no candidate is parsed past its own cap.
  */
 
 /** Images one call fetches. A page is small so the model is not asked to look at a whole album. */
 export const MAX_PULL_IMAGES = 4;
+
+/** The longest URL a body may show and still be read: far past any attachment's link. */
+export const MAX_IMAGE_URL_CHARS = 2_048;
+
+/** The longest alt text and HTML tag read from a body. */
+const MAX_ALT_CHARS = 512;
+const MAX_TAG_CHARS = 2_048;
 
 export const IMAGE_TYPES = ["png", "jpeg", "gif", "webp"] as const;
 
@@ -23,6 +35,9 @@ export const IMAGE_MIME_TYPES = {
   gif: "image/gif",
   webp: "image/webp",
 } as const satisfies Record<ImageFormat, string>;
+
+/** The MIME type of an accepted image, as the tool and storeImages return it. */
+export type ImageMime = (typeof IMAGE_MIME_TYPES)[ImageFormat];
 
 /** The formats a model accepts, as the tool returns them. */
 export const ImageMimeType = Schema.Literals([
@@ -37,6 +52,7 @@ export const PullImageEntry = Schema.Struct({
   index: Schema.Number,
   /** Where it appeared: the description, a comment or review id, or a thread's path:line. */
   where: Schema.String,
+  /** The URL as written, capped for display; the fetch always uses the whole one. */
   url: Schema.String,
   /** The markdown alt text or the HTML img's alt attribute. */
   alt: Schema.optional(Schema.String),
@@ -82,6 +98,8 @@ export type PullImage = {
   placement: ImagePlacement;
   /** Its position among the images of its own body: the rendered body's matching <img src>. */
   ordinal: number;
+  /** How many images its own body shows: a rendered body only matches when it renders as many. */
+  count: number;
 };
 
 /** The media type that makes an endpoint send `body_html`; review comments and reviews differ. */
@@ -91,20 +109,162 @@ export function renderedMediaType(kind: ImagePlacement["kind"]): string {
     : "application/vnd.github.full+json";
 }
 
-const MARKDOWN_IMAGE = /!\[([^\]]*)\]\(\s*<?([^\s<>()]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
-const HTML_IMAGE = /<img\b[^>]*>/gi;
+/**
+ * The ranges of a body GitHub renders as code, where an image is shown as text and never becomes
+ * an <img>: fenced blocks (``` or ~~~) and inline code spans. Sorted and non-overlapping.
+ */
+function codeRanges(body: string): Array<[number, number]> {
+  const fences: Array<[number, number]> = [];
+  let line = 0;
 
-const ATTRIBUTE = (tag: string, name: string) =>
-  new RegExp(String.raw`\b${name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`, "i").exec(tag);
+  while (line < body.length) {
+    const newline = body.indexOf("\n", line);
+    const stop = newline === -1 ? body.length : newline;
+    const open = fenceAt(body, line, stop);
 
-function attribute(tag: string, name: string) {
-  const match = ATTRIBUTE(tag, name);
-  const value = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (!open) {
+      line = stop + 1;
+      continue;
+    }
 
-  return value === undefined ? undefined : decodeEntities(value).trim();
+    // The block runs to a closing fence of the same kind, or to the end of the body.
+    let end = body.length;
+    let at = stop + 1;
+
+    while (at < body.length) {
+      const nextNewline = body.indexOf("\n", at);
+      const nextStop = nextNewline === -1 ? body.length : nextNewline;
+      const close = fenceAt(body, at, nextStop);
+
+      if (close && close.char === open.char && close.length >= open.length) {
+        end = Math.min(nextStop + 1, body.length);
+        break;
+      }
+
+      at = nextStop + 1;
+    }
+
+    fences.push([line, end]);
+    line = end;
+  }
+
+  return merge([...fences, ...inlineSpans(body, merge(fences))]);
 }
 
-/** Prose from a markdown or HTML line: images, tags, links and decoration removed. */
+/** A fence marker at the start of the line at `start`, if that line opens or closes one. */
+function fenceAt(body: string, start: number, stop: number) {
+  let at = start;
+  let indent = 0;
+
+  while (at < stop && body[at] === " " && indent < 4) {
+    at += 1;
+    indent += 1;
+  }
+
+  const char = body[at];
+
+  if (char !== "`" && char !== "~") return undefined;
+
+  let length = 0;
+
+  while (body[at + length] === char) length += 1;
+
+  return length >= 3 ? { char, length } : undefined;
+}
+
+/**
+ * Inline code spans outside fenced blocks: a run of backticks to the next run of the same length,
+ * searched only within one bounded window so a body of loose backticks stays linear.
+ */
+function inlineSpans(body: string, fences: Array<[number, number]>): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  const window = 2_048;
+  let at = 0;
+
+  while (at < body.length) {
+    const tick = body.indexOf("`", at);
+
+    if (tick === -1) break;
+
+    if (covered(fences, tick) || covered(spans, tick)) {
+      at = tick + 1;
+      continue;
+    }
+
+    let run = 0;
+
+    while (body[tick + run] === "`") run += 1;
+
+    let scan = tick + run;
+    let close = -1;
+
+    while (scan < body.length && scan - tick <= window) {
+      const next = body.indexOf("`", scan);
+
+      if (next === -1 || next - tick > window) break;
+
+      if (covered(fences, next)) {
+        scan = next + 1;
+        continue;
+      }
+
+      let length = 0;
+
+      while (body[next + length] === "`") length += 1;
+
+      if (length === run) {
+        close = next + length;
+        break;
+      }
+
+      scan = next + length;
+    }
+
+    if (close === -1) {
+      at = tick + run;
+      continue;
+    }
+
+    spans.push([tick, close]);
+    at = close;
+  }
+
+  return spans;
+}
+
+/** Sort and merge overlapping or touching ranges. */
+function merge(ranges: Array<[number, number]>): Array<[number, number]> {
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+
+  for (const [start, end] of sorted) {
+    const last = merged.at(-1);
+
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+
+  return merged;
+}
+
+/** Whether `at` falls in one of the sorted, merged ranges. */
+function covered(ranges: Array<[number, number]>, at: number): boolean {
+  let low = 0;
+  let high = ranges.length - 1;
+
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const [start, end] = ranges[middle]!;
+
+    if (at < start) high = middle - 1;
+    else if (at >= end) low = middle + 1;
+    else return true;
+  }
+
+  return false;
+}
+
+/** Prose from a bounded slice of markdown or HTML: images, tags, links and decoration removed. */
 function prose(text: string) {
   return text
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
@@ -117,56 +277,173 @@ function prose(text: string) {
 }
 
 const MAX_CAPTION_CHARS = 120;
-const TABLE_RULE = /^[\s|:-]*$/;
+
+/** A line, as much of it as a caption needs: the regexes above never see a whole body. */
+const MAX_CAPTION_LINE_CHARS = 240;
+
+/** How many neighbouring lines a caption may look through before giving up. */
+const MAX_CAPTION_LINES = 4;
 
 function caption(text: string) {
-  const cut = prose(text).replace(/\s+/g, " ").slice(0, MAX_CAPTION_CHARS).trim();
+  const cut = prose(text.slice(0, MAX_CAPTION_LINE_CHARS))
+    .replace(/\s+/g, " ")
+    .slice(0, MAX_CAPTION_CHARS)
+    .trim();
 
   return cut && /[\p{L}\p{N}]/u.test(cut) ? cut : undefined;
 }
 
-/** The line the image is on, else the nearest line with prose above it, else below it. */
+/** `needle` within `limit` characters of `from`: one candidate never scans a whole body. */
+function indexOfWithin(body: string, needle: string, from: number, limit: number) {
+  const found = body.indexOf(needle, from);
+
+  return found !== -1 && found - from <= limit ? found : -1;
+}
+
+/** The start of the line holding `at`, searched at most one caption line back. */
+function lineStart(body: string, at: number) {
+  const floor = Math.max(0, at - MAX_CAPTION_LINE_CHARS);
+  const found = body.lastIndexOf("\n", at - 1);
+
+  return found >= floor ? found + 1 : floor;
+}
+
+/** The line an image is on, else the nearest prose line above it, else below it. */
 function captionAt(body: string, start: number, end: number) {
-  const own = caption(body.slice(start, end));
+  const begin = lineStart(body, start);
+  const newline = indexOfWithin(body, "\n", end, MAX_CAPTION_LINE_CHARS);
+  const lineEnd = newline === -1 ? Math.min(body.length, end + MAX_CAPTION_LINE_CHARS) : newline;
+  const own = caption(body.slice(begin, lineEnd));
 
   if (own) return own;
 
-  const before = body.slice(0, start).split("\n").reverse();
-  const after = body.slice(end).split("\n");
+  let at = begin;
 
-  for (const line of [...before, ...after]) {
-    if (TABLE_RULE.test(line)) continue;
-
-    const found = caption(line);
+  for (let lines = 0; lines < MAX_CAPTION_LINES && at > 0; lines++) {
+    const stop = at - 1;
+    const from = lineStart(body, stop);
+    const found = caption(body.slice(from, stop));
 
     if (found) return found;
+    at = from;
+  }
+
+  at = lineEnd + 1;
+
+  for (let lines = 0; lines < MAX_CAPTION_LINES && at < body.length; lines++) {
+    const stop = indexOfWithin(body, "\n", at, MAX_CAPTION_LINE_CHARS);
+    const end2 = stop === -1 ? Math.min(body.length, at + MAX_CAPTION_LINE_CHARS) : stop;
+    const found = caption(body.slice(at, end2));
+
+    if (found) return found;
+    at = end2 + 1;
   }
 
   return undefined;
 }
 
-/** The markdown and HTML images of one body, in document order. */
+/** A markdown image starting at `at` (`![`), parsed only as far as its own caps allow. */
+function markdownAt(body: string, at: number) {
+  const altEnd = indexOfWithin(body, "]", at + 2, MAX_ALT_CHARS);
+
+  if (altEnd === -1) return undefined;
+
+  if (body[altEnd + 1] !== "(") return undefined;
+
+  const urlEnd = indexOfWithin(body, ")", altEnd + 2, MAX_IMAGE_URL_CHARS);
+
+  if (urlEnd === -1) return undefined;
+
+  // `![alt](<url> "title")`: the URL, without angle brackets or a title.
+  const inner = body.slice(altEnd + 2, urlEnd).trim();
+
+  const url =
+    inner
+      .replace(/^</, "")
+      .replace(/>.*$/, "")
+      .split(/\s+["']/)[0]
+      ?.trim() ?? "";
+
+  if (!url) return undefined;
+
+  return {
+    at,
+    end: urlEnd + 1,
+    url,
+    alt: caption(body.slice(at + 2, altEnd)),
+  };
+}
+
+/** An attribute's value in one HTML tag, parsed linearly within the tag's own bounded text. */
+function attribute(tag: string, name: string) {
+  const lower = tag.toLowerCase();
+
+  for (let at = lower.indexOf(name); at !== -1; at = lower.indexOf(name, at + name.length)) {
+    const before = tag[at - 1];
+
+    if (before !== undefined && !/\s/.test(before)) continue;
+
+    let index = at + name.length;
+
+    while (index < tag.length && /\s/.test(tag[index]!)) index += 1;
+
+    if (tag[index] !== "=") continue;
+    index += 1;
+
+    while (index < tag.length && /\s/.test(tag[index]!)) index += 1;
+    const quote = tag[index];
+
+    if (quote === '"' || quote === "'") {
+      const close = tag.indexOf(quote, index + 1);
+      const value = tag.slice(index + 1, close === -1 ? tag.length : close);
+
+      return decodeEntities(value).trim() || undefined;
+    }
+
+    let stop = index;
+
+    while (stop < tag.length && !/[\s>]/.test(tag[stop]!)) stop += 1;
+
+    return decodeEntities(tag.slice(index, stop)).trim() || undefined;
+  }
+
+  return undefined;
+}
+
+/** An `<img>` tag starting at `at`, parsed only within its own cap. */
+function imgAt(body: string, at: number) {
+  const end = indexOfWithin(body, ">", at, MAX_TAG_CHARS);
+
+  if (end === -1) return undefined;
+  const tag = body.slice(at, end + 1);
+  const url = attribute(tag, "src");
+
+  if (!url) return undefined;
+
+  return { at, end: end + 1, url, alt: attribute(tag, "alt") };
+}
+
+/** The markdown and HTML images of one body, in document order, skipping code. */
 export function extractImages(
   body: string,
 ): Array<{ url: string; alt?: string; caption?: string }> {
+  const code = codeRanges(body);
   const found: Array<{ at: number; end: number; url: string; alt?: string }> = [];
 
-  for (const match of body.matchAll(MARKDOWN_IMAGE)) {
-    const url = match[2]?.trim();
+  for (let at = body.indexOf("!["); at !== -1; at = body.indexOf("![", at + 2)) {
+    if (covered(code, at)) continue;
+    const image = markdownAt(body, at);
 
-    if (!url) continue;
-    const at = match.index ?? 0;
-
-    found.push({ at, end: at + match[0].length, url, alt: caption(match[1] ?? "") });
+    if (image) found.push(image);
   }
 
-  for (const match of body.matchAll(HTML_IMAGE)) {
-    const url = attribute(match[0], "src");
+  for (let at = body.indexOf("<"); at !== -1; at = body.indexOf("<", at + 1)) {
+    if (body.slice(at, at + 4).toLowerCase() !== "<img") continue;
 
-    if (!url) continue;
-    const at = match.index ?? 0;
+    if (covered(code, at)) continue;
+    const image = imgAt(body, at);
 
-    found.push({ at, end: at + match[0].length, url, alt: attribute(match[0], "alt") });
+    if (image) found.push(image);
   }
 
   return found
@@ -192,7 +469,9 @@ export function findImages(sources: readonly ImageSource[]): PullImage[] {
   const images: PullImage[] = [];
 
   for (const source of sources) {
-    extractImages(source.body).forEach((image, ordinal) => {
+    const extracted = extractImages(source.body);
+
+    extracted.forEach((image, ordinal) => {
       if (seen.has(image.url)) return;
 
       seen.add(image.url);
@@ -205,6 +484,7 @@ export function findImages(sources: readonly ImageSource[]): PullImage[] {
         ...(source.trusted !== undefined && { trusted: source.trusted }),
         placement: source.placement,
         ordinal,
+        count: extracted.length,
       });
     });
   }
@@ -216,10 +496,11 @@ export function findImages(sources: readonly ImageSource[]): PullImage[] {
 export function htmlImageSources(html: string): string[] {
   const sources: string[] = [];
 
-  for (const match of html.matchAll(HTML_IMAGE)) {
-    const src = attribute(match[0], "src");
+  for (let at = html.indexOf("<"); at !== -1; at = html.indexOf("<", at + 1)) {
+    if (html.slice(at, at + 4).toLowerCase() !== "<img") continue;
+    const image = imgAt(html, at);
 
-    if (src) sources.push(src);
+    if (image) sources.push(image.url);
   }
 
   return sources;
@@ -235,6 +516,7 @@ export type ImageOrigin =
   /** Not something that may be fetched at all. */
   | { kind: "refused"; reason: string };
 
+/** One path segment with no escapes: a screenshot key is `<uuid>.<ext>`, never a path. */
 const DOLLY_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 
 function parse(raw: string) {
@@ -246,28 +528,31 @@ function parse(raw: string) {
 }
 
 /**
- * Which read an image URL asks for. Dolly's own URLs are matched against the configured public
- * screenshot bucket first, so an expired screenshot is never re-fetched over the network; anything
- * else must be https, and everything except GitHub-hosted URLs goes through the web_fetch checks.
+ * Which read an image URL asks for. Dolly's own URLs are matched literally against the configured
+ * public screenshot bucket, so a dot-segment or an escape cannot walk out of the key space and an
+ * expired screenshot is never re-fetched over the network; anything else must be https, and
+ * everything except GitHub-hosted URLs goes through the web_fetch checks.
  */
 export function imageOrigin(raw: string, screenshotsUrl: string): ImageOrigin {
   const url = parse(raw);
 
   if (!url) return { kind: "refused", reason: "not an absolute URL" };
 
-  const bucket = screenshotsUrl ? parse(screenshotsUrl) : undefined;
+  const base = screenshotsUrl ? screenshotsUrl.replace(/\/+$/, "") : undefined;
 
-  if (bucket && url.origin === bucket.origin) {
-    const prefix = bucket.pathname.replace(/\/+$/, "");
+  if (base && raw.slice(0, base.length + 1).toLowerCase() === `${base}/`.toLowerCase()) {
+    const key = raw.slice(base.length + 1);
 
-    if (url.pathname.startsWith(`${prefix}/`)) {
-      const key = url.pathname.slice(prefix.length + 1);
-
-      return DOLLY_KEY.test(key) && !key.includes("..")
-        ? { kind: "dolly", key }
-        : { kind: "refused", reason: "not a Dolly screenshot key" };
-    }
+    return DOLLY_KEY.test(key) && !key.includes("..")
+      ? { kind: "dolly", key }
+      : { kind: "refused", reason: "not a Dolly screenshot key" };
   }
+
+  // The same bucket reached by normalisation (a dot segment, a different case): never fetch it.
+  const bucket = base ? parse(base) : undefined;
+
+  if (bucket && url.origin === bucket.origin)
+    return { kind: "refused", reason: "not a Dolly screenshot key" };
 
   if (url.protocol !== "https:")
     return { kind: "refused", reason: `not an https URL (${url.protocol})` };
@@ -316,9 +601,6 @@ export const mib = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 export type StoredBytes =
   | { ok: true; mimeType: ImageMime; data: string }
   | { ok: false; reason: string };
-
-/** The MIME type of an accepted image, as the tool and storeImages return it. */
-export type ImageMime = (typeof IMAGE_MIME_TYPES)[ImageFormat];
 
 /**
  * Accept an image only when its Content-Type and its magic bytes agree on a format a model takes,

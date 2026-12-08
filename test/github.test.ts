@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GITHUB_APP_READ_PERMISSIONS } from "../src/github-permissions";
 import { GitHubRequest } from "../src/github-contracts";
 import { GitHub } from "../src/github";
+import { pruneSnapshots } from "../src/github-comments";
 import { storeImages } from "../src/images";
 import * as Effect from "effect/Effect";
 import { headers, signIn } from "./session";
@@ -4088,6 +4089,11 @@ it("skips an image that is too large, not an image, or not a public https URL, s
     "https://images.assets.example.com/redirect.png",
     "https://assets.example.com/good.png",
     "https://public-test.r2.dev/gone.png",
+    "https://public-test.r2.dev/../secret.png",
+    "https://public-test.r2.dev/%2e%2e/secret.png",
+    "https://public-test.r2.dev/sub/dir.png",
+    "https://public-test.r2.dev/abc123.png?x=1",
+    "https://public-test.r2.dev.evil.example/abc123.png",
   ];
 
   const pull = {
@@ -4146,6 +4152,9 @@ it("skips an image that is too large, not an image, or not a public https URL, s
 
     if (url.pathname === "/good.png") return imageResponse(pngBytes, "image/png");
 
+    if (url.hostname === "public-test.r2.dev.evil.example")
+      return new Response("Not Found", { status: 404 });
+
     throw new Error(`Unexpected request ${url.href}`);
   });
 
@@ -4174,6 +4183,13 @@ it("skips an image that is too large, not an image, or not a public https URL, s
       "https://public-test.r2.dev/gone.png",
       "no longer stored (a published screenshot is kept for 30 days)",
     ],
+    // A key is one segment: a dot segment, an escape, a path or a query never walks the bucket.
+    ["https://public-test.r2.dev/../secret.png", "not a Dolly screenshot key"],
+    ["https://public-test.r2.dev/%2e%2e/secret.png", "not a Dolly screenshot key"],
+    ["https://public-test.r2.dev/sub/dir.png", "not a Dolly screenshot key"],
+    ["https://public-test.r2.dev/abc123.png?x=1", "not a Dolly screenshot key"],
+    // A look-alike host is not the bucket: it is fetched like any other public URL.
+    ["https://public-test.r2.dev.evil.example/abc123.png", "HTTP 404"],
   ]);
   expect(images[8]).toMatchObject({
     mime_type: "image/png",
@@ -4284,12 +4300,23 @@ it("returns a pull request's images to a session as image blocks it can see", as
     });
   });
 
+  // A stored secret: a URL that carries one is refused, and never printed either.
+  const secret = "sk-test-secret-0123456789";
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+  });
+
   const number = 70;
 
   const pull = {
     ...pullDetails,
     number,
-    body: "![Before — desktop](https://assets.example.com/shot.png)",
+    body: [
+      `![Leaky](https://assets.example.com/leak.png?key=${secret})`,
+      "",
+      "![Before — desktop](https://assets.example.com/shot.png)",
+    ].join("\n"),
   };
 
   let requests = 0;
@@ -4402,7 +4429,7 @@ it("returns a pull request's images to a session as image blocks it can see", as
               {
                 type: "text",
                 text: expect.stringContaining(
-                  '"where":"description","url":"https://assets.example.com/shot.png","alt":"Before — desktop"',
+                  '"where":"description","url":"https://assets.example.com/leak.png?key=[redacted]","alt":"Leaky","caption":"Leaky","author":"author","trusted":false,"skipped":"Refusing to fetch a URL that contains a stored credential"',
                 ),
               },
               {
@@ -4416,6 +4443,10 @@ it("returns a pull request's images to a session as image blocks it can see", as
       }),
     );
 
+    // The picture itself follows the text block, and the secret is nowhere in the transcript.
+    expect(transcript).toContain("https://assets.example.com/shot.png");
+    expect(transcript).not.toContain(secret);
+
     // The stored copy is the picture, in the private bucket, never base64 in the transcript.
     const reference = /r2:\/\/screenshots\/png\/[a-f0-9]{64}/.exec(transcript)?.[0];
 
@@ -4426,4 +4457,326 @@ it("returns a pull request's images to a session as image blocks it can see", as
   } finally {
     await post(`/api/sessions/${created.id}/abort`, {});
   }
+});
+
+it("finds a pull request's images in linear time on a hostile body", async () => {
+  await connect();
+
+  const number = 63;
+  // Unterminated markdown images and img tags: input a backtracking regex takes seconds over,
+  // and every read_pull_request and conversation read used to run it.
+
+  const pull = {
+    ...pullDetails,
+    number,
+    body: `${"![".repeat(32_768)}\n${'<img src="'.repeat(6_000)}`,
+  };
+
+  mockFetch(async (url) => {
+    const { pathname } = new URL(String(url));
+
+    if (pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (pathname === `/repos/${repository}/pulls/${number}`) return Response.json(pull);
+
+    throw new Error(`Unexpected request ${url}`);
+  });
+
+  const started = performance.now();
+  const reply = await (await execute({ action: "read_pull_request", repository, number })).json();
+  const elapsed = performance.now() - started;
+
+  // No image survives the caps, and the read finishes in milliseconds rather than seconds
+  // (the regexes this replaced took 2.4 s on the same body, measured on the commit before).
+  expect(reply).toMatchObject({ ok: true, result: { data: { images: 0 } } });
+  expect(elapsed).toBeLessThan(1_000);
+});
+
+it("skips images inside code and uses GitHub's rendered URL only when it renders the same count", async () => {
+  await connect();
+
+  const number = 64;
+
+  const description = [
+    "```md",
+    "![in a fence](https://public-test.r2.dev/fenced.png)",
+    "```",
+    "",
+    "Use `![in a span](https://public-test.r2.dev/span.png)` to embed one.",
+    "",
+    "![real](https://public-test.r2.dev/real.png)",
+    "",
+    '<img src="https://github.com/user-attachments/assets/attached-c" alt="attachment">',
+  ].join("\n");
+
+  const pull = { ...pullDetails, number, body: description };
+
+  await env.PR_SCREENSHOTS.put("real.png", pngBytes, {
+    httpMetadata: { contentType: "image/png" },
+  });
+
+  const requested: string[] = [];
+  mockFetch(async (url, init) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init?.headers);
+    requested.push(target.href);
+
+    if (target.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (target.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (target.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (target.pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (target.pathname === `/repos/${repository}/pulls/${number}`)
+      return headers.get("accept") === "application/vnd.github.full+json"
+        ? Response.json({
+            // As if GitHub rendered the code images too: four <img> for the two it may serve.
+            body_html:
+              '<p><img src="https://private-user-images.githubusercontent.com/3/fenced.png?jwt=a"></p>' +
+              '<p><img src="https://private-user-images.githubusercontent.com/3/span.png?jwt=b"></p>' +
+              '<p><img src="https://private-user-images.githubusercontent.com/3/real.png?jwt=c"></p>' +
+              '<p><img src="https://private-user-images.githubusercontent.com/3/attached-c?jwt=d"></p>',
+          })
+        : Response.json(pull);
+
+    if (
+      target.pathname === `/repos/${repository}/issues/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (target.pathname === "/graphql") return Response.json({ data: null });
+
+    if (target.hostname === "github.com") return new Response("Not Found", { status: 404 });
+
+    throw new Error(`Unexpected request ${target.href}`);
+  });
+
+  const [page] = await readImages(number);
+
+  // The fenced image and the one in a code span are text GitHub never renders as a picture.
+  expect(page.total).toBe(2);
+  expect(page.images.map((image) => image.url)).toEqual([
+    "https://public-test.r2.dev/real.png",
+    "https://github.com/user-attachments/assets/attached-c",
+  ]);
+  expect(page.images[0]).toMatchObject({ mime_type: "image/png" });
+  // Rendered count (4) is not the body's (2), so the URL as written is used, and it 404s.
+  expect(page.images[1].skipped).toBe("HTTP 404");
+  expect(requested.some((url) => url.includes("jwt="))).toBe(false);
+});
+
+it("skips an image that streams past the image cap without a content-length", async () => {
+  await connect();
+
+  const number = 65;
+
+  const pull = {
+    ...pullDetails,
+    number,
+    body: "![stream](https://assets.example.com/stream.png)",
+  };
+
+  mockFetch(async (url) => {
+    const target = new URL(String(url));
+
+    if (target.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (target.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (target.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (target.pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (target.pathname === `/repos/${repository}/pulls/${number}`) return Response.json(pull);
+
+    if (
+      target.pathname === `/repos/${repository}/issues/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (target.pathname === "/graphql") return Response.json({ data: null });
+
+    if (target.pathname === "/stream.png") {
+      // A chunked body with no Content-Length: only the streaming cap can stop it.
+      const chunk = new Uint8Array(64 * 1024);
+      const total = 5 * 1024 * 1024 + 512 * 1024;
+
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            for (let sent = 0; sent < total; sent += chunk.byteLength) controller.enqueue(chunk);
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "image/png" } },
+      );
+    }
+
+    throw new Error(`Unexpected request ${target.href}`);
+  });
+
+  const [page] = await readImages(number);
+
+  expect(page.images[0].skipped).toBe("too large (over 5.0 MiB)");
+  expect(page.images[0]).not.toHaveProperty("image");
+});
+
+it("reads one rendered body for several images in the same comment", async () => {
+  await connect();
+
+  const number = 66;
+  const pull = { ...pullDetails, number, body: "No pictures here." };
+  let rendered = 0;
+
+  mockFetch(async (url, init) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init?.headers);
+
+    if (target.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (target.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (target.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (target.pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (target.pathname === `/repos/${repository}/pulls/${number}`) return Response.json(pull);
+
+    if (target.pathname === `/repos/${repository}/issues/comments/502`) {
+      rendered += 1;
+      expect(headers.get("accept")).toBe("application/vnd.github.full+json");
+
+      return Response.json({
+        body_html:
+          '<p><img src="https://private-user-images.githubusercontent.com/4/one.png?jwt=1"></p>' +
+          '<p><img src="https://private-user-images.githubusercontent.com/4/two.png?jwt=2"></p>',
+      });
+    }
+
+    if (target.pathname === `/repos/${repository}/issues/${number}/comments`)
+      return Response.json([
+        {
+          id: 502,
+          user: { login: "dolly-test[bot]" },
+          body: [
+            "![one](https://user-images.githubusercontent.com/4/one.png)",
+            "![two](https://user-images.githubusercontent.com/4/two.png)",
+          ].join("\n"),
+          html_url: "u502",
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ]);
+
+    if (
+      target.pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (target.pathname === "/graphql") return Response.json({ data: null });
+
+    if (target.hostname === "private-user-images.githubusercontent.com")
+      return imageResponse(pngBytes, "image/png");
+
+    throw new Error(`Unexpected request ${target.href}`);
+  });
+
+  const [page] = await readImages(number);
+
+  expect(page.total).toBe(2);
+  expect(page.images.every((image) => image.image)).toBe(true);
+  expect(rendered).toBe(1);
+});
+
+it("drops expired conversation reads and keeps the cache bounded", () => {
+  const now = 1_000;
+
+  const snapshots = new Map<string, { expires: number; name: string }>([
+    ["gone", { expires: now - 1, name: "gone" }],
+    ["old", { expires: now + 1_000, name: "old" }],
+    ["middle", { expires: now + 2_000, name: "middle" }],
+    ["new", { expires: now + 3_000, name: "new" }],
+  ]);
+
+  pruneSnapshots(snapshots, now, 2);
+
+  // The expired read went first, then the oldest of the rest.
+  expect([...snapshots.values()].map((snapshot) => snapshot.name)).toEqual(["middle", "new"]);
+});
+
+it("shows a capped URL in the text block and fetches the whole one", async () => {
+  await connect();
+
+  const number = 67;
+  const long = `https://assets.example.com/${"a".repeat(600)}.png`;
+  const pull = { ...pullDetails, number, body: `![long](${long})` };
+  const requested: string[] = [];
+
+  mockFetch(async (url) => {
+    const target = new URL(String(url));
+    requested.push(target.href);
+
+    if (target.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (target.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (target.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (target.pathname === `/repos/${repository}`) return Response.json({ private: false });
+
+    if (target.pathname === `/repos/${repository}/pulls/${number}`) return Response.json(pull);
+
+    if (
+      target.pathname === `/repos/${repository}/issues/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/comments` ||
+      target.pathname === `/repos/${repository}/pulls/${number}/reviews`
+    )
+      return Response.json([]);
+
+    if (target.pathname === "/graphql") return Response.json({ data: null });
+
+    if (target.hostname === "assets.example.com") return imageResponse(pngBytes, "image/png");
+
+    throw new Error(`Unexpected request ${target.href}`);
+  });
+
+  const [page] = await readImages(number);
+
+  // The text block stays readable; the fetch still used the whole URL, which is what came back.
+  expect(page.images[0].url).toBe(`${long.slice(0, 512)}…`);
+  expect(page.images[0].url).toHaveLength(513);
+  expect(page.images[0].image).toMatch(/^r2:\/\/screenshots\/png\//);
+  expect(requested).toContain(long);
 });

@@ -1214,8 +1214,16 @@ export class Agent extends DurableObject<Env> {
                     ? api.models.getModel(agent.model.provider, agent.model.modelId)
                     : undefined;
 
+                  // A URL in an untrusted body must not be able to carry a stored secret out, as
+                  // web_fetch refuses it (web-fetch.ts); only an image read needs them.
+                  const secrets =
+                    parsed.operation.action === "list_pull_request_images"
+                      ? await Effect.runPromise(this.credentials.secrets)
+                      : [];
+
                   return this.githubForSession(api.conversationId, parsed, {
                     canViewImages: model?.input.includes("image") === true,
+                    secrets,
                   });
                 },
                 catch: toolError,
@@ -3156,7 +3164,12 @@ export class Agent extends DurableObject<Env> {
   }
   githubExecute(
     input: typeof GitHubRequest.Type,
-    options: { ownThreadsOnly?: boolean; head?: string; canViewImages?: boolean } = {},
+    options: {
+      ownThreadsOnly?: boolean;
+      head?: string;
+      canViewImages?: boolean;
+      secrets?: readonly string[];
+    } = {},
   ): Promise<typeof GitHubReply.Type> {
     return Effect.runPromise(
       Schema.decodeUnknownEffect(GitHubRequest)(input).pipe(
@@ -3234,7 +3247,7 @@ export class Agent extends DurableObject<Env> {
   private async githubForSession(
     id: ConversationId,
     input: typeof GitHubRequest.Type,
-    options: { canViewImages?: boolean } = {},
+    options: { canViewImages?: boolean; secrets?: readonly string[] } = {},
   ) {
     const workspace = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
 

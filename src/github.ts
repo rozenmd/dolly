@@ -44,6 +44,7 @@ import {
   imageOrigin,
   mib,
   renderedMediaType,
+  type ImageOrigin,
   type ImagePlacement,
   type ImageSource,
   type PullImage,
@@ -52,7 +53,10 @@ import {
 import { WebFetchError, fetchChecked, readCapped } from "./web-fetch";
 import {
   COMMENTS_SNAPSHOT_MS,
+  MAX_COMMENT_SNAPSHOTS,
+  MAX_LAST_COMMENTS,
   commentPages,
+  pruneSnapshots,
   type CommentItem,
   type Json,
   type Post,
@@ -721,7 +725,13 @@ type ThreadState = { resolved: boolean; outdated: boolean };
  * How one call runs: an automatic review's own threads, the head it reviewed, and whether the
  * session's model can look at images (a text-only model gets a list instead of pictures).
  */
-type ExecuteOptions = { ownThreadsOnly?: boolean; head?: string; canViewImages?: boolean };
+type ExecuteOptions = {
+  ownThreadsOnly?: boolean;
+  head?: string;
+  canViewImages?: boolean;
+  /** The owner's stored secrets, which an image URL may never contain (as web_fetch refuses). */
+  secrets?: readonly string[];
+};
 
 /** One read of a pull request's conversation, held for its cursor's later pages. */
 type CommentSnapshot = {
@@ -1132,6 +1142,22 @@ export function ingressHook(url: string) {
   return Schema.decodeUnknownOption(WebhookUrl)(`${base}/hooks/github`);
 }
 
+/** How much of an image URL the text block shows: a signed link can be far longer than a line. */
+const MAX_SHOWN_URL_CHARS = 512;
+
+/**
+ * The URL as displayed: the fetch always uses the whole one, but a URL that carries one of the
+ * owner's stored secrets (which is refused, never fetched) must not print it either.
+ */
+function shownImageUrl(url: string, secrets: readonly string[]) {
+  const safe = secrets.reduce(
+    (text, secret) => (secret.length >= 8 ? text.split(secret).join("[redacted]") : text),
+    url,
+  );
+
+  return safe.length > MAX_SHOWN_URL_CHARS ? `${safe.slice(0, MAX_SHOWN_URL_CHARS)}…` : safe;
+}
+
 function makeGitHub(
   storage: DurableObjectStorage,
   images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
@@ -1150,6 +1176,22 @@ function makeGitHub(
    * the bodies a comments read already fetched instead of reading them again.
    */
   const lastComments = new Map<string, CommentSnapshot>();
+
+  /**
+   * Drop expired conversation reads and keep both caches bounded: they live in this Durable Object
+   * for the session's life, so a cache that only ever grew would never shrink.
+   */
+  const sweepComments = (now: number) => {
+    pruneSnapshots(commentSnapshots, now, MAX_COMMENT_SNAPSHOTS);
+    pruneSnapshots(lastComments, now, MAX_LAST_COMMENTS);
+  };
+
+  /** Remember this pull request's conversation, newest last, within the cache's limit. */
+  const keepComment = (key: string, snapshot: CommentSnapshot) => {
+    lastComments.delete(key);
+    lastComments.set(key, snapshot);
+    pruneSnapshots(lastComments, Date.now(), MAX_LAST_COMMENTS);
+  };
 
   // Stored policy is authoritative: absence or an empty list denies every owner.
   const accounts = Effect.gen(function* () {
@@ -2385,13 +2427,19 @@ function makeGitHub(
 
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
 
-  /** One image over the network: no credential, every redirect hop checked (web-fetch.ts). */
-  const download = (url: string) =>
+  /**
+   * One image over the network: https only, no credential, every redirect hop checked, and the
+   * owner's stored secrets refused in a URL exactly as web_fetch refuses them (web-fetch.ts).
+   */
+  const download = (url: string, secrets: readonly string[]) =>
     Effect.promise(async (): Promise<ReturnType<typeof acceptImage>> => {
       try {
+        if (!url.toLowerCase().startsWith("https://"))
+          return { ok: false, reason: `not an https URL (${url.split(":")[0]}:)` };
+
         const { response } = await fetchChecked(
           url,
-          [],
+          secrets,
           "image/png,image/jpeg,image/gif,image/webp,image/*;q=0.8",
         );
 
@@ -2460,23 +2508,25 @@ function makeGitHub(
    * page uses. Any other URL is fetched as written, through the web_fetch safety path.
    */
   const hostedImage = (
-    repository: string,
-    number: number,
     image: PullImage,
     kind: "github" | "web",
+    rendered: readonly string[] | undefined,
+    secrets: readonly string[],
   ) =>
     Effect.gen(function* () {
-      const rendered =
-        kind === "github" ? yield* renderedImages(repository, number, image.placement) : [];
+      // The rendered body only lines up when it renders as many images as the body shows: code
+      // spans and anything else GitHub leaves out would otherwise swap in the wrong picture.
+      const renderedUrl =
+        kind === "github" && rendered?.length === image.count ? rendered[image.ordinal] : undefined;
 
-      const candidates = [...new Set([rendered[image.ordinal], image.url])].filter(
+      const candidates = [...new Set([renderedUrl, image.url])].filter(
         (url): url is string => url !== undefined,
       );
 
       let reason = "could not be fetched";
 
       for (const url of candidates) {
-        const read = yield* download(url);
+        const read = yield* download(url, secrets);
 
         if (read.ok) return read;
         reason = read.reason;
@@ -2487,9 +2537,10 @@ function makeGitHub(
 
   /** One entry of a list_pull_request_images page: the stored image, or why it is not attached. */
   const pullImage = (
-    repository: string,
-    number: number,
     image: PullImage,
+    origin: ImageOrigin,
+    rendered: readonly string[] | undefined,
+    secrets: readonly string[],
     index: number,
     canViewImages: boolean,
   ) =>
@@ -2497,7 +2548,7 @@ function makeGitHub(
       const entry: PullImageEntry = {
         index,
         where: image.where,
-        url: image.url,
+        url: shownImageUrl(image.url, secrets),
         ...(image.alt && { alt: image.alt }),
         ...(image.caption && { caption: image.caption }),
         author: image.author,
@@ -2507,14 +2558,12 @@ function makeGitHub(
       // The model's own limit first: a text-only model gets the list, and nothing is fetched.
       if (!canViewImages) return entry;
 
-      const origin = imageOrigin(image.url, images.PR_SCREENSHOTS_URL);
-
       if (origin.kind === "refused") return { ...entry, skipped: origin.reason };
 
       const read =
         origin.kind === "dolly"
           ? yield* dollyImage(origin.key)
-          : yield* hostedImage(repository, number, image, origin.kind);
+          : yield* hostedImage(image, origin.kind, rendered, secrets);
 
       if (!read.ok) return { ...entry, skipped: read.reason };
 
@@ -2879,10 +2928,7 @@ function makeGitHub(
     }
 
     if (op.action === "list_pull_request_comments") {
-      const now = Date.now();
-
-      for (const [key, snapshot] of commentSnapshots)
-        if (snapshot.expires <= now) commentSnapshots.delete(key);
+      sweepComments(Date.now());
 
       const page = op.page ?? 1;
       const held = op.cursor ? commentSnapshots.get(op.cursor) : undefined;
@@ -2905,7 +2951,7 @@ function makeGitHub(
       const snapshot = held ?? (yield* readComments(op.repository, op.number, op.filter ?? "all"));
 
       commentSnapshots.set(cursor, snapshot);
-      lastComments.set(`${op.repository.toLowerCase()}#${op.number}`, snapshot);
+      keepComment(`${op.repository.toLowerCase()}#${op.number}`, snapshot);
 
       return {
         ok: true,
@@ -2927,14 +2973,14 @@ function makeGitHub(
 
     if (op.action === "list_pull_request_images") {
       const page = op.page ?? 1;
-      const now = Date.now();
+      sweepComments(Date.now());
+
       const key = `${op.repository.toLowerCase()}#${op.number}`;
       const held = lastComments.get(key);
 
-      const conversation =
-        held && held.expires > now ? held : yield* readComments(op.repository, op.number, "all");
+      const conversation = held ?? (yield* readComments(op.repository, op.number, "all"));
 
-      lastComments.set(key, conversation);
+      keepComment(key, conversation);
 
       const pull = yield* readObject(
         op.repository,
@@ -2945,7 +2991,7 @@ function makeGitHub(
       // comments, reviews, then each thread. One URL counts once wherever it was quoted.
       const { trusted } = yield* trustOf();
 
-      const images = findImages([
+      const found = findImages([
         {
           where: "description",
           placement: { kind: "description" },
@@ -2958,11 +3004,42 @@ function makeGitHub(
 
       const start = (page - 1) * MAX_PULL_IMAGES;
       const canViewImages = options.canViewImages !== false;
+      const secrets = options.secrets ?? [];
+      const chosen = found.slice(start, start + MAX_PULL_IMAGES);
+      const origins = chosen.map((image) => imageOrigin(image.url, images.PR_SCREENSHOTS_URL));
+
+      // One rendered read per body, however many of its images are on this page: a comment with
+      // four GitHub-hosted pictures costs one request, not four.
+      const placements = new Map<string, ImagePlacement>();
+
+      if (canViewImages)
+        chosen.forEach((image, offset) => {
+          if (origins[offset]?.kind === "github")
+            placements.set(JSON.stringify(image.placement), image.placement);
+        });
+
+      const rendered = new Map(
+        yield* Effect.forEach(
+          [...placements],
+          ([id, placement]) =>
+            renderedImages(op.repository, op.number, placement).pipe(
+              Effect.map((urls) => [id, urls] as const),
+            ),
+          { concurrency: 2 },
+        ),
+      );
 
       const entries = yield* Effect.forEach(
-        images.slice(start, start + MAX_PULL_IMAGES),
+        chosen,
         (image, offset) =>
-          pullImage(op.repository, op.number, image, start + offset + 1, canViewImages),
+          pullImage(
+            image,
+            origins[offset]!,
+            rendered.get(JSON.stringify(image.placement)),
+            secrets,
+            start + offset + 1,
+            canViewImages,
+          ),
         { concurrency: 2 },
       );
 
@@ -2987,8 +3064,8 @@ function makeGitHub(
             number: op.number,
             page,
             page_size: MAX_PULL_IMAGES,
-            total: images.length,
-            next_page: start + MAX_PULL_IMAGES < images.length ? page + 1 : null,
+            total: found.length,
+            next_page: start + MAX_PULL_IMAGES < found.length ? page + 1 : null,
             note,
             images: entries,
           },
