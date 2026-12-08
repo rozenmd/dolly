@@ -170,8 +170,9 @@ export function pruneSlackChief(state: SlackChiefState, now: number) {
 
 /**
  * Whether the work a Slack message routed is still to come: the turn answering it recorded a live
- * origin link naming it, and the report that starts answers the thread (agent.ts). A turn cut
- * short before it answered has routed nothing, so no report will ever post there.
+ * origin link naming it, and the report that starts answers the thread (agent.ts). A turn that
+ * ended with nothing to post and recorded no link has no report coming, so nothing will ever post
+ * there. The link names the newest message a turn answered, so callers ask by thread.
  */
 export function slackMessageRouted(
   state: SlackChiefState | undefined,

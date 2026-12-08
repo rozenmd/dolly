@@ -369,7 +369,7 @@ async function carry(channel: string, threadTs: string, ts = threadTs) {
 }
 
 it("never posts a web-chat answer to a carried thread", async () => {
-  const { replies, chief, chiefBodies, posted } = fake();
+  const { replies, chief, posted } = fake();
 
   await dm("1600.1", "hello");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
@@ -378,11 +378,9 @@ it("never posts a web-chat answer to a carried thread", async () => {
   // answers a message in it, not to whatever run happens next.
   await carry("C0OLD", "1.1");
 
-  const requests = chiefBodies.length;
   chief.push(text("A private answer"));
   await webPrompt("a private question");
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("A private answer");
 
   // A web turn answers no Slack message, so nothing goes to the thread and the carry stays owed.
   expect(posted.some((call) => call.body.channel === "C0OLD")).toBe(false);
@@ -395,22 +393,20 @@ it("never posts a web-chat answer to a carried thread", async () => {
 }, 30_000);
 
 it("never posts a scheduled check-back's answer to a carried thread", async () => {
-  const { replies, chief, chiefBodies, posted } = fake();
+  const { replies, chief, posted } = fake();
 
   chief.push(tool("schedule_prompt", { in_minutes: 5, prompt: "Check the deploy" }));
   chief.push(text("I'll check in five minutes."), text("The deploy finished."));
 
   await mention("1700.1", "check the deploy in 5 minutes");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
-  const requests = chiefBodies.length;
 
   // Seeded after the Slack turn, so only the check-back's run can post to it.
   await carry("C0OLD", "1.1");
 
   await abortAllDurableObjects();
   await advance(6 * 60_000);
-  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBeGreaterThan(requests);
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await chiefAnswered("The deploy finished.");
 
   expect(posted.some((call) => call.body.channel === "C0OLD")).toBe(false);
   expect(replies()).toHaveLength(1);
@@ -573,4 +569,84 @@ it("carries the thread when the cut-short turn routed work, and the report answe
       { timeout: 5_000 },
     )
     .toEqual(["1900.1", "1900.2"]);
+}, 60_000);
+
+it("carries a thread one silent run answered two of its messages, since it routed work", async () => {
+  const { replies, chief, worker, chiefBodies, posted } = fake();
+  const hold = gate();
+  const cut = gate();
+  const report = gate();
+
+  // A web prompt starts a run, held while two messages in one thread arrive: the next run answers
+  // both of them, and the routing it does is recorded against the newest of them only.
+  chief.push(async () => {
+    await hold.opened;
+
+    return claude({ tool: "dolly", input: { action: "usage" } });
+  });
+  // That run hands work on, then another input steers it short before it answers.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push(async () => {
+    await cut.opened;
+
+    return claude({ tool: "dolly", input: { action: "usage" } });
+  });
+  // The steer's own run answers in the web app, then the worker's report starts the last one.
+  chief.push(text("A private answer"));
+  chief.push(text("The worker found the cause."));
+
+  let parent = "";
+
+  worker.push(async () => {
+    await report.opened;
+
+    return claude({
+      tool: "send_to_session",
+      input: { id: parent, message: "Cause: a race in setup." },
+    });
+  });
+  worker.push(text("Reported."));
+
+  // Listing sessions creates the chief, as the web app does on first use.
+  expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBeLessThan(300);
+
+  await webPrompt("start");
+  await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(1);
+  await dm("1950.1", "first question");
+  await dm("1950.2", "second question", { thread_ts: "1950.1" });
+  parent = String((await chiefRecord())?.session);
+  hold.open();
+
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBe(3);
+  await webPrompt("a private steer");
+  cut.open();
+
+  // Both messages of the thread are carried to the report the turn routed: neither gets the line
+  // saying no answer is coming, and both keep their :eyes:.
+  await expect
+    .poll(async () => (await chiefThreads())?.carried["D0DM:1950.1"]?.messages, {
+      timeout: 15_000,
+    })
+    .toEqual(["1950.1", "1950.2"]);
+  expect(replies()).toHaveLength(0);
+
+  // The report is the thread's one answer, and takes both :eyes: off with it.
+  report.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1950.1",
+    text: "The worker found the cause.",
+  });
+  await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove")
+          .map((call) => call.body.timestamp)
+          .sort(),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1950.1", "1950.2"]);
 }, 60_000);

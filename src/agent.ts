@@ -3920,13 +3920,14 @@ export class Agent extends DurableObject<Env> {
         now - thread.at >= SLACK_THREAD_QUIET_MS,
     );
 
-    // Whether work this message routed is still to come, so a run that ends without text leaves
-    // the thread carried instead of answering it with Dolly's own line. Read before the links the
-    // run used are deleted below.
+    // Whether work this thread's messages routed is still to come, so a run that ends without
+    // text leaves the thread carried instead of answering it with Dolly's own line. It is asked by
+    // thread, not by message: a turn's routing is recorded against the newest message it answered
+    // (slackOriginOf), and a run can answer several queued messages of one thread.
     const routed = new Set(
       messages
         .filter((message) => slackMessageRouted(state, message, now))
-        .map((message) => slackThreadKey(message.channel, message.ts)),
+        .map((message) => slackThreadKey(message.channel, message.threadTs)),
     );
 
     // Used before the relay runs, so nothing the next run answers can reuse them.
@@ -3938,7 +3939,7 @@ export class Agent extends DurableObject<Env> {
           threads,
           direct: messages.map((message) => ({
             ...message,
-            routed: routed.has(slackThreadKey(message.channel, message.ts)),
+            routed: routed.has(slackThreadKey(message.channel, message.threadTs)),
           })),
         })
       : undefined;

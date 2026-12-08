@@ -286,8 +286,9 @@ export function slackDelivery(host: Omit<SlackHost, "enabled" | "reply">) {
             yield* attempt("slack.claim", () =>
               runtime.commit(async (tx) => {
                 // Nothing to say, as when a steer cut the run short before the model said
-                // anything: the chief's run-end relay carries the thread, and its :eyes:, to the
-                // next answer (slackRelay).
+                // anything or the model's answer had no text: the chief's run-end relay answers
+                // for the message instead (slackRelay), carrying the thread to the work it routed
+                // or posting Dolly's own line, so this task posts nothing and leaves the :eyes:.
                 if (!text.trim())
                   return {
                     status: "terminal",
@@ -383,6 +384,16 @@ export type SlackChiefReplyInput = SlackThread & {
   messages: string[];
 };
 
+/** The input a reply task stored before it had a `source`: the run's answer, and its messages. */
+export type LegacySlackChiefReplyInput = SlackThread & { answer: EntryId; messages?: string[] };
+
+/** The input a relay task stored before it said which of a run's messages routed work. */
+export type LegacySlackChiefRelayInput = {
+  answer: EntryId;
+  threads: SlackThread[];
+  direct: (SlackThread & { ts: string })[];
+};
+
 /**
  * Posts the one later answer a Slack message is owed: the chief's reply to the report of work it
  * routed from that message, or the line saying it did not get to an answer. It is only ever given
@@ -406,8 +417,29 @@ export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "work
     null
   >({
     name: "app.slack-chief-reply",
-    version: 1,
+    version: 2,
     initial: () => ({ phase: "start" }),
+    /**
+     * Version 1 stored the answer entry as `answer`, with `messages` optional. A task live across
+     * that change is migrated to `source`, so it posts the answer it was created for; the phases
+     * and their checkpoints are unchanged.
+     */
+    migrate: (input, checkpoint) => {
+      // SAFETY: only a task stored at version 1 is migrated, and that version stored this input.
+      const old = input as LegacySlackChiefReplyInput;
+
+      return {
+        input: {
+          channel: old.channel,
+          threadTs: old.threadTs,
+          source: { answer: old.answer },
+          messages: old.messages ?? [],
+        },
+        // SAFETY: a version 1 checkpoint already has one of this version's phase shapes; the
+        // reply checkpoint keeps the fields it had.
+        checkpoint: checkpoint as ReplyCheckpoint | { phase: "start" } | { phase: "unmark" },
+      };
+    },
     phases: {
       start: (task, runtime, context) =>
         Effect.runPromise(
@@ -504,7 +536,7 @@ export type SlackRelayInput = {
   threads: SlackThread[];
   /**
    * The run's own Slack messages, which their delivery tasks answer when there is text. `routed`
-   * says the turn handed work on from the message, so its report is the thread's answer.
+   * says the turn handed work on for that thread, so its first report is the thread's answer.
    */
   direct: (SlackThread & { ts: string; routed: boolean })[];
 };
@@ -527,8 +559,26 @@ export type SlackRelayInput = {
 export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
   return defineTask<SlackRelayInput, { phase: "relay" }, null>({
     name: "app.slack-chief-relay",
-    version: 1,
+    version: 2,
     initial: () => ({ phase: "relay" }),
+    /**
+     * Version 1 did not say whether the turn routed work from a message, and every message a run
+     * ended without text on was carried. A task live across that change keeps that behaviour.
+     */
+    migrate: (input, checkpoint) => {
+      // SAFETY: only a task stored at version 1 is migrated, and that version stored this input.
+      const old = input as LegacySlackChiefRelayInput;
+
+      return {
+        input: {
+          answer: old.answer,
+          threads: old.threads,
+          direct: old.direct.map((thread) => ({ ...thread, routed: true })),
+        },
+        // SAFETY: version 1 had this single phase, with this checkpoint shape.
+        checkpoint: checkpoint as { phase: "relay" },
+      };
+    },
     phases: {
       relay: (task, runtime, context) =>
         runtime.commit(async (tx) => {
@@ -564,8 +614,8 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
             for (const thread of direct) {
               const key = slackThreadKey(thread.channel, thread.threadTs);
 
-              // Work this message routed answers the thread: that report is still coming, so the
-              // thread is carried to it rather than answered by a line that would be wrong.
+              // Work this thread's messages routed answers it: that report is still coming, so
+              // the thread is carried to it rather than answered by a line that would be wrong.
               if (thread.routed) {
                 const carried = state.carried[key];
 

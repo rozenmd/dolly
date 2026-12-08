@@ -10,6 +10,7 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AUTOMATION_TOOL_TURN_REFUSAL } from "../src/automation-tool";
@@ -24,7 +25,7 @@ import {
   type SlackSenderCheck,
 } from "../src/slack-chief";
 import { markdownToSlack, splitSlackMessage } from "../src/slack-events";
-import { SlackThreads } from "../src/slack-inbox";
+import { slackChiefReply, slackRelay, SlackThreads } from "../src/slack-inbox";
 import { SlackIngress } from "../src/slack-ingress";
 import { Live, Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
@@ -397,6 +398,51 @@ it("decides who may drive the chief from Slack under either rule", () => {
       workspace,
     );
   }
+});
+
+it("migrates a Slack reply or relay task stored before its input changed", () => {
+  // Reservation calls these for a task created by an older version, so a deploy never resumes one
+  // into phases that expect fields its input does not have.
+  const replies = slackChiefReply({
+    post: () => Effect.void,
+    working: () => Effect.void,
+    enabled: () => Effect.succeed(true),
+  });
+
+  const relays = slackRelay(replies);
+
+  // Version 1 of the reply task carried the answer entry itself, and `messages` was optional.
+  expect(
+    replies.definition.migrate?.(
+      { channel: "D0DM", threadTs: "1.1", answer: "7", messages: ["1.1"] },
+      { phase: "start" },
+      1,
+    ),
+  ).toEqual({
+    input: { channel: "D0DM", threadTs: "1.1", source: { answer: "7" }, messages: ["1.1"] },
+    checkpoint: { phase: "start" },
+  });
+
+  // Version 1 of the relay task did not say whether the turn routed work: every message a run
+  // ended without text on was carried, which is what `routed: true` keeps doing.
+  expect(
+    relays.definition.migrate?.(
+      {
+        answer: "7",
+        threads: [{ channel: "C0CHAN", threadTs: "2.2" }],
+        direct: [{ channel: "D0DM", threadTs: "1.1", ts: "1.1" }],
+      },
+      { phase: "relay" },
+      1,
+    ),
+  ).toEqual({
+    input: {
+      answer: "7",
+      threads: [{ channel: "C0CHAN", threadTs: "2.2" }],
+      direct: [{ channel: "D0DM", threadTs: "1.1", ts: "1.1", routed: true }],
+    },
+    checkpoint: { phase: "relay" },
+  });
 });
 
 it("formats tables and nested lists for Slack and splits long replies at safe boundaries", () => {
