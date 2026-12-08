@@ -1145,9 +1145,18 @@ it("shares the parent's checkout by default and isolates it on request", async (
     .toContain("You have a read-only checkout of octocat/project at main");
 
   // Workers that can open pull requests own them through CI and review; the others aren't told.
-  const ownership = "If you open a pull request, you own it until it is ready to merge.";
+  const ownership = "If you open a pull request, you own it until it is ready to merge";
   expect(await briefing(shared.id)).toContain(ownership);
   expect(await briefing(isolated.id)).toContain(ownership);
+  // It opens as a draft, is marked ready only when it qualifies, and back to a draft when it isn't.
+  const draft = await briefing(isolated.id);
+  expect(draft).toContain("opens as a draft");
+  expect(draft).toContain("not ready for a person to review or merge");
+  expect(draft).toContain("github mark_pull_request_ready only when its checks have passed");
+  expect(draft).toContain("no review thread is unresolved");
+  expect(draft).toContain("convert_pull_request_to_draft when it stops being ready");
+  // And it reports "ready" only once it has marked it ready.
+  expect(draft).toContain("only when it is ready as above and marked ready");
   expect(await briefing(isolated.id)).toContain(
     "github list_pull_request_comments with filter unresolved",
   );

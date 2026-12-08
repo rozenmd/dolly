@@ -1,3 +1,5 @@
+import type { PullReadiness } from "./attention";
+
 /** Lines a review comment may target in one file's unified diff patch, per side. */
 export function commentableLines(patch: string) {
   const left = new Set<number>();
@@ -110,6 +112,102 @@ export function stampAutomaticReview(body: string, limit: number) {
   const stamp = `\n\n${AUTOMATIC_REVIEW_MARKER}`;
 
   return `${body.slice(0, Math.max(0, limit - stamp.length))}${stamp}`;
+}
+
+/**
+ * What the posting code read about a pull request when it published an automatic review: the fields
+ * attention.ts judges readiness by (draft, mergeability, the head's checks), the head the review is
+ * about, and the head the read actually saw. `"unread"` means the read failed, which is never a pass.
+ */
+export type ReviewPostState =
+  | (Pick<PullReadiness, "draft" | "mergeable" | "checks"> & {
+      /** The commit this review covers. */
+      reviewed: string;
+      /** The head the read saw: the same commit, unless a push landed while the review ran. */
+      head: string;
+    })
+  | "unread";
+
+/** Rollup states that passed. NEUTRAL and SKIPPED neither block a merge nor count as a pass. */
+const PASSING_CHECKS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+
+/** Rollup states that will not pass without someone acting: a failure, or CI waiting on a person. */
+const FAILING_CHECKS = new Set([
+  "FAILURE",
+  "ERROR",
+  "TIMED_OUT",
+  "STARTUP_FAILURE",
+  "ACTION_REQUIRED",
+  "CANCELLED",
+]);
+
+/**
+ * What a head's checks say: `failed`, `pending` while any is unsettled, `passed` once each passed.
+ * No checks at all is `passed`: nothing is claimed either way, and a repository without CI must not
+ * have every review opened as if CI were still running.
+ */
+function checkVerdict(checks: PullReadiness["checks"]): "failed" | "pending" | "passed" {
+  const live = checks.filter((row) => row.count > 0);
+
+  if (live.some((row) => FAILING_CHECKS.has(row.state.toUpperCase()))) return "failed";
+
+  return live.every((row) => PASSING_CHECKS.has(row.state.toUpperCase())) ? "passed" : "pending";
+}
+
+/**
+ * The line an automatic review opens with when the pull request is not ready to merge: a draft, a
+ * conflict with its base, checks that failed or are still running on the reviewed head, or a head
+ * that moved while the review ran. Undefined when it is ready, where the reviewer's own verdict
+ * stands.
+ *
+ * This is written by the posting code, not the model, on purpose: a review of a draft, a conflicted
+ * pull request or one whose checks are unsettled must never open with "Safe to merge", whatever the
+ * review or an owner's custom prompt said.
+ */
+export function reviewStateLine(state: ReviewPostState): string | undefined {
+  if (state === "unread")
+    return "The pull request's state could not be read, so this review doesn't confirm it is ready to merge.";
+
+  const parts: string[] = [];
+
+  if (state.head !== state.reviewed) parts.push("the head has moved since this review started");
+
+  if (state.draft) parts.push("draft");
+
+  if (state.mergeable?.toUpperCase() === "CONFLICTING") parts.push("conflicts with its base");
+
+  // Another head has other checks: only the reviewed head's say anything about this review.
+  if (state.head === state.reviewed) {
+    const head = state.reviewed.slice(0, 7);
+    const verdict = checkVerdict(state.checks);
+
+    if (verdict === "failed") parts.push(`checks are failing on ${head}`);
+    else if (verdict === "pending") parts.push(`checks are still running on ${head}`);
+  }
+
+  if (!parts.length) return undefined;
+
+  const joined =
+    parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)!}`;
+
+  return `${joined[0]!.toUpperCase()}${joined.slice(1)}: not ready to merge.`;
+}
+
+/** A merge-readiness claim an automatic review may open with; the state line replaces it. */
+const MERGE_CLAIM = /^\s*(?:✅\s*)?(?:safe to merge|safe once\b[^\n]*?)(?=[.!]|\n|$)[.!]?\s*/i;
+
+/**
+ * The body to post: the state line first when the pull request isn't ready, in place of any
+ * merge-readiness claim the review opened with, then the review's own words. A ready pull request
+ * keeps the reviewer's verdict as written.
+ */
+export function reviewBody(body: string, state: ReviewPostState) {
+  const line = reviewStateLine(state);
+
+  if (!line) return body;
+  const rest = body.replace(MERGE_CLAIM, "").trim();
+
+  return rest ? `${line} ${rest}` : line;
 }
 
 /** Keeps the agent's output bounded: patches past the budget are dropped and flagged. */
