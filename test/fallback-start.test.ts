@@ -767,3 +767,112 @@ it("backfills the return index from the stored sessions once, then leaves it alo
 
   expect(scans).toHaveLength(1);
 }, 40_000);
+
+it("indexes a session migrated after the backfill ran, so it returns on its own", async () => {
+  await connectClaude();
+
+  mockFetch(async (url) =>
+    new URL(String(url)).hostname === "api.anthropic.com"
+      ? claudeReply("Finished on Claude")
+      : chatgptReply("Finished on ChatGPT"),
+  );
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "gpt-6-sol" })
+  ).json<{ id: string }>();
+
+  // A session the old code left on Claude, and an instance whose one-time backfill has already run:
+  // nothing will scan its record again, so the migration itself has to index it.
+  const conversation = await runInDurableObject(
+    env.AGENT.getByName("owner"),
+    async (agent, state) => {
+      const harness = agent["harness"];
+      const cid = (await state.storage.get<ConversationId>(`session:${id}`))!;
+      const key = `session-meta:${cid}`;
+      const metadata = await state.storage.get<StoredMetadata>(key);
+      const live = await harness.conversation(cid, BACKGROUND_CONTEXT);
+
+      await live?.configure(
+        { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinkingLevel: "medium" },
+        BACKGROUND_CONTEXT,
+      );
+      await harness.commit(async (tx) => {
+        await tx.appendEntry(cid, {
+          kind: FALLBACK_ENTRY,
+          data: { from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" },
+        });
+      }, BACKGROUND_CONTEXT);
+      await state.storage.put(key, {
+        ...metadata,
+        fallback: undefined,
+        fellBackTo: "claude-opus-5-5",
+      });
+      await state.storage.put("fallback-returns:backfilled", true);
+      await state.storage.delete(`fallback-return:${cid}`);
+
+      return cid;
+    },
+  );
+
+  // Reading its metadata migrates the old field, and writes the index with the record it makes.
+  expect(
+    (await call(`/sessions/${id}/settings`, "PUT", { workerThinkingLevel: "high" })).status,
+  ).toBe(200);
+
+  const migrated = await storedMetadata(id);
+
+  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+
+  const indexed = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
+    state.storage.get<number>(`fallback-return:${conversation}`),
+  );
+
+  expect(indexed).toBe(migrated?.fallback?.returnAt);
+
+  // No message: the alarm returns it, so a migrated session doesn't sit on the fallback either.
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
+  now.mockRestore();
+
+  expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
+  expect(
+    (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true),
+  ).toHaveLength(1);
+}, 40_000);
+
+it("drops a return index key whose session has no fallback record when the alarm runs", async () => {
+  await connectClaude();
+
+  mockFetch(async () => claudeReply("Finished on Claude"));
+
+  const { id } = await (
+    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+  ).json<{ id: string }>();
+
+  // A key left behind with no record to return: nothing to move, and nothing to keep re-arming.
+  const conversation = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const cid = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    await state.storage.put(`fallback-return:${cid}`, Date.now() - 1_000);
+
+    return cid;
+  });
+
+  // A fresh object rebuilds the table from the key, as a start after an eviction does.
+  await abortAllDurableObjects();
+
+  const later = Date.now() + 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
+  now.mockRestore();
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
+      state.storage.get(`fallback-return:${conversation}`),
+    ),
+  ).toBeUndefined();
+  expect(await entriesOf(id, FALLBACK_ENTRY)).toEqual([]);
+}, 40_000);

@@ -5158,15 +5158,19 @@ export class Agent extends DurableObject<Env> {
     because?: string,
   ): Promise<FallbackReturn> {
     const key = String(conversationId);
-    const inFlight = this.fallbackReturning.get(key);
 
     // One return per conversation at a time: on a cold start the alarm and the owner's first
     // message can both find the same due return, and two runs would write two "returned" entries.
-    if (inFlight) {
+    // A caller whose fallback can't run needs the configured model tried, and the run it joined may
+    // not have tried it: it looks again, so two such callers queue behind one another rather than
+    // both starting a run when the first finishes.
+    for (;;) {
+      const inFlight = this.fallbackReturning.get(key);
+
+      if (inFlight === undefined) break;
+
       const joined = await inFlight;
 
-      // A caller whose fallback can't run needs the configured model tried, and the run it joined
-      // may not have tried it: run again now that it is done.
       if (because === undefined || joined.returned) return joined;
     }
 
@@ -5193,12 +5197,12 @@ export class Agent extends DurableObject<Env> {
       const state = metadata?.fallback;
 
       if (!state) {
-        // Only a session the table thought was waiting can have left an index key behind: a message
-        // to a session that never fell back writes nothing.
-        if (this.fallbackReturns.delete(key))
-          yield* attempt("session.fallback.return.clear", () =>
-            this.ctx.storage.delete(fallbackReturnKey(conversationId)),
-          );
+        // Nothing to return to: drop the table entry and any index key left behind. The alarm takes
+        // its entry before calling here, so this must not depend on the table having held one.
+        this.fallbackReturns.delete(key);
+        yield* attempt("session.fallback.return.clear", () =>
+          this.ctx.storage.delete(fallbackReturnKey(conversationId)),
+        );
 
         return { returned: false } satisfies FallbackReturn;
       }
@@ -5414,24 +5418,40 @@ export class Agent extends DurableObject<Env> {
         ? await this.legacyFallback(conversationId, to, stored.speed)
         : undefined;
 
-    // One transaction for the drop and the record, and only over what is still there: a setting
-    // written while the transcript was read (promptedAt, a worker choice) is not overwritten.
-    return this.ctx.storage.transaction(async (tx) => {
+    // One transaction for the drop, the record and its return index, and only over what is still
+    // there: a setting written while the transcript was read (promptedAt, a worker choice) is not
+    // overwritten.
+    const migrated = await this.ctx.storage.transaction(async (tx) => {
       const current = await tx.get<LegacyFallbackSession>(key);
 
       if (!current || current.fellBackTo === undefined) return current ?? stored;
 
       const { fellBackTo: _legacy, ...metadata } = current;
 
-      const migrated: SessionMetadata = {
+      const record: SessionMetadata = {
         ...metadata,
         ...(metadata.fallback === undefined && fallback && { fallback }),
       };
 
-      await tx.put(key, migrated);
+      await tx.put(key, record);
 
-      return migrated;
+      // The index follows the record here too: a session migrated after the one-time backfill ran
+      // would otherwise have no return time to rebuild from, and never return on its own.
+      if (record.fallback === undefined) await tx.delete(fallbackReturnKey(conversationId));
+      else await tx.put(fallbackReturnKey(conversationId), record.fallback.returnAt);
+
+      return record;
     });
+
+    if (migrated.fallback !== undefined) {
+      this.fallbackReturns.set(String(conversationId), {
+        id: conversationId,
+        at: migrated.fallback.returnAt,
+      });
+      await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+    }
+
+    return migrated;
   }
 
   /**
@@ -5964,16 +5984,20 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.put(`workspace:${workspaceId}`, conversation.id),
           );
         yield* attempt("session.metadata", () =>
-          this.ctx.storage.put(sessionMetadataKey(conversation.id), {
-            createdAt: Date.now(),
-            workspaceId,
-            archived: false,
-            speed,
-            autoFallback,
-            ...(input.orchestrator && { orchestrator: true }),
-            ...(startedOn && { fallback: startedOn }),
-            ...worker,
-          } satisfies SessionMetadata),
+          this.ctx.storage.put({
+            [sessionMetadataKey(conversation.id)]: {
+              createdAt: Date.now(),
+              workspaceId,
+              archived: false,
+              speed,
+              autoFallback,
+              ...(input.orchestrator && { orchestrator: true }),
+              ...(startedOn && { fallback: startedOn }),
+              ...worker,
+            } satisfies SessionMetadata,
+            // Its return index, in the same write: a start on the fallback is one record.
+            ...(startedOn && { [fallbackReturnKey(conversation.id)]: startedOn.returnAt }),
+          }),
         );
 
         // A session that starts on its fallback says so in its transcript, as one that moves onto
@@ -5984,9 +6008,6 @@ export class Agent extends DurableObject<Env> {
             id: conversation.id,
             at: startedOn.returnAt,
           });
-          yield* attempt("session.fallback.return", () =>
-            this.ctx.storage.put(fallbackReturnKey(conversation.id), startedOn.returnAt),
-          );
           yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
           yield* this.arm({ active: true });
         }

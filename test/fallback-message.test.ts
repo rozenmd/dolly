@@ -518,25 +518,27 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   expect(text).not.toContain("Workers menu");
 }, 40_000);
 
-it("writes one return entry when two returns find the same due time", async () => {
+it("serialises returns that find the same fallback, writing one entry", async () => {
   const { id } = await fallBackToClaude();
-  await setReturnAt(id, Date.now() - 1_000);
 
-  // A cold start can have the alarm and the owner's first message find the same due return: the
-  // two runs must not both reconfigure the session and write a "returned" entry.
   const results = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     // SAFETY: the storage key was written by sessionMetadataKey from a ConversationId.
     const conversation = Number(
       (await state.storage.get<string>(`session:${id}`))!,
     ) as ConversationId;
 
+    const now = Date.now();
+
+    // The alarm's return finds the wait still running, and two callers whose fallback can't run
+    // join it: they must queue behind one another rather than both start a run when it ends.
     return await Promise.all([
-      agent["returnFromFallback"](conversation, Date.now()),
-      agent["returnFromFallback"](conversation, Date.now()),
+      agent["returnFromFallback"](conversation, now),
+      agent["returnFromFallback"](conversation, now, "its provider is gone"),
+      agent["returnFromFallback"](conversation, now, "its provider is gone"),
     ]);
   });
 
-  expect(results.map((result) => result.returned)).toEqual([true, true]);
+  expect(results.map((result) => result.returned)).toEqual([false, true, true]);
 
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
