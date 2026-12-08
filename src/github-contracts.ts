@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import { PullImageEntry } from "./github-images";
 import { ScreenshotReference } from "./images";
 
 const Name = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/));
@@ -164,6 +165,17 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
+      /**
+       * The images in the description, discussion comments, reviews and review threads: at most 4 a
+       * call, as pictures the model sees. read_pull_request and list_pull_request_comments only
+       * count them.
+       */
+      action: Schema.Literal("list_pull_request_images"),
+      repository: Repository,
+      number: PullNumber,
+      page: Schema.optional(Page),
+    }),
+    Schema.Struct({
       action: Schema.Literal("list_pull_request_files"),
       repository: Repository,
       number: PullNumber,
@@ -264,6 +276,19 @@ export const GitHubResult = Schema.Union([
       "screenshot",
     ]),
     data: Schema.Unknown,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("pull_request_images"),
+    data: Schema.Struct({
+      repository: Schema.String,
+      number: Schema.Number,
+      page: Schema.Number,
+      page_size: Schema.Number,
+      total: Schema.Number,
+      next_page: Schema.NullOr(Schema.Number),
+      note: Schema.String,
+      images: Schema.Array(PullImageEntry),
+    }),
   }),
 ]);
 
