@@ -91,11 +91,13 @@ export const SlackChiefThreads = defineDoc<SlackChiefState>({
    * Version 1 remembered every live thread of a Slack turn against a source and never used the
    * link up, so any later answer of the chief could reach Slack. Those links are dropped, not
    * migrated: a thread receives only what was routed to it after this version, which is safer
-   * than guessing which old link was still meant for one more answer.
+   * than guessing which old link was still meant for one more answer. Everything else is kept,
+   * including a carried thread: version 1 already stored those in the shape version 2 reads, and
+   * clearing them would leave a message with no direct reply and its :eyes: reaction forever.
    */
   // SAFETY: the stored value is this document's own version 1 state; only the shape of `origins`
-  // and `carried` changed, and both are replaced here rather than read.
-  migrate: (value) => ({ ...(value as SlackChiefState), origins: {}, carried: {} }),
+  // changed, and it is replaced here rather than read. Every other field is unchanged in version 2.
+  migrate: (value) => ({ ...(value as SlackChiefState), origins: {} }),
   checkpointWhen: () => false,
 });
 
