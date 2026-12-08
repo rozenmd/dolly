@@ -3570,7 +3570,18 @@ export class Agent extends DurableObject<Env> {
     const { messages } = await this.slackThreadsOf(id, await this.pendingInputs(id));
     const message = slackOriginOf(messages);
 
-    if (!message) return;
+    if (!message) {
+      // Nothing in this turn answers a Slack message: a web turn, a report, or one answering
+      // several threads. Whatever this source still owed an older message goes, because its next
+      // report may be the answer to this turn's work rather than to that message.
+      await this.harness.commit(async (tx) => {
+        const state = await tx.doc(SlackChiefThreads);
+
+        delete state.origins[source.key];
+      }, BACKGROUND_CONTEXT);
+
+      return;
+    }
 
     await this.harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);

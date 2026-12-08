@@ -980,14 +980,64 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
 
   const origins = Object.values((await chiefThreads())?.origins ?? {});
   expect(origins).toEqual([
-    {
-      channel: "D0DM",
-      threadTs: "900.1",
-      message: "900.1",
-      at: expect.any(Number),
-      child: true,
-    },
+    [
+      {
+        channel: "D0DM",
+        threadTs: "900.1",
+        message: "900.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
   ]);
+}, 40_000);
+
+it("drops a Slack link when a later turn hands the session work that Slack did not ask for", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const rerouted = gate();
+
+  // The child is idle, then takes the web turn's follow-up and reports on that work only.
+  worker.push(
+    text("Ready"),
+    async () => {
+      await rerouted.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "X: web work done" },
+      });
+    },
+    text("Reported."),
+  );
+
+  chief.push(tool("spawn_task", { prompt: "Slack job", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+
+  await dm("1600.1", "check the deploy");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  chief.push(() =>
+    claude({ tool: "send_to_session", input: { id: child, message: "Here is more work" } }),
+  );
+  chief.push(text("Sent it to the worker."), text("Good."));
+
+  const requests = chiefBodies.length;
+
+  await webPrompt("something else entirely");
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBeGreaterThan(requests);
+
+  // The report answers the web turn's work, so the Slack message is owed nothing.
+  rerouted.open();
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("X: web work done");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(replies()).toHaveLength(1);
 }, 40_000);
 
 it("never posts a web-only answer to a thread carried past the quiet window", async () => {
