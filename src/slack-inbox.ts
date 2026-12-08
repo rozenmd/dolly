@@ -478,14 +478,20 @@ export type SlackRelayInput = {
   threads: SlackThread[];
   /** The run's own Slack messages, which their delivery tasks answer when there is text. */
   direct: (SlackThread & { ts: string })[];
+  /** The recorded links this run's inputs used. Each is deleted here, so it is used once. */
+  origins: string[];
 };
 
 /**
  * Asked for by the chief's `afterRun` when a run concerns Slack. It only starts one background
  * reply per thread, so the chief isn't held busy while Slack is posted, and runs before the next
- * run starts. A run that ended without text (a steer cut it short before the model said anything)
- * carries its threads to the next answer instead, keeping their :eyes:; the next run with text
- * answers every carried thread, once (claim).
+ * run starts. The origin links the run used are deleted in the same transaction: a Slack message
+ * gets its own reply and at most one answer to the work it routed, never a second one.
+ *
+ * A run that ended without text (a steer cut it short before the model said anything) carries the
+ * thread of a Slack message it was answering to the next answer instead, keeping its :eyes:; the
+ * next run with text answers a carried thread once (claim). A routed result is not carried: it is
+ * deleted with its link, because only the work's one report was ever promised to the thread.
  */
 export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
   return defineTask<SlackRelayInput, { phase: "relay" }, null>({
@@ -495,20 +501,23 @@ export function slackRelay(reply: ReturnType<typeof slackChiefReply>) {
     phases: {
       relay: (task, runtime, context) =>
         runtime.commit(async (tx) => {
-          const { answer, threads, direct } = task.input;
+          const { answer, threads, direct, origins } = task.input;
           const state = await tx.doc(SlackChiefThreads);
           const now = Date.now();
 
+          // Used up either way: a link answers one run, and only the work's own report was
+          // promised to the thread.
+          for (const key of origins) delete state.origins[key];
+
           if (!(await entryAnswer(tx, answer))) {
-            for (const thread of [...threads, ...direct]) {
+            for (const thread of direct) {
               const key = slackThreadKey(thread.channel, thread.threadTs);
               const carried = state.carried[key];
-              const ts: string[] = "ts" in thread ? [String(thread.ts)] : [];
 
               state.carried[key] = {
                 channel: thread.channel,
                 threadTs: thread.threadTs,
-                messages: [...new Set([...(carried?.messages ?? []), ...ts])],
+                messages: [...new Set([...(carried?.messages ?? []), String(thread.ts)])],
                 at: now,
               };
             }
