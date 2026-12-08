@@ -165,7 +165,7 @@ import {
   slackPromptText,
   verifySlackSignature,
 } from "./slack-events";
-import { GitHub } from "./github";
+import { GitHub, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
   GitHubAccounts,
@@ -511,11 +511,6 @@ function closeSocket(socket: WebSocket, code: number, reason: string) {
   } catch {
     // Already closed.
   }
-}
-
-/** Which session opened a pull request, for handing its review findings back (review-handoff.ts). */
-function pullOwnerKey(repository: string, number: number) {
-  return `pr-owner:${repository.toLowerCase()}#${number}`;
 }
 
 /** Durable Object host. Pi owns durable task scheduling; Effect owns application workflows. */
@@ -3145,7 +3140,7 @@ export class Agent extends DurableObject<Env> {
   }
   githubExecute(
     input: typeof GitHubRequest.Type,
-    options: { ownThreadsOnly?: boolean; head?: string } = {},
+    options: ExecuteOptions = {},
   ): Promise<typeof GitHubReply.Type> {
     return Effect.runPromise(
       Schema.decodeUnknownEffect(GitHubRequest)(input).pipe(
@@ -3308,7 +3303,12 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    const reply = await this.githubExecute(input);
+    // The draft-state operations let a pull request's own session, its parent or the chief change
+    // it, so the tool is told which session is asking and how to walk that ownership edge.
+    const reply = await this.githubExecute(input, {
+      caller: id,
+      parentOf: (session) => this.sessionParent(session),
+    });
 
     if (
       input.operation.action === "open_pull_request" &&
@@ -3340,6 +3340,21 @@ export class Agent extends DurableObject<Env> {
     }
 
     return reply;
+  }
+
+  /**
+   * A session's parent session, from the harness's ownership edge: a spawned session is owned
+   * through the anchor task its parent created, so its record names the parent conversation.
+   */
+  private sessionParent(session: number) {
+    return this.harness
+      .commit(
+        async (tx) =>
+          // SAFETY: session ids are conversation ids (the tool is handed one by its own session).
+          (await tx.conversation(session as ConversationId))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      )
+      .then((parent) => (parent === undefined ? undefined : Number(parent)));
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {
