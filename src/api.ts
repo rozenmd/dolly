@@ -18,7 +18,8 @@ function makeAgentApi(env: Env) {
   // message and an abort are writes: they must reach the object that hosts the session, so they
   // never trust a cached "no home". Everything else below stays on `owner`, which owes the
   // session-side state it needs first: the row and `session-meta:<id>` (list row, rename, archive,
-  // settings), the child registry, the scheduler and CI waits, and the queue with its alarm.
+  // settings), the child registry, the scheduler and CI waits, and the queue with its alarm. Those
+  // routes refuse a session that has a home rather than answer about `owner`'s own copy (index.ts).
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
