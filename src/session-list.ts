@@ -13,6 +13,7 @@ import { ConversationWorkspace, isReadOnly } from "./workspace";
 import { redact } from "./diagnostics";
 import type { PullRequestState, SavedSession, SessionScope } from "./session-contracts";
 import { SessionIndex } from "./coordination";
+import { scanLive } from "./task-scans";
 import { sessionMetadataKey, type SessionMetadata } from "./model-defaults";
 import {
   pullReadyDeadline,
@@ -130,16 +131,11 @@ export async function runningSessions(harness: Harness) {
   return harness.commit(async (tx) => {
     const live = new Set<ConversationId>();
 
-    for (const status of LIVE_STATUSES) {
-      let cursor: Cursor | undefined;
-
-      do {
-        const page = await tx.scanTasks({ status, background: false }, 100, cursor);
-
-        for (const task of page.items) live.add(task.conversationId);
-        cursor = page.next;
-      } while (cursor);
-    }
+    // A status-only scan reads the live rows; filtering `background` in the query would walk the
+    // object's whole task history (task-scans.ts).
+    for (const status of LIVE_STATUSES)
+      for (const task of (await scanLive(tx, { status, background: false })).items)
+        live.add(task.conversationId);
 
     return live;
   }, BACKGROUND_CONTEXT);

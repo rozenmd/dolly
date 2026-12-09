@@ -271,6 +271,9 @@ it("starts a session object with none of the control plane's global work", async
   expect(await conversations(name)).toEqual([]);
 
   // Nothing global ran: no migration flag, no chief, no settings, no draft-watch mark, no home.
+  // The rows meter (`rows-meter.ts`) is in every object, whatever its role, but it writes only
+  // when it flushes — from a statement a minute after the window opened, or from an alarm — so an
+  // idle object writes nothing at all and leaves its key-value storage empty.
   expect(await keys(name)).toEqual([]);
 
   // No list rows and no fill state: the tables exist, but nothing filled or marked them.
@@ -286,6 +289,8 @@ it("starts a session object with none of the control plane's global work", async
   expect(await refusal(stub.createSession({}))).toContain("owner only");
   expect(await refusal(stub.sessions())).toContain("owner only");
   expect(await refusal(stub.homeOf(publicId))).toContain("owner only");
+  // The debug route asks `owner` about the control plane's rows; a session object is not it.
+  expect(await refusal(stub.rowsReport(1))).toContain("owner only");
 });
 
 it("adopts exactly one conversation, idempotent on its spawn key", async () => {

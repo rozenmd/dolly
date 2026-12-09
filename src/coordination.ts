@@ -37,6 +37,7 @@ import {
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
+import { anyLive, scanLive } from "./task-scans";
 import {
   sessionNoticeMessage,
   workerFailureMessage,
@@ -314,19 +315,13 @@ export async function workingChildren(tx: Tx, parent: ConversationId) {
       { status, background: false },
       { status, kind: DELIVERY },
     ]) {
-      let cursor: Parameters<Tx["scanTasks"]>[2];
+      // The status alone reaches the query: filtering `background` or `kind` there walks the
+      // object's whole task history (task-scans.ts).
+      for (const task of (await scanLive(tx, query)).items) {
+        const child = await childOf(task.conversationId);
 
-      do {
-        const page = await tx.scanTasks(query, 100, cursor);
-
-        for (const task of page.items) {
-          const child = await childOf(task.conversationId);
-
-          if (child !== null) working.set(child, [...(working.get(child) ?? []), task.id]);
-        }
-
-        cursor = page.next;
-      } while (cursor);
+        if (child !== null) working.set(child, [...(working.get(child) ?? []), task.id]);
+      }
     }
 
   return working;
@@ -341,13 +336,9 @@ const LIVE = ["pending", "running", "waiting", "sleeping", "completing"] as cons
  */
 export async function isWorking(tx: Tx, id: ConversationId) {
   for (const status of LIVE) {
-    const run = await tx.scanTasks({ conversationId: id, status, background: false }, 1);
+    if (await anyLive(tx, { conversationId: id, status, background: false })) return true;
 
-    if (run.items.length) return true;
-
-    const delivery = await tx.scanTasks({ conversationId: id, status, kind: DELIVERY }, 1);
-
-    if (delivery.items.length) return true;
+    if (await anyLive(tx, { conversationId: id, status, kind: DELIVERY })) return true;
   }
 
   return false;
@@ -388,9 +379,9 @@ export async function workingIn(tx: Tx, ids: readonly ConversationId[]) {
 /** The first message still being admitted to a conversation, if any. */
 export async function pendingDelivery(tx: Tx, id: ConversationId) {
   for (const status of LIVE) {
-    const delivery = await tx.scanTasks({ conversationId: id, status, kind: DELIVERY }, 1);
+    const delivery = await anyLive(tx, { conversationId: id, status, kind: DELIVERY });
 
-    if (delivery.items[0]) return delivery.items[0].id;
+    if (delivery) return delivery.id;
   }
 
   return undefined;
