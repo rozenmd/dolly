@@ -15,6 +15,7 @@ import {
   sessionObjectName,
 } from "../src/session-home";
 import type { Env } from "../src/env";
+import { remoteParentKey } from "../src/session-facts";
 import { signIn } from "./session";
 
 /**
@@ -1002,6 +1003,46 @@ describe("Worker routes through a real Agent object", () => {
       }),
     );
 
+  /**
+   * Record a remote session's home the way a spawn does: the home, the parent it reports to and the
+   * gate's flag in one write, then the facts push its object makes first (agent.ts's
+   * `createRemoteChild` and `sessionFacts`).
+   *
+   * The push is not decoration. `owner.hasHomes` keeps its first false for the instance's life, so
+   * an instance that never spawns pays no second flag read; `sessionFacts` sets the same in-memory
+   * answer, which is what teaches an instance that already answered the routing gate. Writing the
+   * keys alone leaves that instance answering false, as only tests ever do.
+   */
+  const recordHome = async (
+    publicId: string,
+    options: { title?: string; running?: boolean; activity?: string } = {},
+  ) => {
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(publicId)]: sessionObjectName(publicId),
+        [remoteParentKey(publicId)]: "parent-session",
+        "homes:any": true,
+      }),
+    );
+
+    const stored = await owner().sessionFacts({
+      publicId,
+      seq: 1,
+      row: {
+        id: publicId,
+        model: "gpt-6-sol",
+        title: options.title ?? "Pushed by the worker",
+        repository: "",
+        updatedAt: Date.now(),
+      },
+      running: options.running ?? false,
+      ...(options.activity !== undefined && { activity: options.activity }),
+      at: Date.now(),
+    });
+
+    expect(stored).toEqual({ stored: true });
+  };
+
   it("serves a session from owner until owner records a home, then from that object", async () => {
     await signIn();
     await connectOpenAI();
@@ -1015,14 +1056,8 @@ describe("Worker routes through a real Agent object", () => {
     // No home recorded: this is the control plane's copy, exactly as today.
     expect((await transcript()).status).toBe(200);
 
-    // `createRemoteSession` records the home and the gate's flag in one write; nothing else moves
-    // the session. Writing both keys here is what that spawn writes.
-    await runInDurableObject(owner(), (_, state) =>
-      state.storage.put({
-        [homeKey(id)]: sessionObjectName(id),
-        "homes:any": true,
-      }),
-    );
+    // The spawn: the home, its parent and the flag in one write, then the child's first facts push.
+    await recordHome(id);
 
     // The gate's "no homes" answer is cached briefly, so the request still reaches owner for a
     // moment. (A write inside five seconds would too; this is a read, trusted for a minute.)
@@ -1045,30 +1080,46 @@ describe("Worker routes through a real Agent object", () => {
 
     const { id } = await created.json<{ id: string }>();
 
-    // No home recorded: `owner`'s own row, exactly as today.
-    expect((await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers })).status).toBe(
-      200,
-    );
+    const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(other.status).toBe(201);
 
-    // The home `createRemoteSession` records for a spawned session (whose id is a UUID). Here it is
-    // recorded for an id `owner` also has a conversation for, which is the collision this route
-    // must not fall into: the local row belongs to a different session.
+    const { id: noFacts } = await other.json<{ id: string }>();
+
+    // The home is recorded for an id `owner` also has a conversation for, which is the collision
+    // this route must not fall into: `owner`'s row belongs to a different session. The child's own
+    // row is the one it pushed from its object.
+    await recordHome(id, {
+      title: "Moved the fixtures",
+      running: true,
+      activity: "Editing test/session-home.test.ts",
+    });
+
+    // A second home with nothing pushed yet: a spawn that has not sent its first facts. The first
+    // push above already taught this `owner` instance that a home exists.
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put({
-        [homeKey(id)]: sessionObjectName(id),
+        [homeKey(noFacts)]: sessionObjectName(noFacts),
+        [remoteParentKey(noFacts)]: "parent-session",
         "homes:any": true,
       }),
     );
 
-    // The gate's "no homes" answer is still cached for a minute.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(Date.now() + 61_000));
+    const shared = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
 
-    const row = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+    expect(shared.status).toBe(200);
+    expect(await shared.json()).toMatchObject({
+      id,
+      title: "Moved the fixtures",
+      parentId: "parent-session",
+      running: true,
+      activity: "Editing test/session-home.test.ts",
+    });
 
-    // The session object has pushed no facts yet, so there is no row: never the local one.
-    expect(row.status).toBe(404);
-    expect(await row.json()).toEqual({ error: "Session not found" });
+    // Its object has pushed no facts yet, so there is no row: never the local one.
+    const missing = await SELF.fetch(`https://worker/api/sessions/${noFacts}/row`, { headers });
+
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "Session not found" });
   });
 
   it("answers not-found for a write inside the gate's five-second window, touching no conversation", async () => {

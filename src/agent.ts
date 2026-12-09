@@ -918,6 +918,8 @@ export class Agent extends DurableObject<Env> {
   private factsActivityStop?: (() => void) | undefined;
   private factsActivityTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsActivityChecking = false;
+  /** A step moved while a check was running: schedule the next check when it settles. */
+  private factsActivityDirty = false;
   private factsActivityText: string | undefined;
   private factsActivityAt = 0;
   /**
@@ -1339,10 +1341,10 @@ export class Agent extends DurableObject<Env> {
    * Whether any session object's home was ever recorded. The routing gate asks `owner` this instead
    * of reading `home:` on every request, so an instance that has never spawned a session object
    * keeps serving every request without a session-object read. The answer only turns true: a
-   * recorded home is never removed, so a true answer is kept for the instance's life, and a false
-   * one is the single storage get of the flag that taught this instance the answer (no scan, no
-   * write). `owner` is the only writer of the flag (`createRemoteChild` sets `homesRecorded` in
-   * the same instance), so a cached false never hides a home in production.
+   * recorded home is never removed, so a true answer is kept for the instance's life and a false one
+   * is a single storage get of the flag (no scan, no write), asked only as often as the caller's own
+   * cache allows. A false is re-read rather than kept: a home can be recorded after this instance
+   * last looked, and the next routing decision must see it.
    */
   async hasHomes() {
     this.ownerOnly();
@@ -1350,9 +1352,14 @@ export class Agent extends DurableObject<Env> {
     return this.homesExist();
   }
 
-  /** The one answer `hasHomes` and the remote-facts merge share: one flag read per instance. */
+  /**
+   * The answer `hasHomes` and the remote-facts reads share. A true is kept for the instance's
+   * life; a false is one tiny flag read, so a home recorded since is seen by the next ask.
+   */
   private async homesExist() {
-    this.homesRecorded ??= (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
+    if (this.homesRecorded === true) return true;
+
+    this.homesRecorded = (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
 
     return this.homesRecorded;
   }
@@ -2378,11 +2385,14 @@ export class Agent extends DurableObject<Env> {
     this.factsActivityStop = undefined;
     clearTimeout(this.factsActivityTimer);
     this.factsActivityTimer = undefined;
+    this.factsActivityDirty = false;
     this.factsActivityText = undefined;
   }
 
   /** One activity check per throttle window, as owner's feed schedules its own. */
   private scheduleOwnActivity(id: ConversationId) {
+    this.factsActivityDirty = true;
+
     if (this.factsActivityTimer !== undefined || this.factsActivityChecking) return;
 
     const wait = Math.max(0, this.factsActivityAt + REMOTE_ACTIVITY_THROTTLE_MS - Date.now());
@@ -2402,6 +2412,7 @@ export class Agent extends DurableObject<Env> {
 
     this.factsActivityAt = Date.now();
     this.factsActivityChecking = true;
+    this.factsActivityDirty = false;
 
     try {
       const text = await sessionActivity(this.harness, id, await this.titleSecrets());
@@ -2414,6 +2425,9 @@ export class Agent extends DurableObject<Env> {
       // Best effort: the next step or the run's end will push again.
     } finally {
       this.factsActivityChecking = false;
+
+      // A step moved while this read was in flight: check again after the throttle window.
+      if (this.factsActivityDirty) this.scheduleOwnActivity(id);
     }
   }
 
