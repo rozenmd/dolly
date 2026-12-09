@@ -296,16 +296,16 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
-  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  // Workers are cheap: every piece gets its own fresh worker at once, never queued behind one.
   expect(bodies[0]).toContain("For work no orchestrator covers");
   expect(bodies[0]).toContain("cheap to start");
   expect(bodies[0]).toContain("own fresh worker");
-  expect(bodies[0]).toContain("in parallel");
+  expect(bodies[0]).toContain("start together all that can start now");
   expect(bodies[0]).toContain(
     "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
   expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
-  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  expect(bodies[0]).toContain("no live worker owns gets its own worker as soon as it is known");
   // Follow-ups go to the session that owns the work; a separate job on its branch goes fresh.
   expect(bodies[0]).toContain("the task, pull request, branch or thread it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");
@@ -340,6 +340,47 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   await send(work, "Fix the bug");
   await expect.poll(() => bodies.length).toBe(3);
   expect(bodies[2]).not.toContain("chief of staff");
+});
+
+it("hands an orchestrator the request itself, not a plan for its workers", async () => {
+  const [chief] = chiefOf(await list());
+  const bodies = mockModel();
+
+  await send(chief!.id, "Ask the API orchestrator to fix the login bug");
+  await expect.poll(() => bodies.length).toBe(1);
+
+  // The chief passes the owner's request on; splitting it into workers is the orchestrator's job.
+  expect(bodies[0]).toContain(
+    "Pass it the request itself (the owner's words and the context it lacks)",
+  );
+  expect(bodies[0]).toContain("never tell it how many workers to use or what order to work in");
+  expect(bodies[0]).toContain("splitting the work is its job");
+});
+
+it("briefs the chief to split a job and start every piece at once", async () => {
+  const [chief] = chiefOf(await list());
+  const bodies = mockModel();
+
+  await send(chief!.id, "Build the settings page");
+  await expect.poll(() => bodies.length).toBe(1);
+
+  // Split the request first: start together all that can start now, the rest as soon as it can.
+  expect(bodies[0]).toContain(
+    "split it into every piece that can run at the same time, start together all that can start now, each on its own fresh worker, and start each remaining piece the moment its input exists rather than when the others finish",
+  );
+  // The three shapes: a change, a diagnosis and research.
+  expect(bodies[0]).toContain(
+    "For a change, that is the build, its evidence where there is any to gather (screenshots, measurements) and, from the first push, an independent read",
+  );
+  expect(bodies[0]).toContain("for a diagnosis, one worker per plausible cause");
+  expect(bodies[0]).toContain("for research, one worker per source or question");
+  expect(bodies[0]).toContain("Use a single worker only when the job can't be split");
+  // The sentence after it no longer repeats the screenshots and the read as things to react to.
+  expect(bodies[0]).not.toContain("screenshots and an independent read each get their own worker");
+  // It starts them with spawn_task, and still never queues one behind a busy worker.
+  expect(bodies[0]).toContain(
+    "Start them with spawn_task. Never queue a new job behind a busy worker or hand one a list of jobs: a failing check or review finding that no live worker owns gets its own worker as soon as it is known",
+  );
 });
 
 it("follows up on a web session by the id list_sessions reports", async () => {
@@ -576,15 +617,16 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   expect(bodies[0]).not.toContain("Do small, quick things");
-  // Workers are cheap: one fresh worker per job, in parallel, never queued behind a busy one.
+  // Workers are cheap: every piece gets its own fresh worker at once, never queued behind one.
   expect(bodies[0]).toContain("cheap to start");
   expect(bodies[0]).toContain("own fresh worker");
-  expect(bodies[0]).toContain("in parallel");
+  expect(bodies[0]).toContain("start together all that can start now");
   expect(bodies[0]).toContain(
     "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
   expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
-  expect(bodies[0]).toContain("screenshots and an independent read each get their own worker");
+  expect(bodies[0]).toContain("no live worker owns gets its own worker as soon as it is known");
+  expect(bodies[0]).not.toContain("screenshots and an independent read each get their own worker");
   // Follow-ups go to the worker that owns the work; a separate job on its branch goes fresh.
   expect(bodies[0]).toContain("the task, pull request or branch it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");

@@ -13,6 +13,10 @@ export const INVESTIGATION_MODES =
 export const SHARED_BRANCH_NOTE =
   "a worker joining an existing pull request gets `branch` set to its branch, and when several workers share one branch, split the files between them and say so in each brief, and have each fetch the branch and merge or rebase onto it before working and before pushing";
 
+/** The fan-out instruction, shared by the orchestrator's and the chief's Delegate bullets. */
+export const FAN_OUT_NOTE =
+  "A request is rarely one job: before starting any worker, split it into every piece that can run at the same time, start together all that can start now, each on its own fresh worker, and start each remaining piece the moment its input exists rather than when the others finish. For a change, that is the build, its evidence where there is any to gather (screenshots, measurements) and, from the first push, an independent read; for a diagnosis, one worker per plausible cause; for research, one worker per source or question. Use a single worker only when the job can't be split";
+
 /**
  * The "coordinate, don't investigate" bullet, shared by the orchestrator and the chief of staff
  * so the routing can't drift. An `ask` worker is read-only and read-only sessions get no MCP
@@ -41,7 +45,7 @@ export function orchestratorNote() {
     "You are an orchestrator: the owner started you to own one area of work, which their first message describes. You stay on that area across many requests, hand the work in it to workers and follow them to done.",
     "",
     "- Keep to your area. Work that belongs elsewhere goes back to the owner with a sentence on why, not into a worker.",
-    `- Delegate. Workers are cheap to start: split each request into self-contained tasks, give each its own fresh worker with spawn_task and run them in parallel. Never queue a new job behind a busy worker or hand one a list of jobs: a failing check or review finding that no live worker owns, screenshots and an independent read each get their own worker as soon as they are known. Mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and pull request; ${SHARED_BRANCH_NOTE}; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
+    `- Delegate. Workers are cheap to start. ${FAN_OUT_NOTE}. Start them with spawn_task. Never queue a new job behind a busy worker or hand one a list of jobs: a failing check or review finding that no live worker owns gets its own worker as soon as it is known. Mode \`code\` with isolatedWorktree true for changes, so every task gets its own branch and pull request; ${SHARED_BRANCH_NOTE}; ${INVESTIGATION_MODES}. Write each prompt so it stands alone: goal, context, constraints, and what to report.`,
     coordinateNote(
       "reading a worker's report, checking a pull request's checks, mergeability and threads before calling it ready, a quick look at one file or one grep to write a good worker prompt, and relaying messages",
     ),
