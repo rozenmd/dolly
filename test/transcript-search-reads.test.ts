@@ -177,6 +177,37 @@ it("answers a search and indexedThrough without reading the whole index", async 
   expect(through.rowsRead).toBeLessThanOrEqual(4);
 });
 
+it("keeps the newest indexed time when a write lands before the first read after upgrade", async () => {
+  await seed();
+
+  const newest = BASE + (SESSIONS * ENTRIES - 1) * 60_000;
+
+  // An object from before the meta row whose startup backfill resumes an older conversation: the
+  // write lands before any search reads the index.
+  await runInDurableObject(agent(), async (instance, state) => {
+    state.storage.sql.exec(`DELETE FROM app_transcript_meta`);
+
+    const older = await instance["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await instance["harness"].commit(
+      (tx) =>
+        tx.appendEntry(older.id, {
+          kind: "pi.user",
+          model: [user("a conversation from the day before", BASE - 86_400_000)],
+        }),
+      BACKGROUND_CONTEXT,
+    );
+
+    await instance["transcripts"].index(older.id);
+  });
+
+  // The write alone must not put the kept time below the rows already indexed.
+  expect((await reads((index) => index.indexedThrough())).value).toBe(newest);
+});
+
 it("seeds the newest indexed time once for an index written before it was kept", async () => {
   await seed();
 

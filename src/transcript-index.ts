@@ -288,13 +288,19 @@ export class TranscriptIndex {
         }
       }
 
-      if (latest !== undefined)
+      if (latest !== undefined) {
+        // A page can be indexed before the first search after a deploy (the startup backfill
+        // resuming an older conversation). Seed the missing key from the rows already indexed, as
+        // the read path does, so the kept time never starts below the newest one in the index.
+        const through = this.indexedThrough();
+
         this.sql.exec(
           `INSERT INTO app_transcript_meta (key, value) VALUES (?, ?)
            ON CONFLICT (key) DO UPDATE SET value = max(coalesce(value, excluded.value), excluded.value)`,
           LATEST_AT_KEY,
-          latest,
+          Math.max(through ?? latest, latest),
         );
+      }
 
       this.sql.exec(
         `INSERT INTO app_transcript_watermark (conversation_id, last_entry_id) VALUES (?, ?)
@@ -534,9 +540,10 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
  * When the newest indexed message was written; undefined for an empty index.
  *
  * Reads the meta row that indexing keeps current. An object indexed before that row existed is
- * seeded from `max(at)` once, on first read: a single scan of the index, not one per search
- * response, and no index on `at` to build (which would block the object on its first start after
- * a deploy and add a write to every row from then on).
+ * seeded from `max(at)` once, by the first read or the first write after a deploy, whichever comes
+ * first: a single scan of the index, not one per search response, and no index on `at` to build
+ * (which would block the object on its first start after a deploy and add a write to every row
+ * from then on).
  */
 export function indexedThrough(sql: SqlStorage) {
   const read = () =>
