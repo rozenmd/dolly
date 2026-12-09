@@ -6,7 +6,7 @@ import {
   agentFor,
   homeKey,
   publicIdOf,
-  resetSessionHomes,
+  resetSessionHomesForTests,
   sessionObjectName,
 } from "../src/session-home";
 import type { Env } from "../src/env";
@@ -121,7 +121,7 @@ const call = (env: Env, path: string, init: RequestInit = {}) => {
 };
 
 afterEach(() => {
-  resetSessionHomes();
+  resetSessionHomesForTests();
   vi.useRealTimers();
 });
 
@@ -146,7 +146,7 @@ describe("session object names", () => {
 });
 
 describe("agentFor", () => {
-  beforeEach(() => resetSessionHomes(true));
+  beforeEach(() => resetSessionHomesForTests(true));
 
   it("returns the object owner recorded, or owner when it recorded none", async () => {
     const { env } = fakeAgent(new Map([["90001", "session-90001"]]));
@@ -190,7 +190,7 @@ describe("agentFor", () => {
 });
 
 describe("Worker routes through a session's home", () => {
-  beforeEach(() => resetSessionHomes(true));
+  beforeEach(() => resetSessionHomesForTests(true));
 
   const homes = () =>
     new Map([
@@ -305,7 +305,7 @@ describe("Worker routes through a session's home", () => {
 });
 
 describe("Worker routes through a real Agent object", () => {
-  beforeEach(() => resetSessionHomes(true));
+  beforeEach(() => resetSessionHomesForTests(true));
 
   /** A model connection, so creating a session over HTTP succeeds (as test/chief.test.ts does). */
   const connectOpenAI = () =>
@@ -351,8 +351,8 @@ describe("Worker routes through a real Agent object", () => {
 
 describe("with the programme's switch off", () => {
   it("answers with owner and asks it nothing", async () => {
-    // resetSessionHomes with no argument is the production default: nothing records a home yet.
-    resetSessionHomes();
+    // resetSessionHomesForTests with no argument is the production default: nothing records a home yet.
+    resetSessionHomesForTests();
 
     const { env, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
 
@@ -366,7 +366,7 @@ describe("with the programme's switch off", () => {
   });
 
   it("serves every session route from owner, with no home lookup", async () => {
-    resetSessionHomes();
+    resetSessionHomesForTests();
 
     const { env, served, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
 
@@ -389,7 +389,7 @@ describe("with the programme's switch off", () => {
 });
 
 describe('a cached "no home" gates reads only', () => {
-  beforeEach(() => resetSessionHomes(true));
+  beforeEach(() => resetSessionHomesForTests(true));
 
   it("sends a message and an abort to a home recorded a moment ago", async () => {
     const homes = new Map<string, string>();

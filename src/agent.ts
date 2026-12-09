@@ -473,6 +473,7 @@ const CHILD_TOOLS: ReadonlySet<string> = new Set([
   "send_to_session",
   "task_status",
   "cancel_task",
+  "list_children",
 ]);
 
 /** The secrets, redaction fingerprint and chief one list build reads once. */
@@ -918,7 +919,10 @@ export class Agent extends DurableObject<Env> {
     this.transcripts = new TranscriptIndex(ctx.storage.sql, {
       harness: () => this.harness,
       storage: ctx.storage,
-      secrets: async () => [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())],
+      secrets: async () => [
+        ...(await Effect.runPromise(this.secrets())),
+        ...(await this.mcp.secrets()),
+      ],
     });
     this.sessionList = new SessionListStore(ctx.storage.sql, {
       storage: ctx.storage,
@@ -2935,7 +2939,7 @@ export class Agent extends DurableObject<Env> {
     run?: { first: EntryId; last: EntryId },
   ) {
     try {
-      const secrets = await this.ownerServices.secrets();
+      const secrets = await Effect.runPromise(this.secrets());
 
       await recordSessionStatus(
         this.harness,
@@ -3042,7 +3046,7 @@ export class Agent extends DurableObject<Env> {
 
   /** What every session title is redacted against: model credentials and stored MCP secrets. */
   private async titleSecrets() {
-    return [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())];
+    return [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
   }
 
   /**
@@ -3365,7 +3369,7 @@ export class Agent extends DurableObject<Env> {
 
   /** The redactor for this owner's secrets, and the repository `conversationId` works in. */
   private async papercutContext(conversationId?: ConversationId) {
-    const secrets = [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())];
+    const secrets = [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
 
     const state =
       conversationId && this.harness
@@ -4893,7 +4897,9 @@ export class Agent extends DurableObject<Env> {
         const state = await tx.doc(ConversationWorkspace, id);
         const previous = state.config;
 
-        selectRepository(state, { ...input, repository }, String(id));
+        // The checkout's branch is the session's public name, as when a session is created: one
+        // session must not end up with `dolly/session-<local id>` here and its public ID elsewhere.
+        selectRepository(state, { ...input, repository }, this.publicIdFor(id));
 
         return (
           previous?.repository !== state.config?.repository || previous?.ref !== state.config?.ref
@@ -7334,6 +7340,9 @@ export class Agent extends DurableObject<Env> {
 
   /** A pull request changed: rebuild just the stored rows that show it, then move the version. */
   private pullListChanged(key: string, cause: "writer:pull_refresh" | "writer:pull_webhook") {
+    // As `sessionsChanged`: the list and its pull rows are `owner`'s.
+    if (this.role === "session") return;
+
     try {
       this.sessionList.markPullDirty(key);
     } catch (error) {
@@ -9530,7 +9539,7 @@ export class Agent extends DurableObject<Env> {
     // The owner's secrets, whichever object serves the transcript: a session object holds none of
     // its own, and every transcript, history page, prompt index and stream read goes through here.
     // A failed lookup fails the read rather than serving text that was never redacted.
-    return Effect.promise(() => this.ownerServices.secrets()).pipe(
+    return this.secrets().pipe(
       Effect.map((secrets) => {
         const { value: view, redacted } =
           "entries" in value

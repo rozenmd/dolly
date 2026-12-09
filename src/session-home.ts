@@ -74,7 +74,7 @@ let routed = SESSION_OBJECTS;
  * cache holds settled answers only, never a promise owned by another request; production never
  * clears it, because an isolate's lifetime is the cache's lifetime.
  */
-export const resetSessionHomes = (objects = SESSION_OBJECTS) => {
+export const resetSessionHomesForTests = (objects = SESSION_OBJECTS) => {
   routed = objects;
   homes.clear();
   noHome.clear();

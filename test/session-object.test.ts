@@ -173,6 +173,7 @@ const CHILD_TOOLS: ReadonlySet<string> = new Set([
   "send_to_session",
   "task_status",
   "cancel_task",
+  "list_children",
 ]);
 
 const owner = () => env.AGENT.getByName("owner");
@@ -313,6 +314,19 @@ it("adopts exactly one conversation, idempotent on its spawn key", async () => {
     error: `This object already hosts ${publicId}`,
   });
   expect(await conversations(name)).toHaveLength(1);
+
+  // Two concurrent spawns in a fresh object are serialised: one creates the conversation, the
+  // other finds the record and is refused, so the object still holds exactly one.
+  const other = spawned();
+
+  const [first, second] = await Promise.all([
+    other.stub.adopt({ publicId: other.publicId, spawnKey: crypto.randomUUID(), model: MODEL }),
+    other.stub.adopt({ publicId: other.publicId, spawnKey: crypto.randomUUID(), model: MODEL }),
+  ]);
+
+  expect([first, second].filter((result) => "conversationId" in result)).toHaveLength(1);
+  expect([first, second].filter((result) => "error" in result)).toHaveLength(1);
+  expect(await conversations(other.name)).toHaveLength(1);
 
   // Evicted and restarted, it still knows which conversation is its own: the record is durable.
   await abortAllDurableObjects();
