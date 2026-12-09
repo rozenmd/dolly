@@ -580,6 +580,62 @@ it("delivers a worker's report to its parent once, and refuses any other session
   expect(record?.lastReportAt).toBeTypeOf("number");
 }, 30_000);
 
+it("spawns the worker from a parent's turn, through spawn_task", async () => {
+  let parentCalls = 0;
+
+  mockFetch(async (input, init) => {
+    const body = await sentBody(input, init);
+
+    // The parent's turn: spawn_task first, then its answer once the tool returned.
+    if (body.includes("Start a child")) {
+      parentCalls += 1;
+
+      return parentCalls === 1
+        ? toolCall("spawn_task", { prompt: "Child work" }, "spawn")
+        : answer("Spawned one.");
+    }
+
+    // The worker's own first run, in its own object.
+    return answer("Child done");
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+
+  expect(await owner().prompt(parent, "Start a child", crypto.randomUUID())).toMatchObject({
+    submissionId: expect.any(Number),
+  });
+
+  // The tool's own answer names the child by the public id it minted.
+  let publicId = "";
+
+  await vi.waitFor(
+    async () => {
+      const match = /Spawned task `([^`]+)`/.exec(await transcriptOf(owner(), parent));
+
+      expect(match).not.toBeNull();
+      publicId = match?.[1] ?? "";
+    },
+    { timeout: 10_000 },
+  );
+
+  const home = sessionObjectName(publicId);
+
+  expect(await owner().homeOf(publicId)).toBe(home);
+
+  // It ran there, with the worker briefing a spawned child gets, and not in `owner`.
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
+    .toContain("Child done");
+
+  expect((await userTurns(home))[0]).toContain("Child work");
+  expect(await conversations("owner")).toHaveLength(1);
+  expect(await owner().children(parent)).toMatchObject({
+    children: [expect.objectContaining({ id: publicId })],
+  });
+}, 30_000);
+
 it("turning the setting off strands nothing and makes the next spawn local", async () => {
   mockFetch(async () => answer("Still answering"));
 
