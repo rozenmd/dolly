@@ -33,6 +33,7 @@ const Cause = Schema.Literals([
   "writer:pull_open",
   "writer:pull_refresh",
   "writer:pull_webhook",
+  "writer:remote_facts",
 ]);
 
 export type ListBumpCause = typeof Cause.Type;

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
   configure,
@@ -212,6 +212,7 @@ import {
   spawnTitlePrompt,
   titlePrompt,
 } from "./session-title";
+import { liveStepKey, sessionActivity } from "./session-activity";
 import {
   claudeProvider,
   claudeCodeUpstream,
@@ -382,7 +383,7 @@ import {
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
 import { RowsMeter } from "./rows-meter";
-import type { SavedSession, SessionScope } from "./session-contracts";
+import { SavedSession, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -439,6 +440,15 @@ import {
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
 import { homeKey, publicIdOf, sessionObjectName } from "./session-home";
+import {
+  RemoteFacts,
+  remoteActivity,
+  remoteParentKey,
+  remoteProjection,
+  remoteRow,
+  type RemoteSessionsView,
+  type SessionFacts,
+} from "./session-facts";
 
 /** The model a new conversation starts with before its creator configures its own. */
 function placeholderModel(stored: string | null) {
@@ -488,6 +498,35 @@ export type BeginInput = {
   config: RemoteChildConfig;
 };
 
+/**
+ * A session object's own push sequence, in its own storage: a restart must not reuse a number
+ * `owner` already dropped as stale. Written just before each push; only a session object ever
+ * writes it.
+ */
+const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
+
+/** The RPC boundary of a push: a session object's facts, parsed before `owner` stores them. */
+const SessionFactsInput = Schema.Struct({
+  publicId: Schema.String,
+  seq: Schema.Int,
+  row: SavedSession,
+  running: Schema.Boolean,
+  activity: Schema.optional(Schema.String),
+  at: Schema.Number,
+});
+
+/** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
+const REMOTE_FACTS_COALESCE_MS = 250;
+
+/** A failed push is retried from the object's alarm, not in a tight loop. */
+const REMOTE_FACTS_RETRY_MS = 5_000;
+
+/** Activity is read at most this often while the session runs (as owner's feed does). */
+const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
+
+/** The live task states that make a session look running in the sidebar (sessions-feed.ts). */
+const REMOTE_LIVE_STATUSES: ReadonlySet<string> = new Set(["running", "waiting", "sleeping"]);
+
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
@@ -508,9 +547,6 @@ const DEPTH_KEY = "session-home:depth";
  */
 const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
-
-/** The parent `owner` recorded when it minted a session object's public id (childReport reads it). */
-const childParentKey = (publicId: string) => `child-parent:${publicId}`;
 
 /**
  * The stored setting behind session-object spawns (`settings:session-objects`): with it on,
@@ -858,6 +894,32 @@ export class Agent extends DurableObject<Env> {
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
   private sessionObjectsOn: boolean | undefined;
+  /** `owner`'s stored remote facts, cached in memory (session-facts.ts). Unused in a session object. */
+  private readonly remoteFacts: RemoteFacts;
+  /**
+   * A spawned session's parent, as the sidebar names it: `child-parent:` records the parent the
+   * way `publicIdFor` does (its conversation id in `owner`), while a sidebar row is named by the
+   * public alias (`session-alias:`). An alias never changes, so resolving one is remembered.
+   */
+  private readonly sidebarParents = new Map<string, string>();
+  /**
+   * A session object's coalesced facts push to `owner` (role `session` only): one in flight, the
+   * latest build wins, and a failed push waits for the alarm rather than spinning.
+   */
+  private factsTimer?: ReturnType<typeof setTimeout> | undefined;
+  private factsSending = false;
+  private factsPending = false;
+  private factsSeq: number | undefined;
+  private factsRetryAt: number | undefined;
+  /** Its own task-graph watch: a run starting or ending is a running-dot change. */
+  private factsGraph?: AbortController | undefined;
+  private factsRunning: boolean | undefined;
+  /** Its own live-doc watch: a step change while running is an activity change. */
+  private factsActivityStop?: (() => void) | undefined;
+  private factsActivityTimer?: ReturnType<typeof setTimeout> | undefined;
+  private factsActivityChecking = false;
+  private factsActivityText: string | undefined;
+  private factsActivityAt = 0;
   /**
    * The one child tool an adopted session keeps (`send_to_session`, reporting to its parent):
    * built only in role `session`, and kept in its conversation's tool list by `toolsHere`.
@@ -1030,7 +1092,7 @@ export class Agent extends DurableObject<Env> {
     // The session that spawned a remote child, from the record `create` keeps beside its home
     // (childReport reads the same key). `reach` asks this first, so an id that names nothing costs
     // one key read instead of a children-document read.
-    remoteParentOf: (publicId) => this.ctx.storage.get<string>(childParentKey(publicId)),
+    remoteParentOf: (publicId) => this.ctx.storage.get<string>(remoteParentKey(publicId)),
   });
   private readonly checkpointTask = workspaceCheckpoint(
     (sandboxId, turnId) => this.env.SANDBOX.getByName(sandboxId).checkpoint(turnId),
@@ -1059,6 +1121,7 @@ export class Agent extends DurableObject<Env> {
         ...(await this.mcp.secrets()),
       ],
     });
+    this.remoteFacts = new RemoteFacts(ctx.storage);
     this.sessionList = new SessionListStore(this.rows.sql, {
       storage: ctx.storage,
       build: (conversationId) => this.buildStoredRow(conversationId),
@@ -1276,18 +1339,129 @@ export class Agent extends DurableObject<Env> {
    * Whether any session object's home was ever recorded. The routing gate asks `owner` this instead
    * of reading `home:` on every request, so an instance that has never spawned a session object
    * keeps serving every request without a session-object read. The answer only turns true: a
-   * recorded home is never removed, so a true answer is kept for the isolate's life and a false one
-   * is a single storage get of the flag (no scan, no write), asked only as often as the gate's own
-   * short-lived negative cache allows.
+   * recorded home is never removed, so a true answer is kept for the instance's life, and a false
+   * one is the single storage get of the flag that taught this instance the answer (no scan, no
+   * write). `owner` is the only writer of the flag (`createRemoteChild` sets `homesRecorded` in
+   * the same instance), so a cached false never hides a home in production.
    */
   async hasHomes() {
     this.ownerOnly();
 
-    if (this.homesRecorded === true) return true;
+    return this.homesExist();
+  }
 
-    this.homesRecorded = (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
+  /** The one answer `hasHomes` and the remote-facts merge share: one flag read per instance. */
+  private async homesExist() {
+    this.homesRecorded ??= (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
 
     return this.homesRecorded;
+  }
+
+  /**
+   * One session object's facts, pushed by the object that hosts it (a session object calls this
+   * on its own coalesced schedule). `owner` is the only writer of the sidebar, but it has no
+   * conversation for a remote session, so the object sends the row it built from its own
+   * conversation, whether it runs, and what it is doing.
+   *
+   * Guarded by the recorded home: the id must have a `child-parent:` and a `home:` naming exactly
+   * its own object (`session-<public id>`), both read in one batched get. The contract's
+   * `RemoteFacts.save` keeps one key per remote session and writes only a strictly newer `seq`, so
+   * a duplicate, a retry or an out-of-order push changes nothing. A kept push then bumps the list
+   * and feed exactly as a local row change does, with the row projection the sidebar can apply
+   * without a rebuild. Nothing here moves or deletes stored data: a refused push writes nothing,
+   * and no path removes a fact.
+   */
+  async sessionFacts(input: SessionFacts): Promise<{ stored: boolean }> {
+    this.ownerOnly();
+
+    // The RPC boundary: a push that does not decode as facts stores nothing.
+    const facts = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
+
+    if (facts === undefined) return { stored: false };
+    const publicId = facts.publicId;
+
+    // One batched read: the parent is the authorization (a home with no recorded parent was never
+    // spawned here), and the home proves the id names this exact object rather than another one.
+    const recorded = await this.ctx.storage.get<string>([
+      remoteParentKey(publicId),
+      homeKey(publicId),
+    ]);
+
+    const parent = recorded.get(remoteParentKey(publicId));
+    const home = recorded.get(homeKey(publicId));
+
+    if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
+
+    if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
+      return { stored: false };
+
+    // The push itself proves a home exists: the list merge may trust the in-memory answer now,
+    // even on an instance that had not asked the routing gate yet.
+    this.homesRecorded = true;
+
+    this.sessionsVersionBump(
+      "writer:remote_facts",
+      [publicId],
+      [remoteActivity(facts)],
+      [remoteProjection(facts, await this.sidebarParentOf(parent), this.sessionList.counts())],
+    );
+
+    return { stored: true };
+  }
+
+  /**
+   * One remote session's row, for the per-session route a homed session serves from what its own
+   * object pushed (`/api/sessions/:id/row`). Undefined when nothing was pushed for it; the parent
+   * and the fields `owner` decides come from the contract's `remoteRow`, exactly as in a list.
+   */
+  async remoteSessionRow(publicId: string) {
+    this.ownerOnly();
+
+    const facts = await this.remoteFacts.one(publicId, this.homesRecorded === true);
+
+    if (facts === undefined) return undefined;
+
+    const recorded = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+    const parent = recorded === undefined ? undefined : await this.sidebarParentOf(recorded);
+
+    const row = remoteRow(facts, parent);
+
+    if (parent === undefined) return row;
+
+    const chief = (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.session;
+
+    // A session the chief spawned starts a workspace of its own (as a local one does): the row's
+    // own recorded workspace, which `remoteRow` drops because a scope usually decides it.
+    if (parent === chief)
+      return {
+        ...row,
+        ...(facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
+      };
+
+    // The workspace a local child joins: its root's, read from the parent's metadata as the list's
+    // lineage does. A parent recorded before workspaces existed is a workspace of its own id.
+    // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
+    const parentConversation =
+      recorded !== undefined && /^\d+$/.test(recorded)
+        ? (Number(recorded) as ConversationId)
+        : undefined;
+
+    const parentWorkspace =
+      parentConversation === undefined
+        ? undefined
+        : (await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(parentConversation)))
+            ?.workspaceId;
+
+    return { ...row, workspaceId: parentWorkspace ?? parent };
+  }
+
+  /** Tests and diagnostics only: the facts this isolate holds for one remote session. */
+  async remoteFact(publicId: string) {
+    this.ownerOnly();
+
+    if (!(await this.homesExist())) return undefined;
+
+    return this.remoteFacts.one(publicId, true);
   }
 
   /**
@@ -1432,7 +1606,7 @@ export class Agent extends DurableObject<Env> {
         createdAt: Date.now(),
       },
       [homeKey(publicId)]: sessionObjectName(publicId),
-      [childParentKey(publicId)]: input.parentPublicId,
+      [remoteParentKey(publicId)]: input.parentPublicId,
       [HOMES_KEY]: true,
     });
 
@@ -1528,7 +1702,7 @@ export class Agent extends DurableObject<Env> {
     if (!input.message.trim())
       return { ok: false as const, error: "Nothing to send (empty message)." };
 
-    const parentPublicId = await this.ctx.storage.get<string>(childParentKey(input.childPublicId));
+    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(input.childPublicId));
 
     if (parentPublicId === undefined)
       return {
@@ -1627,6 +1801,7 @@ export class Agent extends DurableObject<Env> {
 
           if (recorded) {
             this.adopted = recorded;
+            this.startRemoteFacts();
 
             // The control plane retried the spawn: the same answer, and no second conversation.
             return recorded.spawnKey === input.spawnKey
@@ -1711,6 +1886,7 @@ export class Agent extends DurableObject<Env> {
           );
 
           this.adopted = record;
+          this.startRemoteFacts();
 
           return { publicId: record.publicId, conversationId: String(conversation.id) };
         }),
@@ -1952,7 +2128,295 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** The newest `limit` entries of one conversation, oldest first: what `status` reads. */
+  // ── A session object's facts for `owner`'s sidebar ──
+
+  /**
+   * Start telling `owner` this session's facts: once, when the object starts (or adopts), and
+   * again from `remoteFactsChanged` at every point `owner` would bump its own list. Role `session`
+   * only: `owner` never pushes to itself, and a session object exists only once the setting has
+   * been used, so nothing here runs on an ordinary deployment.
+   */
+  private startRemoteFacts() {
+    if (this.role !== "session" || this.adopted === undefined) return;
+
+    // An instance that starts (or is evicted) after a failed push converges without a wake: it
+    // builds the facts now and only a newer `seq` is stored at the other end.
+    this.remoteFactsChanged();
+
+    if (this.factsGraph !== undefined) return;
+
+    const adopted = this.adopted;
+    const graph = (this.factsGraph = new AbortController());
+
+    void this.watchOwnRuns(adopted.conversation, graph)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.factsGraph === graph) this.factsGraph = undefined;
+      });
+  }
+
+  /**
+   * Watch this object's own task graph, as `owner`'s sidebar feed watches its own: a run starting
+   * or ending is the running dot, and a step inside a run may move the activity line. A session
+   * object is the only place a remote session's runs exist, so this is the only place that can
+   * notice them.
+   */
+  private async watchOwnRuns(id: ConversationId, graph: AbortController) {
+    const watch = await this.harness.watchTaskGraph(
+      withAbortSignal(graph.signal, BACKGROUND_CONTEXT),
+    );
+
+    if (graph.signal.aborted) {
+      void watch.stop();
+
+      return;
+    }
+
+    const runningIn = (value: typeof watch.value) =>
+      Object.values(value.tasks).some(
+        (task) =>
+          String(task.conversationId) === String(id) &&
+          !task.background &&
+          REMOTE_LIVE_STATUSES.has(task.state.status),
+      );
+
+    this.setRemoteRunning(id, runningIn(watch.value));
+
+    watch.start(async (call) => {
+      if (call.kind !== "value" || graph.signal.aborted) return;
+
+      this.setRemoteRunning(id, runningIn(call.value));
+    });
+
+    await watch.closed;
+  }
+
+  /** A run started or ended: the list's running dot moved. */
+  private setRemoteRunning(id: ConversationId, running: boolean) {
+    if (this.factsRunning === running) return;
+
+    this.factsRunning = running;
+
+    if (running) this.watchOwnActivity(id);
+    else this.stopOwnActivity();
+
+    this.remoteFactsChanged();
+  }
+
+  /** A change to the row, running state or activity: fold it into the next push. */
+  private remoteFactsChanged() {
+    if (this.role !== "session" || this.adopted === undefined) return;
+
+    this.factsPending = true;
+
+    // One timer at a time; a push already in flight takes the trailing edge instead.
+    if (this.factsTimer !== undefined || this.factsSending) return;
+
+    this.factsTimer = setTimeout(() => {
+      this.factsTimer = undefined;
+      void this.flushRemoteFacts();
+    }, REMOTE_FACTS_COALESCE_MS);
+  }
+
+  /**
+   * Send one coalesced push: the row, the running state and the activity, latest build wins. A
+   * push that fails leaves the facts pending and arms the object's alarm; a definitive refusal
+   * (no home recorded for it) is not retried, because there is nothing to converge on.
+   */
+  private async flushRemoteFacts() {
+    if (this.factsSending || !this.factsPending) return;
+
+    const adopted = this.adopted;
+
+    if (this.role !== "session" || adopted === undefined) return;
+
+    this.factsPending = false;
+    this.factsSending = true;
+
+    let retry = false;
+
+    try {
+      // A cold object has no sequence yet; a restart must not reuse one owner already dropped.
+      this.factsSeq ??= (await this.ctx.storage.get<number>(REMOTE_FACTS_SEQ_KEY)) ?? 0;
+
+      const facts = await this.buildRemoteFacts(adopted);
+
+      if (facts === undefined) return;
+
+      const seq = this.factsSeq + 1;
+
+      // Persist the number before the push: an eviction after the RPC must not let the next
+      // instance send a lower one and have owner drop its facts as stale.
+      await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
+      this.factsSeq = seq;
+
+      const result = await this.sendRemoteFacts({ ...facts, seq });
+
+      // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
+      // lost push, so it is not retried.
+      if (result !== undefined && result.stored === false) return;
+    } catch {
+      retry = true;
+      this.factsPending = true;
+      this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+      await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+    } finally {
+      this.factsSending = false;
+
+      // A change that arrived while this push was building or sending goes out next. A failed
+      // push waits for the alarm instead of spinning.
+      if (this.factsPending && !retry) this.remoteFactsChanged();
+    }
+  }
+
+  /**
+   * The one RPC a session object sends: its facts to `owner`. Its own method so the retry path
+   * can be exercised without pretending the control plane is down through the RPC receiver.
+   */
+  private sendRemoteFacts(facts: SessionFacts): Promise<{ stored: boolean }> {
+    return this.env.AGENT.getByName("owner").sessionFacts(facts);
+  }
+
+  /** This session's own row, built by the same builder as a local one, with its public id. */
+  private async buildRemoteFacts(
+    adopted: AdoptedSession,
+  ): Promise<Omit<SessionFacts, "seq"> | undefined> {
+    const running =
+      this.factsRunning ??
+      (await this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT));
+
+    const secrets = await this.titleSecrets();
+
+    const context: SessionRowContext = {
+      harness: this.harness,
+      storage: this.ctx.storage,
+      secrets,
+      redaction: await redactionFingerprint(secrets),
+      // The only name this session has outside its own object: there is no alias table here.
+      aliases: new Map([[adopted.conversation, adopted.publicId]]),
+      running: running ? new Set([adopted.conversation]) : new Set(),
+      reviews: new Map(),
+      backfill: false,
+      // A remote worker has no waits or schedule of its own; its parent is `owner`'s record.
+      pending: async () => ({ scheduled: 0 }),
+      state: { mutated: false },
+    };
+
+    // The owner edge is absent in this object (an adopted conversation is ownerless): `owner`
+    // adds the parent from its own `child-parent:` record when it merges the row.
+    const built = await buildSessionRow(context, adopted.conversation, { parent: undefined });
+
+    if (built === undefined) return undefined;
+
+    const facts: Omit<SessionFacts, "seq"> = {
+      publicId: adopted.publicId,
+      row: built.row,
+      running: built.row.running === true,
+      at: Date.now(),
+    };
+
+    if (built.row.running === true && built.row.activity !== undefined)
+      facts.activity = built.row.activity;
+
+    return facts;
+  }
+
+  /** Watch the live doc of a running session: a step change may move its activity line. */
+  private watchOwnActivity(id: ConversationId) {
+    if (this.factsActivityStop !== undefined) return;
+
+    let stopped = false;
+    let stopWatch: (() => void) | undefined;
+
+    const stop = () => {
+      stopped = true;
+      stopWatch?.();
+      clearTimeout(this.factsActivityTimer);
+      this.factsActivityTimer = undefined;
+      this.factsActivityStop = undefined;
+    };
+
+    this.factsActivityStop = stop;
+
+    void (async () => {
+      const watch = await this.harness
+        .watchDoc(LiveDoc, id, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+
+      if (watch === undefined) {
+        if (this.factsActivityStop === stop) this.factsActivityStop = undefined;
+
+        return;
+      }
+
+      if (stopped) {
+        void watch.stop();
+
+        return;
+      }
+
+      stopWatch = () => void watch.stop();
+
+      let key = liveStepKey(watch.value);
+
+      watch.start(async (call) => {
+        if (call.kind !== "value" || stopped) return;
+
+        const next = liveStepKey(call.value);
+
+        if (next === key) return;
+        key = next;
+        this.scheduleOwnActivity(id);
+      });
+
+      // The first line of the run is already being pushed by setRemoteRunning.
+    })();
+  }
+
+  private stopOwnActivity() {
+    this.factsActivityStop?.();
+    this.factsActivityStop = undefined;
+    clearTimeout(this.factsActivityTimer);
+    this.factsActivityTimer = undefined;
+    this.factsActivityText = undefined;
+  }
+
+  /** One activity check per throttle window, as owner's feed schedules its own. */
+  private scheduleOwnActivity(id: ConversationId) {
+    if (this.factsActivityTimer !== undefined || this.factsActivityChecking) return;
+
+    const wait = Math.max(0, this.factsActivityAt + REMOTE_ACTIVITY_THROTTLE_MS - Date.now());
+
+    this.factsActivityTimer = setTimeout(() => {
+      this.factsActivityTimer = undefined;
+      void this.checkOwnActivity(id);
+    }, wait);
+  }
+
+  /**
+   * Read the activity line and push only when it changed. A failed read leaves the previous line
+   * alone: it is pushed again with the next step, and the run's end clears it.
+   */
+  private async checkOwnActivity(id: ConversationId) {
+    if (this.factsActivityChecking || this.factsRunning !== true) return;
+
+    this.factsActivityAt = Date.now();
+    this.factsActivityChecking = true;
+
+    try {
+      const text = await sessionActivity(this.harness, id, await this.titleSecrets());
+
+      if (text === this.factsActivityText) return;
+
+      this.factsActivityText = text;
+      this.remoteFactsChanged();
+    } catch {
+      // Best effort: the next step or the run's end will push again.
+    } finally {
+      this.factsActivityChecking = false;
+    }
+  }
+
   private async recentEntries(id: ConversationId, limit: number) {
     const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
 
@@ -3757,6 +4221,10 @@ export class Agent extends DurableObject<Env> {
 
     yield* this.arm(this.harness.wake());
     this.rows.scope("run", () => this.harness.resume());
+
+    // A session object's one job beyond its own conversation: tell `owner` the row, running state
+    // and activity it cannot see. A no-op in `owner` and before an adoption.
+    this.startRemoteFacts();
   });
 
   /** What may wake a session by itself, for its listed `waitingOn` (session-status.ts). */
@@ -4274,11 +4742,15 @@ export class Agent extends DurableObject<Env> {
           ...[...this.fallbackReturns.values()].map((entry) => entry.at),
         );
 
+        // A session object's failed facts push retries here: one coalesced RPC, never a spin.
+        const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
+
         const at = Math.min(
           harnessAt ?? Infinity,
           automationAt,
           sessionListAt,
           fallbackAt,
+          factsAt,
           this.draftWatchAt,
         );
 
@@ -4306,6 +4778,18 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:fallback", () => this.returnFromFallback(entry.id, now)),
               );
             }
+
+          // A facts push that failed retries here, once per retry window, until `owner` has it.
+          if (
+            this.role === "session" &&
+            this.factsRetryAt !== undefined &&
+            this.factsRetryAt <= now
+          ) {
+            this.factsRetryAt = undefined;
+            yield* Effect.promise(() =>
+              this.rows.scope("alarm:remote_facts", () => this.flushRemoteFacts()),
+            );
+          }
 
           // Everything below is `owner`'s: automations fire once for the whole instance, the list
           // table has one home, and the draft sweep watches pull requests no session object owns.
@@ -8176,9 +8660,13 @@ export class Agent extends DurableObject<Env> {
     ids?: readonly string[],
     activity?: readonly ActivityChange[],
   ) {
-    // The list is `owner`'s, and a session object never drains a mark: it keeps the conversation
-    // metadata those writers record, but no dirty row, generation or feed announcement.
-    if (this.role === "session") return;
+    // A session object has no list, dirty row, generation or feed: its list is `owner`'s, and
+    // every change a local row would publish is a fact it pushes instead.
+    if (this.role === "session") {
+      this.remoteFactsChanged();
+
+      return;
+    }
 
     this.markSessionsDirty(ids);
     this.sessionsVersionBump(cause, ids, activity);
@@ -8249,8 +8737,14 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async applyRowsChanged(cause: ListBumpCause, ids: readonly string[], pinChanged = false) {
-    // As `sessionsChanged`: a session object writes no list row, so it marks none dirty.
-    if (this.role === "session" || !ids.length) return;
+    // As `sessionsChanged`: a session object writes no local row, so it pushes its facts instead.
+    if (this.role === "session") {
+      this.remoteFactsChanged();
+
+      return;
+    }
+
+    if (!ids.length) return;
 
     this.markSessionsDirty(ids);
 
@@ -8547,6 +9041,7 @@ export class Agent extends DurableObject<Env> {
       scope,
       only,
       globals.chiefTitle,
+      await this.remoteSessionFacts(),
     );
 
     const expiresAt = listed.built.reduce(
@@ -8645,7 +9140,7 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    const served = this.sessionList.serve(scope);
+    const served = this.sessionList.serve(scope, await this.remoteSessionFacts());
 
     const sessions = assembleServed(served, globals.chief?.session);
 
@@ -8743,7 +9238,7 @@ export class Agent extends DurableObject<Env> {
       this.sessionList.ready(globals.redaction) &&
       moved === 0 &&
       this.sessionList.dirtyCount() === 0
-        ? this.serveStored(scope, only, globals)
+        ? await this.serveStored(scope, only, globals)
         : undefined;
 
     const live = await this.liveSessions(scope, only, globals);
@@ -8765,16 +9260,57 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** What the stored rows say for one scope, without rebuilding anything. */
-  private serveStored(scope: SessionScope, only: string | undefined, globals: ListGlobals) {
-    const served = this.sessionList.serve(scope);
+  private async serveStored(scope: SessionScope, only: string | undefined, globals: ListGlobals) {
+    const served = this.sessionList.serve(scope, await this.remoteSessionFacts());
 
     if (only !== undefined) {
       const entry = served.entries.find((row) => row.id === only);
 
-      return entry ? assembleServed({ ...served, entries: [entry] }, globals.chief?.session) : [];
+      return entry
+        ? assembleServed({ ...served, entries: [entry] }, globals.chief?.session, only)
+        : assembleServed({ ...served, entries: [] }, globals.chief?.session, only);
     }
 
     return assembleServed(served, globals.chief?.session);
+  }
+
+  /**
+   * The remote sessions' facts for one list build: the cached in-memory `hasHomes` answer, never
+   * an awaited `hasHomes()` on the list path. Undefined while nothing is homed, and then the
+   * merge and the serve path do exactly what they did before session objects existed.
+   */
+  private async remoteSessionFacts(): Promise<RemoteSessionsView | undefined> {
+    const view = await this.remoteFacts.view(this.homesRecorded === true);
+
+    if (view === undefined) return undefined;
+
+    const parents = new Map<string, string>();
+
+    for (const [publicId, parent] of view.parents)
+      parents.set(publicId, await this.sidebarParentOf(parent));
+
+    return { facts: view.facts, parents };
+  }
+
+  /**
+   * The sidebar row id of a spawned session's parent: the alias `createSession` wrote for its
+   * conversation, or the recorded value itself when there is none (a session known only by its
+   * canonical id, which the sidebar lists by that id too).
+   */
+  private async sidebarParentOf(parent: string) {
+    const remembered = this.sidebarParents.get(parent);
+
+    if (remembered !== undefined) return remembered;
+
+    const alias = /^\d+$/.test(parent)
+      ? await this.ctx.storage.get<string>(`session-alias:${parent}`)
+      : undefined;
+
+    const sidebar = alias ?? parent;
+
+    this.sidebarParents.set(parent, sidebar);
+
+    return sidebar;
   }
 
   /** The conversation a public session ID names: a stored row, its alias, or a bare canonical ID. */
