@@ -574,9 +574,7 @@ it("delivers a worker's report to its parent once, and refuses any other session
       BACKGROUND_CONTEXT,
     );
 
-    return Object.values(children?.children ?? {}).find(
-      (child) => String(child.id) === publicId,
-    );
+    return Object.values(children?.children ?? {}).find((child) => String(child.id) === publicId);
   });
 
   expect(record?.lastReportAt).toBeTypeOf("number");
