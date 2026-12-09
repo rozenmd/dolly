@@ -13,9 +13,11 @@ import type { ConversationId, Cursor, TaskQuery, Tx } from "@earendil-works/pi-d
  *   {status, kind}                            every row of that kind
  *   {status} alone                            tasks_by_status (status, id): the live rows only
  *
- * So the filters run here, on the page's records, and only the status (and a conversation, when
- * the caller has one) reaches the query. Every caller pages to the end exactly as before: a page
- * that holds no match keeps its cursor moving, so a match on a later page is still found.
+ * So the filters run here, on the page's records, and only the status reaches the query: the
+ * conversation too, because `{conversationId, status}` is answered from `tasks_by_conversation`,
+ * which holds every task that conversation ever created. Every caller pages to the end exactly as
+ * before: a page that holds no match keeps its cursor moving, so a match on a later page is still
+ * found.
  */
 
 /** One live task, as `scanTasks` returns it. */
@@ -24,7 +26,6 @@ export type LiveTask = Awaited<ReturnType<Tx["scanTasks"]>>["items"][number];
 /** The task a caller is looking for: a status, and the fields `scanTasks` cannot filter cheaply. */
 export type LiveTaskQuery = {
   readonly status: NonNullable<TaskQuery["status"]>;
-  /** The conversation the task runs in, when the caller knows it: it narrows the scan. */
   readonly conversationId?: ConversationId;
   readonly background?: boolean;
   readonly kind?: string;
@@ -35,7 +36,12 @@ const PAGE = 100;
 
 /** Whether a stored task matches the filters that must not reach the query. */
 function matches(task: LiveTask, query: LiveTaskQuery) {
-  if (query.background !== undefined && task.background !== query.background) return false;
+  // A record written before the field existed has no background, and SQL compares a NULL as false.
+  if (query.background !== undefined && (task.background ?? false) !== query.background)
+    return false;
+
+  if (query.conversationId !== undefined && task.conversationId !== query.conversationId)
+    return false;
 
   return query.kind === undefined || task.kind === query.kind;
 }
@@ -43,18 +49,15 @@ function matches(task: LiveTask, query: LiveTaskQuery) {
 /**
  * The first `wanted` live tasks matching `query` (all of them by default), oldest first.
  *
- * The query carries the status and, when given, the conversation: `tasks_by_status` and
- * `tasks_by_conversation` are the indexes that hold live rows. `background` and `kind` are
- * applied to each page's records, and the cursor keeps paging while more pages hold candidates,
- * so a match on the last page is found just as it was with the filters in the query.
+ * The query carries the status alone, so it reads the object's live rows whatever its history.
+ * The conversation, `background` and `kind` are applied to each page's records, and the cursor
+ * keeps paging while more pages hold candidates, so a match on the last page is found just as it
+ * was with the filters in the query.
  */
 export async function scanLive(tx: Tx, query: LiveTaskQuery, wanted = Infinity) {
   const items: LiveTask[] = [];
 
-  const scan: TaskQuery = {
-    status: query.status,
-    ...(query.conversationId !== undefined && { conversationId: query.conversationId }),
-  };
+  const scan: TaskQuery = { status: query.status };
 
   let cursor: Cursor | undefined;
 

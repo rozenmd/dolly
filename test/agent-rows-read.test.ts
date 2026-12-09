@@ -5,7 +5,7 @@ import { LiveDoc, type ConversationId, type Cursor, type TaskId } from "@earendi
 import * as Effect from "effect/Effect";
 import { beforeEach, expect, it } from "vite-plus/test";
 import type { Agent } from "../src/agent";
-import { Anchor, Children, SessionIndex } from "../src/coordination";
+import { Anchor, Children, SessionIndex, isWorking, pendingDelivery } from "../src/coordination";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { signIn } from "./session";
@@ -401,17 +401,31 @@ async function markRunning(
   }
 }
 
-/** Terminal task rows: every phase change of every session's history leaves one behind. */
-async function seedTaskHistory(storage: DurableObjectStorage, count: number) {
+/**
+ * Terminal task rows in one conversation: every phase change of a session's history leaves one
+ * behind, and a long-lived session keeps every one of them.
+ */
+async function seedTaskHistory(
+  storage: DurableObjectStorage,
+  count: number,
+  conversation: ConversationId,
+) {
   const first = TERMINAL_TASK_IDS;
 
-  // One statement: 20k separate execs would make the seed, not the read, the slow part.
+  // One statement: thousands of separate execs would make the seed, not the read, the slow part.
   storage.sql.exec(
     `INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
      WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?)
-     SELECT ? + n, 1, 'pi.generation', 'terminal', 0, 0, '{}' FROM seq`,
+     SELECT ? + n, ?, 'pi.generation', 'terminal', 0, 0,
+       json_object('id', ? + n, 'conversationId', ?, 'kind', 'pi.generation',
+         'state', json_object('status', 'terminal', 'phase', 'done'),
+         'background', json(false), 'createdAt', 1)
+     FROM seq`,
     count,
     first,
+    Number(conversation),
+    first,
+    Number(conversation),
   );
 }
 
@@ -558,7 +572,9 @@ it("keeps every operation within 1.5x of its no-history cost at 20,000 finished 
     await runInDurableObject(OWNER(), (held) => held.sessionsPage("all"));
 
     if (history)
-      await runInDurableObject(OWNER(), (_, state) => seedTaskHistory(state.storage, history));
+      await runInDurableObject(OWNER(), (_, state) =>
+        seedTaskHistory(state.storage, history, seeded.parent),
+      );
 
     reports[label] = await operations(agent, seeded);
     lines.push(`\n── ${label} (${history} finished tasks)`, table(reports[label]!));
@@ -583,67 +599,43 @@ it("keeps every operation within 1.5x of its no-history cost at 20,000 finished 
   }
 }, 300_000);
 
-/** The SQL the library's `scanTasks` builds for a query, so a plan can be asked for it. */
-function taskScanSql(query: { status: string; conversationId?: number }) {
-  const clauses = ["id > -1"];
-  const params: (string | number)[] = [];
-
-  if (query.conversationId !== undefined) {
-    clauses.push("conversation_id = ?");
-    params.push(query.conversationId);
-  }
-
-  clauses.push("status = ?");
-  params.push(query.status);
-
-  // SAFETY: the placeholders the clauses added take exactly these bindings, then the page limit.
-  const bindings = [...params, 101] as never[];
-
-  return {
-    sql: `SELECT record FROM tasks WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`,
-    params: bindings,
-  };
-}
-
-it("reads only the status's rows for every live-task scan", async () => {
+it("reads only the live rows for every live-task scan, whatever the conversation's history", async () => {
   await restart();
 
   const result = await runInDurableObject(OWNER(), async (held, state) => {
     const seeded = await seed(held, 20, 20);
 
     await markRunning(held, seeded.running.slice(0, 2));
-    // 20,000 finished tasks in the seeded conversation: what a busy object accumulates in weeks.
-    await seedTaskHistory(state.storage, 20_000);
+
+    // A real conversation with a long finished history: the parent, which `isWorking` and
+    // `pendingDelivery` are asked about, keeps 5,000 tasks it finished.
+    await seedTaskHistory(state.storage, 5_000, seeded.parent);
+
     await held.sessionsPage("all");
 
-    const exec = state.storage.sql.exec.bind(state.storage.sql);
-    const live = seeded.conversations[0]!;
-
-    const plan = (query: { status: string; conversationId?: number }) => {
-      const { sql, params } = taskScanSql(query);
-
-      return exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params)
-        .toArray()
-        .map((row) => row.detail)
-        .join("; ");
-    };
+    const live = seeded.running[0]!;
 
     const scans = await measure(() =>
       held["harness"].commit(async (tx) => {
         const { scanLive, anyLive } = await import("../src/task-scans");
-        const rows: Record<string, number> = {};
+        const found: Record<string, number> = {};
 
         // `runningSessions`, per status: every live task, not the object's history.
         for (const status of ["running", "waiting", "sleeping"] as const)
-          rows[`scanLive {status: ${status}, background: false}`] = (
+          found[`scanLive {status: ${status}, background: false}`] = (
             await scanLive(tx, { status, background: false })
           ).items.length;
 
-        rows["scanLive {status: waiting, kind}"] = (
+        found["scanLive {status: waiting, kind}"] = (
           await scanLive(tx, { status: "waiting", kind: "app.first-message" })
         ).items.length;
 
-        rows["anyLive {conversationId, status, background}"] = (await anyLive(tx, {
+        // The conversation with 5,000 finished tasks: the scans behind `isWorking` and
+        // `pendingDelivery`, which run per id over a subtree.
+        found["isWorking"] = (await isWorking(tx, seeded.parent)) ? 1 : 0;
+        found["isWorking (running worker)"] = (await isWorking(tx, live)) ? 1 : 0;
+        found["pendingDelivery"] = (await pendingDelivery(tx, seeded.parent)) ? 1 : 0;
+        found["anyLive {conversationId, status, background}"] = (await anyLive(tx, {
           conversationId: live,
           status: "running",
           background: false,
@@ -651,35 +643,20 @@ it("reads only the status's rows for every live-task scan", async () => {
           ? 1
           : 0;
 
-        rows["anyLive {conversationId, status, kind}"] = (await anyLive(tx, {
-          conversationId: live,
-          status: "waiting",
-          kind: "app.first-message",
-        }))
-          ? 1
-          : 0;
-
-        return rows;
+        return found;
       }, BACKGROUND_CONTEXT),
     );
 
-    return {
-      planStatus: plan({ status: "running" }),
-      planConversation: plan({ status: "running", conversationId: Number(live) }),
-      scans,
-    };
+    return { scans, live };
   });
 
   console.log(
-    `local Miniflare, 20,000 finished tasks, 25 live\n` +
-      `status-only scan plan: ${result.planStatus}\n` +
-      `conversation+status plan: ${result.planConversation}\n` +
+    `local Miniflare, 5,000 finished tasks in the measured conversation, 25 live\n` +
       `live-task scans (rows read in total): ${result.scans.rowsRead} for ${result.scans.statements} statements`,
   );
 
-  // The status's rows only: two running, and no finished task is ever stepped.
-  expect(result.planStatus).toContain("tasks_by_status (status=?");
-  expect(result.planConversation).toContain("tasks_by_conversation (conversation_id=?");
+  // Bounded by the object's live tasks, not by the conversation's 5,000 finished ones: five
+  // status-only scans plus four conversation-scoped ones cannot read the history.
   expect(result.scans.rowsRead).toBeLessThan(200);
 }, 120_000);
 
