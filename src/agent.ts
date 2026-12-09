@@ -483,7 +483,8 @@ const SLACK_SUBMISSIONS_SCANNED = 200;
 const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
 /** One Slack message's identity: its ts is unique within its channel, not across channels. */
-const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
+const slackOriginId = (origin: Pick<SlackOrigin, "channel" | "message">) =>
+  `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -3877,6 +3878,13 @@ export class Agent extends DurableObject<Env> {
         (one) => now - one.at < SLACK_THREAD_QUIET_MS,
       );
 
+      // One turn may hand the same Slack message to the same source twice (a spawned task, then
+      // a message to it). The message is queued once already, and a second link would let its
+      // second report post a second answer: a Slack message gets one routed result.
+      const messageId = slackOriginId({ channel: message.channel, message: message.ts });
+
+      if (waiting.some((one) => slackOriginId(one) === messageId)) return;
+
       // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
       // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
       const child = source.child || waiting[0]?.child;
@@ -3900,8 +3908,11 @@ export class Agent extends DurableObject<Env> {
    * than in the relay task keeps a report that arrives while the relay is still running from
    * being posted a second time.
    *
-   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
-   * this run sits behind it, so one answer cannot use up the work it has just handed over.
+   * Only the oldest link of a source is ever read, so only that message is used up by this
+   * answer; but it goes from every source's queue, and from wherever it waits in it, because a
+   * session still owing an older message would otherwise answer this one again from a later
+   * report. A link recorded during this run sits behind the used one, so one answer cannot use up
+   * the work it has just handed over.
    */
   private async consumeSlackOrigins(keys: readonly string[]) {
     if (!keys.length) return;
@@ -3917,13 +3928,12 @@ export class Agent extends DurableObject<Env> {
         if (oldest) used.add(slackOriginId(oldest));
       }
 
-      // The same Slack message routed to several sources is used up for all of them.
+      // The same Slack message routed to several sources is used up for all of them, wherever
+      // its link waits.
       for (const [key, waiting] of Object.entries(state.origins)) {
-        const [oldest] = waiting;
+        const kept = waiting.filter((origin) => !used.has(slackOriginId(origin)));
 
-        if (!oldest || !used.has(slackOriginId(oldest))) continue;
-
-        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        if (kept.length) state.origins[key] = kept;
         else delete state.origins[key];
       }
     }, BACKGROUND_CONTEXT);
