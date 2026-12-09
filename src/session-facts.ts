@@ -42,11 +42,12 @@ export const REMOTE_FACTS_PREFIX = "remote-facts:";
 export const remoteFactsKey = (publicId: string) => `${REMOTE_FACTS_PREFIX}${publicId}`;
 
 /**
- * How many `remote-facts:` keys one isolate reads when it first lists them: the same 1000
- * `storage.list` returns per call. A bound, not a scan: the read happens on the first list build
- * that has homes in an isolate, and every push after it updates the in-memory copy instead.
+ * The most `remote-facts:` keys one `storage.list` call returns: the page size of the prefix read,
+ * not a cap on how many sessions are listed. `RemoteFacts` reads every page once per isolate (the
+ * keys are never deleted, so pages only grow at the end), which is why the 1001st remote session
+ * is listed by the second page rather than silently left out of the sidebar.
  */
-export const REMOTE_FACTS_LIMIT = 1_000;
+export const REMOTE_FACTS_PAGE = 1_000;
 
 /** `child-parent:<public id>`: the session `owner` recorded as the parent when it minted the home. */
 export const REMOTE_PARENT_PREFIX = "child-parent:";
@@ -152,6 +153,8 @@ function inScope(row: SavedSession, scope: SessionScope | undefined) {
 export type MergeRemoteRowsOptions = {
   /** The scope being served: a remote row is filtered by the same rules as a local one. */
   scope?: SessionScope | undefined;
+  /** The one row a deep link asked for; every other remote row is left out. */
+  only?: string | undefined;
   /** The page size, applied after ordering, so a page holds the same rows on every path. */
   limit?: number | undefined;
 };
@@ -202,6 +205,10 @@ export function mergeRemoteRows(
     // Every edge, so a page's ancestry resolves even when the row itself is out of the page.
     lineage.set(facts.publicId, { ...(parentId !== undefined && { parentId }) });
 
+    // The local side of a deep link is already filtered by the caller (`listSessions` builds the
+    // one row it was asked for), so `only` here only narrows the remote rows.
+    if (options.only !== undefined && facts.publicId !== options.only) continue;
+
     if (listed.has(facts.publicId)) continue;
 
     const row = remoteRow(facts, parentId);
@@ -224,10 +231,10 @@ export function mergeRemoteRows(
 /**
  * `owner`'s stored remote facts, cached in memory per isolate.
  *
- * The first read behind a true `hasHomes()` lists the `remote-facts:` prefix once (bounded by
- * REMOTE_FACTS_LIMIT) and fills in the parents it does not have yet, in batched gets; every later
- * list build and every push after it is served from memory. While nothing is homed every caller
- * passes `homes: false` and this class reads nothing at all.
+ * The first read behind a true `hasHomes()` lists the whole `remote-facts:` prefix (paged by
+ * REMOTE_FACTS_PAGE, every page so no session is left out) and fills in the parents it does not
+ * have yet in batched gets; every later list build and every push after it is served from memory.
+ * While nothing is homed every caller passes `homes: false` and this class reads nothing at all.
  */
 export class RemoteFacts {
   private readonly facts = new Map<string, SessionFacts>();
@@ -236,10 +243,12 @@ export class RemoteFacts {
   private readonly checked = new Set<string>();
   private loaded = false;
   private loading: Promise<void> | undefined;
+  /** The facts as a list, rebuilt on a push rather than on every list build. */
+  private listed: readonly SessionFacts[] | undefined;
 
   constructor(
     private readonly storage: DurableObjectStorage,
-    private readonly limit = REMOTE_FACTS_LIMIT,
+    private readonly page = REMOTE_FACTS_PAGE,
   ) {}
 
   /**
@@ -257,11 +266,17 @@ export class RemoteFacts {
 
     await this.loadParents();
 
-    return { facts: [...this.facts.values()], parents: this.parents };
+    this.listed ??= [...this.facts.values()];
+
+    return { facts: this.listed, parents: this.parents };
   }
 
-  /** The facts this isolate holds for one session, once it has listed them. */
-  get(publicId: string) {
+  /** One session's facts for a deep link, from the cache `view` filled. */
+  async one(publicId: string, homes: boolean): Promise<SessionFacts | undefined> {
+    if (!homes) return undefined;
+
+    await this.load();
+
     return this.facts.get(publicId);
   }
 
@@ -290,6 +305,7 @@ export class RemoteFacts {
     if (!newer(facts, this.facts.get(facts.publicId))) return false;
 
     this.facts.set(facts.publicId, facts);
+    this.listed = undefined;
 
     return true;
   }
@@ -301,17 +317,19 @@ export class RemoteFacts {
     this.checked.clear();
     this.loaded = false;
     this.loading = undefined;
+    this.listed = undefined;
   }
 
-  /** List the prefix once per isolate. A failed read leaves the cache cold, so the next asks again. */
+  /**
+   * List the prefix once per isolate, every page: the keys are never deleted, so paging from one
+   * short page to the next cannot skip or repeat a session. A failed read leaves the cache cold,
+   * so the next list build asks again.
+   */
   private load() {
     if (this.loaded) return Promise.resolve();
 
-    this.loading ??= this.storage
-      .list<SessionFacts>({ prefix: REMOTE_FACTS_PREFIX, limit: this.limit })
-      .then((page) => {
-        for (const [key, value] of page) this.remember(storedFacts(key, value));
-
+    this.loading ??= this.listAll()
+      .then(() => {
         this.loaded = true;
       })
       .finally(() => {
@@ -319,6 +337,22 @@ export class RemoteFacts {
       });
 
     return this.loading;
+  }
+
+  private async listAll() {
+    let start: string | undefined;
+
+    do {
+      const page: Map<string, SessionFacts> = await this.storage.list<SessionFacts>({
+        prefix: REMOTE_FACTS_PREFIX,
+        startAfter: start,
+        limit: this.page,
+      });
+
+      for (const [key, value] of page) this.remember(storedFacts(key, value));
+
+      start = page.size === this.page ? [...page.keys()].at(-1) : undefined;
+    } while (start);
   }
 
   /** The parents of the facts held now, in batched gets (`storage.get` takes 128 keys at most). */
