@@ -83,11 +83,11 @@ export const resetSessionHomes = () => {
 export async function agentFor(env: Env, sessionId: string): Promise<DurableObjectStub<Agent>> {
   boundCaches();
 
-  const owner = env.AGENT.getByName(OWNER);
   const home = homes.get(sessionId);
 
   if (home !== undefined) return env.AGENT.getByName(home);
 
+  const owner = env.AGENT.getByName(OWNER);
   const trustedUntil = noHome.get(sessionId);
 
   if (trustedUntil !== undefined && trustedUntil > Date.now()) return owner;
