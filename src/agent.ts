@@ -476,7 +476,8 @@ export type AdoptInput = {
 
 /**
  * What `owner` tells a session object to write before its session's first run: the workspace and
- * config the spawn built, the tools it may use, its title, and its first prompt (`begin`).
+ * config the spawn built, the tools it may use, its title, and its first prompt (`begin`). The
+ * spawn's depth is not here: it is recorded once, by `adopt`, with the adoption record.
  */
 export type BeginInput = {
   /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
@@ -485,23 +486,26 @@ export type BeginInput = {
   requestId: string;
   prompt: string;
   config: RemoteChildConfig;
-  mode: string;
-  /** The spawning parent's depth; this session is `parentDepth + 1` hops out (see AdoptInput). */
-  parentDepth: number;
 };
 
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
 
-/** This session's spawn depth, in its own storage: what its first `begin` recorded. */
+/**
+ * This session's spawn depth, in its own storage: one hop further out than its parent. Written once,
+ * with the adoption record, and read by the loop guard a later change adds before a session object
+ * may spawn: this PR still refuses `spawn_task` in one.
+ */
 const DEPTH_KEY = "session-home:depth";
 
-/** The `begin` that wrote this object's workspace and first prompt, so a retry converges on one. */
-const BEGIN_KEY = "session-home:begin";
-
-/** One spawn `owner` ran, by its idempotency key: the public id it minted and what it recorded. */
-const spawnKeyFor = (spawnKey: string) => `spawn:${spawnKey}`;
+/**
+ * One spawn `owner` ran, by its parent and idempotency key: the public id it minted and what it
+ * recorded. The registry is per parent, so the key is too: the same client request id from two
+ * sessions must not hand one parent the other's child.
+ */
+const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
+  `spawn:${parentPublicId}:${spawnKey}`;
 
 /** The parent `owner` recorded when it minted a session object's public id (childReport reads it). */
 const childParentKey = (publicId: string) => `child-parent:${publicId}`;
@@ -836,6 +840,13 @@ export class Agent extends DurableObject<Env> {
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
   /** One adoption at a time: concurrent spawns must not each create a conversation. */
   private readonly adoptionPermit = Semaphore.makeUnsafe(1);
+  /**
+   * One remote create at a time. A create reads its spawn key before it writes it, so two concurrent
+   * creates for one key (the route called twice with the same request id) would otherwise mint two
+   * public IDs and deliver two first prompts. Spawns are user actions, so one permit for all of them
+   * costs nothing and needs no per-key bookkeeping.
+   */
+  private readonly remoteCreatePermit = Semaphore.makeUnsafe(1);
   /** `hasHomes()`'s answer for this instance: the flag is only ever set, so a miss is re-read. */
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
@@ -999,16 +1010,13 @@ export class Agent extends DurableObject<Env> {
       this.spawnTitles.set(key, titling);
       this.ctx.waitUntil(titling);
     },
-    // A session's name outside this object: `owner` mints it, and a session object adopted it. The
-    // child's briefing and its checkout are named after it, never after the local conversation ID.
-    // A session the owner created is named by the UUID alias it was created with (`session:<id>`
-    // maps it to the conversation, `session-alias:<conversation>` back); one that was spawned here
-    // has no alias and is named by its conversation ID, exactly as the sidebar names it.
-    publicId: async (id) => {
-      const conversation = String(id);
-
-      return (await this.ctx.storage.get<string>(`session-alias:${conversation}`)) ?? conversation;
-    },
+    // The name a session's sandboxes and branches are named by, and the name a child addresses its
+    // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
+    // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
+    // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
+    // because that object's conversation ID collides with `owner`'s. The UUID alias a session the
+    // owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    publicId: (id) => Promise.resolve(this.publicIdFor(id)),
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
     remote: this.remoteSessions(),
@@ -1257,7 +1265,9 @@ export class Agent extends DurableObject<Env> {
    * Whether any session object's home was ever recorded. The routing gate asks `owner` this instead
    * of reading `home:` on every request, so an instance that has never spawned a session object
    * keeps serving every request without a session-object read. The answer only turns true: a
-   * recorded home is never removed, so a false answer is checked again, and a true one is kept.
+   * recorded home is never removed, so a true answer is kept for the isolate's life and a false one
+   * is a single storage get of the flag (no scan, no write), asked only as often as the gate's own
+   * short-lived negative cache allows.
    */
   async hasHomes() {
     this.ownerOnly();
@@ -1275,12 +1285,24 @@ export class Agent extends DurableObject<Env> {
    * `status` and `stop` resolve through the recorded home, so a child that was created while the
    * setting was on stays reachable, stoppable and readable after it is turned off.
    */
-  private remoteSessions(): RemoteSessions {
+  private remoteSessions(): RemoteSessions & {
+    /**
+     * The contract's `status` plus the children list's cheap read (`{ stateOnly: true }`). The
+     * option is additive and optional: the list passes it once `RemoteSessions` carries it.
+     */
+    status(
+      publicId: string,
+      lines: number,
+      options?: { stateOnly?: boolean },
+    ): Promise<RemoteStatus>;
+  } {
     return {
       enabled: () => this.sessionObjectsSetting(),
       create: (input) => this.createRemoteSession(input),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
-      status: (publicId, lines) => this.remoteStatus(publicId, lines),
+      // `{ stateOnly: true }` is the children list's cheap read: state and nothing else.
+      status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
+        this.remoteStatus(publicId, lines, options),
       stop: (publicId) => this.stopRemote(publicId),
     };
   }
@@ -1296,7 +1318,7 @@ export class Agent extends DurableObject<Env> {
    * key behind (nothing is deleted, and they are what a retry repairs); the spawn record stays as
    * the failure's own trace.
    */
-  private async createRemoteSession(input: {
+  private createRemoteSession(input: {
     spawnKey: string;
     parentPublicId: string;
     model: string;
@@ -1309,7 +1331,26 @@ export class Agent extends DurableObject<Env> {
   }): Promise<{ publicId: string } | { error: string }> {
     this.ownerOnly();
 
-    const recorded = await this.ctx.storage.get<{ publicId: string }>(spawnKeyFor(input.spawnKey));
+    // Serialised: the spawn key is read before it is written, so concurrent creates for one key
+    // would mint two children. The second waits, then finds the record and answers it.
+    return Effect.runPromise(
+      this.remoteCreatePermit.withPermit(Effect.promise(() => this.createRemoteChild(input))),
+    );
+  }
+
+  private async createRemoteChild(input: {
+    spawnKey: string;
+    parentPublicId: string;
+    model: string;
+    thinkingLevel?: string;
+    prompt: string;
+    requestId: string;
+    workspace: RemoteChildConfig;
+    mode: string;
+    depth: number;
+  }): Promise<{ publicId: string } | { error: string }> {
+    const key = spawnKeyFor(input.parentPublicId, input.spawnKey);
+    const recorded = await this.ctx.storage.get<{ publicId: string }>(key);
 
     // A retried create keeps the id it minted: the home and the object's name are already that id.
     const publicId = recorded?.publicId ?? crypto.randomUUID();
@@ -1323,7 +1364,7 @@ export class Agent extends DurableObject<Env> {
     // routing gate reads. Everything after this point is idempotent, so a failure here leaves
     // nothing an object can't be retried into.
     await this.ctx.storage.put({
-      [spawnKeyFor(input.spawnKey)]: {
+      [key]: {
         publicId,
         parentPublicId: input.parentPublicId,
         model: input.model,
@@ -1357,8 +1398,6 @@ export class Agent extends DurableObject<Env> {
       requestId: input.requestId,
       prompt,
       config,
-      mode: input.mode,
-      parentDepth: input.depth,
     });
 
     if ("error" in begun)
@@ -1391,14 +1430,20 @@ export class Agent extends DurableObject<Env> {
     return stub.deliver(message);
   }
 
-  private async remoteStatus(publicId: string, lines: number): Promise<RemoteStatus> {
+  private async remoteStatus(
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ): Promise<RemoteStatus> {
     this.ownerOnly();
 
     const stub = await this.homeStub(publicId);
 
-    if (!stub) return { state: "idle", tail: [], evidence: "" };
+    // No home means no child: `owner` minted one for every remote spawn, so this is a fault, not an
+    // idle worker. A list reading it reports the child as unknown.
+    if (!stub) throw new Error(`No session object hosts \`${publicId}\``);
 
-    return stub.status(lines);
+    return stub.status(lines, options.stateOnly === true);
   }
 
   private async stopRemote(publicId: string): Promise<{ ok: boolean }> {
@@ -1441,10 +1486,17 @@ export class Agent extends DurableObject<Env> {
       };
 
     // The same block a local child's report carries: this object computes it from the child's own
-    // transcript, so the parent is told facts, not the worker's summary of them.
+    // transcript, so the parent is told facts, not the worker's summary of them. A child whose
+    // object cannot answer (it was never adopted, or the read failed) still reports: the worker's
+    // words matter more than the block, so the report goes without evidence rather than not at all.
     const child = await this.homeStub(input.childPublicId);
-    const view = child === undefined ? undefined : await child.status(0);
-    const evidence = view?.evidence ?? "";
+
+    const evidence = child
+      ? await child
+          .status(0)
+          .then((view) => ("evidence" in view ? (view.evidence ?? "") : ""))
+          .catch(() => "")
+      : "";
 
     const now = Date.now();
 
@@ -1582,8 +1634,8 @@ export class Agent extends DurableObject<Env> {
 
           // The completed record replaces the intent in one write: an object either hosts a session
           // or is adopting one, never both, and a second start reads the same record back. Its depth
-          // (one hop further out than its parent) lands in the same write, so a spawn that is
-          // interrupted after this point still knows where it sits.
+          // (one hop further out than its parent) lands in that same write and nowhere else, so no
+          // retry can make this session shallower than the spawn that created it.
           yield* attempt("session.adopt.write", () =>
             this.ctx.storage.transaction(async (tx) => {
               await tx.put(ADOPTED_KEY, record);
@@ -1665,21 +1717,6 @@ export class Agent extends DurableObject<Env> {
           } satisfies SessionMetadata);
         });
 
-        // Its depth, one hop further out than the parent's: the loop guard a later change reads
-        // before this session spawns. Recorded with the begin record, which names the spawn this
-        // object hosts, so a retried begin cannot make it shallower.
-        yield* attempt("session.begin.record", () =>
-          this.ctx.storage.transaction(async (tx) => {
-            await tx.put(DEPTH_KEY, input.parentDepth + 1);
-            await tx.put(BEGIN_KEY, {
-              spawnKey: input.spawnKey,
-              requestId: input.requestId,
-              mode: input.mode,
-              at: Date.now(),
-            });
-          }),
-        );
-
         // The first prompt: one input per request id, so a retried create starts one turn.
         yield* attempt("session.begin.prompt", () =>
           conversation.commit(async (tx) => {
@@ -1740,22 +1777,32 @@ export class Agent extends DurableObject<Env> {
    * This session's state for `owner`'s task_status: running, idle or ended on an error, the end of
    * its last answer, its recent transcript and the facts of its work. Everything is redacted with
    * `owner`'s secrets before it leaves this object: the secrets are never kept here.
+   *
+   * `stateOnly` is the cheap read a children list makes for each remote child: one live-task check
+   * and no transcript, workspace, evidence or secrets read.
+   *
+   * An object that hosts no session answers an error rather than an idle session: a home recorded
+   * for a create that never finished must not read as a worker that simply has nothing to say.
    */
-  status(lines = 12) {
+  status(lines = 12, stateOnly = false) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
 
         const adopted = this.adopted;
 
-        if (!adopted) return { state: "idle", tail: [], evidence: "" } satisfies RemoteStatus;
-
-        const entries = yield* attempt("session.status.transcript", () =>
-          this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
-        );
+        if (!adopted) throw new Error("This object hosts no session");
 
         const working = yield* attempt("session.status.working", () =>
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
+        );
+
+        // The list only asks whether the child is running: no transcript, no evidence, no secrets.
+        if (stateOnly)
+          return { state: working ? ("running" as const) : ("idle" as const), tail: [] };
+
+        const entries = yield* attempt("session.status.transcript", () =>
+          this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
         );
 
         const workspace = yield* attempt("session.status.workspace", () =>
