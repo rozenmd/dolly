@@ -718,7 +718,7 @@ export class Agent extends DurableObject<Env> {
         if (meta?.archived || (await this.isReadOnly(id))) return "unavailable";
         const status = await this.ctx.storage.get<SessionStatus>(sessionStatusKey(id));
 
-        if (status?.ask && status.at >= (meta?.promptedAt ?? 0)) return "busy";
+        if (status?.ask && status.at >= (meta?.promptedAt ?? 0)) return "question";
 
         return (await this.ciWaiter.watchingPull(id, pull.repository, pull.number))
           ? "busy"

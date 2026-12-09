@@ -1390,31 +1390,58 @@ it("keeps a draft watched after the worker's CI wait is cancelled, escalates onc
   await at(125_000);
   await expect.poll(() => transcript(id)).toContain("Left in draft");
   await at(250_000);
+
+  const setParentQuestion = async (open: boolean) =>
+    runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const conversation = await state.storage.get<number>(`session:${parent}`);
+      const key = `session-status:${conversation}`;
+
+      if (open)
+        await state.storage.put(key, {
+          text: "Waiting",
+          ask: "What about the other worker's PR?",
+          at: Date.now(),
+        });
+      else await state.storage.delete(key);
+    });
+
+  await setParentQuestion(true);
   await at(375_000);
-  await expect.poll(() => transcript(parent)).toContain("Left in draft");
+  expect(await stuck()).toEqual([
+    {
+      repository,
+      number: 8,
+      reason: expect.stringContaining("parent session is waiting for your answer"),
+    },
+  ]);
+  expect(await transcript(parent)).not.toContain("[Draft pull request watch]");
+  await setParentQuestion(false);
   await at(500_000);
+  await expect.poll(() => transcript(parent)).toContain("Left in draft");
+  expect(await stuck()).toEqual([]);
+  await at(625_000);
   expect(await stuck()).toEqual([
     { repository, number: 8, reason: "nothing blocks it but nobody marked it ready" },
   ]);
   const calls = modelCalls;
   github.pullUnavailable = true;
-  await at(625_000);
   await at(750_000);
   await at(875_000);
+  await at(1_000_000);
   expect(await stuck()).toEqual([
     { repository, number: 8, reason: expect.stringContaining("could not verify") },
   ]);
   github.pullUnavailable = false;
-  await at(1_000_000);
+  await at(1_125_000);
   expect(modelCalls).toBe(calls);
   github.pull.sha = "b".repeat(40);
-  await at(1_125_000);
+  await at(1_250_000);
   expect(await stuck()).toEqual([]);
   await expect.poll(() => modelCalls).toBeGreaterThan(calls);
   github.pull.draft = false;
   const after = modelCalls;
-  await at(1_250_000);
   await at(1_375_000);
+  await at(1_500_000);
   expect(await stuck()).toEqual([]);
   expect(modelCalls).toBe(after);
 });
@@ -1438,12 +1465,25 @@ it("adopts a pre-existing owned draft after eviction and lets the opener use the
   await abortAllDurableObjects();
   await transcript(id);
   expect(await alarm()).not.toBeNull();
+  github.pullUnavailable = true;
   await at(125_000);
+  await at(250_000);
+  await at(375_000);
+
+  const stuck = async () =>
+    (await SELF.fetch("https://worker/api/integrations/github/stuck-pulls", { headers })).json();
+
+  expect(await stuck()).toEqual([
+    { repository, number: 8, reason: expect.stringContaining("could not verify") },
+  ]);
+  github.pullUnavailable = false;
+  await at(500_000);
   await expect.poll(() => transcript(id)).toContain("Gate:");
   expect(github.pull.draft).toBe(false);
   const calls = modelCalls;
-  await at(250_000);
-  await at(375_000);
+  await at(625_000);
+  await at(750_000);
+  expect(await stuck()).toEqual([]);
   expect(modelCalls).toBe(calls);
 });
 

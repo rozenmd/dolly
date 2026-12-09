@@ -64,6 +64,8 @@ export type PullWatchRecord = {
   evaluatedAt?: number;
   /** Consecutive evaluations that could not read or deliver this watch. */
   failures?: number;
+  /** The current recipient is waiting on the owner, possibly about a different PR. */
+  pausedForQuestion?: boolean;
   /** The message already delivered at a rung, and whether its run has ended since. */
   submission?: SubmissionId;
 };
@@ -103,7 +105,7 @@ export class DraftWatch {
     private readonly availability: (
       id: ConversationId,
       pull: Pull,
-    ) => Promise<"available" | "busy" | "unavailable">,
+    ) => Promise<"available" | "busy" | "question" | "unavailable">,
   ) {}
 
   async opened(pull: Pull) {
@@ -141,14 +143,20 @@ export class DraftWatch {
         const repository = key.slice("pr-owner:".length, split);
         const number = Number(key.slice(split + 1));
 
-        if (!state?.watches[pullWatchKey(repository, number)])
-          candidates.push({
+        if (!state?.watches[pullWatchKey(repository, number)]) {
+          const candidate: PullWatchRecord = {
             repository,
             number,
             opener: String(id),
             stage: "session",
             problems: [],
-          });
+          };
+
+          // Persist before moving the cursor. A failed first read or eviction must retry
+          // on the regular watch interval, not after the next full ownership scan.
+          await this.opened(candidate);
+          candidates.push(candidate);
+        }
       }
 
       await this.harness.commit(async (tx) => {
@@ -223,6 +231,7 @@ export class DraftWatch {
         watch.stage = "session";
         delete watch.stuckSince;
         delete watch.submission;
+        delete watch.pausedForQuestion;
       }
 
       watch.head = read.head;
@@ -254,11 +263,20 @@ export class DraftWatch {
     const conversation = target && (await this.harness.conversation(target, BACKGROUND_CONTEXT));
     const available = conversation ? await this.availability(conversation.id, pull) : "unavailable";
 
-    if (available === "busy") return;
     await this.harness.commit(async (tx) => {
       const watch = (await tx.doc(PullWatches)).watches[key];
 
       if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
+
+      if (available === "question") {
+        watch.pausedForQuestion = true;
+
+        return;
+      }
+
+      delete watch.pausedForQuestion;
+
+      if (available === "busy") return;
 
       if (conversation && available === "available") {
         const live = await tx.doc(LiveDoc, conversation.id);
@@ -306,7 +324,9 @@ export async function stuckPulls(
   const state = await harness.snapshot(PullWatches, context);
 
   return Object.values(state?.watches ?? {})
-    .filter((watch) => watch.stage === "owner" || (watch.failures ?? 0) >= 3)
+    .filter(
+      (watch) => watch.stage === "owner" || watch.pausedForQuestion || (watch.failures ?? 0) >= 3,
+    )
     .map((watch) => {
       const shown: PullWatchState = {
         repository: watch.repository,
@@ -318,7 +338,12 @@ export async function stuckPulls(
             ? [
                 "Dolly could not verify this draft after repeated attempts. Check its current state and repository access.",
               ]
-            : watch.problems,
+            : watch.pausedForQuestion
+              ? [
+                  `The ${watch.stage === "parent" ? "parent" : "opening"} session is waiting for your answer before it can follow up on this draft.`,
+                  ...watch.problems,
+                ]
+              : watch.problems,
       };
 
       if (watch.head !== undefined) shown.head = watch.head;
