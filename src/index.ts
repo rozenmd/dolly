@@ -15,6 +15,7 @@ import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
+import { agentFor } from "./session-home";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
@@ -622,6 +623,7 @@ app.put("/api/sessions/:id", (c) =>
         ),
       );
 
+      // Archived, kept and pinned live in the owner's list row and `session-meta:<id>`.
       const result = yield* rpc("sessions.update", async () =>
         owner(c).updateSession(c.req.param("id"), input),
       );
@@ -642,6 +644,7 @@ app.put("/api/sessions/:id/title", (c) =>
         Effect.mapError(() => new InvalidInput({ message: "Expected a title string" })),
       );
 
+      // A title is the owner's list row too, so renaming stays a control-plane call for now.
       const result = yield* rpc("sessions.rename", async () =>
         owner(c).renameSession(c.req.param("id"), input.title),
       );
@@ -713,8 +716,9 @@ app.post("/api/sessions/:id/workspace", (c) =>
         Effect.mapError(() => new InvalidInput({ message: "Expected a workspace action" })),
       );
 
+      // Still `owner`'s: a workspace action relays to a sandbox and the GitHub connection it holds.
       const result = yield* rpc("workspace.execute", async () =>
-        c.env.AGENT.getByName("owner").workspace(c.req.param("id"), input),
+        owner(c).workspace(c.req.param("id"), input),
       );
 
       return c.json(result, "error" in result ? 409 : 200);
@@ -822,10 +826,14 @@ app.get("/api/sessions/:id/events", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
+  const id = c.req.param("id");
   const url = new URL("https://agent/");
-  url.searchParams.set("session", c.req.param("id"));
+  url.searchParams.set("session", id);
 
-  return owner(c).fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
+  // A session that has a home publishes its own events (session-home.ts).
+  const session = await agentFor(c.env, id);
+
+  return session.fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
 });
 
 const HistoryQuery = Schema.Struct({
