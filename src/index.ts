@@ -563,6 +563,24 @@ app.put("/api/settings/preferences", (c) =>
   ),
 );
 
+/**
+ * Owner-only like every `/api/*` route: the Agent's own SQLite row counters, per UTC hour, as the
+ * `rows_read` log line sees them (rows-meter.ts). Read-only: it changes nothing.
+ */
+app.get("/api/debug/rows", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const hours = Number(c.req.query("hours") ?? 24);
+
+      if (!Number.isInteger(hours) || hours < 1 || hours > 48)
+        return c.json({ error: "Expected hours from 1 to 48" }, 400);
+
+      return c.json(yield* rpc("debug.rows", () => owner(c).rowsReport(hours)));
+    }),
+  ),
+);
+
 app.get("/api/sessions", (c) =>
   handle(
     c,

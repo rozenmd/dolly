@@ -1,0 +1,674 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { exceptionDetails } from "./diagnostics";
+
+/**
+ * Counts the SQLite rows the Agent's Durable Object reads and writes, and attributes each statement
+ * to the operation that ran it and to its shape (table and verb), without logging per statement.
+ *
+ * A Durable Object SQLite cursor reports `rowsRead` and `rowsWritten`, which is what Cloudflare
+ * bills and what its analytics show; reading them here makes the object's own figures comparable
+ * with those. Every SQL statement in the object goes through `storage.sql.exec`, so wrapping that
+ * handle once (and handing the wrapped handle to Dolly's stores and to the storage library) covers
+ * them all.
+ *
+ * Aggregated in memory, one flush window at a time: at most one JSON log line a minute while
+ * something is being counted, and the same window merged into one key-value entry per UTC hour so
+ * it can be read back without logs. Flushing only happens from a statement or the alarm, never
+ * from a timer: the object is never kept awake for it, and an unflushed window is lost on eviction
+ * (at most about a minute of counts).
+ *
+ * Key-value storage calls (`ctx.storage.get/put/list/delete`) are NOT counted: they are made from
+ * hundreds of call sites in the object, so covering them would mean threading a wrapped storage
+ * everywhere; this meter only counts what goes through `storage.sql`.
+ */
+
+/** Statements and rows for one caller, statement description, flush window or hour. */
+export type RowsCounters = {
+  statements: number;
+  rowsRead: number;
+  rowsWritten: number;
+};
+
+/** One `${caller}|${statement}` bucket. */
+export type RowsKeyCounters = RowsCounters & {
+  key: string;
+  caller: string;
+  /** The statement's table and verb, from its SQL text only: `select session_list`, ... */
+  statement: string;
+};
+
+/** The one log line a flush writes (`event":"rows_read"`), for people reading Worker logs. */
+export type RowsLogLine = {
+  event: "rows_read";
+  window_s: number;
+  total: RowsCounters;
+  top: RowsKeyCounters[];
+  other: RowsCounters;
+};
+
+/** One stored UTC hour: what `GET /api/debug/rows` returns per hour. */
+export type RowsHour = {
+  hour: string;
+  since: string;
+  total: RowsCounters;
+  /** Keys past the cap, summed, so `keys` + `other` still add up to `total`. */
+  other: RowsCounters;
+  keys: RowsKeyCounters[];
+};
+
+/** The debug route's response: the retained hours, oldest first. */
+export type RowsReport = {
+  /** When the earliest retained hour started counting, ISO, or null before the first flush. */
+  since: string | null;
+  now: string;
+  hours: RowsHour[];
+};
+
+/** The window's counters so far, without flushing them. For tests and diagnostics. */
+export type RowsSnapshot = {
+  since: number;
+  windowStart: number;
+  keys: RowsKeyCounters[];
+};
+
+/** One hour's aggregate as stored: numbers and plain objects, in ONE key-value entry. */
+type StoredHour = {
+  hour: number;
+  since: number;
+  total: RowsCounters;
+  other: RowsCounters;
+  keys: RowsKeyCounters[];
+};
+
+/** A statement being consumed: its counters grow as its cursor is iterated. */
+type PendingCursor = {
+  cursor: SqlStorageCursor<Record<string, SqlStorageValue>>;
+  key: string;
+  read: number;
+  written: number;
+};
+
+/** A closed window waiting to be merged into its hour's key-value entry. */
+type PendingWindow = {
+  keys: RowsKeyCounters[];
+  total: RowsCounters;
+  since: number;
+};
+
+/** The caller and statement of a `${caller}|${statement}` key. A caller never contains `|`. */
+type KeyParts = { caller: string; statement: string };
+
+/** What the storage library needs from the storage it is opened on (`pi-durable`'s type). */
+export type MeteredStorage = {
+  readonly sql: SqlStorage;
+  transaction<T>(closure: () => Promise<T>): Promise<T>;
+};
+
+/** One log line a minute at most, only while statements are being counted. */
+const FLUSH_INTERVAL_MS = 60_000;
+
+/** Hours of per-hour aggregates kept (and returned at most), pruned once an hour. */
+const KEEP_HOURS = 48;
+
+/** Log-line buckets; everything past them is summed into `other`. */
+const TOP_KEYS = 25;
+
+/** Distinct keys one stored hour keeps; the rest are summed into its `other`, so a busy hour can
+ * never grow past the key-value entry size limit. */
+const MAX_KEYS = 200;
+
+const HOUR_MS = 3_600_000;
+
+/** One key-value entry per UTC hour, the only storage this adds. */
+export const HOUR_KEY_PREFIX = "rows_meter:hour:";
+
+const NO_COUNTERS: RowsCounters = { statements: 0, rowsRead: 0, rowsWritten: 0 };
+
+/** The start of the UTC hour `at` falls in, in ms. */
+const hourStart = (at: number) => Math.floor(at / HOUR_MS) * HOUR_MS;
+
+/** The key-value key an hour's aggregate lives under. */
+const hourKey = (hour: number) => `${HOUR_KEY_PREFIX}${new Date(hour).toISOString()}`;
+
+const add = (into: RowsCounters, from: RowsCounters) => {
+  into.statements += from.statements;
+  into.rowsRead += from.rowsRead;
+  into.rowsWritten += from.rowsWritten;
+};
+
+const sum = (entries: readonly RowsCounters[]): RowsCounters => {
+  const total: RowsCounters = { ...NO_COUNTERS };
+
+  for (const entry of entries) add(total, entry);
+
+  return total;
+};
+
+const byRowsRead = (a: RowsCounters, b: RowsCounters) =>
+  b.rowsRead - a.rowsRead || b.statements - a.statements;
+
+const IDENT = String.raw`[A-Za-z_][A-Za-z0-9_]*`;
+const FROM = new RegExp(String.raw`\bfrom\s+(${IDENT})`, "i");
+const INTO = new RegExp(String.raw`\binto\s+(${IDENT})`, "i");
+const UPDATE = new RegExp(String.raw`^update\s+(${IDENT})`, "i");
+
+const DDL = new RegExp(
+  String.raw`^(create|alter|drop)\s+(?:unique\s+)?(table|index|view|trigger)\s+(?:if\s+(?:not\s+)?exists\s+)?(${IDENT})`,
+  "i",
+);
+
+const MATCH = /\bmatch\b/i;
+const FIRST_WORD = /^[a-z]+/i;
+
+/**
+ * The table and verb a statement works on, from its SQL text alone (never its bound values): the
+ * parts that say which operation costs rows. Derived once per distinct statement string.
+ */
+export function describeStatement(sql: string): string {
+  const text = sql
+    .replace(/^\s*(?:--[^\n]*\n\s*)+/, "")
+    .trim()
+    .replace(/\s+/g, " ");
+
+  const verb = (FIRST_WORD.exec(text)?.[0] ?? "").toLowerCase();
+
+  if (verb === "insert") {
+    const table = INTO.exec(text)?.[1]?.toLowerCase();
+
+    return table ? `insert ${table}` : "insert";
+  }
+
+  if (verb === "update") {
+    const table = UPDATE.exec(text)?.[1]?.toLowerCase();
+
+    return table ? `update ${table}` : "update";
+  }
+
+  if (verb === "delete") {
+    const table = FROM.exec(text)?.[1]?.toLowerCase();
+
+    return table ? `delete ${table}` : "delete";
+  }
+
+  if (verb === "create" || verb === "alter" || verb === "drop") {
+    const ddl = DDL.exec(text);
+
+    return ddl ? `${verb} ${ddl[2].toLowerCase()} ${ddl[3].toLowerCase()}` : verb;
+  }
+
+  const table = FROM.exec(text)?.[1]?.toLowerCase();
+
+  // Full-text search reads a virtual table beside its content table: name it for the content.
+  return MATCH.test(text)
+    ? `fts ${(table ?? "?").replace(/_fts$/, "")}`
+    : table
+      ? `${verb} ${table}`
+      : verb;
+}
+
+/**
+ * Wrap an iterator (a cursor's rows or raw rows) so each step settles the cursor's counters, and
+ * the cursor is dropped once the iterator is exhausted.
+ */
+function meteredIterator<T>(
+  iterator: IterableIterator<T>,
+  settle: () => void,
+  finish: () => void,
+): IterableIterator<T> {
+  return {
+    next: () => {
+      const result = iterator.next();
+
+      settle();
+
+      if (result.done) finish();
+
+      return result;
+    },
+    [Symbol.iterator]() {
+      return this;
+    },
+  };
+}
+
+/** The caller and statement of a `${caller}|${statement}` key. */
+function splitKey(key: string): KeyParts {
+  const at = key.indexOf("|");
+
+  return { caller: key.slice(0, at), statement: key.slice(at + 1) };
+}
+
+/**
+ * The object's one row counter: the wrapped `storage.sql` handle everything executes through, the
+ * caller scopes statements are attributed to, the in-memory window and its flush.
+ */
+export class RowsMeter {
+  /** The wrapped SQLite handle: every statement executed through it is counted. */
+  readonly sql: SqlStorage;
+
+  /** The storage to open the library on, so its statements go through the wrapped handle. */
+  readonly storage: MeteredStorage;
+
+  private readonly target: DurableObjectStorage;
+  private readonly labels = new AsyncLocalStorage<string>();
+  private readonly counts = new Map<string, RowsCounters>();
+  private readonly descriptions = new Map<string, string>();
+  private readonly pending: PendingCursor[] = [];
+  private readonly openedAt = Date.now();
+  private windowStart = this.openedAt;
+  private prunedHour?: number;
+  /** Closed windows whose hour write has not run yet. */
+  private readonly queued: PendingWindow[] = [];
+  /** Wrapped storage transactions open right now: no key-value write may run inside one. */
+  private openTransactions = 0;
+  /** Serialises hour writes so two flushes never lose each other's merge. */
+  private writing: Promise<void> = Promise.resolve();
+
+  constructor(storage: DurableObjectStorage) {
+    this.sql = this.wrapSql(storage.sql);
+    this.storage = {
+      sql: this.sql,
+      transaction: (closure) => this.inTransaction(closure),
+    };
+    this.target = storage;
+  }
+
+  /**
+   * Attribute the work `run` does, and everything it awaits, to `caller`. Work started inside the
+   * scope keeps it after it returns; statements outside any scope count as `unscoped`.
+   */
+  scope<T>(caller: string, run: () => T): T {
+    return this.labels.run(caller, run);
+  }
+
+  /**
+   * Label work with `caller` only when no caller is active. HTTP-route labels use this: the route
+   * already has its own caller, and a server-side call into the same method (a tool, a webhook)
+   * keeps its label instead of being relabelled as a request nobody made.
+   */
+  scopeOuter<T>(caller: string, run: () => T): T {
+    return this.labels.getStore() === undefined ? this.labels.run(caller, run) : run();
+  }
+
+  /** A copy of the window's counters so far, without flushing them. */
+  snapshot(): RowsSnapshot {
+    return {
+      since: this.openedAt,
+      windowStart: this.windowStart,
+      keys: [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts })),
+    };
+  }
+
+  /**
+   * Close the window: log one line, and queue it for its UTC hour's stored aggregate. Called from
+   * the next counted statement after a minute (or at an hour boundary), and from the alarm; a
+   * no-op when empty.
+   */
+  flush(): Promise<void> {
+    try {
+      this.settlePending();
+    } catch {
+      // A counter that cannot be read any more is dropped, never an error for the caller.
+    }
+
+    if (!this.counts.size) return this.queued.length ? this.drain() : this.writing;
+
+    const at = Date.now();
+    const since = this.windowStart;
+    const keys = [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts }));
+    const total = sum(keys);
+    const sorted = [...keys].sort(byRowsRead);
+    const top = sorted.slice(0, TOP_KEYS);
+    const other = sum(sorted.slice(TOP_KEYS));
+    const window = Math.max(1, Math.round((at - since) / 1000));
+
+    this.counts.clear();
+    this.windowStart = at;
+
+    // One line, no per-statement or per-row logging.
+    console.log(
+      JSON.stringify({
+        event: "rows_read",
+        window_s: window,
+        total,
+        top,
+        other,
+      } satisfies RowsLogLine),
+    );
+
+    this.queued.push({ keys: sorted, total, since });
+
+    return this.drain();
+  }
+
+  /**
+   * The alarm's flush: the same window, but only once a minute has passed. Alarms can come every
+   * couple of seconds while the session list fills or drains, and each one must not log or write.
+   */
+  flushIfDue(): Promise<void> {
+    if (!this.counts.size || Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return this.writing;
+
+    return this.flush();
+  }
+
+  /** The retained hours' aggregates, oldest first, for the owner-only debug route. */
+  async report(hours: number): Promise<RowsReport> {
+    const now = Date.now();
+    const keep = Math.min(Math.max(Math.trunc(hours), 1), KEEP_HOURS);
+    const from = hourStart(now) - (keep - 1) * HOUR_MS;
+    const listed = await this.target.list<StoredHour>({ prefix: HOUR_KEY_PREFIX });
+    const found: RowsHour[] = [];
+
+    for (const entry of listed.values()) {
+      if (entry.hour < from) continue;
+
+      found.push({
+        hour: new Date(entry.hour).toISOString(),
+        since: new Date(entry.since).toISOString(),
+        total: entry.total,
+        other: entry.other ?? { ...NO_COUNTERS },
+        keys: [...entry.keys].sort(byRowsRead).slice(0, MAX_KEYS),
+      });
+    }
+
+    found.sort((a, b) => a.hour.localeCompare(b.hour));
+
+    return { since: found[0]?.since ?? null, now: new Date(now).toISOString(), hours: found };
+  }
+
+  /** One statement: count it, then hand back a cursor whose every step settles its rows. */
+  private execute<T extends Record<string, SqlStorageValue>>(
+    target: SqlStorage,
+    query: string,
+    bindings: SqlStorageValue[],
+  ): SqlStorageCursor<T> {
+    let key: string | undefined;
+
+    try {
+      this.settlePending();
+
+      // The window at an hour boundary closes where it was counted, even when a flush just left
+      // it empty: the next hour starts clean before this statement is recorded.
+      const at = Date.now();
+
+      if (hourStart(at) !== hourStart(this.windowStart)) {
+        if (this.counts.size) void this.flush();
+        else this.windowStart = at;
+      }
+
+      key = `${this.labels.getStore() ?? "unscoped"}|${this.describe(query)}`;
+    } catch {
+      // Metering never changes what a statement does.
+    }
+
+    // Outside the guard: a failing statement fails exactly as it did before.
+    const cursor = target.exec<T>(query, ...bindings);
+
+    try {
+      if (key === undefined) return cursor;
+
+      const entry: PendingCursor = { cursor, key, read: 0, written: 0 };
+
+      this.pending.push(entry);
+      this.record(key, { statements: 1, rowsRead: 0, rowsWritten: 0 });
+      // Writes are already applied; a SELECT's rows are counted as its cursor is consumed.
+      this.settle(entry);
+      this.maybeFlush();
+
+      return this.wrapCursor(cursor, entry);
+    } catch {
+      return cursor;
+    }
+  }
+
+  /**
+   * The wrapped handle. Built member by member rather than proxied: the only thing that needs
+   * intercepting is `exec`, and the rest are forwarded to the real handle as they are.
+   */
+  private wrapSql(sql: SqlStorage): SqlStorage {
+    return {
+      exec: <T extends Record<string, SqlStorageValue>>(
+        query: string,
+        ...bindings: SqlStorageValue[]
+      ) => this.execute<T>(sql, query, bindings),
+      get databaseSize() {
+        return sql.databaseSize;
+      },
+      Cursor: sql.Cursor,
+      Statement: sql.Statement,
+    } satisfies SqlStorage;
+  }
+
+  /**
+   * The wrapped cursor: the same cursor, with every way of reading its rows settling its counters
+   * first. Wrapping the real methods (not proxying property reads) keeps `this` on the cursor.
+   */
+  private wrapCursor<T extends Record<string, SqlStorageValue>>(
+    cursor: SqlStorageCursor<T>,
+    entry: PendingCursor,
+  ): SqlStorageCursor<T> {
+    const settle = () => this.settle(entry);
+    const finish = () => this.forget(entry);
+
+    return {
+      next: () => {
+        try {
+          const result = cursor.next();
+
+          if (result.done) finish();
+
+          return result;
+        } finally {
+          settle();
+        }
+      },
+      toArray: () => {
+        try {
+          return cursor.toArray();
+        } finally {
+          settle();
+          finish();
+        }
+      },
+      one: () => {
+        try {
+          return cursor.one();
+        } finally {
+          settle();
+          finish();
+        }
+      },
+      raw: <U extends SqlStorageValue[] = SqlStorageValue[]>() =>
+        meteredIterator(cursor.raw<U>(), settle, finish),
+      get columnNames() {
+        return cursor.columnNames;
+      },
+      get rowsRead() {
+        settle();
+
+        return cursor.rowsRead;
+      },
+      get rowsWritten() {
+        settle();
+
+        return cursor.rowsWritten;
+      },
+      [Symbol.iterator]: () => meteredIterator(cursor[Symbol.iterator](), settle, finish),
+    } satisfies SqlStorageCursor<T>;
+  }
+
+  /** Read a cursor's counters and add what grew since it was last read. Never throws. */
+  private settle(entry: PendingCursor): void {
+    let read: number;
+    let written: number;
+
+    try {
+      read = entry.cursor.rowsRead;
+      written = entry.cursor.rowsWritten;
+    } catch {
+      // The cursor belongs to a transaction that has ended: keep what was counted already.
+      this.forget(entry);
+
+      return;
+    }
+
+    const rowsRead = read - entry.read;
+    const rowsWritten = written - entry.written;
+
+    if (rowsRead <= 0 && rowsWritten <= 0) return;
+
+    entry.read = read;
+    entry.written = written;
+    this.record(entry.key, {
+      statements: 0,
+      rowsRead: Math.max(0, rowsRead),
+      rowsWritten: Math.max(0, rowsWritten),
+    });
+  }
+
+  /** Settle the cursors of the statements before this one, then drop them. */
+  private settlePending(): void {
+    while (this.pending.length) {
+      const entry = this.pending.pop();
+
+      if (entry) this.settle(entry);
+    }
+  }
+
+  private forget(entry: PendingCursor): void {
+    const at = this.pending.indexOf(entry);
+
+    if (at >= 0) this.pending.splice(at, 1);
+  }
+
+  private record(key: string, counts: RowsCounters): void {
+    const into = this.counts.get(key);
+
+    if (into) add(into, counts);
+    else this.counts.set(key, { ...counts });
+  }
+
+  private describe(query: string): string {
+    const known = this.descriptions.get(query);
+
+    if (known !== undefined) return known;
+
+    let description: string;
+
+    try {
+      description = describeStatement(query);
+    } catch {
+      description = "?";
+    }
+
+    this.descriptions.set(query, description);
+
+    return description;
+  }
+
+  /**
+   * Run a storage transaction, holding hour writes until it settles: a key-value write made inside
+   * it would roll back with it, losing counts from before the transaction.
+   */
+  private inTransaction<T>(closure: () => Promise<T>): Promise<T> {
+    this.openTransactions += 1;
+
+    const running = this.target.transaction(() => closure());
+
+    const settled = () => {
+      this.openTransactions = Math.max(0, this.openTransactions - 1);
+      void this.drain();
+    };
+
+    running.then(settled, settled);
+
+    return running;
+  }
+
+  /** Merge queued windows into their hour keys, once no wrapped transaction is open. */
+  private drain(): Promise<void> {
+    this.writing = this.writing.then(async () => {
+      while (this.queued.length && this.openTransactions === 0) {
+        const window = this.queued.shift();
+
+        if (!window) break;
+
+        try {
+          await this.store(window.keys, window.total, window.since);
+        } catch (error) {
+          console.warn("rows_meter_write_failed", {
+            event: "rows_meter_write_failed",
+            ...exceptionDetails(error),
+          });
+        }
+      }
+    });
+
+    return this.writing;
+  }
+
+  private maybeFlush(): void {
+    if (Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return;
+
+    void this.flush();
+  }
+
+  /** Merge a closed window into its hour's one key-value entry, then prune old hours. */
+  private async store(
+    keys: readonly RowsKeyCounters[],
+    total: RowsCounters,
+    since: number,
+  ): Promise<void> {
+    // The window's own hour: a window flushed after a boundary still belongs where it was counted.
+    const hour = hourStart(since);
+    const key = hourKey(hour);
+    const stored = await this.target.get<StoredHour>(key);
+
+    const merged: StoredHour = stored ?? {
+      hour,
+      since,
+      total: { ...NO_COUNTERS },
+      other: { ...NO_COUNTERS },
+      keys: [],
+    };
+
+    merged.other ??= { ...NO_COUNTERS };
+    add(merged.total, total);
+    merged.since = Math.min(merged.since, since);
+
+    for (const entry of keys) {
+      const known = merged.keys.find((one) => one.key === entry.key);
+
+      if (known) add(known, entry);
+      else merged.keys.push({ ...entry });
+    }
+
+    // Keep the busiest keys; the rest move into `other`, so `keys` + `other` = `total` still.
+    merged.keys.sort(byRowsRead);
+
+    while (merged.keys.length > MAX_KEYS) {
+      const dropped = merged.keys.pop();
+
+      if (dropped) add(merged.other, dropped);
+    }
+
+    await this.target.put(key, merged);
+    await this.prune(hour);
+  }
+
+  /** Drop hours past the retention once per hour, so the aggregate never grows without bound. */
+  private async prune(hour: number): Promise<void> {
+    if (this.prunedHour === hour) return;
+
+    const cutoff = hour - (KEEP_HOURS - 1) * HOUR_MS;
+    const listed = await this.target.list<StoredHour>({ prefix: HOUR_KEY_PREFIX });
+    const stale: string[] = [];
+
+    for (const entry of listed.values()) if (entry.hour < cutoff) stale.push(hourKey(entry.hour));
+
+    if (stale.length) await this.target.delete(stale);
+
+    // Only once it succeeded: a failed prune is retried by the next flush.
+    this.prunedHour = hour;
+  }
+}

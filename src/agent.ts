@@ -372,6 +372,7 @@ import {
   type RowProjection,
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
+import { RowsMeter } from "./rows-meter";
 import type { SavedSession, SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -472,6 +473,17 @@ const SLACK_SUBMISSIONS_SCANNED = 200;
 /** The chief's tools whose later report may answer the Slack message it was routed from. */
 const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
+/** Tool calls that get their own row-count caller label; every other tool shares `tool:other`. */
+const METERED_TOOLS = new Set([
+  "spawn_task",
+  "send_to_session",
+  "wait_for",
+  "task_status",
+  "dolly",
+]);
+
+const toolCaller = (name: string) => (METERED_TOOLS.has(name) ? `tool:${name}` : "tool:other");
+
 /** One Slack message's identity: its ts is unique within its channel, not across channels. */
 const slackOriginId = (origin: Pick<SlackOrigin, "channel" | "message">) =>
   `${origin.channel}:${origin.message}`;
@@ -549,6 +561,8 @@ type RedactedView<T> = { value: T; redacted: Set<string> };
 
 export class Agent extends DurableObject<Env> {
   private harness!: Harness;
+  /** Counts the SQLite rows this object reads and writes, by caller and statement shape. */
+  private readonly rows: RowsMeter;
   private models!: ReturnType<typeof createModels>;
   private readonly credentials: Credentials;
   private readonly papercuts: Papercuts;
@@ -848,10 +862,13 @@ export class Agent extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // Wrapped once, before anything executes SQL: the stores, the library and Dolly's own code
+    // all go through this handle (rows-meter.ts).
+    this.rows = new RowsMeter(ctx.storage);
     this.credentials = new Credentials(ctx.storage);
-    this.papercuts = new Papercuts(ctx.storage.sql);
-    this.webPages = new WebPages(ctx.storage.sql);
-    this.transcripts = new TranscriptIndex(ctx.storage.sql, {
+    this.papercuts = new Papercuts(this.rows.sql);
+    this.webPages = new WebPages(this.rows.sql);
+    this.transcripts = new TranscriptIndex(this.rows.sql, {
       harness: () => this.harness,
       storage: ctx.storage,
       secrets: async () => [
@@ -859,7 +876,7 @@ export class Agent extends DurableObject<Env> {
         ...(await this.mcp.secrets()),
       ],
     });
-    this.sessionList = new SessionListStore(ctx.storage.sql, {
+    this.sessionList = new SessionListStore(this.rows.sql, {
       storage: ctx.storage,
       build: (conversationId) => this.buildStoredRow(conversationId),
       conversations: (cursor, limit) => this.conversationIds(cursor, limit),
@@ -885,37 +902,43 @@ export class Agent extends DurableObject<Env> {
       screenshots: env.SCREENSHOTS,
     });
     void ctx
-      .blockConcurrencyWhile(() => Effect.runPromise(this.initialize()))
-      .then(() => {
-        // Sidebars that stayed connected through hibernation get running dots again.
-        this.sessionsFeed.resume();
+      .blockConcurrencyWhile(() =>
+        this.rows.scope("initialize", () => Effect.runPromise(this.initialize())),
+      )
+      .then(() =>
+        this.rows.scope("initialize", () => {
+          // Sidebars that stayed connected through hibernation get running dots again.
+          this.sessionsFeed.resume();
 
-        // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
-        ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
+          // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
+          ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
 
-        // The return index a session moved onto before it existed; runs once, and re-arms the alarm
-        // itself when it finds one, so it never holds up the start.
-        ctx.waitUntil(
-          Effect.runPromise(
-            this.backfillFallbackReturns().pipe(
-              Effect.catch((error) =>
-                Effect.logWarning({
-                  event: "fallback_backfill_failed",
-                  operation: error.operation,
-                  details: error.details,
-                }),
+          // The return index a session moved onto before it existed; runs once, and re-arms the alarm
+          // itself when it finds one, so it never holds up the start.
+          ctx.waitUntil(
+            Effect.runPromise(
+              this.backfillFallbackReturns().pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning({
+                    event: "fallback_backfill_failed",
+                    operation: error.operation,
+                    details: error.details,
+                  }),
+                ),
               ),
             ),
-          ),
-        );
+          );
 
-        // Index sessions from before transcript search, a slice at a time; resumes after eviction.
-        ctx.waitUntil(
-          this.transcripts.backfill().catch((error) => console.warn("transcripts.backfill", error)),
-        );
+          // Index sessions from before transcript search, a slice at a time; resumes after eviction.
+          ctx.waitUntil(
+            this.transcripts
+              .backfill()
+              .catch((error) => console.warn("transcripts.backfill", error)),
+          );
 
-        return this.resumeStreams();
-      });
+          return this.resumeStreams();
+        }),
+      );
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
@@ -1615,7 +1638,7 @@ export class Agent extends DurableObject<Env> {
       },
     } satisfies ToolRegistration;
 
-    const tools = [
+    const tools: ToolRegistration[] = [
       shell,
       shellJobs,
       readFile,
@@ -1724,9 +1747,17 @@ export class Agent extends DurableObject<Env> {
       ...this.ciWaiter.tools(),
     ];
 
+    // Each tool call's statements are attributed to it, by name; other tools share `tool:other`
+    // (rows-meter.ts). Same tools, same arguments, same results: only the caller label changes.
+    const meteredTools: ToolRegistration[] = tools.map((tool) => ({
+      ...tool,
+      execute: (args, api, context) =>
+        this.rows.scope(toolCaller(tool.name), () => tool.execute(args, api, context)),
+    }));
+
     const extension = defineExtension({
       name: "sandbox",
-      tools,
+      tools: meteredTools,
       tasks: [
         ...coordination.tasks,
         ...scheduleTasks,
@@ -2000,7 +2031,7 @@ export class Agent extends DurableObject<Env> {
     registry.install(extension);
 
     const storage = yield* attempt("pi.storage.open", () =>
-      openDurableObjectSqliteStorage(this.ctx.storage),
+      openDurableObjectSqliteStorage(this.rows.storage),
     );
 
     this.piStorage = storage;
@@ -2567,7 +2598,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     yield* this.arm(this.harness.wake());
-    this.harness.resume();
+    this.rows.scope("run", () => this.harness.resume());
   });
 
   /** What may wake a session by itself, for its listed `waitingOn` (session-status.ts). */
@@ -3100,42 +3131,56 @@ export class Agent extends DurableObject<Env> {
   });
 
   override alarm() {
-    return Effect.runPromise(
-      Effect.gen({ self: this }, function* () {
-        yield* this.arm({ ...this.harness.wake(), active: true });
-        this.harness.resume();
+    return this.rows.scope("alarm", () =>
+      Effect.runPromise(
+        Effect.gen({ self: this }, function* () {
+          yield* this.arm({ ...this.harness.wake(), active: true });
+          this.rows.scope("run", () => this.harness.resume());
 
-        // Fallbacks whose return time has passed go back to their configured model.
-        const now = Date.now();
+          // Fallbacks whose return time has passed go back to their configured model.
+          const now = Date.now();
 
-        for (const [key, entry] of this.fallbackReturns)
-          if (entry.at <= now) {
-            this.fallbackReturns.delete(key);
-            yield* Effect.promise(() => this.returnFromFallback(entry.id, now));
+          for (const [key, entry] of this.fallbackReturns)
+            if (entry.at <= now) {
+              this.fallbackReturns.delete(key);
+              yield* Effect.promise(() =>
+                this.rows.scope("alarm:fallback", () => this.returnFromFallback(entry.id, now)),
+              );
+            }
+
+          yield* Effect.promise(() =>
+            this.rows.scope("alarm:automations", () => Effect.runPromise(this.fireAutomations())),
+          );
+          yield* Effect.promise(() =>
+            this.rows.scope("alarm:session_list", () => this.sessionListAlarm()),
+          );
+
+          if (this.draftWatchAt <= now) {
+            // Keep the retry on the shared alarm while the sweep is reading GitHub.
+            this.draftWatchAt = Infinity;
+            let next = now + DRAFT_WATCH_INTERVAL;
+
+            try {
+              yield* this.arm({ active: true });
+              next = yield* Effect.promise(() =>
+                this.rows.scope("alarm:draft", () => this.draftWatch().sweep(now)),
+              );
+            } finally {
+              // Opening a PR during this sweep may already have requested an earlier pass.
+              this.draftWatchAt = Math.min(next, this.draftWatchAt);
+              yield* Effect.promise(() =>
+                this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
+              );
+            }
           }
 
-        yield* this.fireAutomations();
-        yield* Effect.promise(() => this.sessionListAlarm());
+          yield* this.arm(this.harness.wake());
 
-        if (this.draftWatchAt <= now) {
-          // Keep the retry on the shared alarm while the sweep is reading GitHub.
-          this.draftWatchAt = Infinity;
-          let next = now + DRAFT_WATCH_INTERVAL;
-
-          try {
-            yield* this.arm({ active: true });
-            next = yield* Effect.promise(() => this.draftWatch().sweep(now));
-          } finally {
-            // Opening a PR during this sweep may already have requested an earlier pass.
-            this.draftWatchAt = Math.min(next, this.draftWatchAt);
-            yield* Effect.promise(() =>
-              this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
-            );
-          }
-        }
-
-        yield* this.arm(this.harness.wake());
-      }),
+          // Close the row-count window here too, on the same one-a-minute rate: the alarm runs
+          // its own statements, and the meter never arms an alarm or a timer of its own.
+          yield* Effect.promise(() => this.rows.flushIfDue());
+        }),
+      ),
     );
   }
 
@@ -3582,6 +3627,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
+    return this.rows.scope("webhook:github", () =>
+      this.verifyGithubWebhook(body, signature, event),
+    );
+  }
+
+  private verifyGithubWebhook(body: ArrayBuffer, signature: string, event: string) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         // Pull requests are reviewed while the review automation is enabled, with its prompt and
@@ -4165,6 +4216,12 @@ export class Agent extends DurableObject<Env> {
 
   /** Slack's Events API. Every request must carry a valid v0 signature; without a profile all fail closed. */
   slackEvents(body: ArrayBuffer, timestamp: string, signature: string) {
+    return this.rows.scope("webhook:slack", () =>
+      this.handleSlackEvent(body, timestamp, signature),
+    );
+  }
+
+  private handleSlackEvent(body: ArrayBuffer, timestamp: string, signature: string) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const profile = yield* readSlackProfile(this.ctx.storage);
@@ -4290,6 +4347,12 @@ export class Agent extends DurableObject<Env> {
 
   /** Block Kit actions and modal submissions: signed like events. */
   slackActions(body: ArrayBuffer, timestamp: string, signature: string) {
+    return this.rows.scope("webhook:slack", () =>
+      this.handleSlackAction(body, timestamp, signature),
+    );
+  }
+
+  private handleSlackAction(body: ArrayBuffer, timestamp: string, signature: string) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const profile = yield* readSlackProfile(this.ctx.storage);
@@ -5842,6 +5905,10 @@ export class Agent extends DurableObject<Env> {
   };
 
   configureSession(id: string, settings: typeof SessionSettings.Type) {
+    return this.rows.scopeOuter("route:other", () => this.applySessionSettings(id, settings));
+  }
+
+  private applySessionSettings(id: string, settings: typeof SessionSettings.Type) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const conversation = yield* this.conversation(id);
@@ -6029,6 +6096,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   createSession(input: typeof NewSession.Type) {
+    return this.rows.scopeOuter("route:other", () => this.startSession(input));
+  }
+
+  private startSession(input: typeof NewSession.Type) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const { model } = input;
@@ -6873,6 +6944,14 @@ export class Agent extends DurableObject<Env> {
     ids?: readonly string[],
     activity?: readonly ActivityChange[],
   ) {
+    this.rows.scope("activity", () => this.applySessionsChanged(cause, ids, activity));
+  }
+
+  private applySessionsChanged(
+    cause: ListBumpCause,
+    ids?: readonly string[],
+    activity?: readonly ActivityChange[],
+  ) {
     this.markSessionsDirty(ids);
     this.sessionsVersionBump(cause, ids, activity);
   }
@@ -6933,6 +7012,10 @@ export class Agent extends DurableObject<Env> {
   /** Known non-structural writers project the same redacted row as HTTP. A second write of the
    * same session wins. Migrations, large batches and uncertain membership take the full-read path. */
   private async rowsChanged(cause: ListBumpCause, ids: readonly string[], pinChanged = false) {
+    return this.rows.scope("rows_changed", () => this.applyRowsChanged(cause, ids, pinChanged));
+  }
+
+  private async applyRowsChanged(cause: ListBumpCause, ids: readonly string[], pinChanged = false) {
     if (!ids.length) return;
 
     this.markSessionsDirty(ids);
@@ -6960,7 +7043,11 @@ export class Agent extends DurableObject<Env> {
     if (this.pendingRowReads.size) this.sessionsVersionBump("projection_race");
   }
 
-  /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
+  /**
+   * Server callers (list_sessions, search, the chief, automations) keep the full live read. No
+   * scope of its own: the caller's label decides where these rows go, so a `dolly` tool call is
+   * never counted as the HTTP list route.
+   */
   async sessions() {
     const { sessions, mutated, mutationCause } = await this.buildSessions("all");
 
@@ -6972,6 +7059,10 @@ export class Agent extends DurableObject<Env> {
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
   async sessionRow(id: string) {
+    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
+  }
+
+  private async buildSessionRow(id: string) {
     const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
@@ -6984,6 +7075,20 @@ export class Agent extends DurableObject<Env> {
    * validators must prove the freshly read body and counts; unconditional requests always build.
    */
   async sessionsPage(
+    scope: SessionScope,
+    validators?: number | number[],
+  ): Promise<{
+    version: number;
+    notModified: boolean;
+    reason?: "no_baseline" | "race" | "expired" | "drift";
+    bump?: { bumpCause: ListBumpCause; versionAgeMs: number };
+    body?: string;
+    counts: SessionListCounts;
+  }> {
+    return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
+  }
+
+  private async pageSessions(
     scope: SessionScope,
     validators?: number | number[],
   ): Promise<{
@@ -8006,6 +8111,13 @@ export class Agent extends DurableObject<Env> {
     id: string,
     patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
   ) {
+    return this.rows.scopeOuter("route:other", () => this.changeSession(id, patch));
+  }
+
+  private async changeSession(
+    id: string,
+    patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
+  ) {
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return undefined;
@@ -8564,6 +8676,19 @@ export class Agent extends DurableObject<Env> {
     documents: readonly PromptDocument[] = [],
     files: readonly PromptFile[] = [],
   ) {
+    return this.rows.scope("run", () =>
+      this.startRun(id, content, requestId, images, documents, files),
+    );
+  }
+
+  private startRun(
+    id: string,
+    content: string,
+    requestId: string,
+    images: readonly PromptImage[],
+    documents: readonly PromptDocument[],
+    files: readonly PromptFile[],
+  ) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const conversation = yield* this.conversation(id);
@@ -9110,6 +9235,11 @@ export class Agent extends DurableObject<Env> {
 
   /** Internal fetch: the Worker authenticates and checks Origin before forwarding here. */
   override async fetch(request: Request) {
+    return this.rows.scope("websocket", () => this.acceptSocket(request));
+  }
+
+  /** A WebSocket for a sidebar feed or a session stream: the object's only internal fetch. */
+  private async acceptSocket(request: Request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
@@ -9241,7 +9371,20 @@ export class Agent extends DurableObject<Env> {
     closeSocket(socket, 1011, "Session stream failed");
   }
 
+  /**
+   * The rows this object read and wrote, per UTC hour and per `${caller}|${shape}` key, for the
+   * owner-only `GET /api/debug/rows` route: the same counters as the `rows_read` log line, read
+   * back without logs.
+   */
+  rowsReport(hours: number) {
+    return this.rows.report(hours);
+  }
+
   transcript(id: string) {
+    return this.rows.scopeOuter("route:transcript", () => this.readTranscript(id));
+  }
+
+  private readTranscript(id: string) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const conversation = yield* this.conversation(id);
@@ -9264,6 +9407,10 @@ export class Agent extends DurableObject<Env> {
 
   /** Entries older than a view's window, redacted like the view, for scrolling back past it. */
   history(id: string, through: number, limit: number) {
+    return this.rows.scopeOuter("route:transcript", () => this.readHistory(id, through, limit));
+  }
+
+  private readHistory(id: string, through: number, limit: number) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const conversation = yield* this.conversation(id);
@@ -9281,6 +9428,10 @@ export class Agent extends DurableObject<Env> {
 
   /** Every prompt at or before `through`, redacted like the view, for the rail to reach unloaded turns. */
   prompts(id: string, through: number) {
+    return this.rows.scopeOuter("route:transcript", () => this.readPrompts(id, through));
+  }
+
+  private readPrompts(id: string, through: number) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const conversation = yield* this.conversation(id);
