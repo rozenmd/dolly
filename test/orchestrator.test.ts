@@ -100,7 +100,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("briefs an orchestrator to split a request and start every piece at once", async () => {
+it("briefs an orchestrator to split a request and start the pieces that can start together", async () => {
   const created = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
