@@ -352,6 +352,10 @@ const gate = () => {
   return { open, opened };
 };
 
+/** Every id a spawn result names, in the order the request's transcript carries them. */
+const spawnedIds = (body: string) =>
+  [...body.matchAll(/Spawned task `([^`]+)`/g)].flatMap((match) => match[1] ?? []);
+
 /** A thread whose run ended with nothing to say, still owed an answer and its :eyes:. */
 async function carry(channel: string, threadTs: string, ts = threadTs) {
   await runInDurableObject(env.AGENT.getByName("owner"), async () =>
@@ -723,4 +727,98 @@ it("carries a thread one silent run answered two of its messages, since it route
       { timeout: 5_000 },
     )
     .toEqual(["1950.1", "1950.2"]);
+}, 60_000);
+
+it("carries a thread whose one turn routes its message twice, and answers it once", async () => {
+  const { replies, chief, worker, chiefBodies, posted } = fake();
+
+  // One turn hands the same Slack message to one session twice (a spawn, then a message to it),
+  // and to a second session too. The second link to the first session is a no-op, so the message
+  // is queued for it once; the turn then ends with no text at all, so the thread is owed the
+  // report of the work it routed rather than Dolly's own line.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push((body) =>
+    claude({
+      tool: "send_to_session",
+      input: { id: spawnedIds(body).at(-1) ?? "missing", message: "Also check CI" },
+    }),
+  );
+  chief.push(tool("spawn_task", { prompt: "Check the CI log", mode: "scratch" }));
+  chief.push(text(""));
+  chief.push(text("Y found the cause."));
+  chief.push(text("X found something too."));
+
+  let parent = "";
+
+  const report = (body: string) => {
+    if (body.includes("report the result"))
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "Cause: a race in setup." },
+      });
+
+    return claude({ text: "Ready" });
+  };
+
+  worker.push(...Array.from({ length: 8 }, () => report));
+
+  await dm("1990.1", "why is the test flaky?");
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBe(4);
+
+  parent = String((await chiefRecord())?.session);
+
+  const [x, y] = spawnedIds(chiefBodies.join("\n"));
+
+  if (!x || !y) throw new Error("The chief's turn did not spawn two tasks");
+
+  // The duplicate routing left one link per session, and the silent turn is still judged to have
+  // routed work for its thread: it is carried, and nothing says no answer is coming.
+  const link = {
+    channel: "D0DM",
+    threadTs: "1990.1",
+    message: "1990.1",
+    at: expect.any(Number),
+    child: true,
+  };
+
+  await expect
+    .poll(async () => (await chiefThreads())?.carried["D0DM:1990.1"]?.messages, { timeout: 15_000 })
+    .toEqual(["1990.1"]);
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([[link], [link]]);
+  expect(replies()).toHaveLength(0);
+
+  const ask = (id: string) =>
+    SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: "report the result", requestId: crypto.randomUUID() }),
+    });
+
+  // The second session reports first: that report is the thread's one answer, and it uses up the
+  // message's link in the first session's queue too, wherever it waits there.
+  expect((await ask(y)).status).toBeLessThan(300);
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1990.1",
+    text: "Y found the cause.",
+  });
+  await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
+  await expect
+    .poll(async () => Object.values((await chiefThreads())?.origins ?? {}), { timeout: 5_000 })
+    .toEqual([]);
+
+  // The first session's report has no link left to use, so the thread is not answered twice.
+  expect((await ask(x)).status).toBeLessThan(300);
+  await chiefAnswered("X found something too.");
+  expect(replies()).toHaveLength(1);
+  await expect
+    .poll(
+      () =>
+        posted
+          .filter((call) => call.method === "reactions.remove")
+          .map((call) => call.body.timestamp),
+      { timeout: 5_000 },
+    )
+    .toEqual(["1990.1"]);
 }, 60_000);

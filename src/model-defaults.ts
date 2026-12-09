@@ -210,6 +210,12 @@ export function startModel(
 
   if (!reason) return { model: configured };
 
+  // A fallback that is the model itself can't stand in for it: say so, rather than name it twice.
+  if (fallback && fallback.model === configured)
+    return {
+      error: `${configured} can't run: ${reason}. Its fallback is that same model, so the run stops here. Choose a different fallback in ${where}, or choose another model.`,
+    };
+
   // Auto-fallback only permits the switch: with it off, a set fallback is never used.
   if (fallback && !autoFallback)
     return {
@@ -234,6 +240,12 @@ export function startModel(
 export type IntakeAgent = {
   model: { provider: ModelProvider; modelId: string };
   thinkingLevel: Effort;
+  /**
+   * Set when the session starts on the owner's fallback because its configured model can't run:
+   * the state it returns from, written with the switch by `Agent.startOnFallback`, so a start
+   * records what a mid-run switch records.
+   */
+  startedOn?: FallbackState;
 };
 
 /** What `GET /api/settings/model` reports: saved choices and what a new session uses now. */
@@ -355,8 +367,11 @@ export const UNAVAILABLE_RETURN_MS = 15 * 60_000;
 /** Pi's retries of a transient failure (overloaded, server, network) before the model counts as unavailable. */
 export const TRANSIENT_RETRIES = 3;
 
+/** The storage prefix session metadata is written under, one record per conversation. */
+export const SESSION_METADATA_PREFIX = "session-meta:";
+
 export const sessionMetadataKey = (conversationId: ConversationId) =>
-  `session-meta:${conversationId}`;
+  `${SESSION_METADATA_PREFIX}${conversationId}`;
 
 /** Whether Pi retries this failure itself; then the retry simply runs on the new model. */
 export const retriedByPi = (message: AssistantMessage) => isRetryableAssistantError(message);

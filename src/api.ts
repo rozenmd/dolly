@@ -8,6 +8,7 @@ import type { PromptFile } from "./files";
 import type { PromptImage } from "./images";
 import type { Env } from "./env";
 import type { LoginCallback } from "./chatgpt-login";
+import type { ChatGPTSignInChange } from "./chatgpt-signin";
 
 function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
@@ -19,6 +20,18 @@ function makeAgentApi(env: Env) {
       rpc("agent.login.complete", async () => await agent.completeLogin(input)),
     ),
     logout: rpc("agent.logout", async () => await agent.logout()),
+    chatgptSignInStatus: rpc(
+      "agent.login.chatgpt-sign-in",
+      async () => await agent.chatgptSignInStatus(),
+    ),
+    setChatGPTSignIn: Effect.fn("AgentApi.setChatGPTSignIn")(
+      (change: typeof ChatGPTSignInChange.Type) =>
+        rpc("agent.login.set-chatgpt-sign-in", async () => await agent.setChatGPTSignIn(change)),
+    ),
+    codexStatus: rpc("agent.codex.status", async () => await agent.codexStatus()),
+    startCodexLogin: rpc("agent.codex.start", async () => await agent.startCodexLogin()),
+    pollCodexLogin: rpc("agent.codex.poll", async () => await agent.pollCodexLogin()),
+    codexLogout: rpc("agent.codex.logout", async () => await agent.codexLogout()),
     createSession: Effect.fn("AgentApi.createSession")((input: typeof NewSession.Type) =>
       rpc("agent.session.create", async () => await agent.createSession(input)),
     ),

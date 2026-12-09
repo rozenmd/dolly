@@ -855,8 +855,12 @@ export type AutomationHost = {
   harness: () => Harness;
   /** The model a run starts on, or why it cannot run (no subscription connected). */
   agent: (automation: Automation) => Promise<IntakeAgent | { error: string }>;
-  /** After a run's session is created: title it and tell sidebars. */
-  started: (conversationId: ConversationId, automation: Automation) => Promise<void>;
+  /** After a run's session is created: title it, record a start on the fallback, tell sidebars. */
+  started: (
+    conversationId: ConversationId,
+    automation: Automation,
+    agent: IntakeAgent,
+  ) => Promise<void>;
   /**
    * Have the alarm go off by `at`, before the change that needs it commits: a restart right
    * after the commit then still finds the alarm. An early alarm finds nothing due and re-arms.
@@ -1139,7 +1143,7 @@ export class Automations {
         };
 
       if (admission.status === "started")
-        await this.host.started(admission.conversationId, state.automation);
+        await this.host.started(admission.conversationId, state.automation, agent);
 
       return {
         ...(admission.conversationId !== undefined && {
@@ -1238,7 +1242,7 @@ export class Automations {
         };
 
       if (admission.status === "started")
-        await this.host.started(admission.conversationId, automation);
+        await this.host.started(admission.conversationId, automation, agent);
 
       return {
         status: admission.status === "started" ? 202 : 200,
@@ -1303,7 +1307,7 @@ export class Automations {
       if (admission.status === "stale") continue;
 
       if (admission.status === "started")
-        await this.host.started(admission.conversationId, state.automation);
+        await this.host.started(admission.conversationId, state.automation, agent);
 
       return;
     }
