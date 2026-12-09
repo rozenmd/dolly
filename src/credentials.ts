@@ -6,6 +6,13 @@ import * as Semaphore from "effect/Semaphore";
 import { attempt } from "./operations";
 import { MODEL_PROVIDERS, type Connected } from "./models";
 
+/**
+ * The Codex sign-in's credential slot. That sign-in was reverted, so nothing reads this as a
+ * provider, but an account that used it can still hold its OAuth token in storage: its secrets stay
+ * in the redaction list so no transcript or session tail can return them.
+ */
+const RETIRED_CODEX_CREDENTIAL = "openai-codex";
+
 /** The same permit protects login, logout, and Pi's rotating-token refresh. */
 export class Account extends Context.Service<
   Account,
@@ -58,7 +65,7 @@ export class Credentials implements CredentialStore {
   secrets = Effect.gen({ self: this }, function* () {
     const secrets: string[] = [];
 
-    for (const providerId of MODEL_PROVIDERS) {
+    for (const providerId of [...MODEL_PROVIDERS, RETIRED_CODEX_CREDENTIAL]) {
       const credential = Option.getOrUndefined(yield* this.get(providerId));
 
       if (credential?.type === "oauth") secrets.push(credential.access, credential.refresh);
