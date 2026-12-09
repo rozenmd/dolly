@@ -527,6 +527,13 @@ export type WorkerSettings = {
 };
 
 export type CoordinationDeps = {
+  /**
+   * Why this object cannot spawn a child at all, or undefined when it can (Agent: `owner` only). A
+   * session object hosts exactly one conversation and the child registry lives in `owner`, so a
+   * spawn there would create a second local conversation and link it by an ID that names another
+   * object's session of the same number.
+   */
+  spawnRefusal?: () => string | undefined;
   /** Resolve a repository name the GitHub App can reach to its canonical owner/name, or throw. */
   repository?: (name: string, context: Context) => Promise<string>;
   /** Whether a session may reach sessions outside its own family: those started from the web app. */
@@ -812,6 +819,10 @@ export class Coordination {
     context = BACKGROUND_CONTEXT,
     owner: OwnerSpawn = {},
   ) {
+    const refusal = this.deps.spawnRefusal?.();
+
+    if (refusal) return { ok: false, error: refusal } satisfies SpawnResult;
+
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
