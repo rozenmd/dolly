@@ -427,11 +427,43 @@ import {
   type SessionMetadata,
   FALLBACK_ENTRY,
 } from "./model-defaults";
+import { BorrowedCredentials, type OwnerServices } from "./owner-services";
+import { sessionObjectName } from "./session-home";
 
 /** The model a new conversation starts with before its creator configures its own. */
 function placeholderModel(stored: string | null) {
   return stored && modelProvider(stored) === "openai" ? stored : DEFAULT_OPENAI_MODEL;
 }
+
+/**
+ * A session object's own record of the one session it hosts: written with the conversation when it
+ * adopts it and read back at every start. `owner` mints `publicId` before the object exists, so the
+ * object's name and this record agree with the sidebar even though its local conversation ID does
+ * not (every object's first conversation is a small integer).
+ */
+type AdoptedSession = {
+  publicId: string;
+  /** The control plane's idempotency key for the spawn: one key, one conversation. */
+  spawnKey: string;
+  conversation: ConversationId;
+  parentPublicId?: string;
+};
+
+/** What `owner` asks a session object to host. Its model comes from the spawn, not from settings. */
+export type AdoptInput = {
+  publicId: string;
+  spawnKey: string;
+  model: string;
+  thinkingLevel?: Effort;
+  parentPublicId?: string;
+};
+
+/** A session object's own keys: its record of the adoption, in its own storage only. */
+const ADOPTED_KEY = "session-home:adopted";
+const ADOPTING_KEY = "session-home:adopting";
+
+/** `owner`'s index of which object hosts a public session ID (nothing writes it yet). */
+const HOME_PREFIX = "home:";
 
 /** The secrets, redaction fingerprint and chief one list build reads once. */
 type SessionListSnapshot = {
@@ -548,6 +580,16 @@ const TURN_KEEPALIVE_MAX_MS = 70 * 60_000;
 type RedactedView<T> = { value: T; redacted: Set<string> };
 
 export class Agent extends DurableObject<Env> {
+  /**
+   * What this object is. `owner` is the control plane: every session, task and run lives there
+   * today. A session object (`session-<public id>`) hosts one adopted session and does none of the
+   * global work. Nothing derives "owner" from storage, so a missing name is the owner too.
+   */
+  private readonly role: "owner" | "session";
+  /** The one session this object hosts, once it has adopted it (role `session`). */
+  private adopted: AdoptedSession | undefined;
+  /** Credentials, settings and secrets: `owner`'s own, or a session object's RPC to it. */
+  private readonly ownerServices: OwnerServices;
   private harness!: Harness;
   private models!: ReturnType<typeof createModels>;
   private readonly credentials: Credentials;
@@ -848,16 +890,17 @@ export class Agent extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // The object's name is its role; a missing name is the owner (see `role`).
+    this.role = ctx.id.name === undefined || ctx.id.name === "owner" ? "owner" : "session";
     this.credentials = new Credentials(ctx.storage);
+    this.ownerServices =
+      this.role === "owner" ? this.localOwnerServices() : this.remoteOwnerServices();
     this.papercuts = new Papercuts(ctx.storage.sql);
     this.webPages = new WebPages(ctx.storage.sql);
     this.transcripts = new TranscriptIndex(ctx.storage.sql, {
       harness: () => this.harness,
       storage: ctx.storage,
-      secrets: async () => [
-        ...(await Effect.runPromise(this.credentials.secrets)),
-        ...(await this.mcp.secrets()),
-      ],
+      secrets: async () => [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())],
     });
     this.sessionList = new SessionListStore(ctx.storage.sql, {
       storage: ctx.storage,
@@ -887,58 +930,304 @@ export class Agent extends DurableObject<Env> {
     void ctx
       .blockConcurrencyWhile(() => Effect.runPromise(this.initialize()))
       .then(() => {
-        // Sidebars that stayed connected through hibernation get running dots again.
-        this.sessionsFeed.resume();
+        // Sidebars that stayed connected through hibernation get running dots again. The sidebar
+        // is `owner`'s: a session object lists nothing and serves no list feed.
+        if (this.role === "owner") this.sessionsFeed.resume();
 
         // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
         ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
 
         // The return index a session moved onto before it existed; runs once, and re-arms the alarm
-        // itself when it finds one, so it never holds up the start.
-        ctx.waitUntil(
-          Effect.runPromise(
-            this.backfillFallbackReturns().pipe(
-              Effect.catch((error) =>
-                Effect.logWarning({
-                  event: "fallback_backfill_failed",
-                  operation: error.operation,
-                  details: error.details,
-                }),
+        // itself when it finds one, so it never holds up the start. A legacy upgrade of `owner`'s
+        // sessions, like the migrations below: a session object starts with no past to scan.
+        if (this.role === "owner")
+          ctx.waitUntil(
+            Effect.runPromise(
+              this.backfillFallbackReturns().pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning({
+                    event: "fallback_backfill_failed",
+                    operation: error.operation,
+                    details: error.details,
+                  }),
+                ),
               ),
             ),
-          ),
-        );
+          );
 
         // Index sessions from before transcript search, a slice at a time; resumes after eviction.
-        ctx.waitUntil(
-          this.transcripts.backfill().catch((error) => console.warn("transcripts.backfill", error)),
-        );
+        // Only `owner` has conversations that predate the index: a session object's is new.
+        if (this.role === "owner")
+          ctx.waitUntil(
+            this.transcripts
+              .backfill()
+              .catch((error) => console.warn("transcripts.backfill", error)),
+          );
 
         return this.resumeStreams();
       });
   }
 
+  /**
+   * Whether a legacy upgrade of `owner`'s existing conversations has already run (the
+   * `migration:` blocks in `initialize`). A session object has no history to upgrade: its one
+   * conversation is created by `adopt` with today's tool set, so every upgrade reads as done and
+   * nothing scans anything.
+   */
+  private async migrationDone(key: string) {
+    if (this.role === "session") return true;
+
+    return (await this.ctx.storage.get(key)) !== undefined;
+  }
+
+  /** Work only the control plane does: creating sessions, automations, the list, settings. */
+  private ownerOnly() {
+    if (this.role === "owner") return;
+
+    throw new Error("owner only");
+  }
+
+  /** The one thing only a session object does: hosting the session it was spawned for. */
+  private sessionOnly() {
+    if (this.role === "session") return;
+
+    throw new Error("session object only");
+  }
+
+  /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
+  private localOwnerServices(): OwnerServices {
+    return {
+      credential: (providerId) =>
+        Effect.runPromise(this.credentials.get(providerId).pipe(Effect.map(Option.getOrUndefined))),
+      connected: () => Effect.runPromise(this.credentials.connected),
+      defaults: () => Effect.runPromise(this.storedDefaults()),
+      secrets: () => Effect.runPromise(this.credentials.secrets),
+    };
+  }
+
+  /**
+   * `OwnerServices` in role `session`: RPC to the control plane, the only object that holds the
+   * credentials, the model settings and the redaction secrets.
+   */
+  private remoteOwnerServices(): OwnerServices {
+    const owner = () => this.env.AGENT.getByName("owner");
+
+    return {
+      credential: (providerId) => owner().ownerCredential(providerId),
+      connected: () => owner().ownerConnected(),
+      defaults: () => owner().ownerDefaults(),
+      secrets: () => owner().ownerSecrets(),
+    };
+  }
+
+  // ── Session objects (inert foundation) ──
+
+  /**
+   * The name the outside world knows `conversationId` by: the conversation ID in `owner`, which
+   * mints every public ID, and the public ID a session object adopted. Anything that names a
+   * session outside its own object — a sandbox, a branch, a link sent to `owner` — must use this
+   * rather than the local conversation ID, which is a small integer per object and collides
+   * across them.
+   */
+  private publicIdFor(conversationId: ConversationId | string): string {
+    const id = String(conversationId);
+
+    // `owner` mints public IDs and never adopts: there the conversation ID is the public ID. A
+    // session object answers with the public ID it adopted, which is the only name that is unique.
+    return this.adopted !== undefined && String(this.adopted.conversation) === id
+      ? this.adopted.publicId
+      : id;
+  }
+
+  /**
+   * The object that hosts `publicId`, as recorded under `home:<publicId>` when it was spawned.
+   * Nothing writes that key yet: every session is still hosted here under `owner`.
+   */
+  async homeOf(publicId: string) {
+    this.ownerOnly();
+
+    return this.ctx.storage.get<string>(`${HOME_PREFIX}${publicId}`);
+  }
+
+  /**
+   * Host one session in this object, the first time it is asked: `owner` mints the public ID, tells
+   * this object which model the spawn runs on, and records the home in its own storage. The record
+   * under `ADOPTED_KEY` is this object's own, written before the conversation exists and completed
+   * after it, so a retried or interrupted adoption still ends with exactly one conversation.
+   * Idempotent on `spawnKey`: a second call answers with the same conversation and creates nothing.
+   */
+  adopt(input: AdoptInput) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        // The name is the public ID: an object spawned for one session never hosts another.
+        const objectName = this.ctx.id.name;
+
+        if (objectName !== undefined && objectName !== sessionObjectName(input.publicId))
+          return {
+            error: `This object is ${objectName}, not ${sessionObjectName(input.publicId)}`,
+          };
+
+        const recorded = yield* attempt("session.adopt.read", () =>
+          this.ctx.storage.get<AdoptedSession>(ADOPTED_KEY),
+        );
+
+        if (recorded) {
+          this.adopted = recorded;
+
+          // The control plane retried the spawn: the same answer, and no second conversation.
+          return recorded.spawnKey === input.spawnKey
+            ? { publicId: recorded.publicId, conversationId: String(recorded.conversation) }
+            : { error: `This object already hosts ${recorded.publicId}` };
+        }
+
+        // An adoption interrupted between recording the intent and recording the conversation: the
+        // conversation may already exist, so find it rather than create a second one.
+        const pending = yield* attempt("session.adopt.intent.read", () =>
+          this.ctx.storage.get<Omit<AdoptedSession, "conversation">>(ADOPTING_KEY),
+        );
+
+        if (pending && pending.spawnKey !== input.spawnKey)
+          return { error: `This object already hosts ${pending.publicId}` };
+
+        const existing = yield* attempt(
+          "session.adopt.existing",
+          async () =>
+            (await this.harness.commit((tx) => tx.scanConversations({}, 2), BACKGROUND_CONTEXT))
+              .items,
+        );
+
+        if (existing.length > 1) return { error: "This object holds more than one conversation" };
+
+        const conversation =
+          existing[0] ??
+          (yield* attempt("session.adopt.intent.write", () =>
+            this.ctx.storage.put<Omit<AdoptedSession, "conversation">>(ADOPTING_KEY, {
+              publicId: input.publicId,
+              spawnKey: input.spawnKey,
+              ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
+            }),
+          ).pipe(
+            Effect.andThen(
+              attempt("pi.conversation.create", () =>
+                this.harness.createConversation(
+                  {
+                    ownership: { kind: "ownerless" },
+                    agent: {
+                      model: { provider: modelProvider(input.model), modelId: input.model },
+                      thinkingLevel: normalizeEffort(input.model, input.thinkingLevel),
+                    },
+                  },
+                  BACKGROUND_CONTEXT,
+                ),
+              ),
+            ),
+          ));
+
+        // The model the spawn runs on, which `owner` chose: recorded on the conversation itself, so
+        // a run after an eviction reads it back from the transcript's own state.
+        yield* attempt("session.model.configure", () =>
+          this.harness.commit(
+            (tx) =>
+              configure(tx, conversation.id, {
+                model: { provider: modelProvider(input.model), modelId: input.model },
+                thinkingLevel: normalizeEffort(input.model, input.thinkingLevel),
+              }),
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        const record: AdoptedSession = {
+          publicId: input.publicId,
+          spawnKey: input.spawnKey,
+          conversation: conversation.id,
+          ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
+        };
+
+        // The completed record replaces the intent in one write: an object either hosts a session
+        // or is adopting one, never both, and a second start reads the same record back.
+        yield* attempt("session.adopt.write", () =>
+          this.ctx.storage.transaction(async (tx) => {
+            await tx.put(ADOPTED_KEY, record);
+            await tx.delete(ADOPTING_KEY);
+          }),
+        );
+
+        this.adopted = record;
+
+        return { publicId: record.publicId, conversationId: String(conversation.id) };
+      }),
+    );
+  }
+
+  /** `OwnerServices.credential` for a session object: the stored credential, read-only. */
+  ownerCredential(providerId: string) {
+    this.ownerOnly();
+
+    return this.localOwnerServices().credential(providerId);
+  }
+
+  /** `OwnerServices.connected` for a session object. */
+  ownerConnected() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().connected();
+  }
+
+  /** `OwnerServices.defaults` for a session object. */
+  ownerDefaults() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().defaults();
+  }
+
+  /** `OwnerServices.secrets` for a session object: the redaction list, and nothing else. */
+  ownerSecrets() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().secrets();
+  }
+
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
+    // The one session this object hosts, if it has adopted it: every start reads it back, so an
+    // evicted object still knows which conversation is its own.
+    if (this.role === "session")
+      this.adopted = yield* attempt("session.adopt.restore", () =>
+        this.ctx.storage.get<AdoptedSession>(ADOPTED_KEY),
+      );
+
     // The return times the alarm works from live in memory: rebuild them from their index before
     // arming, so an evicted object still returns a session on time. Start-up reads the index only,
     // never the sessions' metadata.
     yield* Effect.promise(() => this.resumeFallbackReturns());
-    this.draftWatchAt = yield* Effect.promise(
-      async () =>
-        (await this.ctx.storage.get<number>("draft-watch:next")) ??
-        ((await this.ctx.storage.list({ prefix: "pr-owner:", limit: 1 })).size
-          ? Date.now()
-          : Infinity),
-    );
+    // The draft sweep is `owner`'s: it watches the pull requests the whole instance opened, and a
+    // session object opens none of its own.
+    this.draftWatchAt =
+      this.role === "owner"
+        ? yield* Effect.promise(
+            async () =>
+              (await this.ctx.storage.get<number>("draft-watch:next")) ??
+              ((await this.ctx.storage.list({ prefix: "pr-owner:", limit: 1 })).size
+                ? Date.now()
+                : Infinity),
+          )
+        : Infinity;
     yield* this.arm({ active: true });
 
-    this.listGeneration = yield* attempt("sessions.version.restore", () =>
-      restoreGeneration(this.ctx.storage),
-    );
+    // The session list is `owner`'s: its store, its version and its expiry describe a sidebar a
+    // session object never serves.
+    if (this.role === "owner")
+      this.listGeneration = yield* attempt("sessions.version.restore", () =>
+        restoreGeneration(this.ctx.storage),
+      );
 
-    const savedExpiry = yield* attempt("sessions.expiry.read", () =>
-      this.ctx.storage.get<number>(SESSIONS_EXPIRY_KEY),
-    );
+    const savedExpiry =
+      this.role === "owner"
+        ? yield* attempt("sessions.expiry.read", () =>
+            this.ctx.storage.get<number>(SESSIONS_EXPIRY_KEY),
+          )
+        : undefined;
 
     this.nextListExpiry =
       savedExpiry !== undefined && Number.isFinite(savedExpiry) ? savedExpiry : Infinity;
@@ -950,7 +1239,14 @@ export class Agent extends DurableObject<Env> {
     this.claudeTransport = Schema.is(ClaudeTransport)(transport)
       ? transport
       : DEFAULT_CLAUDE_TRANSPORT;
-    const models = createModels({ credentials: this.credentials });
+
+    // Pi reads the credential for each model request from this store: `owner`'s own, or — in a
+    // session object, which holds no secrets — the same credentials lent over RPC (owner-services.ts).
+    const models = createModels({
+      credentials:
+        this.role === "owner" ? this.credentials : new BorrowedCredentials(this.ownerServices),
+    });
+
     this.models = models;
     models.setProvider(
       chatgptProvider(this.usageObserver("openai"), (fn) => this.steerInterrupts.wrap(fn)),
@@ -1944,7 +2240,7 @@ export class Agent extends DurableObject<Env> {
         ),
         section("repository-skills", async ({ read, conversationId }, context) => {
           const state = await read.snapshot(ConversationWorkspace, conversationId, context);
-          const active = activeWorkspace(state, String(conversationId));
+          const active = activeWorkspace(state, this.publicIdFor(conversationId));
 
           if (!active) return "No active repository; attach a repository to discover its skills.";
 
@@ -2083,7 +2379,7 @@ export class Agent extends DurableObject<Env> {
     // Existing conversations persist their old turn limit; clear it so runs are unbounded.
     if (
       !(yield* attempt("session.turn-limit.read", () =>
-        this.ctx.storage.get("migration:unlimited-turns"),
+        this.migrationDone("migration:unlimited-turns"),
       ))
     ) {
       yield* attempt("pi.turn-limit.update", () =>
@@ -2108,7 +2404,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("papercuts.migration.read", () =>
-        this.ctx.storage.get("migration:papercuts-tools"),
+        this.migrationDone("migration:papercuts-tools"),
       ))
     ) {
       yield* attempt("papercuts.tools.update", () =>
@@ -2139,7 +2435,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("preview.migration.read", () =>
-        this.ctx.storage.get("migration:preview-tools"),
+        this.migrationDone("migration:preview-tools"),
       ))
     ) {
       yield* attempt("preview.tools.update", () =>
@@ -2165,9 +2461,7 @@ export class Agent extends DurableObject<Env> {
       );
     }
 
-    if (
-      !(yield* attempt("dolly.migration.read", () => this.ctx.storage.get("migration:dolly-tool")))
-    )
+    if (!(yield* attempt("dolly.migration.read", () => this.migrationDone("migration:dolly-tool"))))
       yield* attempt("dolly.tools.update", () =>
         this.harness
           .commit(async (tx) => {
@@ -2192,7 +2486,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("schedule.migration.read", () =>
-        this.ctx.storage.get("migration:schedule-tools"),
+        this.migrationDone("migration:schedule-tools"),
       ))
     )
       yield* attempt("schedule.tools.update", () =>
@@ -2220,7 +2514,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("ci-wait.migration.read", () =>
-        this.ctx.storage.get("migration:ci-wait-tools"),
+        this.migrationDone("migration:ci-wait-tools"),
       ))
     )
       yield* attempt("ci-wait.tools.update", () =>
@@ -2248,7 +2542,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("shell-jobs.migration.read", () =>
-        this.ctx.storage.get("migration:shell-jobs-tool"),
+        this.migrationDone("migration:shell-jobs-tool"),
       ))
     )
       yield* attempt("shell-jobs.tools.update", () =>
@@ -2277,7 +2571,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("retitle.migration.read", () =>
-        this.ctx.storage.get("migration:retitle-tool"),
+        this.migrationDone("migration:retitle-tool"),
       ))
     )
       yield* attempt("retitle.tools.update", () =>
@@ -2302,7 +2596,7 @@ export class Agent extends DurableObject<Env> {
           .then(() => this.ctx.storage.put("migration:retitle-tool", true)),
       );
 
-    if (!(yield* attempt("mcp.migration.read", () => this.ctx.storage.get("migration:mcp-tool"))))
+    if (!(yield* attempt("mcp.migration.read", () => this.migrationDone("migration:mcp-tool"))))
       yield* attempt("mcp.tools.update", () =>
         this.harness
           .commit(async (tx) => {
@@ -2330,7 +2624,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("automations.migration.read", () =>
-        this.ctx.storage.get("migration:automations-tool"),
+        this.migrationDone("migration:automations-tool"),
       ))
     )
       yield* attempt("automations.tools.update", () =>
@@ -2360,7 +2654,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("web-fetch.migration.read", () =>
-        this.ctx.storage.get("migration:web-fetch-tool"),
+        this.migrationDone("migration:web-fetch-tool"),
       ))
     )
       yield* attempt("web-fetch.tools.update", () =>
@@ -2390,7 +2684,7 @@ export class Agent extends DurableObject<Env> {
 
     if (
       !(yield* attempt("connections.migration.read", () =>
-        this.ctx.storage.get("migration:connections-tool"),
+        this.migrationDone("migration:connections-tool"),
       ))
     )
       yield* attempt("connections.tools.update", () =>
@@ -2421,7 +2715,7 @@ export class Agent extends DurableObject<Env> {
     // Sessions saved with an explicit tool list get ask_owner too; only top-level ones use it.
     if (
       !(yield* attempt("ask-owner.migration.read", () =>
-        this.ctx.storage.get("migration:ask-owner-tool"),
+        this.migrationDone("migration:ask-owner-tool"),
       ))
     )
       yield* attempt("ask-owner.tools.update", () =>
@@ -2457,7 +2751,7 @@ export class Agent extends DurableObject<Env> {
     // chief keep worker settings the owner chose for them.
     if (
       !(yield* attempt("worker-pins.migration.read", () =>
-        this.ctx.storage.get("migration:worker-pins"),
+        this.migrationDone("migration:worker-pins"),
       ))
     )
       yield* attempt("worker-pins.migration.update", async () => {
@@ -2553,7 +2847,12 @@ export class Agent extends DurableObject<Env> {
       },
       now: () => Date.now(),
     });
-    this.automationWake = yield* attempt("automations.wake", () => this.automations.nextWake());
+    // Automations belong to `owner`, which fires every run from its own alarm: a session object
+    // holds none, so it never reads a next wake.
+    this.automationWake =
+      this.role === "owner"
+        ? yield* attempt("automations.wake", () => this.automations.nextWake())
+        : undefined;
 
     // Best effort here: the first review or automations list tries again.
     yield* attempt("automations.reviews.migrate", () => this.migrateReviews()).pipe(
@@ -2589,7 +2888,7 @@ export class Agent extends DurableObject<Env> {
     run?: { first: EntryId; last: EntryId },
   ) {
     try {
-      const secrets = await Effect.runPromise(this.credentials.secrets);
+      const secrets = await this.ownerServices.secrets();
 
       await recordSessionStatus(
         this.harness,
@@ -2696,7 +2995,7 @@ export class Agent extends DurableObject<Env> {
 
   /** What every session title is redacted against: model credentials and stored MCP secrets. */
   private async titleSecrets() {
-    return [...(await Effect.runPromise(this.credentials.secrets)), ...(await this.mcp.secrets())];
+    return [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())];
   }
 
   /**
@@ -3019,10 +3318,7 @@ export class Agent extends DurableObject<Env> {
 
   /** The redactor for this owner's secrets, and the repository `conversationId` works in. */
   private async papercutContext(conversationId?: ConversationId) {
-    const secrets = [
-      ...(await Effect.runPromise(this.credentials.secrets)),
-      ...(await this.mcp.secrets()),
-    ];
+    const secrets = [...(await this.ownerServices.secrets()), ...(await this.mcp.secrets())];
 
     const state =
       conversationId && this.harness
@@ -3067,17 +3363,21 @@ export class Agent extends DurableObject<Env> {
         const now = yield* Clock.currentTimeMillis;
         const harnessAt = wake.active ? Math.min(now + 60_000, wake.at ?? Infinity) : wake.at;
 
-        const automationAt = Math.min(
-          this.automationWake ?? Infinity,
-          ...this.automationSaves.values(),
-        );
+        // Automations and the list table are `owner`'s: a session object keeps neither, so its
+        // alarm holds only its own harness wake, fallback return and (never armed) draft sweep.
+        const automationAt =
+          this.role === "owner"
+            ? Math.min(this.automationWake ?? Infinity, ...this.automationSaves.values())
+            : Infinity;
 
         // Keep the table's own wakeup in the same alarm slot as harness and automation work.
         // The durable fill/dirty state is enough to resume after an object reset even when this
         // in-memory wake was lost.
         const sessionListAt =
-          this.sessionListWake ??
-          (this.sessionList.needsBackgroundWork() ? now + FILL_INTERVAL_MS : Infinity);
+          this.role === "owner"
+            ? (this.sessionListWake ??
+              (this.sessionList.needsBackgroundWork() ? now + FILL_INTERVAL_MS : Infinity))
+            : Infinity;
 
         const fallbackAt = Math.min(
           Infinity,
@@ -3114,23 +3414,27 @@ export class Agent extends DurableObject<Env> {
             yield* Effect.promise(() => this.returnFromFallback(entry.id, now));
           }
 
-        yield* this.fireAutomations();
-        yield* Effect.promise(() => this.sessionListAlarm());
+        // Everything below is `owner`'s: automations fire once for the whole instance, the list
+        // table has one home, and the draft sweep watches pull requests no session object owns.
+        if (this.role === "owner") {
+          yield* this.fireAutomations();
+          yield* Effect.promise(() => this.sessionListAlarm());
 
-        if (this.draftWatchAt <= now) {
-          // Keep the retry on the shared alarm while the sweep is reading GitHub.
-          this.draftWatchAt = Infinity;
-          let next = now + DRAFT_WATCH_INTERVAL;
+          if (this.draftWatchAt <= now) {
+            // Keep the retry on the shared alarm while the sweep is reading GitHub.
+            this.draftWatchAt = Infinity;
+            let next = now + DRAFT_WATCH_INTERVAL;
 
-          try {
-            yield* this.arm({ active: true });
-            next = yield* Effect.promise(() => this.draftWatch().sweep(now));
-          } finally {
-            // Opening a PR during this sweep may already have requested an earlier pass.
-            this.draftWatchAt = Math.min(next, this.draftWatchAt);
-            yield* Effect.promise(() =>
-              this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
-            );
+            try {
+              yield* this.arm({ active: true });
+              next = yield* Effect.promise(() => this.draftWatch().sweep(now));
+            } finally {
+              // Opening a PR during this sweep may already have requested an earlier pass.
+              this.draftWatchAt = Math.min(next, this.draftWatchAt);
+              yield* Effect.promise(() =>
+                this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
+              );
+            }
           }
         }
 
@@ -3545,6 +3849,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {
+    this.ownerOnly();
+
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.configureWebhook(input)));
   }
 
@@ -4762,6 +5068,8 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(Effect.provide(loginStatus, this.services));
   }
   completeLogin(input: typeof LoginCallback.Type) {
+    this.ownerOnly();
+
     return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
       if (result.state === "connected") this.sessionsChanged("writer:credentials");
 
@@ -4769,6 +5077,8 @@ export class Agent extends DurableObject<Env> {
     });
   }
   logout() {
+    this.ownerOnly();
+
     return Effect.runPromise(
       Effect.provide(logout, this.services).pipe(
         Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
@@ -4815,6 +5125,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   anthropicSave(input: typeof AnthropicSetup.Type) {
+    this.ownerOnly();
+
     return Effect.runPromise(saveAnthropic(this.credentials, input)).then((result) => {
       if (!("error" in result)) this.sessionsChanged("writer:credentials");
 
@@ -4843,6 +5155,8 @@ export class Agent extends DurableObject<Env> {
 
   /** Save a Console API key after Go's usage endpoint accepts it (opencode-go.ts). */
   opencodeGoSave(input: typeof OpenCodeGoSetup.Type) {
+    this.ownerOnly();
+
     return Effect.runPromise(
       saveOpenCodeGo(this.credentials, input, (usage) => rememberUsage(this.ctx.storage, usage)),
     ).then((result) => {
@@ -4892,8 +5206,14 @@ export class Agent extends DurableObject<Env> {
     });
   }
 
+  /**
+   * The owner's model settings. A session object keeps none of its own: it reads the owner's
+   * through the seam (owner-services.ts), so a spawn follows the same defaults as any session.
+   */
   private storedDefaults = () =>
-    attempt("settings.model.read", () => readDefaults(this.ctx.storage));
+    attempt("settings.model.read", () =>
+      this.role === "owner" ? readDefaults(this.ctx.storage) : this.ownerServices.defaults(),
+    );
 
   /** Set while a background read of the Go model list runs, so uses don't start another. */
   private goModelsRefreshing = false;
@@ -4904,10 +5224,17 @@ export class Agent extends DurableObject<Env> {
    * with the list stored now.
    */
   private modelAccess = Effect.gen({ self: this }, function* () {
-    const connected = yield* this.credentials.connected;
+    const connected = yield* Effect.promise(() => this.ownerServices.connected());
     const stored = yield* readGoModels(this.ctx.storage);
 
-    if (connected[OPENCODE_GO] && !this.goModelsRefreshing && goModelsDue(stored)) {
+    // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,
+    // and the list is account-wide. A session object reads the list `owner` stored.
+    if (
+      this.role === "owner" &&
+      connected[OPENCODE_GO] &&
+      !this.goModelsRefreshing &&
+      goModelsDue(stored)
+    ) {
       this.goModelsRefreshing = true;
       this.ctx.waitUntil(
         Effect.runPromise(
@@ -4994,6 +5321,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   setDefaultModel(setting: typeof DefaultModelSetting.Type) {
+    this.ownerOnly();
+
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const decoded = yield* Schema.decodeUnknownEffect(DefaultModelSetting)(setting).pipe(
@@ -6029,6 +6358,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   createSession(input: typeof NewSession.Type) {
+    // Only `owner` mints a session: a session object hosts the one it was spawned for.
+    this.ownerOnly();
+
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const { model } = input;
@@ -6322,6 +6654,8 @@ export class Agent extends DurableObject<Env> {
   });
 
   async automationsList() {
+    this.ownerOnly();
+
     // The list must load whatever the migration does: it is where the owner fixes things.
     await Effect.runPromise(
       attempt("automations.reviews.migrate", () => this.migrateReviews()).pipe(
@@ -6339,10 +6673,14 @@ export class Agent extends DurableObject<Env> {
   }
 
   automationRead(id: string) {
+    this.ownerOnly();
+
     return this.automations.read(id);
   }
 
   async automationCreate(input: typeof NewAutomation.Type) {
+    this.ownerOnly();
+
     if (input.event && input.enabled !== false) {
       const problem = await this.pullRequestEventsProblem();
 
@@ -6353,6 +6691,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async automationUpdate(id: string, patch: typeof AutomationPatch.Type) {
+    this.ownerOnly();
+
     // Checked when a change would turn pull request reviews on, not on every prompt edit.
     if (patch.event || patch.enabled) {
       const current = await this.automations.read(id);
@@ -6389,9 +6729,17 @@ export class Agent extends DurableObject<Env> {
    * to race: there is only ever one pull request automation.
    */
   private async migrateReviews() {
+    // Automatic reviews are `owner`'s: it is the object that can hold automations at all, and one
+    // review automation serves every pull request. A session object has none to migrate.
+    if (this.role === "session") {
+      this.reviewsMigrated = true;
+
+      return;
+    }
+
     if (this.reviewsMigrated) return;
 
-    if (await this.ctx.storage.get("migration:review-automation")) {
+    if (await this.migrationDone("migration:review-automation")) {
       this.reviewsMigrated = true;
 
       return;
@@ -6440,10 +6788,14 @@ export class Agent extends DurableObject<Env> {
   }
 
   automationDelete(id: string) {
+    this.ownerOnly();
+
     return this.automations.remove(id);
   }
 
   async automationRun(id: string, requestId: string) {
+    this.ownerOnly();
+
     await Effect.runPromise(this.arm({ active: true }));
 
     return this.automations.run(id, requestId);
@@ -6451,6 +6803,8 @@ export class Agent extends DurableObject<Env> {
 
   /** A request to an automation's webhook URL, from the ingress Worker (automation-ingress.ts). */
   async automationWebhook(id: string, secret: string, payload: string, delivery: string) {
+    this.ownerOnly();
+
     await Effect.runPromise(this.arm({ active: true }));
 
     return this.automations.webhook(id, secret, payload, delivery);
@@ -6775,6 +7129,10 @@ export class Agent extends DurableObject<Env> {
    * subscription is connected there is no model to create it on, so a later call tries again.
    */
   private ensureChief() {
+    // One chief of staff, in `owner`: a session object creates no session of its own, and lists
+    // nothing that would name one.
+    if (this.role === "session") return Promise.resolve(undefined);
+
     this.chiefCreation ??= (async () => {
       const existing = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
@@ -6962,6 +7320,8 @@ export class Agent extends DurableObject<Env> {
 
   /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
   async sessions() {
+    this.ownerOnly();
+
     const { sessions, mutated, mutationCause } = await this.buildSessions("all");
 
     // A list build can persist the first sighting of a run failure or the prompt-time backfill.
@@ -6972,6 +7332,8 @@ export class Agent extends DurableObject<Env> {
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
   async sessionRow(id: string) {
+    this.ownerOnly();
+
     const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
@@ -6994,6 +7356,8 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
+    this.ownerOnly();
+
     const started = performance.now();
 
     // During a rolling update an older worker may still send one version instead of a list.
@@ -7434,6 +7798,13 @@ export class Agent extends DurableObject<Env> {
 
   /** The conversation a public session ID names: a stored row, its alias, or a bare canonical ID. */
   private async conversationOf(id: string) {
+    // A session object resolves the one conversation it hosts, by its public ID or its own ID.
+    if (this.role === "session")
+      return this.adopted !== undefined &&
+        (id === this.adopted.publicId || id === String(this.adopted.conversation))
+        ? this.adopted.conversation
+        : undefined;
+
     const stored = this.sessionList.publicConversation(id);
 
     if (stored !== undefined) {
@@ -8450,11 +8821,21 @@ export class Agent extends DurableObject<Env> {
   }
 
   private conversation = Effect.fn("Agent.conversation")(function* (this: Agent, id: string) {
-    const conversationId = yield* attempt("session.read", () =>
-      this.ctx.storage.get<ConversationId>(`session:${id}`),
-    );
+    // A session object hosts one conversation and knows it by its public ID or its own ID. There
+    // is no alias, no list row and no coordination entry to consult, and `owner` keeps them.
+    const conversationId =
+      this.role === "session"
+        ? this.adopted !== undefined &&
+          (id === this.adopted.publicId || id === String(this.adopted.conversation))
+          ? this.adopted.conversation
+          : undefined
+        : yield* attempt("session.read", () =>
+            this.ctx.storage.get<ConversationId>(`session:${id}`),
+          );
 
-    const resolved = conversationId ?? (yield* this.coordination.resolve(id));
+    const resolved =
+      conversationId ??
+      (this.role === "session" ? undefined : yield* this.coordination.resolve(id));
 
     if (resolved === undefined) return Option.none();
 
@@ -8679,10 +9060,13 @@ export class Agent extends DurableObject<Env> {
    */
   private async stageFiles(id: ConversationId, files: readonly StagedFile[]) {
     const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+    // The sandbox is named after the session the outside world knows: a session object's local
+    // conversation ID would give the same sandbox as another object's first conversation.
+    const publicId = this.publicIdFor(id);
 
     const sandboxes = new Set([
-      activeWorkspace(state, String(id))?.sandboxId ?? String(id),
-      ...workspaceSandboxes(state, String(id)),
+      activeWorkspace(state, publicId)?.sandboxId ?? publicId,
+      ...workspaceSandboxes(state, publicId),
     ]);
 
     await Promise.all(
