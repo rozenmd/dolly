@@ -318,4 +318,25 @@ it("uses the connected-app credential for ChatGPT when a leftover Codex credenti
   expect(reports["openai"]).toEqual({ providerId: "openai", connected: true, usage: null });
   expect(reports).not.toHaveProperty("openai-codex");
   expect(Object.values(reports).filter((report) => report.error !== undefined)).toEqual([]);
+
+  // Only the Codex credential left: ChatGPT is simply not connected, and the leftover keys stay in
+  // storage unread rather than being cleaned up.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:openai");
+  });
+  await abortAllDurableObjects();
+
+  expect(await (await call("/auth/chatgpt")).json()).toEqual({ state: "not_connected" });
+
+  const notConnected = { providerId: "openai", connected: false, usage: null };
+  expect((await usage())["openai"]).toEqual(notConnected);
+  expect((await usage(true))["openai"]).toEqual(notConnected);
+  expect(JSON.stringify(await usage())).not.toContain("openai-codex");
+
+  const leftover = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => ({
+    codex: (await state.storage.get("credential:openai-codex")) !== undefined,
+    choice: (await state.storage.get("chatgpt:sign-in")) !== undefined,
+  }));
+
+  expect(leftover).toEqual({ codex: true, choice: true });
 });
