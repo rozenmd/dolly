@@ -181,22 +181,6 @@ let reviewPrompts: string[] = [];
 /** The description GitHub reports for every pull request. */
 let pullBody = "";
 
-/**
- * What the posting code's readiness read (GitHub.pullRequestSummary) reports: a ready pull request
- * (mergeable, with passing checks) unless a test says otherwise.
- */
-type PullFacts = {
-  draft: boolean;
-  mergeable: string;
-  checks: { state: string; count: number }[];
-};
-
-let pullFacts: PullFacts = {
-  draft: false,
-  mergeable: "MERGEABLE",
-  checks: [{ state: "SUCCESS", count: 1 }],
-};
-
 /** What Dolly posted to Slack's Web API. */
 let slackPosts: {
   method: string;
@@ -313,8 +297,6 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       return Response.json({
         data: { repository: { pullRequest: { reviewThreads: laterThreads(variables.number) } } },
       });
-
-    if (query.includes("isDraft")) return Response.json(pullSummary(variables.number));
 
     return Response.json({ data: { repository: { pullRequest: pullReview(variables.number) } } });
   }
@@ -512,43 +494,6 @@ function pullReview(number: number) {
     },
   };
 }
-
-/**
- * What GitHub's GraphQL API reports for PR `number` to the posting code's readiness read
- * (github.ts pullRequestSummary): its draft state, mergeability and the head's check counts.
- */
-const pullSummary = (number: number) => ({
-  data: {
-    repository: {
-      pullRequest: {
-        state: "OPEN",
-        isDraft: pullFacts.draft,
-        title: "Change",
-        additions: 1,
-        deletions: 0,
-        changedFiles: 1,
-        headRefOid: github.heads[String(number)] ?? "a".repeat(40),
-        mergeable: pullFacts.mergeable,
-        commits: {
-          nodes: [
-            {
-              commit: {
-                statusCheckRollup: {
-                  contexts: {
-                    checkRunCountsByState: pullFacts.checks,
-                    statusContextCountsByState: [],
-                  },
-                },
-              },
-            },
-          ],
-        },
-        reviews: { nodes: [] },
-        reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
-      },
-    },
-  },
-});
 
 /** GraphQL's id for the newest review Dolly stored on PR `number`, as a comment's review. */
 function currentReview(number: number) {
@@ -772,7 +717,6 @@ beforeEach(async () => {
   handoffs = [];
   reviewPrompts = [];
   pullBody = "Makes parse() accept a config file.";
-  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] };
   slackPosts = [];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
@@ -1354,89 +1298,83 @@ it("never publishes a review of a head that moved while it ran", async () => {
 }, 60_000);
 
 it("posts the reviewer's own words, never a merge claim or the pull request's state", async () => {
-  // Each case: the state GitHub reports, the review's own answer, and the body that must be posted.
-  // The state is set per case on purpose: draft, checks and mergeability must make no difference to
-  // the body, because GitHub already shows them and a review that recaps them says nothing.
-  const cases: { number: number; facts: PullFacts; answer: string; posts: string }[] = [
+  // Each case: the review's own answer, and the body that must be posted. Nothing reads the pull
+  // request's draft, check or merge state for the body, so no state is set up for these reviews.
+  const cases: { number: number; answer: string; posts: string }[] = [
     {
       number: 31,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "Safe to merge. Nothing else to say.",
       posts: "Nothing else to say.",
     },
     {
       // A draft that conflicts and whose checks are failing gets no recap of any of it either.
       number: 34,
-      facts: {
-        draft: true,
-        mergeable: "CONFLICTING",
-        checks: [
-          { state: "FAILURE", count: 1 },
-          { state: "SUCCESS", count: 1 },
-        ],
-      },
       answer: "Safe once the P1 below is fixed.",
       posts: "Safe once the P1 below is fixed.",
     },
     {
       // Checks still running: a claim is cut, and no status line replaces it.
       number: 33,
-      facts: { draft: false, mergeable: "MERGEABLE", checks: [{ state: "IN_PROGRESS", count: 1 }] },
       answer: "Safe to merge.",
       posts: "No blocking findings in this diff.",
     },
     {
-      // A claim with anything else in its sentence leaves what came before it, and nothing else.
+      // A finding sharing the sentence with a claim survives; only the claim goes.
       number: 47,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise safe to merge.",
-      posts: "The auth bypass at src/auth.ts:12 is a real hole.",
+      posts: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise unconfirmed.",
     },
     {
-      // A claim carrying a condition after it goes, whole.
+      // A condition the reviewer attached stays in place: the claim never becomes an all-clear.
       number: 44,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
-      answer: "No blocking findings in this diff. Safe to merge after the P1 is fixed.",
-      posts: "No blocking findings in this diff.",
+      answer: "Safe to merge once the P1 below is fixed.",
+      posts: "Unconfirmed once the P1 below is fixed.",
     },
     {
-      // A label left holding the claim says nothing: the review still posts a minimal line.
+      // Cutting the claim must never turn a blocking sentence into a clean review: what stood
+      // beside the claim is kept, so the P1 survives it.
+      number: 53,
+      answer: "The parser crash is a blocker, but otherwise safe to merge.",
+      posts: "The parser crash is a blocker, but otherwise unconfirmed.",
+    },
+    {
+      // A negation in another clause doesn't deny this claim: it is a claim, and the finding stays.
+      number: 54,
+      answer: "The error path is not covered, but otherwise safe to merge.",
+      posts: "The error path is not covered, but otherwise unconfirmed.",
+    },
+    {
+      // Only the claim goes: the label and the remark around it are the reviewer's words.
       number: 40,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "Verdict: Safe to merge — nice work.",
-      posts: "No blocking findings in this diff.",
+      posts: "Verdict: unconfirmed — nice work.",
     },
     {
       // Bold, as a reviewer may write it, is the same claim.
       number: 37,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "**Safe to merge.** Nothing else to say.",
       posts: "Nothing else to say.",
     },
     {
       // And a second header line, above the first blank line.
       number: 52,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "Findings on the diff so far: none.\nSafe to merge.",
       posts: "Findings on the diff so far: none.",
     },
     {
       // A denial is not a claim: rewriting it would change what the reviewer said.
       number: 46,
-      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
       answer: "It is not safe to merge until the P1 is fixed.",
       posts: "It is not safe to merge until the P1 is fixed.",
     },
     {
       // The prompt's own conditional wording is not a merge claim either.
       number: 45,
-      facts: { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 2 }] },
       answer: "Safe once the P1 below is fixed.",
       posts: "Safe once the P1 below is fixed.",
     },
     {
       number: 49,
-      facts: { draft: false, mergeable: "CONFLICTING", checks: [] },
       answer: "Good to merge.",
       posts: "No blocking findings in this diff.",
     },
@@ -1445,7 +1383,6 @@ it("posts the reviewer's own words, never a merge claim or the pull request's st
   for (const item of cases) {
     github.number = item.number;
     github.heads[String(item.number)] = "a".repeat(40);
-    pullFacts = item.facts;
     verdicts.push(`${item.answer}\nVERDICT: verdict=comment blocking=0 findings=0 confidence=4`);
     expect(await pullRequestHook("opened", item.number, "a".repeat(40))).toBe(202);
     await expect
@@ -1458,7 +1395,8 @@ it("posts the reviewer's own words, never a merge claim or the pull request's st
     const posted = github.reviews.find((review) => review.number === item.number);
 
     expect(posted?.body).toBe(`${item.posts}\n\n<!-- dolly:automatic-review -->`);
-    // No positive claim survives, in any wording, next to any other text.
+    // No positive claim survives, in any wording, next to any other text ("not safe to merge" is a
+    // denial, and "unconfirmed" is the replacement, not a claim).
     expect(posted?.body).not.toMatch(/(?<!not )(?:safe|ready|good)[\s-]+to[\s-]+merge/i);
     // Nothing GitHub already shows is restated, and nothing is called unready.
     expect(posted?.body).not.toMatch(
@@ -1530,8 +1468,6 @@ it("publishes a draft's review as the reviewer's own words, with no state line",
   github.number = 41;
   github.heads["41"] = sha;
   await opener();
-  // A draft whose checks are still running: the body is the reviewer's words and nothing else.
-  pullFacts = { draft: true, mergeable: "MERGEABLE", checks: [{ state: "IN_PROGRESS", count: 1 }] };
   reviewWrites = [
     {
       action: "create_review",
@@ -1551,7 +1487,7 @@ it("publishes a draft's review as the reviewer's own words, with no state line",
   );
 }, 60_000);
 
-it("posts a minimal line when a review says nothing but a merge claim", async () => {
+it("posts a line that matches what a claim-only review actually found", async () => {
   const sha = "a".repeat(40);
 
   github.number = 43;
@@ -1576,14 +1512,37 @@ it("posts a minimal line when a review says nothing but a merge claim", async ()
   );
 }, 60_000);
 
+it("points at a claim-only review's inline findings instead of saying it found none", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 55;
+  github.heads["55"] = sha;
+  await opener();
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 55,
+      commit_id: sha,
+      body: "Safe to merge.",
+      event: "COMMENT",
+      comments: [{ path: "src/parse.ts", line: 2, side: "RIGHT", body: "**P1** — Parse crashes." }],
+    },
+  ];
+  expect(await pullRequestHook("opened", 55, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 55)?.body).toBe(
+    `See the inline comments.\n\n<!-- dolly:automatic-review -->`,
+  );
+}, 60_000);
+
 it("cuts a merge claim from a ready pull request's body too", async () => {
   const sha = "a".repeat(40);
 
   github.number = 42;
   github.heads["42"] = sha;
   await opener();
-  // Mergeable, not a draft, its checks passed: ready state is GitHub's to show, not the review's.
-  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 2 }] };
   reviewWrites = [
     {
       action: "create_review",

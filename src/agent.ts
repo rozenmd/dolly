@@ -3415,7 +3415,10 @@ export class Agent extends DurableObject<Env> {
           ...input,
           operation: {
             ...op,
-            body: stampAutomaticReview(reviewBody(op.body), MAX_REVIEW_BODY),
+            body: stampAutomaticReview(
+              reviewBody(op.body, op.comments.length > 0),
+              MAX_REVIEW_BODY,
+            ),
           },
         });
       });
