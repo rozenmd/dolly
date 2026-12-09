@@ -681,6 +681,10 @@ async function chiefSession() {
 /** The id a spawn result names, from the transcript a model request carries. */
 const spawnedId = (body: string) => /Spawned task `([^`]+)`/.exec(body)?.[1];
 
+/** Every id a spawn result names, in the order the request's transcript carries them. */
+const spawnedIds = (body: string) =>
+  [...body.matchAll(/Spawned task `([^`]+)`/g)].flatMap((match) => match[1] ?? []);
+
 it("posts nothing when a check-back the chief scheduled during a Slack turn runs", async () => {
   const { replies, chief } = fake();
 
@@ -766,6 +770,81 @@ it("posts a routed session's result once, and nothing from its later reports", a
   expect(again.status).toBeLessThan(300);
 
   await chiefAnswered("It also found a second thing.");
+  expect(replies()).toHaveLength(2);
+}, 40_000);
+
+it("answers a Slack message once when its work is routed twice to one session", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+
+  // The spawned session reports when it is asked to; its other turns say nothing worth posting.
+  const report = (body: string) => {
+    if (body.includes("report the first result"))
+      return claude({ tool: "send_to_session", input: { id: parent, message: "First finding" } });
+
+    if (body.includes("report the second result"))
+      return claude({ tool: "send_to_session", input: { id: parent, message: "Second finding" } });
+
+    return claude({ text: "Ready" });
+  };
+
+  worker.push(...Array.from({ length: 8 }, () => report));
+
+  // One turn of the chief routes the same Slack message's work to the same session twice.
+  chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
+  chief.push((body) =>
+    claude({
+      tool: "send_to_session",
+      input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
+    }),
+  );
+  chief.push(
+    text("A worker is on it."),
+    text("The worker found the cause."),
+    text("Nothing to add."),
+  );
+
+  await dm("1500.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body).toMatchObject({ channel: "D0DM", thread_ts: "1500.1" });
+
+  // Handed over twice in one turn, the message is queued for that session once.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
+    [
+      {
+        channel: "D0DM",
+        threadTs: "1500.1",
+        message: "1500.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
+  ]);
+
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  const ask = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${child}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  // The first report is the message's one routed answer.
+  expect((await ask("report the first result")).status).toBeLessThan(300);
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "1500.1",
+    text: "The worker found the cause.",
+  });
+
+  // Its second report has no link left to use: nothing more is posted in the thread.
+  expect((await ask("report the second result")).status).toBeLessThan(300);
+  await expect.poll(() => chiefBodies.join("\n"), { timeout: 20_000 }).toContain("Second finding");
+  await chiefAnswered("Nothing to add.");
   expect(replies()).toHaveLength(2);
 }, 40_000);
 
@@ -862,12 +941,26 @@ it("posts one later answer when a Slack turn routes work to two sessions", async
   await dm("1400.1", "check both");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
+  // Each session holds one link to the one message: whichever reports first uses it up.
+  const link = {
+    channel: "D0DM",
+    threadTs: "1400.1",
+    message: "1400.1",
+    at: expect.any(Number),
+    child: true,
+  };
+
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([[link], [link]]);
+
   firstDone.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
   expect(replies().map((call) => call.body.text)).toEqual([
     "Two workers are on it.",
     "One is done.",
   ]);
+
+  // The first report took the message's one later answer: neither session is owed another.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([]);
 
   secondDone.open();
   await chiefAnswered("The other is done too.");
@@ -941,6 +1034,136 @@ it("answers each Slack message that routed work to one session, oldest first, on
   expect(replies()).toHaveLength(4);
 }, 40_000);
 
+it("posts no second answer when a message routed to two sessions waits behind another", async () => {
+  const { replies, chief, worker, chiefBodies } = fake();
+  const parent = await chiefSession();
+  const yReport = gate();
+  const xFirst = gate();
+  const xAgain = gate();
+
+  // Both sessions report when they are asked to; their other turns say nothing worth posting.
+  const report = async (body: string) => {
+    if (body.includes("report Y")) {
+      await yReport.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "Y: the second finding" },
+      });
+    }
+
+    if (body.includes("report X first")) {
+      await xFirst.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "X: the first finding" },
+      });
+    }
+
+    if (body.includes("report X again")) {
+      await xAgain.opened;
+
+      return claude({
+        tool: "send_to_session",
+        input: { id: parent, message: "X: a later finding" },
+      });
+    }
+
+    return claude({ text: "Ready" });
+  };
+
+  worker.push(...Array.from({ length: 12 }, () => report));
+
+  // The first message's work goes to session X.
+  chief.push(tool("spawn_task", { prompt: "Child X", mode: "scratch" }));
+  chief.push(text("A worker is on it."));
+
+  await mention("2301.1", "check the deploy");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+
+  const x = spawnedId(chiefBodies.join("\n"));
+
+  if (!x) throw new Error("The chief's turn did not spawn a task");
+
+  // The second message's work goes to X, which still owes the first, and to a new session Y.
+  chief.push(tool("send_to_session", { id: x, message: "Also check CI" }));
+  chief.push(tool("spawn_task", { prompt: "Child Y", mode: "scratch" }));
+  chief.push(
+    text("Two workers are on it."),
+    text("Y found the second thing."),
+    text("X found the first thing."),
+    text("X answered the second message again."),
+  );
+
+  await dm("2300.1", "also check CI");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+
+  const y = spawnedIds(chiefBodies.join("\n")).at(-1);
+
+  if (!y) throw new Error("The chief's turn did not spawn the second task");
+
+  const ask = (id: string, content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+  // Y reports first: the second message gets its one routed answer there, so its link goes from
+  // every session's queue, including X's, where it waits behind the first message.
+  expect((await ask(y, "report Y")).status).toBeLessThan(300);
+  yReport.open();
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
+  expect(replies()[2]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "2300.1",
+    text: "Y found the second thing.",
+  });
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
+    [
+      {
+        channel: "C0CHAN",
+        threadTs: "2301.1",
+        message: "2301.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
+  ]);
+
+  // X's first report answers the message it owes first.
+  expect((await ask(x, "report X first")).status).toBeLessThan(300);
+  xFirst.open();
+  await expect
+    .poll(() => replies().map((call) => [call.body.channel, call.body.thread_ts, call.body.text]), {
+      timeout: 20_000,
+    })
+    .toEqual([
+      ["C0CHAN", "2301.1", "A worker is on it."],
+      ["D0DM", "2300.1", "Two workers are on it."],
+      ["D0DM", "2300.1", "Y found the second thing."],
+      ["C0CHAN", "2301.1", "X found the first thing."],
+    ]);
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([]);
+
+  // Its next report has no link to the second message either: nothing more goes to that thread.
+  expect((await ask(x, "report X again")).status).toBeLessThan(300);
+  xAgain.open();
+  await expect
+    .poll(() => chiefBodies.join("\n"), { timeout: 20_000 })
+    .toContain("X: a later finding");
+  await chiefAnswered("X answered the second message again.");
+  expect(replies().map((call) => [call.body.channel, call.body.thread_ts, call.body.text])).toEqual(
+    [
+      ["C0CHAN", "2301.1", "A worker is on it."],
+      ["D0DM", "2300.1", "Two workers are on it."],
+      ["D0DM", "2300.1", "Y found the second thing."],
+      ["C0CHAN", "2301.1", "X found the first thing."],
+    ],
+  );
+}, 40_000);
+
 it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only tools", async () => {
   const { replies, chief, chiefBodies } = fake();
 
@@ -995,7 +1218,7 @@ async function chiefThreads() {
 }
 
 it("records an origin only for a delivered message, and a follow-up keeps a child a child", async () => {
-  const { replies, chief } = fake();
+  const { replies, chief, chiefBodies } = fake();
   const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
   const otherId = (await other.json<{ id: string }>()).id;
 
@@ -1013,8 +1236,31 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
   await dm("900.1", "why is the test flaky?");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
-  const origins = Object.values((await chiefThreads())?.origins ?? {});
-  expect(origins).toEqual([
+  // The message was handed over twice in that turn, and is queued for the session once.
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
+    [
+      {
+        channel: "D0DM",
+        threadTs: "900.1",
+        message: "900.1",
+        at: expect.any(Number),
+        child: true,
+      },
+    ],
+  ]);
+
+  // A later message in that thread hands the same child more work: it is queued behind the
+  // first, and a follow-up to a task the chief spawned keeps it a child.
+  const child = spawnedId(chiefBodies.join("\n"));
+
+  if (!child) throw new Error("The chief's turn did not spawn a task");
+
+  chief.push(tool("send_to_session", { id: child, message: "Check the CI log too" }));
+  chief.push(text("Asked them to check the CI log."));
+
+  await dm("900.2", "also check the CI log", { thread_ts: "900.1" });
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  expect(Object.values((await chiefThreads())?.origins ?? {})).toEqual([
     [
       {
         channel: "D0DM",
@@ -1026,7 +1272,7 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
       {
         channel: "D0DM",
         threadTs: "900.1",
-        message: "900.1",
+        message: "900.2",
         at: expect.any(Number),
         child: true,
       },

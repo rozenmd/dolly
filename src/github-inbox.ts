@@ -601,19 +601,26 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         return {
           status: 202 as const,
           id: String(legacy.id),
+          conversation: legacy.id,
           taskId: String(legacyReceipt),
           duplicate: true,
+          created: false,
         };
 
       let thread = state.threads[key];
+      // Whether this delivery is the thread's first: only then did `configure` run, so only then
+      // does the intake agent's model become the session's own.
+      const created = thread === undefined;
       const receipt = thread?.events[deliveryKey(event)];
 
       if (receipt)
         return {
           status: 202 as const,
           id: String(thread.id),
+          conversation: thread.id,
           taskId: String(receipt),
           duplicate: true,
+          created: false,
         };
 
       if (!thread) {
@@ -657,8 +664,10 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       return {
         status: 202 as const,
         id: String(thread.id),
+        conversation: thread.id,
         taskId: String(taskId),
         duplicate: false,
+        created,
       };
     }, BACKGROUND_CONTEXT),
   );

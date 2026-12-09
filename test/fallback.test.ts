@@ -130,6 +130,17 @@ async function connectClaude() {
   });
 }
 
+/** Connects OpenCode Go with a list read just now, so no background read of the list starts. */
+async function connectGo() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
+    await state.storage.put("opencode-go:models", {
+      ids: ["deepseek-v4.1"],
+      fetchedAt: Date.now(),
+    });
+  });
+}
+
 /** Moves a session's stored return time, as if the provider's reset time had passed. */
 const setReturnAt = (id: string, returnAt: number) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -296,6 +307,7 @@ it("does not switch on an overloaded 429 when no fallback is set: it fails visib
 
 it("never selects a model other than the session's own or the owner's fallback, with every provider connected", async () => {
   await connectClaude();
+  await connectGo();
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -326,6 +338,9 @@ it("never selects a model other than the session's own or the owner's fallback, 
   const moved = (await entriesOf(chosen.id, FALLBACK_ENTRY)).map((note) => note.to);
   expect(moved).toEqual(["claude-opus-5-5"]);
   expect(await listed(chosen.id)).toMatchObject({ model: "claude-opus-5-5" });
+
+  // OpenCode Go is connected and runnable throughout, and nothing was ever sent to it.
+  expect(hosts).not.toContain("opencode.ai");
 }, 40_000);
 
 it("refuses a fallback that's switched off by auto-fallback, and names the switch", async () => {
@@ -506,7 +521,7 @@ it("keeps the session on its fallback until the wait has passed", async () => {
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 }, 40_000);
 
-it("starts a session on its fallback when its own model can't run, and refuses it when neither can", async () => {
+it("starts a session on its fallback when its own model can't run, and refuses the message while no fallback is set", async () => {
   await connectClaude();
   const hosts: string[] = [];
 
@@ -673,8 +688,44 @@ it("classifies each provider's failures: usage, transient and other", () => {
       "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
       { kind: "usage", resetsAt: undefined },
     ],
+    [
+      "openai",
+      "has reached their Subscription Sharing usage limit",
+      { kind: "usage", resetsAt: undefined },
+    ],
+    // The same limit, sent with wording that would otherwise read as a transient "try again later".
+    [
+      "openai",
+      '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached. Please try again later.","resets_in_seconds":3600}}',
+      { kind: "usage", resetsAt: now + 3_600_000 },
+    ],
+    // An exhausted OpenAI quota or credit balance, which has no reset time.
+    [
+      "openai",
+      '{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details"}}',
+      { kind: "usage", resetsAt: undefined },
+    ],
+    // A per-minute quota is a throttle, not the subscription's usage: retried, like a rate limit.
+    [
+      "openai",
+      'Quota exceeded for quota metric "Generate requests per minute" and limit "Requests per minute" of service "generativelanguage.googleapis.com"',
+      { kind: "transient" },
+    ],
+    [
+      "openai",
+      '{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded: 20 requests per minute"}}',
+      { kind: "transient" },
+    ],
+    // A per-day or per-month quota metric is the subscription's usage, not a throttle.
+    [
+      "openai",
+      'Quota exceeded for quota metric "tokens per day" and limit "Tokens per day" of service "generativelanguage.googleapis.com"',
+      { kind: "usage", resetsAt: undefined },
+    ],
     // ChatGPT's per-minute rate limit is a bare rate limit: retried, not a usage limit.
     ["openai", "Rate limit reached for requests", { kind: "transient" }],
+    // A 429 with nothing in its body is still just a rate limit.
+    ["openai", "429", { kind: "transient" }],
     // A 429 the service sends while overloaded is transient.
     [
       "openai",
@@ -683,6 +734,12 @@ it("classifies each provider's failures: usage, transient and other", () => {
     ],
     ["openai", '503 {"error":{"message":"Service unavailable"}}', { kind: "transient" }],
     ["openai", "fetch failed", { kind: "transient" }],
+    // Pi raises this when the Responses stream stops before its terminal event: a broken connection.
+    [
+      "openai",
+      "OpenAI Responses stream ended before a terminal response event",
+      { kind: "transient" },
+    ],
     [
       "openai",
       '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}',
@@ -735,6 +792,12 @@ it("classifies each provider's failures: usage, transient and other", () => {
       "429 rate-limited: the 5-hour limit is used up",
       { kind: "usage", resetsAt: undefined },
     ],
+    // Go's own usage-limit error type, which its API sends as a 429 with a message.
+    [
+      "opencode-go",
+      'opencode-go API error (429): {"error":{"type":"GoUsageLimitError","message":"Weekly limit reached. Enable available balance usage to continue."}}',
+      { kind: "usage", resetsAt: undefined },
+    ],
     ["opencode-go", "429 Too many requests", { kind: "transient" }],
     ["opencode-go", '403 {"error":"EntitlementError: subscription required"}', { kind: "other" }],
     ["opencode-go", "401 Unauthorized", { kind: "other" }],
@@ -754,5 +817,13 @@ it("reads a reset time only from a payload that gives one", () => {
   // Claude's time has passed for today: it means tomorrow's.
   expect(resetAt("resets 12:50pm (UTC)", now)).toBe(Date.UTC(2026, 11, 9, 12, 50));
   expect(resetAt('"resets_at": 1796731200', now)).toBe(1796731200_000);
+  expect(
+    resetAt(
+      '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}',
+      now,
+    ),
+  ).toBe(now + 3_600_000);
+  // A limit the provider gives no time for: the caller uses its own wait.
+  expect(resetAt('{"error":{"code":"insufficient_quota"}}', now)).toBeUndefined();
   expect(resetAt("limit reached", now)).toBeUndefined();
 });

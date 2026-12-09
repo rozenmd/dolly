@@ -240,16 +240,21 @@ it("keeps the version moving across eviction and versions every list-row writer"
   await moved("status");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    await agent["automationStarted"](cid, {
-      id: "bench",
-      name: "Bench",
-      prompt: "Bench",
-      enabled: true,
-      readOnly: false,
-      mcpServers: [],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    });
+    await agent["automationStarted"](
+      cid,
+      {
+        id: "bench",
+        name: "Bench",
+        prompt: "Bench",
+        enabled: true,
+        readOnly: false,
+        mcpServers: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      // A run that starts on its own model: nothing to record as a fallback.
+      { model: { provider: "openai", modelId: "gpt-6-sol" }, thinkingLevel: "medium" },
+    );
   });
   await moved("automation");
 

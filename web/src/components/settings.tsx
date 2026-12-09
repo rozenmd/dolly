@@ -14,16 +14,21 @@ import {
 import {
   authState,
   chatgptLogin,
+  chatgptSignIn,
   chiefSettings,
+  codexLogin,
   defaultModel,
   request,
+  setChatGPTSignIn,
   type ApiBody,
   type AuthState,
+  type ChatGPTSignInStatus,
   type DefaultModel,
   type DefaultModelChange,
 } from "../lib/api";
 import { AnthropicConnection } from "./anthropic";
 import { ChatGPTLogin } from "./chatgpt-login";
+import { CodexLogin } from "./codex-login";
 import { OpenCodeGoConnection } from "./opencode-go";
 import { useGoModels } from "../lib/opencode-go-models";
 import { ingressHook } from "./github";
@@ -267,22 +272,32 @@ function ChiefName() {
 
 export function ModelsSettings() {
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
+  const [codex, setCodex] = useState<boolean | null>(null);
+  const [signIn, setSignIn] = useState<ChatGPTSignInStatus | null>(null);
   const [claude, setClaude] = useState<boolean | null>(null);
   const [go, setGo] = useState<boolean | null>(null);
   const goList = useGoModels();
   const [signingIn, setSigningIn] = useState(false);
+  const [signingInCodex, setSigningInCodex] = useState(false);
   const { pending, run, alert } = useAction();
+
+  const readSignIn = () => chatgptSignIn().then(setSignIn, () => {});
 
   useEffect(() => {
     chatgptLogin().then(
       (status) => setChatGPT(status.state === "connected"),
       () => setChatGPT(null),
     );
+    codexLogin().then(
+      (status) => setCodex(status.state === "connected"),
+      () => setCodex(null),
+    );
+    void readSignIn();
   }, []);
 
   return (
     <Section title="Models" description="Subscriptions agents use to run sessions.">
-      <div className="connection-row">
+      <div className="connection-row" aria-label="ChatGPT connection">
         <span className={`status-dot ${chatgpt ? "idle" : ""}`} />
         <span className="connection-label">
           ChatGPT
@@ -300,6 +315,7 @@ export function ModelsSettings() {
               void run(async () => {
                 await chatgptLogin("DELETE");
                 setChatGPT(false);
+                await readSignIn();
               }, "Could not sign out of ChatGPT.");
             }}
           >
@@ -318,9 +334,95 @@ export function ModelsSettings() {
           onConnected={() => {
             setChatGPT(true);
             setSigningIn(false);
+            void readSignIn();
           }}
           onCancel={() => setSigningIn(false)}
         />
+      )}
+      <div className="connection-row" aria-label="Codex connection">
+        <span className={`status-dot ${codex ? "idle" : ""}`} />
+        <span className="connection-label">
+          Codex
+          <span className="muted">{codex ? "Signed in" : "Not signed in"}</span>
+        </span>
+        {codex ? (
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={pending}
+            onClick={() => {
+              if (!confirm("Sign out of Codex? Codex sessions will need you to sign in again."))
+                return;
+
+              void run(async () => {
+                await codexLogin("DELETE");
+                setCodex(false);
+                await readSignIn();
+              }, "Could not sign out of Codex.");
+            }}
+          >
+            Sign out
+          </button>
+        ) : (
+          !signingInCodex && (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => setSigningInCodex(true)}
+            >
+              Sign in
+            </button>
+          )
+        )}
+      </div>
+      {signingInCodex && !codex && (
+        <CodexLogin
+          onConnected={() => {
+            setCodex(true);
+            setSigningInCodex(false);
+            void readSignIn();
+          }}
+          onCancel={() => setSigningInCodex(false)}
+        />
+      )}
+      {codex && !chatgpt && (
+        <div className="connection-row chatgpt-sign-in-row">
+          <span className="connection-label">
+            ChatGPT models use
+            <span className="muted">The Codex sign-in, the only one connected</span>
+          </span>
+        </div>
+      )}
+      {chatgpt && codex && (
+        <div className="connection-row chatgpt-sign-in-row">
+          <span className="connection-label">
+            ChatGPT models use
+            <span className="muted">
+              Both sign-ins are connected; this chooses which one sessions and workers use
+            </span>
+          </span>
+          <Picker
+            id="chatgpt-sign-in"
+            label="ChatGPT models use"
+            className="model-picker"
+            align="end"
+            value={signIn?.signIn ?? "connected-app"}
+            options={[
+              { value: "connected-app", label: "Sign in with ChatGPT" },
+              { value: "codex", label: "Codex" },
+            ]}
+            disabled={pending || !signIn}
+            onChange={(choice) => {
+              const next = choice === "codex" ? "codex" : "connected-app";
+
+              void run(async () => {
+                await setChatGPTSignIn(next);
+                await readSignIn();
+              }, "Could not save the ChatGPT sign-in.");
+            }}
+            trigger={<span>{signIn?.signIn === "codex" ? "Codex" : "Sign in with ChatGPT"}</span>}
+          />
+        </div>
       )}
       <AnthropicConnection variant="row" onConnection={setClaude} />
       <OpenCodeGoConnection onConnection={setGo} />
@@ -328,7 +430,7 @@ export function ModelsSettings() {
       <DefaultModelSetting
         key={`${String(chatgpt)}:${String(claude)}:${String(go)}:${goList.map((model) => model.id).join()}`}
       />
-      <UsageLimits key={`${String(chatgpt)}:${String(go)}`} />
+      <UsageLimits key={`${String(chatgpt)}:${String(codex)}:${String(go)}`} />
     </Section>
   );
 }

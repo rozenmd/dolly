@@ -242,7 +242,7 @@ for (const viewport of [
     await page.locator("#fallback-speed").click();
     await page.getByRole("option", { name: "Fast" }).click();
 
-    // Each choice is its own save: wait for the last one to land rather than racing its request.
+    // Each pick saves on its own, so wait for all three instead of racing the last request.
     await expect
       .poll(() => value.changes)
       .toEqual([
