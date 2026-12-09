@@ -1965,6 +1965,17 @@ export class CiWaiter {
     return nudged;
   }
 
+  async watchingPull(conversationId: ConversationId, repository: string, number: number) {
+    const state = await this.harness.snapshot(CiWaits, conversationId, BACKGROUND_CONTEXT);
+    const target = state?.current?.target;
+
+    return (
+      target?.kind === "pr_checks" &&
+      target.number === number &&
+      target.repository.toLowerCase() === repository.toLowerCase()
+    );
+  }
+
   async current(conversationId: ConversationId, context: Context = BACKGROUND_CONTEXT) {
     const waits = await this.harness.snapshot(CiWaits, conversationId, context);
     const wait = waits?.current;

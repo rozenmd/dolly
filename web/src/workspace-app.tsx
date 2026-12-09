@@ -2085,6 +2085,12 @@ export function WorkspaceApp() {
   );
 }
 
+const StuckDrafts = Schema.fromJsonString(
+  Schema.Array(
+    Schema.Struct({ repository: Schema.String, number: Schema.Number, reason: Schema.String }),
+  ),
+);
+
 function FeedView({
   rows,
   onSelect,
@@ -2093,11 +2099,59 @@ function FeedView({
   onSelect: (id: string) => void;
 }) {
   const now = Date.now();
+  const [drafts, setDrafts] = useState<typeof StuckDrafts.Type>([]);
+  const [draftError, setDraftError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    async function refresh() {
+      try {
+        const text = await request(
+          "/integrations/github/stuck-pulls",
+          undefined,
+          controller.signal,
+        );
+
+        if (!controller.signal.aborted) {
+          setDrafts(Schema.decodeUnknownSync(StuckDrafts)(text));
+          setDraftError(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setDraftError(true);
+      }
+
+      if (!controller.signal.aborted) timer = setTimeout(() => void refresh(), 60_000);
+    }
+
+    void refresh();
+
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, []);
 
   return (
     <div className="feed-view">
+      {draftError && <p role="status">Couldn't refresh stuck draft pull requests.</p>}
+      {drafts.length > 0 && (
+        <section className="stuck-drafts" aria-label="Stuck draft pull requests">
+          <h2>Draft pull requests that need you</h2>
+          <ul>
+            {drafts.map((pull) => (
+              <li key={`${pull.repository}#${pull.number}`}>
+                <a href={`https://github.com/${pull.repository}/pull/${pull.number}`}>
+                  {pull.repository}#{pull.number}
+                </a>
+                <p>{pull.reason}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {rows.length === 0 ? (
-        <p className="conversation-status">No activity yet.</p>
+        drafts.length === 0 && <p className="conversation-status">No activity yet.</p>
       ) : (
         <ul className="feed-list">
           {[...rows]

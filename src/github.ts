@@ -4612,6 +4612,35 @@ function makeGitHub(
     botIdentity,
     clientId,
     pullRequestSummary,
+    draftWatchRead: Effect.fn("GitHub.draftWatchRead")(function* (
+      repository: string,
+      number: number,
+      automaticReview: boolean,
+    ) {
+      const pull = yield* ciRead(repository, `/repos/${repository}/pulls/${number}`).pipe(
+        Effect.flatMap(decode(PullHead)),
+      );
+
+      if (pull.state !== "open" || pull.merged || pull.merged_at || !pull.draft) return undefined;
+      const problems = yield* readyProblems(repository, number, pull);
+      let awaitingReview = false;
+
+      if (automaticReview) {
+        const { readiness } = yield* pullRequestSummary(repository, number);
+
+        if (!readiness.open || !readiness.draft) return undefined;
+
+        if (readiness.head !== pull.head.sha)
+          return yield* new OperationError({
+            operation: "github.draftWatchRead",
+            message: "Pull request head changed during watch evaluation",
+            details: null,
+          });
+        awaitingReview = !readiness.automaticReviewOnHead;
+      }
+
+      return { head: pull.head.sha, problems: problems.sort(), awaitingReview };
+    }),
     configureIngress,
     accounts,
     configureAccounts,
