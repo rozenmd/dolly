@@ -342,6 +342,21 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[2]).not.toContain("chief of staff");
 });
 
+it("hands an orchestrator the request itself, not a plan for its workers", async () => {
+  const [chief] = chiefOf(await list());
+  const bodies = mockModel();
+
+  await send(chief!.id, "Ask the API orchestrator to fix the login bug");
+  await expect.poll(() => bodies.length).toBe(1);
+
+  // The chief passes the owner's request on; splitting it into workers is the orchestrator's job.
+  expect(bodies[0]).toContain(
+    "Pass it the request itself (the owner's words and the context it lacks)",
+  );
+  expect(bodies[0]).toContain("never tell it how many workers to use or what order to work in");
+  expect(bodies[0]).toContain("splitting the work is its job");
+});
+
 it("follows up on a web session by the id list_sessions reports", async () => {
   const [chief] = chiefOf(await list());
   const work = await createSession();
