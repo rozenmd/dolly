@@ -576,7 +576,15 @@ export type OwnerSpawn = {
 };
 
 export type SpawnResult =
-  | { ok: true; taskId: string; model: string; url: string; createdAt: number }
+  | {
+      ok: true;
+      taskId: string;
+      model: string;
+      url: string;
+      createdAt: number;
+      /** The child runs in its own session object, so a session_turn wait cannot watch it. */
+      remote?: true;
+    }
   | { ok: false; error: string };
 
 /** Why a session at `depth` may not spawn another child: the loop guard (MAX_SPAWN_DEPTH). */
@@ -1171,6 +1179,9 @@ export class Coordination {
                 model: existing.model,
                 url: "",
                 createdAt: existing.createdAt ?? now,
+                // A child created while the setting was on stays reachable after it is turned off,
+                // and a retry of its spawn finds it here.
+                ...(isRemote(existing) && { remote: true as const }),
               }
             : { ok: false, error: "requestId already used with different content or model" };
         }
@@ -1343,6 +1354,7 @@ export class Coordination {
         model: existing.model,
         url: yield* Effect.promise(() => this.link(refOf(existing))),
         createdAt: existing.createdAt ?? now,
+        ...(isRemote(existing) && { remote: true as const }),
       } satisfies SpawnResult;
     }
 
@@ -1409,6 +1421,7 @@ export class Coordination {
                 model: concurrent.model,
                 url: "",
                 createdAt: concurrent.createdAt ?? now,
+                ...(isRemote(concurrent) && { remote: true as const }),
               }
             : { ok: false, error: "requestId already used with different content or model" };
 
@@ -1431,7 +1444,7 @@ export class Coordination {
 
         if (working) pruneChildren(state, working, key);
 
-        return { ok: true, taskId: created.publicId, model, url: "", createdAt: now };
+        return { ok: true, taskId: created.publicId, model, url: "", createdAt: now, remote: true };
       }, context),
     );
 
@@ -1965,7 +1978,11 @@ export class Coordination {
           if (!result.ok) return text(result.error);
 
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. ${
+              result.remote
+                ? "It runs in its own session object: read its state with task_status(taskId) and stop it with cancel_task. wait_for kind=session_turn on it is not supported yet."
+                : `It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`
+            }`,
           );
         },
       }),

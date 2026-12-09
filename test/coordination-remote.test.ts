@@ -389,6 +389,7 @@ it("creates the child in its own session object when the setting is on, and reco
     model: expect.any(String),
     url: "/session/remote-1",
     createdAt: expect.any(Number),
+    remote: true,
   });
 
   // Everything the local path resolves is computed here too, and handed to the child's object.
@@ -883,4 +884,49 @@ it("sends a read-only parent's tool allowlist and keeps ask_owner only for the c
   });
   expect(input?.workspace.workspace?.config?.readOnly).toBe(true);
   expect(input?.workspace.workspace?.config?.branch).toBe(REMOTE_CHILD_TOKEN);
+});
+
+it("tells the model that a remote child cannot be watched with session_turn, and a local one can", async () => {
+  mockFetch(async () => answer());
+
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  /** spawn_task's result text, as the model reads it. */
+  const spawnText = async (remote: FakeRemote | undefined) =>
+    withCoordination(
+      remote,
+      async (coordination) => {
+        const tool = coordination.tools().find((candidate) => candidate.name === "spawn_task");
+
+        if (!tool) throw new Error("spawn_task is not registered");
+
+        // SAFETY: the real api is the harness's; this tool reads only these two fields of it.
+        const api = { conversationId: conversation, taskId: crypto.randomUUID() } as never;
+
+        const result = await tool.execute({ prompt: "Child prompt" }, api, BACKGROUND_CONTEXT);
+
+        return (result.output ?? []).flatMap((block) =>
+          block.type === "text" ? [block.text] : [],
+        );
+      },
+      deps,
+    );
+
+  const hosted = new FakeRemote();
+  const remoteText = (await spawnText(hosted)).join("\n");
+
+  expect(remoteText).toContain("Spawned task `remote-1` — /session/remote-1");
+  expect(remoteText).toContain("It runs in its own session object");
+  expect(remoteText).toContain("wait_for kind=session_turn on it is not supported yet");
+  expect(remoteText).not.toContain("register wait_for kind=session_turn");
+
+  const local = new FakeRemote();
+
+  local.on = false;
+
+  const localText = (await spawnText(local)).join("\n");
+
+  expect(localText).toContain("register wait_for kind=session_turn with session_id=");
+  expect(localText).not.toContain("not supported yet");
 });
