@@ -1004,14 +1004,10 @@ describe("Worker routes through a real Agent object", () => {
     );
 
   /**
-   * Record a remote session's home the way a spawn does: the home, the parent it reports to and the
-   * gate's flag in one write, then the facts push its object makes first (agent.ts's
-   * `createRemoteChild` and `sessionFacts`).
-   *
-   * The push is not decoration. `owner.hasHomes` keeps its first false for the instance's life, so
-   * an instance that never spawns pays no second flag read; `sessionFacts` sets the same in-memory
-   * answer, which is what teaches an instance that already answered the routing gate. Writing the
-   * keys alone leaves that instance answering false, as only tests ever do.
+   * Record a remote session's home and its first facts, as a spawn does: the home, the parent it
+   * reports to and the gate's flag in one write, then the push its object makes from its own
+   * conversation (agent.ts's `createRemoteChild` and `sessionFacts`). Used by the row test, which
+   * reads what that push stored.
    */
   const recordHome = async (
     publicId: string,
@@ -1056,8 +1052,14 @@ describe("Worker routes through a real Agent object", () => {
     // No home recorded: this is the control plane's copy, exactly as today.
     expect((await transcript()).status).toBe(200);
 
-    // The spawn: the home, its parent and the flag in one write, then the child's first facts push.
-    await recordHome(id);
+    // `createRemoteSession` records the home and the gate's flag in one write; nothing else moves
+    // the session. Writing both keys here is what that spawn writes.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(id)]: sessionObjectName(id),
+        "homes:any": true,
+      }),
+    );
 
     // The gate's "no homes" answer is cached briefly, so the request still reaches owner for a
     // moment. (A write inside five seconds would too; this is a read, trusted for a minute.)
