@@ -5,6 +5,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
 import { Children } from "../src/coordination";
+import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import * as Effect from "effect/Effect";
@@ -180,6 +181,37 @@ function userTurns(name: string) {
   });
 }
 
+/** The conversation id a public session id names in `owner` (a session's sandbox/branch name). */
+function conversationOf(publicId: string) {
+  return runInDurableObject(owner(), async (_, state) =>
+    String((await state.storage.get<number>(`session:${publicId}`)) ?? publicId),
+  );
+}
+
+/** One conversation's workspace document, read from the object that hosts it. */
+function workspaceOf(name: string, conversation: number) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["harness"].snapshot(
+      ConversationWorkspace,
+      // SAFETY: a conversation id from this object's own `session:` alias is the brand Pi's ids are.
+      conversation as never,
+      BACKGROUND_CONTEXT,
+    ),
+  );
+}
+
+/** The conversation id a session object adopted: its own, from its adoption record. */
+async function adoptedConversationOf(name: string) {
+  const record = await stored(name, "session-home:adopted");
+
+  // SAFETY: the object wrote this record when it adopted exactly one conversation.
+  const adopted = record as { conversation: number } | undefined;
+
+  if (adopted === undefined) throw new Error(`${name} adopted no conversation`);
+
+  return adopted.conversation;
+}
+
 /** The public id of a session `owner` created, as the composer would. */
 async function createSession() {
   const created = await owner().createSession({});
@@ -324,7 +356,9 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   expect(await conversations(home)).toHaveLength(1);
   expect(await stored(home, "session-home:adopted")).toMatchObject({
     publicId: spawned.id,
-    parentPublicId: parent,
+    // The parent is named the way `owner` names it everywhere: its conversation id, which is also
+    // the sandbox and branch name a shared checkout must use.
+    parentPublicId: await conversationOf(parent),
   });
   expect(await stored(home, "session-home:depth")).toBe(1);
 
@@ -501,6 +535,10 @@ it("delivers a worker's report to its parent once, and refuses any other session
   const parent = await createSession();
   const other = await createSession();
 
+  // The name the worker is told to report to: `owner`'s name for the parent, which is the name its
+  // own sandboxes and branch use, not the alias its URL carries.
+  const parentName = await conversationOf(parent);
+
   let childCalls = 0;
 
   mockFetch(async (input, init) => {
@@ -521,7 +559,7 @@ it("delivers a worker's report to its parent once, and refuses any other session
       if (childCalls === 2 || childCalls === 3)
         return toolCall(
           "send_to_session",
-          { id: parent, message: "Done: the tests pass", delivery_id: "report-1" },
+          { id: parentName, message: "Done: the tests pass", delivery_id: "report-1" },
           `report-${childCalls}`,
         );
     }
@@ -578,6 +616,80 @@ it("delivers a worker's report to its parent once, and refuses any other session
   });
 
   expect(record?.lastReportAt).toBeTypeOf("number");
+}, 30_000);
+
+it("gives a shared-checkout worker its parent's sandbox, not one named by its own id", async () => {
+  mockFetch(async () => answer("Working in the parent's checkout"));
+
+  await owner().setSessionObjects(true);
+
+  // A parent with a repository checkout: a default (shared-checkout) child works in its sandboxes.
+  const created = await owner().createSession({ workspace: { repository: "rozenmd/dolly" } });
+
+  if (!("id" in created)) throw new Error("owner could not create a session");
+
+  const parent = created.id;
+  const parentConversation = await conversationOf(parent);
+  const spawned = await spawnChild(parent, "Work in the shared checkout");
+  const home = sessionObjectName(spawned.id);
+
+  // The child's workspace is the parent's, and it says whose sandboxes it uses: the parent's name.
+  const childWorkspace = await workspaceOf(home, await adoptedConversationOf(home));
+
+  expect(childWorkspace?.sharedWith).toBe(parentConversation);
+  expect(childWorkspace?.config?.branch).toBe(`dolly/session-${parentConversation}`);
+
+  // What the child's own shell/file tools compute for their sandbox: activeWorkspace over the
+  // child's workspace and `publicIdFor` of its conversation (the name every tool uses).
+  const childSandbox = await runInDurableObject(env.AGENT.getByName(home), async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the session object adopted no conversation");
+
+    return activeWorkspace(childWorkspace, agent["publicIdFor"](adopted.conversation))?.sandboxId;
+  });
+
+  const parentState = await workspaceOf("owner", Number(parentConversation));
+
+  const parentSandbox = await runInDurableObject(
+    owner(),
+    // SAFETY: the alias resolved above holds a conversation id, the brand Pi's ids are.
+    async (agent) =>
+      activeWorkspace(parentState, agent["publicIdFor"](Number(parentConversation) as never))
+        ?.sandboxId,
+  );
+
+  // One sandbox, named by the parent, which is what makes the child see the parent's uncommitted
+  // work — and what keeps two trees from pushing one branch.
+  expect(childSandbox).toBe(parentSandbox);
+  expect(childSandbox).toBe(parentConversation);
+}, 30_000);
+
+it("creates one child when two creates race on one spawn key", async () => {
+  mockFetch(async () => answer("Only one of me"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = remoteInput(parent, "Do it once");
+
+  const [first, second] = await Promise.all([create(input), create(input)]);
+
+  expect(first).toEqual(second);
+  expect("error" in first).toBe(false);
+
+  if ("error" in first) throw new Error(first.error);
+
+  const home = sessionObjectName(first.publicId);
+
+  expect(await conversations(home)).toHaveLength(1);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), first.publicId), { timeout: 10_000 })
+    .toContain("Only one of me");
+
+  // One first prompt, not two: the second create answered the child the first had made.
+  expect(await userTurns(home)).toEqual(["Do it once"]);
 }, 30_000);
 
 it("spawns the worker from a parent's turn, through spawn_task", async () => {
