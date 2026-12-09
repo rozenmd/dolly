@@ -1059,6 +1059,24 @@ export async function request(
 
 export type SessionScope = "active" | "archived" | "reviews" | "pinned" | "all";
 
+/**
+ * The Worker's 409 for a per-session route a session hosted by its own object cannot answer yet
+ * (`SESSION_NOT_HOME` in src/session-home.ts): the session's transcript, prompts and messages work,
+ * but that one panel is not available for it until the route moves. Spelled here because that module
+ * is written against Durable Object types the web build does not load; keep the two in step.
+ */
+export const SESSION_UNAVAILABLE = "Not available for this session yet";
+
+/**
+ * Whether a failed request is that plain 409, so a panel can say "not available for this session
+ * yet" instead of showing the sentence as an error the owner has to act on.
+ */
+export function sessionUnavailable(cause: unknown) {
+  return (
+    cause instanceof RequestError && cause.status === 409 && cause.message === SESSION_UNAVAILABLE
+  );
+}
+
 export type SessionCounts = { active: number; archived: number; reviews: number; all: number };
 
 /** The list plus the server version it describes, or a 304 that leaves the held list untouched. */

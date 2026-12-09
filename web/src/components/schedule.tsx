@@ -10,6 +10,7 @@ import {
   untilLabel,
   type ScheduledPrompt,
 } from "../lib/scheduled";
+import { sessionUnavailable } from "../lib/api";
 import { Input, Modal } from "./ui";
 
 /** How often the pending list refreshes on its own, besides after each change and new activity. */
@@ -45,6 +46,9 @@ export function ScheduleButton({
   const [pending, setPending] = useState<readonly ScheduledPrompt[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  // A session hosted by its own object cannot schedule yet: the route answers 409 for it, and the
+  // menu says so plainly instead of showing the sentence as an error the owner must act on.
+  const [notYet, setNotYet] = useState(false);
   const [now, setNow] = useState(Date.now);
   const root = useRef<HTMLDivElement>(null);
   const hasDraft = draft.trim().length > 0 && !unavailable;
@@ -55,8 +59,11 @@ export function ScheduleButton({
         .then((items) => {
           setPending(items);
           setNow(Date.now());
+          setNotYet(false);
         })
-        .catch(() => {}),
+        .catch((cause: unknown) => {
+          if (sessionUnavailable(cause)) setNotYet(true);
+        }),
     [session],
   );
 
@@ -75,6 +82,7 @@ export function ScheduleButton({
     setOpen(false);
     setPending([]);
     setError("");
+    setNotYet(false);
   }, [session]);
 
   useEffect(() => {
@@ -111,7 +119,8 @@ export function ScheduleButton({
       onScheduled();
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not schedule the message.");
+      if (sessionUnavailable(cause)) setNotYet(true);
+      else setError(cause instanceof Error ? cause.message : "Could not schedule the message.");
     } finally {
       setSaving(false);
     }
@@ -123,7 +132,8 @@ export function ScheduleButton({
     try {
       await cancelScheduledPrompt(session, id);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not cancel the message.");
+      if (sessionUnavailable(cause)) setNotYet(true);
+      else setError(cause instanceof Error ? cause.message : "Could not cancel the message.");
     }
 
     await load();
@@ -204,36 +214,44 @@ export function ScheduleButton({
               ))}
             </ul>
           )}
-          <p className="schedule-heading">
-            {unavailable ??
-              (hasDraft ? "Send this message later" : "Type a message to send it later")}
-          </p>
-          {quickPicks(new Date(now)).map((pick) => (
-            <button
-              key={pick.at.getTime()}
-              type="button"
-              role="menuitem"
-              className="picker-action"
-              disabled={!hasDraft || saving}
-              onClick={() => void schedule(pick.at)}
-            >
-              {pick.label}
-            </button>
-          ))}
-          <hr />
-          <button
-            type="button"
-            role="menuitem"
-            className="picker-action"
-            disabled={!hasDraft || saving}
-            onClick={openCustom}
-          >
-            Custom time…
-          </button>
-          {error && !custom && (
-            <p role="alert" className="error-text schedule-error">
-              {error}
+          {notYet ? (
+            <p className="schedule-heading" role="status">
+              Scheduling is not available for this session yet.
             </p>
+          ) : (
+            <>
+              <p className="schedule-heading">
+                {unavailable ??
+                  (hasDraft ? "Send this message later" : "Type a message to send it later")}
+              </p>
+              {quickPicks(new Date(now)).map((pick) => (
+                <button
+                  key={pick.at.getTime()}
+                  type="button"
+                  role="menuitem"
+                  className="picker-action"
+                  disabled={!hasDraft || saving}
+                  onClick={() => void schedule(pick.at)}
+                >
+                  {pick.label}
+                </button>
+              ))}
+              <hr />
+              <button
+                type="button"
+                role="menuitem"
+                className="picker-action"
+                disabled={!hasDraft || saving}
+                onClick={openCustom}
+              >
+                Custom time…
+              </button>
+              {error && !custom && (
+                <p role="alert" className="error-text schedule-error">
+                  {error}
+                </p>
+              )}
+            </>
           )}
         </div>
       )}

@@ -1,7 +1,10 @@
 import { env as bindings } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import app from "../src/index";
+import app, {
+  factsRoutes as ownerFactsRoutes,
+  refusedRoutes as ownerRefusedRoutes,
+} from "../src/index";
 import {
   SESSION_NOT_HOME,
   agentFor,
@@ -54,11 +57,21 @@ class Homes {
   /** Public ids `owner` has no conversation for: its routes answer not-found. */
   readonly unknownAtOwner = new Set<string>();
 
+  /** The row each homed session pushed to `owner`, by public id (`remoteSessionRow` reads it). */
+  readonly facts = new Map<string, { id: string; pushed: true }>();
+
   /** Public ids `homeOf` was asked about. */
   lookups: string[] = [];
 
   record(publicId: string, objectName = sessionObjectName(publicId)) {
     this.recorded.set(publicId, objectName);
+
+    return this;
+  }
+
+  /** Record a home and the one row its session pushed, as `sessionFacts` leaves them. */
+  push(publicId: string, row: { id: string; pushed: true } = { id: publicId, pushed: true }) {
+    this.facts.set(publicId, row);
 
     return this;
   }
@@ -139,6 +152,18 @@ function answers(name: string, homes: Homes, served: Served[]) {
     },
     sessionRow: async () => {
       record("sessionRow");
+
+      // `owner`'s own row for a conversation it hosts. A homed session's id also names a local
+      // conversation there (the collision the facts path exists to avoid), so this row must never
+      // answer for one.
+      return { id: "owner-row", local: true };
+    },
+    remoteSessionRow: async (publicId: string) => {
+      record("remoteSessionRow");
+
+      // What the session object pushed, or undefined before its first facts or for an id with no
+      // home at all: a homed session with no facts answers 404 rather than `owner`'s local row.
+      return homes.recorded.has(publicId) ? homes.facts.get(publicId) : undefined;
     },
     steerQueued: async () => {
       record("steerQueued");
@@ -177,6 +202,13 @@ function answers(name: string, homes: Homes, served: Served[]) {
     },
     fetch: async (request: Request) => {
       record("fetch");
+
+      const session = new URL(request.url).searchParams.get("session");
+
+      // `owner` has no conversation for a public id it never minted (a spawned session's), so a
+      // stream for it answers not-found before any socket is paired, as `acceptSocket` does.
+      if (name === "owner" && session !== null && homes.unknownAtOwner.has(session))
+        return new Response("Session not found", { status: 404 });
 
       return Response.json({ object: name, url: request.url });
     },
@@ -639,6 +671,80 @@ describe("Worker routes through a session's home", () => {
     expect(served).toContainEqual({ object: "session-90001", operation: "fetch" });
   });
 
+  it("retries a stream upgrade after a cached 'no homes', and only the upgrade", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = crypto.randomUUID();
+
+    // A read while nothing is homed caches "no homes" for a minute.
+    expect((await call(env, "/api/sessions/90011")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The worker is spawned in that minute: its home exists, and `owner` knows no conversation for
+    // its public id, so a stream there answers not-found before it opens anything.
+    homes.record(id);
+    homes.unknownAtOwner.add(id);
+
+    const stream = await call(env, `/api/sessions/${id}/events`, {
+      headers: { Upgrade: "websocket" },
+    });
+
+    // The not-found opened nothing, so the retry loses no event: the stream opens on the home.
+    expect(stream.status).toBe(200);
+    expect(await stream.json()).toEqual({
+      object: sessionObjectName(id),
+      url: `https://agent/?session=${id}`,
+    });
+    expect(served.filter(({ operation }) => operation === "fetch")).toEqual([
+      { object: "owner", operation: "fetch" },
+      { object: sessionObjectName(id), operation: "fetch" },
+    ]);
+    expect(homes.gateAsked).toBe(2);
+
+    // A second unknown id seconds later is not asked again: the retry is one per write TTL.
+    const other = crypto.randomUUID();
+    homes.unknownAtOwner.add(other);
+    vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+
+    const bounded = await call(env, `/api/sessions/${other}/events`, {
+      headers: { Upgrade: "websocket" },
+    });
+
+    expect(bounded.status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+  });
+
+  it("never retries a stream upgrade that got any answer but not-found", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = crypto.randomUUID();
+
+    // A read while nothing is homed caches "no homes" for a minute.
+    expect((await call(env, "/api/sessions/90012")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The home is recorded, but `owner` answers this id (a stream that opened, or any other
+    // answer): an opened stream is final, so nothing is asked again or opened twice.
+    homes.record(id);
+
+    const stream = await call(env, `/api/sessions/${id}/events`, {
+      headers: { Upgrade: "websocket" },
+    });
+
+    expect(stream.status).toBe(200);
+    expect(await stream.json()).toEqual({ object: "owner", url: `https://agent/?session=${id}` });
+    expect(served.filter(({ operation }) => operation === "fetch")).toEqual([
+      { object: "owner", operation: "fetch" },
+    ]);
+    expect(homes.gateAsked).toBe(1);
+  });
+
   it("keeps a session without a home, and every control-plane route, on owner", async () => {
     const { env, served } = fakeAgent(homes());
 
@@ -675,6 +781,55 @@ describe("Worker routes through a session's home", () => {
   });
 });
 
+describe("the row a homed session reads", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("comes from the facts the session pushed, not owner's row for the same id", async () => {
+    const pushed = { id: "90001", pushed: true } as const;
+    const { env, served } = fakeAgent(new Homes().record("90001").push("90001", pushed));
+
+    const response = await call(env, "/api/sessions/90001/row");
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(pushed);
+    // `owner`'s own row names the local conversation that shares the id; it is never read.
+    expect(served).toEqual([{ object: "owner", operation: "remoteSessionRow" }]);
+  });
+
+  it("is not-found until the session has pushed any facts", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    const response = await call(env, "/api/sessions/90001/row");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Session not found" });
+    expect(served).toEqual([{ object: "owner", operation: "remoteSessionRow" }]);
+  });
+
+  it("is owner's own row, unchanged, for a session without a home", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    const response = await call(env, "/api/sessions/90002/row");
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: "owner-row", local: true });
+    expect(served).toEqual([{ object: "owner", operation: "sessionRow" }]);
+  });
+
+  it("costs one gate answer and no lookup while nothing is homed", async () => {
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    for (let i = 0; i < 3; i++)
+      expect((await call(env, "/api/sessions/90002/row")).status).toBe(200);
+
+    // The same tiny gate ask the refusal middleware made, cached for the isolate's minute, and no
+    // `homeOf` at all.
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+  });
+});
+
 /**
  * The per-session routes that still live on `owner` (a later change moves what a session object can
  * serve). A homed session must get a plain refusal, never `owner`'s answer about a different
@@ -697,7 +852,6 @@ const refusedRoutes = [
     404,
   ],
   ["GET", "/api/sessions/:id/children/:childId", undefined, 404],
-  ["GET", "/api/sessions/:id/row", undefined, 404],
   ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
   ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
   ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 404],
@@ -715,7 +869,7 @@ const refusedRoutes = [
   ["DELETE", "/api/sessions/:id/wait", undefined, 404],
 ] as const;
 
-/** The six per-session routes a session object already serves itself. */
+/** The per-session routes a session object already serves itself. */
 const servedRoutes = [
   ["GET", "/api/sessions/:id"],
   ["GET", "/api/sessions/:id/history"],
@@ -725,7 +879,14 @@ const servedRoutes = [
   ["GET", "/api/sessions/:id/events"],
 ] as const;
 
-/** A refused route pattern with concrete params, for the behaviour tests. */
+/**
+ * The per-session routes `owner` answers from the facts a homed session pushed to it. The row is the
+ * whole list: `owner` reads what the session object reported (`remoteSessionRow`) instead of its own
+ * record of the conversation that shares the id.
+ */
+const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
+
+/** A route pattern with concrete params, for the behaviour tests. */
 const ownerRoute = (path: string) =>
   path
     .replace(":id", "90002")
@@ -734,7 +895,9 @@ const ownerRoute = (path: string) =>
     .replace(":scheduleId", "future");
 
 describe("every per-session route is classified", () => {
-  it("has no /api/sessions/:id route outside the served and refused tables", () => {
+  const key = ([method, path]: readonly [string, string]) => `${method} ${path}`;
+
+  it("has no /api/sessions/:id route outside the served, facts and refused tables", () => {
     const registered = app.routes
       .filter(({ path }) => path === "/api/sessions/:id" || path.startsWith("/api/sessions/:id/"))
       .map(({ method, path }) => `${method} ${path}`);
@@ -742,8 +905,38 @@ describe("every per-session route is classified", () => {
     expect(new Set(registered)).toEqual(
       new Set([
         ...servedRoutes.map(([method, path]) => `${method} ${path}`),
+        ...factsRoutes.map(key),
         ...refusedRoutes.map(([method, path]) => `${method} ${path}`),
       ]),
+    );
+  });
+
+  it("puts every one of them in exactly one table", () => {
+    const tables = {
+      served: servedRoutes.map(key),
+      facts: factsRoutes.map(key),
+      refused: refusedRoutes.map(([method, path]) => `${method} ${path}`),
+    };
+
+    // No route may sit in two tables: the refusal middleware would answer before the route, or the
+    // facts path and `owner`'s own row would both claim it.
+    for (const [name, routes] of Object.entries(tables))
+      for (const [other, others] of Object.entries(tables))
+        if (name !== other)
+          expect(
+            routes.filter((route) => others.includes(route)),
+            `${name} and ${other}`,
+          ).toEqual([]);
+  });
+
+  it("pins the tables to the middleware the Worker actually registers", () => {
+    // The local tables carry the bodies and statuses the behaviour tests need; this proves the
+    // refused one is the list index.ts installs, so a route cannot be added or moved on one side.
+    expect(refusedRoutes.map(([method, path]) => `${method} ${path}`)).toEqual(
+      ownerRefusedRoutes.map(([method, path]) => `${method} ${path}`),
+    );
+    expect(factsRoutes.map(key)).toEqual(
+      ownerFactsRoutes.map(([method, path]) => `${method} ${path}`),
     );
   });
 });
@@ -841,6 +1034,41 @@ describe("Worker routes through a real Agent object", () => {
     vi.setSystemTime(new Date(Date.now() + 61_000));
 
     expect((await transcript()).status).toBe(404);
+  });
+
+  it("answers a homed session's row from the facts the session pushed, not owner's own row", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id } = await created.json<{ id: string }>();
+
+    // No home recorded: `owner`'s own row, exactly as today.
+    expect((await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers })).status).toBe(
+      200,
+    );
+
+    // The home `createRemoteSession` records for a spawned session (whose id is a UUID). Here it is
+    // recorded for an id `owner` also has a conversation for, which is the collision this route
+    // must not fall into: the local row belongs to a different session.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(id)]: sessionObjectName(id),
+        "homes:any": true,
+      }),
+    );
+
+    // The gate's "no homes" answer is still cached for a minute.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+
+    const row = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+
+    // The session object has pushed no facts yet, so there is no row: never the local one.
+    expect(row.status).toBe(404);
+    expect(await row.json()).toEqual({ error: "Session not found" });
   });
 
   it("answers not-found for a write inside the gate's five-second window, touching no conversation", async () => {
