@@ -8,7 +8,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
-import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
+import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 
 /**
  * A session object pushing its facts to `owner`, so the sidebar `owner` serves can show a remote
@@ -125,6 +125,105 @@ function conversationOf(publicId: string) {
     String((await state.storage.get<number>(`session:${publicId}`)) ?? publicId),
   );
 }
+
+/** The ids in a list page's body, the JSON the list route itself serves. */
+function idsOf(body: string | undefined) {
+  // SAFETY: the body is the list route's own JSON, an array of SavedSession rows.
+  return (JSON.parse(body ?? "[]") as { id: string }[]).map((row) => row.id);
+}
+
+it("publishes a worker's first facts as a membership change for a warm sidebar", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const publicId = crypto.randomUUID();
+  const parentConversation = await conversationOf(parent);
+
+  // Record the home, the parent and the gate's flag as a spawn does, but do not push the worker's
+  // facts yet: the warm list below is built without it.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${publicId}`]: sessionObjectName(publicId),
+      [remoteParentKey(publicId)]: parentConversation,
+      "homes:any": true,
+    }),
+  );
+
+  const facts = {
+    publicId,
+    seq: 1,
+    row: {
+      id: publicId,
+      model: "gpt-6-sol",
+      title: "Pushed by the worker",
+      repository: "",
+      updatedAt: Date.now(),
+    },
+    running: false,
+    at: Date.now(),
+  };
+
+  // Production mode: the test binding otherwise forces a live comparison on every conditional
+  // read, which would hide a cached scope that never learned the new membership.
+  const result = await runInDurableObject(owner(), async (agent) => {
+    const previous = agent["env"].DOLLY_TEST;
+
+    agent["env"].DOLLY_TEST = "0";
+
+    try {
+      // The first warm build can race the chief's creation and not fill the cache; the second
+      // one is the warm baseline a sidebar would hold.
+      await agent.sessionsPage("active");
+      const warm = await agent.sessionsPage("active");
+      const before = agent["sessionsCache"].get("active");
+
+      expect(idsOf(warm.body)).toContain(parent);
+      expect(idsOf(warm.body)).not.toContain(publicId);
+
+      expect(await agent.sessionFacts(facts)).toEqual({ stored: true });
+
+      const version = agent["sessionsVersion"];
+      const next = await agent.sessionsPage("active", [version]);
+
+      return { before, held: agent["sessionsCache"].get("active"), version, next };
+    } finally {
+      agent["env"].DOLLY_TEST = previous;
+    }
+  });
+
+  expect(result.before?.version).toBeDefined();
+
+  // The first push must not leave a cached scope advanced to the new version without the worker:
+  // a tab that already held the warm rows would then keep a list that never learned it exists.
+  expect(result.held === undefined || result.held.rows.some((row) => row.id === publicId)).toBe(
+    true,
+  );
+
+  // The conditional read a sidebar makes at the announced version rebuilds rather than 304s.
+  expect(result.next.notModified).toBe(false);
+  expect(idsOf(result.next.body)).toContain(publicId);
+}, 40_000);
+
+it("restores the home flag at startup, so an idle worker is listed after owner restarts", async () => {
+  mockFetch(async () => answer("Done"));
+
+  const { publicId } = await remoteChild();
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
+    .toBe(false);
+
+  // Both objects are evicted; the worker is idle, so no push teaches the new owner instance and
+  // nothing calls the routing gate before the list read.
+  await abortAllDurableObjects();
+
+  const listed = (await owner().sessions()).find((row) => row.id === publicId);
+
+  expect(listed).toMatchObject({ id: publicId });
+  expect(await owner().remoteSessionRow(publicId)).toMatchObject({ id: publicId });
+}, 40_000);
 
 /** The facts `owner` holds for a session, with the poll's narrowed result checked. */
 async function factsOf(publicId: string): Promise<SessionFacts> {
@@ -375,13 +474,28 @@ it("retries a failed push from the session object's alarm, so owner converges", 
   await expect.poll(() => rejected, { timeout: 15_000 }).toBeGreaterThan(0);
   expect((await owner().remoteFact(publicId))?.row.title).toBe(before.row.title);
 
-  // The push is still pending; the alarm retries it, and the newer facts replace the old ones.
+  // A change inside the retry window is folded into the pending snapshot, not sent early: the
+  // coalescing timer is not armed while the object waits for its alarm.
+  expect(await stub.renameSession(publicId, "Renamed again while owner was away")).toMatchObject({
+    title: "Renamed again while owner was away",
+  });
+
+  const waiting = await runInDurableObject(stub, (agent) => ({
+    timer: agent["factsTimer"],
+    retryAt: agent["factsRetryAt"],
+  }));
+
+  expect(waiting.timer).toBeUndefined();
+  expect(waiting.retryAt).toBeGreaterThan(Date.now());
+  expect(rejected).toBe(1);
+
+  // The push is still pending; the alarm retries it with the latest row, and owner converges.
   failing = false;
   expect(await runDurableObjectAlarm(stub)).toBe(true);
 
   await expect
     .poll(async () => (await owner().remoteFact(publicId))?.row.title, { timeout: 15_000 })
-    .toBe("Renamed while owner was away");
+    .toBe("Renamed again while owner was away");
 }, 40_000);
 
 it("with the setting off, no session object exists and owner stores no remote facts", async () => {

@@ -1399,12 +1399,23 @@ export class Agent extends DurableObject<Env> {
 
     if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
 
+    // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
+    // the publication is a membership change (a version-only invalidation) rather than a row delta
+    // that `advanceScopes` would silently skip for an id absent from its cached scope.
+    const known = await this.remoteFacts.one(publicId, true);
+
     if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
       return { stored: false };
 
     // The push itself proves a home exists: the list merge may trust the in-memory answer now,
     // even on an instance that had not asked the routing gate yet.
     this.homesRecorded = true;
+
+    if (known === undefined) {
+      this.sessionsVersionBump("writer:remote_facts", [publicId]);
+
+      return { stored: true };
+    }
 
     this.sessionsVersionBump(
       "writer:remote_facts",
@@ -2216,6 +2227,10 @@ export class Agent extends DurableObject<Env> {
 
     this.factsPending = true;
 
+    // A rejected push waits for the object's alarm: a later row or activity change is folded into
+    // that retry, never used to hammer an unhealthy `owner` before the window is over.
+    if (this.factsRetryAt !== undefined) return;
+
     // One timer at a time; a push already in flight takes the trailing edge instead.
     if (this.factsTimer !== undefined || this.factsSending) return;
 
@@ -2515,15 +2530,25 @@ export class Agent extends DurableObject<Env> {
         restoreGeneration(this.ctx.storage),
       );
 
-    const savedExpiry =
+    // One batched startup read: the list expiry, and the durable home flag. Restoring the flag here
+    // means a restarted `owner` merges remote facts on its next list build (and `/row` answers from
+    // them) even when no routing-gate call has asked `hasHomes()` on this instance yet. `homes:any`
+    // is written with the first home and never cleared.
+    const startup =
       this.role === "owner"
         ? yield* attempt("sessions.expiry.read", () =>
-            this.ctx.storage.get<number>(SESSIONS_EXPIRY_KEY),
+            this.ctx.storage.get<number | boolean>([SESSIONS_EXPIRY_KEY, HOMES_KEY]),
           )
         : undefined;
 
+    const savedExpiry = startup?.get(SESSIONS_EXPIRY_KEY);
+
+    if (startup?.get(HOMES_KEY) === true) this.homesRecorded = true;
+
     this.nextListExpiry =
-      savedExpiry !== undefined && Number.isFinite(savedExpiry) ? savedExpiry : Infinity;
+      Schema.is(Schema.Number)(savedExpiry) && Number.isFinite(savedExpiry)
+        ? savedExpiry
+        : Infinity;
 
     const transport = yield* attempt("settings.claude-transport.read", () =>
       this.ctx.storage.get(CLAUDE_TRANSPORT_KEY),
