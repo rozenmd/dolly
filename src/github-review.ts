@@ -1,5 +1,3 @@
-import type { PullReadiness } from "./attention";
-
 /** Lines a review comment may target in one file's unified diff patch, per side. */
 export function commentableLines(patch: string) {
   const left = new Set<number>();
@@ -115,101 +113,11 @@ export function stampAutomaticReview(body: string, limit: number) {
 }
 
 /**
- * What the posting code read about a pull request when it published an automatic review: the fields
- * attention.ts judges readiness by (draft, mergeability, the head's checks), the head the review is
- * about, and the head the read actually saw. `"unread"` means the read failed, which is never a pass.
+ * What a review left with no words posts. Which line depends on the review's own inline findings:
+ * it must never say it found nothing while its inline comments say otherwise.
  */
-export type ReviewPostState =
-  | (Pick<PullReadiness, "draft" | "mergeable" | "checks"> & {
-      /** The commit this review covers. */
-      reviewed: string;
-      /** The head the read saw: the same commit, unless a push landed while the review ran. */
-      head: string;
-    })
-  | "unread";
-
-/** Rollup states that passed. NEUTRAL and SKIPPED neither block a merge nor count as a pass. */
-const PASSING_CHECKS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-
-/** Rollup states that will not pass without someone acting: a failure, or CI waiting on a person. */
-const FAILING_CHECKS = new Set([
-  "FAILURE",
-  "ERROR",
-  "TIMED_OUT",
-  "STARTUP_FAILURE",
-  "ACTION_REQUIRED",
-  "CANCELLED",
-]);
-
-/**
- * What a head's checks say: `failed`, `pending` while any is unsettled, `none` when nothing has run
- * on it, `passed` once each passed. No checks is not a pass: nothing verified the head.
- */
-function checkVerdict(checks: PullReadiness["checks"]): "failed" | "pending" | "none" | "passed" {
-  const live = checks.filter((row) => row.count > 0);
-
-  if (live.some((row) => FAILING_CHECKS.has(row.state.toUpperCase()))) return "failed";
-
-  if (!live.length) return "none";
-
-  return live.every((row) => PASSING_CHECKS.has(row.state.toUpperCase())) ? "passed" : "pending";
-}
-
-/**
- * The line an automatic review opens with when the pull request is not ready to merge: a draft, a
- * conflict with its base, checks that failed, are still running or never ran on the reviewed head,
- * or a head that moved while the review ran. Undefined when none of those holds, where the
- * reviewer's own verdict stands.
- *
- * This is written by the posting code, not the model, on purpose: a review of a draft, a conflicted
- * pull request or one whose checks are unsettled must never open with "Safe to merge", whatever the
- * review or an owner's custom prompt said.
- */
-export function reviewStateLine(state: ReviewPostState): string | undefined {
-  // A read that failed knows nothing about the head, so it only ever adds the caveat below.
-  if (state === "unread") return undefined;
-
-  const parts: string[] = [];
-
-  if (state.head !== state.reviewed) parts.push("the head has moved since this review started");
-
-  if (state.draft) parts.push("draft");
-
-  if (state.mergeable?.toUpperCase() === "CONFLICTING") parts.push("conflicts with its base");
-
-  // Another head has other checks: only the reviewed head's say anything about this review.
-  if (state.head === state.reviewed) {
-    const head = state.reviewed.slice(0, 7);
-    const verdict = checkVerdict(state.checks);
-
-    if (verdict === "failed") parts.push(`checks are failing on ${head}`);
-    else if (verdict === "pending") parts.push(`checks are still running on ${head}`);
-    else if (verdict === "none") parts.push(`no checks have run on ${head}`);
-  }
-
-  if (!parts.length) return undefined;
-
-  const joined =
-    parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)!}`;
-
-  return `${joined[0]!.toUpperCase()}${joined.slice(1)}: not ready to merge.`;
-}
-
-/**
- * What the review says last when the read couldn't settle the question it is judged on: a
- * mergeability GitHub hasn't computed, or a state read that failed. It is a caveat, not a verdict:
- * the review's own words stand, and only its merge-readiness claim is dropped.
- */
-export function reviewStateCaveat(state: ReviewPostState): string | undefined {
-  if (state === "unread")
-    return "The pull request's state could not be read, so this review doesn't confirm it is ready to merge.";
-
-  const mergeable = state.mergeable?.toUpperCase();
-
-  return mergeable === "MERGEABLE" || mergeable === "CONFLICTING"
-    ? undefined
-    : "GitHub hasn't worked out whether it merges cleanly yet.";
-}
+const NO_FINDINGS = "No blocking findings in this diff.";
+const SEE_COMMENTS = "See the inline comments.";
 
 /**
  * A positive merge-readiness claim, wherever it sits in a sentence and however it is written:
@@ -217,33 +125,54 @@ export function reviewStateCaveat(state: ReviewPostState): string | undefined {
  */
 const MERGE_CLAIM = /\b(?:safe|ready|good)[\s-]+to[\s-]+merge\b/gi;
 
-/** Before a claim, the words that make it a denial rather than a claim: "not safe to merge". */
+/** Before a claim, in its own clause, the words that make it a denial: "not safe to merge". */
 const NEGATED_CLAIM = /\b(?:not|never|isn'?t|aren'?t|wasn'?t|weren'?t|no longer)\b[^.!?;]*$/i;
+
+/** A clause a negation does not reach across: "not covered, but otherwise safe to merge" claims. */
+const CLAUSE_BREAK = /[,;:—–]|\s-(?=\s)|\b(?:but|and|so|yet|though|although|because|while)\b/i;
+
+/**
+ * What stands in place of a claim: the review makes no readiness claim, and the pull request's
+ * draft, check and merge state stays GitHub's to show.
+ */
+const UNCONFIRMED = "unconfirmed";
 
 /** A sentence holding nothing but the claim: punctuation, emphasis and emoji don't count. */
 const ONLY_PUNCTUATION = /^[\s\p{P}\p{S}]*$/u;
 
-/** What a sentence that says something else too keeps in place of its claim. */
-const NOT_READY = "not ready to merge";
-
 /**
- * `sentence` with its merge-readiness claim gone, or "" when it was nothing but the claim. A
- * sentence that carries anything else keeps it: the claim is replaced by "not ready to merge", so a
- * finding in the same sentence survives. A denial ("It is not safe to merge until…") is not a
- * claim and is left exactly as written, as is a conditional "safe once the P1 is fixed".
+ * `sentence` with its merge-readiness claims replaced by "unconfirmed", or "" when the claim was all
+ * it said. Only the claim goes: a finding sharing the sentence with it survives, and a condition the
+ * reviewer attached ("safe to merge after the P1 is fixed") stays in place, so cutting a claim never
+ * turns a blocking sentence into an all-clear. A denial ("It is not safe to merge until…") is not a
+ * claim and is left exactly as written.
  */
 function withoutClaim(sentence: string) {
+  const claim = [...sentence.matchAll(MERGE_CLAIM)].find(
+    (match) => !isDenied(sentence, match.index),
+  );
+
+  if (!claim) return sentence;
+
   if (ONLY_PUNCTUATION.test(sentence.replace(MERGE_CLAIM, ""))) return "";
 
-  return sentence.replace(MERGE_CLAIM, (claim: string, offset: number, whole: string) =>
-    NEGATED_CLAIM.test(whole.slice(0, offset)) ? claim : NOT_READY,
+  return sentence.replace(MERGE_CLAIM, (text: string, offset: number) =>
+    isDenied(sentence, offset) ? text : UNCONFIRMED,
   );
 }
 
+/** Whether a `not` in the claim's own clause denies it, as in "it is not safe to merge". */
+function isDenied(sentence: string, offset: number) {
+  return NEGATED_CLAIM.test(sentence.slice(0, offset).split(CLAUSE_BREAK).at(-1) ?? "");
+}
+
 /**
- * The reviewer's words without a merge-readiness claim of its own, across the lines above the first
- * blank line (the verdict sits there, and a claim may wrap). Nothing else goes: a claim next to a
- * finding is replaced, and a sentence that is only other text is kept as written.
+ * The reviewer's words with their merge-readiness claims taken out, across the lines above the first
+ * blank line (the verdict sits there, and a claim may wrap). No claim is posted, on a ready pull
+ * request or an unready one: whether it is a draft, conflicts with its base or has passing checks
+ * is GitHub's to show, and a review repeating it tells the reader nothing the pull request doesn't.
+ * A denial is not a claim and keeps its words; everything around a claim — a finding, a condition
+ * the reviewer attached — stays as written, so only the claim itself is replaced.
  */
 function withoutMergeClaims(body: string) {
   const lines = body.split("\n");
@@ -265,22 +194,19 @@ function withoutMergeClaims(body: string) {
     .filter((sentence) => sentence !== "")
     .join(" ");
 
-  return [kept, ...lines.slice(end)].join("\n").trim();
+  // A claim that opened the body leaves its replacement, and the words after it, lowercase.
+  const cased = kept.startsWith(UNCONFIRMED) ? `${kept[0]!.toUpperCase()}${kept.slice(1)}` : kept;
+
+  return [cased, ...lines.slice(end)].join("\n").trim();
 }
 
 /**
- * The body to post. A pull request that isn't ready leads with the state line instead of the
- * reviewer's claim, and keeps the rest of its words; a question the read couldn't settle (an
- * uncomputed mergeability, a failed read) is a caveat at the end, so the findings still read as
- * the reviewer wrote them. A ready pull request keeps its verdict untouched.
+ * The body to post: the reviewer's own words and nothing else about readiness — no recap of the pull
+ * request's draft, check or merge state, and no merge-readiness claim of its own. A review left with
+ * nothing to say points at its inline findings, or says it found nothing blocking when it had none.
  */
-export function reviewBody(body: string, state: ReviewPostState) {
-  const line = reviewStateLine(state);
-  const caveat = reviewStateCaveat(state);
-
-  if (!line && !caveat) return body;
-
-  return [line, withoutMergeClaims(body), caveat].filter(Boolean).join(" ");
+export function reviewBody(body: string, inlineFindings = false) {
+  return withoutMergeClaims(body) || (inlineFindings ? SEE_COMMENTS : NO_FINDINGS);
 }
 
 /** Keeps the agent's output bounded: patches past the budget are dropped and flagged. */
