@@ -3,20 +3,23 @@ import { SELF, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app from "../src/index";
 import {
+  SESSION_NOT_HOME,
   agentFor,
   homeKey,
   publicIdOf,
   resetSessionHomesForTests,
+  sessionHasHome,
   sessionObjectName,
 } from "../src/session-home";
 import type { Env } from "../src/env";
 import { signIn } from "./session";
 
 /**
- * The routing seam: one Durable Object per session, with `owner` as the control plane. Nothing
- * records a home yet, so these tests hand the Worker a fake AGENT namespace — the seam's boundary —
- * and drive the real Hono app to prove which object a request reaches. `owner.homeOf` is real code
- * in agent.ts; here it is the fake that stands in for the storage a later change writes.
+ * The routing seam: one Durable Object per session, with `owner` as the control plane. `owner`'s
+ * `hasHomes()` is the gate: until something records a home every request is served by `owner` and
+ * costs no `homeOf` call. These tests hand the Worker a fake AGENT namespace — the seam's boundary
+ * — and drive the real Hono app to prove which object a request reaches. `owner.homeOf` and
+ * `owner.hasHomes` are real code in agent.ts; here the fake stands in for the storage a spawn writes.
  */
 
 const TOKEN = "test-session-token";
@@ -28,19 +31,63 @@ const owner = () => bindings.AGENT.getByName("owner");
 
 type Served = { object: string; operation: string };
 
+/**
+ * The homes `owner` would have recorded, plus the calls these tests count. `anyHome` is derived
+ * from the map, exactly as `hasHomes()` answers: true once any home was ever recorded.
+ */
+class Homes {
+  readonly recorded = new Map<string, string>();
+
+  get anyHome() {
+    return this.recorded.size > 0;
+  }
+
+  /** How many times the gate was asked. */
+  gateAsked = 0;
+
+  /** Set to make `hasHomes()` reject, as an unhealthy owner would. */
+  gateFails = false;
+
+  /** Set to make `homeOf()` reject, as an unhealthy owner would. */
+  homeOfFails = false;
+
+  /** Public ids `owner` has no conversation for: its routes answer not-found. */
+  readonly unknownAtOwner = new Set<string>();
+
+  /** Public ids `homeOf` was asked about. */
+  lookups: string[] = [];
+
+  record(publicId: string, objectName = sessionObjectName(publicId)) {
+    this.recorded.set(publicId, objectName);
+
+    return this;
+  }
+}
+
 /** One object's answers to the calls these routes make, recorded for the assertions below. */
-function answers(name: string, homes: Map<string, string>, lookups: string[], served: Served[]) {
+function answers(name: string, homes: Homes, served: Served[]) {
   const record = (operation: string) => served.push({ object: name, operation });
 
   return {
-    homeOf: async (publicId: string) => {
-      lookups.push(publicId);
+    hasHomes: async () => {
+      homes.gateAsked++;
 
-      return homes.get(publicId);
+      if (homes.gateFails) throw new Error("owner is unavailable");
+
+      return homes.anyHome;
+    },
+    homeOf: async (publicId: string) => {
+      homes.lookups.push(publicId);
+
+      if (homes.homeOfFails) throw new Error("owner is unavailable");
+
+      return homes.recorded.get(publicId);
     },
     authSession: async (token: string) => (token === TOKEN ? { login: "octocat" } : null),
     transcript: async (id: string) => {
       record("transcript");
+
+      if (name === "owner" && homes.unknownAtOwner.has(id)) return undefined;
 
       return JSON.stringify({ object: name, id });
     },
@@ -57,23 +104,71 @@ function answers(name: string, homes: Map<string, string>, lookups: string[], se
     prompt: async (id: string) => {
       record("prompt");
 
-      return { accepted: id };
+      // `owner` has no conversation for a public id it never minted (a spawned session's), so its
+      // prompt answers not-found and the route returns 404; a session object hosts the one it
+      // adopted. A message never lands in a different conversation.
+      return name === "owner" ? undefined : { accepted: id };
     },
     abort: async (id: string) => {
       record("abort");
 
       return { aborted: id };
     },
-    // Left on `owner` for now: these need state a session object doesn't serve yet.
-    children: async () => {
-      record("children");
-
-      return undefined;
+    // Left on `owner`: these need state a session object doesn't serve yet, and the routes refuse a
+    // homed session before reaching them. For a session without a home they answer as today.
+    updateSession: async () => {
+      record("updateSession");
+    },
+    renameSession: async () => {
+      record("renameSession");
     },
     configureSession: async () => {
       record("configureSession");
-
-      return undefined;
+    },
+    children: async () => {
+      record("children");
+    },
+    spawnChild: async () => {
+      record("spawnChild");
+    },
+    sendChild: async () => {
+      record("sendChild");
+    },
+    childStatus: async () => {
+      record("childStatus");
+    },
+    sessionRow: async () => {
+      record("sessionRow");
+    },
+    steerQueued: async () => {
+      record("steerQueued");
+    },
+    interruptQueued: async () => {
+      record("interruptQueued");
+    },
+    withdrawQueued: async () => {
+      record("withdrawQueued");
+    },
+    editQueued: async () => {
+      record("editQueued");
+    },
+    reorderQueue: async () => {
+      record("reorderQueue");
+    },
+    scheduledPrompts: async () => {
+      record("scheduledPrompts");
+    },
+    schedulePrompt: async () => {
+      record("schedulePrompt");
+    },
+    cancelScheduledPrompt: async () => {
+      record("cancelScheduledPrompt");
+    },
+    ciWait: async () => {
+      record("ciWait");
+    },
+    cancelCiWait: async () => {
+      record("cancelCiWait");
     },
     workspace: async () => {
       record("workspace");
@@ -93,12 +188,11 @@ function answers(name: string, homes: Map<string, string>, lookups: string[], se
  * replaced by recorders. The Agent is exactly the boundary these tests replace; every other binding
  * is the real one from this test Worker.
  */
-function fakeAgent(homes: Map<string, string>) {
+function fakeAgent(homes: Homes) {
   const served: Served[] = [];
-  const lookups: string[] = [];
 
   const getByName = (name: string) =>
-    Object.assign(bindings.AGENT.getByName("owner"), answers(name, homes, lookups, served));
+    Object.assign(bindings.AGENT.getByName("owner"), answers(name, homes, served));
 
   const agent = new Proxy(bindings.AGENT, {
     get: (_target, property) => (property === "getByName" ? getByName : undefined),
@@ -106,7 +200,7 @@ function fakeAgent(homes: Map<string, string>) {
 
   const env: Env = { ...bindings, ACCESS_LOCAL_DEV: "true", AGENT: agent };
 
-  return { env, served, lookups };
+  return { env, served };
 }
 
 const call = (env: Env, path: string, init: RequestInit = {}) => {
@@ -123,6 +217,7 @@ const call = (env: Env, path: string, init: RequestInit = {}) => {
 afterEach(() => {
   resetSessionHomesForTests();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("session object names", () => {
@@ -145,17 +240,109 @@ describe("session object names", () => {
   });
 });
 
+describe("the gate", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("serves from owner and asks no homeOf while no home exists", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    for (const id of ["90001", "90002", "90003"])
+      expect(await (await agentFor(env, id)).transcript(id)).toContain('"object":"owner"');
+
+    // One tiny request for the whole isolate, and none of the per-session lookups.
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+
+    // Still inside the minute: no second request.
+    vi.setSystemTime(new Date("2026-01-01T00:00:30.000Z"));
+    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain('"object":"owner"');
+    expect(homes.gateAsked).toBe(1);
+
+    // A minute on, the answer is asked again: a home may have been recorded since.
+    vi.setSystemTime(new Date("2026-01-01T00:01:01.000Z"));
+    expect(await (await agentFor(env, "90005")).transcript("90005")).toContain('"object":"owner"');
+    expect(homes.gateAsked).toBe(2);
+    expect(homes.lookups).toEqual([]);
+  });
+
+  it("asks once, ever, once a home exists and keeps routing after the setting is turned off", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes().record("90001");
+    const { env } = fakeAgent(homes);
+
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
+    expect(homes.gateAsked).toBe(1);
+
+    // An hour later, still no second gate request — turning the spawn setting off cannot remove a
+    // recorded home, so the gate stays true for the isolate's life.
+    vi.setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
+
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
+    expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
+
+    expect(homes.gateAsked).toBe(1);
+  });
+
+  it("fails closed to owner when the gate rejects, without failing the request", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const homes = new Homes().record("90001");
+    homes.gateFails = true;
+
+    const { env } = fakeAgent(homes);
+
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+      '"object":"owner"',
+    );
+
+    // Today's behaviour, logged once: no `homeOf` request, and no route error.
+    expect(homes.lookups).toEqual([]);
+    expect(warn.mock.calls.filter(([event]) => event === "session_home.gate")).toHaveLength(1);
+  });
+
+  it("serves from owner when homeOf rejects, logged once, instead of failing the request", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const homes = new Homes().record("90001");
+    homes.homeOfFails = true;
+
+    const { env } = fakeAgent(homes);
+
+    // A read, a write and the route all fall back to owner rather than answering 502.
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+      '"object":"owner"',
+    );
+    expect((await call(env, "/api/sessions/90001")).status).toBe(200);
+
+    expect(warn.mock.calls.filter(([event]) => event === "session_home.lookup")).toHaveLength(1);
+  });
+
+  it("reports whether a session has a home without asking homeOf while nothing is homed", async () => {
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    expect(await sessionHasHome(env, "90001")).toBe(false);
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+  });
+});
+
 describe("agentFor", () => {
-  beforeEach(() => resetSessionHomesForTests(true));
+  beforeEach(() => resetSessionHomesForTests());
 
   it("returns the object owner recorded, or owner when it recorded none", async () => {
-    const { env } = fakeAgent(new Map([["90001", "session-90001"]]));
+    const { env } = fakeAgent(new Homes().record("90001"));
 
     const hosted = await agentFor(env, "90001");
     const ownerless = await agentFor(env, "90002");
 
-    // The stubs are the fake namespace's own objects: their authSession answer names the object.
-    expect(await hosted.authSession(TOKEN)).toEqual({ login: "octocat" });
+    // The stubs are the fake namespace's own objects: their transcript answer names the object.
     expect(await hosted.transcript("90001")).toContain("session-90001");
     expect(await ownerless.transcript("90002")).toContain('"object":"owner"');
   });
@@ -164,39 +351,251 @@ describe("agentFor", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
-    const homes = new Map([["90001", "session-90001"]]);
-    const { env, lookups } = fakeAgent(homes);
+    const homes = new Homes().record("90001");
+    const { env } = fakeAgent(homes);
 
     expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
     expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(lookups).toEqual(["90001"]);
+    expect(homes.lookups).toEqual(["90001"]);
 
     // A home is permanent: it is still trusted an hour later.
     vi.setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
     expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(lookups).toEqual(["90001"]);
+    expect(homes.lookups).toEqual(["90001"]);
 
     // "No home" is not: owner may record one at any moment, so it is retrusted after a few seconds.
     expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
     expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
-    expect(lookups).toEqual(["90001", "90002"]);
+    expect(homes.lookups).toEqual(["90001", "90002"]);
 
-    homes.set("90002", "session-90002");
+    homes.record("90002");
 
     vi.setSystemTime(new Date("2026-01-01T01:00:06.000Z"));
     expect(await (await agentFor(env, "90002")).transcript("90002")).toContain("session-90002");
-    expect(lookups).toEqual(["90001", "90002", "90002"]);
+    expect(homes.lookups).toEqual(["90001", "90002", "90002"]);
+  });
+
+  it("treats a mis-recorded home as no home, and warns about it once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const homes = new Homes()
+      .record("90001", "owner")
+      .record("90002", sessionObjectName("90003"))
+      .record("90003", "session90003")
+      .record("90004", "session-90004");
+
+    const { env } = fakeAgent(homes);
+
+    for (const id of ["90001", "90002", "90003"])
+      expect(await (await agentFor(env, id)).transcript(id)).toContain('"object":"owner"');
+
+    // The valid record still routes, and stays cached.
+    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain("session-90004");
+    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain("session-90004");
+    expect(homes.lookups).toEqual(["90001", "90002", "90003", "90004"]);
+
+    const warnings = warn.mock.calls.filter(([event]) => event === "session_home.misrecorded");
+    expect(warnings.map(([, details]) => details)).toEqual([
+      { session: "90001", home: "owner" },
+      { session: "90002", home: "session-90003" },
+      { session: "90003", home: "session90003" },
+    ]);
+  });
+
+  it("never lets a cached negative misroute a write", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    // Another session has a home, so the gate is already true; this one gains one later.
+    const homes = new Homes().record("90001");
+    const { env, served } = fakeAgent(homes);
+
+    // A read records "no home": a write cannot trust that for a session spawned a moment later.
+    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
+    expect(homes.lookups).toEqual(["90005"]);
+
+    homes.record("90005");
+
+    // The per-session "no home" answer is still fresh: a write must not trust it either.
+    const message = await call(env, "/api/sessions/90005/messages", {
+      method: "POST",
+      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    });
+
+    expect(message.status).toBe(202);
+    expect(served).toContainEqual({ object: "session-90005", operation: "prompt" });
+
+    expect((await call(env, "/api/sessions/90005/abort", { method: "POST" })).status).toBe(200);
+    expect(served).toContainEqual({ object: "session-90005", operation: "abort" });
+
+    // Reads are routed correctly from now on too: the write found and cached the home.
+    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
+    expect(served.at(-1)).toEqual({ object: "session-90005", operation: "transcript" });
+  });
+
+  it("asks the gate at most once per five seconds while nothing is homed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    // A read while nothing is homed caches "no homes" for a minute and asks no per-session lookup.
+    expect((await call(env, "/api/sessions/90006")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+
+    const message = () =>
+      call(env, "/api/sessions/90006/messages", {
+        method: "POST",
+        body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+      });
+
+    // A write inside five seconds trusts the cached answer: owner answers not-found, no gate call.
+    vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(1);
+
+    // Five seconds on, one write asks again (still false), and the next seconds trust that answer.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:09.000Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+  });
+
+  it("sends a message recorded inside the window to owner's not-found, never another conversation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+
+    // The gate is asked false by a read, and the deployment's first home is recorded afterwards.
+    expect((await call(env, "/api/sessions/90007")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    homes.record("90007");
+
+    // Inside five seconds the write still reaches owner, which answers not-found: the sender sees an
+    // error and no conversation accepts the message.
+    vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
+
+    const early = await call(env, "/api/sessions/90007/messages", {
+      method: "POST",
+      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    });
+
+    expect(early.status).toBe(404);
+    expect(await early.json()).toEqual({ error: "Session not found" });
+    expect(served.at(-1)).toEqual({ object: "owner", operation: "prompt" });
+    expect(homes.gateAsked).toBe(1);
+
+    // Once the cached answer expires, the same write reaches the session's object instead.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+
+    const late = await call(env, "/api/sessions/90007/messages", {
+      method: "POST",
+      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    });
+
+    expect(late.status).toBe(202);
+    expect(served.at(-1)).toEqual({ object: "session-90007", operation: "prompt" });
+    expect(homes.gateAsked).toBe(2);
+  });
+
+  it("retries a read on the home when a cached 'no homes' made owner answer not-found", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+
+    // A public id is a UUID; a decimal id would be an owner conversation id (see the next test).
+    const id = crypto.randomUUID();
+
+    // A read while nothing is homed caches "no homes" for a minute.
+    expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The session is spawned: its home is recorded, and `owner` knows no conversation for its id.
+    homes.record(id);
+    homes.unknownAtOwner.add(id);
+
+    // Ten seconds later the page load still starts from the cached false, so owner answers
+    // not-found; the route re-asks the gate once and retries the read on the home.
+    vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
+
+    const page = await call(env, `/api/sessions/${id}`);
+    expect(page.status).toBe(200);
+    expect(await page.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.gateAsked).toBe(2);
+    expect(served).toEqual([
+      { object: "owner", operation: "transcript" },
+      { object: "owner", operation: "transcript" },
+      { object: sessionObjectName(id), operation: "transcript" },
+    ]);
+
+    // The gate is true for the isolate from then on: the next page load goes straight to the home.
+    expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
+    expect(homes.gateAsked).toBe(2);
+    expect(served.at(-1)).toEqual({ object: sessionObjectName(id), operation: "transcript" });
+  });
+
+  it("does not re-ask the gate for a decimal id's not-found", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    expect((await call(env, "/api/sessions/90009")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // A decimal id names a conversation in owner (a legacy alias): its not-found is final.
+    homes.unknownAtOwner.add("12345");
+
+    expect((await call(env, "/api/sessions/12345")).status).toBe(404);
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+  });
+
+  it("re-asks the gate at most once per five seconds for not-found public ids", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    expect((await call(env, "/api/sessions/90010")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    const [first, second] = [crypto.randomUUID(), crypto.randomUUID()];
+    homes.unknownAtOwner.add(first);
+    homes.unknownAtOwner.add(second);
+
+    // The first not-found re-asks once.
+    expect((await call(env, `/api/sessions/${first}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    // A second one seconds later does not: the re-ask is bounded to one per write TTL.
+    vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+    expect((await call(env, `/api/sessions/${second}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    // Five seconds after that re-ask, the next not-found may ask again.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+    expect((await call(env, `/api/sessions/${second}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(3);
   });
 });
 
 describe("Worker routes through a session's home", () => {
-  beforeEach(() => resetSessionHomesForTests(true));
+  beforeEach(() => resetSessionHomesForTests());
 
-  const homes = () =>
-    new Map([
-      ["90001", "session-90001"],
-      ["90003", "session-90003"],
-    ]);
+  const homes = () => new Homes().record("90001", "session-90001").record("90003", "session-90003");
 
   it("serves transcript, history, prompts, a message and abort from the session's object", async () => {
     const { env, served } = fakeAgent(homes());
@@ -263,49 +662,141 @@ describe("Worker routes through a session's home", () => {
     ]);
   });
 
-  it("leaves routes that need owner-side state there even when the session has a home", async () => {
-    const { env, served } = fakeAgent(homes());
-
-    // The list row and `session-meta:<id>` (settings), and the child registry.
-    expect((await call(env, "/api/sessions/90001/children")).status).toBe(404);
-    expect(
-      (
-        await call(env, "/api/sessions/90001/settings", {
-          method: "PUT",
-          body: JSON.stringify({ speed: "fast" }),
-        })
-      ).status,
-    ).toBe(404);
-    expect(
-      (
-        await call(env, "/api/sessions/90001/workspace", {
-          method: "POST",
-          body: JSON.stringify({ action: "status" }),
-        })
-      ).status,
-    ).toBe(409);
-
-    expect(served).toEqual([
-      { object: "owner", operation: "children" },
-      { object: "owner", operation: "configureSession" },
-      { object: "owner", operation: "workspace" },
-    ]);
-  });
-
   it("asks owner for a session's home once, not once per request", async () => {
-    const { env, lookups } = fakeAgent(homes());
+    const owned = homes();
+    const { env } = fakeAgent(owned);
 
     for (let i = 0; i < 3; i++) expect((await call(env, "/api/sessions/90003")).status).toBe(200);
 
     for (let i = 0; i < 3; i++) expect((await call(env, "/api/sessions/90004")).status).toBe(200);
 
     // One lookup per session, not one per request: the positive is permanent, the negative fresh.
-    expect(lookups).toEqual(["90003", "90004"]);
+    expect(owned.lookups).toEqual(["90003", "90004"]);
+  });
+});
+
+/**
+ * The per-session routes that still live on `owner` (a later change moves what a session object can
+ * serve). A homed session must get a plain refusal, never `owner`'s answer about a different
+ * conversation with the same local id, or a 404.
+ *
+ * `/workspace` stays refused too: a session object owns the sandbox the action would reach, so it
+ * could serve the route later, but the route is not moved in this change.
+ */
+const refusedRoutes = [
+  ["PUT", "/api/sessions/:id", { archived: true }, 404],
+  ["PUT", "/api/sessions/:id/title", { title: "Renamed" }, 404],
+  ["PUT", "/api/sessions/:id/settings", { speed: "fast" }, 404],
+  ["POST", "/api/sessions/:id/workspace", { action: "status" }, 409],
+  ["GET", "/api/sessions/:id/children", undefined, 404],
+  ["POST", "/api/sessions/:id/children", { content: "hello", requestId: crypto.randomUUID() }, 404],
+  [
+    "POST",
+    "/api/sessions/:id/children/:childId/messages",
+    { content: "hello", requestId: crypto.randomUUID() },
+    404,
+  ],
+  ["GET", "/api/sessions/:id/children/:childId", undefined, 404],
+  ["GET", "/api/sessions/:id/row", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
+  ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/edit", undefined, 404],
+  ["PUT", "/api/sessions/:id/queue", { order: [1] }, 404],
+  ["GET", "/api/sessions/:id/scheduled", undefined, 404],
+  [
+    "POST",
+    "/api/sessions/:id/scheduled",
+    { content: "later", requestId: crypto.randomUUID(), at: "2026-01-01T00:00:00.000Z" },
+    404,
+  ],
+  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId", undefined, 404],
+  ["GET", "/api/sessions/:id/wait", undefined, 404],
+  ["DELETE", "/api/sessions/:id/wait", undefined, 404],
+] as const;
+
+/** The six per-session routes a session object already serves itself. */
+const servedRoutes = [
+  ["GET", "/api/sessions/:id"],
+  ["GET", "/api/sessions/:id/history"],
+  ["GET", "/api/sessions/:id/prompts"],
+  ["POST", "/api/sessions/:id/messages"],
+  ["POST", "/api/sessions/:id/abort"],
+  ["GET", "/api/sessions/:id/events"],
+] as const;
+
+/** A refused route pattern with concrete params, for the behaviour tests. */
+const ownerRoute = (path: string) =>
+  path
+    .replace(":id", "90002")
+    .replace(":childId", "90003")
+    .replace(":submissionId", "1")
+    .replace(":scheduleId", "future");
+
+describe("every per-session route is classified", () => {
+  it("has no /api/sessions/:id route outside the served and refused tables", () => {
+    const registered = app.routes
+      .filter(({ path }) => path === "/api/sessions/:id" || path.startsWith("/api/sessions/:id/"))
+      .map(({ method, path }) => `${method} ${path}`);
+
+    expect(new Set(registered)).toEqual(
+      new Set([
+        ...servedRoutes.map(([method, path]) => `${method} ${path}`),
+        ...refusedRoutes.map(([method, path]) => `${method} ${path}`),
+      ]),
+    );
+  });
+});
+
+describe("routes that still live on owner", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("refuses every one of them for a homed session, without reaching owner", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    for (const [method, path, body] of refusedRoutes) {
+      const request: RequestInit = { method };
+
+      if (body !== undefined) {
+        request.body = JSON.stringify(body);
+        request.headers = { "Content-Type": "application/json" };
+      }
+
+      const response = await call(env, ownerRoute(path).replace("90002", "90001"), request);
+
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: SESSION_NOT_HOME });
+    }
+
+    // Refused before the control plane is asked anything about the session.
+    expect(served).toEqual([]);
+  });
+
+  it("serves every one of them from owner, unchanged, for a session without a home", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    for (const [method, path, body, status] of refusedRoutes) {
+      const request: RequestInit = { method };
+
+      if (body !== undefined) {
+        request.body = JSON.stringify(body);
+        request.headers = { "Content-Type": "application/json" };
+      }
+
+      const concrete = ownerRoute(path);
+      const response = await call(env, concrete, request);
+
+      expect(response.status, `${method} ${concrete}`).toBe(status);
+      expect(served.at(-1)?.object).toBe("owner");
+    }
+
+    // A homed session was never confused with these: `owner` answered each of its own routes.
+    expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
   });
 });
 
 describe("Worker routes through a real Agent object", () => {
-  beforeEach(() => resetSessionHomesForTests(true));
+  beforeEach(() => resetSessionHomesForTests());
 
   /** A model connection, so creating a session over HTTP succeeds (as test/chief.test.ts does). */
   const connectOpenAI = () =>
@@ -331,91 +822,69 @@ describe("Worker routes through a real Agent object", () => {
     // No home recorded: this is the control plane's copy, exactly as today.
     expect((await transcript()).status).toBe(200);
 
-    // A later change records the home when it creates the session's object; nothing else moves the
-    // session. Writing the key here is what that change writes.
+    // `createRemoteSession` records the home and the gate's flag in one write; nothing else moves
+    // the session. Writing both keys here is what that spawn writes.
     await runInDurableObject(owner(), (_, state) =>
-      state.storage.put(homeKey(id), sessionObjectName(id)),
+      state.storage.put({
+        [homeKey(id)]: sessionObjectName(id),
+        "homes:any": true,
+      }),
     );
 
-    // The answer "no home" is cached briefly, so the request still reaches owner for a moment.
+    // The gate's "no homes" answer is cached briefly, so the request still reaches owner for a
+    // moment. (A write inside five seconds would too; this is a read, trusted for a minute.)
     expect((await transcript()).status).toBe(200);
 
     // The object named `session-<id>` hosts nothing yet, so the route's own 404 proves the request
     // stopped going to owner's copy.
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(Date.now() + 6_000));
+    vi.setSystemTime(new Date(Date.now() + 61_000));
 
     expect((await transcript()).status).toBe(404);
   });
-});
 
-describe("with the programme's switch off", () => {
-  it("answers with owner and asks it nothing", async () => {
-    // resetSessionHomesForTests with no argument is the production default: nothing records a home yet.
-    resetSessionHomesForTests();
+  it("answers not-found for a write inside the gate's five-second window, touching no conversation", async () => {
+    await signIn();
+    await connectOpenAI();
 
-    const { env, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
+    // The owner's own session, whose transcript must not gain the message below.
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
 
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
-    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
-      '"object":"owner"',
+    const { id: ownerSession } = await created.json<{ id: string }>();
+    const transcript = () => SELF.fetch(`https://worker/api/sessions/${ownerSession}`, { headers });
+
+    // Pin the clock at real now, then ask the gate (false) with a read: the write lands four seconds
+    // later, inside the window a write may still trust the cached "no homes".
+    const t0 = Date.now();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+
+    const before = await (await transcript()).text();
+
+    // The deployment's first home, as `createRemoteSession` records it: a spawned session's UUID.
+    const spawned = crypto.randomUUID();
+
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(spawned)]: sessionObjectName(spawned),
+        "homes:any": true,
+      }),
     );
 
-    // Not even a lookup: an inert seam costs nothing.
-    expect(lookups).toEqual([]);
-  });
+    vi.setSystemTime(t0 + 4_000);
 
-  it("serves every session route from owner, with no home lookup", async () => {
-    resetSessionHomesForTests();
-
-    const { env, served, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
-
-    expect((await call(env, "/api/sessions/90001")).status).toBe(200);
-    expect(
-      (
-        await call(env, "/api/sessions/90001/messages", {
-          method: "POST",
-          body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
-        })
-      ).status,
-    ).toBe(202);
-
-    expect(lookups).toEqual([]);
-    expect(served).toEqual([
-      { object: "owner", operation: "transcript" },
-      { object: "owner", operation: "prompt" },
-    ]);
-  });
-});
-
-describe('a cached "no home" gates reads only', () => {
-  beforeEach(() => resetSessionHomesForTests(true));
-
-  it("sends a message and an abort to a home recorded a moment ago", async () => {
-    const homes = new Map<string, string>();
-    const { env, served, lookups } = fakeAgent(homes);
-
-    // A read records "no home" for a few seconds.
-    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
-    expect(lookups).toEqual(["90005"]);
-
-    // The session now has a home: a read may still reach owner for a moment, but a write may not,
-    // because a message sent to owner would never reach the session.
-    homes.set("90005", "session-90005");
-
-    const message = await call(env, "/api/sessions/90005/messages", {
+    // Inside the window the message reaches owner, which knows no such session: the sender sees a
+    // 404, and the owner's own conversation is untouched — it is never another conversation's input.
+    const message = await SELF.fetch(`https://worker/api/sessions/${spawned}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+      headers,
+      body: JSON.stringify({ content: "must not land", requestId: crypto.randomUUID() }),
     });
 
-    expect(message.status).toBe(202);
-    expect(served).toContainEqual({ object: "session-90005", operation: "prompt" });
-
-    expect((await call(env, "/api/sessions/90005/abort", { method: "POST" })).status).toBe(200);
-    expect(served).toContainEqual({ object: "session-90005", operation: "abort" });
-
-    // The write found the home, so reads are routed correctly from now on without asking again.
-    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
-    expect(served.at(-1)).toEqual({ object: "session-90005", operation: "transcript" });
+    expect(message.status).toBe(404);
+    expect(await message.json()).toEqual({ error: "Session not found" });
+    expect(await (await transcript()).text()).toBe(before);
   });
 });

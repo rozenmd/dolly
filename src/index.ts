@@ -15,7 +15,7 @@ import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
-import { agentFor } from "./session-home";
+import { SESSION_NOT_HOME, agentFor, sessionHasHome } from "./session-home";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
@@ -175,6 +175,21 @@ const session = (c: Context<{ Bindings: Env }>) =>
         "auth.session",
         async () => await owner(c).authSession(getCookie(c, SESSION_COOKIE) ?? ""),
       );
+
+/**
+ * A per-session route that still lives on `owner`: its list row and `session-meta:<id>`, the child
+ * registry, the queue with its alarm, the scheduler, CI waits and the workspace tool. Answering one
+ * for a session that has its own object would describe a different conversation with the same local
+ * id, or 404 — so until the route moves, a homed session is refused plainly instead. Sessions
+ * without a home are unchanged, and this asks `owner` nothing while no home exists (session-home.ts).
+ */
+async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
+  const id = c.req.param("id");
+
+  if (id === undefined || !(await sessionHasHome(c.env, id))) return undefined;
+
+  return c.json({ error: SESSION_NOT_HOME }, 409);
+}
 
 // Signing in needs only Cloudflare Access. So does creating the GitHub App, until someone owns it.
 app.use("/api/*", async (c, next) => {
@@ -570,6 +585,41 @@ app.put("/api/settings/preferences", (c) =>
 );
 
 /**
+ * The stored switch that lets `spawn_task` create workers in their own session objects. Off until
+ * the owner turns it on; it governs new spawns only, so turning it off again leaves every recorded
+ * home routing (session-home.ts).
+ */
+const SessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean });
+
+app.get("/api/settings/session-objects", (c) =>
+  handle(
+    c,
+    rpc("settings.session-objects.read", async () =>
+      c.json({ enabled: await owner(c).sessionObjects() }),
+    ),
+  ),
+);
+
+app.put("/api/settings/session-objects", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(SessionObjectsSetting)),
+        Effect.mapError(() => new InvalidInput({ message: "Expected enabled: true or false" })),
+      );
+
+      const stored = yield* rpc(
+        "settings.session-objects.write",
+        async () => await owner(c).setSessionObjects(input.enabled),
+      );
+
+      return c.json({ enabled: stored.sessionObjects });
+    }),
+  ),
+);
+
+/**
  * Owner-only like every `/api/*` route: the Agent's own SQLite row counters, per UTC hour, as the
  * `rows_read` log line sees them (rows-meter.ts). Read-only: it changes nothing.
  */
@@ -586,6 +636,46 @@ app.get("/api/debug/rows", (c) =>
     }),
   ),
 );
+
+/**
+ * The per-session routes that still read and write `owner`'s copy of a session: its list row and
+ * `session-meta:<id>`, the child registry, the queue and its alarm, the scheduler, CI waits and the
+ * workspace tool. None of them moves in this change, and each would answer about a different,
+ * colliding local conversation (or 404) for a session hosted by its own object, so each refuses a
+ * homed session instead (see `refuseHomedSession`). `/workspace` stays refused too: a session object
+ * owns the sandbox the action would reach, so it could serve the route later, but not in this
+ * change. Registered before the routes so a refusal never parses a body or reaches the control
+ * plane; while nothing is homed a route costs at most one tiny `hasHomes` request a minute and no
+ * per-session lookup.
+ */
+for (const [method, path] of [
+  ["PUT", "/api/sessions/:id"],
+  ["PUT", "/api/sessions/:id/title"],
+  ["PUT", "/api/sessions/:id/settings"],
+  ["POST", "/api/sessions/:id/workspace"],
+  ["GET", "/api/sessions/:id/children"],
+  ["POST", "/api/sessions/:id/children"],
+  ["POST", "/api/sessions/:id/children/:childId/messages"],
+  ["GET", "/api/sessions/:id/children/:childId"],
+  ["GET", "/api/sessions/:id/row"],
+  ["POST", "/api/sessions/:id/queue/:submissionId/steer"],
+  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt"],
+  ["DELETE", "/api/sessions/:id/queue/:submissionId"],
+  ["POST", "/api/sessions/:id/queue/:submissionId/edit"],
+  ["PUT", "/api/sessions/:id/queue"],
+  ["GET", "/api/sessions/:id/scheduled"],
+  ["POST", "/api/sessions/:id/scheduled"],
+  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId"],
+  ["GET", "/api/sessions/:id/wait"],
+  ["DELETE", "/api/sessions/:id/wait"],
+] as const)
+  app.on(method, path, async (c, next) => {
+    const refused = await refuseHomedSession(c);
+
+    if (refused) return refused;
+
+    await next();
+  });
 
 app.get("/api/sessions", (c) =>
   handle(

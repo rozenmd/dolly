@@ -405,13 +405,14 @@ it("runs a prompt to a final answer on the owner's credential, keeping no secret
   ).toBe(0);
 }, 20_000);
 
-it("offers an adopted session no child tools, and refuses the child registry", async () => {
+it("offers an adopted session only the report tool, and refuses the child registry", async () => {
   const { publicId, name, stub } = spawned();
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
 
-  // The conversation still has the tools a session works with; it just cannot spawn or address
-  // a child, which would create a second conversation in this object and link it by a local ID.
+  // The conversation still has the tools a session works with. Of the child tools it keeps exactly
+  // one: send_to_session, which reports to the parent that spawned it. Spawning or addressing any
+  // other session would create a second conversation here and link it by a local ID.
   const tools = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
 
@@ -422,8 +423,8 @@ it("offers an adopted session no child tools, and refuses the child registry", a
 
   const offered: readonly string[] = Array.isArray(tools) ? tools : (tools?.remove ?? []);
 
-  expect(offered).toEqual(expect.arrayContaining(["shell", "read_file"]));
-  expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual([]);
+  expect(offered).toEqual(expect.arrayContaining(["shell", "read_file", "send_to_session"]));
+  expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual(["send_to_session"]);
 
   // The RPC boundary refuses too, so no route or retry can open the child registry here.
   expect(

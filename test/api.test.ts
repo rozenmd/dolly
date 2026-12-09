@@ -7,6 +7,9 @@ import { env } from "cloudflare:workers";
 
 beforeEach(signIn);
 
+/** The session-objects setting's body: deliberately loose, so the test can send a non-boolean. */
+type SessionObjectsBody = { enabled: boolean | string };
+
 describe("Hono Worker in workerd", () => {
   it("serves health without credentials and never caches responses", async () => {
     const response = await SELF.fetch("https://worker/api/health");
@@ -22,6 +25,8 @@ describe("Hono Worker in workerd", () => {
       ["auth/chatgpt", "DELETE"],
       ["settings/model", "GET"],
       ["settings/model", "PUT"],
+      ["settings/session-objects", "GET"],
+      ["settings/session-objects", "PUT"],
       ["sessions", "POST"],
       ["sessions", "GET"],
       ["sessions/missing", "PUT"],
@@ -99,6 +104,33 @@ describe("Hono Worker in workerd", () => {
     expect((await reorder(JSON.stringify({ order: [0] }))).status).toBe(400);
     expect((await reorder("not json")).status).toBe(400);
     expect((await reorder(JSON.stringify({ order: [1, 2] }))).status).toBe(404);
+  });
+  it("round-trips the session-objects setting and refuses it without the owner's session", async () => {
+    const url = "https://worker/api/settings/session-objects";
+    const get = () => SELF.fetch(url, { headers });
+
+    const put = (body: SessionObjectsBody) =>
+      SELF.fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+
+    // Both methods need the signed-in owner, and an unsigned request changes nothing.
+    expect((await SELF.fetch(url)).status).toBe(401);
+    expect(
+      (await SELF.fetch(url, { method: "PUT", body: JSON.stringify({ enabled: true }) })).status,
+    ).toBe(401);
+    expect(await (await get()).json()).toEqual({ enabled: false });
+
+    // Spawning workers in their own session objects is off until the owner turns it on.
+    expect((await put({ enabled: true })).status).toBe(200);
+    expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
+    expect(await (await get()).json()).toEqual({ enabled: true });
+
+    // Only a boolean is a setting.
+    expect((await put({ enabled: "yes" })).status).toBe(400);
+    expect(await (await get()).json()).toEqual({ enabled: true });
+
+    // ... and it can be turned off again; recorded homes stay routed (session-home.test.ts).
+    expect(await (await put({ enabled: false })).json()).toEqual({ enabled: false });
+    expect(await (await get()).json()).toEqual({ enabled: false });
   });
   it("checks the sidebar feed's WebSocket upgrade and origin", async () => {
     const url = "https://worker/api/events";

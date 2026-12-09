@@ -37,6 +37,12 @@ import {
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
+import {
+  REMOTE_CHILD_PLACEHOLDER,
+  type RemoteChildConfig,
+  type RemoteSessions,
+  type RemoteStatus,
+} from "./session-remote";
 import { anyLive, scanLive } from "./task-scans";
 import {
   sessionNoticeMessage,
@@ -66,8 +72,37 @@ import {
 /** A session at this spawn depth may not spawn further: a spawned child may spawn one grandchild. */
 export const MAX_SPAWN_DEPTH = 2;
 
+/**
+ * The oldest remote children in `children`, at most REMOTE_STATUS_LOOKUPS of them: the ones a
+ * prune may ask about, since `pruneChildren` forgets the oldest entries first.
+ */
+const oldestRemote = (children: Readonly<Record<string, Child>>) =>
+  Object.values(children)
+    .filter(isRemote)
+    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    .slice(0, REMOTE_STATUS_LOOKUPS)
+    .map(refOf);
+
+/** Whether a children document is at a bound, so a spawn must prune before recording another. */
+const crowdedChildren = (children: Readonly<Record<string, Child>>) =>
+  Object.keys(children).length >= CHILDREN_KEPT ||
+  JSON.stringify(children).length >= CHILDREN_BYTES - 1024;
+
 /** list_children and the children HTTP route show at most this many, newest first, and a count. */
 export const CHILDREN_LISTED = 50;
+
+/**
+ * How many remote children one list_children asks the object hosting each of them about: every
+ * answer is a round trip to another object, so a page of them stays cheap and the rest read as
+ * unknown.
+ */
+const REMOTE_STATUS_LOOKUPS = 10;
+
+/**
+ * How many remote children one cancel_task stops at a time: each is a round trip to another
+ * object, so they go in batches of this many, and the cancel still reaches every one of them.
+ */
+const REMOTE_STOP_LOOKUPS = 10;
 
 /**
  * A session's Children document keeps at most this many children, and at most CHILDREN_BYTES of
@@ -81,15 +116,25 @@ const recordBytes = (key: string, child: Child) => key.length + JSON.stringify(c
 
 /**
  * Forget the oldest settled children while the document is past CHILDREN_KEPT or CHILDREN_BYTES.
- * A child still working (or with work under it) is never forgotten, nor is `keep`. A forgotten
+ * A child still working (or with work under it) is never forgotten, nor is `keep`. A remote child
+ * runs in its own object, so it is forgotten only when `settledRemote` says a state-only read from
+ * that object reported it not running (read before this commit, bounded); one that is running,
+ * unknown or unreachable is kept, so the document can only pass its soft bounds while they run.
+ * A forgotten
  * child stays a session: it leaves list_children and the HTTP children routes, task_status and
  * send_to_session reach it only as any other session, cancel_task and a no-id wait no longer
  * cover it, a retry of its requestId spawns anew, and a Slack thread stops hearing its reports.
+ *
+ * A remote child has no live task here, so it counts as settled whenever its entry is the oldest:
+ * whether it works is its own object's business. Its report and status still name it by the id
+ * recorded here, so forgetting one only loses the parent's record of it, as for a local child.
  */
 export function pruneChildren(
   state: ChildrenState,
   working: ReadonlyMap<string, unknown>,
   keep: string,
+  /** Remote children a state-only read reported not running: the only ones it may forget. */
+  settledRemote: ReadonlySet<string> = new Set(),
 ) {
   const entries = Object.entries(state.children);
   let count = entries.length;
@@ -104,6 +149,9 @@ export function pruneChildren(
     if (count <= CHILDREN_KEPT && bytes <= CHILDREN_BYTES) break;
 
     if (key === keep || working.has(String(child.id))) continue;
+
+    // A remote child works in its own object: only one that object said is not running goes.
+    if (isRemote(child) && !settledRemote.has(refOf(child))) continue;
 
     bytes -= recordBytes(key, child);
     count--;
@@ -134,8 +182,8 @@ export const SessionIndex = defineDoc<{ ids: Record<string, ConversationId> }>({
   checkpointWhen: () => false,
 });
 
-type Child = {
-  id: ConversationId;
+/** What a spawn records for a child, whichever object hosts it. */
+type ChildFields = {
   model: string;
   /**
    * The task as the parent wrote it, without the worker briefing. Only children recorded before
@@ -154,6 +202,45 @@ type Child = {
   lastReportAt?: number;
   /** When the server last told this parent the child's run died. */
   notifiedAt?: number;
+};
+
+/**
+ * A child in this object, as every child recorded before remote spawns was: its conversation id
+ * is its name here. (Outside `owner` a conversation id is not a name at all: ids are small
+ * integers per object and collide.) `remote` is absent on those records and nothing rewrites
+ * them, so an old record keeps meaning exactly what it did.
+ */
+type LocalChild = ChildFields & { id: ConversationId; remote?: false };
+
+/**
+ * A child that runs in its own session object (`session-<public id>`). Its public id is the only
+ * name that is unique, so `id` holds that, and no conversation here is its.
+ */
+type RemoteChildEntry = ChildFields & { id: string; remote: true };
+
+type Child = LocalChild | RemoteChildEntry;
+
+const isRemote = (child: Child): child is RemoteChildEntry => child.remote === true;
+
+const isLocal = (child: Child): child is LocalChild => child.remote !== true;
+
+/** A child's name outside its object: its public id when remote, its conversation id otherwise. */
+const refOf = (child: Child) => String(child.id);
+
+/**
+ * What `reach` answers: a conversation of this object, or a remote child — which has no
+ * conversation here, so it is named by the public id that its own object serves it under.
+ */
+type Reached =
+  | { ok: true; target: ConversationId; remote?: undefined; child?: Child; parent: boolean }
+  | { ok: true; target?: undefined; remote: string; child: RemoteChildEntry; parent: false }
+  | { ok: false; error: string; target?: undefined; remote?: undefined; child?: undefined };
+
+/** A remote child's own state, in task_status's words. */
+const REMOTE_STATES: Record<RemoteStatus["state"], "running" | "done" | "error"> = {
+  running: "running",
+  error: "error",
+  idle: "done",
 };
 
 export const Children = defineDoc<{ children: Record<string, Child> }>({
@@ -260,7 +347,8 @@ const title = (content: string) => content.trim().split("\n")[0]?.slice(0, 80) ?
 /** A child's title, from its record of either shape. */
 const titleOf = (child: Child) => child.title ?? title(child.content ?? "");
 
-async function digestOf(text: string) {
+/** SHA-256 of a task, so a retry with the same request id is matched to the same content. */
+export async function childPromptDigest(text: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
 
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -278,6 +366,10 @@ type LiveTaskId = Awaited<ReturnType<Tx["scanTasks"]>>["items"][number]["id"];
  * child, so a session with hundreds of finished children costs no more than one with a few. By
  * ownership, so a child no longer in Children (one an older version retired) can appear: callers
  * match it against the children they list. A task read: before the commit's first table write.
+ *
+ * A remote child never appears: it runs in its own object, where its live tasks are, and ownership
+ * here records only conversations of this object. Callers therefore never see one as working,
+ * which is why the sidebar's running dot for a remote child is a later change.
  */
 export async function workingChildren(tx: Tx, parent: ConversationId) {
   const working = new Map<string, LiveTaskId[]>();
@@ -333,6 +425,10 @@ const LIVE = ["pending", "running", "waiting", "sleeping", "completing"] as cons
  * Whether a conversation is working: a live run, or a first message still being admitted. Read
  * from task state, not a cached summary, so a prompt that is queued but not yet started counts.
  * A task read, so call it before the commit's first table write.
+ *
+ * Only this object's conversations are ever passed: a remote child's public id names no
+ * conversation here, and subtreeOf/childrenOf leave remote children out, so no scan can match one
+ * by number and read another object's session of the same id.
  */
 export async function isWorking(tx: Tx, id: ConversationId) {
   for (const status of LIVE) {
@@ -347,24 +443,50 @@ export async function isWorking(tx: Tx, id: ConversationId) {
 /**
  * A session and every session under it, from each one's own Children doc. A session whose turn
  * ended while a child it spawned is still running is still working on its task.
+ *
+ * A remote child is left out: it runs in another object, so it is not a conversation here, and
+ * nothing about it may be read as one (its public id is not a conversation id).
  */
-export async function subtreeOf(harness: Harness, id: ConversationId, context: Context) {
+export async function subtreeOf(
+  harness: Harness,
+  id: ConversationId,
+  context: Context,
+  /** Filled with the remote children of every session in the subtree, by public id. */
+  remote: string[] = [],
+) {
   const ids = [id];
 
   for (let index = 0; index < ids.length; index++) {
     const state = await harness.snapshot(Children, ids[index], context);
 
-    for (const child of Object.values(state?.children ?? {})) ids.push(child.id);
+    for (const child of Object.values(state?.children ?? {}))
+      if (isRemote(child)) remote.push(refOf(child));
+      else ids.push(child.id);
   }
 
   return ids;
 }
 
-/** The sessions `id` spawned directly, oldest first. */
+/** The sessions `id` spawned that run in their own objects, by public id. */
+export async function remoteChildrenOf(harness: Harness, id: ConversationId, context: Context) {
+  const state = await harness.snapshot(Children, id, context);
+
+  return Object.values(state?.children ?? {})
+    .filter(isRemote)
+    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    .map(refOf);
+}
+
+/**
+ * The sessions `id` spawned directly, oldest first. Remote children are left out: every caller
+ * reads a conversation here (what it is doing, when its turn ends), and a remote child's public
+ * id names no conversation in this object.
+ */
 export async function childrenOf(harness: Harness, id: ConversationId, context: Context) {
   const state = await harness.snapshot(Children, id, context);
 
   return Object.values(state?.children ?? {})
+    .filter(isLocal)
     .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
     .map((child) => child.id);
 }
@@ -376,7 +498,7 @@ export async function workingIn(tx: Tx, ids: readonly ConversationId[]) {
   return undefined;
 }
 
-/** The first message still being admitted to a conversation, if any. */
+/** The first message still being admitted to a conversation, if any. Local conversations only. */
 export async function pendingDelivery(tx: Tx, id: ConversationId) {
   for (const status of LIVE) {
     const delivery = await anyLive(tx, { conversationId: id, status, kind: DELIVERY });
@@ -390,7 +512,11 @@ export async function pendingDelivery(tx: Tx, id: ConversationId) {
 const parentOf = async (tx: Tx, id: ConversationId) =>
   (await tx.conversation(id))?.owner?.conversationId;
 
-/** Spawn hops from a session the owner started: 0 for a root session. */
+/**
+ * Spawn hops from a session the owner started: 0 for a root session. Walked in this object's own
+ * conversations, and only ever called for the session spawning here, which is local: a remote
+ * child's public id resolves to no conversation and no owner.
+ */
 async function depthOf(tx: Tx, id: ConversationId) {
   let depth = 0;
   let record = await tx.conversation(id);
@@ -499,8 +625,57 @@ export type OwnerSpawn = {
 };
 
 export type SpawnResult =
-  | { ok: true; taskId: string; model: string; url: string; createdAt: number }
+  | {
+      ok: true;
+      taskId: string;
+      model: string;
+      url: string;
+      createdAt: number;
+      /** The child runs in its own session object, so a session_turn wait cannot watch it. */
+      remote?: true;
+    }
   | { ok: false; error: string };
+
+/** Why a session at `depth` may not spawn another child: the loop guard (MAX_SPAWN_DEPTH). */
+const depthRefusal = (depth: number) =>
+  `spawn_task refused: this session is already ${depth} spawn hops from a human-created session (max ${MAX_SPAWN_DEPTH}). Do the work here, or report back to your parent instead of delegating further.`;
+
+/** A conversation this object serves, as spawn holds it once it has confirmed it exists. */
+type ConversationHandle = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
+
+/**
+ * What a remote spawn reads before it creates anything: the child a retry already recorded, the
+ * depth a new child starts at, or why the spawn is refused. Nothing here writes.
+ */
+type RemotePlan =
+  | { state: "recorded"; existing: Child }
+  | { state: "fresh"; depth: number }
+  | { state: "refused"; error: string };
+
+/**
+ * Everything spawn resolved before the child's own object takes over: the same model, effort,
+ * worker start, workspace and repository a local child would get, so the two paths differ only in
+ * where the child runs and which object writes its documents.
+ */
+type RemoteSpawn = {
+  remote: RemoteSessions;
+  parent: ConversationId;
+  conversation: ConversationHandle;
+  input: SpawnInput;
+  context: Context;
+  model: string;
+  thinkingLevel: string | undefined;
+  start: ChildStart;
+  keepsAskOwner: boolean;
+  mode: ChildMode;
+  repository: string | undefined;
+  sameRepository: boolean;
+  branch: string | undefined;
+  digest: string;
+  now: number;
+  ownerModel: string | undefined;
+  parentWorkspace: WorkspaceState | undefined;
+};
 
 /** What a session's worker settings give its new children; see CoordinationDeps.workerSettings. */
 export type WorkerSettings = {
@@ -574,6 +749,26 @@ export type CoordinationDeps = {
    * have them yet; its first delivery calls it before the prompt goes in, and may call it again.
    */
   started?: (id: ConversationId, start: ChildStart) => Promise<void>;
+  /**
+   * The name a session is known by outside this object (Agent.publicIdFor): its public id. In
+   * `owner` the conversation id is already that name, so this defaults to `String(id)`; a session
+   * object passes the id it adopted, or a remote child would be told its parent is a number that
+   * names another object's session.
+   */
+  publicId?: (id: ConversationId) => Promise<string>;
+  /**
+   * Sessions that can be hosted in their own object (src/session-remote.ts, Agent). Absent, every
+   * spawn creates a local conversation exactly as before; present, a spawn reads the stored
+   * setting and may create the child in `session-<public id>` instead.
+   */
+  remote?: RemoteSessions;
+  /**
+   * The public id of the session that spawned the session object `publicId` names (the record
+   * `create` keeps beside a remote child's home), or undefined when no such object was spawned
+   * here. `reach` asks this before reading the caller's children document, so an id that names
+   * nothing still costs one key read, as a misspelt one always did.
+   */
+  remoteParentOf?: (publicId: string) => Promise<string | undefined>;
   /**
    * Name a child just spawned from its task, in the background: called without waiting, after its
    * metadata is recorded, while its first run starts. It must not throw.
@@ -712,6 +907,66 @@ export class Coordination {
     return this.getHarness();
   }
 
+  /**
+   * Which of `oldest` (remote children the spawn commit found over a bound) a state-only read from
+   * their own object reports not running, for the prune that follows. Running, unknown and
+   * unreachable children are left out, so they are kept.
+   *
+   * A child that starts a run between this read and the prune can be forgotten: its reports still
+   * reach this object, which records them by the id it holds, but a request id that spilled out of
+   * the registry no longer finds its entry — the durable spawn claim answers what it kept.
+   */
+  private async settledRemote(oldest: readonly string[]) {
+    const remote = this.deps.remote;
+    const settled = new Set<string>();
+
+    if (!remote) return settled;
+
+    for (const publicId of oldest) {
+      try {
+        const status = await remote.status(publicId, 1, { stateOnly: true });
+
+        if (status.state !== "running") settled.add(publicId);
+      } catch {
+        // Unreachable is unknown, and unknown is kept.
+      }
+    }
+
+    return settled;
+  }
+
+  /**
+   * Prune a children document the spawn commit found over its bounds while holding remote
+   * children: it can't ask their state inside a commit, so their state is read here and the prune
+   * happens in a small commit of its own. Only a spawn at a bound pays for this. Best effort: the
+   * child was created either way, so a failure leaves the document as it was.
+   */
+  private async pruneSettledRemote(
+    parent: ConversationId,
+    key: string,
+    oldest: readonly string[],
+    context: Context,
+  ) {
+    const settled = await this.settledRemote(oldest);
+
+    try {
+      const conversation = await this.harness.conversation(parent, context);
+
+      await conversation?.commit(async (tx) => {
+        const state = await tx.doc(Children, parent);
+
+        if (!crowdedChildren(state.children)) return;
+
+        // A task read, before this commit's first write.
+        const working = await workingChildren(tx, parent);
+
+        pruneChildren(state, working, key, settled);
+      }, context);
+    } catch {
+      // The document keeps an entry it could have dropped; the next prune past the bound retries.
+    }
+  }
+
   private now() {
     return this.deps.now?.() ?? Date.now();
   }
@@ -741,7 +996,37 @@ export class Coordination {
    * A session `caller` may address: its own children and parent always, any other indexed
    * session only when it is allowed to reach every session.
    */
-  private async reach(caller: ConversationId, id: string, context: Context) {
+  /**
+   * The remote child of `caller` named `id`, when it is one: the one name that reaches a session
+   * running in its own object, which the session index cannot carry.
+   *
+   * A session object records the session it was spawned from, so an id that names nothing is
+   * answered from that record and leaves the caller's children document unread; the registry is
+   * read only for an id that record places here. An object that wires no record falls back to the
+   * registry, which answers the same, only at the cost of one document read.
+   */
+  private async hostedChild(caller: ConversationId, id: string, context: Context) {
+    const remoteParentOf = this.deps.remoteParentOf;
+
+    if (remoteParentOf) {
+      const parent = await remoteParentOf(id);
+
+      if (parent === undefined) return undefined;
+
+      const callerName = this.deps.publicId ? await this.deps.publicId(caller) : String(caller);
+
+      // Only the parent that spawned it may address it, as for a local child.
+      if (parent !== callerName) return undefined;
+    }
+
+    const state = await this.harness.snapshot(Children, caller, context);
+
+    return Object.values(state?.children ?? {}).find(
+      (child): child is RemoteChildEntry => isRemote(child) && refOf(child) === id,
+    );
+  }
+
+  private async reach(caller: ConversationId, id: string, context: Context): Promise<Reached> {
     const index = await this.harness.snapshot(SessionIndex, context);
 
     const indexed = (key: string) =>
@@ -750,8 +1035,15 @@ export class Coordination {
     const alias = await this.deps.alias?.(id);
     const target = indexed(id) ?? (alias === undefined ? undefined : indexed(String(alias)));
 
-    if (target === undefined)
+    if (target === undefined) {
+      // A remote child of the caller: it has no conversation here, so the session index above
+      // cannot name it. Its parent's registry does, by public id, and that id is how it is reached.
+      const hosted = await this.hostedChild(caller, id, context);
+
+      if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
+
       return { ok: false as const, error: `No task/session with id \`${id}\`.` };
+    }
 
     const [state, parent] = await Promise.all([
       this.harness.snapshot(Children, caller, context),
@@ -780,11 +1072,25 @@ export class Coordination {
     };
   }
 
-  /** The session `caller` may watch or read by `id`: task_status's rule, for session_turn waits. */
+  /**
+   * The session `caller` may watch or read by `id`: task_status's rule, for session_turn waits.
+   *
+   * A remote child is refused plainly: a session_turn wait watches a conversation's turn in this
+   * object (`awaitChildTurnEnd`), and a remote child's turn belongs to the object hosting it, so
+   * watching it here would either hang or resolve on another object's session of the same number.
+   * task_status reads its state from that object instead.
+   */
   watchable = async (caller: ConversationId, id: string, context: Context) => {
     const reached = await this.reach(caller, id, context);
 
-    return reached.ok ? { target: reached.target } : { error: reached.error };
+    if (!reached.ok) return { error: reached.error };
+
+    if (reached.remote !== undefined)
+      return {
+        error: `\`${id}\` runs in its own session object, so wait_for session_turn isn't supported for it yet. Read it with task_status instead.`,
+      };
+
+    return { target: reached.target };
   };
 
   /** The title of a session as its parent knows it: its task's first line. */
@@ -963,7 +1269,7 @@ export class Coordination {
     }
 
     const now = this.now();
-    const digest = yield* Effect.promise(() => digestOf(input.prompt));
+    const digest = yield* Effect.promise(() => childPromptDigest(input.prompt));
 
     const keepsAskOwner = yield* attempt(
       "children.ask_owner",
@@ -973,9 +1279,40 @@ export class Coordination {
     // The child this call created, not one an earlier call with the same requestId did.
     let spawned: ConversationId | undefined;
 
+    // The stored setting (off by default) gates new spawns only, and is read once per spawn.
+    // Off, this call takes exactly the path it took before remote children existed.
+    const remote = this.deps.remote;
+    const hosted = remote !== undefined && (yield* attempt("child.remote", () => remote.enabled()));
+
+    if (hosted && remote !== undefined)
+      return yield* this.spawnRemotely({
+        remote,
+        parent,
+        conversation,
+        input,
+        context,
+        model,
+        thinkingLevel,
+        start,
+        keepsAskOwner,
+        mode,
+        repository,
+        sameRepository,
+        branch,
+        digest,
+        now,
+        ownerModel: owner.model,
+        parentWorkspace,
+      });
+
+    // Only a spawn the commit below finds over a bound, holding remote children, prunes after it:
+    // `deferred` carries the oldest of them so their state can be read outside the commit.
+    let deferred: { key: string; oldest: string[] } | undefined;
+
     const created = yield* attempt("child.create", () =>
       conversation.commit(async (tx): Promise<SpawnResult> => {
         spawned = undefined;
+        deferred = undefined;
         const state = await tx.doc(Children, parent);
         const key = input.requestId;
 
@@ -992,22 +1329,19 @@ export class Coordination {
                 model: existing.model,
                 url: "",
                 createdAt: existing.createdAt ?? now,
+                // A child created while the setting was on stays reachable after it is turned off,
+                // and a retry of its spawn finds it here.
+                ...(isRemote(existing) && { remote: true as const }),
               }
             : { ok: false, error: "requestId already used with different content or model" };
         }
 
         const depth = await depthOf(tx, parent);
 
-        if (depth >= MAX_SPAWN_DEPTH)
-          return {
-            ok: false,
-            error: `spawn_task refused: this session is already ${depth} spawn hops from a human-created session (max ${MAX_SPAWN_DEPTH}). Do the work here, or report back to your parent instead of delegating further.`,
-          };
+        if (depth >= MAX_SPAWN_DEPTH) return { ok: false, error: depthRefusal(depth) };
 
         // At a bound, which children are working: a task read, so before the first write.
-        const crowded =
-          Object.keys(state.children).length >= CHILDREN_KEPT ||
-          JSON.stringify(state.children).length >= CHILDREN_BYTES - 1024;
+        const crowded = crowdedChildren(state.children);
 
         const working = crowded ? await workingChildren(tx, parent) : undefined;
 
@@ -1069,7 +1403,13 @@ export class Coordination {
           createdAt: now,
         };
 
-        if (working) pruneChildren(state, working, key);
+        // A remote child's state is its own object's, which a commit cannot ask: the prune is
+        // deferred to a small commit after this one, and only when there is one to ask about.
+        const remotes = crowded ? oldestRemote(state.children) : [];
+
+        if (remotes.length > 0) deferred = { key, oldest: remotes };
+        else if (working) pruneChildren(state, working, key);
+
         spawned = child.id;
 
         return { ok: true, taskId: String(child.id), model, url: "", createdAt: now };
@@ -1077,6 +1417,14 @@ export class Coordination {
     );
 
     if (!created.ok) return created;
+
+    // Read once: the commit above ran in a closure, so TS can't keep `deferred` narrowed.
+    const overdue = deferred;
+
+    if (overdue !== undefined)
+      yield* attempt("children.prune", () =>
+        this.pruneSettledRemote(parent, overdue.key, overdue.oldest, context),
+      );
 
     // Like a session the owner creates, it records when it was created: the session list and a
     // chief-spawned workspace's tab order read it. Best effort: the child runs either way.
@@ -1096,6 +1444,197 @@ export class Coordination {
   });
 
   /**
+   * Spawn the child into `session-<public id>` instead of creating a conversation here.
+   *
+   * `create` (src/session-remote.ts) mints the child's public id, records its home, adopts one
+   * conversation there, writes its workspace and config, and delivers its first prompt, so
+   * nothing about the child is written in this object. This object makes one commit for it: its
+   * entry in the parent's Children doc, by public id and flagged remote. A retry converges: a
+   * recorded child is answered as it is, and a child created but not recorded (this object died
+   * between the two) is created again under the same spawn key, which the child's object answers
+   * idempotently.
+   */
+  private spawnRemotely = Effect.fn("Coordination.spawnRemotely")(function* (
+    this: Coordination,
+    params: RemoteSpawn,
+  ) {
+    const {
+      remote,
+      parent,
+      conversation,
+      input,
+      context,
+      model,
+      thinkingLevel,
+      start,
+      keepsAskOwner,
+      mode,
+      repository,
+      sameRepository,
+      branch,
+      digest,
+      now,
+      ownerModel,
+      parentWorkspace,
+    } = params;
+
+    // What the parent is called outside this object: the child addresses it by this id, and its
+    // own checkout is named after it. In `owner` the conversation id is already that name.
+    const parentPublicId = yield* attempt("parent.public_id", () =>
+      this.deps.publicId ? this.deps.publicId(parent) : Promise.resolve(String(parent)),
+    );
+
+    const planned = yield* attempt("child.plan", () =>
+      conversation.commit(async (tx): Promise<RemotePlan> => {
+        const state = await tx.doc(Children, parent);
+        const existing = state.children[input.requestId];
+
+        if (existing !== undefined)
+          // Copied out of the commit: a document value is only readable while its commit runs.
+          return samePrompt(existing, input.prompt, digest) &&
+            (ownerModel === undefined || existing.model === model)
+            ? { state: "recorded", existing: { ...existing } }
+            : { state: "refused", error: "requestId already used with different content or model" };
+
+        const depth = await depthOf(tx, parent);
+
+        return depth >= MAX_SPAWN_DEPTH
+          ? { state: "refused", error: depthRefusal(depth) }
+          : { state: "fresh", depth };
+      }, context),
+    );
+
+    if (planned.state === "refused")
+      return { ok: false, error: planned.error } satisfies SpawnResult;
+
+    if (planned.state === "recorded") {
+      const existing = planned.existing;
+
+      return {
+        ok: true,
+        taskId: refOf(existing),
+        model: existing.model,
+        url: yield* Effect.promise(() => this.link(refOf(existing))),
+        createdAt: existing.createdAt ?? now,
+        ...(isRemote(existing) && { remote: true as const }),
+      } satisfies SpawnResult;
+    }
+
+    const { workspace, checkout } = childWorkspace({
+      parent: parentWorkspace,
+      parentId: parentPublicId,
+      // The child's own branch is named after its public id, which `create` mints: the config and
+      // the briefing carry REMOTE_CHILD_TOKEN where it goes, and its object resolves it with the
+      // id it minted (session-remote.ts, resolveRemoteIds). A shared checkout names the parent's,
+      // which is known here.
+      childId: REMOTE_CHILD_PLACEHOLDER,
+      mode,
+      repository,
+      sameRepository,
+      ...(branch !== undefined && { branch }),
+      isolated: input.isolatedWorktree === true,
+    });
+
+    const config: RemoteChildConfig = {
+      ...(workspace && { workspace }),
+      checkout,
+      ...(parentWorkspace?.config?.readOnly && {
+        tools: [...READ_ONLY_TOOLS, "send_to_session"],
+      }),
+      keepsAskOwner,
+      start,
+      title: title(input.prompt),
+    };
+
+    const created = yield* attempt("child.remote_create", () =>
+      remote.create({
+        spawnKey: input.requestId,
+        parentPublicId,
+        model,
+        ...(thinkingLevel !== undefined && { thinkingLevel }),
+        prompt: buildChildSessionPrompt({
+          prompt: input.prompt,
+          parentSessionId: parentPublicId,
+          checkout,
+        }),
+        // The same value this object's registry compares, so the durable claim can refuse a
+        // retried key whose task changed even when the entry itself was pruned.
+        contentDigest: digest,
+        requestId: input.requestId,
+        workspace: config,
+        mode,
+        depth: planned.depth,
+      }),
+    );
+
+    // A child that could not be created there is recorded nowhere: the parent is left as it was.
+    if ("error" in created) return { ok: false, error: created.error } satisfies SpawnResult;
+
+    let deferred: { key: string; oldest: string[] } | undefined;
+
+    const recorded = yield* attempt("child.record", () =>
+      conversation.commit(async (tx): Promise<SpawnResult> => {
+        deferred = undefined;
+        const state = await tx.doc(Children, parent);
+        const key = input.requestId;
+        const concurrent = state.children[key];
+
+        // A duplicate that lost the race records nothing and answers the child that won it.
+        if (concurrent !== undefined)
+          return samePrompt(concurrent, input.prompt, digest) &&
+            (ownerModel === undefined || concurrent.model === model)
+            ? {
+                ok: true,
+                taskId: refOf(concurrent),
+                model: concurrent.model,
+                url: "",
+                createdAt: concurrent.createdAt ?? now,
+                ...(isRemote(concurrent) && { remote: true as const }),
+              }
+            : { ok: false, error: "requestId already used with different content or model" };
+
+        // At a bound, which children are working: a task read, so before the first write.
+        const crowded = crowdedChildren(state.children);
+
+        const working = crowded ? await workingChildren(tx, parent) : undefined;
+
+        state.children[key] = {
+          id: created.publicId,
+          remote: true,
+          model,
+          title: title(input.prompt),
+          digest,
+          mode,
+          createdAt: now,
+        };
+
+        // A remote child's state is its own object's, which a commit cannot ask: the prune is
+        // deferred to a small commit after this one, and only when there is one to ask about.
+        const remotes = crowded ? oldestRemote(state.children) : [];
+
+        if (remotes.length > 0) deferred = { key, oldest: remotes };
+        else if (working) pruneChildren(state, working, key);
+
+        return { ok: true, taskId: created.publicId, model, url: "", createdAt: now, remote: true };
+      }, context),
+    );
+
+    if (!recorded.ok) return recorded;
+
+    // Read once: the commit above ran in a closure, so TS can't keep `deferred` narrowed.
+    const overdue = deferred;
+
+    if (overdue !== undefined)
+      yield* attempt("children.prune", () =>
+        this.pruneSettledRemote(parent, overdue.key, overdue.oldest, context),
+      );
+
+    const url = yield* Effect.promise(() => this.link(recorded.taskId));
+
+    return { ...recorded, url } satisfies SpawnResult;
+  });
+
+  /**
    * Deliver a message from `caller` to a session it may reach. Reporting to its own parent gets
    * the server's evidence attached; every other delivery is labelled as a session's message. A
    * working target gets it in its current turn; an idle one starts a turn.
@@ -1112,7 +1651,48 @@ export class Coordination {
     const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
 
     if (!reached.ok) return { ok: false as const, error: reached.error };
-    const { target } = reached;
+
+    // A child in its own session object: nothing of its transcript is visible here, so the message
+    // is handed to the object that hosts it. Only the parent's own documents are ever written from
+    // this side, and a delivery to a child writes none of them.
+    if (reached.remote !== undefined) {
+      const remote = this.deps.remote;
+      const target = reached.remote;
+
+      if (!remote)
+        return {
+          ok: false as const,
+          error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
+        };
+
+      // The child sees who sent it by the name it can reply to: its parent's public id.
+      const from = yield* attempt("parent.public_id", () =>
+        this.deps.publicId ? this.deps.publicId(caller) : Promise.resolve(String(caller)),
+      );
+
+      const delivered = yield* attempt("target.remote_deliver", () =>
+        remote.deliver(target, {
+          requestId: `session-message:${input.deliveryId}`,
+          content: sessionNoticeMessage({
+            from,
+            relation: "Your parent session",
+            message: input.message,
+          }),
+        }),
+      );
+
+      if (!delivered.ok) return { ok: false as const, error: delivered.error };
+
+      return {
+        ok: true as const,
+        deliveryId: input.deliveryId,
+        status: "sent" as const,
+        message:
+          "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.",
+      };
+    }
+
+    const target = reached.target;
 
     const conversation = yield* attempt("target.open", () =>
       this.harness.conversation(target, context),
@@ -1152,7 +1732,9 @@ export class Coordination {
     const now = this.now();
 
     // A direct child is busy while anything under it runs; any other recipient (a worker's
-    // parent, whose subtree holds the reporting worker itself) only while it runs.
+    // parent, whose subtree holds the reporting worker itself) only while it runs. A remote
+    // descendant is not consulted: its run is its own object's, and what this flag decides is
+    // whether the message joins the recipient's turn here, so a settled local child stays idle.
     const subtree = reached.child
       ? yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context))
       : [target];
@@ -1261,10 +1843,46 @@ export class Coordination {
       this.harness.commit((tx) => workingChildren(tx, parent), BACKGROUND_CONTEXT),
     );
 
-    // The model each child is on now: a child that fell back runs on its fallback.
+    // A remote child's state is its own object's answer, so at most REMOTE_STATUS_LOOKUPS of the
+    // page are asked; the rest read as unknown rather than guessed, and a failed read is unknown
+    // too. Asking every child would make one list a hundred calls across objects.
+    const remote = this.deps.remote;
+
+    const remoteStates = yield* Effect.promise(async () => {
+      const found = new Map<string, "running" | "idle" | "unknown">();
+      const asked = shown.filter(isRemote).slice(0, REMOTE_STATUS_LOOKUPS);
+
+      await Promise.all(
+        asked.map(async (child) => {
+          if (!remote) return;
+
+          try {
+            // A state-only read: one live-task check in the child's object, no evidence scan.
+            const status = await remote.status(refOf(child), 1, { stateOnly: true });
+
+            found.set(refOf(child), status.state === "running" ? "running" : "idle");
+          } catch {
+            found.set(refOf(child), "unknown");
+          }
+        }),
+      );
+
+      return found;
+    });
+
+    const stateOf = (child: Child): "running" | "idle" | "unknown" => {
+      if (isRemote(child)) return remoteStates.get(refOf(child)) ?? "unknown";
+
+      return working.has(refOf(child)) ? "running" : "idle";
+    };
+
+    // The model each local child is on now: a child that fell back runs on its fallback. A remote
+    // child's model is the one it was spawned with; its own object would be the one to ask.
     const current = yield* attempt("children.models", () =>
       Promise.all(
         shown.map(async (child) => {
+          if (!isLocal(child)) return child.model;
+
           const conversation = await this.harness.conversation(child.id, BACKGROUND_CONTEXT);
           const agent = conversation && (await conversation.agent(BACKGROUND_CONTEXT));
 
@@ -1275,14 +1893,14 @@ export class Coordination {
 
     return {
       children: shown.map((child, index) => ({
-        id: String(child.id),
+        id: refOf(child),
         model: current[index] ?? child.model,
         title: titleOf(child),
         mode: child.mode ?? "code",
-        state: working.has(String(child.id)) ? ("running" as const) : ("idle" as const),
+        state: stateOf(child),
       })),
       total: all.length,
-      running: all.filter((child) => working.has(String(child.id))).length,
+      running: all.filter((child) => stateOf(child) === "running").length,
       ...(all.length > shown.length && { notShown: all.length - shown.length }),
     };
   });
@@ -1298,7 +1916,50 @@ export class Coordination {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
     if (!reached.ok) return { ok: false as const, error: reached.error };
-    const { target } = reached;
+
+    // A child in its own session object: its transcript, its workspace and its runs are there, so
+    // the object hosting it is the only one that can say what it is doing. The state and the tail
+    // are its answer; the evidence block is included when it sends one.
+    if (reached.remote !== undefined) {
+      const remote = this.deps.remote;
+      const target = reached.remote;
+
+      if (!remote)
+        return {
+          ok: false as const,
+          error: `\`${id}\` runs in its own session object, which this object cannot read.`,
+        };
+
+      const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
+      const child = reached.child;
+      const state = REMOTE_STATES[status.state];
+      const named = titleOf(child);
+
+      const meta = [
+        status.state,
+        ...(child?.mode ? [child.mode] : []),
+        ...(child ? [child.model] : []),
+        ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
+      ];
+
+      const parts = [
+        `Task \`${target}\` — *${state}* (${status.state})`,
+        `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${target}\`\n   ${meta.join(" · ")}`,
+      ];
+
+      if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
+
+      // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
+      if (status.evidence) parts.push(status.evidence);
+
+      parts.push(
+        `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
+      );
+
+      return { ok: true as const, text: parts.join("\n"), state, title: named };
+    }
+
+    const target = reached.target;
 
     const conversation = yield* attempt("session.open", () =>
       this.harness.conversation(target, context),
@@ -1358,11 +2019,31 @@ export class Coordination {
     if (!reached.ok || !reached.child)
       return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
 
+    // A child in its own session object: its runs are that object's, so it stops them itself. It
+    // answers whether anything was running; the sessions under it stop with it, as here.
+    if (reached.remote !== undefined) {
+      const remote = this.deps.remote;
+
+      if (!remote)
+        return `\`${id}\` runs in its own session object, which this object cannot reach.`;
+
+      const stopped = yield* attempt("target.remote_stop", () => remote.stop(reached.remote));
+
+      return stopped.ok
+        ? `Cancelled task \`${id}\`.`
+        : `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
+    }
+
     const target = reached.target;
 
     // A child whose own turn ended while one of its children still runs is still cancellable,
-    // and cancelling it stops every session under it.
-    const ids = yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context));
+    // and cancelling it stops every session under it — including the ones that run in their own
+    // objects, which the walk hands back by public id instead of adding to the local subtree.
+    const hosted: string[] = [];
+
+    const ids = yield* attempt("target.subtree", () =>
+      subtreeOf(this.harness, target, context, hosted),
+    );
 
     const working = yield* attempt("target.working", () =>
       Promise.all(
@@ -1370,9 +2051,10 @@ export class Coordination {
       ),
     );
 
-    if (!working.some(Boolean))
-      return `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
+    const anyLocal = working.some(Boolean);
 
+    // Local work is aborted first, exactly as before: a remote object that is slow to answer must
+    // not keep a worker here running and writing to a shared checkout.
     for (const [index, session] of ids.entries()) {
       if (!working[index]) continue;
 
@@ -1386,7 +2068,59 @@ export class Coordination {
       }
     }
 
-    return `Cancelled task \`${id}\`.`;
+    // Then the remote children of the subtree, asked their state first in batches of
+    // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
+    // missed): only one its object says is running is stopped. These results only shape the reply.
+    const remote = this.deps.remote;
+    let stopped = 0;
+    let failed = 0;
+
+    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
+      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
+
+      const results = yield* attempt("target.remote_stops", () =>
+        Promise.all(
+          batch.map(async (publicId) => {
+            if (!remote) return 0;
+
+            // A state-only read: its own object's answer, without its transcript or evidence.
+            let state: RemoteStatus["state"];
+
+            try {
+              state = (await remote.status(publicId, 1, { stateOnly: true })).state;
+            } catch {
+              // Unreachable: try to stop it anyway rather than leave a run behind.
+              state = "running";
+            }
+
+            if (state !== "running") return 0;
+
+            try {
+              return (await remote.stop(publicId)).ok ? 1 : -1;
+            } catch {
+              return -1;
+            }
+          }),
+        ),
+      );
+
+      for (const result of results) {
+        if (result > 0) stopped++;
+
+        if (result < 0) failed++;
+      }
+    }
+
+    const idleRemotes = hosted.length - stopped - failed;
+
+    if (!anyLocal && stopped === 0 && failed === 0)
+      return hosted.length === 0
+        ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
+        : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
+
+    if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
+
+    return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
   });
 
   /**
@@ -1406,7 +2140,9 @@ export class Coordination {
         child,
       );
 
-      if (!record) return "no-parent";
+      // A remote child's run fails in its own object, which reports its own failure: nothing here
+      // can read it, and its id names no conversation of this object to attach evidence from.
+      if (!record || isRemote(record)) return "no-parent";
 
       if (record.lastReportAt !== undefined && now - record.lastReportAt < REPORT_GRACE_MS)
         return "already-reported";
@@ -1483,7 +2219,11 @@ export class Coordination {
           if (!result.ok) return text(result.error);
 
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. ${
+              result.remote
+                ? "It runs in its own session object: read its state with task_status(taskId) and stop it with cancel_task. wait_for kind=session_turn on it is not supported yet."
+                : `It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`
+            }`,
           );
         },
       }),

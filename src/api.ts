@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { rpc } from "./operations";
-import { agentFor } from "./session-home";
+import { agentFor, routedRead } from "./session-home";
 import type { ChildRequest, ChildMessage, NewSession, SessionSettings } from "./models";
 import type { PromptDocument } from "./documents";
 import type { PromptFile } from "./files";
@@ -14,11 +14,13 @@ function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
 
   // Only what a session object can already serve on its own is routed to the object that serves
-  // that session (session-home.ts): its transcript, history, prompts, a new message and abort. A
+  // that session (session-home.ts): its transcript, history, prompts, a new message and abort. The
+  // reads retry once on the home when a stale cached "no homes" made `owner` answer not-found. A
   // message and an abort are writes: they must reach the object that hosts the session, so they
-  // never trust a cached "no home". Everything else below stays on `owner`, which owes the
+  // never trust the per-session "no home". Everything else below stays on `owner`, which owes the
   // session-side state it needs first: the row and `session-meta:<id>` (list row, rename, archive,
-  // settings), the child registry, the scheduler and CI waits, and the queue with its alarm.
+  // settings), the child registry, the scheduler and CI waits, and the queue with its alarm. Those
+  // routes refuse a session that has a home rather than answer about `owner`'s own copy (index.ts).
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -47,16 +49,25 @@ function makeAgentApi(env: Env) {
       rpc("agent.child.status", async () => await agent.childStatus(id, childId)),
     ),
     transcript: Effect.fn("AgentApi.transcript")((id: string) =>
-      rpc("agent.transcript", async () => await (await agentFor(env, id)).transcript(id)),
+      rpc(
+        "agent.transcript",
+        async () => await routedRead(env, id, (agent) => agent.transcript(id)),
+      ),
     ),
     sessionRow: Effect.fn("AgentApi.sessionRow")((id: string) =>
       rpc("agent.session.row", async () => await agent.sessionRow(id)),
     ),
     history: Effect.fn("AgentApi.history")((id: string, through: number, limit: number) =>
-      rpc("agent.history", async () => await (await agentFor(env, id)).history(id, through, limit)),
+      rpc(
+        "agent.history",
+        async () => await routedRead(env, id, (agent) => agent.history(id, through, limit)),
+      ),
     ),
     prompts: Effect.fn("AgentApi.prompts")((id: string, through: number) =>
-      rpc("agent.prompts", async () => await (await agentFor(env, id)).prompts(id, through)),
+      rpc(
+        "agent.prompts",
+        async () => await routedRead(env, id, (agent) => agent.prompts(id, through)),
+      ),
     ),
     prompt: Effect.fn("AgentApi.prompt")(
       (

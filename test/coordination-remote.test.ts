@@ -1,0 +1,1375 @@
+import { env } from "cloudflare:workers";
+import { SELF, runInDurableObject } from "cloudflare:test";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import type { Agent } from "../src/agent";
+import {
+  Children,
+  Coordination,
+  childrenOf,
+  subtreeOf,
+  workingChildren,
+  type CoordinationDeps,
+} from "../src/coordination";
+import {
+  REMOTE_CHILD_TOKEN,
+  resolveRemoteIds,
+  type RemoteChildConfig,
+  type RemoteSessions,
+  type RemoteStatus,
+} from "../src/session-remote";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
+
+const owner = () => env.AGENT.getByName("owner");
+
+const TextBlock = Schema.Struct({ type: Schema.Literal("text"), text: Schema.String });
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** A Codex response answering `text`, as the fake provider sends it. */
+function answer(text = "Child answer") {
+  const item = {
+    type: "message",
+    id: "msg_test",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    { type: "response.created", response: { id: "resp_test", status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_test",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A root session in `owner`: a real parent a spawn runs from. */
+async function root() {
+  const response = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+
+  const { id } = await response.json<{ id: string }>();
+
+  return id;
+}
+
+/** The conversation id a session id names in `owner`. */
+async function conversationOf(id: string) {
+  const alias = await runInDurableObject(owner(), async (agent) =>
+    agent["ctx"].storage.get<ConversationId>(`session:${id}`),
+  );
+
+  // A child spawned in this object has no alias.
+  // SAFETY: in `owner` a child's public id is its conversation id, and every caller passes a
+  // child's own id, so the number names the conversation the local spawn path created.
+  return alias ?? (Number(id) as ConversationId);
+}
+
+/** Spawn a local child the way today's code does: through the owner's own route. */
+async function localChild(parent: string, content = "Child prompt") {
+  const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+  });
+
+  return response.json<{ id: string; model: string; url: string }>();
+}
+
+/** One child's state, from the owner's children list. */
+async function childState(parent: string, child: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers });
+  const { children } = await response.json<{ children: { id: string; state: string }[] }>();
+
+  return children.find((candidate) => candidate.id === child)?.state;
+}
+
+/** Poll a parent's children until `child` is idle, as today's local path settles it. */
+const idle = (parent: string, child: string) =>
+  expect
+    .poll(async () => (await childState(parent, child)) ?? "missing", { timeout: 8_000 })
+    .toBe("idle");
+
+/** How many conversations this object holds: the local spawn path creates one per child. */
+async function conversationCount() {
+  return runInDurableObject(owner(), async (_, state) =>
+    state.storage.sql.exec<{ n: number }>("select count(*) as n from conversations").one(),
+  );
+}
+
+/**
+ * A stand-in for the agent object's half of remote spawns: it records what Coordination asks, and
+ * answers with what a session object would — an id idempotent on the spawn key, and a state.
+ */
+class FakeRemote implements RemoteSessions {
+  /** Every method called, in order. */
+  readonly calls: (keyof RemoteSessions)[] = [];
+  /** The stored setting. Off by default in production; a test turns it on or off explicitly. */
+  on = true;
+  /** What `create` answers instead of minting an id, when it is set. */
+  failure?: string;
+  /** When set, `status` throws: a child whose object cannot be reached. */
+  statusFailure?: string;
+  /** When set, `status` waits for it: a remote object slow to answer. */
+  statusHeld?: Promise<void>;
+  /** What `stop` answers when `stopFor` says nothing. */
+  stopAnswer = true;
+  /** Whether one child's run was still there to stop, by public id. */
+  stopFor?: (publicId: string) => boolean;
+  /** The state each remote child answers with, by public id. */
+  readonly statuses = new Map<string, RemoteStatus>();
+  /** Spawn key → the public id it minted: `create` is idempotent on the key, as the object is. */
+  readonly minted = new Map<string, string>();
+  readonly creates: Parameters<RemoteSessions["create"]>[0][] = [];
+  /** What the child's object would write, after resolving the token with the id it minted. */
+  readonly resolved: { publicId: string; prompt: string; workspace: RemoteChildConfig }[] = [];
+  readonly deliveries: { publicId: string; requestId: string; content: string }[] = [];
+  readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
+  readonly stopped: string[] = [];
+
+  async enabled() {
+    this.calls.push("enabled");
+
+    return this.on;
+  }
+
+  async create(input: Parameters<RemoteSessions["create"]>[0]) {
+    this.calls.push("create");
+    this.creates.push(input);
+
+    if (this.failure) return { error: this.failure };
+
+    const existing = this.minted.get(input.spawnKey);
+    const publicId = existing ?? `remote-${this.minted.size + 1}`;
+
+    this.minted.set(input.spawnKey, publicId);
+
+    // As the real create does: the token is resolved with the id it minted, before the child's
+    // object writes the config or delivers the prompt.
+    this.resolved.push({
+      publicId,
+      prompt: resolveRemoteIds(input.prompt, publicId),
+      workspace: resolveRemoteIds(input.workspace, publicId),
+    });
+
+    return { publicId };
+  }
+
+  async deliver(publicId: string, message: { requestId: string; content: string }) {
+    this.calls.push("deliver");
+    this.deliveries.push({ publicId, ...message });
+
+    return { ok: true as const };
+  }
+
+  async status(
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ): Promise<RemoteStatus> {
+    this.calls.push("status");
+    this.statusReads.push({ publicId, lines, stateOnly: options.stateOnly === true });
+
+    if (this.statusFailure) throw new Error(this.statusFailure);
+
+    if (this.statusHeld) await this.statusHeld;
+
+    return this.statuses.get(publicId) ?? { state: "idle", tail: [] };
+  }
+
+  async stop(publicId: string) {
+    this.calls.push("stop");
+    this.stopped.push(publicId);
+
+    return { ok: this.stopFor ? this.stopFor(publicId) : this.stopAnswer };
+  }
+}
+
+/** Run `fn` with a Coordination wired to `remote`, as the agent object runs its own. */
+async function withCoordination<T>(
+  remote: RemoteSessions | undefined,
+  fn: (coordination: Coordination, agent: Agent) => Promise<T>,
+  deps: CoordinationDeps = {},
+) {
+  return runInDurableObject(owner(), async (agent) => {
+    const coordination = new Coordination(
+      () => agent["harness"],
+      remote ? { ...deps, remote } : deps,
+    );
+
+    return fn(coordination, agent);
+  });
+}
+
+/**
+ * `owner`'s name for a session: its conversation id, which is the name its sandbox, branch and
+ * child registry use (what `deps.publicId` answers there).
+ */
+const depsFor = (parent: ConversationId): CoordinationDeps => ({
+  publicId: async () => String(parent),
+  link: async (id) => `/session/${id}`,
+});
+
+/** Spawn one child from `parent`'s conversation through `coordination`. */
+function spawnFrom(coordination: Coordination, parent: ConversationId, requestId: string) {
+  return Effect.runPromise(
+    coordination.spawn(parent, { prompt: "Child prompt", requestId }, BACKGROUND_CONTEXT),
+  );
+}
+
+/** One remote child, created through the fake, for tests that start from a recorded child. */
+async function remoteChild(remote: FakeRemote, parent: ConversationId, requestId = "tool:child") {
+  const spawned = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, parent, requestId),
+    depsFor(parent),
+  );
+
+  if (!spawned.ok) throw new Error(spawned.error);
+
+  return spawned;
+}
+
+/** A parent's children as stored, in a plain shape a test can compare. */
+async function childrenOfParent(parent: ConversationId) {
+  return runInDurableObject(owner(), async (agent) => {
+    const state = await agent["harness"].snapshot(Children, parent, BACKGROUND_CONTEXT);
+
+    return Object.fromEntries(
+      Object.entries(state?.children ?? {}).map(([key, child]) => [
+        key,
+        { ...child, id: String(child.id) },
+      ]),
+    );
+  });
+}
+
+/** A session's user messages, as the API serves them. */
+async function userMessages(id: string) {
+  const transcript = await (
+    await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })
+  ).json<{ entries: { model?: { role: string; content: unknown }[] }[] }>();
+
+  return transcript.entries.flatMap((entry) =>
+    (entry.model ?? []).flatMap((message) =>
+      message.role === "user"
+        ? [
+            Schema.is(Schema.String)(message.content)
+              ? message.content
+              : Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(message.content)
+                  .flatMap((block) =>
+                    Option.toArray(Schema.decodeUnknownOption(TextBlock)(block)).map(
+                      (text) => text.text,
+                    ),
+                  )
+                  .join("\n"),
+          ]
+        : [],
+    ),
+  );
+}
+
+/** A parent's workspace document, as the agent's session creation writes it. */
+async function setWorkspace(
+  parent: ConversationId,
+  workspace: Parameters<typeof workspaceConfig>[0],
+  /** The name the parent's own checkout is named after: one name, as `publicIdFor` gives it. */
+  name: string,
+) {
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(ConversationWorkspace, parent);
+
+      state.config = workspaceConfig(workspace, name);
+    }, BACKGROUND_CONTEXT);
+  });
+}
+
+beforeEach(async () => {
+  await signIn();
+  // A connected subscription, so the parent a test spawns from can name a model that runs.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+});
+
+it("spawns a local child exactly as before when the setting is off, and asks nothing else", async () => {
+  mockFetch(async () => answer());
+
+  // Two parents, the same spawn: one with no remote dependency at all (today's code), one with it
+  // present and the setting off. Their records and their reads must be the same.
+  const plain = await root();
+  const plainConversation = await conversationOf(plain);
+
+  const plainResult = await withCoordination(undefined, (coordination) =>
+    spawnFrom(coordination, plainConversation, "tool:1"),
+  );
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  remote.on = false;
+
+  const result = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:1"),
+  );
+
+  // The setting is the only thing a spawn asks: one enabled(), and no create.
+  expect(remote.calls).toEqual(["enabled"]);
+
+  expect(result.ok).toBe(true);
+  expect(plainResult.ok).toBe(true);
+
+  if (!result.ok || !plainResult.ok) return;
+
+  expect(result.model).toBe(plainResult.model);
+  expect(result.url).toBe(`/session/${result.taskId}`);
+
+  const stored = await childrenOfParent(conversation);
+  const before = await childrenOfParent(plainConversation);
+
+  expect(Object.keys(stored)).toEqual(Object.keys(before));
+
+  const [child] = Object.values(stored);
+  const [original] = Object.values(before);
+
+  // Nothing about the record is remote, and it names a conversation of this object.
+  expect(child).not.toHaveProperty("remote");
+  expect(original).not.toHaveProperty("remote");
+  expect({ ...child, id: "", createdAt: 0 }).toEqual({ ...original, id: "", createdAt: 0 });
+  expect(child?.id).toBe(result.taskId);
+
+  // The child is a conversation here, and it runs: its briefing names its parent and its answer
+  // lands in its own transcript, read here as today.
+  const childConversation = await conversationOf(result.taskId);
+
+  const local = await runInDurableObject(owner(), async (agent) => {
+    const opened = await agent["harness"].conversation(childConversation, BACKGROUND_CONTEXT);
+
+    return opened && (await opened.agent(BACKGROUND_CONTEXT)).model?.modelId;
+  });
+
+  expect(local).toBe(result.model);
+
+  const briefing = async (id: string) => (await userMessages(id))[0] ?? "";
+
+  await expect
+    .poll(() => briefing(result.taskId))
+    .toContain("You are a worker session delegated by another Dolly session.");
+
+  expect(await briefing(result.taskId)).toContain(
+    `report back to the parent/orchestrator session \`${String(conversation)}\``,
+  );
+
+  const status = await withCoordination(undefined, (coordination) =>
+    Effect.runPromise(coordination.status(conversation, result.taskId, 5, BACKGROUND_CONTEXT)),
+  );
+
+  expect(status).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
+
+  if (!status.ok) return;
+
+  expect(status.text).toContain("• assistant: Child answer");
+});
+
+it("creates the child in its own session object when the setting is on, and records it by public id", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const before = await conversationCount();
+
+  const result = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:spawn-1"),
+    depsFor(conversation),
+  );
+
+  expect(result.ok).toBe(true);
+
+  if (!result.ok) return;
+
+  expect(result).toEqual({
+    ok: true,
+    taskId: "remote-1",
+    model: expect.any(String),
+    url: "/session/remote-1",
+    createdAt: expect.any(Number),
+    remote: true,
+  });
+
+  // Everything the local path resolves is computed here too, and handed to the child's object.
+  expect(remote.calls).toEqual(["enabled", "create"]);
+
+  const [input] = remote.creates;
+
+  expect(input).toMatchObject({
+    spawnKey: "tool:spawn-1",
+    parentPublicId: String(conversation),
+    model: result.model,
+    mode: "code",
+    depth: 0,
+    requestId: "tool:spawn-1",
+    contentDigest: expect.any(String),
+  });
+
+  expect(input?.thinkingLevel).toBeUndefined();
+  expect(input?.prompt.startsWith("Child prompt\n\n")).toBe(true);
+  expect(input?.prompt).toContain("You are a worker session delegated by another Dolly session.");
+  // The child addresses its parent by the only name that is unique outside `owner`.
+  expect(input?.prompt).toContain(
+    `report back to the parent/orchestrator session \`${String(conversation)}\``,
+  );
+  expect(input?.prompt).toContain("You have no repository checkout.");
+
+  expect(input?.workspace.checkout).toEqual({ kind: "none" });
+  expect(input?.workspace.workspace).toBeUndefined();
+  expect(input?.workspace.keepsAskOwner).toBe(false);
+  expect(input?.workspace.title).toBe("Child prompt");
+  expect(input?.workspace.start).toEqual({ spawned: true });
+  expect(input?.workspace.tools).toBeUndefined();
+
+  // One commit in this object: the parent's registry, by public id, flagged remote.
+  expect(await childrenOfParent(conversation)).toEqual({
+    "tool:spawn-1": {
+      id: "remote-1",
+      remote: true,
+      model: result.model,
+      title: "Child prompt",
+      digest: expect.any(String),
+      mode: "code",
+      createdAt: expect.any(Number),
+    },
+  });
+
+  // Nothing was created here: the child's conversation, workspace and prompt are its own object's.
+  expect(await conversationCount()).toEqual(before);
+});
+
+it("names a remote child's own checkout by the token its object resolves, and shares the parent's by public id", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  await setWorkspace(
+    conversation,
+    { repository: "rozenmd/dolly", ref: "HEAD" },
+    String(conversation),
+  );
+
+  await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:shared"),
+    depsFor(conversation),
+  );
+
+  const [shared] = remote.creates;
+
+  // Sharing the parent's checkout names the parent's sandbox and branch, by one name: the child
+  // works in the parent's, so nothing here is named after the child.
+  expect(shared?.workspace.checkout).toEqual({
+    kind: "shared",
+    repository: "rozenmd/dolly",
+    branch: `dolly/session-${String(conversation)}`,
+  });
+  expect(shared?.workspace.workspace?.config?.branch).toBe(
+    `dolly/session-${shared?.workspace.workspace?.sharedWith ?? ""}`,
+  );
+  expect(shared?.workspace.workspace?.sharedWith).toBe(String(conversation));
+
+  // Its own checkout is named after its public id, which does not exist yet: the token goes in the
+  // config and in the briefing, and the child's object resolves it with the id it mints.
+  const isolated = new FakeRemote();
+
+  await withCoordination(
+    isolated,
+    (coordination) =>
+      Effect.runPromise(
+        coordination.spawn(
+          conversation,
+          { prompt: "Isolated job", requestId: "tool:isolated", isolatedWorktree: true },
+          BACKGROUND_CONTEXT,
+        ),
+      ),
+    depsFor(conversation),
+  );
+
+  const [own] = isolated.creates;
+
+  expect(own?.workspace.checkout).toEqual({
+    kind: "isolated",
+    repository: "rozenmd/dolly",
+    branch: REMOTE_CHILD_TOKEN,
+    ref: "HEAD",
+  });
+  expect(own?.workspace.workspace?.config?.branch).toBe(REMOTE_CHILD_TOKEN);
+  expect(own?.prompt).toContain(`on branch ${REMOTE_CHILD_TOKEN}`);
+});
+
+it("converges on one child for a retried spawn, and records nothing when create fails", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  remote.failure = "the session object is unreachable";
+
+  const failed = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:retry"),
+  );
+
+  expect(failed).toEqual({ ok: false, error: "the session object is unreachable" });
+  expect(await childrenOfParent(conversation)).toEqual({});
+
+  remote.failure = undefined;
+
+  const first = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:retry"),
+  );
+
+  expect(first.ok).toBe(true);
+
+  if (!first.ok) return;
+
+  // A retry that finds the record answers it without creating anything again.
+  const retry = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:retry"),
+  );
+
+  expect(retry).toEqual(first);
+  expect(remote.creates).toHaveLength(2);
+
+  // A child created but never recorded here (this object died between the two) is created again
+  // under the same spawn key, and the child's object answers the id it already minted.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+
+      delete state.children["tool:retry"];
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const recovered = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:retry"),
+  );
+
+  // The same child, recorded again: its createdAt is when this object recorded it, which is now.
+  expect({ ...recovered, createdAt: 0 }).toEqual({ ...first, createdAt: 0 });
+  expect(remote.creates.map((input) => input.spawnKey)).toEqual([
+    "tool:retry",
+    "tool:retry",
+    "tool:retry",
+  ]);
+  expect(Object.keys(await childrenOfParent(conversation))).toEqual(["tool:retry"]);
+});
+
+it("delivers to, reads and stops a remote child through its own object", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = (await remoteChild(remote, conversation)).taskId;
+
+  // The parent's own documents are the only ones written from here: a send to a child writes none.
+  const transcriptBefore = await userMessages(parent);
+
+  const sent = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(
+        coordination.send(
+          conversation,
+          { id: child, message: "Do the tests too", deliveryId: "tool:send-1" },
+          BACKGROUND_CONTEXT,
+        ),
+      ),
+    depsFor(conversation),
+  );
+
+  expect(sent).toMatchObject({ ok: true, deliveryId: "tool:send-1", status: "sent" });
+
+  const [delivery] = remote.deliveries;
+
+  expect(delivery?.publicId).toBe(child);
+  expect(delivery?.requestId).toBe("session-message:tool:send-1");
+  expect(delivery?.content).toContain("Do the tests too");
+  expect(delivery?.content).toContain(`[Message from session ${String(conversation)}]`);
+  expect(delivery?.content).toContain(`Your parent session \`${String(conversation)}\``);
+  expect(await userMessages(parent)).toEqual(transcriptBefore);
+
+  remote.statuses.set(child, {
+    state: "running",
+    tail: ["• user: Child prompt", "• assistant: Working on it"],
+    evidence: "*Evidence* (server-computed):\nstate: running · no repository checkout",
+  });
+
+  const status = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.status(conversation, child, 5, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(remote.statusReads).toEqual([{ publicId: child, lines: 5, stateOnly: false }]);
+  expect(status).toMatchObject({ ok: true, state: "running", title: "Child prompt" });
+
+  if (!status.ok) return;
+
+  expect(status.text).toContain(`Task \`${child}\` — *running* (running)`);
+  expect(status.text).toContain("🟢");
+  expect(status.text).toContain("*Evidence* (server-computed):");
+  expect(status.text).toContain("• assistant: Working on it");
+
+  // An idle child is done, and an error carries what it last said.
+  remote.statuses.set(child, { state: "idle", tail: ["• assistant: Finished"] });
+
+  const done = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.status(conversation, child, 2, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(done).toMatchObject({ ok: true, state: "done" });
+
+  if (!done.ok) return;
+
+  expect(done.text).not.toContain("*Evidence*");
+
+  remote.statuses.set(child, { state: "error", tail: [], lastAssistant: "the build failed" });
+
+  const errored = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.status(conversation, child, 2, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(errored).toMatchObject({ ok: true, state: "error" });
+
+  if (!errored.ok) return;
+
+  expect(errored.text).toContain(`Task \`${child}\` — *error* (error)`);
+  expect(errored.text).toContain("*Error:* the build failed");
+  expect(errored.text).toContain("_(no transcript yet)_");
+
+  const cancelled = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(cancelled).toBe(`Cancelled task \`${child}\`.`);
+  expect(remote.stopped).toEqual([child]);
+
+  remote.stopAnswer = false;
+
+  const idleCancel = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(idleCancel).toBe(
+    `Nothing to cancel on \`${child}\` (idle, done, or an external run this server doesn't own).`,
+  );
+});
+
+it("lists remote children by public id with a bounded number of status reads", async () => {
+  mockFetch(async () => answer());
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  const ids: string[] = [];
+
+  for (let index = 0; index < 11; index++)
+    ids.push((await remoteChild(remote, conversation, `tool:remote-${index}`)).taskId);
+
+  // Newest first, so the page asks the ten newest remote children: the oldest is left unknown.
+  remote.statuses.set(ids[10] ?? "", { state: "running", tail: [] });
+  remote.statuses.set(ids[9] ?? "", { state: "error", tail: [] });
+  remote.statusReads.length = 0;
+
+  const listed = await withCoordination(
+    remote,
+    (coordination) => Effect.runPromise(coordination.list(conversation)),
+    depsFor(conversation),
+  );
+
+  expect(listed.total).toBe(12);
+
+  const byId = new Map(listed.children.map((child) => [child.id, child]));
+
+  expect(byId.get(local.id)).toMatchObject({ state: "idle", title: "Child prompt" });
+  expect(byId.get(ids[10] ?? "")).toMatchObject({ state: "running", mode: "code" });
+  expect(byId.get(ids[9] ?? "")).toMatchObject({ state: "idle" });
+  expect(listed.running).toBe(1);
+
+  // At most REMOTE_STATUS_LOOKUPS children are asked: the rest read as unknown, never guessed.
+  expect(remote.statusReads).toHaveLength(10);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
+  expect(byId.get(ids[0] ?? "")?.state).toBe("unknown");
+
+  // A child whose object cannot be reached reads as unknown too, rather than as idle.
+  remote.statusFailure = "unreachable";
+
+  const unreachable = await withCoordination(
+    remote,
+    (coordination) => Effect.runPromise(coordination.list(conversation)),
+    depsFor(conversation),
+  );
+
+  // Every remote child is unknown: ten were asked and failed, and the rest were never asked.
+  expect(unreachable.children.filter((child) => child.state === "unknown")).toHaveLength(11);
+});
+
+it("keeps local scans off a remote child, and refuses a session_turn wait on it plainly", async () => {
+  mockFetch(async () => answer());
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  const localConversation = await conversationOf(local.id);
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  const read = await runInDurableObject(owner(), async (agent) => {
+    const harness = agent["harness"];
+
+    const working = await harness.commit(
+      (tx) => workingChildren(tx, conversation),
+      BACKGROUND_CONTEXT,
+    );
+
+    return {
+      children: (await childrenOf(harness, conversation, BACKGROUND_CONTEXT)).map(String),
+      subtree: (await subtreeOf(harness, conversation, BACKGROUND_CONTEXT)).map(String),
+      // The live-task scan the waits, status and cancel read: it never names a remote child.
+      working: [...working.keys()],
+      localExists:
+        (await harness.conversation(localConversation, BACKGROUND_CONTEXT)) !== undefined,
+    };
+  });
+
+  expect(read.children).toEqual([local.id]);
+  expect(read.subtree).toEqual([String(conversation), local.id]);
+  expect(read.working).toEqual([]);
+  expect(read.localExists).toBe(true);
+
+  // wait_for session_turn goes through this: a plain error, not a wait that never ends.
+  const watched = await withCoordination(
+    remote,
+    (coordination) => coordination.watchable(conversation, hosted.taskId, BACKGROUND_CONTEXT),
+    depsFor(conversation),
+  );
+
+  expect(watched).toEqual({
+    error: `\`${hosted.taskId}\` runs in its own session object, so wait_for session_turn isn't supported for it yet. Read it with task_status instead.`,
+  });
+
+  // The local child is watched as today.
+  expect(
+    await withCoordination(
+      remote,
+      (coordination) => coordination.watchable(conversation, local.id, BACKGROUND_CONTEXT),
+      depsFor(conversation),
+    ),
+  ).toEqual({ target: localConversation });
+});
+
+it("handles a parent with one local and one remote child, each through its own path", async () => {
+  mockFetch(async () => answer());
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(hosted.taskId, { state: "running", tail: ["• assistant: Busy"] });
+
+  const listed = await withCoordination(
+    remote,
+    (coordination) => Effect.runPromise(coordination.list(conversation)),
+    depsFor(conversation),
+  );
+
+  expect(listed.children.map((child) => [child.id, child.state])).toEqual([
+    [hosted.taskId, "running"],
+    [local.id, "idle"],
+  ]);
+  expect(listed.running).toBe(1);
+
+  // The local child's status reads its conversation here; the remote one asks its own object.
+  remote.statusReads.length = 0;
+
+  const localStatus = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.status(conversation, local.id, 3, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(localStatus).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
+  // Reading the local child asked the other object nothing.
+  expect(remote.statusReads).toEqual([]);
+
+  const hostedStatus = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.status(conversation, hosted.taskId, 3, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(hostedStatus).toMatchObject({ ok: true, state: "running" });
+  expect(remote.statusReads).toEqual([{ publicId: hosted.taskId, lines: 3, stateOnly: false }]);
+
+  // Cancelling each goes to the object that owns its run: the remote one stops there, while the
+  // idle local one has nothing to cancel and is left alone.
+  expect(
+    await withCoordination(
+      remote,
+      (coordination) =>
+        Effect.runPromise(coordination.cancel(conversation, hosted.taskId, BACKGROUND_CONTEXT)),
+      depsFor(conversation),
+    ),
+  ).toBe(`Cancelled task \`${hosted.taskId}\`.`);
+
+  expect(
+    await withCoordination(
+      remote,
+      (coordination) =>
+        Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+      depsFor(conversation),
+    ),
+  ).toBe(
+    `Nothing to cancel on \`${local.id}\` (idle, done, or an external run this server doesn't own).`,
+  );
+  expect(remote.stopped).toEqual([hosted.taskId]);
+});
+
+it("sends a read-only parent's tool allowlist and keeps ask_owner only for the chief", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(ConversationWorkspace, conversation);
+
+      state.config = {
+        ...workspaceConfig({ repository: "rozenmd/dolly", ref: "HEAD" }, "parent"),
+        readOnly: true,
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:readonly"),
+    { ...depsFor(conversation), childrenAskOwner: async () => true },
+  );
+
+  const [input] = remote.creates;
+
+  expect(input?.workspace.tools).toEqual([
+    "shell",
+    "shell_jobs",
+    "read_file",
+    "github",
+    "workspace",
+    "papercuts",
+    "dolly",
+    "send_to_session",
+  ]);
+  expect(input?.workspace.keepsAskOwner).toBe(true);
+  // A read-only parent's child is read-only whatever it asked for, and that is a checkout of its
+  // own, named after the id its object mints.
+  expect(input?.workspace.checkout).toEqual({
+    kind: "read-only",
+    repository: "rozenmd/dolly",
+    ref: "HEAD",
+  });
+  expect(input?.workspace.workspace?.config?.readOnly).toBe(true);
+  expect(input?.workspace.workspace?.config?.branch).toBe(REMOTE_CHILD_TOKEN);
+});
+
+it("tells the model that a remote child cannot be watched with session_turn, and a local one can", async () => {
+  mockFetch(async () => answer());
+
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  /** spawn_task's result text, as the model reads it. */
+  const spawnText = async (remote: FakeRemote | undefined) =>
+    withCoordination(
+      remote,
+      async (coordination) => {
+        const tool = coordination.tools().find((candidate) => candidate.name === "spawn_task");
+
+        if (!tool) throw new Error("spawn_task is not registered");
+
+        // SAFETY: the real api is the harness's; this tool reads only these two fields of it.
+        const api = { conversationId: conversation, taskId: crypto.randomUUID() } as never;
+
+        const result = await tool.execute({ prompt: "Child prompt" }, api, BACKGROUND_CONTEXT);
+
+        return (result.output ?? []).flatMap((block) =>
+          block.type === "text" ? [block.text] : [],
+        );
+      },
+      depsFor(conversation),
+    );
+
+  const hosted = new FakeRemote();
+  const remoteText = (await spawnText(hosted)).join("\n");
+
+  expect(remoteText).toContain("Spawned task `remote-1` — /session/remote-1");
+  expect(remoteText).toContain("It runs in its own session object");
+  expect(remoteText).toContain("wait_for kind=session_turn on it is not supported yet");
+  expect(remoteText).not.toContain("register wait_for kind=session_turn");
+
+  const local = new FakeRemote();
+
+  local.on = false;
+
+  const localText = (await spawnText(local)).join("\n");
+
+  expect(localText).toContain("register wait_for kind=session_turn with session_id=");
+  expect(localText).not.toContain("not supported yet");
+});
+
+it("forgets the oldest idle remote children past a bound, and keeps a running one", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const idleOnes: string[] = [];
+
+  for (const requestId of ["tool:remote-1", "tool:remote-2"])
+    idleOnes.push((await remoteChild(remote, conversation, requestId)).taskId);
+
+  const running = (await remoteChild(remote, conversation, "tool:remote-3")).taskId;
+
+  remote.statuses.set(running, { state: "running", tail: [] });
+
+  // A registry past its byte bound, with the three remote children the oldest entries of all and
+  // plenty of settled local records behind them: a spawn prunes, oldest first.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+      const settled = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+      for (const [index, requestId] of [
+        "tool:remote-1",
+        "tool:remote-2",
+        "tool:remote-3",
+      ].entries()) {
+        const record = state.children[requestId];
+
+        if (record) record.createdAt = index + 1;
+      }
+
+      // Records from before titles and digests, each about 30 KB: 12 of them are past the bound.
+      for (let index = 0; index < 12; index++)
+        state.children[`old-${index}`] = {
+          id: settled.id,
+          model: "gpt-6-sol",
+          content: `Old task ${index}\n${"x".repeat(30_000)}`,
+          mode: "code",
+          createdAt: 2_000 + index,
+        };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const crowded = await childrenOfParent(conversation);
+
+  expect(Object.keys(crowded)).toHaveLength(15);
+
+  // The setting off, so this spawn is today's local path — with the remote dependency present,
+  // as it is in `owner`, which is what lets the prune ask the remote children their state.
+  remote.on = false;
+
+  await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:local"),
+  );
+
+  const after = await childrenOfParent(conversation);
+
+  // The idle remote children went with the settled local records; the running one stayed, because
+  // its own object said it was still working.
+  expect(Object.keys(after)).not.toContain("tool:remote-1");
+  expect(Object.keys(after)).not.toContain("tool:remote-2");
+  expect(after["tool:remote-3"]).toMatchObject({ id: running, remote: true });
+  expect(Object.keys(after).length).toBeLessThan(Object.keys(crowded).length);
+  expect(idleOnes).toEqual(["remote-1", "remote-2"]);
+
+  // The state-only reads it took to know that are on the record.
+  expect(remote.statusReads.length).toBeGreaterThan(0);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
+});
+
+it("visits every remote child of a cancelled task's subtree, not only the first batch", async () => {
+  mockFetch(async () => answer());
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  // The local child's own registry says one of its children runs in its own session object: the
+  // shape a spawn there records, written here because a task in `owner` cannot adopt it.
+  const hostedId = "remote-grandchild";
+
+  await runInDurableObject(owner(), async (agent) => {
+    const childConversation = await conversationOf(local.id);
+
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, childConversation);
+
+      state.children["tool:remote"] = {
+        id: hostedId,
+        remote: true,
+        model: "gpt-6-sol",
+        title: "Remote grandchild",
+        digest: "f".repeat(64),
+        mode: "code",
+        createdAt: 1,
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // Eleven remote children, of which only the last is still running: the settled ones answer
+  // that nothing was stopped, and a later retry must still reach the live one.
+  const others = Array.from({ length: 10 }, (_, index) => `remote-settled-${index}`);
+
+  await runInDurableObject(owner(), async (agent) => {
+    const childConversation = await conversationOf(local.id);
+
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, childConversation);
+
+      for (const [index, publicId] of others.entries())
+        state.children[`tool:settled-${index}`] = {
+          id: publicId,
+          remote: true,
+          model: "gpt-6-sol",
+          title: `Settled ${index}`,
+          digest: "f".repeat(64),
+          mode: "code",
+          createdAt: index + 2,
+        };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // Only the last one is running; the other ten answer a state-only read as idle.
+  remote.statuses.set(hostedId, { state: "running", tail: [] });
+
+  const cancelled = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+    depsFor(conversation),
+  );
+
+  expect(cancelled).toBe(
+    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects: it stopped 1 of them, while 10 had nothing running.`,
+  );
+
+  // Every one of them was asked for its state, the live one included, however far down the list
+  // it sits — and only the running one was told to stop.
+  expect(remote.statusReads).toHaveLength(11);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
+  expect(remote.stopped).toEqual([hostedId]);
+
+  // A subtree whose remote children are all settled says so, rather than reporting 0 of N.
+  remote.statuses.set(hostedId, { state: "idle", tail: [] });
+  remote.stopped.length = 0;
+
+  expect(
+    await withCoordination(
+      remote,
+      (coordination) =>
+        Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+      depsFor(conversation),
+    ),
+  ).toBe(
+    `Nothing was running on \`${local.id}\` (its own tasks have finished, and its 11 remote child(ren) are idle too).`,
+  );
+  expect(remote.stopped).toEqual([]);
+});
+
+it("tells a session with only remote children that a no-id session_turn wait cannot watch them", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  const waited = await runInDurableObject(owner(), async (agent) =>
+    agent["ciWaiter"].waitFor(conversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
+  );
+
+  expect(waited).toEqual({
+    error: `session_turn can't watch the 1 child(ren) that run in their own session objects yet. Read them with task_status, or send_to_session and carry on without waiting.`,
+  });
+  expect(hosted.taskId).toBe("remote-1");
+
+  // A session with no children at all keeps today's answer.
+  const empty = await root();
+  const emptyConversation = await conversationOf(empty);
+
+  expect(
+    await runInDurableObject(owner(), async (agent) =>
+      agent["ciWaiter"].waitFor(emptyConversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
+    ),
+  ).toEqual({
+    error:
+      "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
+  });
+});
+
+it("never rewrites a task that happens to name the child's own branch token", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  await setWorkspace(
+    conversation,
+    { repository: "rozenmd/dolly", ref: "HEAD" },
+    String(conversation),
+  );
+
+  // The token is unprintable, so no parent's text can carry it: a task that quotes the branch
+  // shape, or even a bare NUL, reaches the child exactly as the parent wrote it.
+  expect(REMOTE_CHILD_TOKEN).toContain("\u0000");
+
+  const task = "Explain dolly/session-{child} and the {child} branch, \u0000 and all";
+
+  await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(
+        coordination.spawn(
+          conversation,
+          { prompt: task, requestId: "tool:token", isolatedWorktree: true },
+          BACKGROUND_CONTEXT,
+        ),
+      ),
+    depsFor(conversation),
+  );
+
+  const [resolved] = remote.resolved;
+
+  // Dolly's own checkout note names the child; the parent's words are exactly as it wrote them.
+  expect(resolved?.prompt.startsWith(task)).toBe(true);
+  expect(resolved?.prompt).toContain("on branch dolly/session-remote-1");
+  expect(resolved?.prompt).toContain(task);
+  expect(resolved?.workspace.checkout).toMatchObject({ branch: "dolly/session-remote-1" });
+});
+
+it("aborts the local worker before it waits on a slow remote descendant", async () => {
+  // The child's run never answers until its request is aborted, so it is working when the parent
+  // cancels it — the way coordination.test.ts holds a run open.
+  mockFetch(
+    (_, init) =>
+      new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        ),
+      ),
+  );
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await expect
+    .poll(async () => (await childState(parent, local.id)) ?? "missing", { timeout: 8_000 })
+    .toBe("running");
+
+  const localConversation = await conversationOf(local.id);
+
+  // One remote child of that worker, whose own object will not answer until it is released.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, localConversation);
+
+      state.children["tool:remote"] = {
+        id: "remote-slow",
+        remote: true,
+        model: "gpt-6-sol",
+        title: "Slow remote",
+        digest: "f".repeat(64),
+        mode: "code",
+        createdAt: 1,
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  let release = () => {};
+
+  remote.statusHeld = new Promise<void>((resolve) => (release = resolve));
+
+  const aborted: string[] = [];
+
+  const cancelled = withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+    { ...depsFor(conversation), stopped: async (id) => void aborted.push(String(id)) },
+  );
+
+  // The local abort lands while the remote object is still silent.
+  await expect.poll(() => aborted, { timeout: 5_000 }).toEqual([String(localConversation)]);
+
+  release();
+
+  expect(await cancelled).toBe(`Cancelled task \`${local.id}\`.`);
+}, 20_000);
+
+it("adds no read or call to a spawn under the bound when the setting is off", async () => {
+  // Two parents, the same spawn: one with no remote dependency at all (today's code), one with it
+  // present and the setting off. Neither may read the children document before its commit.
+  const plain = await root();
+  const plainConversation = await conversationOf(plain);
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const remote = new FakeRemote();
+
+  remote.on = false;
+
+  const counted = await runInDurableObject(owner(), async (agent) => {
+    const harness = agent["harness"];
+    // A spy keeps the real method and records every document read, so two spawns can be
+    // compared: on this path the parent's own workspace is the only document either may read.
+    const snapshots = vi.spyOn(harness, "snapshot");
+    const childrenReads = () => snapshots.mock.calls.length;
+
+    try {
+      const without = await Effect.runPromise(
+        new Coordination(() => harness, {
+          link: async (id) => `/session/${id}`,
+        }).spawn(
+          plainConversation,
+          { prompt: "Child prompt", requestId: "tool:plain" },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      const plainReads = childrenReads();
+
+      const withRemote = await Effect.runPromise(
+        new Coordination(() => harness, {
+          link: async (id) => `/session/${id}`,
+          remote,
+        }).spawn(
+          conversation,
+          { prompt: "Child prompt", requestId: "tool:off" },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      return {
+        plain: without.ok && withRemote.ok,
+        plainReads,
+        plainModel: without.ok ? without.model : undefined,
+        remoteModel: withRemote.ok ? withRemote.model : undefined,
+        remoteReads: childrenReads() - plainReads,
+      };
+    } finally {
+      snapshots.mockRestore();
+    }
+  });
+
+  expect(counted).toMatchObject({ plain: true, plainModel: counted.remoteModel });
+  // The same document reads as a spawn with no remote dependency at all: the setting costs the
+  // one `enabled()` call and nothing else — no children-document read, no state read, no commit.
+  expect(counted.plainReads).toBeGreaterThan(0);
+  expect(counted.remoteReads).toBe(counted.plainReads);
+  // The setting is the only thing it asks: no state read, no stop, no create.
+  expect(remote.calls).toEqual(["enabled"]);
+});
+
+it("records nothing when the spawn claim refuses a retried key with different content", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const first = await withCoordination(remote, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:retry"),
+  );
+
+  expect(first.ok).toBe(true);
+
+  // Its registry entry was pruned (the document outgrew its bound), so the conflict is no longer
+  // visible here: the durable claim in `owner` answers instead, as A's digest check does.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+
+      delete state.children["tool:retry"];
+    }, BACKGROUND_CONTEXT);
+  });
+
+  remote.failure = "requestId already used with different content";
+
+  const refused = await withCoordination(remote, (coordination) =>
+    Effect.runPromise(
+      coordination.spawn(
+        conversation,
+        { prompt: "A different task", requestId: "tool:retry" },
+        BACKGROUND_CONTEXT,
+      ),
+    ),
+  );
+
+  expect(refused).toEqual({
+    ok: false,
+    error: "requestId already used with different content",
+  });
+  // Nothing recorded: the parent's registry is as empty as the prune left it.
+  expect(await childrenOfParent(conversation)).toEqual({});
+  // The child the claim kept is not touched, and the refusal names no new one.
+  expect(remote.minted.get("tool:retry")).toBe("remote-1");
+});

@@ -5,17 +5,19 @@ import type { Env } from "./env";
  * The Worker's half of one Durable Object per session (agent.ts): `owner` stays the control plane
  * and a session that has a home is served by its own object instead.
  *
- * Nothing records a home yet, so this is off: `agentFor` answers with `owner` and makes no request
- * at all, and every request is served exactly as today. A later change that records a home writes
- * one storage key and turns the switch on.
+ * `owner.hasHomes()` (agent.ts) is the programme's gate: false until something records a home, and
+ * true for the rest of the object's life once one exists. Recording is behind a stored setting that
+ * defaults to off (`sessionObjects()` / `setSessionObjects()` on `owner`, exposed as
+ * `GET|PUT /api/settings/session-objects` in index.ts); turning it off again only stops new homes,
+ * so existing ones keep routing here.
  */
-
-/** The programme's switch. Off until something records a home (a later PR). */
-export const SESSION_OBJECTS = false;
 
 const OWNER = "owner";
 
 const SESSION_PREFIX = "session-";
+
+/** The reply for a per-session route that still lives on `owner` (see `sessionHasHome`). */
+export const SESSION_NOT_HOME = "Not available for this session yet";
 
 /** Where `owner` records a session's home object name (`homeOf` in agent.ts reads this key). */
 export const homeKey = (publicId: string) => `home:${publicId}`;
@@ -33,19 +35,38 @@ export function publicIdOf(objectName: string) {
 }
 
 /**
+ * How long "no session has a home" is trusted, so an isolate serves a page polling sessions with at
+ * most one tiny `hasHomes` request a minute and no `homeOf` call at all. Short enough that a home
+ * recorded after the setting was turned on starts being used without an isolate restart.
+ */
+const NO_HOMES_TTL_MS = 60_000;
+
+/**
+ * How long a write trusts the same "no homes" answer. A message or abort must not pay an owner
+ * request on every send while the setting is off, but a longer window would leave a message sent
+ * just after the first home was recorded going to `owner`. Five seconds bounds that: `owner` has no
+ * conversation for a spawned session's public id, so it answers not-found (the sender sees "Session
+ * not found") and can never append the message to another conversation. Once any home exists the
+ * gate answers true for the isolate's life, so no write asks again.
+ */
+const NO_HOMES_WRITE_TTL_MS = 5_000;
+
+/**
  * A session's home never changes once it is set, so it is remembered for the isolate's lifetime.
- * "No home" is not permanent: `owner` records one when it creates a session's object, so an id that
- * had none can gain one later — a session created now, or an alias resolved then. Trust a negative
- * only briefly, and only for reading: long enough that a page polling one session doesn't ask
- * `owner` on every request, short enough that a freshly created session is not misrouted for long.
+ * "This session has no home" is not permanent: `owner` records one when it creates a session's
+ * object, so an id that had none can gain one later. Trust a negative only briefly, and only for
+ * reading: long enough that a page polling one session doesn't ask `owner` on every request.
  */
 const NO_HOME_TTL_MS = 5_000;
 
-/** Public id → object name recorded for it. */
+/** Public id → object name recorded for it, once validated. */
 const homes = new Map<string, string>();
 
 /** Public id → when its "no home" answer stops being trusted. Reads only (see `agentFor`). */
 const noHome = new Map<string, number>();
+
+/** `session id → recorded name` already warned about, so a bad record is one log line, not one a request. */
+const warned = new Set<string>();
 
 /**
  * An isolate can outlive many sessions, and a dropped entry only costs one `homeOf` call. Favour a
@@ -54,71 +75,245 @@ const noHome = new Map<string, number>();
 const CACHE_LIMIT = 1_024;
 
 function boundCaches() {
-  if (homes.size + noHome.size < CACHE_LIMIT) return;
+  if (homes.size + noHome.size + warned.size < CACHE_LIMIT) return;
 
   const now = Date.now();
 
   for (const [publicId, until] of noHome) if (until <= now) noHome.delete(publicId);
 
-  if (homes.size + noHome.size < CACHE_LIMIT) return;
+  if (homes.size + noHome.size + warned.size < CACHE_LIMIT) return;
 
   homes.clear();
   noHome.clear();
+  warned.clear();
 }
 
-let routed = SESSION_OBJECTS;
+/**
+ * `owner`'s answer to "does any session have a home?", or undefined before it has been asked.
+ *
+ * `true` is kept for the isolate's life: a home is recorded once and never removed, so the gate
+ * never has to be asked again and turning the setting off leaves existing homes routed. `false` is
+ * kept for a minute of reads and five seconds of writes (see `NO_HOMES_WRITE_TTL_MS`).
+ */
+let anyHomes: { answer: boolean; askedAt: number } | undefined;
+
+/** The gate's failure is logged once an isolate, not once a request while `owner` is unhealthy. */
+let gateFailureLogged = false;
+
+/** `owner.homeOf` failing is logged the same way: once an isolate, then failed closed to `owner`. */
+let homeLookupFailureLogged = false;
+
+/** When a not-found last forced the gate to be re-asked; bounds what a flood of bad ids costs. */
+let lastGateRecheckAt = 0;
+
+/** Ask `owner` and remember the answer. A rejection keeps the last answer and fails closed. */
+async function askGate(owner: DurableObjectStub<Agent>) {
+  let answer: boolean;
+
+  try {
+    answer = await owner.hasHomes();
+  } catch (error) {
+    // Fail closed to today's behaviour: a broken control plane must not break every session route.
+    if (!gateFailureLogged) {
+      gateFailureLogged = true;
+      console.warn("session_home.gate", error);
+    }
+
+    return false;
+  }
+
+  anyHomes = { answer, askedAt: Date.now() };
+
+  return answer;
+}
+
+type GateAnswer = {
+  /** True once any session has a home. */
+  any: boolean;
+  /** True when the answer is a cached false, not one this call asked for. */
+  cached: boolean;
+};
+
+async function homesExist(owner: DurableObjectStub<Agent>, write: boolean): Promise<GateAnswer> {
+  if (anyHomes?.answer === true) return { any: true, cached: false };
+
+  const ttl = write ? NO_HOMES_WRITE_TTL_MS : NO_HOMES_TTL_MS;
+
+  if (anyHomes && Date.now() < anyHomes.askedAt + ttl) return { any: false, cached: true };
+
+  return { any: await askGate(owner), cached: false };
+}
+
+type Destination = {
+  /** The object that serves the session. */
+  stub: DurableObjectStub<Agent>;
+  /** True when that object is the session's own, not `owner`. */
+  homed: boolean;
+  /** True when `owner` was chosen from a cached "no homes", without asking it this time. */
+  cachedNoHomes: boolean;
+};
 
 /**
- * Tests only, as access.ts's `resetAccessKeyCache` is: start from a cold cache, and optionally with
- * the programme's switch on, so routing can be exercised before production records a home. The
- * cache holds settled answers only, never a promise owned by another request; production never
- * clears it, because an isolate's lifetime is the cache's lifetime.
+ * Which object serves a session, and whether it is a session object. Shared by `agentFor` (which
+ * needs the stub) and `sessionHasHome` (which needs the classification), so both read one gate and
+ * one per-session cache.
+ *
+ * `sessionId` is whatever the URL carries: a public id or its UUID alias. Resolving an alias stays
+ * in `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart.
  */
-export const resetSessionHomesForTests = (objects = SESSION_OBJECTS) => {
-  routed = objects;
+async function destination(
+  env: Env,
+  sessionId: string,
+  options: { write?: boolean },
+): Promise<Destination> {
+  const owner = env.AGENT.getByName(OWNER);
+  const gate = await homesExist(owner, options.write === true);
+
+  if (!gate.any) return { stub: owner, homed: false, cachedNoHomes: gate.cached };
+
+  boundCaches();
+
+  const home = homes.get(sessionId);
+
+  if (home !== undefined)
+    return { stub: env.AGENT.getByName(home), homed: true, cachedNoHomes: false };
+
+  const trustedUntil = noHome.get(sessionId);
+
+  if (!options.write && trustedUntil !== undefined && trustedUntil > Date.now())
+    return { stub: owner, homed: false, cachedNoHomes: false };
+
+  let recorded: string | undefined;
+
+  try {
+    recorded = await owner.homeOf(sessionId);
+  } catch (error) {
+    // Fail closed to today's behaviour, like the gate: a broken lookup serves `owner`, never a 502.
+    if (!homeLookupFailureLogged) {
+      homeLookupFailureLogged = true;
+      console.warn("session_home.lookup", error);
+    }
+
+    return { stub: owner, homed: false, cachedNoHomes: false };
+  }
+
+  if (recorded === undefined) {
+    if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
+
+    return { stub: owner, homed: false, cachedNoHomes: false };
+  }
+
+  // A recorded home is trusted only when it names exactly this session's object. A typo, `owner` or
+  // another session's name would answer about the wrong conversation, so it is treated as no home:
+  // never route one session's request to an object that hosts a different one. (A request naming a
+  // conversation-id alias is not a public id, so it never matches a home: a spawned session's only
+  // unique name is its public id, and `owner`'s alias table only names `owner`'s own sessions.)
+  if (recorded !== sessionObjectName(sessionId)) {
+    warnMisrecorded(sessionId, recorded);
+
+    if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
+
+    return { stub: owner, homed: false, cachedNoHomes: false };
+  }
+
+  homes.set(sessionId, recorded);
+  noHome.delete(sessionId);
+
+  return { stub: env.AGENT.getByName(recorded), homed: true, cachedNoHomes: false };
+}
+
+function warnMisrecorded(sessionId: string, recorded: string) {
+  const key = `${sessionId}\u0000${recorded}`;
+
+  if (warned.has(key)) return;
+
+  warned.add(key);
+
+  console.warn("session_home.misrecorded", { session: sessionId, home: recorded });
+}
+
+/**
+ * Tests only, as access.ts's `resetAccessKeyCache` is: start from a cold gate and cache. The cache
+ * holds settled answers only, never a promise owned by another request; production never clears it,
+ * because an isolate's lifetime is the cache's lifetime.
+ */
+export const resetSessionHomesForTests = () => {
+  anyHomes = undefined;
+  gateFailureLogged = false;
+  homeLookupFailureLogged = false;
+  lastGateRecheckAt = 0;
   homes.clear();
   noHome.clear();
+  warned.clear();
 };
 
 /**
  * The Durable Object that serves one session's requests.
  *
- * `sessionId` is whatever the URL carries: a public id or its UUID alias. Resolving an alias stays
- * in `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart.
- *
  * A `write` is a call the control plane cannot absorb — a new message, or an abort: sending one to
- * the wrong object loses it. It therefore never trusts a cached "no home", while a read does, so a
- * page polling one session costs nothing while nothing has a home.
+ * the wrong object loses it. A read may trust "no homes" for a minute; a write trusts it for five
+ * seconds, so write traffic costs at most one gate request per isolate per five seconds while
+ * nothing is homed. The window that leaves is a message sent within five seconds of the very first
+ * home ever recorded: it reaches `owner`, which has no conversation for a spawned session's public
+ * id and answers not-found (the sender sees "Session not found"), never another session's
+ * conversation. A read has no such window: `routedRead` re-asks the gate once and retries on the
+ * home when `owner` answers not-found after a cached "no homes" (bounded to one re-ask per five
+ * seconds). Once the gate is true, a write also skips the per-session "no home" cache and asks
+ * `homeOf`, so a session whose home was recorded under a fresh negative is still found. (A spawned
+ * worker's first prompt does not come through here at all: `owner` delivers it object to object.)
  */
 export async function agentFor(
   env: Env,
   sessionId: string,
   options: { write?: boolean } = {},
 ): Promise<DurableObjectStub<Agent>> {
-  const owner = env.AGENT.getByName(OWNER);
+  return (await destination(env, sessionId, options)).stub;
+}
 
-  if (!routed) return owner;
+/**
+ * Run one read through the object that serves the session, retrying once when a cached "no homes"
+ * made `owner` answer not-found for a session whose home was recorded since.
+ *
+ * A freshly spawned worker's page can arrive on an isolate that asked the gate shortly before the
+ * spawn: the cached false sends the request to `owner`, which answers not-found, and nothing would
+ * retry. For a public id (not a decimal conversation id, whose not-found is final) this drops the
+ * cached false, asks the gate once, and retries the read on the home when it turns true. The re-ask
+ * is bounded to one per `NO_HOMES_WRITE_TTL_MS`, so a flood of unknown public ids cannot hammer
+ * `owner`. Writes keep the five-second window in `agentFor` instead: a retried write would need the
+ * same idempotency argument, and `owner` answering not-found is an error the sender can see.
+ */
+export async function routedRead<T>(
+  env: Env,
+  sessionId: string,
+  read: (agent: DurableObjectStub<Agent>) => Promise<T | undefined>,
+): Promise<T | undefined> {
+  const first = await destination(env, sessionId, {});
+  const result = await read(first.stub);
 
-  boundCaches();
+  // A decimal id names a conversation in `owner` (a legacy alias), never a session hosted
+  // elsewhere, so its not-found is final and must cost no request.
+  if (result !== undefined || !first.cachedNoHomes || /^\d+$/.test(sessionId)) return result;
 
-  const home = homes.get(sessionId);
+  // At most one re-ask per write TTL, whichever unknown ids ask: a flood cannot hammer `owner`.
+  if (Date.now() - lastGateRecheckAt < NO_HOMES_WRITE_TTL_MS) return result;
 
-  if (home !== undefined) return env.AGENT.getByName(home);
+  lastGateRecheckAt = Date.now();
 
-  const trustedUntil = noHome.get(sessionId);
+  if (!(await askGate(env.AGENT.getByName(OWNER)))) return result;
 
-  if (!options.write && trustedUntil !== undefined && trustedUntil > Date.now()) return owner;
+  const retried = await destination(env, sessionId, {});
 
-  const recorded = await owner.homeOf(sessionId);
+  return retried.homed ? await read(retried.stub) : result;
+}
 
-  if (recorded === undefined) {
-    if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
-
-    return owner;
-  }
-
-  homes.set(sessionId, recorded);
-  noHome.delete(sessionId);
-
-  return env.AGENT.getByName(recorded);
+/**
+ * Whether this session is served by its own object.
+ *
+ * The per-session routes that still live on `owner` (list row, rename, settings, children, queue,
+ * scheduler, CI wait, workspace) ask this first: answering one for a homed session would describe a
+ * different, colliding local conversation or 404. It costs no request while nothing is homed (the
+ * gate answers false), and otherwise reuses `agentFor`'s per-session cache.
+ */
+export async function sessionHasHome(env: Env, sessionId: string) {
+  return (await destination(env, sessionId, {})).homed;
 }

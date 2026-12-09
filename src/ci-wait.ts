@@ -11,7 +11,14 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { ciWaitMessage, sessionWaitMessage, type CiWaitOutcome } from "./ci-wait-message";
-import { childrenOf, pendingDelivery, subtreeOf, workingChildren, workingIn } from "./coordination";
+import {
+  childrenOf,
+  pendingDelivery,
+  remoteChildrenOf,
+  subtreeOf,
+  workingChildren,
+  workingIn,
+} from "./coordination";
 import { lastReply, tail } from "./child-report";
 import { AUTOMATIC_REVIEW_MARKER, isAutomaticReview } from "./github-review";
 import type { PullReviewContext } from "./review-prompt";
@@ -1640,11 +1647,17 @@ export class CiWaiter {
       ? undefined
       : await this.harness.commit((tx) => workingChildren(tx, conversationId), context);
 
-    if (!named.length && !children.length)
+    if (!named.length && !children.length) {
+      // Remote children are not conversations here, so they cannot be watched; say that rather
+      // than claiming there are no children at all.
+      const hosted = await remoteChildrenOf(this.harness, conversationId, context);
+
       return {
-        error:
-          "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
+        error: hosted.length
+          ? `session_turn can't watch the ${hosted.length} child(ren) that run in their own session objects yet. Read them with task_status, or send_to_session and carry on without waiting.`
+          : "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
       };
+    }
 
     const targets: ConversationId[] = workingNow
       ? children.filter((child) => workingNow.has(String(child)))

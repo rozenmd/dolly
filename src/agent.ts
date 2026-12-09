@@ -45,7 +45,9 @@ import {
   Children,
   Coordination,
   indexSession,
+  isWorking,
   SessionIndex,
+  transcriptTail,
   type ChildStart,
   type WorkerSettings,
 } from "./coordination";
@@ -58,7 +60,14 @@ import {
   type ChiefRecord,
 } from "./chief";
 import { orchestratorNote } from "./orchestrator";
-import { formatHandoffEvidence } from "./child-report";
+import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./child-report";
+import { workerReportMessage } from "./child-report-message";
+import {
+  resolveRemoteIds,
+  type RemoteChildConfig,
+  type RemoteSessions,
+  type RemoteStatus,
+} from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
@@ -457,11 +466,67 @@ export type AdoptInput = {
   model: string;
   thinkingLevel?: Effort;
   parentPublicId?: string;
+  /**
+   * How many spawn hops the parent is from a session the owner started, so this object's session is
+   * one further out: the loop guard a session object would read before spawning (it refuses here).
+   * Recorded at adoption and again by `begin`, so a retried spawn converges on the same depth.
+   */
+  parentDepth?: number;
+};
+
+/**
+ * What `owner` tells a session object to write before its session's first run: the workspace and
+ * config the spawn built, the tools it may use, its title, and its first prompt (`begin`). The
+ * spawn's depth is not here: it is recorded once, by `adopt`, with the adoption record.
+ */
+export type BeginInput = {
+  /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+  spawnKey: string;
+  /** The first prompt's idempotency key: the library admits one input per request id. */
+  requestId: string;
+  prompt: string;
+  config: RemoteChildConfig;
 };
 
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
+
+/**
+ * This session's spawn depth, in its own storage: one hop further out than its parent. Written once,
+ * with the adoption record, and read by the loop guard a later change adds before a session object
+ * may spawn: this PR still refuses `spawn_task` in one.
+ */
+const DEPTH_KEY = "session-home:depth";
+
+/**
+ * One spawn `owner` ran, by its parent and idempotency key: the public id it minted and what it
+ * recorded. The registry is per parent, so the key is too: the same client request id from two
+ * sessions must not hand one parent the other's child. `contentDigest` is the parent's own task
+ * text hashed, so a retry that reuses the key for something else is refused here even when the
+ * parent's registry entry for it has since been pruned.
+ */
+const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
+  `spawn:${parentPublicId}:${spawnKey}`;
+
+/** The parent `owner` recorded when it minted a session object's public id (childReport reads it). */
+const childParentKey = (publicId: string) => `child-parent:${publicId}`;
+
+/**
+ * The stored setting behind session-object spawns (`settings:session-objects`): with it on,
+ * `spawn_task` creates a worker in its own `session-<public id>` object. It DEFAULTS TO OFF and
+ * nothing on a request path reads it, so with nothing saved every request is served exactly as
+ * before session objects existed. It gates NEW spawns only (see `sessionObjects`).
+ */
+const SESSION_OBJECTS_KEY = "settings:session-objects";
+
+/**
+ * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
+ * `hasHomes()` answers the routing gate from it. Flagged separately from the `home:` keys so the
+ * answer costs one read rather than a scan, and kept when the setting above is turned off, so every
+ * session object that already exists stays reachable for good.
+ */
+const HOMES_KEY = "homes:any";
 
 /**
  * The child-session tools (coordination.ts). A session object hosts exactly one conversation and
@@ -562,6 +627,21 @@ type LegacyFallbackSession = SessionMetadata & { fellBackTo?: string };
 
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
+
+/** How much of a session's transcript one status read scans, newest first, for its evidence. */
+const EVIDENCE_SCAN_ENTRIES = 2_000;
+
+/** How much of a session's last answer `status` carries back to `owner`. */
+const ASSISTANT_TAIL_CHARS = 600;
+
+/** The end of a session's last answer, clipped, saying how much came before it. */
+function lastReplyTail(text: string) {
+  const trimmed = text.trim();
+
+  return trimmed.length <= ASSISTANT_TAIL_CHARS
+    ? trimmed
+    : `[… ${trimmed.length - ASSISTANT_TAIL_CHARS} earlier characters omitted …]\n${trimmed.slice(-ASSISTANT_TAIL_CHARS)}`;
+}
 
 /** Why a shell command an owner's message moved to the background returned early. */
 const SHELL_STEER_NOTE =
@@ -762,6 +842,27 @@ export class Agent extends DurableObject<Env> {
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
   /** One adoption at a time: concurrent spawns must not each create a conversation. */
   private readonly adoptionPermit = Semaphore.makeUnsafe(1);
+  /**
+   * One remote create at a time **per spawn key**. A create reads its spawn key before it writes
+   * it, so two concurrent creates for one key (the route called twice with the same request id)
+   * would otherwise mint two public IDs and deliver two first prompts. Keyed rather than global
+   * because a create holds it across two RPCs to the child's object: one wedged object must not hold
+   * up every other spawn. An entry lives while creates for its key are in flight and goes with the
+   * last of them.
+   */
+  private readonly remoteCreatePermits = new Map<
+    string,
+    { permit: Semaphore.Semaphore; users: number }
+  >();
+  /** `hasHomes()`'s answer for this instance: the flag is only ever set, so a miss is re-read. */
+  private homesRecorded: boolean | undefined;
+  /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
+  private sessionObjectsOn: boolean | undefined;
+  /**
+   * The one child tool an adopted session keeps (`send_to_session`, reporting to its parent):
+   * built only in role `session`, and kept in its conversation's tool list by `toolsHere`.
+   */
+  private sessionReportTool?: ToolRegistration;
   private draftWatchAt = Infinity;
 
   private draftWatch() {
@@ -916,6 +1017,20 @@ export class Agent extends DurableObject<Env> {
       this.spawnTitles.set(key, titling);
       this.ctx.waitUntil(titling);
     },
+    // The name a session's sandboxes and branches are named by, and the name a child addresses its
+    // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
+    // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
+    // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
+    // because that object's conversation ID collides with `owner`'s. The UUID alias a session the
+    // owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    publicId: (id) => Promise.resolve(this.publicIdFor(id)),
+    // Spawning into a session's own object, behind the setting that is off by default. Every spawn
+    // asks `enabled()` and takes today's path when it is off: no request, no write.
+    remote: this.remoteSessions(),
+    // The session that spawned a remote child, from the record `create` keeps beside its home
+    // (childReport reads the same key). `reach` asks this first, so an id that names nothing costs
+    // one key read instead of a children-document read.
+    remoteParentOf: (publicId) => this.ctx.storage.get<string>(childParentKey(publicId)),
   });
   private readonly checkpointTask = workspaceCheckpoint(
     (sandboxId, turnId) => this.env.SANDBOX.getByName(sandboxId).checkpoint(turnId),
@@ -1035,7 +1150,17 @@ export class Agent extends DurableObject<Env> {
 
   /** The tools a conversation in this object may use: a session object has no children to manage. */
   private toolsHere(tools: readonly ToolRegistration[]) {
-    return this.role === "owner" ? tools : tools.filter((tool) => !CHILD_TOOLS.has(tool.name));
+    if (this.role === "owner") return [...tools];
+
+    // One adopted conversation still reports to the parent that spawned it; the rest of the child
+    // tools (CHILD_TOOLS) would link a second local conversation by an ID that names `owner`'s
+    // session of the same number, so it is offered none of them.
+    const report = this.sessionReportTool;
+
+    return [
+      ...tools.filter((tool) => tool !== report && !CHILD_TOOLS.has(tool.name)),
+      ...(report === undefined ? [] : [report]),
+    ];
   }
 
   /** The one thing only a session object does: hosting the session it was spawned for. */
@@ -1100,8 +1225,9 @@ export class Agent extends DurableObject<Env> {
   /**
    * The object that hosts the session `id` names, as recorded under `home:<public id>` when it was
    * spawned. `id` is whatever a request carries: a public ID or the session's conversation ID,
-   * whose alias is resolved here, so a caller never has to tell the two apart. Nothing writes that
-   * key yet: every session is still hosted here under `owner`, so this answers `undefined`.
+   * whose alias is resolved here, so a caller never has to tell the two apart. Only a session-object
+   * spawn records one (`createRemoteSession`); every session that predates it, and every session
+   * spawned while the setting is off, is hosted here and answers `undefined`.
    */
   async homeOf(id: string) {
     this.ownerOnly();
@@ -1111,6 +1237,362 @@ export class Agent extends DurableObject<Env> {
       : undefined;
 
     return this.ctx.storage.get<string>(homeKey(alias ?? id));
+  }
+
+  /**
+   * Whether `spawn_task` creates a worker in its own session object: the stored setting, off unless
+   * the owner turned it on. It gates NEW spawns only. A session object whose home is recorded stays
+   * reachable through `homeOf` (and through the session object's own tools) whatever it says, so
+   * turning it off later strands nothing and moves no stored data.
+   */
+  sessionObjects() {
+    this.ownerOnly();
+
+    return this.sessionObjectsSetting();
+  }
+
+  /**
+   * Turn session-object spawns on or off. Recorded, so it survives an eviction; no session, home or
+   * conversation is written, moved or deleted by flipping it either way.
+   */
+  async setSessionObjects(on: boolean) {
+    this.ownerOnly();
+
+    const value = on === true;
+
+    await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
+    this.sessionObjectsOn = value;
+
+    return { sessionObjects: value };
+  }
+
+  private async sessionObjectsSetting() {
+    this.sessionObjectsOn ??= (await this.ctx.storage.get<boolean>(SESSION_OBJECTS_KEY)) === true;
+
+    return this.sessionObjectsOn;
+  }
+
+  /**
+   * Whether any session object's home was ever recorded. The routing gate asks `owner` this instead
+   * of reading `home:` on every request, so an instance that has never spawned a session object
+   * keeps serving every request without a session-object read. The answer only turns true: a
+   * recorded home is never removed, so a true answer is kept for the isolate's life and a false one
+   * is a single storage get of the flag (no scan, no write), asked only as often as the gate's own
+   * short-lived negative cache allows.
+   */
+  async hasHomes() {
+    this.ownerOnly();
+
+    if (this.homesRecorded === true) return true;
+
+    this.homesRecorded = (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
+
+    return this.homesRecorded;
+  }
+
+  /**
+   * `Coordination`'s way into a session object (`RemoteSessions` in session-remote.ts), for the
+   * spawn path when the setting is on. `create` is the only method the setting gates: `deliver`,
+   * `status` and `stop` resolve through the recorded home, so a child that was created while the
+   * setting was on stays reachable, stoppable and readable after it is turned off.
+   */
+  private remoteSessions(): RemoteSessions & {
+    /**
+     * The contract's `status` plus the children list's cheap read (`{ stateOnly: true }`). The
+     * option is additive and optional: the list passes it once `RemoteSessions` carries it.
+     */
+    status(
+      publicId: string,
+      lines: number,
+      options?: { stateOnly?: boolean },
+    ): Promise<RemoteStatus>;
+  } {
+    return {
+      enabled: () => this.sessionObjectsSetting(),
+      create: (input) => this.createRemoteSession(input),
+      deliver: (publicId, message) => this.deliverToRemote(publicId, message),
+      // `{ stateOnly: true }` is the children list's cheap read: state and nothing else.
+      status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
+        this.remoteStatus(publicId, lines, options),
+      stop: (publicId) => this.stopRemote(publicId),
+    };
+  }
+
+  /**
+   * Create a worker in its own session object: mint its public id, record its home and parent, adopt
+   * the conversation there, write its workspace and config, and deliver its first prompt.
+   *
+   * Idempotent on `spawnKey`, step by step, so a tool call retried after an eviction between any two
+   * of them converges on one child with one first turn: the spawn record and the home are one
+   * storage write, `adopt` and `begin` are idempotent on the same key, and the first prompt carries
+   * one request id. A permanently failed create leaves at most an empty session object and a home
+   * key behind (nothing is deleted, and they are what a retry repairs); the spawn record stays as
+   * the failure's own trace.
+   */
+  /**
+   * The permit for one spawn key, plus the release its holder owes: the entry (and the map slot) is
+   * gone once no create for that key is in flight. Acquiring and releasing are synchronous, so a
+   * create starting after the last release gets a fresh permit rather than a deleted one.
+   */
+  private remoteCreatePermit(spawnKey: string) {
+    let entry = this.remoteCreatePermits.get(spawnKey);
+
+    if (entry === undefined) {
+      entry = { permit: Semaphore.makeUnsafe(1), users: 0 };
+      this.remoteCreatePermits.set(spawnKey, entry);
+    }
+
+    const held = entry;
+
+    held.users += 1;
+
+    return {
+      permit: held.permit,
+      done: () => {
+        held.users -= 1;
+
+        if (held.users === 0) this.remoteCreatePermits.delete(spawnKey);
+      },
+    };
+  }
+
+  private createRemoteSession(input: {
+    spawnKey: string;
+    parentPublicId: string;
+    model: string;
+    thinkingLevel?: string;
+    prompt: string;
+    /** The parent's task text hashed: what the durable claim compares (see createRemoteChild). */
+    contentDigest?: string;
+    requestId: string;
+    workspace: RemoteChildConfig;
+    mode: string;
+    depth: number;
+  }): Promise<{ publicId: string } | { error: string }> {
+    this.ownerOnly();
+
+    // Serialised per spawn key: the key is read before it is written, so concurrent creates for one
+    // key would mint two children. The second waits, then finds the record and answers it. Creates
+    // for other keys run in parallel, so one slow child object delays only its own spawn.
+    const { permit, done } = this.remoteCreatePermit(
+      spawnKeyFor(input.parentPublicId, input.spawnKey),
+    );
+
+    return Effect.runPromise(
+      permit.withPermit(Effect.promise(() => this.createRemoteChild(input))),
+    ).finally(done);
+  }
+
+  private async createRemoteChild(input: {
+    spawnKey: string;
+    parentPublicId: string;
+    model: string;
+    thinkingLevel?: string;
+    prompt: string;
+    /** The parent's task text hashed: what the durable claim compares (see createRemoteChild). */
+    contentDigest?: string;
+    requestId: string;
+    workspace: RemoteChildConfig;
+    mode: string;
+    depth: number;
+  }): Promise<{ publicId: string } | { error: string }> {
+    const key = spawnKeyFor(input.parentPublicId, input.spawnKey);
+    const recorded = await this.ctx.storage.get<{ publicId: string; contentDigest?: string }>(key);
+
+    // A retried create keeps the id it minted: the home and the object's name are already that id.
+    const publicId = recorded?.publicId ?? crypto.randomUUID();
+
+    // The child's own id is only known now: the config and the briefing carry a token where their
+    // branch name goes (session-remote.ts), so both are resolved before the object reads them.
+    const config = resolveRemoteIds(input.workspace, publicId);
+    const prompt = resolveRemoteIds(input.prompt, publicId);
+
+    // The claim lives as long as the spawn does, while the parent's registry entry for the child can
+    // be pruned: a create that reuses the key for different content is the same conflict the
+    // registry answers, not a second child. It compares the parent's task text, not the briefing
+    // above: the briefing changes when the parent's checkout does, and replaying an unchanged
+    // request must still find its worker. A claim or a caller without a digest matches, as a
+    // registry entry without one does.
+    if (
+      recorded?.contentDigest !== undefined &&
+      input.contentDigest !== undefined &&
+      recorded.contentDigest !== input.contentDigest
+    )
+      return { error: "requestId already used with different content or model" };
+
+    // One write: which spawn this is, where the session lives, who its parent is, and the flag the
+    // routing gate reads. Everything after this point is idempotent, so a failure here leaves
+    // nothing an object can't be retried into.
+    await this.ctx.storage.put({
+      [key]: {
+        publicId,
+        ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
+        parentPublicId: input.parentPublicId,
+        model: input.model,
+        createdAt: Date.now(),
+      },
+      [homeKey(publicId)]: sessionObjectName(publicId),
+      [childParentKey(publicId)]: input.parentPublicId,
+      [HOMES_KEY]: true,
+    });
+
+    this.homesRecorded = true;
+
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    const adopted = await stub.adopt({
+      publicId,
+      spawnKey: input.spawnKey,
+      model: input.model,
+      ...(input.thinkingLevel !== undefined && {
+        thinkingLevel: normalizeEffort(input.model, input.thinkingLevel),
+      }),
+      parentPublicId: input.parentPublicId,
+      parentDepth: input.depth,
+    });
+
+    if ("error" in adopted)
+      return { error: adopted.error ?? "The session object refused the adoption" };
+
+    const begun = await stub.begin({
+      spawnKey: input.spawnKey,
+      requestId: input.requestId,
+      prompt,
+      config,
+    });
+
+    if ("error" in begun)
+      return { error: begun.error ?? "The session object refused its first prompt" };
+
+    return { publicId };
+  }
+
+  /** The home object serving a recorded public id, or undefined when no spawn minted one. */
+  private async homeStub(publicId: string) {
+    const home = await this.ctx.storage.get<string>(homeKey(publicId));
+
+    return home === undefined ? undefined : this.env.AGENT.getByName(home);
+  }
+
+  private async deliverToRemote(
+    publicId: string,
+    message: { requestId: string; content: string },
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    this.ownerOnly();
+
+    const stub = await this.homeStub(publicId);
+
+    if (!stub)
+      return {
+        ok: false,
+        error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
+      };
+
+    return stub.deliver(message);
+  }
+
+  private async remoteStatus(
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ): Promise<RemoteStatus> {
+    this.ownerOnly();
+
+    const stub = await this.homeStub(publicId);
+
+    // No home means no child: `owner` minted one for every remote spawn, so this is a fault, not an
+    // idle worker. A list reading it reports the child as unknown.
+    if (!stub) throw new Error(`No session object hosts \`${publicId}\``);
+
+    return stub.status(lines, options.stateOnly === true);
+  }
+
+  private async stopRemote(publicId: string): Promise<{ ok: boolean }> {
+    this.ownerOnly();
+
+    const stub = await this.homeStub(publicId);
+
+    return stub ? stub.stop() : { ok: false };
+  }
+
+  /**
+   * A session object reporting to its parent (`send_to_session`, its one child tool). `owner` is
+   * the only writer of the parent's documents: it verifies the reporting session has a parent
+   * recorded here (so a report can only ever reach the session it was spawned from), reads the
+   * child's evidence through `status`, and submits the report and the parent's last-report time in
+   * one commit, exactly as a local child's report does (Coordination.send).
+   */
+  async childReport(input: { childPublicId: string; requestId: string; message: string }) {
+    this.ownerOnly();
+
+    if (!input.message.trim())
+      return { ok: false as const, error: "Nothing to send (empty message)." };
+
+    const parentPublicId = await this.ctx.storage.get<string>(childParentKey(input.childPublicId));
+
+    if (parentPublicId === undefined)
+      return {
+        ok: false as const,
+        error: `This session has no parent recorded in \`owner\`: \`${input.childPublicId}\` was not spawned here.`,
+      };
+
+    const parent = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(parentPublicId)),
+    );
+
+    if (parent === undefined)
+      return {
+        ok: false as const,
+        error: `The parent session \`${parentPublicId}\` is not hosted here.`,
+      };
+
+    // The same block a local child's report carries: this object computes it from the child's own
+    // transcript, so the parent is told facts, not the worker's summary of them. A child whose
+    // object cannot answer (it was never adopted, or the read failed) still reports: the worker's
+    // words matter more than the block, so the report goes without evidence rather than not at all.
+    const child = await this.homeStub(input.childPublicId);
+
+    const evidence = child
+      ? await child
+          .status(0)
+          .then((view) => ("evidence" in view ? (view.evidence ?? "") : ""))
+          .catch(() => "")
+      : "";
+
+    const now = Date.now();
+
+    await parent.commit(async (tx) => {
+      await parent.submit(tx, {
+        type: "input",
+        content: workerReportMessage({
+          child: input.childPublicId,
+          message: input.message,
+          evidence,
+        }),
+        // The key names the reporting child: task ids are per object's own SQLite, and a delivery id
+        // is the caller's, so two siblings could otherwise present the same one and Pi would drop
+        // the second report as a repeat of the first. The `session-message:` prefix stays, so a
+        // chief's Slack thread still attributes the report to the session the header names.
+        requestId: `session-message:worker:${input.childPublicId}:${input.requestId}`,
+        whenBusy: "steer",
+      });
+
+      const state = await tx.doc(Children, parent.id);
+
+      const record = Object.values(state.children).find(
+        (candidate) => String(candidate.id) === input.childPublicId,
+      );
+
+      if (record) record.lastReportAt = now;
+    }, BACKGROUND_CONTEXT);
+
+    await Effect.runPromise(this.arm({ active: true }));
+
+    return {
+      ok: true as const,
+      deliveryId: input.requestId,
+      message: "Your report reached your parent session.",
+    };
   }
 
   /**
@@ -1216,11 +1698,15 @@ export class Agent extends DurableObject<Env> {
           };
 
           // The completed record replaces the intent in one write: an object either hosts a session
-          // or is adopting one, never both, and a second start reads the same record back.
+          // or is adopting one, never both, and a second start reads the same record back. Its depth
+          // (one hop further out than its parent) lands in that same write and nowhere else, so no
+          // retry can make this session shallower than the spawn that created it.
           yield* attempt("session.adopt.write", () =>
             this.ctx.storage.transaction(async (tx) => {
               await tx.put(ADOPTED_KEY, record);
               await tx.delete(ADOPTING_KEY);
+
+              if (input.parentDepth !== undefined) await tx.put(DEPTH_KEY, input.parentDepth + 1);
             }),
           );
 
@@ -1230,6 +1716,264 @@ export class Agent extends DurableObject<Env> {
         }),
       ),
     );
+  }
+
+  // ── The one adopted session (role `session`) ──
+
+  /**
+   * Write what the spawn built for this session's conversation and deliver its first prompt
+   * (`owner`'s create calls this right after `adopt`). Idempotent on the spawn key and on the
+   * first prompt's request id: a retried create rewrites the same workspace, tools and record and
+   * the library admits the prompt once, so a spawn interrupted between any two steps converges on
+   * one child with one first turn.
+   */
+  begin(input: BeginInput) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (!adopted) return { error: "This object hosts no session yet" };
+
+        if (adopted.spawnKey !== input.spawnKey)
+          return {
+            error: `This object hosts ${adopted.publicId}, not the session this spawn key names`,
+          };
+
+        const conversation = yield* attempt("session.begin.open", () =>
+          this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        if (!conversation) return { error: "The adopted conversation is gone" };
+
+        const { workspace, tools, keepsAskOwner, start, title } = input.config;
+
+        // One commit: where it works, the tools it may use (a read-only parent's allowlist), and
+        // whether it keeps ask_owner — a spawned worker reports to its parent instead. Writing the
+        // same values again is the retry, so nothing here needs a "done" marker of its own.
+        yield* attempt("session.begin.configure", () =>
+          this.harness.commit(async (tx) => {
+            const id = adopted.conversation;
+
+            if (workspace) Object.assign(await tx.doc(ConversationWorkspace, id), workspace);
+
+            const doc = await tx.doc(AgentDoc, id);
+
+            if (tools) doc.tools = [...tools];
+
+            if (!keepsAskOwner) doc.modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
+          }, BACKGROUND_CONTEXT),
+        );
+
+        // Its title: the task's first line (the sidebar row is `owner`'s, a later change). An
+        // existing title (one the session set for itself since) is never overwritten by a retry.
+        yield* attempt("session.begin.title", async () => {
+          const key = sessionMetadataKey(adopted.conversation);
+          const existing = await this.ctx.storage.get<SessionMetadata>(key);
+
+          if (existing?.title !== undefined) return;
+
+          await this.ctx.storage.put(key, { ...existing, title } satisfies SessionMetadata);
+        });
+
+        // The worker start a local spawn records, through the same code (recordChildStart): speed,
+        // auto-fallback and — when the worker model can't run — the fallback it starts on, with its
+        // return index, the alarm that takes an idle worker back to its configured model, and the
+        // one line in its transcript saying why. Recorded before the first prompt, as there.
+        yield* attempt("session.begin.start", () =>
+          this.recordChildStart(adopted.conversation, { spawned: true, ...start }, Date.now()),
+        );
+
+        // The first prompt: one input per request id, so a retried create starts one turn.
+        yield* attempt("session.begin.prompt", () =>
+          conversation.commit(async (tx) => {
+            await conversation.submit(tx, {
+              type: "input",
+              content: input.prompt,
+              requestId: input.requestId,
+              whenBusy: "steer",
+            });
+          }, BACKGROUND_CONTEXT),
+        );
+
+        return { ok: true, publicId: adopted.publicId };
+      }),
+    );
+  }
+
+  /**
+   * Deliver a message to this session's adopted conversation from `owner` (a parent's follow-up,
+   * or a report). Idempotent on `requestId`: the library admits one input per request id, so a
+   * retried delivery doesn't start a second turn.
+   */
+  deliver(input: { requestId: string; content: string }) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (!adopted) return { ok: false as const, error: "This object hosts no session yet" };
+
+        if (!input.content.trim())
+          return { ok: false as const, error: "Nothing to send (empty message)." };
+
+        const conversation = yield* attempt("session.deliver.open", () =>
+          this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        if (!conversation) return { ok: false as const, error: "The adopted conversation is gone" };
+
+        yield* attempt("session.deliver.submit", () =>
+          conversation.commit(async (tx) => {
+            await conversation.submit(tx, {
+              type: "input",
+              content: input.content,
+              requestId: input.requestId,
+              whenBusy: "steer",
+            });
+          }, BACKGROUND_CONTEXT),
+        );
+
+        return { ok: true as const };
+      }),
+    );
+  }
+
+  /**
+   * This session's state for `owner`'s task_status: running, idle or ended on an error, the end of
+   * its last answer, its recent transcript and the facts of its work. Everything is redacted with
+   * `owner`'s secrets before it leaves this object: the secrets are never kept here.
+   *
+   * `stateOnly` is the cheap read a children list makes for each remote child: one live-task check
+   * and no transcript, workspace, evidence or secrets read.
+   *
+   * An object that hosts no session answers an error rather than an idle session: a home recorded
+   * for a create that never finished must not read as a worker that simply has nothing to say.
+   */
+  status(lines = 12, stateOnly = false) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (!adopted) throw new Error("This object hosts no session");
+
+        const working = yield* attempt("session.status.working", () =>
+          this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
+        );
+
+        // The list only asks whether the child is running: no transcript, no evidence, no secrets.
+        if (stateOnly)
+          return { state: working ? ("running" as const) : ("idle" as const), tail: [] };
+
+        const entries = yield* attempt("session.status.transcript", () =>
+          this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
+        );
+
+        const workspace = yield* attempt("session.status.workspace", () =>
+          this.harness.snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        const facts = evidenceFromTranscript(entries);
+
+        const state = working
+          ? ("running" as const)
+          : facts.lastRunError
+            ? ("error" as const)
+            : ("idle" as const);
+
+        const secrets = yield* this.secrets();
+        const config = workspace?.config;
+
+        const evidence = formatHandoffEvidence({
+          sessionId: adopted.publicId,
+          // The evidence block's own states: a session that is not running and did not fail is done.
+          state: working ? "running" : facts.lastRunError ? "error" : "done",
+          files: facts.files,
+          failures: facts.failures,
+          commands: facts.commands,
+          git: facts.git,
+          turns: facts.turns,
+          ...(facts.pr !== undefined && { pr: facts.pr }),
+          ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
+          ...(config && { branch: config.branch, repository: config.repository }),
+          ...(workspace?.sharedWith !== undefined && { shared: true }),
+        });
+
+        const reply = lastReply(entries);
+        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50))).split("\n");
+
+        return {
+          state,
+          ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
+          tail: tailLines.map((line) => redact(line, secrets)),
+          evidence: redact(evidence, secrets),
+        } satisfies RemoteStatus;
+      }),
+    );
+  }
+
+  /**
+   * Abort this session's run in flight (`owner`'s cancel_task for a child that lives here). Answers
+   * whether there was anything to stop: a deliberate stop is recorded first, so what it cuts off is
+   * not logged as a failure of its own.
+   */
+  stop() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (!adopted) return { ok: false };
+
+        const conversation = yield* attempt("session.stop.open", () =>
+          this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        if (!conversation) return { ok: false };
+
+        const working = yield* attempt("session.stop.working", () =>
+          this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
+        );
+
+        if (!working) return { ok: false };
+
+        yield* Effect.promise(() => this.noteStop(adopted.conversation));
+        yield* attempt("session.stop.abort", () =>
+          conversation.abort(BACKGROUND_CONTEXT, { background: true }),
+        );
+
+        return { ok: true };
+      }),
+    );
+  }
+
+  /** The newest `limit` entries of one conversation, oldest first: what `status` reads. */
+  private async recentEntries(id: ConversationId, limit: number) {
+    const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
+
+    if (!conversation) return [];
+
+    const items: EntryRecord[] = [];
+    let cursor: Cursor | undefined;
+
+    do {
+      const page = await conversation.entries(
+        { order: "descending" },
+        200,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+
+      items.push(...page.items);
+      cursor = page.next;
+    } while (cursor && items.length < limit);
+
+    return items.slice(0, limit).reverse();
   }
 
   /** `OwnerServices.credential` for a session object: the stored credential, read-only. */
@@ -1986,6 +2730,63 @@ export class Agent extends DurableObject<Env> {
       },
     } satisfies ToolRegistration;
 
+    // A session object's one child tool: its report to the parent that spawned it. It is built
+    // here because only this object knows the parent `owner` recorded for it, and every other child
+    // tool (CHILD_TOOLS) belongs to the object that owns the child registry.
+    if (this.role === "session") {
+      const reportParameters = obj({
+        id: str({ description: "Your parent session's id: the one that spawned you." }),
+        message: str({
+          minLength: 1,
+          maxLength: 32_768,
+          description: "The message to deliver.",
+        }),
+        delivery_id: opt(
+          str({
+            maxLength: 128,
+            description: "Optional caller-generated correlation id: a repeat delivers once.",
+          }),
+        ),
+      });
+
+      this.sessionReportTool = {
+        name: "send_to_session",
+        description:
+          "Report back to the parent session that spawned you with send_to_session; it is the only session this one can reach. A report gets a server-computed evidence block appended and delivers once per delivery_id.",
+        parameters: reportParameters,
+        replay: "safe",
+        executionMode: "sequential",
+        execute: async (
+          { id, message, delivery_id }: { id: string; message: string; delivery_id?: string },
+          api,
+        ) => {
+          const text = (value: string) => ({ output: [{ type: "text" as const, text: value }] });
+          const adopted = this.adopted;
+          const parent = adopted?.parentPublicId;
+
+          if (adopted === undefined || parent === undefined)
+            return text("This session has no parent session to report to.");
+
+          if (id.trim() !== parent)
+            return text(
+              `This session can only report to its parent session (\`${parent}\`); \`${id}\` is not it.`,
+            );
+
+          const result = await this.env.AGENT.getByName("owner").childReport({
+            childPublicId: adopted.publicId,
+            requestId: delivery_id?.trim() || `tool:${api.taskId}`,
+            message,
+          });
+
+          return text(
+            result.ok
+              ? `Delivery \`${result.deliveryId}\` status=delivered: ${result.message}`
+              : result.error,
+          );
+        },
+      } satisfies ToolRegistration;
+    }
+
     const tools: ToolRegistration[] = [
       shell,
       shellJobs,
@@ -2090,7 +2891,10 @@ export class Agent extends DurableObject<Env> {
           };
         },
       } satisfies ToolRegistration,
-      ...coordination.tools(),
+      // The registry never holds two tools of one name: a session object's own send_to_session
+      // replaces the coordination one, which needs the child registry `owner` keeps.
+      ...coordination.tools().filter((tool) => tool.name !== this.sessionReportTool?.name),
+      ...(this.sessionReportTool === undefined ? [] : [this.sessionReportTool]),
       ...this.scheduler.tools(),
       ...this.ciWaiter.tools(),
     ];
