@@ -94,7 +94,10 @@ function answers(name: string, homes: Homes, served: Served[]) {
     prompt: async (id: string) => {
       record("prompt");
 
-      return { accepted: id };
+      // `owner` has no conversation for a public id it never minted (a spawned session's), so its
+      // prompt answers not-found and the route returns 404; a session object hosts the one it
+      // adopted. A message never lands in a different conversation.
+      return name === "owner" ? undefined : { accepted: id };
     },
     abort: async (id: string) => {
       record("abort");
@@ -403,33 +406,77 @@ describe("agentFor", () => {
     expect(served.at(-1)).toEqual({ object: "session-90005", operation: "transcript" });
   });
 
-  it("re-checks the gate on a write, so a session spawned after a cached 'no homes' is not misrouted", async () => {
+  it("asks the gate at most once per five seconds while nothing is homed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    // A read while nothing is homed caches "no homes" for a minute and asks no per-session lookup.
+    expect((await call(env, "/api/sessions/90006")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+
+    const message = () =>
+      call(env, "/api/sessions/90006/messages", {
+        method: "POST",
+        body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+      });
+
+    // A write inside five seconds trusts the cached answer: owner answers not-found, no gate call.
+    vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(1);
+
+    // Five seconds on, one write asks again (still false), and the next seconds trust that answer.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:09.000Z"));
+    expect((await message()).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+  });
+
+  it("sends a message recorded inside the window to owner's not-found, never another conversation", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
     const homes = new Homes();
     const { env, served } = fakeAgent(homes);
 
-    // While nothing is homed, a read caches "no homes" for a minute and asks no per-session lookup.
-    expect((await call(env, "/api/sessions/90006")).status).toBe(200);
+    // The gate is asked false by a read, and the deployment's first home is recorded afterwards.
+    expect((await call(env, "/api/sessions/90007")).status).toBe(200);
     expect(homes.gateAsked).toBe(1);
-    expect(homes.lookups).toEqual([]);
 
-    // `owner` records the first home. A read may still be served by owner for up to a minute...
-    homes.record("90006");
+    homes.record("90007");
 
-    expect((await call(env, "/api/sessions/90006")).status).toBe(200);
-    expect(served.at(-1)).toEqual({ object: "owner", operation: "transcript" });
+    // Inside five seconds the write still reaches owner, which answers not-found: the sender sees an
+    // error and no conversation accepts the message.
+    vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
 
-    // ... but a write asks the gate again, so its first message cannot land on owner.
-    const message = await call(env, "/api/sessions/90006/messages", {
+    const early = await call(env, "/api/sessions/90007/messages", {
       method: "POST",
       body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
     });
 
-    expect(message.status).toBe(202);
+    expect(early.status).toBe(404);
+    expect(await early.json()).toEqual({ error: "Session not found" });
+    expect(served.at(-1)).toEqual({ object: "owner", operation: "prompt" });
+    expect(homes.gateAsked).toBe(1);
+
+    // Once the cached answer expires, the same write reaches the session's object instead.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+
+    const late = await call(env, "/api/sessions/90007/messages", {
+      method: "POST",
+      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    });
+
+    expect(late.status).toBe(202);
+    expect(served.at(-1)).toEqual({ object: "session-90007", operation: "prompt" });
     expect(homes.gateAsked).toBe(2);
-    expect(served.at(-1)).toEqual({ object: "session-90006", operation: "prompt" });
   });
 });
 
@@ -641,7 +688,7 @@ describe("Worker routes through a real Agent object", () => {
     );
 
     // The gate's "no homes" answer is cached briefly, so the request still reaches owner for a
-    // moment. (A write would re-check it; this is a read.)
+    // moment. (A write inside five seconds would too; this is a read, trusted for a minute.)
     expect((await transcript()).status).toBe(200);
 
     // The object named `session-<id>` hosts nothing yet, so the route's own 404 proves the request
@@ -650,5 +697,50 @@ describe("Worker routes through a real Agent object", () => {
     vi.setSystemTime(new Date(Date.now() + 61_000));
 
     expect((await transcript()).status).toBe(404);
+  });
+
+  it("answers not-found for a write inside the gate's five-second window, touching no conversation", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    // The owner's own session, whose transcript must not gain the message below.
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id: ownerSession } = await created.json<{ id: string }>();
+    const transcript = () => SELF.fetch(`https://worker/api/sessions/${ownerSession}`, { headers });
+
+    // Pin the clock at real now, then ask the gate (false) with a read: the write lands four seconds
+    // later, inside the window a write may still trust the cached "no homes".
+    const t0 = Date.now();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+
+    const before = await (await transcript()).text();
+
+    // The deployment's first home, as `createRemoteSession` records it: a spawned session's UUID.
+    const spawned = crypto.randomUUID();
+
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(spawned)]: sessionObjectName(spawned),
+        "homes:any": true,
+      }),
+    );
+
+    vi.setSystemTime(t0 + 4_000);
+
+    // Inside the window the message reaches owner, which knows no such session: the sender sees a
+    // 404, and the owner's own conversation is untouched — it is never another conversation's input.
+    const message = await SELF.fetch(`https://worker/api/sessions/${spawned}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: "must not land", requestId: crypto.randomUUID() }),
+    });
+
+    expect(message.status).toBe(404);
+    expect(await message.json()).toEqual({ error: "Session not found" });
+    expect(await (await transcript()).text()).toBe(before);
   });
 });
