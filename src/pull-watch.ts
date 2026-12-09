@@ -1,5 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineDoc, type Harness } from "@earendil-works/pi-durable";
+import {
+  defineDoc,
+  InboxDoc,
+  LiveDoc,
+  type ConversationId,
+  type Harness,
+  type SubmissionId,
+} from "@earendil-works/pi-durable";
+import { REVIEW_WAIT_MS } from "./ci-wait";
 
 /**
  * A durable watch on a draft pull request a session opened, independent of any session's single
@@ -54,19 +62,17 @@ export type PullWatchRecord = {
   headSince?: number;
   /** When the watch last read the pull request, for the sweep's oldest-first order. */
   evaluatedAt?: number;
+  /** Consecutive evaluations that could not read or deliver this watch. */
+  failures?: number;
   /** The message already delivered at a rung, and whether its run has ended since. */
-  delivered?: Partial<
-    Record<"session" | "parent", { signature: string; at: number; ended: boolean }>
-  >;
-  /** A session at the current rung whose run failed: it is unavailable, so the watch moves up. */
-  failed?: string;
+  submission?: SubmissionId;
 };
 
-/** One watch document: every live watch plus when owner entries without one were last checked. */
+/** Live watches and the resume point for the bounded scan of existing ownership keys. */
 export type PullWatchDocState = {
   watches: Record<string, PullWatchRecord>;
-  /** `pr-owner` entries with no watch whose pull request was read, and when. */
-  checked?: Record<string, number>;
+  cursor?: string;
+  nextScan?: number;
 };
 
 export const PullWatches = defineDoc<PullWatchDocState>({
@@ -81,19 +87,217 @@ export const PullWatches = defineDoc<PullWatchDocState>({
 export const pullWatchKey = (repository: string, number: number) =>
   `${repository.toLowerCase()}#${number}`;
 
+type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener">;
+
+type Read = { head: string; problems: string[]; awaitingReview: boolean };
+
+export const DRAFT_WATCH_INTERVAL = 120_000;
+
+/** GitHub reads happen outside Pi transactions. Admission of an input and the receipt for
+ * that rung commit together, so a restart never loses or duplicates a delivery. */
+export class DraftWatch {
+  constructor(
+    private readonly harness: Harness,
+    private readonly storage: DurableObjectStorage,
+    private readonly read: (pull: Pull) => Promise<Read | undefined>,
+    private readonly availability: (
+      id: ConversationId,
+      pull: Pull,
+    ) => Promise<"available" | "busy" | "unavailable">,
+  ) {}
+
+  async opened(pull: Pull) {
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(PullWatches);
+      doc.watches[pullWatchKey(pull.repository, pull.number)] ??= {
+        ...pull,
+        stage: "session",
+        problems: [],
+      };
+    }, BACKGROUND_CONTEXT);
+  }
+
+  async sweep(now: number) {
+    const state = await this.harness.snapshot(PullWatches, BACKGROUND_CONTEXT);
+
+    const candidates = Object.values(state?.watches ?? {})
+      .sort((a, b) => (a.evaluatedAt ?? 0) - (b.evaluatedAt ?? 0))
+      .slice(0, 3);
+
+    // Reserve one slot per pass for old ownership keys, even when live watches are busy.
+    // After a complete scan, give closed PRs six hours before checking for reopened drafts.
+    if ((state?.nextScan ?? 0) <= now) {
+      const entries = await this.storage.list<ConversationId>({
+        prefix: "pr-owner:",
+        limit: 1,
+        ...(state?.cursor && { startAfter: state.cursor }),
+      });
+
+      const entry = entries.entries().next().value;
+
+      if (entry) {
+        const [key, id] = entry;
+        const split = key.lastIndexOf("#");
+        const repository = key.slice("pr-owner:".length, split);
+        const number = Number(key.slice(split + 1));
+
+        if (!state?.watches[pullWatchKey(repository, number)])
+          candidates.push({
+            repository,
+            number,
+            opener: String(id),
+            stage: "session",
+            problems: [],
+          });
+      }
+
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(PullWatches);
+
+        if (entry) doc.cursor = entry[0];
+        else {
+          delete doc.cursor;
+          doc.nextScan = now + 6 * 3_600_000;
+        }
+      }, BACKGROUND_CONTEXT);
+    }
+
+    for (const pull of candidates) {
+      const key = pullWatchKey(pull.repository, pull.number);
+
+      try {
+        const read = await this.read(pull);
+        await this.evaluate(key, pull, read, now);
+      } catch (error) {
+        console.warn("draft_watch_evaluate_failed", { key, error: String(error) });
+        // A failed read is not proof of closure or readiness. Rotate past it, retry later.
+        await this.harness.commit(async (tx) => {
+          const watch = (await tx.doc(PullWatches)).watches[key];
+
+          if (!watch) return;
+          watch.evaluatedAt = now;
+          watch.failures = (watch.failures ?? 0) + 1;
+        }, BACKGROUND_CONTEXT);
+        continue;
+      }
+
+      if (pull.failures)
+        await this.harness.commit(async (tx) => {
+          const watch = (await tx.doc(PullWatches)).watches[key];
+
+          if (watch) delete watch.failures;
+        }, BACKGROUND_CONTEXT);
+    }
+
+    const updated = await this.harness.snapshot(PullWatches, BACKGROUND_CONTEXT);
+
+    return Object.keys(updated?.watches ?? {}).length
+      ? now + DRAFT_WATCH_INTERVAL
+      : Math.max(now + DRAFT_WATCH_INTERVAL, updated?.nextScan ?? 0);
+  }
+
+  private async evaluate(key: string, pull: Pull, read: Read | undefined, now: number) {
+    const stage = await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(PullWatches);
+
+      if (!read) {
+        delete doc.watches[key];
+
+        return;
+      }
+
+      doc.watches[key] ??= { ...pull, stage: "session", problems: [] };
+      // Re-read through the document proxy: on adoption the assignment returns its plain
+      // initializer, whose subsequent mutations would not be recorded by the transaction.
+      const watch = doc.watches[key];
+      const newHead = watch.head !== read.head;
+
+      if (newHead) watch.headSince = now;
+
+      const problems = [
+        ...read.problems,
+        ...(read.awaitingReview ? ["the automatic review of this head has not posted"] : []),
+      ];
+
+      if (newHead || JSON.stringify(problems) !== JSON.stringify(watch.problems)) {
+        watch.stage = "session";
+        delete watch.stuckSince;
+        delete watch.submission;
+      }
+
+      watch.head = read.head;
+      watch.problems = problems;
+      watch.evaluatedAt = now;
+
+      if (
+        read.awaitingReview &&
+        !read.problems.length &&
+        now - (watch.headSince ?? now) < REVIEW_WAIT_MS
+      )
+        return;
+
+      return watch.stage;
+    }, BACKGROUND_CONTEXT);
+
+    if (!stage || stage === "owner") return;
+    // SAFETY: opener comes from the durable pr-owner key, written with the conversation id.
+    const opener = Number(pull.opener) as ConversationId;
+
+    const target =
+      stage === "session"
+        ? opener
+        : await this.harness.commit(
+            async (tx) => (await tx.conversation(opener))?.owner?.conversationId,
+            BACKGROUND_CONTEXT,
+          );
+
+    const conversation = target && (await this.harness.conversation(target, BACKGROUND_CONTEXT));
+    const available = conversation ? await this.availability(conversation.id, pull) : "unavailable";
+
+    if (available === "busy") return;
+    await this.harness.commit(async (tx) => {
+      const watch = (await tx.doc(PullWatches)).watches[key];
+
+      if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
+
+      if (conversation && available === "available") {
+        const live = await tx.doc(LiveDoc, conversation.id);
+        const inbox = await tx.doc(InboxDoc, conversation.id);
+
+        if (live.run || inbox.items.length) return;
+
+        if (!watch.submission) {
+          watch.submission = await conversation.submit(tx, {
+            type: "input",
+            content: `[Draft pull request watch] ${key} is still a draft. ${stage === "parent" ? "The session that opened it could not finish; you are its parent." : "This session opened it."} Read the current PR, checks and trusted review findings. Finish the requested change and verify it before marking it ready with github mark_pull_request_ready. If blocked on an owner decision, raise the specific blocker.`,
+          });
+
+          return;
+        }
+
+        const receipt = await tx.submission(watch.submission);
+
+        if (receipt?.status === "queued" || receipt?.status === "placed") return;
+      }
+
+      delete watch.submission;
+      watch.stage = stage === "session" ? "parent" : "owner";
+
+      if (watch.stage === "owner") watch.stuckSince = now;
+    }, BACKGROUND_CONTEXT);
+  }
+}
+
 /** The one line the owner is shown for a watch that reached the terminal rung. */
 export function stuckReason(state: PullWatchState) {
-  const what =
-    state.problems.length === 0
-      ? "nothing blocks it but nobody marked it ready"
-      : state.problems.join("; ");
-
-  return `Draft pull request ${state.repository}#${state.number} is stuck: ${what}`;
+  return state.problems.length === 0
+    ? "nothing blocks it but nobody marked it ready"
+    : state.problems.join("; ");
 }
 
 /**
  * The watches at stage "owner": the pull requests that must be shown to the owner as stuck.
- * W3 renders them; nothing here writes to the owner.
+ * The owner Feed renders these even if the opening session has been archived.
  */
 export async function stuckPulls(
   harness: Harness,
@@ -102,14 +306,19 @@ export async function stuckPulls(
   const state = await harness.snapshot(PullWatches, context);
 
   return Object.values(state?.watches ?? {})
-    .filter((watch) => watch.stage === "owner")
+    .filter((watch) => watch.stage === "owner" || (watch.failures ?? 0) >= 3)
     .map((watch) => {
       const shown: PullWatchState = {
         repository: watch.repository,
         number: watch.number,
         opener: watch.opener,
-        stage: watch.stage,
-        problems: watch.problems,
+        stage: "owner",
+        problems:
+          (watch.failures ?? 0) >= 3
+            ? [
+                "Dolly could not verify this draft after repeated attempts. Check its current state and repository access.",
+              ]
+            : watch.problems,
       };
 
       if (watch.head !== undefined) shown.head = watch.head;

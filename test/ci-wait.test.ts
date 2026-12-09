@@ -95,7 +95,13 @@ type WaitArguments = {
   timeout_minutes?: number;
 };
 
-const call = (name: string, input: WaitArguments | typeof openPull) =>
+const call = (
+  name: string,
+  input:
+    | WaitArguments
+    | typeof openPull
+    | { operation: { action: "mark_pull_request_ready"; repository: string; number: number } },
+) =>
   sse({
     type: "function_call",
     id: `fc_${name}`,
@@ -177,6 +183,7 @@ type FakeGitHub = {
   reviewReads: number;
   /** The sidebar's summary read fails like a GitHub outage while set. */
   summaryDown?: boolean;
+  pullUnavailable?: boolean;
 };
 
 type FakeReview = {
@@ -276,6 +283,31 @@ let modelCalls = 0;
 
 function fakeGitHub(url: URL, init?: RequestInit) {
   const path = url.pathname;
+
+  if (path === "/graphql" && String(init?.body).includes("markPullRequestReadyForReview")) {
+    github.pull.draft = false;
+
+    return Response.json({
+      data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } },
+    });
+  }
+
+  if (
+    path === "/graphql" &&
+    String(init?.body).includes("reviewThreads(first: 100, after: $after)")
+  ) {
+    const graph = reviewGraph().data.repository.pullRequest.reviewThreads;
+
+    return Response.json({
+      data: {
+        repository: {
+          pullRequest: {
+            reviewThreads: { ...graph, pageInfo: { hasNextPage: false, endCursor: null } },
+          },
+        },
+      },
+    });
+  }
 
   if (
     path === "/graphql" &&
@@ -411,8 +443,12 @@ function fakeGitHub(url: URL, init?: RequestInit) {
 
   if (path === `/repos/${repository}/pulls/8`) github.pulls += 1;
 
+  if (path === `/repos/${repository}/pulls/8` && github.pullUnavailable)
+    return Response.json({ message: "GitHub unavailable" }, { status: 503 });
+
   if (path === `/repos/${repository}/pulls/8`)
     return Response.json({
+      node_id: "PR_8",
       state: github.pull.state,
       merged: github.pull.merged,
       draft: github.pull.draft === true,
@@ -587,6 +623,7 @@ beforeEach(async () => {
   github.threads = [];
   github.reviewReads = 0;
   github.summaryDown = false;
+  github.pullUnavailable = false;
   modelCalls = 0;
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
@@ -1321,6 +1358,93 @@ it("opening a pull request subscribes the session to its checks, unasked", async
   expect(wakes[0]).toContain("then mark it ready with github mark_pull_request_ready");
   expect(wakes[0]).toContain("a pull request in draft is not ready however green its checks are");
   expect(wakes[0]).toContain("put it back with github convert_pull_request_to_draft");
+});
+
+it("keeps a draft watched after the worker's CI wait is cancelled, escalates once and clears the owner's feed on readiness", async () => {
+  github.pull.draft = true;
+  github.checks = [done("build", "success")];
+  model = ({ lastIsTool, lastUser }) => {
+    if (lastIsTool) return answer("Opened the draft");
+
+    if (lastUser.includes("[Draft pull request watch]")) return answer("Left in draft");
+
+    return call("github", openPull);
+  };
+
+  const parent = await root();
+
+  const created = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Open a draft", requestId: crypto.randomUUID() }),
+  });
+
+  expect(created.status).toBe(202);
+  const { id } = await created.json<{ id: string }>();
+  await expect.poll(() => transcript(id)).toContain("Opened the draft");
+  await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
+
+  const stuck = async () =>
+    (await SELF.fetch("https://worker/api/integrations/github/stuck-pulls", { headers })).json();
+
+  await at(125_000);
+  await expect.poll(() => transcript(id)).toContain("Left in draft");
+  await at(250_000);
+  await at(375_000);
+  await expect.poll(() => transcript(parent)).toContain("Left in draft");
+  await at(500_000);
+  expect(await stuck()).toEqual([
+    { repository, number: 8, reason: "nothing blocks it but nobody marked it ready" },
+  ]);
+  const calls = modelCalls;
+  github.pullUnavailable = true;
+  await at(625_000);
+  await at(750_000);
+  await at(875_000);
+  expect(await stuck()).toEqual([
+    { repository, number: 8, reason: expect.stringContaining("could not verify") },
+  ]);
+  github.pullUnavailable = false;
+  await at(1_000_000);
+  expect(modelCalls).toBe(calls);
+  github.pull.sha = "b".repeat(40);
+  await at(1_125_000);
+  expect(await stuck()).toEqual([]);
+  await expect.poll(() => modelCalls).toBeGreaterThan(calls);
+  github.pull.draft = false;
+  const after = modelCalls;
+  await at(1_250_000);
+  await at(1_375_000);
+  expect(await stuck()).toEqual([]);
+  expect(modelCalls).toBe(after);
+});
+
+it("adopts a pre-existing owned draft after eviction and lets the opener use the ready gate", async () => {
+  const id = await root();
+  github.pull.draft = true;
+  github.checks = [done("build", "success")];
+  model = ({ lastIsTool, toolOutput }) =>
+    lastIsTool
+      ? answer(`Gate: ${toolOutput}`)
+      : call("github", { operation: { action: "mark_pull_request_ready", repository, number: 8 } });
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const opener = await state.storage.get<number>(`session:${id}`);
+
+    if (opener === undefined) throw new Error("Missing session");
+    await state.storage.put(`pr-owner:${repository}#8`, opener);
+  });
+  // An idle object may have no alarm before the upgrade. Its first request after eviction
+  // discovers the ownership key and schedules the initial sweep.
+  await abortAllDurableObjects();
+  await transcript(id);
+  expect(await alarm()).not.toBeNull();
+  await at(125_000);
+  await expect.poll(() => transcript(id)).toContain("Gate:");
+  expect(github.pull.draft).toBe(false);
+  const calls = modelCalls;
+  await at(250_000);
+  await at(375_000);
+  expect(modelCalls).toBe(calls);
 });
 
 it("opening a pull request leaves an explicit wait in place", async () => {

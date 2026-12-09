@@ -62,6 +62,7 @@ import { formatHandoffEvidence } from "./child-report";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
+import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationPatch,
   AutomationRunDoc,
@@ -354,7 +355,12 @@ import {
   type ListGeneration,
 } from "./session-list-generation";
 import { listProof } from "./session-list-proof";
-import { recordSessionStatus, type PendingWork } from "./session-status";
+import {
+  recordSessionStatus,
+  sessionStatusKey,
+  type SessionStatus,
+  type PendingWork,
+} from "./session-status";
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import {
@@ -691,6 +697,35 @@ export class Agent extends DurableObject<Env> {
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
+  private draftWatchAt = Infinity;
+
+  private draftWatch() {
+    return new DraftWatch(
+      this.harness,
+      this.ctx.storage,
+      async ({ repository, number }) => {
+        const automatic = !!(await this.reviewAutomation());
+
+        return Effect.runPromise(
+          Effect.flatMap(GitHub, (github) =>
+            github.draftWatchRead(repository, number, automatic),
+          ).pipe(Effect.provide(this.services)),
+        );
+      },
+      async (id, pull) => {
+        const meta = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(id));
+
+        if (meta?.archived || (await this.isReadOnly(id))) return "unavailable";
+        const status = await this.ctx.storage.get<SessionStatus>(sessionStatusKey(id));
+
+        if (status?.ask && status.at >= (meta?.promptedAt ?? 0)) return "busy";
+
+        return (await this.ciWaiter.watchingPull(id, pull.repository, pull.number))
+          ? "busy"
+          : "available";
+      },
+    );
+  }
   private automations!: Automations;
   /** The earliest pending automation fire, folded into the alarm (automations.ts). */
   private automationWake: number | undefined;
@@ -894,6 +929,13 @@ export class Agent extends DurableObject<Env> {
     // arming, so an evicted object still returns a session on time. Start-up reads the index only,
     // never the sessions' metadata.
     yield* Effect.promise(() => this.resumeFallbackReturns());
+    this.draftWatchAt = yield* Effect.promise(
+      async () =>
+        (await this.ctx.storage.get<number>("draft-watch:next")) ??
+        ((await this.ctx.storage.list({ prefix: "pr-owner:", limit: 1 })).size
+          ? Date.now()
+          : Infinity),
+    );
     yield* this.arm({ active: true });
 
     this.listGeneration = yield* attempt("sessions.version.restore", () =>
@@ -3048,7 +3090,13 @@ export class Agent extends DurableObject<Env> {
           ...[...this.fallbackReturns.values()].map((entry) => entry.at),
         );
 
-        const at = Math.min(harnessAt ?? Infinity, automationAt, sessionListAt, fallbackAt);
+        const at = Math.min(
+          harnessAt ?? Infinity,
+          automationAt,
+          sessionListAt,
+          fallbackAt,
+          this.draftWatchAt,
+        );
 
         yield* at === Infinity
           ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
@@ -3074,6 +3122,24 @@ export class Agent extends DurableObject<Env> {
 
         yield* this.fireAutomations();
         yield* Effect.promise(() => this.sessionListAlarm());
+
+        if (this.draftWatchAt <= now) {
+          // Keep the retry on the shared alarm while the sweep is reading GitHub.
+          this.draftWatchAt = Infinity;
+          let next = now + DRAFT_WATCH_INTERVAL;
+
+          try {
+            yield* this.arm({ active: true });
+            next = yield* Effect.promise(() => this.draftWatch().sweep(now));
+          } finally {
+            // Opening a PR during this sweep may already have requested an earlier pass.
+            this.draftWatchAt = Math.min(next, this.draftWatchAt);
+            yield* Effect.promise(() =>
+              this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
+            );
+          }
+        }
+
         yield* this.arm(this.harness.wake());
       }),
     );
@@ -3480,6 +3546,14 @@ export class Agent extends DurableObject<Env> {
         },
         // The other direction, for handing the PR's review findings back to this session.
         [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
+        "draft-watch:next": Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL),
+      });
+      this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+      await Effect.runPromise(this.arm(this.harness.wake()));
+      await this.draftWatch().opened({
+        repository: input.operation.repository,
+        number: reply.result.number,
+        opener: String(id),
       });
 
       // Subscribe the session to its own PR's checks, so failing CI comes back here unasked.
@@ -3514,6 +3588,16 @@ export class Agent extends DurableObject<Env> {
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.configureWebhook(input)));
+  }
+
+  async stuckDraftPulls() {
+    const secrets = await this.titleSecrets();
+
+    return (await stuckPulls(this.harness)).map((watch) => ({
+      repository: watch.repository,
+      number: watch.number,
+      reason: redact(stuckReason(watch), secrets),
+    }));
   }
 
   async githubThreads() {

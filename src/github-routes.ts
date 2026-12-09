@@ -171,6 +171,14 @@ githubRoutes.post("/api/integrations/github/execute", async (c) => {
   );
 });
 
+githubRoutes.get("/api/integrations/github/stuck-pulls", async (c) =>
+  c.json(
+    await Effect.runPromise(
+      rpc("github.stuckPulls", async () => await c.env.AGENT.getByName("owner").stuckDraftPulls()),
+    ),
+  ),
+);
+
 githubRoutes.get("/api/integrations/github/threads", async (c) =>
   c.json(
     await Effect.runPromise(
