@@ -1,8 +1,10 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject, SELF } from "cloudflare:test";
-import { expect, it, vi } from "vite-plus/test";
+import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { Effect } from "effect";
 import { HOUR_KEY_PREFIX, RowsMeter, type RowsReport } from "../src/rows-meter";
 import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
 
 /**
  * The meter on a real Durable Object SQLite storage. A fresh object keeps the Agent instance's own
@@ -381,6 +383,191 @@ it("labels a live list build with its caller's scope, never the HTTP route", asy
 
       expect(keys.some((key) => key.caller === "tool:dolly")).toBe(true);
       expect(keys.some((key) => key.caller === "route:sessions")).toBe(false);
+    },
+  );
+});
+
+it("attributes statements run inside an Effect to the scope", async () => {
+  await withMeter(async (meter) => {
+    await meter.scope("test:effect", () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          yield* Effect.sleep(5);
+          meter.sql.exec("SELECT 1 AS one").toArray();
+        }),
+      ),
+    );
+
+    expect(meter.snapshot().keys.some((key) => key.caller === "test:effect")).toBe(true);
+  });
+});
+
+it("caps the keys one stored hour keeps and sums the rest into other", async () => {
+  await withMeter(async (meter, storage) => {
+    // 205 distinct statement descriptions: 205 distinct tables, so 205 distinct keys.
+    for (let index = 0; index < 205; index++)
+      meter.sql.exec(`CREATE TABLE meter_cap_${index} (x INTEGER)`);
+
+    await meter.flush();
+
+    const hours = [
+      ...(
+        await storage.list<{ total: unknown; other: { statements: number }; keys: unknown[] }>({
+          prefix: HOUR_KEY_PREFIX,
+        })
+      ).values(),
+    ];
+
+    expect(hours).toHaveLength(1);
+    expect(hours[0]?.keys).toHaveLength(200);
+    expect(hours[0]?.other.statements).toBe(5);
+
+    const report = await meter.report(1);
+
+    expect(report.hours[0]?.keys).toHaveLength(200);
+    expect(report.hours[0]?.other.statements).toBe(5);
+    // The hour's totals stay exact: the visible keys plus the overflow.
+    expect(
+      (report.hours[0]?.keys.reduce((sum, key) => sum + key.statements, 0) ?? 0) +
+        (report.hours[0]?.other.statements ?? 0),
+    ).toBe(205);
+  });
+});
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** A completed Codex response with one assistant message, as the faked provider returns it. */
+const codexAnswer = (text: string) =>
+  new Response(
+    [
+      {
+        type: "response.created",
+        response: { id: "resp_test", status: "in_progress", output: [] },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "message",
+          id: "msg_test",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text, annotations: [] }],
+        },
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_test",
+          status: "completed",
+          output: [],
+          usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+        },
+      },
+    ]
+      .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+      .join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+
+let roots: string[] = [];
+
+afterEach(async () => {
+  for (const id of roots)
+    await SELF.fetch(`https://worker/api/sessions/${id}/abort`, { method: "POST", headers });
+
+  roots = [];
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+});
+
+it("labels a real model run's statements with run", async () => {
+  await signIn();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  // The real Worker, Agent object and Pi harness; only the model's HTTP responses are faked.
+  mockFetch(async () => codexAnswer("Done: the row meter ran."));
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  roots.push(id);
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Rows meter run", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  await expect
+    .poll(
+      async () => {
+        const listed = await (
+          await SELF.fetch("https://worker/api/sessions", { headers })
+        ).json<{ id: string; running?: boolean; status?: { text?: string } }[]>();
+
+        const session = listed.find((one) => one.id === id);
+
+        return Boolean(session && !session.running && session.status?.text);
+      },
+      { timeout: 8000 },
+    )
+    .toBe(true);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const run = agent["rows"].snapshot().keys.filter((key) => key.caller === "run");
+
+    expect(run.length).toBeGreaterThan(0);
+    expect(run.reduce((sum, key) => sum + key.statements, 0)).toBeGreaterThan(1);
+  });
+});
+
+it("starts a fresh window in the new hour after an empty window was flushed at the boundary", async () => {
+  await runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (_agent, state) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      try {
+        vi.setSystemTime(new Date("2026-01-08T10:59:58.000Z"));
+        const meter = new RowsMeter(state.storage);
+
+        meter.sql.exec("CREATE TABLE meter_roll (x INTEGER)");
+        await meter.flush();
+        expect(meter.snapshot().keys).toHaveLength(0);
+
+        // The window is empty at the rollover: the first statement after it must still start the
+        // new hour, not merge into the previous one.
+        vi.setSystemTime(new Date("2026-01-08T11:00:01.000Z"));
+        meter.sql.exec("INSERT INTO meter_roll (x) VALUES (1)");
+        await meter.flush();
+
+        const hours = [...(await state.storage.list({ prefix: HOUR_KEY_PREFIX })).keys()].sort();
+
+        expect(hours).toEqual([
+          `${HOUR_KEY_PREFIX}2026-01-08T10:00:00.000Z`,
+          `${HOUR_KEY_PREFIX}2026-01-08T11:00:00.000Z`,
+        ]);
+        expect(
+          (await state.storage.get<{ total: { statements: number } }>(hours[0] ?? ""))?.total
+            .statements,
+        ).toBe(1);
+        expect(
+          (await state.storage.get<{ total: { statements: number } }>(hours[1] ?? ""))?.total
+            .statements,
+        ).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 });

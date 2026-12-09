@@ -5905,7 +5905,7 @@ export class Agent extends DurableObject<Env> {
   };
 
   configureSession(id: string, settings: typeof SessionSettings.Type) {
-    return this.rows.scope("route:other", () => this.applySessionSettings(id, settings));
+    return this.rows.scopeOuter("route:other", () => this.applySessionSettings(id, settings));
   }
 
   private applySessionSettings(id: string, settings: typeof SessionSettings.Type) {
@@ -6096,7 +6096,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   createSession(input: typeof NewSession.Type) {
-    return this.rows.scope("route:other", () => this.startSession(input));
+    return this.rows.scopeOuter("route:other", () => this.startSession(input));
   }
 
   private startSession(input: typeof NewSession.Type) {
@@ -7059,7 +7059,7 @@ export class Agent extends DurableObject<Env> {
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
   async sessionRow(id: string) {
-    return this.rows.scope("route:sessions", () => this.buildSessionRow(id));
+    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
   }
 
   private async buildSessionRow(id: string) {
@@ -7085,7 +7085,7 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
-    return this.rows.scope("route:sessions", () => this.pageSessions(scope, validators));
+    return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
   }
 
   private async pageSessions(
@@ -8111,7 +8111,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
   ) {
-    return this.rows.scope("route:other", () => this.changeSession(id, patch));
+    return this.rows.scopeOuter("route:other", () => this.changeSession(id, patch));
   }
 
   private async changeSession(
@@ -9381,7 +9381,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   transcript(id: string) {
-    return this.rows.scope("route:transcript", () => this.readTranscript(id));
+    return this.rows.scopeOuter("route:transcript", () => this.readTranscript(id));
   }
 
   private readTranscript(id: string) {
@@ -9407,7 +9407,7 @@ export class Agent extends DurableObject<Env> {
 
   /** Entries older than a view's window, redacted like the view, for scrolling back past it. */
   history(id: string, through: number, limit: number) {
-    return this.rows.scope("route:transcript", () => this.readHistory(id, through, limit));
+    return this.rows.scopeOuter("route:transcript", () => this.readHistory(id, through, limit));
   }
 
   private readHistory(id: string, through: number, limit: number) {
@@ -9428,7 +9428,7 @@ export class Agent extends DurableObject<Env> {
 
   /** Every prompt at or before `through`, redacted like the view, for the rail to reach unloaded turns. */
   prompts(id: string, through: number) {
-    return this.rows.scope("route:transcript", () => this.readPrompts(id, through));
+    return this.rows.scopeOuter("route:transcript", () => this.readPrompts(id, through));
   }
 
   private readPrompts(id: string, through: number) {

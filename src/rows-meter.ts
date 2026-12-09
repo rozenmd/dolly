@@ -51,6 +51,8 @@ export type RowsHour = {
   hour: string;
   since: string;
   total: RowsCounters;
+  /** Keys past the cap, summed, so `keys` + `other` still add up to `total`. */
+  other: RowsCounters;
   keys: RowsKeyCounters[];
 };
 
@@ -74,6 +76,7 @@ type StoredHour = {
   hour: number;
   since: number;
   total: RowsCounters;
+  other: RowsCounters;
   keys: RowsKeyCounters[];
 };
 
@@ -109,6 +112,10 @@ const KEEP_HOURS = 48;
 
 /** Log-line buckets; everything past them is summed into `other`. */
 const TOP_KEYS = 25;
+
+/** Distinct keys one stored hour keeps; the rest are summed into its `other`, so a busy hour can
+ * never grow past the key-value entry size limit. */
+const MAX_KEYS = 200;
 
 const HOUR_MS = 3_600_000;
 
@@ -199,18 +206,24 @@ export function describeStatement(sql: string): string {
       : verb;
 }
 
-/** Wrap an iterator (a cursor's rows or raw rows) so each step settles the cursor's counters. */
+/**
+ * Wrap an iterator (a cursor's rows or raw rows) so each step settles the cursor's counters, and
+ * the cursor is dropped once the iterator is exhausted.
+ */
 function meteredIterator<T>(
   iterator: IterableIterator<T>,
   settle: () => void,
+  finish: () => void,
 ): IterableIterator<T> {
   return {
     next: () => {
-      try {
-        return iterator.next();
-      } finally {
-        settle();
-      }
+      const result = iterator.next();
+
+      settle();
+
+      if (result.done) finish();
+
+      return result;
     },
     [Symbol.iterator]() {
       return this;
@@ -266,6 +279,15 @@ export class RowsMeter {
    */
   scope<T>(caller: string, run: () => T): T {
     return this.labels.run(caller, run);
+  }
+
+  /**
+   * Label work with `caller` only when no caller is active. HTTP-route labels use this: the route
+   * already has its own caller, and a server-side call into the same method (a tool, a webhook)
+   * keeps its label instead of being relabelled as a request nobody made.
+   */
+  scopeOuter<T>(caller: string, run: () => T): T {
+    return this.labels.getStore() === undefined ? this.labels.run(caller, run) : run();
   }
 
   /** A copy of the window's counters so far, without flushing them. */
@@ -344,7 +366,8 @@ export class RowsMeter {
         hour: new Date(entry.hour).toISOString(),
         since: new Date(entry.since).toISOString(),
         total: entry.total,
-        keys: [...entry.keys].sort(byRowsRead),
+        other: entry.other ?? { ...NO_COUNTERS },
+        keys: [...entry.keys].sort(byRowsRead).slice(0, MAX_KEYS),
       });
     }
 
@@ -364,9 +387,14 @@ export class RowsMeter {
     try {
       this.settlePending();
 
-      // The window at an hour boundary closes where it was counted: start the next hour clean.
-      if (this.counts.size && hourStart(Date.now()) !== hourStart(this.windowStart))
-        void this.flush();
+      // The window at an hour boundary closes where it was counted, even when a flush just left
+      // it empty: the next hour starts clean before this statement is recorded.
+      const at = Date.now();
+
+      if (hourStart(at) !== hourStart(this.windowStart)) {
+        if (this.counts.size) void this.flush();
+        else this.windowStart = at;
+      }
 
       key = `${this.labels.getStore() ?? "unscoped"}|${this.describe(query)}`;
     } catch {
@@ -420,11 +448,16 @@ export class RowsMeter {
     entry: PendingCursor,
   ): SqlStorageCursor<T> {
     const settle = () => this.settle(entry);
+    const finish = () => this.forget(entry);
 
     return {
       next: () => {
         try {
-          return cursor.next();
+          const result = cursor.next();
+
+          if (result.done) finish();
+
+          return result;
         } finally {
           settle();
         }
@@ -434,6 +467,7 @@ export class RowsMeter {
           return cursor.toArray();
         } finally {
           settle();
+          finish();
         }
       },
       one: () => {
@@ -441,10 +475,11 @@ export class RowsMeter {
           return cursor.one();
         } finally {
           settle();
+          finish();
         }
       },
       raw: <U extends SqlStorageValue[] = SqlStorageValue[]>() =>
-        meteredIterator(cursor.raw<U>(), settle),
+        meteredIterator(cursor.raw<U>(), settle, finish),
       get columnNames() {
         return cursor.columnNames;
       },
@@ -458,7 +493,7 @@ export class RowsMeter {
 
         return cursor.rowsWritten;
       },
-      [Symbol.iterator]: () => meteredIterator(cursor[Symbol.iterator](), settle),
+      [Symbol.iterator]: () => meteredIterator(cursor[Symbol.iterator](), settle, finish),
     } satisfies SqlStorageCursor<T>;
   }
 
@@ -593,9 +628,11 @@ export class RowsMeter {
       hour,
       since,
       total: { ...NO_COUNTERS },
+      other: { ...NO_COUNTERS },
       keys: [],
     };
 
+    merged.other ??= { ...NO_COUNTERS };
     add(merged.total, total);
     merged.since = Math.min(merged.since, since);
 
@@ -606,6 +643,15 @@ export class RowsMeter {
       else merged.keys.push({ ...entry });
     }
 
+    // Keep the busiest keys; the rest move into `other`, so `keys` + `other` = `total` still.
+    merged.keys.sort(byRowsRead);
+
+    while (merged.keys.length > MAX_KEYS) {
+      const dropped = merged.keys.pop();
+
+      if (dropped) add(merged.other, dropped);
+    }
+
     await this.target.put(key, merged);
     await this.prune(hour);
   }
@@ -614,7 +660,6 @@ export class RowsMeter {
   private async prune(hour: number): Promise<void> {
     if (this.prunedHour === hour) return;
 
-    this.prunedHour = hour;
     const cutoff = hour - (KEEP_HOURS - 1) * HOUR_MS;
     const listed = await this.target.list<StoredHour>({ prefix: HOUR_KEY_PREFIX });
     const stale: string[] = [];
@@ -622,5 +667,8 @@ export class RowsMeter {
     for (const entry of listed.values()) if (entry.hour < cutoff) stale.push(hourKey(entry.hour));
 
     if (stale.length) await this.target.delete(stale);
+
+    // Only once it succeeded: a failed prune is retried by the next flush.
+    this.prunedHour = hour;
   }
 }
