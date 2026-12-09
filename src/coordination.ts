@@ -39,8 +39,6 @@ import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabiliti
 import { attempt } from "./operations";
 import {
   REMOTE_CHILD_PLACEHOLDER,
-  REMOTE_CHILD_TOKEN,
-  REMOTE_TASK_ESCAPE,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
@@ -74,6 +72,11 @@ import {
 /** A session at this spawn depth may not spawn further: a spawned child may spawn one grandchild. */
 export const MAX_SPAWN_DEPTH = 2;
 
+/** Whether a children document is at a bound, so a spawn must prune before recording another. */
+const crowdedChildren = (children: Readonly<Record<string, Child>>) =>
+  Object.keys(children).length >= CHILDREN_KEPT ||
+  JSON.stringify(children).length >= CHILDREN_BYTES - 1024;
+
 /** list_children and the children HTTP route show at most this many, newest first, and a count. */
 export const CHILDREN_LISTED = 50;
 
@@ -102,7 +105,11 @@ const recordBytes = (key: string, child: Child) => key.length + JSON.stringify(c
 
 /**
  * Forget the oldest settled children while the document is past CHILDREN_KEPT or CHILDREN_BYTES.
- * A child still working (or with work under it) is never forgotten, nor is `keep`. A forgotten
+ * A child still working (or with work under it) is never forgotten, nor is `keep`. A remote child
+ * runs in its own object, so it is forgotten only when `settledRemote` says a state-only read from
+ * that object reported it not running (read before this commit, bounded); one that is running,
+ * unknown or unreachable is kept, so the document can only pass its soft bounds while they run.
+ * A forgotten
  * child stays a session: it leaves list_children and the HTTP children routes, task_status and
  * send_to_session reach it only as any other session, cancel_task and a no-id wait no longer
  * cover it, a retry of its requestId spawns anew, and a Slack thread stops hearing its reports.
@@ -115,6 +122,8 @@ export function pruneChildren(
   state: ChildrenState,
   working: ReadonlyMap<string, unknown>,
   keep: string,
+  /** Remote children a state-only read reported not running: the only ones it may forget. */
+  settledRemote: ReadonlySet<string> = new Set(),
 ) {
   const entries = Object.entries(state.children);
   let count = entries.length;
@@ -130,9 +139,8 @@ export function pruneChildren(
 
     if (key === keep || working.has(String(child.id))) continue;
 
-    // A remote child works in its own object, which this one cannot ask without a round trip per
-    // child, so it is kept: its registry entry is the only name that reaches it.
-    if (isRemote(child)) continue;
+    // A remote child works in its own object: only one that object said is not running goes.
+    if (isRemote(child) && !settledRemote.has(refOf(child))) continue;
 
     bytes -= recordBytes(key, child);
     count--;
@@ -887,6 +895,41 @@ export class Coordination {
     return this.getHarness();
   }
 
+  /**
+   * The remote children of `parent` that a state-only read from their own object reports not
+   * running, for a prune: at most REMOTE_STATUS_LOOKUPS of the oldest are asked, and one that is
+   * running, unknown or unreachable is left out, so it is kept. Nothing is asked for a document
+   * within its bounds, nor when the object hosts no remote children.
+   */
+  private async settledRemoteChildren(parent: ConversationId, context: Context) {
+    const remote = this.deps.remote;
+    const settled = new Set<string>();
+
+    if (!remote) return settled;
+
+    const state = await this.harness.snapshot(Children, parent, context);
+    const children = Object.values(state?.children ?? {});
+
+    if (!crowdedChildren(state?.children ?? {})) return settled;
+
+    const oldest = children
+      .filter(isRemote)
+      .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+      .slice(0, REMOTE_STATUS_LOOKUPS);
+
+    for (const child of oldest) {
+      try {
+        const status = await remote.status(refOf(child), 1, { stateOnly: true });
+
+        if (status.state !== "running") settled.add(refOf(child));
+      } catch {
+        // Unreachable is unknown, and unknown is kept.
+      }
+    }
+
+    return settled;
+  }
+
   private now() {
     return this.deps.now?.() ?? Date.now();
   }
@@ -1225,6 +1268,10 @@ export class Coordination {
         parentWorkspace,
       });
 
+    const settledRemote = yield* attempt("children.settled", () =>
+      this.settledRemoteChildren(parent, context),
+    );
+
     const created = yield* attempt("child.create", () =>
       conversation.commit(async (tx): Promise<SpawnResult> => {
         spawned = undefined;
@@ -1256,9 +1303,7 @@ export class Coordination {
         if (depth >= MAX_SPAWN_DEPTH) return { ok: false, error: depthRefusal(depth) };
 
         // At a bound, which children are working: a task read, so before the first write.
-        const crowded =
-          Object.keys(state.children).length >= CHILDREN_KEPT ||
-          JSON.stringify(state.children).length >= CHILDREN_BYTES - 1024;
+        const crowded = crowdedChildren(state.children);
 
         const working = crowded ? await workingChildren(tx, parent) : undefined;
 
@@ -1320,7 +1365,7 @@ export class Coordination {
           createdAt: now,
         };
 
-        if (working) pruneChildren(state, working, key);
+        if (working) pruneChildren(state, working, key, settledRemote);
         spawned = child.id;
 
         return { ok: true, taskId: String(child.id), model, url: "", createdAt: now };
@@ -1456,9 +1501,7 @@ export class Coordination {
         model,
         ...(thinkingLevel !== undefined && { thinkingLevel }),
         prompt: buildChildSessionPrompt({
-          // A task that happens to carry the branch token is put aside and restored by the same
-          // resolution: the parent's own words are never rewritten, only Dolly's briefing is.
-          prompt: input.prompt.replaceAll(REMOTE_CHILD_TOKEN, REMOTE_TASK_ESCAPE),
+          prompt: input.prompt,
           parentSessionId: parentPublicId,
           checkout,
         }),
@@ -1471,6 +1514,10 @@ export class Coordination {
 
     // A child that could not be created there is recorded nowhere: the parent is left as it was.
     if ("error" in created) return { ok: false, error: created.error } satisfies SpawnResult;
+
+    const settledRemote = yield* attempt("children.settled", () =>
+      this.settledRemoteChildren(parent, context),
+    );
 
     const recorded = yield* attempt("child.record", () =>
       conversation.commit(async (tx): Promise<SpawnResult> => {
@@ -1493,9 +1540,7 @@ export class Coordination {
             : { ok: false, error: "requestId already used with different content or model" };
 
         // At a bound, which children are working: a task read, so before the first write.
-        const crowded =
-          Object.keys(state.children).length >= CHILDREN_KEPT ||
-          JSON.stringify(state.children).length >= CHILDREN_BYTES - 1024;
+        const crowded = crowdedChildren(state.children);
 
         const working = crowded ? await workingChildren(tx, parent) : undefined;
 
@@ -1509,7 +1554,7 @@ export class Coordination {
           createdAt: now,
         };
 
-        if (working) pruneChildren(state, working, key);
+        if (working) pruneChildren(state, working, key, settledRemote);
 
         return { ok: true, taskId: created.publicId, model, url: "", createdAt: now, remote: true };
       }, context),
@@ -1620,7 +1665,9 @@ export class Coordination {
     const now = this.now();
 
     // A direct child is busy while anything under it runs; any other recipient (a worker's
-    // parent, whose subtree holds the reporting worker itself) only while it runs.
+    // parent, whose subtree holds the reporting worker itself) only while it runs. A remote
+    // descendant is not consulted: its run is its own object's, and what this flag decides is
+    // whether the message joins the recipient's turn here, so a settled local child stays idle.
     const subtree = reached.child
       ? yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context))
       : [target];
@@ -1937,8 +1984,57 @@ export class Coordination {
       ),
     );
 
-    if (!working.some(Boolean) && hosted.length === 0)
-      return `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
+    // A remote child's runs belong to its own object, so it is asked there before anything is
+    // stopped, and only a running one is stopped: a settled remote child has nothing to cancel,
+    // and asking it to stop anyway would be a call that can only answer "nothing was running".
+    // Every remote child of the subtree is visited, in batches, so a cancel keeps a bounded
+    // number of round trips in flight and a retry still reaches the ones a first call missed.
+    const remote = this.deps.remote;
+    let stopped = 0;
+    let failed = 0;
+
+    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
+      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
+
+      const results = yield* attempt("target.remote_stops", () =>
+        Promise.all(
+          batch.map(async (publicId) => {
+            if (!remote) return 0;
+
+            // A state-only read: its own object's answer, without its transcript or evidence.
+            let state: RemoteStatus["state"];
+
+            try {
+              state = (await remote.status(publicId, 1, { stateOnly: true })).state;
+            } catch {
+              // Unreachable: try to stop it anyway rather than leave a run behind.
+              state = "running";
+            }
+
+            if (state !== "running") return 0;
+
+            try {
+              return (await remote.stop(publicId)).ok ? 1 : -1;
+            } catch {
+              return -1;
+            }
+          }),
+        ),
+      );
+
+      for (const result of results) {
+        if (result > 0) stopped++;
+
+        if (result < 0) failed++;
+      }
+    }
+
+    const idleRemotes = hosted.length - stopped - failed;
+
+    if (!working.some(Boolean) && stopped === 0 && failed === 0)
+      return hosted.length === 0
+        ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
+        : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
 
     for (const [index, session] of ids.entries()) {
       if (!working[index]) continue;
@@ -1953,37 +2049,9 @@ export class Coordination {
       }
     }
 
-    // A remote child's runs belong to its own object, so it is stopped there: a cancel reaches
-    // what the task started, not only what this object holds. Bounded, and one child its object
-    // cannot be reached for doesn't undo the rest.
-    const remote = this.deps.remote;
-    let stopped = 0;
+    if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
 
-    // Every remote child of the subtree is visited, in batches so one cancel keeps a bounded
-    // number of round trips in flight. A retry therefore reaches the ones a first call did not
-    // stop; truncating the list would keep asking the same first few forever.
-    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
-      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
-
-      const results = yield* attempt("target.remote_stops", () =>
-        Promise.all(
-          batch.map((publicId) =>
-            remote.stop(publicId).then(
-              (result) => result.ok,
-              () => false,
-            ),
-          ),
-        ),
-      );
-
-      stopped += results.filter(Boolean).length;
-    }
-
-    if (hosted.length === 0) return `Cancelled task \`${id}\`.`;
-
-    const failed = hosted.length - stopped;
-
-    return `Cancelled task \`${id}\`. Its remote children run in their own session objects, so they were stopped there too: ${stopped} of ${hosted.length}${failed > 0 ? ` (${failed} could not be stopped)` : ""}.`;
+    return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
   });
 
   /**

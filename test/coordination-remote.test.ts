@@ -968,23 +968,36 @@ it("tells the model that a remote child cannot be watched with session_turn, and
   expect(localText).not.toContain("not supported yet");
 });
 
-it("keeps a remote child out of the pruning of its parent's registry", async () => {
+it("forgets the oldest idle remote children past a bound, and keeps a running one", async () => {
   const remote = new FakeRemote();
   const parent = await root();
   const conversation = await conversationOf(parent);
 
-  const hosted = await remoteChild(remote, conversation, "tool:remote");
+  const idleOnes: string[] = [];
 
-  // A registry past its byte bound, with the remote child the oldest entry of all and plenty of
-  // settled local records: a spawn prunes, and the remote child must survive it.
+  for (const requestId of ["tool:remote-1", "tool:remote-2"])
+    idleOnes.push((await remoteChild(remote, conversation, requestId)).taskId);
+
+  const running = (await remoteChild(remote, conversation, "tool:remote-3")).taskId;
+
+  remote.statuses.set(running, { state: "running", tail: [] });
+
+  // A registry past its byte bound, with the three remote children the oldest entries of all and
+  // plenty of settled local records behind them: a spawn prunes, oldest first.
   await runInDurableObject(owner(), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       const state = await tx.doc(Children, conversation);
       const settled = await tx.createConversation({ ownership: { kind: "ownerless" } });
 
-      const record = state.children["tool:remote"];
+      for (const [index, requestId] of [
+        "tool:remote-1",
+        "tool:remote-2",
+        "tool:remote-3",
+      ].entries()) {
+        const record = state.children[requestId];
 
-      if (record) record.createdAt = 1;
+        if (record) record.createdAt = index + 1;
+      }
 
       // Records from before titles and digests, each about 30 KB: 12 of them are past the bound.
       for (let index = 0; index < 12; index++)
@@ -1000,20 +1013,29 @@ it("keeps a remote child out of the pruning of its parent's registry", async () 
 
   const crowded = await childrenOfParent(conversation);
 
-  expect(Object.keys(crowded)).toHaveLength(13);
-  expect(crowded["tool:remote"]).toMatchObject({ id: hosted.taskId, remote: true });
+  expect(Object.keys(crowded)).toHaveLength(15);
 
-  // A local spawn past the bound prunes the settled records, and keeps the remote child.
+  // The setting off, so this spawn is today's local path — with the remote dependency present,
+  // as it is in `owner`, which is what lets the prune ask the remote children their state.
   remote.on = false;
 
-  await withCoordination(undefined, (coordination) =>
+  await withCoordination(remote, (coordination) =>
     spawnFrom(coordination, conversation, "tool:local"),
   );
 
   const after = await childrenOfParent(conversation);
 
-  expect(after["tool:remote"]).toMatchObject({ id: hosted.taskId, remote: true });
+  // The idle remote children went with the settled local records; the running one stayed, because
+  // its own object said it was still working.
+  expect(Object.keys(after)).not.toContain("tool:remote-1");
+  expect(Object.keys(after)).not.toContain("tool:remote-2");
+  expect(after["tool:remote-3"]).toMatchObject({ id: running, remote: true });
   expect(Object.keys(after).length).toBeLessThan(Object.keys(crowded).length);
+  expect(idleOnes).toEqual(["remote-1", "remote-2"]);
+
+  // The state-only reads it took to know that are on the record.
+  expect(remote.statusReads.length).toBeGreaterThan(0);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
 });
 
 it("visits every remote child of a cancelled task's subtree, not only the first batch", async () => {
@@ -1071,11 +1093,8 @@ it("visits every remote child of a cancelled task's subtree, not only the first 
     }, BACKGROUND_CONTEXT);
   });
 
-  // Only the live one answers that it was stopped; the settled ones answer that nothing was.
-  const live = new Set([hostedId]);
-
-  remote.stopAnswer = true;
-  remote.stopFor = (publicId) => live.has(publicId);
+  // Only the last one is running; the other ten answer a state-only read as idle.
+  remote.statuses.set(hostedId, { state: "running", tail: [] });
 
   const cancelled = await withCoordination(
     remote,
@@ -1085,12 +1104,30 @@ it("visits every remote child of a cancelled task's subtree, not only the first 
   );
 
   expect(cancelled).toBe(
-    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects, so they were stopped there too: 1 of 11 (10 could not be stopped).`,
+    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects: it stopped 1 of them, while 10 had nothing running.`,
   );
 
-  // Every one of them was asked, the live one included, however far down the list it sits.
-  expect(remote.stopped).toHaveLength(11);
-  expect(remote.stopped).toContain(hostedId);
+  // Every one of them was asked for its state, the live one included, however far down the list
+  // it sits — and only the running one was told to stop.
+  expect(remote.statusReads).toHaveLength(11);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
+  expect(remote.stopped).toEqual([hostedId]);
+
+  // A subtree whose remote children are all settled says so, rather than reporting 0 of N.
+  remote.statuses.set(hostedId, { state: "idle", tail: [] });
+  remote.stopped.length = 0;
+
+  expect(
+    await withCoordination(
+      remote,
+      (coordination) =>
+        Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+      depsFor(conversation),
+    ),
+  ).toBe(
+    `Nothing was running on \`${local.id}\` (its own tasks have finished, and its 11 remote child(ren) are idle too).`,
+  );
+  expect(remote.stopped).toEqual([]);
 });
 
 it("tells a session with only remote children that a no-id session_turn wait cannot watch them", async () => {
@@ -1134,8 +1171,11 @@ it("never rewrites a task that happens to name the child's own branch token", as
     String(conversation),
   );
 
-  // The parent's task quotes the token itself, as a task about this code might.
-  const task = `Explain ${REMOTE_CHILD_TOKEN} in the briefing`;
+  // The token is unprintable, so no parent's text can carry it: a task that quotes the branch
+  // shape, or even a bare NUL, reaches the child exactly as the parent wrote it.
+  expect(REMOTE_CHILD_TOKEN).toContain("\u0000");
+
+  const task = "Explain dolly/session-{child} and the {child} branch, \u0000 and all";
 
   await withCoordination(
     remote,
@@ -1155,7 +1195,6 @@ it("never rewrites a task that happens to name the child's own branch token", as
   // Dolly's own checkout note names the child; the parent's words are exactly as it wrote them.
   expect(resolved?.prompt.startsWith(task)).toBe(true);
   expect(resolved?.prompt).toContain("on branch dolly/session-remote-1");
-  // One occurrence: the parent's own, restored verbatim (splitting on it gives two parts).
-  expect((resolved?.prompt ?? "").split(REMOTE_CHILD_TOKEN)).toHaveLength(2);
+  expect(resolved?.prompt).toContain(task);
   expect(resolved?.workspace.checkout).toMatchObject({ branch: "dolly/session-remote-1" });
 });
