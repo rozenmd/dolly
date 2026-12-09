@@ -1020,6 +1020,10 @@ export class Agent extends DurableObject<Env> {
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
     remote: this.remoteSessions(),
+    // The session that spawned a remote child, from the record `create` keeps beside its home
+    // (childReport reads the same key). `reach` asks this first, so an id that names nothing costs
+    // one key read instead of a children-document read.
+    remoteParentOf: (publicId) => this.ctx.storage.get<string>(childParentKey(publicId)),
   });
   private readonly checkpointTask = workspaceCheckpoint(
     (sandboxId, turnId) => this.env.SANDBOX.getByName(sandboxId).checkpoint(turnId),
