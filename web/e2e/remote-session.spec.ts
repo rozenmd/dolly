@@ -70,7 +70,9 @@ const transcript = () => ({
       ],
     },
   ],
-  docs: {},
+  // One message waiting for the run: its actions are `owner` routes too, so they answer the same
+  // refusal (`pi.inbox` is the queue the composer shows).
+  docs: { "pi.inbox": { items: [{ id: 7, mode: "followUp", content: "A second task" }] } },
 });
 
 async function open(page: Page) {
@@ -82,9 +84,12 @@ async function open(page: Page) {
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
-    // Every route still on `owner` for a session with a home: scheduling is the one this journey
-    // needs, and it answers the refusal the app turns into a plain "not yet" line.
+    // Every route still on `owner` for a session with a home: scheduling and the queue are the two
+    // this journey needs, and they answer the refusal the app turns into a plain "not yet" line.
     if (path === `/api/sessions/${remote}/scheduled`)
+      return route.fulfill({ status: 409, json: { error: NOT_HOME } });
+
+    if (path === `/api/sessions/${remote}/queue/7/steer`)
       return route.fulfill({ status: 409, json: { error: NOT_HOME } });
 
     return route.fulfill({ json: { state: "connected" } });
@@ -151,5 +156,24 @@ test("opens a remote session's transcript and says a panel is not available yet,
   const menu = page.getByRole("menu", { name: "Send later" });
   await expect(menu.getByText("Scheduling is not available for this session yet.")).toBeVisible();
   await expect(page.getByText(NOT_HOME, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("alert")).not.toContainText(NOT_HOME);
+});
+
+test("says a queue action is not available yet without raising an alert", async ({ page }) => {
+  await open(page);
+  await page.goto(`/workspace/parent/session/${remote}`);
+
+  // The session object publishes its own queue, so the composer lists the waiting message.
+  const queue = page.getByRole("region", { name: "Queued messages" });
+  await expect(queue).toContainText("A second task");
+  await queue.getByRole("button", { name: "Send now", exact: true }).click();
+
+  // The action's 409 is the same missing-route sentence, said as a plain status: the transcript and
+  // the queue stay as they are, and nothing is styled or announced as a failure to act on.
+  const feedback = page.getByText(NOT_HOME, { exact: true });
+  await expect(feedback).toBeVisible();
+  await expect(feedback).toHaveAttribute("role", "status");
+  // The banner's only class, with no `error-text` on it.
+  await expect(feedback).toHaveAttribute("class", /^feedback\s*$/);
   await expect(page.getByRole("alert")).not.toContainText(NOT_HOME);
 });
