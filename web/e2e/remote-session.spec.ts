@@ -115,7 +115,9 @@ const sidebar = (page: Page) => page.getByRole("navigation", { name: "Workspaces
 test("lists a remote session under its parent, with its running state", async ({ page }) => {
   await open(page);
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Ship the migration", exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Ship the migration", exact: true }),
+  ).toBeVisible();
 
   // One workspace row, named after the parent, working because its remote worker is.
   const row = sidebar(page).locator(".workspace-row");
