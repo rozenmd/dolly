@@ -1303,9 +1303,10 @@ export class Coordination {
         const existing = state.children[input.requestId];
 
         if (existing !== undefined)
+          // Copied out of the commit: a document value is only readable while its commit runs.
           return samePrompt(existing, input.prompt, digest) &&
             (ownerModel === undefined || existing.model === model)
-            ? { state: "recorded", existing }
+            ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
 
         const depth = await depthOf(tx, parent);

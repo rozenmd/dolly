@@ -86,7 +86,9 @@ async function localChild(parent: string, content = "Child prompt") {
 
 /** Poll a parent's children until `child` is idle, as today's local path settles it. */
 const idle = (parent: string, child: string) =>
-  expect.poll(async () => (await childState(parent, child)) ?? "missing", { timeout: 8_000 }).toBe("idle");
+  expect
+    .poll(async () => (await childState(parent, child)) ?? "missing", { timeout: 8_000 })
+    .toBe("idle");
 
 /** One child's state, from the owner's children list. */
 async function childState(parent: string, child: string) {
@@ -259,7 +261,10 @@ async function userMessages(id: string) {
 }
 
 /** A parent's workspace document, as the agent's session creation writes it. */
-async function setWorkspace(parent: ConversationId, workspace: Parameters<typeof workspaceConfig>[0]) {
+async function setWorkspace(
+  parent: ConversationId,
+  workspace: Parameters<typeof workspaceConfig>[0],
+) {
   await runInDurableObject(owner(), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       const state = await tx.doc(ConversationWorkspace, parent);
@@ -529,12 +534,13 @@ it("converges on one child for a retried spawn, and records nothing when create 
     spawnFrom(coordination, conversation, "tool:retry"),
   );
 
-  expect(recovered).toEqual(first);
-  expect((remote.callsTo("create") as [[Parameters<RemoteSessions["create"]>[0]]]).map(([input]) => input.spawnKey)).toEqual([
-    "tool:retry",
-    "tool:retry",
-    "tool:retry",
-  ]);
+  // The same child, recorded again: its createdAt is when this object recorded it, which is now.
+  expect({ ...recovered, createdAt: 0 }).toEqual({ ...first, createdAt: 0 });
+  expect(
+    (remote.callsTo("create") as [[Parameters<RemoteSessions["create"]>[0]]]).map(
+      ([input]) => input.spawnKey,
+    ),
+  ).toEqual(["tool:retry", "tool:retry", "tool:retry"]);
   expect(Object.keys(await childrenOfParent(conversation))).toEqual(["tool:retry"]);
 });
 
@@ -624,7 +630,8 @@ it("delivers to, reads and stops a remote child through its own object", async (
 
   const cancelled = await withCoordination(
     remote,
-    (coordination) => Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
     deps,
   );
 
@@ -639,7 +646,8 @@ it("delivers to, reads and stops a remote child through its own object", async (
 
   const idleCancel = await withCoordination(
     remote,
-    (coordination) => Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
     deps,
   );
 
@@ -663,8 +671,9 @@ it("lists remote children by public id with a bounded number of status reads", a
   for (let index = 0; index < 11; index++)
     ids.push((await remoteChild(remote, conversation, `tool:remote-${index}`)).taskId);
 
-  remote.statuses.set(ids[0]!, { state: "running", tail: [] });
-  remote.statuses.set(ids[1]!, { state: "error", tail: [] });
+  // Newest first, so the page asks the ten newest remote children: the oldest is left unknown.
+  remote.statuses.set(ids[10]!, { state: "running", tail: [] });
+  remote.statuses.set(ids[9]!, { state: "error", tail: [] });
   remote.calls.length = 0;
 
   const listed = await withCoordination(
@@ -678,13 +687,13 @@ it("lists remote children by public id with a bounded number of status reads", a
   const byId = new Map(listed.children.map((child) => [child.id, child]));
 
   expect(byId.get(local.id)).toMatchObject({ state: "idle", title: "Child prompt" });
-  expect(byId.get(ids[0]!)).toMatchObject({ state: "running", mode: "code" });
-  expect(byId.get(ids[1]!)).toMatchObject({ state: "idle" });
+  expect(byId.get(ids[10]!)).toMatchObject({ state: "running", mode: "code" });
+  expect(byId.get(ids[9]!)).toMatchObject({ state: "idle" });
   expect(listed.running).toBe(1);
 
   // At most REMOTE_STATUS_LOOKUPS children are asked: the rest read as unknown, never guessed.
   expect(remote.callsTo("status")).toHaveLength(10);
-  expect(ids.filter((id) => byId.get(id)?.state === "unknown")).toHaveLength(1);
+  expect(byId.get(ids[0]!)?.state).toBe("unknown");
 
   // A child whose object cannot be reached reads as unknown too, rather than as idle.
   remote.status = async () => {
@@ -697,7 +706,8 @@ it("lists remote children by public id with a bounded number of status reads", a
     deps,
   );
 
-  expect(unreachable.children.filter((child) => child.state === "unknown")).toHaveLength(10);
+  // Every remote child is unknown: ten were asked and failed, and the rest were never asked.
+  expect(unreachable.children.filter((child) => child.state === "unknown")).toHaveLength(11);
 });
 
 it("keeps local scans off a remote child, and refuses a session_turn wait on it plainly", async () => {
@@ -727,10 +737,8 @@ it("keeps local scans off a remote child, and refuses a session_turn wait on it 
         BACKGROUND_CONTEXT,
       ),
       localExists:
-        (await harness.conversation(
-          local.id as unknown as ConversationId,
-          BACKGROUND_CONTEXT,
-        )) !== undefined,
+        (await harness.conversation(local.id as unknown as ConversationId, BACKGROUND_CONTEXT)) !==
+        undefined,
     };
   });
 
@@ -788,6 +796,7 @@ it("handles a parent with one local and one remote child, each through its own p
   expect(listed.running).toBe(1);
 
   // The local child's status reads its conversation here; the remote one asks its own object.
+  remote.calls.length = 0;
   const localStatus = await withCoordination(
     remote,
     (coordination) =>
@@ -796,7 +805,8 @@ it("handles a parent with one local and one remote child, each through its own p
   );
 
   expect(localStatus).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
-  expect(remote.callsTo("status")).toEqual([[hosted.taskId, 3]]);
+  // Reading the local child asked the other object nothing.
+  expect(remote.callsTo("status")).toEqual([]);
 
   const hostedStatus = await withCoordination(
     remote,
@@ -806,6 +816,7 @@ it("handles a parent with one local and one remote child, each through its own p
   );
 
   expect(hostedStatus).toMatchObject({ ok: true, state: "running" });
+  expect(remote.callsTo("status")).toEqual([[hosted.taskId, 3]]);
 
   // Cancelling each goes to the object that owns its run: the remote one stops there, while the
   // idle local one has nothing to cancel and is left alone.
