@@ -16,6 +16,7 @@ import {
   type SessionFacts,
 } from "../src/session-facts";
 import { withWorkspaces } from "../src/session-list";
+import { assembleServed } from "../src/session-list-store";
 
 /**
  * The sidebar merge for sessions that run in their own Durable Object: the pure ordering, scope,
@@ -235,6 +236,32 @@ describe("session facts", () => {
     expect(newer(facts("a", 3), facts("a", 2))).toBe(true);
     expect(newer(facts("a", 2), facts("a", 2))).toBe(false);
     expect(newer(facts("a", 1), facts("a", 2))).toBe(false);
+  });
+});
+
+describe("the stored path", () => {
+  it("serves a remote row from the table's own scope read", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      await agent.sessionsPage("all");
+
+      const remote = view(
+        [facts("remote", 1, { updatedAt: 5, running: true, activity: "Reading" })],
+        [["remote", "parent"]],
+      );
+
+      const served = agent["sessionList"].serve("all", remote);
+      const sessions = assembleServed(served);
+
+      expect(sessions.map(({ id }) => id)).toEqual(["remote"]);
+      expect(sessions[0]?.running).toBe(true);
+      expect(sessions[0]?.activity).toBe("Reading");
+
+      // The same scope read with nothing homed is the same single SELECT it always was.
+      const plain = agent["sessionList"].serve("all");
+
+      expect(plain.remote).toBeUndefined();
+      expect(assembleServed(plain)).toEqual([]);
+    });
   });
 });
 
