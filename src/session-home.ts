@@ -351,10 +351,12 @@ export async function routedStream(
 /**
  * Whether this session is served by its own object.
  *
- * The per-session routes that still live on `owner` (list row, rename, settings, children, queue,
+ * The per-session routes that still live on `owner` (rename, archive, settings, children, queue,
  * scheduler, CI wait, workspace) ask this first: answering one for a homed session would describe a
- * different, colliding local conversation or 404. It costs no request while nothing is homed (the
- * gate answers false), and otherwise reuses `agentFor`'s per-session cache.
+ * different, colliding local conversation or 404. So does the one row route `owner` serves for a
+ * homed session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to
+ * choose between its own row and those facts. It costs no request while nothing is homed (the gate
+ * answers false), and otherwise reuses `agentFor`'s per-session cache.
  */
 export async function sessionHasHome(env: Env, sessionId: string) {
   return (await destination(env, sessionId, {})).homed;
