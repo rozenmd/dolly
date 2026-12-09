@@ -13,6 +13,10 @@ export const INVESTIGATION_MODES =
 export const SHARED_BRANCH_NOTE =
   "a worker joining an existing pull request gets `branch` set to its branch, and when several workers share one branch, split the files between them and say so in each brief, and have each fetch the branch and merge or rebase onto it before working and before pushing";
 
+/** The fan-out instruction, shared by the orchestrator's and the chief's Delegate bullets. */
+export const FAN_OUT_NOTE =
+  "A request is rarely one job: before starting any worker, split it into every piece that can run at the same time and start them all at once, each on its own fresh worker. For a change, that is the build, its evidence (screenshots, measurements) and, from the first push, an independent read; for a diagnosis, one worker per plausible cause; for research, one worker per source or question. Use a single worker only when the job can't be split";
+
 /**
  * The "coordinate, don't investigate" bullet, shared by the orchestrator and the chief of staff
  * so the routing can't drift. An `ask` worker is read-only and read-only sessions get no MCP
