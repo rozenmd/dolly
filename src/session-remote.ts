@@ -1,6 +1,7 @@
+import * as Schema from "effect/Schema";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
-import type { WorkspaceState } from "./workspace";
+import type { WorkspaceConfig, WorkspaceState } from "./workspace";
 
 /**
  * Spawning a child into its own Durable Object (behind a stored setting that is off by default).
@@ -66,8 +67,10 @@ export interface RemoteSessions {
   /**
    * Idempotent on spawnKey: mint the public id, record the home, adopt, write the child's
    * workspace/config, deliver the first prompt. `requestId` is the first prompt's idempotency
-   * key, so a retried create delivers it once. Every string in `workspace` and in `prompt` that
-   * holds REMOTE_CHILD_TOKEN is resolved with the public id it minted (resolveRemoteIds).
+   * key, so a retried create delivers it once. `depth` is the PARENT's spawn depth, as the local
+   * path reads it: the child's own depth is one more, and its object records that. The config and
+   * the briefing name the child's own branch by REMOTE_CHILD_TOKEN, resolved with the public id
+   * `create` minted (resolveRemoteIds).
    */
   create(input: {
     spawnKey: string;
@@ -88,27 +91,59 @@ export interface RemoteSessions {
   stop(publicId: string): Promise<{ ok: boolean }>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+/** The branch a remote child's own checkout runs on, once `create` has minted its public id. */
+const branchOf = (publicId: string) => `dolly/session-${publicId}`;
 
 /**
- * Replace REMOTE_CHILD_TOKEN with the public id `create` minted, through a config and the prompt
- * built from it. The token is a whole branch name (`dolly/session-{child}`), not a bare brace
- * placeholder, so replacing it in a task's own text is a no-op: only what spawn built for the
- * child carries it.
+ * `value` with REMOTE_CHILD_TOKEN replaced by the child's own branch name, once `create` has
+ * minted its public id. The token is a whole branch name (`dolly/session-{child}`), not a bare
+ * brace placeholder, so replacing it in a task's own text is a no-op: only what spawn built for
+ * the child carries it.
  */
-export function resolveRemoteIds<T>(value: T, publicId: string): T {
-  const branch = `dolly/session-${publicId}`;
+const resolveBranch = (value: string, publicId: string) =>
+  value.replaceAll(REMOTE_CHILD_TOKEN, branchOf(publicId));
 
-  if (typeof value === "string") return value.replaceAll(REMOTE_CHILD_TOKEN, branch) as T;
+/** One checkout config, named after the child once its public id is known. */
+const resolveCheckoutConfig = (config: WorkspaceConfig, publicId: string): WorkspaceConfig => ({
+  ...config,
+  branch: resolveBranch(config.branch, publicId),
+});
 
-  if (Array.isArray(value))
-    return value.map((item) => resolveRemoteIds(item, publicId)) as unknown as T;
+/** The child's workspace document, with its own checkout's branch named after it. */
+function resolveConfigIds(config: RemoteChildConfig, publicId: string): RemoteChildConfig {
+  const workspace = config.workspace;
 
-  if (isRecord(value))
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, resolveRemoteIds(item, publicId)]),
-    ) as T;
+  return {
+    ...config,
+    ...(workspace && {
+      workspace: {
+        ...workspace,
+        ...(workspace.config && {
+          config: resolveCheckoutConfig(workspace.config, publicId),
+        }),
+        ...(workspace.attached && {
+          attached: workspace.attached.map((attached) => resolveCheckoutConfig(attached, publicId)),
+        }),
+      },
+    }),
+    checkout:
+      config.checkout.kind === "shared" || config.checkout.kind === "isolated"
+        ? { ...config.checkout, branch: resolveBranch(config.checkout.branch, publicId) }
+        : config.checkout,
+  };
+}
 
-  return value;
+/**
+ * What spawn built for the child, with the id `create` minted in place of REMOTE_CHILD_TOKEN: its
+ * workspace config, or its worker briefing (`parentSessionId` and the checkout note it renders).
+ */
+export function resolveRemoteIds(value: string, publicId: string): string;
+export function resolveRemoteIds(value: RemoteChildConfig, publicId: string): RemoteChildConfig;
+export function resolveRemoteIds(
+  value: string | RemoteChildConfig,
+  publicId: string,
+): string | RemoteChildConfig {
+  return Schema.is(Schema.String)(value)
+    ? resolveBranch(value, publicId)
+    : resolveConfigIds(value, publicId);
 }
