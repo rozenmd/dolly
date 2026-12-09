@@ -14,6 +14,30 @@ export const COMMENTS_PAGE_BYTES = 45_000;
 /** How long a read's pages stay available to its cursor. */
 export const COMMENTS_SNAPSHOT_MS = 10 * 60_000;
 
+/** Cursor reads kept at once: enough to page several pull requests' conversations. */
+export const MAX_COMMENT_SNAPSHOTS = 64;
+
+/** Pull requests whose conversation list_pull_request_images keeps, newest first. */
+export const MAX_LAST_COMMENTS = 32;
+
+/**
+ * Drop a conversation cache's expired reads and everything past `limit`, oldest first. The caches
+ * live in a Durable Object for the session's life: without this they grow with every pull request
+ * a session reads and never shrink.
+ */
+export function pruneSnapshots<K, V extends { expires: number }>(
+  snapshots: Map<K, V>,
+  now: number,
+  limit: number,
+): void {
+  for (const [key, snapshot] of snapshots) if (snapshot.expires <= now) snapshots.delete(key);
+
+  for (const key of snapshots.keys()) {
+    if (snapshots.size <= limit) break;
+    snapshots.delete(key);
+  }
+}
+
 type Scalar = string | number | boolean | null;
 
 /** What a page holds: plain JSON, measured as it will be sent. */

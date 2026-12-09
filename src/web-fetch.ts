@@ -34,6 +34,9 @@ const CACHE_MAX_PAGES = 64;
 
 const USER_AGENT = "Mozilla/5.0 (compatible; Dolly/1.0; +https://github.com/rozenmd/dolly)";
 
+/** What a page read asks for; an image read asks for an image instead (github-images). */
+const PAGE_ACCEPT = "text/html,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.5";
+
 export const WebFetchToolInput = Schema.Struct({
   url: Schema.optional(Schema.String),
   handle: Schema.optional(Schema.String),
@@ -259,8 +262,15 @@ function escapeHtml(text: string) {
 const TEXTUAL =
   /^(text\/|application\/(json|xml|xhtml\+xml|javascript|ld\+json|rss\+xml|atom\+xml|x-ndjson|toml|yaml|x-yaml))|\+json|\+xml/i;
 
-/** Follow redirects by hand so every hop is checked, not just the first. */
-async function fetchChecked(raw: string, secrets: readonly string[]) {
+/**
+ * Follow redirects by hand so every hop is checked, not just the first. Shared with the github
+ * tool's image reads: an image URL is as untrusted as a page URL.
+ */
+export async function fetchChecked(
+  raw: string,
+  secrets: readonly string[],
+  accept: string = PAGE_ACCEPT,
+) {
   let target = raw;
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
 
@@ -272,7 +282,7 @@ async function fetchChecked(raw: string, secrets: readonly string[]) {
       signal,
       headers: {
         "user-agent": USER_AGENT,
-        accept: "text/html,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.5",
+        accept,
       },
     });
 
@@ -290,13 +300,21 @@ async function fetchChecked(raw: string, secrets: readonly string[]) {
   throw new WebFetchError(`More than ${MAX_REDIRECTS} redirects from ${raw}`);
 }
 
-async function readCapped(response: Response): Promise<Uint8Array> {
+/**
+ * Read a response body, refusing to buffer more than `maxBytes` while streaming it rather than
+ * trusting Content-Length. The web tool reads pages at the download cap; the github tool reads an
+ * image at the image cap, so an oversized image is never held in memory.
+ */
+export async function readCapped(
+  response: Response,
+  maxBytes: number = MAX_DOWNLOAD_BYTES,
+): Promise<Uint8Array> {
   const declared = Number(response.headers.get("content-length"));
 
-  if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     await response.body?.cancel();
     throw new WebFetchError(
-      `The response is ${Math.round(declared / 1024 / 1024)} MB, over the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB limit`,
+      `The response is ${Math.round(declared / 1024 / 1024)} MB, over the ${maxBytes / 1024 / 1024} MB limit`,
     );
   }
 
@@ -311,10 +329,10 @@ async function readCapped(response: Response): Promise<Uint8Array> {
     if (done) break;
     total += value.byteLength;
 
-    if (total > MAX_DOWNLOAD_BYTES) {
+    if (total > maxBytes) {
       await reader.cancel();
       throw new WebFetchError(
-        `The response exceeded the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB download limit`,
+        `The response exceeded the ${maxBytes / 1024 / 1024} MB download limit`,
       );
     }
 
