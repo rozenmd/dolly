@@ -42,6 +42,16 @@ export function publicIdOf(objectName: string) {
 const NO_HOMES_TTL_MS = 60_000;
 
 /**
+ * How long a write trusts the same "no homes" answer. A message or abort must not pay an owner
+ * request on every send while the setting is off, but a longer window would leave a message sent
+ * just after the first home was recorded going to `owner`. Five seconds bounds that: `owner` has no
+ * conversation for a spawned session's public id, so it answers not-found (the sender sees "Session
+ * not found") and can never append the message to another conversation. Once any home exists the
+ * gate answers true for the isolate's life, so no write asks again.
+ */
+const NO_HOMES_WRITE_TTL_MS = 5_000;
+
+/**
  * A session's home never changes once it is set, so it is remembered for the isolate's lifetime.
  * "This session has no home" is not permanent: `owner` records one when it creates a session's
  * object, so an id that had none can gain one later. Trust a negative only briefly, and only for
@@ -83,8 +93,7 @@ function boundCaches() {
  *
  * `true` is kept for the isolate's life: a home is recorded once and never removed, so the gate
  * never has to be asked again and turning the setting off leaves existing homes routed. `false` is
- * kept for a minute of reads. A write never trusts it (see `agentFor`): that is what guarantees a
- * message sent just after `owner` recorded a home cannot be delivered to `owner` instead.
+ * kept for a minute of reads and five seconds of writes (see `NO_HOMES_WRITE_TTL_MS`).
  */
 let anyHomes: { answer: boolean; askedAt: number } | undefined;
 
@@ -94,7 +103,12 @@ let gateFailureLogged = false;
 async function homesExist(owner: DurableObjectStub<Agent>, write: boolean) {
   if (anyHomes?.answer === true) return true;
 
-  if (!write && anyHomes && Date.now() < anyHomes.askedAt + NO_HOMES_TTL_MS) return false;
+  const trustedUntil =
+    anyHomes?.askedAt !== undefined
+      ? anyHomes.askedAt + (write ? NO_HOMES_WRITE_TTL_MS : NO_HOMES_TTL_MS)
+      : undefined;
+
+  if (trustedUntil !== undefined && Date.now() < trustedUntil) return false;
 
   let answer: boolean;
 
@@ -204,13 +218,14 @@ export const resetSessionHomesForTests = () => {
  * The Durable Object that serves one session's requests.
  *
  * A `write` is a call the control plane cannot absorb — a new message, or an abort: sending one to
- * the wrong object loses it. A read may trust a cached "no home" for a few seconds, but a write
- * never trusts one: it asks `owner.hasHomes()` whenever the gate is not already known true, and then
- * `homeOf` as usual. Writes are rare (a user's message, an abort), so that costs one tiny owner call
- * each while nothing is homed — and it is what guarantees a session spawned a moment ago cannot have
- * its first message delivered to `owner`: `owner` records the home before it answers the spawn, so
- * any later write sees `hasHomes() === true` and routes to the recorded object. (A spawned worker's
- * first prompt does not come through here at all: `owner` delivers it object to object.)
+ * the wrong object loses it. A read may trust "no homes" for a minute; a write trusts it for five
+ * seconds, so write traffic costs at most one gate request per isolate per five seconds while
+ * nothing is homed. The window that leaves is a message sent within five seconds of the very first
+ * home ever recorded: it reaches `owner`, which has no conversation for a spawned session's public
+ * id and answers not-found (the sender sees "Session not found"), never another session's
+ * conversation. Once the gate is true, a write also skips the per-session "no home" cache and asks
+ * `homeOf`, so a session whose home was recorded under a fresh negative is still found. (A spawned
+ * worker's first prompt does not come through here at all: `owner` delivers it object to object.)
  */
 export async function agentFor(
   env: Env,
