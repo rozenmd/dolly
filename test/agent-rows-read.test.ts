@@ -50,17 +50,25 @@ class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
   constructor(
     private readonly inner: SqlStorageCursor<Row>,
     private readonly target: Meter,
-  ) {}
+  ) {
+    // A statement that returns no rows (`INSERT … SELECT`) has already read its rows when `exec`
+    // returns: settle once here, then every step and every count read below adds the difference.
+    this.settle();
+  }
 
   get columnNames(): string[] {
     return this.inner.columnNames;
   }
 
   get rowsRead(): number {
+    this.settle();
+
     return this.inner.rowsRead;
   }
 
   get rowsWritten(): number {
+    this.settle();
+
     return this.inner.rowsWritten;
   }
 
