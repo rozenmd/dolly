@@ -39,6 +39,8 @@ import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabiliti
 import { attempt } from "./operations";
 import {
   REMOTE_CHILD_PLACEHOLDER,
+  REMOTE_CHILD_TOKEN,
+  REMOTE_TASK_ESCAPE,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
@@ -83,8 +85,8 @@ export const CHILDREN_LISTED = 50;
 const REMOTE_STATUS_LOOKUPS = 10;
 
 /**
- * How many remote children one cancel_task stops in their own objects: each is a round trip, so a
- * session with hundreds of them stops a page's worth and the result says how many were left.
+ * How many remote children one cancel_task stops at a time: each is a round trip to another
+ * object, so they go in batches of this many, and the cancel still reaches every one of them.
  */
 const REMOTE_STOP_LOOKUPS = 10;
 
@@ -1454,7 +1456,9 @@ export class Coordination {
         model,
         ...(thinkingLevel !== undefined && { thinkingLevel }),
         prompt: buildChildSessionPrompt({
-          prompt: input.prompt,
+          // A task that happens to carry the branch token is put aside and restored by the same
+          // resolution: the parent's own words are never rewritten, only Dolly's briefing is.
+          prompt: input.prompt.replaceAll(REMOTE_CHILD_TOKEN, REMOTE_TASK_ESCAPE),
           parentSessionId: parentPublicId,
           checkout,
         }),
@@ -1739,7 +1743,8 @@ export class Coordination {
           if (!remote) return;
 
           try {
-            const status = await remote.status(refOf(child), 1);
+            // A state-only read: one live-task check in the child's object, no evidence scan.
+            const status = await remote.status(refOf(child), 1, { stateOnly: true });
 
             found.set(refOf(child), status.state === "running" ? "running" : "idle");
           } catch {
@@ -1952,24 +1957,33 @@ export class Coordination {
     // what the task started, not only what this object holds. Bounded, and one child its object
     // cannot be reached for doesn't undo the rest.
     const remote = this.deps.remote;
-    const asked = hosted.slice(0, REMOTE_STOP_LOOKUPS);
     let stopped = 0;
 
-    for (const publicId of asked) {
-      if (!remote) break;
+    // Every remote child of the subtree is visited, in batches so one cancel keeps a bounded
+    // number of round trips in flight. A retry therefore reaches the ones a first call did not
+    // stop; truncating the list would keep asking the same first few forever.
+    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
+      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
 
-      const result = yield* attempt("target.remote_stop", () => remote.stop(publicId)).pipe(
-        Effect.catch(() => Effect.succeed({ ok: false })),
+      const results = yield* attempt("target.remote_stops", () =>
+        Promise.all(
+          batch.map((publicId) =>
+            remote.stop(publicId).then(
+              (result) => result.ok,
+              () => false,
+            ),
+          ),
+        ),
       );
 
-      if (result.ok) stopped++;
+      stopped += results.filter(Boolean).length;
     }
 
     if (hosted.length === 0) return `Cancelled task \`${id}\`.`;
 
-    const leftOut = hosted.length - asked.length;
+    const failed = hosted.length - stopped;
 
-    return `Cancelled task \`${id}\`. Its remote children run in their own session objects, so they were stopped there too: ${stopped} of ${hosted.length}${leftOut > 0 ? ` (${leftOut} left out to stay bounded)` : ""}.`;
+    return `Cancelled task \`${id}\`. Its remote children run in their own session objects, so they were stopped there too: ${stopped} of ${hosted.length}${failed > 0 ? ` (${failed} could not be stopped)` : ""}.`;
   });
 
   /**

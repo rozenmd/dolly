@@ -15,7 +15,13 @@ import {
   workingChildren,
   type CoordinationDeps,
 } from "../src/coordination";
-import { REMOTE_CHILD_TOKEN, type RemoteSessions, type RemoteStatus } from "../src/session-remote";
+import {
+  REMOTE_CHILD_TOKEN,
+  resolveRemoteIds,
+  type RemoteChildConfig,
+  type RemoteSessions,
+  type RemoteStatus,
+} from "../src/session-remote";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -122,15 +128,19 @@ class FakeRemote implements RemoteSessions {
   failure?: string;
   /** When set, `status` throws: a child whose object cannot be reached. */
   statusFailure?: string;
-  /** What `stop` answers. */
+  /** What `stop` answers when `stopFor` says nothing. */
   stopAnswer = true;
+  /** Whether one child's run was still there to stop, by public id. */
+  stopFor?: (publicId: string) => boolean;
   /** The state each remote child answers with, by public id. */
   readonly statuses = new Map<string, RemoteStatus>();
   /** Spawn key → the public id it minted: `create` is idempotent on the key, as the object is. */
   readonly minted = new Map<string, string>();
   readonly creates: Parameters<RemoteSessions["create"]>[0][] = [];
+  /** What the child's object would write, after resolving the token with the id it minted. */
+  readonly resolved: { publicId: string; prompt: string; workspace: RemoteChildConfig }[] = [];
   readonly deliveries: { publicId: string; requestId: string; content: string }[] = [];
-  readonly statusReads: { publicId: string; lines: number }[] = [];
+  readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
   readonly stopped: string[] = [];
 
   async enabled() {
@@ -146,12 +156,17 @@ class FakeRemote implements RemoteSessions {
     if (this.failure) return { error: this.failure };
 
     const existing = this.minted.get(input.spawnKey);
-
-    if (existing) return { publicId: existing };
-
-    const publicId = `remote-${this.minted.size + 1}`;
+    const publicId = existing ?? `remote-${this.minted.size + 1}`;
 
     this.minted.set(input.spawnKey, publicId);
+
+    // As the real create does: the token is resolved with the id it minted, before the child's
+    // object writes the config or delivers the prompt.
+    this.resolved.push({
+      publicId,
+      prompt: resolveRemoteIds(input.prompt, publicId),
+      workspace: resolveRemoteIds(input.workspace, publicId),
+    });
 
     return { publicId };
   }
@@ -163,9 +178,13 @@ class FakeRemote implements RemoteSessions {
     return { ok: true as const };
   }
 
-  async status(publicId: string, lines: number): Promise<RemoteStatus> {
+  async status(
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ): Promise<RemoteStatus> {
     this.calls.push("status");
-    this.statusReads.push({ publicId, lines });
+    this.statusReads.push({ publicId, lines, stateOnly: options.stateOnly === true });
 
     if (this.statusFailure) throw new Error(this.statusFailure);
 
@@ -176,7 +195,7 @@ class FakeRemote implements RemoteSessions {
     this.calls.push("stop");
     this.stopped.push(publicId);
 
-    return { ok: this.stopAnswer };
+    return { ok: this.stopFor ? this.stopFor(publicId) : this.stopAnswer };
   }
 }
 
@@ -196,10 +215,14 @@ async function withCoordination<T>(
   });
 }
 
-/** What the parent is called outside its object in these tests. */
-const parentPublicId = async () => "parent-public";
-
-const deps: CoordinationDeps = { publicId: parentPublicId, link: async (id) => `/session/${id}` };
+/**
+ * `owner`'s name for a session: its conversation id, which is the name its sandbox, branch and
+ * child registry use (what `deps.publicId` answers there).
+ */
+const depsFor = (parent: ConversationId): CoordinationDeps => ({
+  publicId: async () => String(parent),
+  link: async (id) => `/session/${id}`,
+});
 
 /** Spawn one child from `parent`'s conversation through `coordination`. */
 function spawnFrom(coordination: Coordination, parent: ConversationId, requestId: string) {
@@ -213,7 +236,7 @@ async function remoteChild(remote: FakeRemote, parent: ConversationId, requestId
   const spawned = await withCoordination(
     remote,
     (coordination) => spawnFrom(coordination, parent, requestId),
-    deps,
+    depsFor(parent),
   );
 
   if (!spawned.ok) throw new Error(spawned.error);
@@ -378,7 +401,7 @@ it("creates the child in its own session object when the setting is on, and reco
   const result = await withCoordination(
     remote,
     (coordination) => spawnFrom(coordination, conversation, "tool:spawn-1"),
-    deps,
+    depsFor(conversation),
   );
 
   expect(result.ok).toBe(true);
@@ -401,7 +424,7 @@ it("creates the child in its own session object when the setting is on, and reco
 
   expect(input).toMatchObject({
     spawnKey: "tool:spawn-1",
-    parentPublicId: "parent-public",
+    parentPublicId: String(conversation),
     model: result.model,
     mode: "code",
     depth: 0,
@@ -412,7 +435,9 @@ it("creates the child in its own session object when the setting is on, and reco
   expect(input?.prompt.startsWith("Child prompt\n\n")).toBe(true);
   expect(input?.prompt).toContain("You are a worker session delegated by another Dolly session.");
   // The child addresses its parent by the only name that is unique outside `owner`.
-  expect(input?.prompt).toContain("report back to the parent/orchestrator session `parent-public`");
+  expect(input?.prompt).toContain(
+    `report back to the parent/orchestrator session \`${String(conversation)}\``,
+  );
   expect(input?.prompt).toContain("You have no repository checkout.");
 
   expect(input?.workspace.checkout).toEqual({ kind: "none" });
@@ -444,12 +469,16 @@ it("names a remote child's own checkout by the token its object resolves, and sh
   const parent = await root();
   const conversation = await conversationOf(parent);
 
-  await setWorkspace(conversation, { repository: "rozenmd/dolly", ref: "HEAD" }, "parent-public");
+  await setWorkspace(
+    conversation,
+    { repository: "rozenmd/dolly", ref: "HEAD" },
+    String(conversation),
+  );
 
   await withCoordination(
     remote,
     (coordination) => spawnFrom(coordination, conversation, "tool:shared"),
-    deps,
+    depsFor(conversation),
   );
 
   const [shared] = remote.creates;
@@ -459,12 +488,12 @@ it("names a remote child's own checkout by the token its object resolves, and sh
   expect(shared?.workspace.checkout).toEqual({
     kind: "shared",
     repository: "rozenmd/dolly",
-    branch: "dolly/session-parent-public",
+    branch: `dolly/session-${String(conversation)}`,
   });
   expect(shared?.workspace.workspace?.config?.branch).toBe(
     `dolly/session-${shared?.workspace.workspace?.sharedWith ?? ""}`,
   );
-  expect(shared?.workspace.workspace?.sharedWith).toBe("parent-public");
+  expect(shared?.workspace.workspace?.sharedWith).toBe(String(conversation));
 
   // Its own checkout is named after its public id, which does not exist yet: the token goes in the
   // config and in the briefing, and the child's object resolves it with the id it mints.
@@ -480,7 +509,7 @@ it("names a remote child's own checkout by the token its object resolves, and sh
           BACKGROUND_CONTEXT,
         ),
       ),
-    deps,
+    depsFor(conversation),
   );
 
   const [own] = isolated.creates;
@@ -570,7 +599,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
           BACKGROUND_CONTEXT,
         ),
       ),
-    deps,
+    depsFor(conversation),
   );
 
   expect(sent).toMatchObject({ ok: true, deliveryId: "tool:send-1", status: "sent" });
@@ -580,8 +609,8 @@ it("delivers to, reads and stops a remote child through its own object", async (
   expect(delivery?.publicId).toBe(child);
   expect(delivery?.requestId).toBe("session-message:tool:send-1");
   expect(delivery?.content).toContain("Do the tests too");
-  expect(delivery?.content).toContain("[Message from session parent-public]");
-  expect(delivery?.content).toContain("Your parent session `parent-public`");
+  expect(delivery?.content).toContain(`[Message from session ${String(conversation)}]`);
+  expect(delivery?.content).toContain(`Your parent session \`${String(conversation)}\``);
   expect(await userMessages(parent)).toEqual(transcriptBefore);
 
   remote.statuses.set(child, {
@@ -594,10 +623,10 @@ it("delivers to, reads and stops a remote child through its own object", async (
     remote,
     (coordination) =>
       Effect.runPromise(coordination.status(conversation, child, 5, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
-  expect(remote.statusReads).toEqual([{ publicId: child, lines: 5 }]);
+  expect(remote.statusReads).toEqual([{ publicId: child, lines: 5, stateOnly: false }]);
   expect(status).toMatchObject({ ok: true, state: "running", title: "Child prompt" });
 
   if (!status.ok) return;
@@ -614,7 +643,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
     remote,
     (coordination) =>
       Effect.runPromise(coordination.status(conversation, child, 2, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(done).toMatchObject({ ok: true, state: "done" });
@@ -629,7 +658,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
     remote,
     (coordination) =>
       Effect.runPromise(coordination.status(conversation, child, 2, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(errored).toMatchObject({ ok: true, state: "error" });
@@ -644,7 +673,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
     remote,
     (coordination) =>
       Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(cancelled).toBe(`Cancelled task \`${child}\`.`);
@@ -656,7 +685,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
     remote,
     (coordination) =>
       Effect.runPromise(coordination.cancel(conversation, child, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(idleCancel).toBe(
@@ -687,7 +716,7 @@ it("lists remote children by public id with a bounded number of status reads", a
   const listed = await withCoordination(
     remote,
     (coordination) => Effect.runPromise(coordination.list(conversation)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(listed.total).toBe(12);
@@ -701,6 +730,7 @@ it("lists remote children by public id with a bounded number of status reads", a
 
   // At most REMOTE_STATUS_LOOKUPS children are asked: the rest read as unknown, never guessed.
   expect(remote.statusReads).toHaveLength(10);
+  expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
   expect(byId.get(ids[0] ?? "")?.state).toBe("unknown");
 
   // A child whose object cannot be reached reads as unknown too, rather than as idle.
@@ -709,7 +739,7 @@ it("lists remote children by public id with a bounded number of status reads", a
   const unreachable = await withCoordination(
     remote,
     (coordination) => Effect.runPromise(coordination.list(conversation)),
-    deps,
+    depsFor(conversation),
   );
 
   // Every remote child is unknown: ten were asked and failed, and the rest were never asked.
@@ -756,7 +786,7 @@ it("keeps local scans off a remote child, and refuses a session_turn wait on it 
   const watched = await withCoordination(
     remote,
     (coordination) => coordination.watchable(conversation, hosted.taskId, BACKGROUND_CONTEXT),
-    deps,
+    depsFor(conversation),
   );
 
   expect(watched).toEqual({
@@ -768,7 +798,7 @@ it("keeps local scans off a remote child, and refuses a session_turn wait on it 
     await withCoordination(
       remote,
       (coordination) => coordination.watchable(conversation, local.id, BACKGROUND_CONTEXT),
-      deps,
+      depsFor(conversation),
     ),
   ).toEqual({ target: localConversation });
 });
@@ -790,7 +820,7 @@ it("handles a parent with one local and one remote child, each through its own p
   const listed = await withCoordination(
     remote,
     (coordination) => Effect.runPromise(coordination.list(conversation)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(listed.children.map((child) => [child.id, child.state])).toEqual([
@@ -806,7 +836,7 @@ it("handles a parent with one local and one remote child, each through its own p
     remote,
     (coordination) =>
       Effect.runPromise(coordination.status(conversation, local.id, 3, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(localStatus).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
@@ -817,11 +847,11 @@ it("handles a parent with one local and one remote child, each through its own p
     remote,
     (coordination) =>
       Effect.runPromise(coordination.status(conversation, hosted.taskId, 3, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(hostedStatus).toMatchObject({ ok: true, state: "running" });
-  expect(remote.statusReads).toEqual([{ publicId: hosted.taskId, lines: 3 }]);
+  expect(remote.statusReads).toEqual([{ publicId: hosted.taskId, lines: 3, stateOnly: false }]);
 
   // Cancelling each goes to the object that owns its run: the remote one stops there, while the
   // idle local one has nothing to cancel and is left alone.
@@ -830,7 +860,7 @@ it("handles a parent with one local and one remote child, each through its own p
       remote,
       (coordination) =>
         Effect.runPromise(coordination.cancel(conversation, hosted.taskId, BACKGROUND_CONTEXT)),
-      deps,
+      depsFor(conversation),
     ),
   ).toBe(`Cancelled task \`${hosted.taskId}\`.`);
 
@@ -839,7 +869,7 @@ it("handles a parent with one local and one remote child, each through its own p
       remote,
       (coordination) =>
         Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
-      deps,
+      depsFor(conversation),
     ),
   ).toBe(
     `Nothing to cancel on \`${local.id}\` (idle, done, or an external run this server doesn't own).`,
@@ -866,7 +896,7 @@ it("sends a read-only parent's tool allowlist and keeps ask_owner only for the c
   await withCoordination(
     remote,
     (coordination) => spawnFrom(coordination, conversation, "tool:readonly"),
-    { ...deps, childrenAskOwner: async () => true },
+    { ...depsFor(conversation), childrenAskOwner: async () => true },
   );
 
   const [input] = remote.creates;
@@ -917,7 +947,7 @@ it("tells the model that a remote child cannot be watched with session_turn, and
           block.type === "text" ? [block.text] : [],
         );
       },
-      deps,
+      depsFor(conversation),
     );
 
   const hosted = new FakeRemote();
@@ -986,7 +1016,7 @@ it("keeps a remote child out of the pruning of its parent's registry", async () 
   expect(Object.keys(after).length).toBeLessThan(Object.keys(crowded).length);
 });
 
-it("stops a child's remote children too when that task is cancelled", async () => {
+it("visits every remote child of a cancelled task's subtree, not only the first batch", async () => {
   mockFetch(async () => answer());
 
   const remote = new FakeRemote();
@@ -1018,17 +1048,49 @@ it("stops a child's remote children too when that task is cancelled", async () =
     }, BACKGROUND_CONTEXT);
   });
 
+  // Eleven remote children, of which only the last is still running: the settled ones answer
+  // that nothing was stopped, and a later retry must still reach the live one.
+  const others = Array.from({ length: 10 }, (_, index) => `remote-settled-${index}`);
+
+  await runInDurableObject(owner(), async (agent) => {
+    const childConversation = await conversationOf(local.id);
+
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, childConversation);
+
+      for (const [index, publicId] of others.entries())
+        state.children[`tool:settled-${index}`] = {
+          id: publicId,
+          remote: true,
+          model: "gpt-6-sol",
+          title: `Settled ${index}`,
+          digest: "f".repeat(64),
+          mode: "code",
+          createdAt: index + 2,
+        };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // Only the live one answers that it was stopped; the settled ones answer that nothing was.
+  const live = new Set([hostedId]);
+
+  remote.stopAnswer = true;
+  remote.stopFor = (publicId) => live.has(publicId);
+
   const cancelled = await withCoordination(
     remote,
     (coordination) =>
       Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
-    deps,
+    depsFor(conversation),
   );
 
   expect(cancelled).toBe(
-    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects, so they were stopped there too: 1 of 1.`,
+    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects, so they were stopped there too: 1 of 11 (10 could not be stopped).`,
   );
-  expect(remote.stopped).toEqual([hostedId]);
+
+  // Every one of them was asked, the live one included, however far down the list it sits.
+  expect(remote.stopped).toHaveLength(11);
+  expect(remote.stopped).toContain(hostedId);
 });
 
 it("tells a session with only remote children that a no-id session_turn wait cannot watch them", async () => {
@@ -1059,4 +1121,41 @@ it("tells a session with only remote children that a no-id session_turn wait can
     error:
       "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
   });
+});
+
+it("never rewrites a task that happens to name the child's own branch token", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  await setWorkspace(
+    conversation,
+    { repository: "rozenmd/dolly", ref: "HEAD" },
+    String(conversation),
+  );
+
+  // The parent's task quotes the token itself, as a task about this code might.
+  const task = `Explain ${REMOTE_CHILD_TOKEN} in the briefing`;
+
+  await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(
+        coordination.spawn(
+          conversation,
+          { prompt: task, requestId: "tool:token", isolatedWorktree: true },
+          BACKGROUND_CONTEXT,
+        ),
+      ),
+    depsFor(conversation),
+  );
+
+  const [resolved] = remote.resolved;
+
+  // Dolly's own checkout note names the child; the parent's words are exactly as it wrote them.
+  expect(resolved?.prompt.startsWith(task)).toBe(true);
+  expect(resolved?.prompt).toContain("on branch dolly/session-remote-1");
+  // One occurrence: the parent's own, restored verbatim (splitting on it gives two parts).
+  expect((resolved?.prompt ?? "").split(REMOTE_CHILD_TOKEN)).toHaveLength(2);
+  expect(resolved?.workspace.checkout).toMatchObject({ branch: "dolly/session-remote-1" });
 });
