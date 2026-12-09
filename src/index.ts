@@ -160,6 +160,11 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
+/**
+ * The control plane: sessions list, accounts, settings, integrations, and the session-side state a
+ * session object doesn't serve yet. Routes that act on one session reach their object through
+ * `agentFor` (session-home.ts), or here when the owner owes that state first.
+ */
 const owner = (c: Context<{ Bindings: Env }>) => c.env.AGENT.getByName("owner");
 
 /** The signed-in owner's login, or null. Local dev with DEV_SIGNED_IN needs no cookie (dev-seed.ts). */
