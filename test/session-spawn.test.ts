@@ -425,6 +425,40 @@ it("converges on one child and one first prompt when a create is retried after a
   expect(await userTurns(home)).toEqual(["Do it once"]);
 }, 30_000);
 
+it("refuses a create that reuses its spawn key for different content", async () => {
+  mockFetch(async () => answer("First only"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = remoteInput(parent, "Do it once");
+
+  const first = await create(input);
+
+  if ("error" in first) throw new Error(first.error);
+
+  // The parent's registry entry is what normally answers this, and it can be pruned; the claim the
+  // spawn was minted under cannot, so it answers the same conflict for itself.
+  expect(await create({ ...input, prompt: "Do something else" })).toEqual({
+    error: "requestId already used with different content or model",
+  });
+
+  // Refused, not repaired: no second child, and the first one is untouched.
+  const home = sessionObjectName(first.publicId);
+
+  expect(await conversations(home)).toHaveLength(1);
+  expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toHaveLength(1);
+
+  // The same content is still the same child, and its first prompt still ran exactly once.
+  expect(await create(input)).toEqual({ publicId: first.publicId });
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), first.publicId), { timeout: 10_000 })
+    .toContain("First only");
+
+  expect(await userTurns(home)).toEqual(["Do it once"]);
+}, 30_000);
+
 it("delivers a parent's message into a second turn and reports the child's state", async () => {
   let calls = 0;
   let release!: () => void;

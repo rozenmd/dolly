@@ -502,10 +502,19 @@ const DEPTH_KEY = "session-home:depth";
 /**
  * One spawn `owner` ran, by its parent and idempotency key: the public id it minted and what it
  * recorded. The registry is per parent, so the key is too: the same client request id from two
- * sessions must not hand one parent the other's child.
+ * sessions must not hand one parent the other's child. `digest` is a hash of the content it was
+ * minted for, so a retry that reuses the key for something else is refused here even when the
+ * parent's registry entry for it has since been pruned.
  */
 const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
+
+/** SHA-256 hex of the content a spawn asked for: a claim keeps it, so a retry can be compared. */
+async function contentDigest(text: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** The parent `owner` recorded when it minted a session object's public id (childReport reads it). */
 const childParentKey = (publicId: string) => `child-parent:${publicId}`;
@@ -1391,7 +1400,7 @@ export class Agent extends DurableObject<Env> {
     depth: number;
   }): Promise<{ publicId: string } | { error: string }> {
     const key = spawnKeyFor(input.parentPublicId, input.spawnKey);
-    const recorded = await this.ctx.storage.get<{ publicId: string }>(key);
+    const recorded = await this.ctx.storage.get<{ publicId: string; digest?: string }>(key);
 
     // A retried create keeps the id it minted: the home and the object's name are already that id.
     const publicId = recorded?.publicId ?? crypto.randomUUID();
@@ -1401,12 +1410,22 @@ export class Agent extends DurableObject<Env> {
     const config = resolveRemoteIds(input.workspace, publicId);
     const prompt = resolveRemoteIds(input.prompt, publicId);
 
+    // The claim lives as long as the spawn does, while the parent's registry entry for the child can
+    // be pruned: a create that reuses the key for different content is the same conflict the
+    // registry answers, not a second child. A claim recorded before this carried a digest matches,
+    // as a registry entry without one does.
+    const digest = await contentDigest(prompt);
+
+    if (recorded?.digest !== undefined && recorded.digest !== digest)
+      return { error: "requestId already used with different content or model" };
+
     // One write: which spawn this is, where the session lives, who its parent is, and the flag the
     // routing gate reads. Everything after this point is idempotent, so a failure here leaves
     // nothing an object can't be retried into.
     await this.ctx.storage.put({
       [key]: {
         publicId,
+        digest,
         parentPublicId: input.parentPublicId,
         model: input.model,
         createdAt: Date.now(),
