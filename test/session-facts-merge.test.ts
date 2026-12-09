@@ -17,6 +17,8 @@ import {
 } from "../src/session-facts";
 import { withWorkspaces } from "../src/session-list";
 import { assembleServed } from "../src/session-list-store";
+import { advanceScopes, type ListBaselines } from "../src/session-list-updates";
+import type { SessionListCounts } from "../src/session-list";
 
 /**
  * The sidebar merge for sessions that run in their own Durable Object: the pure ordering, scope,
@@ -262,6 +264,41 @@ describe("the stored path", () => {
       expect(plain.remote).toBeUndefined();
       expect(assembleServed(plain)).toEqual([]);
     });
+  });
+});
+
+describe("the feed's cached scopes", () => {
+  it("updates a remote row in place instead of throwing the scopes away", () => {
+    const counts: SessionListCounts = { active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 };
+    const nested = { ...remoteRow(facts("remote", 1), "parent"), workspaceId: "parent-workspace" };
+
+    const baselines: ListBaselines = new Map([
+      ["active", { version: 1, rows: [nested], counts, builtAt: 1, expiresAt: Infinity }],
+    ]);
+
+    const moved = advanceScopes(
+      baselines,
+      1,
+      2,
+      [],
+      [
+        remoteProjection(
+          facts("remote", 2, { running: true, activity: "Running tests" }),
+          "parent",
+          counts,
+        ),
+      ],
+    );
+
+    expect(moved).toBe("advanced");
+
+    const cached = baselines.get("active")?.rows[0];
+
+    expect(cached?.running).toBe(true);
+    expect(cached?.activity).toBe("Running tests");
+    // The scope keeps deciding the grouping, so the row does not move workspaces on a dot change.
+    expect(cached?.workspaceId).toBe("parent-workspace");
+    expect(cached?.parentId).toBe("parent");
   });
 });
 
