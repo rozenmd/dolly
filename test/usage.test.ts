@@ -1,7 +1,11 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
+import { Live, Snapshot } from "../src/transcript";
 
 const token = `sk-ant-oat01-${"u".repeat(64)}`;
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-usage" }, exp: 9_999_999_999 }))}.signature`;
@@ -186,4 +190,132 @@ it("reports ChatGPT as connected without contacting OpenAI, since connected apps
 
   await call("/auth/chatgpt", "DELETE");
   expect((await usage())["openai"]).toMatchObject({ connected: false, usage: null });
+});
+
+/** A connected-app Responses SSE stream answering `text`. */
+function chatgptReply(text: string) {
+  const message = {
+    type: "message",
+    id: "msg_chatgpt",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_chatgpt", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item: message },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_chatgpt",
+        status: "completed",
+        output: [message],
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          total_tokens: 2,
+          input_tokens_details: { cached_tokens: 0 },
+        },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot));
+
+it("uses the connected-app credential for ChatGPT when a leftover Codex credential and choice are stored", async () => {
+  const codexAccess = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-codex" }, exp: 9_999_999_999 }))}.signature`;
+
+  // What a reverted Codex sign-in leaves behind: its own OAuth token and the saved choice, next to
+  // the connected app's credential. Nothing reads either key now, so both stay in storage.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "app-refresh",
+      expires: Date.now() + 3_600_000,
+      clientId: "app_dolly_registered",
+    });
+    await state.storage.put("credential:openai-codex", {
+      type: "oauth",
+      access: codexAccess,
+      refresh: "codex-refresh",
+      expires: Date.now() + 3_600_000,
+      signIn: "codex",
+      accountId: "acct-codex",
+    });
+    await state.storage.put("chatgpt:sign-in", "codex");
+  });
+  // A fresh instance reads storage as it would after a restart.
+  await abortAllDurableObjects();
+
+  const model = mockFetch(async () => chatgptReply("Hello from the connected app"));
+
+  const session = await (
+    await call("/sessions", "POST", { model: "gpt-6-luna" })
+  ).json<{
+    id: string;
+  }>();
+
+  await call(`/sessions/${session.id}/messages`, "POST", {
+    content: "hi",
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect.poll(() => model.mock.calls.length, { timeout: 4000 }).toBe(1);
+
+  const [input, init] = model.mock.calls[0] ?? [];
+  expect(input instanceof Request ? input.url : String(input)).toBe(
+    "https://api.openai.com/v1/responses",
+  );
+  expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${access}`);
+  expect(JSON.stringify(model.mock.calls)).not.toContain(codexAccess);
+
+  // The answer lands: the connected-app request runs to a normal end, not an error.
+  await expect
+    .poll(
+      async () => {
+        const snapshot = decode(await (await call(`/sessions/${session.id}`)).text());
+
+        const live = Option.getOrUndefined(
+          Schema.decodeUnknownOption(Live)(snapshot.docs["pi.live"]),
+        );
+
+        return (
+          live !== undefined &&
+          live.run === undefined &&
+          snapshot.entries.some((entry) =>
+            entry.model?.some(
+              (message) =>
+                message.role === "assistant" &&
+                JSON.stringify(message.content).includes("Hello from the connected app"),
+            ),
+          )
+        );
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+
+  const snapshot = decode(await (await call(`/sessions/${session.id}`)).text());
+  const live = Option.getOrUndefined(Schema.decodeUnknownOption(Live)(snapshot.docs["pi.live"]));
+  expect(live?.runFailure).toBeUndefined();
+  expect(snapshot.entries.flatMap((entry) => entry.model ?? [])).not.toContainEqual(
+    expect.objectContaining({ stopReason: "error" }),
+  );
+
+  // One ChatGPT row, reported from the connected app's credential; no Codex row and no error.
+  const reports = await usage();
+  expect(reports["openai"]).toEqual({ providerId: "openai", connected: true, usage: null });
+  expect(reports).not.toHaveProperty("openai-codex");
+  expect(Object.values(reports).filter((report) => report.error !== undefined)).toEqual([]);
 });
