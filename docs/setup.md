@@ -140,6 +140,13 @@ The first GitHub account that signs in owns this Dolly.
 3. Approve Dolly in ChatGPT. ChatGPT then opens a page that does not load.
 4. Copy the full address of that page. Paste it into Dolly and choose **Connect**.
 
+**Codex** in **Settings → Models** is a second way onto the same ChatGPT plan: the sign-in the
+Codex CLI uses. Choose **Sign in** next to Codex, open `auth.openai.com/codex/device`, enter the
+code Dolly shows and approve it. Codex is stored as its own credential, so both sign-ins can be
+connected at once; a **ChatGPT models use** choice appears when they are, and it defaults to
+**Sign in with ChatGPT**. OpenAI has been observed to reject Codex requests that come from a
+Cloudflare Worker, so **Sign in with ChatGPT** remains the supported way to connect ChatGPT.
+
 To use Claude instead, see [step 7](#7-optional-use-claude-instead-of-chatgpt).
 
 **Check:** **Connect a model** shows a check mark.
@@ -168,7 +175,7 @@ Automatic reviews are an automation, after Open Session's `github-pr-review` rec
 2. Go to **Settings > Automations** and choose **New automation**.
 3. Pick the **Review pull requests** recipe. Its prompt is Open Session's review instructions: edit it to say what reviews should look for in your codebase, and pick the model reviews run on. Choose **Create automation**.
 
-When one of those users or a Dolly session opens a pull request in an enrolled repository, marks a draft ready, or pushes to it, Dolly reviews it with inline comments. Pull requests opened by other bots are skipped. It skips drafts and pull requests from forks. Comment `/dolly` on the pull request to follow up in the same session. Each review uses your model subscription, and every push gets its own review.
+When one of those users or a Dolly session opens a pull request in an enrolled repository, marks a draft ready, or pushes to it, Dolly reviews it with inline comments. Pull requests opened by other bots are skipped. A pull request a Dolly session opens is a draft (a normal one where GitHub doesn't offer drafts), which is not ready for a person to review or merge: the session marks it ready once its checks pass, it merges cleanly and no review thread from a trusted author is unresolved, and turns it back into a draft if it stops being ready. It skips drafts that no Dolly session opened, and pull requests from forks. Comment `/dolly` on the pull request to follow up in the same session. Each review uses your model subscription, and every push gets its own review.
 
 Each review is a run of the automation: its sessions are listed under **Recent runs**. The prompt only says what to look for; Dolly adds the pull request, the previous review's digest, how to publish the review and the verdict the loop reads, so an edit can't break the loop. There is at most one pull request automation, and it can't have a schedule, a repository, MCP servers or a webhook URL, or be run by hand.
 
@@ -241,9 +248,11 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 
 Dolly never picks a model for a session. You choose the fallback. **Settings > Models** has the **Fallback model** for sessions, with the effort and speed it runs at. The **Workers** rows of a session's model menu set the fallback for the workers that session spawns.
 
-When a session's model runs out of usage, or can't run (its subscription is disconnected, or it stayed unavailable after Dolly's retries), the session moves onto its fallback at the effort saved with it. Overloaded and server errors are retried first, as are network failures. Credential and bad-request errors fail the run with the error. With no fallback chosen, or auto-fallback turned off, the run stops with a notice that names the model, the reason and where to set a fallback. A fallback that runs out too stops the run rather than moving on.
+When a session's model runs out of usage, or can't run (its subscription is disconnected, or it stayed unavailable after Dolly's retries), the session moves onto its fallback at the effort saved with it. Overloaded and server errors are retried first, as are network failures. Credential and bad-request errors fail the run with the error. A fallback that runs out too stops the run rather than moving on.
 
-A session goes back to the model it chose at the first run after the provider's usage reset time, or an hour after the switch when the provider gives none. A session that moved because its model was unavailable tries that model again after 15 minutes. Those waits are the defaults in `src/model-defaults.ts` (`USAGE_RETURN_MS`, `UNAVAILABLE_RETURN_MS`).
+**Auto-fallback**, in **Settings > Models** and in a session's model menu, decides only whether a session may move onto its fallback. With it off, nothing switches: a new session, an automation run or a GitHub or Slack command whose model can't run is refused with the reason, and a run whose model runs out mid-turn stops with a notice that names the model, the reason and where to set a fallback. With no fallback chosen, the same refusals name the model and where to set one; a fallback that can't run is named in the refusal rather than replaced with another model. Auto-fallback off doesn't hold a session that is already on its fallback there: at its return time the session still goes back to the model it is configured on.
+
+A session goes back to the model it chose at the first run after the provider's usage reset time, or an hour after the switch when the provider gives none. A session that moved because its model was unavailable tries that model again after 15 minutes, and a session or automation run that starts on its fallback records the same return, so that session goes back to the model it is configured on once those 15 minutes have passed. Those waits are the defaults in `src/model-defaults.ts` (`USAGE_RETURN_MS`, `UNAVAILABLE_RETURN_MS`).
 
 Instances that had auto-fallback on before fallback models existed switch nothing until you choose one.
 
@@ -257,7 +266,7 @@ Instances that had auto-fallback on before fallback models existed switch nothin
 4. Dolly then reads the models the key's workspace may use (`GET /inference/go/v1/models`) and lists them under OpenCode Go. Choose **Refresh models** after changing the workspace's models; Dolly also reads the list again by itself once it is a day old.
 5. To make Go the default, set **Default model** to an OpenCode Go model. With only Go connected, new sessions use the strongest model on the list.
 
-Dolly offers the models on your list that Pi's OpenCode Go catalog describes, so it knows their API, inputs and limits. Ids it doesn't know yet, and Gemini (whose API Dolly doesn't send through Go), are listed as not offered. A saved default or automation model that drops off the list is not replaced by another model. New sessions and automations on it are refused, with the reason, until you pick another model or the list allows it again; a session already on it asks you to pick another.
+Dolly offers the models on your list that Pi's OpenCode Go catalog describes, so it knows their API, inputs and limits. Ids it doesn't know yet, and Gemini (whose API Dolly doesn't send through Go), are listed as not offered. A saved default or automation model that drops off the list is not replaced by another model. With no fallback saved, or with auto-fallback off, new sessions, automation runs and GitHub or Slack commands on it are refused, with the reason, and a session already on it refuses your message, until you pick another model or the list allows it again. With a fallback saved and auto-fallback on, they move onto that fallback instead while it can run: a new session starts on it, an automation run runs on it, and a session already on the dropped model moves onto it at its next message. With a fallback that can't run either, the refusal names both models.
 
 If Dolly has never read the list for the key saved now (for example because Go was down when you saved it), it offers **DeepSeek V4.1 Flash** alone and says so in Settings. DeepSeek serves only once the workspace allows it: in the OpenCode Console, open **Privacy > Regions** and enable **Global**. Once a list has been read, a failed refresh keeps the last list and shows the error.
 

@@ -160,6 +160,18 @@ export const GitHubRequest = Schema.Struct({
       caption: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000)),
     }),
     Schema.Struct({
+      /** Refused unless the head is verified: checks passed, mergeable, no unresolved finding. */
+      action: Schema.Literal("mark_pull_request_ready"),
+      repository: Repository,
+      number: PullNumber,
+    }),
+    Schema.Struct({
+      /** Back to draft, so it can be worked on again; the same sessions may do this. */
+      action: Schema.Literal("convert_pull_request_to_draft"),
+      repository: Repository,
+      number: PullNumber,
+    }),
+    Schema.Struct({
       action: Schema.Literal("read_pull_request"),
       repository: Repository,
       number: PullNumber,
@@ -260,6 +272,10 @@ export const GitHubResult = Schema.Union([
     kind: Schema.Literal("pull_request"),
     number: Schema.Number,
     url: Schema.String,
+    /** Whether GitHub holds it as a draft, after opening, marking ready or converting back. */
+    draft: Schema.optional(Schema.Boolean),
+    /** What the caller should know about the result, such as why it isn't a draft. */
+    note: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     kind: Schema.Literals([

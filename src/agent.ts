@@ -165,7 +165,7 @@ import {
   slackPromptText,
   verifySlackSignature,
 } from "./slack-events";
-import { GitHub } from "./github";
+import { GitHub, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
   GitHubAccounts,
@@ -173,7 +173,7 @@ import {
   GitHubReply,
   MAX_REVIEW_BODY,
 } from "./github-contracts";
-import { stampAutomaticReview } from "./github-review";
+import { reviewBody, stampAutomaticReview, type ReviewPostState } from "./github-review";
 import {
   ChildRequest,
   ChildMessage,
@@ -217,7 +217,7 @@ import {
   ClaudeTransport,
   DEFAULT_CLAUDE_TRANSPORT,
 } from "./claude-code";
-import { Account, Credentials } from "./credentials";
+import { Account, CODEX_CREDENTIAL, Credentials, chatgptCredentials } from "./credentials";
 import {
   recordUsageHeaders,
   rememberUsage,
@@ -248,6 +248,23 @@ import {
   logout,
   startLogin,
 } from "./chatgpt-login";
+import {
+  CodexProtocol,
+  loginStatus as codexLoginStatus,
+  logout as codexLogout,
+  pollLogin as pollCodexLogin,
+  startLogin as startCodexLogin,
+} from "./codex-login";
+import {
+  CHATGPT_CREDENTIAL,
+  CHATGPT_SIGNIN_KEY,
+  type ChatGPTSignIn,
+  type ChatGPTSignInChange,
+  type ChatGPTSignInStatus,
+  activeSignIn,
+  DEFAULT_CHATGPT_SIGNIN,
+  storedSignIn,
+} from "./chatgpt-signin";
 import { GitHubAuth } from "./github-auth";
 import { DEV_OWNER, DEV_SESSION_TITLE, devTranscript } from "./dev-seed";
 import {
@@ -412,6 +429,7 @@ import {
   readDefaults,
   RequestBody,
   retriedByPi,
+  SESSION_METADATA_PREFIX,
   sessionMetadataKey,
   writeDefaults,
   LEGACY_REVIEW_MODEL_KEY,
@@ -465,7 +483,8 @@ const SLACK_SUBMISSIONS_SCANNED = 200;
 const SLACK_ORIGIN_TOOLS = new Set(["spawn_task", "send_to_session"]);
 
 /** One Slack message's identity: its ts is unique within its channel, not across channels. */
-const slackOriginId = (origin: SlackOrigin) => `${origin.channel}:${origin.message}`;
+const slackOriginId = (origin: Pick<SlackOrigin, "channel" | "message">) =>
+  `${origin.channel}:${origin.message}`;
 
 const SendArguments = Schema.Struct({ id: Schema.String });
 
@@ -490,6 +509,12 @@ const inputText = (entry: EntryRecord) =>
     )
     .join("\n");
 
+/** The models a `dolly.fallback` switch entry names: where a session was, and where it went. */
+const FallbackSwitch = Schema.Struct({ from: Schema.String, to: Schema.String });
+
+/** A session's metadata as an instance stored it before the owner chose the fallback. */
+type LegacyFallbackSession = SessionMetadata & { fellBackTo?: string };
+
 /** How long after a deliberate stop the abort results it causes are not logged as papercuts. */
 const STOP_WINDOW_MS = 60_000;
 
@@ -502,6 +527,15 @@ const StreamAttachment = Schema.Struct({ session: Schema.String });
 
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
+/** What a return from a fallback did: whether it moved, the model it moved to, and what is still in force. */
+type FallbackReturn = {
+  returned: boolean;
+  /** The configured model it moved back to, when it did. */
+  model?: string;
+  /** The fallback still in force, with the return time next tried, when it stayed. */
+  state?: FallbackState;
+};
+
 /** WebSocket close codes that may be sent explicitly; others become a normal closure. */
 function closeSocket(socket: WebSocket, code: number, reason: string) {
   const sendable = code >= 1000 && code <= 4999 && ![1004, 1005, 1006, 1015].includes(code);
@@ -511,11 +545,6 @@ function closeSocket(socket: WebSocket, code: number, reason: string) {
   } catch {
     // Already closed.
   }
-}
-
-/** Which session opened a pull request, for handing its review findings back (review-handoff.ts). */
-function pullOwnerKey(repository: string, number: number) {
-  return `pr-owner:${repository.toLowerCase()}#${number}`;
 }
 
 /** Durable Object host. Pi owns durable task scheduling; Effect owns application workflows. */
@@ -536,7 +565,9 @@ export class Agent extends DurableObject<Env> {
   private readonly webPages: WebPages;
   private readonly transcripts: TranscriptIndex;
   private readonly mcp: McpConnections;
-  private readonly services: Layer.Layer<Account | ChatGPTProtocol | GitHub | GitHubAuth>;
+  private readonly services: Layer.Layer<
+    Account | ChatGPTProtocol | CodexProtocol | GitHub | GitHubAuth
+  >;
   private readonly slackServices: Layer.Layer<SlackHostService>;
   /** Turns nobody typed in Slack (review handoffs), answered in the session's own thread. */
   private readonly slackNoticeTask = slackNotice({
@@ -550,9 +581,21 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly githubTask = githubDelivery({
+    // A review the agent didn't publish is posted from its answer, so it gets the same state line:
+    // an answer that opens with "Safe to merge" is still never posted on an unready PR.
     reply: (event, text) =>
-      Effect.flatMap(GitHub, (github) => github.reply(event, text)).pipe(
-        Effect.provide(this.services),
+      Effect.promise(() =>
+        "kind" in event
+          ? this.reviewState(event.repository, event.number, event.sha).then((state) =>
+              reviewBody(text, state),
+            )
+          : Promise.resolve(text),
+      ).pipe(
+        Effect.flatMap((body) =>
+          Effect.flatMap(GitHub, (github) => github.reply(event, body)).pipe(
+            Effect.provide(this.services),
+          ),
+        ),
       ),
     finished: (event) =>
       Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
@@ -635,6 +678,14 @@ export class Agent extends DurableObject<Env> {
   >();
   /** How Claude requests go out: read once at start, then kept in step with the owner's setting. */
   private claudeTransport: ClaudeTransport = DEFAULT_CLAUDE_TRANSPORT;
+  /**
+   * Which ChatGPT sign-in ChatGPT models use (chatgpt-signin.ts): the owner's choice, read once at
+   * start and kept in step with the setting, plus which credentials are stored. Only one connected
+   * means that one runs ChatGPT models, whatever is saved.
+   */
+  private chatgptSignInChoice: ChatGPTSignIn = DEFAULT_CHATGPT_SIGNIN;
+  private chatgptConnected = false;
+  private codexConnected = false;
   private readonly claudeCode: ClaudeCodeRoute = {
     active: () => this.claudeTransport === "claude-code",
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
@@ -671,6 +722,15 @@ export class Agent extends DurableObject<Env> {
   private automationWake: number | undefined;
   /** Sessions on a fallback, and when each may return to its configured model (returnFromFallback). */
   private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
+
+  /** The return running now, by conversation: one at a time, so a cold start writes one entry. */
+  private fallbackReturning = new Map<string, Promise<FallbackReturn>>();
+
+  /**
+   * Sessions whose legacy migration failed in this instance. Remembered so a broken transcript is
+   * scanned once rather than on every read; a restart tries again.
+   */
+  private legacyMigrationFailed = new Set<string>();
   /** Consecutive transient failures per session: Pi retries them, and the last one falls back. */
   private transientFailures = new Map<string, number>();
   /** Fires of automation saves still committing, kept in every alarm until each save re-arms. */
@@ -814,6 +874,7 @@ export class Agent extends DurableObject<Env> {
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
+      CodexProtocol.layer,
       GitHub.layer(ctx.storage, env),
       GitHubAuth.layer(ctx.storage),
     );
@@ -830,6 +891,22 @@ export class Agent extends DurableObject<Env> {
         // Not awaited: an interrupt waits for its turn's abort, which needs the harness running.
         ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
 
+        // The return index a session moved onto before it existed; runs once, and re-arms the alarm
+        // itself when it finds one, so it never holds up the start.
+        ctx.waitUntil(
+          Effect.runPromise(
+            this.backfillFallbackReturns().pipe(
+              Effect.catch((error) =>
+                Effect.logWarning({
+                  event: "fallback_backfill_failed",
+                  operation: error.operation,
+                  details: error.details,
+                }),
+              ),
+            ),
+          ),
+        );
+
         // Index sessions from before transcript search, a slice at a time; resumes after eviction.
         ctx.waitUntil(
           this.transcripts.backfill().catch((error) => console.warn("transcripts.backfill", error)),
@@ -840,6 +917,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
+    // The return times the alarm works from live in memory: rebuild them from their index before
+    // arming, so an evicted object still returns a session on time. Start-up reads the index only,
+    // never the sessions' metadata.
+    yield* Effect.promise(() => this.resumeFallbackReturns());
     yield* this.arm({ active: true });
 
     this.listGeneration = yield* attempt("sessions.version.restore", () =>
@@ -860,10 +941,28 @@ export class Agent extends DurableObject<Env> {
     this.claudeTransport = Schema.is(ClaudeTransport)(transport)
       ? transport
       : DEFAULT_CLAUDE_TRANSPORT;
-    const models = createModels({ credentials: this.credentials });
+
+    const signIn = yield* attempt("settings.chatgpt-signin.read", () =>
+      this.ctx.storage.get<Schema.Json>(CHATGPT_SIGNIN_KEY),
+    );
+
+    this.chatgptSignInChoice = storedSignIn(signIn);
+    this.chatgptConnected = Option.isSome(yield* this.credentials.get(CHATGPT_CREDENTIAL));
+    this.codexConnected = Option.isSome(yield* this.credentials.get(CODEX_CREDENTIAL));
+
+    // Pi reads request auth by provider id: this store picks the sign-in the owner chose.
+    const models = createModels({
+      credentials: chatgptCredentials(this.credentials, () => this.activeChatGPTSignIn()),
+    });
+
     this.models = models;
     models.setProvider(
-      chatgptProvider(this.usageObserver("openai"), (fn) => this.steerInterrupts.wrap(fn)),
+      chatgptProvider(
+        (headers, used) =>
+          this.usageObserver(used === "codex" ? CODEX_CREDENTIAL : "openai")(headers),
+        (fn) => this.steerInterrupts.wrap(fn),
+        () => this.activeChatGPTSignIn(),
+      ),
     );
     models.setProvider(
       claudeProvider(
@@ -1197,7 +1296,7 @@ export class Agent extends DurableObject<Env> {
       name: "github",
       description:
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       replay: "unsafe",
@@ -1255,7 +1354,7 @@ export class Agent extends DurableObject<Env> {
     const workspaceTool = {
       name: "workspace",
       description:
-        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
+        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body and opens the pull request as a draft (or a normal one where GitHub offers no drafts); see github mark_pull_request_ready for when it is ready. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
         `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit fails with names_private_repository when its message names a repository the App can reach that isn't public, and any push (workspace push, open_pull_request or git push from the shell) is refused when a pushed commit's message or added lines do.`,
       parameters: workspaceSchema,
       replay: "unsafe",
@@ -2430,7 +2529,8 @@ export class Agent extends DurableObject<Env> {
     this.automations = new Automations({
       harness: () => this.harness,
       agent: (automation) => this.automationAgent(automation),
-      started: (conversationId, automation) => this.automationStarted(conversationId, automation),
+      started: (conversationId, automation, agent) =>
+        this.automationStarted(conversationId, automation, agent),
       prearm: async (at) => {
         const token = {};
 
@@ -3234,12 +3334,7 @@ export class Agent extends DurableObject<Env> {
   }
   githubExecute(
     input: typeof GitHubRequest.Type,
-    options: {
-      ownThreadsOnly?: boolean;
-      head?: string;
-      canViewImages?: boolean;
-      secrets?: readonly string[];
-    } = {},
+    options: ExecuteOptions = {},
   ): Promise<typeof GitHubReply.Type> {
     return Effect.runPromise(
       Schema.decodeUnknownEffect(GitHubRequest)(input).pipe(
@@ -3264,6 +3359,43 @@ export class Agent extends DurableObject<Env> {
 
   /** Automatic reviews being published, by `repository#number@sha`: one at a time per head. */
   private readonly reviewPublishes = new Map<string, Promise<typeof GitHubReply.Type>>();
+
+  /** What the poster last read about a head it reviews, so both posting paths agree on its state. */
+  private readonly reviewStates = new Map<string, ReviewPostState>();
+
+  /**
+   * What the pull request looks like now, for the verdict line an automatic review opens with
+   * (github-review.ts reviewBody): a draft, a conflict with the base, unsettled checks or a head
+   * that moved must never be posted as "Safe to merge". A read that fails is never a pass either.
+   * Read once per head: the review's own post and the fallback that posts its answer share it.
+   */
+  private async reviewState(
+    repository: string,
+    number: number,
+    sha: string,
+  ): Promise<ReviewPostState> {
+    const key = `${repository.toLowerCase()}#${number}@${sha.toLowerCase()}`;
+    const cached = this.reviewStates.get(key);
+
+    if (cached) return cached;
+
+    const read = await Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.pullRequestSummary(repository, number)).pipe(
+        Effect.provide(this.services),
+        Effect.result,
+      ),
+    ).catch(() => undefined);
+
+    if (read === undefined || Result.isFailure(read)) return "unread";
+    const { draft, mergeable, checks, head } = read.success.readiness;
+    const state: ReviewPostState = { draft, mergeable, checks, head, reviewed: sha };
+
+    // Reviews are rare; this only keeps a long-lived object from holding every head it ever saw.
+    if (this.reviewStates.size > 50) this.reviewStates.clear();
+    this.reviewStates.set(key, state);
+
+    return state;
+  }
 
   /**
    * An automatic review's one review of its head. Attempts for the same head run one at a time,
@@ -3299,10 +3431,16 @@ export class Agent extends DurableObject<Env> {
             message: `This review of ${op.repository}#${op.number} at ${op.commit_id} is already on GitHub. Don't publish another; finish with your summary.`,
           };
 
-        // Stamped so this head's review is told apart from GitHub's records of thread replies.
+        // Opened with the pull request's own state, then stamped so this head's review is told
+        // apart from GitHub's records of thread replies.
+        const state = await this.reviewState(op.repository, op.number, op.commit_id);
+
         return this.githubExecute({
           ...input,
-          operation: { ...op, body: stampAutomaticReview(op.body, MAX_REVIEW_BODY) },
+          operation: {
+            ...op,
+            body: stampAutomaticReview(reviewBody(op.body, state), MAX_REVIEW_BODY),
+          },
         });
       });
 
@@ -3363,7 +3501,14 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    const reply = await this.githubExecute(input, options);
+    // The draft-state operations let a pull request's own session, its parent or the chief change
+    // it, so the tool is told which session is asking and how to walk that ownership edge; the
+    // image read forwards whether this model can see pictures and the secrets to redact.
+    const reply = await this.githubExecute(input, {
+      ...options,
+      caller: id,
+      parentOf: (session) => this.sessionParent(session),
+    });
 
     if (
       input.operation.action === "open_pull_request" &&
@@ -3395,6 +3540,21 @@ export class Agent extends DurableObject<Env> {
     }
 
     return reply;
+  }
+
+  /**
+   * A session's parent session, from the harness's ownership edge: a spawned session is owned
+   * through the anchor task its parent created, so its record names the parent conversation.
+   */
+  private sessionParent(session: number) {
+    return this.harness
+      .commit(
+        async (tx) =>
+          // SAFETY: session ids are conversation ids (the tool is handed one by its own session).
+          (await tx.conversation(session as ConversationId))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      )
+      .then((parent) => (parent === undefined ? undefined : Number(parent)));
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {
@@ -3509,6 +3669,19 @@ export class Agent extends DurableObject<Env> {
 
         // A new review/work session is a new row (and an existing row's latest delivery moves).
         if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);
+
+        // A session that starts on the owner's fallback records it, so it returns to its own model
+        // at the provider's reset time like a session that switched at the start of a message.
+        // Only a delivery that created the thread started a session: a later command on a pull
+        // request that already has one leaves its session on the model it is running on.
+        const startedOn = admitted.created ? agent.startedOn : undefined;
+
+        if (startedOn)
+          yield* attempt("session.fallback.start", () =>
+            Effect.runPromise(
+              this.startOnFallback(admitted.conversation, startedOn, agent.thinkingLevel),
+            ),
+          );
 
         // Acknowledge on GitHub straight away. Best effort: the task is already queued.
         if (!admitted.duplicate)
@@ -3812,6 +3985,13 @@ export class Agent extends DurableObject<Env> {
         (one) => now - one.at < SLACK_THREAD_QUIET_MS,
       );
 
+      // One turn may hand the same Slack message to the same source twice (a spawned task, then
+      // a message to it). The message is queued once already, and a second link would let its
+      // second report post a second answer: a Slack message gets one routed result.
+      const messageId = slackOriginId({ channel: message.channel, message: message.ts });
+
+      if (waiting.some((one) => slackOriginId(one) === messageId)) return;
+
       // A follow-up to a spawned task keeps it a child, so its link still ends if the chief stops
       // keeping the task: a send_to_session to a child is not a fresh, unrelated route.
       const child = source.child || waiting[0]?.child;
@@ -3835,8 +4015,11 @@ export class Agent extends DurableObject<Env> {
    * than in the relay task keeps a report that arrives while the relay is still running from
    * being posted a second time.
    *
-   * Only the oldest link of a source is ever read, and only that one goes: a link recorded during
-   * this run sits behind it, so one answer cannot use up the work it has just handed over.
+   * Only the oldest link of a source is ever read, so only that message is used up by this
+   * answer; but it goes from every source's queue, and from wherever it waits in it, because a
+   * session still owing an older message would otherwise answer this one again from a later
+   * report. A link recorded during this run sits behind the used one, so one answer cannot use up
+   * the work it has just handed over.
    */
   private async consumeSlackOrigins(keys: readonly string[]) {
     if (!keys.length) return;
@@ -3852,13 +4035,12 @@ export class Agent extends DurableObject<Env> {
         if (oldest) used.add(slackOriginId(oldest));
       }
 
-      // The same Slack message routed to several sources is used up for all of them.
+      // The same Slack message routed to several sources is used up for all of them, wherever
+      // its link waits.
       for (const [key, waiting] of Object.entries(state.origins)) {
-        const [oldest] = waiting;
+        const kept = waiting.filter((origin) => !used.has(slackOriginId(origin)));
 
-        if (!oldest || !used.has(slackOriginId(oldest))) continue;
-
-        if (waiting.length > 1) state.origins[key] = waiting.slice(1);
+        if (kept.length) state.origins[key] = kept;
         else delete state.origins[key];
       }
     }, BACKGROUND_CONTEXT);
@@ -4565,7 +4747,10 @@ export class Agent extends DurableObject<Env> {
   }
   completeLogin(input: typeof LoginCallback.Type) {
     return Effect.runPromise(Effect.provide(completeLogin(input), this.services)).then((result) => {
-      if (result.state === "connected") this.sessionsChanged("writer:credentials");
+      if (result.state === "connected") {
+        this.chatgptConnected = true;
+        this.sessionsChanged("writer:credentials");
+      }
 
       return result;
     });
@@ -4573,9 +4758,63 @@ export class Agent extends DurableObject<Env> {
   logout() {
     return Effect.runPromise(
       Effect.provide(logout, this.services).pipe(
-        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, "openai"))),
+        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, CHATGPT_CREDENTIAL))),
       ),
     ).then((result) => {
+      this.chatgptConnected = false;
+      this.sessionsChanged("writer:credentials");
+
+      return result;
+    });
+  }
+
+  /** Which sign-in ChatGPT requests use right now: the saved choice while both are connected. */
+  private activeChatGPTSignIn(): ChatGPTSignIn {
+    return activeSignIn(this.chatgptSignInChoice, {
+      app: this.chatgptConnected,
+      codex: this.codexConnected,
+    });
+  }
+
+  chatgptSignInStatus(): ChatGPTSignInStatus {
+    return { signIn: this.chatgptSignInChoice, active: this.activeChatGPTSignIn() };
+  }
+
+  /** Choose which ChatGPT sign-in ChatGPT models use; applies from the next request. */
+  async setChatGPTSignIn(change: ChatGPTSignInChange): Promise<ChatGPTSignInStatus> {
+    await this.ctx.storage.put(CHATGPT_SIGNIN_KEY, change.signIn);
+    this.chatgptSignInChoice = change.signIn;
+
+    return this.chatgptSignInStatus();
+  }
+
+  codexStatus() {
+    return Effect.runPromise(Effect.provide(codexLoginStatus, this.services));
+  }
+
+  startCodexLogin() {
+    return Effect.runPromise(Effect.provide(startCodexLogin, this.services));
+  }
+
+  /** One poll of a pending Codex device code; the subscription is stored once approved. */
+  pollCodexLogin() {
+    return Effect.runPromise(Effect.provide(pollCodexLogin, this.services)).then((result) => {
+      if (result.state === "connected") {
+        this.codexConnected = true;
+        this.sessionsChanged("writer:credentials");
+      }
+
+      return result;
+    });
+  }
+
+  codexLogout() {
+    return Effect.runPromise(
+      Effect.provide(codexLogout, this.services).pipe(
+        Effect.tap(() => Effect.promise(() => forgetUsage(this.ctx.storage, CODEX_CREDENTIAL))),
+      ),
+    ).then((result) => {
+      this.codexConnected = false;
       this.sessionsChanged("writer:credentials");
 
       return result;
@@ -4750,11 +4989,23 @@ export class Agent extends DurableObject<Env> {
 
         if ("error" in start) return start;
 
+        const effort = start.fallback
+          ? fallbackEffort(start.model, stored.fallbackThinkingLevel)
+          : normalizeEffort(start.model, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL);
+
         return {
           model: { provider: modelProvider(start.model), modelId: start.model },
-          thinkingLevel: start.fallback
-            ? fallbackEffort(start.model, stored.fallbackThinkingLevel)
-            : normalizeEffort(start.model, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+          thinkingLevel: effort,
+          // It starts on the fallback: what it returns from, so the start is recorded like a switch.
+          ...(start.fallback && {
+            startedOn: fallbackStart(
+              start.fallback.from,
+              start.model,
+              "unavailable",
+              normalizeEffort(configured, stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+              stored.fallbackSpeed,
+            ),
+          }),
         };
       }),
     );
@@ -4921,6 +5172,99 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * Rebuilds the in-memory return times from their index: one key per session waiting on its
+   * fallback, holding the time it may return. Start-up reads only this prefix, never the sessions'
+   * metadata. The rebuilt table is assigned in one step, so a list that fails part-way leaves it as
+   * it was rather than half-filled.
+   */
+  private async resumeFallbackReturns() {
+    const rebuilt = new Map<string, { id: ConversationId; at: number }>();
+    let start: string | undefined;
+    let current: string | undefined;
+
+    try {
+      do {
+        const page = await this.ctx.storage.list<number>({
+          prefix: FALLBACK_RETURN_PREFIX,
+          startAfter: start,
+          limit: 1000,
+        });
+
+        for (const [key, at] of page) {
+          current = key;
+
+          // SAFETY: return keys are written by fallbackReturnKey from a ConversationId.
+          const conversationId = Number(key.slice(FALLBACK_RETURN_PREFIX.length)) as ConversationId;
+
+          rebuilt.set(String(conversationId), { id: conversationId, at });
+        }
+
+        start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+      } while (start);
+    } catch (error) {
+      console.warn("fallback-returns.resume", current, error);
+
+      return;
+    }
+
+    for (const [key, entry] of rebuilt) this.fallbackReturns.set(key, entry);
+  }
+
+  /**
+   * Writes the return index from the sessions' metadata once, for sessions that moved onto a
+   * fallback before the index existed, then marks itself done. It runs deferred, after start-up, and
+   * re-arms the alarm when it finds a session waiting: the index is the only thing later starts read.
+   */
+  private backfillFallbackReturns = Effect.fn("Agent.backfillFallbackReturns")(function* (
+    this: Agent,
+  ) {
+    const marked = yield* attempt("fallback-backfill.read", () =>
+      this.ctx.storage.get<boolean>(FALLBACK_BACKFILL_KEY),
+    );
+
+    if (marked === true) return;
+
+    const found: { conversationId: ConversationId; at: number }[] = [];
+    let start: string | undefined;
+
+    do {
+      const page = yield* attempt("fallback-backfill.list", () =>
+        this.ctx.storage.list<SessionMetadata>({
+          prefix: SESSION_METADATA_PREFIX,
+          startAfter: start,
+          limit: 1000,
+        }),
+      );
+
+      for (const [key, metadata] of page) {
+        const fallback = metadata?.fallback;
+
+        if (fallback === undefined) continue;
+
+        // SAFETY: session metadata keys are written by sessionMetadataKey from a ConversationId.
+        const conversationId = Number(key.slice(SESSION_METADATA_PREFIX.length)) as ConversationId;
+
+        found.push({ conversationId, at: fallback.returnAt });
+      }
+
+      start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
+    } while (start);
+
+    for (const { conversationId, at } of found) {
+      yield* attempt("fallback-backfill.write", () =>
+        this.ctx.storage.put(fallbackReturnKey(conversationId), at),
+      );
+      this.fallbackReturns.set(String(conversationId), { id: conversationId, at });
+    }
+
+    yield* attempt("fallback-backfill.mark", () =>
+      this.ctx.storage.put(FALLBACK_BACKFILL_KEY, true),
+    );
+
+    if (found.length) yield* this.arm({ active: true });
+  });
+
   /** Moves a session onto `state.to` at `effort`, records the state it returns from, and writes the switch. */
   private enterFallback(conversationId: ConversationId, state: FallbackState, effort: Effort) {
     return Effect.gen({ self: this }, function* () {
@@ -4941,6 +5285,55 @@ export class Agent extends DurableObject<Env> {
       );
       yield* this.patchSessionMetadata(conversationId, { fallback: state }, undefined, true);
       this.fallbackReturns.set(String(conversationId), { id: conversationId, at: state.returnAt });
+      yield* this.fallbackNote(conversationId, state, effort);
+
+      return true;
+    });
+  }
+
+  /**
+   * Records a session that starts on its fallback rather than moving onto it mid-run: the state it
+   * returns from, when it may return, and the entry saying so. GitHub and Slack intake, automation
+   * runs and automatic reviews start here; a new session or a spawned worker writes its own
+   * metadata in a transaction and then records the entry with `fallbackNote`. A session that
+   * already records a fallback is left alone: a later delivery to it, or a run that already
+   * switched, is not a second start.
+   */
+  private startOnFallback(
+    conversationId: ConversationId,
+    startedOn: FallbackState,
+    effort: Effort,
+  ) {
+    return Effect.gen({ self: this }, function* () {
+      const written = yield* this.patchSessionMetadata(
+        conversationId,
+        { fallback: startedOn },
+        (current) => current?.fallback === undefined,
+        true,
+      );
+
+      if (!written) return false;
+
+      this.fallbackReturns.set(String(conversationId), {
+        id: conversationId,
+        at: startedOn.returnAt,
+      });
+      yield* this.fallbackNote(conversationId, startedOn, effort);
+      yield* this.arm({ active: true });
+
+      return true;
+    });
+  }
+
+  /** The transcript entry for a session that starts on, or moves onto, its fallback. */
+  private fallbackNote(conversationId: ConversationId, state: FallbackState, effort: Effort) {
+    return Effect.gen({ self: this }, function* () {
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) return;
+
       yield* attempt("session.fallback.note", () =>
         conversation.submit(
           {
@@ -4950,9 +5343,7 @@ export class Agent extends DurableObject<Env> {
           BACKGROUND_CONTEXT,
         ),
       );
-
-      return true;
-    });
+    }).pipe(Effect.ignore);
   }
 
   /** Writes why a run couldn't go on to the transcript, beside the failed run. */
@@ -4977,12 +5368,48 @@ export class Agent extends DurableObject<Env> {
    * Moves a session back to the model it fell back from once its return time has passed. It runs
    * when the owner sends a message, when a run ends, when a child starts and from the alarm, so
    * the first run after that time starts on the configured model. A configured model that still
-   * can't run waits another wait, as a fallback that runs out again does.
+   * can't run waits another wait, as a fallback that runs out again does. `because` is the reason
+   * the fallback it is on can't run: the configured model is then tried straight away rather than
+   * at the return time, since waiting would leave the session on a model that can't run.
    */
   private async returnFromFallback(
     conversationId: ConversationId,
     now = Date.now(),
-  ): Promise<void> {
+    because?: string,
+  ): Promise<FallbackReturn> {
+    const key = String(conversationId);
+
+    // One return per conversation at a time: on a cold start the alarm and the owner's first
+    // message can both find the same due return, and two runs would write two "returned" entries.
+    // A caller whose fallback can't run needs the configured model tried, and the run it joined may
+    // not have tried it: it looks again, so two such callers queue behind one another rather than
+    // both starting a run when the first finishes.
+    for (;;) {
+      const inFlight = this.fallbackReturning.get(key);
+
+      if (inFlight === undefined) break;
+
+      const joined = await inFlight;
+
+      if (because === undefined || joined.returned) return joined;
+    }
+
+    let run: Promise<FallbackReturn>;
+
+    run = this.runFallbackReturn(conversationId, now, because).finally(() => {
+      if (this.fallbackReturning.get(key) === run) this.fallbackReturning.delete(key);
+    });
+    this.fallbackReturning.set(key, run);
+
+    return run;
+  }
+
+  /** The body of `returnFromFallback`: one run per conversation at a time (see the guard above). */
+  private async runFallbackReturn(
+    conversationId: ConversationId,
+    now: number,
+    because?: string,
+  ): Promise<FallbackReturn> {
     const key = String(conversationId);
 
     const program = Effect.gen({ self: this }, function* () {
@@ -4990,31 +5417,32 @@ export class Agent extends DurableObject<Env> {
       const state = metadata?.fallback;
 
       if (!state) {
+        // Nothing to return to: drop the table entry and any index key left behind. The alarm takes
+        // its entry before calling here, so this must not depend on the table having held one.
         this.fallbackReturns.delete(key);
+        yield* attempt("session.fallback.return.clear", () =>
+          this.ctx.storage.delete(fallbackReturnKey(conversationId)),
+        );
 
-        return;
+        return { returned: false } satisfies FallbackReturn;
       }
 
-      if (state.returnAt > now) {
+      if (state.returnAt > now && because === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
 
-        return;
+        return { returned: false, state } satisfies FallbackReturn;
       }
 
       const { connected, goModels } = yield* this.modelAccess;
 
       if (!modelAvailable(state.from, connected, goModels)) {
         const returnAt = now + UNAVAILABLE_RETURN_MS;
+        const waiting: FallbackState = { ...state, returnAt };
 
-        yield* this.patchSessionMetadata(
-          conversationId,
-          { fallback: { ...state, returnAt } },
-          undefined,
-          false,
-        );
+        yield* this.patchSessionMetadata(conversationId, { fallback: waiting }, undefined, false);
         this.fallbackReturns.set(key, { id: conversationId, at: returnAt });
 
-        return;
+        return { returned: false, state: waiting } satisfies FallbackReturn;
       }
 
       const conversation = yield* attempt("pi.conversation.read", () =>
@@ -5024,7 +5452,7 @@ export class Agent extends DurableObject<Env> {
       if (!conversation) {
         this.fallbackReturns.delete(key);
 
-        return;
+        return { returned: false, state } satisfies FallbackReturn;
       }
 
       yield* attempt("pi.session.configure", () =>
@@ -5040,20 +5468,35 @@ export class Agent extends DurableObject<Env> {
       this.fallbackReturns.delete(key);
       yield* attempt("session.fallback.note", () =>
         conversation.submit(
-          { type: "write", entry: { kind: FALLBACK_ENTRY, data: returnEntry(state) } },
+          {
+            type: "write",
+            entry: {
+              kind: FALLBACK_ENTRY,
+              data: because
+                ? {
+                    from: state.to,
+                    to: state.from,
+                    returned: true,
+                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${because}.`,
+                  }
+                : returnEntry(state),
+            },
+          },
           BACKGROUND_CONTEXT,
         ),
       );
+
+      return { returned: true, model: state.from } satisfies FallbackReturn;
     });
 
-    await Effect.runPromise(
+    return await Effect.runPromise(
       program.pipe(
         Effect.catch((error) =>
           Effect.logError({
             event: "model_return_failed",
             operation: error.operation,
             details: error.details,
-          }),
+          }).pipe(Effect.as({ returned: false } satisfies FallbackReturn)),
         ),
       ),
     );
@@ -5144,10 +5587,150 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * A session's metadata, migrating one stored before the owner chose the fallback. That record
+   * holds `fellBackTo`, the model the old automatic fallback moved the session onto, and nothing
+   * that names the model it came from, so on its own it would never return there and a later
+   * failure would move it onto the newly saved fallback instead: a second hop. The switch the old
+   * code wrote to the transcript names that model, so it becomes an ordinary `fallback` record that
+   * is due now and the return rules take the session back at its next message. A session whose
+   * transcript no longer says keeps the model it runs on as the model the owner configured: the old
+   * code wrote the metadata before the entry, so a restart could leave exactly that. Each session is
+   * migrated the first time one of these reads sees it; the only bulk read of stored sessions is the
+   * one-time return-index backfill at start (`backfillFallbackReturns`).
+   */
   private sessionMetadata = (conversationId: ConversationId) =>
-    attempt("session.metadata.read", () =>
-      this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(conversationId)),
-    );
+    attempt("session.metadata.read", async () => {
+      const key = sessionMetadataKey(conversationId);
+      const stored = await this.ctx.storage.get<LegacyFallbackSession>(key);
+
+      if (!stored || stored.fellBackTo === undefined) return stored;
+
+      // Already failed here: answer with the record as it is rather than scanning the transcript
+      // again on every read. A restart tries once more.
+      if (this.legacyMigrationFailed.has(String(conversationId))) return stored;
+
+      // A migration that fails must not stop the session answering: the record stays exactly as
+      // it was.
+      return await this.migrateLegacyFallback(conversationId, stored, stored.fellBackTo).catch(
+        (error) => {
+          this.legacyMigrationFailed.add(String(conversationId));
+          console.warn("session.metadata.migrate", error);
+
+          return stored;
+        },
+      );
+    });
+
+  /**
+   * Turns a session stored with `fellBackTo` into one carrying an ordinary `fallback` record: the
+   * model the switch in its transcript names, due now, so the next message returns it.
+   */
+  private async migrateLegacyFallback(
+    conversationId: ConversationId,
+    stored: LegacyFallbackSession,
+    to: string,
+  ): Promise<LegacyFallbackSession> {
+    const key = sessionMetadataKey(conversationId);
+
+    const fallback =
+      stored.fallback === undefined
+        ? await this.legacyFallback(conversationId, to, stored.speed)
+        : undefined;
+
+    // One transaction for the drop, the record and its return index, and only over what is still
+    // there: a setting written while the transcript was read (promptedAt, a worker choice) is not
+    // overwritten.
+    const migrated = await this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<LegacyFallbackSession>(key);
+
+      if (!current || current.fellBackTo === undefined) return current ?? stored;
+
+      const { fellBackTo: _legacy, ...metadata } = current;
+
+      const record: SessionMetadata = {
+        ...metadata,
+        ...(metadata.fallback === undefined && fallback && { fallback }),
+      };
+
+      await tx.put(key, record);
+
+      // The index follows the record here too: a session migrated after the one-time backfill ran
+      // would otherwise have no return time to rebuild from, and never return on its own.
+      if (record.fallback === undefined) await tx.delete(fallbackReturnKey(conversationId));
+      else await tx.put(fallbackReturnKey(conversationId), record.fallback.returnAt);
+
+      return record;
+    });
+
+    if (migrated.fallback !== undefined) {
+      this.fallbackReturns.set(String(conversationId), {
+        id: conversationId,
+        at: migrated.fallback.returnAt,
+      });
+      await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+    }
+
+    return migrated;
+  }
+
+  /**
+   * The `fallback` record a session stored with `fellBackTo` deserves: the model the switch in its
+   * transcript came from, at the effort it ran at, and due now so the next message returns it.
+   * Undefined when no switch names that model.
+   */
+  private async legacyFallback(
+    conversationId: ConversationId,
+    to: string,
+    speed?: FallbackState["speed"],
+  ) {
+    const conversation = await this.harness
+      .conversation(conversationId, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    if (!conversation) return undefined;
+
+    const agent = await conversation.agent(BACKGROUND_CONTEXT);
+
+    // Backwards through the whole transcript: the switch may be older than the newest page, and
+    // the newest one naming this model is the one that moved the session onto it.
+    let cursor: Cursor | undefined;
+
+    do {
+      const page = await conversation.entries(
+        { order: "descending" },
+        50,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+
+      for (const entry of page.items) {
+        if (entry.kind !== FALLBACK_ENTRY) continue;
+
+        const switched = Option.getOrUndefined(
+          Schema.decodeUnknownOption(FallbackSwitch)(entry.data),
+        );
+
+        if (switched?.to !== to) continue;
+
+        const now = Date.now();
+
+        return {
+          from: switched.from,
+          to,
+          reason: "usage",
+          at: now,
+          returnAt: now,
+          returnThinkingLevel: normalizeEffort(switched.from, agent.thinkingLevel),
+          speed: speed ?? DEFAULT_SPEED,
+        } satisfies FallbackState;
+      }
+
+      cursor = page.next;
+    } while (cursor);
+
+    return undefined;
+  }
 
   /** Merge `patch` into a session's metadata, if `when` accepts the current metadata; says if it did. */
   private patchSessionMetadata = (
@@ -5171,6 +5754,12 @@ export class Agent extends DurableObject<Env> {
 
         // An `undefined` field reads back as unset, which clears that setting.
         if (changed.length) await tx.put(key, { ...current, ...patch });
+
+        // The return index follows the fallback record: written with it, dropped when it is cleared.
+        if (changed.includes("fallback")) {
+          if (patch.fallback === undefined) await tx.delete(fallbackReturnKey(conversationId));
+          else await tx.put(fallbackReturnKey(conversationId), patch.fallback.returnAt);
+        }
 
         return {
           accepted: true,
@@ -5197,6 +5786,9 @@ export class Agent extends DurableObject<Env> {
    * delivery call this, so a repeat changes nothing, nor overrides a choice made since.
    */
   private recordChildStart(id: ConversationId, start: ChildStart, createdAt?: number) {
+    // The fallback a child starts on: recorded in the same write, and noted once it commits.
+    let startedOn: { state: FallbackState; effort: Effort } | undefined;
+
     return this.ctx.storage
       .transaction(async (tx) => {
         const key = sessionMetadataKey(id);
@@ -5220,14 +5812,22 @@ export class Agent extends DurableObject<Env> {
         }
 
         if (start.startedOn && metadata?.fallback === undefined) {
-          patch.fallback = fallbackStart(
+          const state = fallbackStart(
             start.startedOn.from,
             start.startedOn.to,
             "unavailable",
             start.startedOn.returnThinkingLevel,
             start.fallbackTarget?.speed,
           );
-          this.fallbackReturns.set(String(id), { id, at: patch.fallback.returnAt });
+
+          patch.fallback = state;
+          this.fallbackReturns.set(String(id), { id, at: state.returnAt });
+          await tx.put(fallbackReturnKey(id), state.returnAt);
+          // The effort it runs at on the fallback, as the spawn resolved it (Coordination.spawn).
+          startedOn = {
+            state,
+            effort: fallbackEffort(start.startedOn.to, start.fallbackTarget?.thinkingLevel),
+          };
         }
 
         if (!Object.keys(patch).length) return false;
@@ -5236,7 +5836,17 @@ export class Agent extends DurableObject<Env> {
         return true;
       })
       .then(async (changed) => {
-        if (changed) await this.rowsChanged("writer:child", [String(id)]);
+        if (!changed) return;
+
+        await this.rowsChanged("writer:child", [String(id)]);
+
+        // A worker that starts on its fallback says so in its transcript, as a session that does,
+        // and its return is scheduled, so an idle worker goes back to the model it is configured
+        // on at the return time without waiting for the owner's next message.
+        if (startedOn) {
+          await Effect.runPromise(this.fallbackNote(id, startedOn.state, startedOn.effort));
+          await Effect.runPromise(this.arm({ active: true }));
+        }
       });
   }
 
@@ -5594,17 +6204,33 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.put(`workspace:${workspaceId}`, conversation.id),
           );
         yield* attempt("session.metadata", () =>
-          this.ctx.storage.put(sessionMetadataKey(conversation.id), {
-            createdAt: Date.now(),
-            workspaceId,
-            archived: false,
-            speed,
-            autoFallback,
-            ...(input.orchestrator && { orchestrator: true }),
-            ...(startedOn && { fallback: startedOn }),
-            ...worker,
-          } satisfies SessionMetadata),
+          this.ctx.storage.put({
+            [sessionMetadataKey(conversation.id)]: {
+              createdAt: Date.now(),
+              workspaceId,
+              archived: false,
+              speed,
+              autoFallback,
+              ...(input.orchestrator && { orchestrator: true }),
+              ...(startedOn && { fallback: startedOn }),
+              ...worker,
+            } satisfies SessionMetadata,
+            // Its return index, in the same write: a start on the fallback is one record.
+            ...(startedOn && { [fallbackReturnKey(conversation.id)]: startedOn.returnAt }),
+          }),
         );
+
+        // A session that starts on its fallback says so in its transcript, as one that moves onto
+        // it mid-run does, so the owner sees why its model isn't the one they configured. Its
+        // return is scheduled like a switch's, so an idle session goes back on time.
+        if (startedOn) {
+          this.fallbackReturns.set(String(conversation.id), {
+            id: conversation.id,
+            at: startedOn.returnAt,
+          });
+          yield* this.fallbackNote(conversation.id, startedOn, thinkingLevel);
+          yield* this.arm({ active: true });
+        }
 
         if (workspace)
           this.ctx.waitUntil(
@@ -5670,19 +6296,34 @@ export class Agent extends DurableObject<Env> {
 
     const modelId = start.model;
 
+    // The effort the automation runs at when it is not on its fallback; the fallback's is its own.
+    const configuredEffort =
+      automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+
     return {
       model: { provider: modelProvider(modelId), modelId },
       thinkingLevel: start.fallback
         ? fallbackEffort(modelId, stored.fallbackThinkingLevel)
-        : normalizeEffort(
-            modelId,
-            automation.thinkingLevel ?? stored.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
-          ),
+        : normalizeEffort(modelId, configuredEffort),
+      // It starts on the fallback: what it returns from, so the start is recorded like a switch.
+      ...(start.fallback && {
+        startedOn: fallbackStart(
+          start.fallback.from,
+          modelId,
+          "unavailable",
+          normalizeEffort(configured, configuredEffort),
+          stored.fallbackSpeed,
+        ),
+      }),
     };
   }
 
   /** A run's session is named after its automation and shows up in sidebars at once. */
-  private async automationStarted(conversationId: ConversationId, automation: Automation) {
+  private async automationStarted(
+    conversationId: ConversationId,
+    automation: Automation,
+    agent: IntakeAgent,
+  ) {
     const key = sessionMetadataKey(conversationId);
     const metadata = await this.ctx.storage.get<SessionMetadata>(key);
 
@@ -5693,6 +6334,12 @@ export class Agent extends DurableObject<Env> {
       title: automation.name,
     } satisfies SessionMetadata);
     this.sessionsChanged("writer:automation", [String(conversationId)]);
+
+    // A run that starts on the owner's fallback records it, and returns to its own model later.
+    if (agent.startedOn)
+      await Effect.runPromise(
+        this.startOnFallback(conversationId, agent.startedOn, agent.thinkingLevel),
+      );
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
@@ -7860,6 +8507,92 @@ export class Agent extends DurableObject<Env> {
   });
 
   /**
+   * Where a message to this session starts, and what it must switch to first: the model it is on,
+   * the owner's fallback for it when that can run, or the model it returns to when the fallback it
+   * is on can't run any more. A session already on its fallback goes back to its configured model
+   * straight away when that can run; with both unusable the message is refused, naming both and
+   * when the configured model is next tried. A spawned worker takes its parent's worker fallback;
+   * any other session takes the owner's, whatever route the message reached it by.
+   */
+  private messageStart(
+    conversation: StreamConversation,
+  ): Effect.Effect<{ error: string } | { started: true }, OperationError> {
+    return Effect.gen({ self: this }, function* () {
+      const { connected, goModels } = yield* this.modelAccess;
+
+      // A fallback that has come due goes back to the configured model before this run starts.
+      yield* Effect.promise(() => this.returnFromFallback(conversation.id));
+
+      // Read after the return: it may have reconfigured the session back to the model it returns
+      // to, and that is the model this run starts on.
+      const agent = yield* attempt("session.model", () => conversation.agent(BACKGROUND_CONTEXT));
+
+      // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
+      // with it off, or no fallback, the message is refused. A start never bypasses the switch.
+      const defaults = yield* this.storedDefaults();
+      const meta = yield* this.sessionMetadata(conversation.id);
+      // What the session is decides both which fallback may take the run and where the refusal
+      // points: a spawned worker has its parent session's worker fallback and Workers menu, and any
+      // other session — whatever route the message took — has the owner's own.
+      const spawned = meta?.spawned === true;
+      const choice = spawned ? meta?.fallbackTarget : fallbackChoice(defaults);
+      const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
+
+      const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
+      let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
+
+      // A session already on its fallback whose fallback can't run: waiting for its return time
+      // would leave the run on a model that can't run, so the configured model is tried at once.
+      // If that can't run either, the run stops: the fallback never falls back again.
+      const state = meta?.fallback;
+
+      const unusable =
+        state?.to === configured ? modelUnavailable(configured, connected, goModels) : undefined;
+
+      if (state && unusable) {
+        const returned = yield* Effect.promise(() =>
+          this.returnFromFallback(conversation.id, Date.now(), unusable),
+        );
+
+        if (!returned.returned) {
+          const stillUnavailable = modelUnavailable(state.from, connected, goModels);
+          const returnAt = returned.state?.returnAt ?? state.returnAt;
+          const tried = `${state.from} is tried again at the first run after ${new Date(returnAt).toISOString()}.`;
+
+          // Only claim the configured model can't run when it really can't: the return can also
+          // fail for a reason that isn't the model, and the refusal must not invent one.
+          return {
+            error: stillUnavailable
+              ? `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: ${state.from} can't run either: ${stillUnavailable}. ${tried} Connect one of them, or choose another fallback in ${where}.`
+              : `${configured} can't run: ${unusable}. It is the fallback for ${state.from}, and the run stops here: the session could not be moved back to ${state.from} just now. ${tried}`,
+          };
+        }
+
+        configured = returned.model ?? configured;
+      }
+
+      const start = startModel(configured, choice, connected, goModels, where, autoFallback);
+
+      if ("error" in start) return { error: start.error };
+
+      if (start.fallback)
+        yield* this.enterFallback(
+          conversation.id,
+          fallbackStart(
+            start.fallback.from,
+            start.model,
+            "unavailable",
+            normalizeEffort(configured, agent.thinkingLevel),
+            choice?.speed,
+          ),
+          fallbackEffort(start.model, choice?.thinkingLevel),
+        );
+
+      return { started: true as const };
+    });
+  }
+
+  /**
    * Send the owner's message. It never queues: while a run is working it joins that turn at its
    * next step boundary (at once while the model is only thinking), and the turn's running shell
    * commands move to the background so that boundary comes now rather than when they finish.
@@ -7878,45 +8611,11 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const agent = yield* attempt("session.model", () =>
-          conversation.value.agent(BACKGROUND_CONTEXT),
-        );
-
-        const { connected, goModels } = yield* this.modelAccess;
-
-        // A fallback that has come due goes back to the configured model before this run starts.
-        yield* Effect.promise(() => this.returnFromFallback(conversation.value.id));
-
         // A model that can't run now: with auto-fallback on, the owner's fallback takes this run;
         // with it off, or no fallback, the message is refused. A start never bypasses the switch.
-        const defaults = yield* this.storedDefaults();
-        const meta = yield* this.sessionMetadata(conversation.value.id);
-        const choice = meta?.spawned === true ? meta.fallbackTarget : fallbackChoice(defaults);
-        const configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
-
-        const start = startModel(
-          configured,
-          choice,
-          connected,
-          goModels,
-          "Settings > Models",
-          meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK,
-        );
+        const start = yield* this.messageStart(conversation.value);
 
         if ("error" in start) return { error: start.error };
-
-        if (start.fallback)
-          yield* this.enterFallback(
-            conversation.value.id,
-            fallbackStart(
-              start.fallback.from,
-              start.model,
-              "unavailable",
-              normalizeEffort(configured, agent.thinkingLevel),
-              choice?.speed,
-            ),
-            fallbackEffort(start.model, choice?.thinkingLevel),
-          );
 
         yield* this.arm({ active: true });
 
@@ -8732,18 +9431,13 @@ export class Agent extends DurableObject<Env> {
 
         const target = yield* this.conversation(childId);
 
-        // The model the child is on now, as Coordination.send (and so send_to_session) judges it.
-        // Refused here, before the alarm is armed, so a refusal moves no one else's wakeup.
-        const current = Option.isSome(target)
-          ? (yield* attempt("child.model", () => target.value.agent(BACKGROUND_CONTEXT))).model
-              ?.modelId
-          : undefined;
+        // A model the child can't run now is not refused outright: its saved worker fallback takes
+        // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
+        // armed, so a refusal moves no one else's wakeup.
+        if (Option.isSome(target)) {
+          const start = yield* this.messageStart(target.value);
 
-        if (current) {
-          const { connected, goModels } = yield* this.modelAccess;
-          const unavailable = modelUnavailable(current, connected, goModels);
-
-          if (unavailable) return { error: unavailable };
+          if ("error" in start) return { error: start.error };
         }
 
         yield* this.arm({ active: true });
@@ -8909,6 +9603,16 @@ export class Agent extends DurableObject<Env> {
 type PiMessage = NonNullable<EntryRecord["model"]>[number];
 
 const INTERRUPT_KEY_PREFIX = "interrupt:";
+
+/** One key per session waiting on its fallback, holding the time it may return. */
+const FALLBACK_RETURN_PREFIX = "fallback-return:";
+
+/** The marker saying the one-time backfill of the return index has run. */
+const FALLBACK_BACKFILL_KEY = "fallback-returns:backfilled";
+
+/** The storage key marking a conversation's pending return. */
+const fallbackReturnKey = (conversationId: ConversationId) =>
+  `${FALLBACK_RETURN_PREFIX}${conversationId}`;
 
 /** Log an interrupt a restart could not finish; its marker stays for the next start. */
 const logInterruptFailure = (error: OperationError) =>
