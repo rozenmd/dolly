@@ -142,6 +142,7 @@ import {
   SLACK_SENDER_RULE,
   SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
+  slackMessageRouted,
   slackOriginOf,
   slackSenderAllowed,
 } from "./slack-chief";
@@ -4095,19 +4096,37 @@ export class Agent extends DurableObject<Env> {
     // A thread an earlier run carried (it ended without text) is owed to the Slack message that
     // run was answering: only a run answering a message in that thread may claim it. An expired
     // one still asks for a task, which clears it without posting.
-    const carried = Object.values(
-      (await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT))?.carried ?? {},
-    ).some(
+    const state = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+    const now = Date.now();
+
+    const carried = Object.values(state?.carried ?? {}).some(
       (thread) =>
         direct.has(slackThreadKey(thread.channel, thread.threadTs)) ||
-        Date.now() - thread.at >= SLACK_THREAD_QUIET_MS,
+        now - thread.at >= SLACK_THREAD_QUIET_MS,
+    );
+
+    // Whether work this thread's messages routed is still to come, so a run that ends without
+    // text leaves the thread carried instead of answering it with Dolly's own line. It is asked by
+    // thread, not by message: a turn's routing is recorded against the newest message it answered
+    // (slackOriginOf), and a run can answer several queued messages of one thread.
+    const routed = new Set(
+      messages
+        .filter((message) => slackMessageRouted(state, message, now))
+        .map((message) => slackThreadKey(message.channel, message.threadTs)),
     );
 
     // Used before the relay runs, so nothing the next run answers can reuse them.
     await this.consumeSlackOrigins(origins);
 
     return threads.length || messages.length || carried
-      ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
+      ? runEndTask(this.slackRelayTask, {
+          answer: run.answer,
+          threads,
+          direct: messages.map((message) => ({
+            ...message,
+            routed: routed.has(slackThreadKey(message.channel, message.threadTs)),
+          })),
+        })
       : undefined;
   }
 
@@ -4206,6 +4225,7 @@ export class Agent extends DurableObject<Env> {
         const admitted = yield* admitSlackToChief(
           this.harness,
           this.slackTask,
+          this.slackReplyTask,
           chief.conversation,
           {
             kind: parsed.kind,
