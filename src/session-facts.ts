@@ -150,17 +150,22 @@ function inScope(row: SavedSession, scope: SessionScope | undefined) {
   }
 }
 
-export type MergeRemoteRowsOptions = {
+export type RemoteRowOptions = {
   /** The scope being served: a remote row is filtered by the same rules as a local one. */
   scope?: SessionScope | undefined;
   /** The one row a deep link asked for; every other remote row is left out. */
   only?: string | undefined;
+  /** Public ids the caller already holds a row for: a remote row for one of them is left out. */
+  exclude?: ReadonlySet<string> | undefined;
+};
+
+export type MergeRemoteRowsOptions = RemoteRowOptions & {
   /** The page size, applied after ordering, so a page holds the same rows on every path. */
   limit?: number | undefined;
 };
 
 export type MergedRemoteRows = {
-  /** The local rows plus the remote ones, in sidebar order: `updatedAt` desc, then id. */
+  /** The remote rows (or, from `mergeRemoteRows`, the local ones too), in sidebar order. */
   rows: readonly SavedSession[];
   /**
    * Owner edges for the remote rows, for the `withWorkspaces` walk the serving path already runs.
@@ -170,32 +175,27 @@ export type MergedRemoteRows = {
 };
 
 const NO_REMOTE_LINEAGE: SessionLineage = new Map();
+const NO_ROWS: readonly SavedSession[] = [];
 
 /** Sidebar order: newest first, canonical tie-break by id (as `listSessions` sorts). */
-const byUpdatedAt = (a: SavedSession, b: SavedSession) =>
+export const byUpdatedAt = (a: SavedSession, b: SavedSession) =>
   b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 
 /**
- * The sidebar's rows: the local ones plus every remote session's, in one order.
+ * The remote rows one scope serves, and their parent edges: the stored path's half of the list,
+ * where the local rows are the table's own entries rather than `SavedSession` objects.
  *
- * `local` is whatever the serving path already has for the scope (a live build's rows, or the
- * stored table's), and a local row always wins for an id both sides hold: that would be one
- * session listed twice, which only a corrupt home could produce. Remote rows carry the parent
- * `owner` recorded; the caller merges `lineage` into the map it hands `withWorkspaces`, which is
- * what nests a remote row under its parent and puts it in its parent's workspace.
- *
- * With no remote view (nothing homed, nothing pushed) the same array comes back and no map is
- * allocated: the merge costs one in-memory check per list build.
+ * A remote row carries the parent `owner` recorded; the caller merges `lineage` into the map it
+ * hands `withWorkspaces`, which is what nests a remote row under its parent and puts it in its
+ * parent's workspace.
  */
-export function mergeRemoteRows(
-  local: readonly SavedSession[],
+export function remoteRows(
   remote: RemoteSessionsView | undefined,
-  options: MergeRemoteRowsOptions = {},
+  options: RemoteRowOptions = {},
 ): MergedRemoteRows {
   if (remote === undefined || remote.facts.length === 0)
-    return { rows: local, lineage: NO_REMOTE_LINEAGE };
+    return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
 
-  const listed = new Set(local.map((row) => row.id));
   const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
   const added: SavedSession[] = [];
 
@@ -209,22 +209,47 @@ export function mergeRemoteRows(
     // one row it was asked for), so `only` here only narrows the remote rows.
     if (options.only !== undefined && facts.publicId !== options.only) continue;
 
-    if (listed.has(facts.publicId)) continue;
+    if (options.exclude?.has(facts.publicId)) continue;
 
     const row = remoteRow(facts, parentId);
 
     if (!inScope(row, options.scope)) continue;
-    listed.add(row.id);
     added.push(row);
   }
 
-  if (added.length === 0) return { rows: local, lineage };
+  return { rows: added.sort(byUpdatedAt), lineage };
+}
 
-  const rows = [...local, ...added].sort(byUpdatedAt);
+/**
+ * The sidebar's rows: the local ones plus every remote session's, in one order.
+ *
+ * `local` is whatever the serving path already has for the scope (a live build's rows, or the
+ * stored table's), and a local row always wins for an id both sides hold: that would be one
+ * session listed twice, which only a corrupt home could produce.
+ *
+ * With no remote view (nothing homed, nothing pushed) the same array comes back and no map is
+ * allocated: the merge costs one in-memory check per list build.
+ */
+export function mergeRemoteRows(
+  local: readonly SavedSession[],
+  remote: RemoteSessionsView | undefined,
+  options: MergeRemoteRowsOptions = {},
+): MergedRemoteRows {
+  if (remote === undefined || remote.facts.length === 0)
+    return { rows: local, lineage: NO_REMOTE_LINEAGE };
+
+  const added = remoteRows(remote, {
+    ...options,
+    exclude: new Set(local.map((row) => row.id)),
+  });
+
+  if (added.rows.length === 0) return { rows: local, lineage: added.lineage };
+
+  const rows = [...local, ...added.rows].sort(byUpdatedAt);
 
   return {
     rows: options.limit === undefined ? rows : rows.slice(0, options.limit),
-    lineage,
+    lineage: added.lineage,
   };
 }
 

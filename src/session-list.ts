@@ -23,6 +23,7 @@ import {
 } from "./pull-summary";
 import { AutomationRunDoc } from "./automations";
 import { sessionActivity } from "./session-activity";
+import { byUpdatedAt, mergeRemoteRows, type RemoteSessionsView } from "./session-facts";
 import { GitHubThreads } from "./github-inbox";
 import {
   sessionStatusKey,
@@ -126,7 +127,12 @@ async function backfillPromptedAt(
 
 const LIVE_STATUSES = ["running", "waiting", "sleeping"] as const;
 
-/** Sessions with live, non-background work: the running dot, and the only ones with activity. */
+/**
+ * Sessions with live, non-background work: the running dot, and the only ones with activity.
+ *
+ * This object's task graph only: a session that runs in its own Durable Object has no task here,
+ * so its running state and activity come from the facts it pushes (`SessionFacts`).
+ */
 export async function runningSessions(harness: Harness) {
   return harness.commit(async (tx) => {
     const live = new Set<ConversationId>();
@@ -649,6 +655,12 @@ export async function listSessions(
   only?: string,
   /** The chief's display name, which replaces its title. */
   chiefTitle?: string,
+  /**
+   * The sessions that run in their own Durable Object, as they last pushed their facts
+   * (session-facts.ts). Absent while nothing is homed: then no remote row is merged, nothing is
+   * read and this function does exactly what it did before session objects existed.
+   */
+  remote?: RemoteSessionsView,
 ): Promise<{
   sessions: SavedSession[];
   /** Every row this pass built, for the stored-row table: a full scope builds them all. */
@@ -830,12 +842,18 @@ export async function listSessions(
     state.mutated = true;
   }
 
+  // A session object's session is not a conversation here: its row, running dot and activity are
+  // merged in by public id, with the parent `owner` recorded beside its home.
+  const merged = mergeRemoteRows(
+    built.map(({ row }) => row),
+    remote,
+    only === undefined ? { scope } : { scope, only },
+  );
+
+  for (const [id, edge] of merged.lineage) lineage.set(id, edge);
+
   return {
-    sessions: withWorkspaces(
-      built.map(({ row }) => row),
-      chief,
-      lineage,
-    ).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+    sessions: withWorkspaces(merged.rows, chief, lineage).sort(byUpdatedAt),
     built,
     lineage,
     mutated: state.mutated,

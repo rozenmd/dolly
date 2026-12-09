@@ -19,7 +19,14 @@ export type ActivityChange = { id: string; activity?: string | undefined };
 export type SessionsAnnouncement = {
   version: number;
   previous: number;
-  /** For full rows, the corresponding canonical conversation IDs (rows themselves carry public IDs). */
+  /**
+   * For full rows, the corresponding canonical conversation IDs (rows themselves carry public IDs).
+   * A session that runs in its own object has no conversation ID here: its row and activity line are
+   * keyed by its public id (`SessionFacts`, session-facts.ts), and owner publishes them through
+   * `sessionsVersionBump` with the projection they push — never through `changed()`, which would mark
+   * a public id dirty for a rebuild this object cannot do, and never by watching it: its own object
+   * owns its live doc, so the feed only ever relays what it pushed.
+   */
   ids?: readonly string[] | undefined;
   rows?: readonly SavedSession[] | undefined;
   activity?: readonly ActivityChange[] | undefined;
