@@ -85,6 +85,13 @@ type PendingCursor = {
   written: number;
 };
 
+/** A closed window waiting to be merged into its hour's key-value entry. */
+type PendingWindow = {
+  keys: RowsKeyCounters[];
+  total: RowsCounters;
+  since: number;
+};
+
 /** The caller and statement of a `${caller}|${statement}` key. A caller never contains `|`. */
 type KeyParts = { caller: string; statement: string };
 
@@ -237,16 +244,20 @@ export class RowsMeter {
   private readonly openedAt = Date.now();
   private windowStart = this.openedAt;
   private prunedHour?: number;
+  /** Closed windows whose hour write has not run yet. */
+  private readonly queued: PendingWindow[] = [];
+  /** Wrapped storage transactions open right now: no key-value write may run inside one. */
+  private openTransactions = 0;
   /** Serialises hour writes so two flushes never lose each other's merge. */
   private writing: Promise<void> = Promise.resolve();
 
   constructor(storage: DurableObjectStorage) {
-    this.target = storage;
     this.sql = this.wrapSql(storage.sql);
     this.storage = {
       sql: this.sql,
-      transaction: (closure) => storage.transaction(() => closure()),
+      transaction: (closure) => this.inTransaction(closure),
     };
+    this.target = storage;
   }
 
   /**
@@ -267,8 +278,9 @@ export class RowsMeter {
   }
 
   /**
-   * Close the window: log one line, and merge it into this UTC hour's stored aggregate. Called
-   * from the next counted statement after a minute, and from the alarm; a no-op when empty.
+   * Close the window: log one line, and queue it for its UTC hour's stored aggregate. Called from
+   * the next counted statement after a minute (or at an hour boundary), and from the alarm; a
+   * no-op when empty.
    */
   flush(): Promise<void> {
     try {
@@ -277,7 +289,7 @@ export class RowsMeter {
       // A counter that cannot be read any more is dropped, never an error for the caller.
     }
 
-    if (!this.counts.size) return this.writing;
+    if (!this.counts.size) return this.queued.length ? this.drain() : this.writing;
 
     const at = Date.now();
     const since = this.windowStart;
@@ -302,16 +314,19 @@ export class RowsMeter {
       } satisfies RowsLogLine),
     );
 
-    this.writing = this.writing
-      .then(() => this.store(sorted, total, since, at))
-      .catch((error) => {
-        console.warn("rows_meter_write_failed", {
-          event: "rows_meter_write_failed",
-          ...exceptionDetails(error),
-        });
-      });
+    this.queued.push({ keys: sorted, total, since });
 
-    return this.writing;
+    return this.drain();
+  }
+
+  /**
+   * The alarm's flush: the same window, but only once a minute has passed. Alarms can come every
+   * couple of seconds while the session list fills or drains, and each one must not log or write.
+   */
+  flushIfDue(): Promise<void> {
+    if (!this.counts.size || Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return this.writing;
+
+    return this.flush();
   }
 
   /** The retained hours' aggregates, oldest first, for the owner-only debug route. */
@@ -348,6 +363,11 @@ export class RowsMeter {
 
     try {
       this.settlePending();
+
+      // The window at an hour boundary closes where it was counted: start the next hour clean.
+      if (this.counts.size && hourStart(Date.now()) !== hourStart(this.windowStart))
+        void this.flush();
+
       key = `${this.labels.getStore() ?? "unscoped"}|${this.describe(query)}`;
     } catch {
       // Metering never changes what a statement does.
@@ -511,6 +531,47 @@ export class RowsMeter {
     return description;
   }
 
+  /**
+   * Run a storage transaction, holding hour writes until it settles: a key-value write made inside
+   * it would roll back with it, losing counts from before the transaction.
+   */
+  private inTransaction<T>(closure: () => Promise<T>): Promise<T> {
+    this.openTransactions += 1;
+
+    const running = this.target.transaction(() => closure());
+
+    const settled = () => {
+      this.openTransactions = Math.max(0, this.openTransactions - 1);
+      void this.drain();
+    };
+
+    running.then(settled, settled);
+
+    return running;
+  }
+
+  /** Merge queued windows into their hour keys, once no wrapped transaction is open. */
+  private drain(): Promise<void> {
+    this.writing = this.writing.then(async () => {
+      while (this.queued.length && this.openTransactions === 0) {
+        const window = this.queued.shift();
+
+        if (!window) break;
+
+        try {
+          await this.store(window.keys, window.total, window.since);
+        } catch (error) {
+          console.warn("rows_meter_write_failed", {
+            event: "rows_meter_write_failed",
+            ...exceptionDetails(error),
+          });
+        }
+      }
+    });
+
+    return this.writing;
+  }
+
   private maybeFlush(): void {
     if (Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return;
 
@@ -522,9 +583,9 @@ export class RowsMeter {
     keys: readonly RowsKeyCounters[],
     total: RowsCounters,
     since: number,
-    at: number,
   ): Promise<void> {
-    const hour = hourStart(at);
+    // The window's own hour: a window flushed after a boundary still belongs where it was counted.
+    const hour = hourStart(since);
     const key = hourKey(hour);
     const stored = await this.target.get<StoredHour>(key);
 

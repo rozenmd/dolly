@@ -261,3 +261,126 @@ it("serves the aggregate from the owner-only debug route", async () => {
 
   expect(rowsRead).toEqual([...rowsRead].sort((a, b) => b - a));
 });
+
+it("buckets rows by the UTC hour they were counted in, not the hour they flushed in", async () => {
+  await runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (_agent, state) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      try {
+        vi.setSystemTime(new Date("2026-01-05T10:58:59.000Z"));
+        const meter = new RowsMeter(state.storage);
+
+        meter.sql.exec("CREATE TABLE meter_hour (x INTEGER)");
+        meter.sql.exec("INSERT INTO meter_hour (x) VALUES (1)");
+
+        // The next statement is in the next UTC hour: the window closes where it was counted.
+        vi.setSystemTime(new Date("2026-01-05T11:00:01.000Z"));
+        meter.sql.exec("SELECT x FROM meter_hour").toArray();
+        await meter.flush();
+
+        const hours = [...(await state.storage.list({ prefix: HOUR_KEY_PREFIX })).keys()].sort();
+
+        expect(hours).toEqual([
+          `${HOUR_KEY_PREFIX}2026-01-05T10:00:00.000Z`,
+          `${HOUR_KEY_PREFIX}2026-01-05T11:00:00.000Z`,
+        ]);
+        expect(
+          (await state.storage.get<{ total: { statements: number } }>(hours[0] ?? ""))?.total
+            .statements,
+        ).toBe(2);
+        expect(
+          (await state.storage.get<{ total: { statements: number } }>(hours[1] ?? ""))?.total
+            .statements,
+        ).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+it("flushes from the alarm only once a minute", async () => {
+  await runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (_agent, state) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      try {
+        vi.setSystemTime(new Date("2026-01-06T09:00:00.000Z"));
+        const meter = new RowsMeter(state.storage);
+
+        meter.sql.exec("CREATE TABLE meter_due (x INTEGER)");
+
+        // A window less than a minute old is not due: the alarm must not log or write for it.
+        await meter.flushIfDue();
+        expect((await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(0);
+        expect(meter.snapshot().keys).toHaveLength(1);
+
+        vi.setSystemTime(new Date("2026-01-06T09:01:00.000Z"));
+        await meter.flushIfDue();
+        expect((await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(1);
+        expect(meter.snapshot().keys).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+it("writes the hour entry after the storage transaction settles, so a rollback keeps it", async () => {
+  await runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (_agent, state) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      try {
+        vi.setSystemTime(new Date("2026-01-07T08:00:00.000Z"));
+        const meter = new RowsMeter(state.storage);
+
+        meter.sql.exec("CREATE TABLE meter_tx (x INTEGER)");
+
+        // The statement after the minute boundary runs inside the commit the library opens: its
+        // flush must wait for that transaction, or a rollback would take the hour entry with it.
+        vi.setSystemTime(new Date("2026-01-07T08:01:01.000Z"));
+
+        await meter.storage
+          .transaction(async () => {
+            meter.sql.exec("INSERT INTO meter_tx (x) VALUES (1)");
+            await Promise.resolve();
+            throw new Error("rollback");
+          })
+          .catch(() => undefined);
+
+        await meter.flushIfDue();
+
+        const hours = [
+          ...(
+            await state.storage.list<{ total: { statements: number } }>({ prefix: HOUR_KEY_PREFIX })
+          ).values(),
+        ];
+
+        expect(hours).toHaveLength(1);
+        // Both statements still count: the flush happened, and the rollback did not take it.
+        expect(hours[0]?.total.statements).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+it("labels a live list build with its caller's scope, never the HTTP route", async () => {
+  await runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (agent) => {
+      await agent["rows"].scope("tool:dolly", () => agent.sessions());
+
+      const keys = agent["rows"].snapshot().keys;
+
+      expect(keys.some((key) => key.caller === "tool:dolly")).toBe(true);
+      expect(keys.some((key) => key.caller === "route:sessions")).toBe(false);
+    },
+  );
+});

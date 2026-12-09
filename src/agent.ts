@@ -3176,9 +3176,9 @@ export class Agent extends DurableObject<Env> {
 
           yield* this.arm(this.harness.wake());
 
-          // Close the row-count window here too: the alarm runs its own statements, and the meter
-          // never arms an alarm or a timer of its own.
-          yield* Effect.promise(() => this.rows.flush());
+          // Close the row-count window here too, on the same one-a-minute rate: the alarm runs
+          // its own statements, and the meter never arms an alarm or a timer of its own.
+          yield* Effect.promise(() => this.rows.flushIfDue());
         }),
       ),
     );
@@ -7043,16 +7043,18 @@ export class Agent extends DurableObject<Env> {
     if (this.pendingRowReads.size) this.sessionsVersionBump("projection_race");
   }
 
-  /** Server callers (list_sessions, search, the chief, automations) keep the full live read. */
+  /**
+   * Server callers (list_sessions, search, the chief, automations) keep the full live read. No
+   * scope of its own: the caller's label decides where these rows go, so a `dolly` tool call is
+   * never counted as the HTTP list route.
+   */
   async sessions() {
-    return this.rows.scope("route:sessions", async () => {
-      const { sessions, mutated, mutationCause } = await this.buildSessions("all");
+    const { sessions, mutated, mutationCause } = await this.buildSessions("all");
 
-      // A list build can persist the first sighting of a run failure or the prompt-time backfill.
-      if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
+    // A list build can persist the first sighting of a run failure or the prompt-time backfill.
+    if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
-      return sessions;
-    });
+    return sessions;
   }
 
   /** One row for a deep link whose scope the sidebar has not loaded yet. */
