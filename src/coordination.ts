@@ -41,6 +41,7 @@ import {
   REMOTE_CHILD_PLACEHOLDER,
   type RemoteChildConfig,
   type RemoteSessions,
+  type RemoteStatus,
 } from "./session-remote";
 import { anyLive, scanLive } from "./task-scans";
 import {
@@ -192,11 +193,20 @@ const isLocal = (child: Child): child is LocalChild => child.remote !== true;
 const refOf = (child: Child) => String(child.id);
 
 /**
- * Whether a session `reach` answered is a conversation in this object (a number) rather than a
- * remote child, whose public id is a string and names no conversation here.
+ * What `reach` answers: a conversation of this object, or a remote child — which has no
+ * conversation here, so it is named by the public id that its own object serves it under.
  */
-const isLocalTarget = (target: ConversationId | string): target is ConversationId =>
-  typeof target === "number";
+type Reached =
+  | { ok: true; target: ConversationId; remote?: undefined; child?: Child; parent: boolean }
+  | { ok: true; target?: undefined; remote: string; child: RemoteChildEntry; parent: false }
+  | { ok: false; error: string; target?: undefined; remote?: undefined; child?: undefined };
+
+/** A remote child's own state, in task_status's words. */
+const REMOTE_STATES: Record<RemoteStatus["state"], "running" | "done" | "error"> = {
+  running: "running",
+  error: "error",
+  idle: "done",
+};
 
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
@@ -858,7 +868,7 @@ export class Coordination {
    * A session `caller` may address: its own children and parent always, any other indexed
    * session only when it is allowed to reach every session.
    */
-  private async reach(caller: ConversationId, id: string, context: Context) {
+  private async reach(caller: ConversationId, id: string, context: Context): Promise<Reached> {
     const index = await this.harness.snapshot(SessionIndex, context);
 
     const indexed = (key: string) =>
@@ -873,12 +883,12 @@ export class Coordination {
     ]);
 
     // A remote child of the caller: it has no conversation here, so the session index above
-    // cannot name it. Its parent's registry does, by public id, and that string is its target.
+    // cannot name it. Its parent's registry does, by public id, and that id is how it is reached.
     const hosted = Object.values(state?.children ?? {}).find(
-      (child) => isRemote(child) && refOf(child) === id,
+      (child): child is RemoteChildEntry => isRemote(child) && refOf(child) === id,
     );
 
-    if (hosted) return { ok: true as const, target: refOf(hosted), child: hosted, parent: false };
+    if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
 
     if (target === undefined)
       return { ok: false as const, error: `No task/session with id \`${id}\`.` };
@@ -918,7 +928,7 @@ export class Coordination {
 
     if (!reached.ok) return { error: reached.error };
 
-    if (!isLocalTarget(reached.target))
+    if (reached.remote !== undefined)
       return {
         error: `\`${id}\` runs in its own session object, so wait_for session_turn isn't supported for it yet. Read it with task_status instead.`,
       };
@@ -1445,13 +1455,13 @@ export class Coordination {
     const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
 
     if (!reached.ok) return { ok: false as const, error: reached.error };
-    const { target } = reached;
 
     // A child in its own session object: nothing of its transcript is visible here, so the message
     // is handed to the object that hosts it. Only the parent's own documents are ever written from
     // this side, and a delivery to a child writes none of them.
-    if (!isLocalTarget(target)) {
+    if (reached.remote !== undefined) {
       const remote = this.deps.remote;
+      const target = reached.remote;
 
       if (!remote)
         return {
@@ -1485,6 +1495,8 @@ export class Coordination {
           "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.",
       };
     }
+
+    const target = reached.target;
 
     const conversation = yield* attempt("target.open", () =>
       this.harness.conversation(target, context),
@@ -1705,13 +1717,13 @@ export class Coordination {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
     if (!reached.ok) return { ok: false as const, error: reached.error };
-    const { target } = reached;
 
     // A child in its own session object: its transcript, its workspace and its runs are there, so
     // the object hosting it is the only one that can say what it is doing. The state and the tail
     // are its answer; the evidence block is included when it sends one.
-    if (!isLocalTarget(target)) {
+    if (reached.remote !== undefined) {
       const remote = this.deps.remote;
+      const target = reached.remote;
 
       if (!remote)
         return {
@@ -1721,9 +1733,8 @@ export class Coordination {
 
       const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
       const child = reached.child;
-      const state =
-        status.state === "running" ? "running" : status.state === "error" ? "error" : "done";
-      const named = child ? titleOf(child) : "";
+      const state = REMOTE_STATES[status.state];
+      const named = titleOf(child);
 
       const meta = [
         status.state,
@@ -1738,13 +1749,17 @@ export class Coordination {
       ];
 
       if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
+
       if (status.evidence !== undefined) parts.push(status.evidence);
+
       parts.push(
         `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
       );
 
       return { ok: true as const, text: parts.join("\n"), state, title: named };
     }
+
+    const target = reached.target;
 
     const conversation = yield* attempt("session.open", () =>
       this.harness.conversation(target, context),
@@ -1804,22 +1819,22 @@ export class Coordination {
     if (!reached.ok || !reached.child)
       return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
 
-    const target = reached.target;
-
     // A child in its own session object: its runs are that object's, so it stops them itself. It
     // answers whether anything was running; the sessions under it stop with it, as here.
-    if (!isLocalTarget(target)) {
+    if (reached.remote !== undefined) {
       const remote = this.deps.remote;
 
       if (!remote)
         return `\`${id}\` runs in its own session object, which this object cannot reach.`;
 
-      const stopped = yield* attempt("target.remote_stop", () => remote.stop(target));
+      const stopped = yield* attempt("target.remote_stop", () => remote.stop(reached.remote));
 
       return stopped.ok
         ? `Cancelled task \`${id}\`.`
         : `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
     }
+
+    const target = reached.target;
 
     // A child whose own turn ended while one of its children still runs is still cancellable,
     // and cancelling it stops every session under it.
