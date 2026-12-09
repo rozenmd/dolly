@@ -16,13 +16,6 @@ import { Account } from "./credentials";
 import { attempt, OperationError } from "./operations";
 import { openaiIds } from "./models";
 import { observeUsage } from "./usage";
-import type { ChatGPTSignIn } from "./chatgpt-signin";
-import {
-  CodexProtocol,
-  codexStreamCall,
-  codexStreamSimpleCall,
-  refreshCredential as refreshCodexCredential,
-} from "./codex-login";
 
 type ResponsesStream = typeof streamSimple;
 
@@ -473,69 +466,27 @@ export const logout = Effect.gen(function* () {
 });
 
 /**
- * Pi's OpenAI adapters, authenticated by whichever ChatGPT sign-in the owner picked (chatgpt-signin.ts):
- * the OpenAI Responses adapter against api.openai.com for the connected app, and Pi's Codex adapter
- * against chatgpt.com/backend-api for the Codex sign-in. Both are loaded eagerly with the Worker:
- * never load Pi's Node-only loopback-server login, and never load an adapter inside a generation
- * request.
+ * Pi's OpenAI Responses adapter, authenticated by the ChatGPT connection. Eager HTTP adapter:
+ * never load Pi's Node-only loopback-server login in the Worker.
  */
 export function chatgptProvider(
-  onHeaders?: (headers: Record<string, string>, signIn: ChatGPTSignIn) => void,
+  onHeaders?: (headers: Record<string, string>) => void,
   wrapStream: (fn: ResponsesStream) => ResponsesStream = (fn) => fn,
-  signIn: () => ChatGPTSignIn = () => "connected-app",
 ) {
-  /** Refresh with the protocol of the sign-in that issued this credential, not the live choice. */
-  const refresh = (credential: OAuthCredential): Promise<OAuthCredential> => {
-    const failed = (operation: string) => (error: OperationError) =>
-      new OperationError({
-        operation,
-        message: redact(error.message, [credential.access, credential.refresh]),
-        details: exceptionDetails(error, [credential.access, credential.refresh]),
-      });
-
-    if (credential.signIn === "codex")
-      return Effect.runPromise(
-        refreshCodexCredential(credential).pipe(
-          Effect.provide(CodexProtocol.layer),
-          Effect.mapError(failed("codex.refresh")),
-        ),
-      );
-
-    return Effect.runPromise(
+  const refresh = (credential: OAuthCredential) =>
+    Effect.runPromise(
       refreshCredential(credential).pipe(
         Effect.provide(ChatGPTProtocol.layer),
-        Effect.mapError(failed("chatgpt.refresh")),
+        Effect.mapError(
+          (error) =>
+            new OperationError({
+              operation: "chatgpt.refresh",
+              message: redact(error.message, [credential.access, credential.refresh]),
+              details: exceptionDetails(error, [credential.access, credential.refresh]),
+            }),
+        ),
       ),
     );
-  };
-
-  const responsesStream = onHeaders
-    ? observeUsage(stream, (headers) => onHeaders(headers, "connected-app"))
-    : stream;
-
-  const responsesSimple = onHeaders
-    ? observeUsage(streamSimple, (headers) => onHeaders(headers, "connected-app"))
-    : streamSimple;
-
-  const codexStreamObserved = onHeaders
-    ? observeUsage(codexStreamCall, (headers) => onHeaders(headers, "codex"))
-    : codexStreamCall;
-
-  const codexSimpleObserved = onHeaders
-    ? observeUsage(codexStreamSimpleCall, (headers) => onHeaders(headers, "codex"))
-    : codexStreamSimpleCall;
-
-  // One request at a time: whichever sign-in is in use sends it. The API entry only says which
-  // adapter, so the same models work on both routes.
-  const routedStream: typeof stream = (model, context, options) =>
-    signIn() === "codex"
-      ? codexStreamObserved(model, context, options)
-      : responsesStream(model, context, options);
-
-  const routedSimple: typeof streamSimple = (model, context, options) =>
-    signIn() === "codex"
-      ? codexSimpleObserved(model, context, options)
-      : responsesSimple(model, context, options);
 
   return createProvider({
     id: PROVIDER,
@@ -556,10 +507,12 @@ export function chatgptProvider(
           : [{ ...OPENAI_MODELS[predecessor], id, name }],
       ),
     ],
-    api: {
-      stream: routedStream,
-      streamSimple: wrapStream(routedSimple),
-    },
+    api: onHeaders
+      ? {
+          stream: observeUsage(stream, onHeaders),
+          streamSimple: wrapStream(observeUsage(streamSimple, onHeaders)),
+        }
+      : { stream, streamSimple: wrapStream(streamSimple) },
     auth: {
       oauth: {
         name: "OpenAI (ChatGPT subscription)",

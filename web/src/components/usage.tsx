@@ -3,17 +3,11 @@ import { ArrowPathIcon } from "@heroicons/react/16/solid";
 import { usage, type UsageReport } from "../lib/api";
 import { ago, duration } from "../lib/time";
 
-const names = {
-  openai: "ChatGPT",
-  "openai-codex": "ChatGPT (Codex sign-in)",
-  anthropic: "Claude",
-  "opencode-go": "OpenCode Go",
-} as const;
+const names = { openai: "ChatGPT", anthropic: "Claude", "opencode-go": "OpenCode Go" } as const;
 
 /** ChatGPT enforces a connected app's limit without reporting it to the app. */
 const unreported = {
   openai: "Limits are set under Connected App Limits in ChatGPT settings",
-  "openai-codex": "No usage reported yet",
   anthropic: "No usage reported yet",
   "opencode-go": "No usage reported yet",
 } as const;

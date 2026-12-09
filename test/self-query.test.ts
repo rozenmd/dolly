@@ -234,6 +234,10 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
 });
 
 it("lists and reads other web sessions, redacting credentials", async () => {
+  // A token only the reverted Codex sign-in would have issued. Nothing reads it as a provider, but
+  // it sits in storage, so a transcript written before it is stored must still come back redacted.
+  const retiredCodex = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-retired-codex" }, exp: 9_999_999_999 }))}.signature`;
+
   model([
     () => answer("Alpha migration finished"),
     () => call({ action: "list_sessions", query: "ALPHA" }),
@@ -243,7 +247,17 @@ it("lists and reads other web sessions, redacting credentials", async () => {
   ]);
 
   const alpha = await session();
-  await run(alpha, `Alpha migration, token ${access}`);
+  await run(alpha, `Alpha migration, token ${access} and ${retiredCodex}`);
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai-codex", {
+      type: "oauth",
+      access: retiredCodex,
+      refresh: "retired-codex-refresh",
+      expires: Date.now() + 3_600_000,
+      signIn: "codex",
+      accountId: "acct-retired-codex",
+    });
+  });
   const reader = await session();
   await run(reader, "Summarize the migration work");
   const [listed, read, missing] = await dollyResults(reader);
@@ -267,6 +281,14 @@ it("lists and reads other web sessions, redacting credentials", async () => {
     ],
   });
   expect(JSON.stringify([listed, read])).not.toContain(access.slice(0, 20));
+  // The retired Codex token was written before it was stored, so this is redaction at read time.
+  expect(JSON.stringify([listed, read])).not.toContain(retiredCodex.slice(0, 20));
+  expect(read).toMatchObject({
+    messages: [
+      { role: "user", text: expect.stringContaining("token [redacted] and [redacted]") },
+      { role: "assistant", text: "Alpha migration finished" },
+    ],
+  });
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining("no-such-session") });
 });
 
