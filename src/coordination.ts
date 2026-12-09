@@ -72,6 +72,17 @@ import {
 /** A session at this spawn depth may not spawn further: a spawned child may spawn one grandchild. */
 export const MAX_SPAWN_DEPTH = 2;
 
+/**
+ * The oldest remote children in `children`, at most REMOTE_STATUS_LOOKUPS of them: the ones a
+ * prune may ask about, since `pruneChildren` forgets the oldest entries first.
+ */
+const oldestRemote = (children: Readonly<Record<string, Child>>) =>
+  Object.values(children)
+    .filter(isRemote)
+    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    .slice(0, REMOTE_STATUS_LOOKUPS)
+    .map(refOf);
+
 /** Whether a children document is at a bound, so a spawn must prune before recording another. */
 const crowdedChildren = (children: Readonly<Record<string, Child>>) =>
   Object.keys(children).length >= CHILDREN_KEPT ||
@@ -336,7 +347,8 @@ const title = (content: string) => content.trim().split("\n")[0]?.slice(0, 80) ?
 /** A child's title, from its record of either shape. */
 const titleOf = (child: Child) => child.title ?? title(child.content ?? "");
 
-async function digestOf(text: string) {
+/** SHA-256 of a task, so a retry with the same request id is matched to the same content. */
+export async function childPromptDigest(text: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
 
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -896,38 +908,63 @@ export class Coordination {
   }
 
   /**
-   * The remote children of `parent` that a state-only read from their own object reports not
-   * running, for a prune: at most REMOTE_STATUS_LOOKUPS of the oldest are asked, and one that is
-   * running, unknown or unreachable is left out, so it is kept. Nothing is asked for a document
-   * within its bounds, nor when the object hosts no remote children.
+   * Which of `oldest` (remote children the spawn commit found over a bound) a state-only read from
+   * their own object reports not running, for the prune that follows. Running, unknown and
+   * unreachable children are left out, so they are kept.
+   *
+   * A child that starts a run between this read and the prune can be forgotten: its reports still
+   * reach this object, which records them by the id it holds, but a request id that spilled out of
+   * the registry no longer finds its entry — the durable spawn claim answers what it kept.
    */
-  private async settledRemoteChildren(parent: ConversationId, context: Context) {
+  private async settledRemote(oldest: readonly string[]) {
     const remote = this.deps.remote;
     const settled = new Set<string>();
 
     if (!remote) return settled;
 
-    const state = await this.harness.snapshot(Children, parent, context);
-    const children = Object.values(state?.children ?? {});
-
-    if (!crowdedChildren(state?.children ?? {})) return settled;
-
-    const oldest = children
-      .filter(isRemote)
-      .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
-      .slice(0, REMOTE_STATUS_LOOKUPS);
-
-    for (const child of oldest) {
+    for (const publicId of oldest) {
       try {
-        const status = await remote.status(refOf(child), 1, { stateOnly: true });
+        const status = await remote.status(publicId, 1, { stateOnly: true });
 
-        if (status.state !== "running") settled.add(refOf(child));
+        if (status.state !== "running") settled.add(publicId);
       } catch {
         // Unreachable is unknown, and unknown is kept.
       }
     }
 
     return settled;
+  }
+
+  /**
+   * Prune a children document the spawn commit found over its bounds while holding remote
+   * children: it can't ask their state inside a commit, so their state is read here and the prune
+   * happens in a small commit of its own. Only a spawn at a bound pays for this. Best effort: the
+   * child was created either way, so a failure leaves the document as it was.
+   */
+  private async pruneSettledRemote(
+    parent: ConversationId,
+    key: string,
+    oldest: readonly string[],
+    context: Context,
+  ) {
+    const settled = await this.settledRemote(oldest);
+
+    try {
+      const conversation = await this.harness.conversation(parent, context);
+
+      await conversation?.commit(async (tx) => {
+        const state = await tx.doc(Children, parent);
+
+        if (!crowdedChildren(state.children)) return;
+
+        // A task read, before this commit's first write.
+        const working = await workingChildren(tx, parent);
+
+        pruneChildren(state, working, key, settled);
+      }, context);
+    } catch {
+      // The document keeps an entry it could have dropped; the next prune past the bound retries.
+    }
   }
 
   private now() {
@@ -1232,7 +1269,7 @@ export class Coordination {
     }
 
     const now = this.now();
-    const digest = yield* Effect.promise(() => digestOf(input.prompt));
+    const digest = yield* Effect.promise(() => childPromptDigest(input.prompt));
 
     const keepsAskOwner = yield* attempt(
       "children.ask_owner",
@@ -1268,13 +1305,14 @@ export class Coordination {
         parentWorkspace,
       });
 
-    const settledRemote = yield* attempt("children.settled", () =>
-      this.settledRemoteChildren(parent, context),
-    );
+    // Only a spawn the commit below finds over a bound, holding remote children, prunes after it:
+    // `deferred` carries the oldest of them so their state can be read outside the commit.
+    let deferred: { key: string; oldest: string[] } | undefined;
 
     const created = yield* attempt("child.create", () =>
       conversation.commit(async (tx): Promise<SpawnResult> => {
         spawned = undefined;
+        deferred = undefined;
         const state = await tx.doc(Children, parent);
         const key = input.requestId;
 
@@ -1365,7 +1403,13 @@ export class Coordination {
           createdAt: now,
         };
 
-        if (working) pruneChildren(state, working, key, settledRemote);
+        // A remote child's state is its own object's, which a commit cannot ask: the prune is
+        // deferred to a small commit after this one, and only when there is one to ask about.
+        const remotes = crowded ? oldestRemote(state.children) : [];
+
+        if (remotes.length > 0) deferred = { key, oldest: remotes };
+        else if (working) pruneChildren(state, working, key);
+
         spawned = child.id;
 
         return { ok: true, taskId: String(child.id), model, url: "", createdAt: now };
@@ -1373,6 +1417,14 @@ export class Coordination {
     );
 
     if (!created.ok) return created;
+
+    // Read once: the commit above ran in a closure, so TS can't keep `deferred` narrowed.
+    const overdue = deferred;
+
+    if (overdue !== undefined)
+      yield* attempt("children.prune", () =>
+        this.pruneSettledRemote(parent, overdue.key, overdue.oldest, context),
+      );
 
     // Like a session the owner creates, it records when it was created: the session list and a
     // chief-spawned workspace's tab order read it. Best effort: the child runs either way.
@@ -1505,6 +1557,9 @@ export class Coordination {
           parentSessionId: parentPublicId,
           checkout,
         }),
+        // The same value this object's registry compares, so the durable claim can refuse a
+        // retried key whose task changed even when the entry itself was pruned.
+        contentDigest: digest,
         requestId: input.requestId,
         workspace: config,
         mode,
@@ -1515,12 +1570,11 @@ export class Coordination {
     // A child that could not be created there is recorded nowhere: the parent is left as it was.
     if ("error" in created) return { ok: false, error: created.error } satisfies SpawnResult;
 
-    const settledRemote = yield* attempt("children.settled", () =>
-      this.settledRemoteChildren(parent, context),
-    );
+    let deferred: { key: string; oldest: string[] } | undefined;
 
     const recorded = yield* attempt("child.record", () =>
       conversation.commit(async (tx): Promise<SpawnResult> => {
+        deferred = undefined;
         const state = await tx.doc(Children, parent);
         const key = input.requestId;
         const concurrent = state.children[key];
@@ -1554,13 +1608,26 @@ export class Coordination {
           createdAt: now,
         };
 
-        if (working) pruneChildren(state, working, key, settledRemote);
+        // A remote child's state is its own object's, which a commit cannot ask: the prune is
+        // deferred to a small commit after this one, and only when there is one to ask about.
+        const remotes = crowded ? oldestRemote(state.children) : [];
+
+        if (remotes.length > 0) deferred = { key, oldest: remotes };
+        else if (working) pruneChildren(state, working, key);
 
         return { ok: true, taskId: created.publicId, model, url: "", createdAt: now, remote: true };
       }, context),
     );
 
     if (!recorded.ok) return recorded;
+
+    // Read once: the commit above ran in a closure, so TS can't keep `deferred` narrowed.
+    const overdue = deferred;
+
+    if (overdue !== undefined)
+      yield* attempt("children.prune", () =>
+        this.pruneSettledRemote(parent, overdue.key, overdue.oldest, context),
+      );
 
     const url = yield* Effect.promise(() => this.link(recorded.taskId));
 
@@ -1984,11 +2051,26 @@ export class Coordination {
       ),
     );
 
-    // A remote child's runs belong to its own object, so it is asked there before anything is
-    // stopped, and only a running one is stopped: a settled remote child has nothing to cancel,
-    // and asking it to stop anyway would be a call that can only answer "nothing was running".
-    // Every remote child of the subtree is visited, in batches, so a cancel keeps a bounded
-    // number of round trips in flight and a retry still reaches the ones a first call missed.
+    const anyLocal = working.some(Boolean);
+
+    // Local work is aborted first, exactly as before: a remote object that is slow to answer must
+    // not keep a worker here running and writing to a shared checkout.
+    for (const [index, session] of ids.entries()) {
+      if (!working[index]) continue;
+
+      const conversation = yield* attempt("target.open", () =>
+        this.harness.conversation(session, context),
+      );
+
+      if (conversation) {
+        yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
+        yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
+      }
+    }
+
+    // Then the remote children of the subtree, asked their state first in batches of
+    // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
+    // missed): only one its object says is running is stopped. These results only shape the reply.
     const remote = this.deps.remote;
     let stopped = 0;
     let failed = 0;
@@ -2031,23 +2113,10 @@ export class Coordination {
 
     const idleRemotes = hosted.length - stopped - failed;
 
-    if (!working.some(Boolean) && stopped === 0 && failed === 0)
+    if (!anyLocal && stopped === 0 && failed === 0)
       return hosted.length === 0
         ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
         : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
-
-    for (const [index, session] of ids.entries()) {
-      if (!working[index]) continue;
-
-      const conversation = yield* attempt("target.open", () =>
-        this.harness.conversation(session, context),
-      );
-
-      if (conversation) {
-        yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
-        yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
-      }
-    }
 
     if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
 

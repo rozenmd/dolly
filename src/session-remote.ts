@@ -85,6 +85,15 @@ export interface RemoteSessions {
     model: string;
     thinkingLevel?: string;
     prompt: string;
+    /**
+     * SHA-256 of the parent's own task text (Coordination's `childPromptDigest`), the value the
+     * parent's registry compares: the durable spawn claim compares this, not the resolved
+     * briefing, so a retry with the same spawn key and different content is refused.
+     *
+     * Coordination always passes it. It is optional in the type only so a caller that predates it
+     * still compiles; a claim that has none can refuse nothing, which is the old behaviour.
+     */
+    contentDigest?: string;
     requestId: string;
     workspace: RemoteChildConfig;
     mode: string;
