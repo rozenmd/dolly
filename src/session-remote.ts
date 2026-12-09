@@ -40,18 +40,17 @@ export type RemoteStatus = {
  * the config and the worker briefing with this token in place and the session object replaces it
  * with the id it minted (resolveRemoteIds), so neither half has to guess.
  */
+/**
+ * The marker a child's own branch stands in for until its public id exists: a NUL, so no text a
+ * parent or a user writes can carry the token by accident, and a task is never rewritten.
+ */
+const CHILD_MARK = "\u0000";
+
 /** What `workspaceConfig` needs to name the child's own branch before the id exists. */
-export const REMOTE_CHILD_PLACEHOLDER = "{child}";
+export const REMOTE_CHILD_PLACEHOLDER = `${CHILD_MARK}child${CHILD_MARK}`;
 
 /** That branch name as it stands in a config or briefing until `create` mints the id. */
 export const REMOTE_CHILD_TOKEN = branchFor(REMOTE_CHILD_PLACEHOLDER);
-
-/**
- * Where a parent's own task text is put aside while the briefing is resolved: spawn escapes the
- * token there, and resolution restores it, so a task that happens to carry the token reaches the
- * child exactly as the parent wrote it.
- */
-export const REMOTE_TASK_ESCAPE = "dolly/session/%7Bchild%7D";
 
 /** Everything the child's own object writes into the new conversation and its workspace. */
 export type RemoteChildConfig = {
@@ -105,14 +104,11 @@ export interface RemoteSessions {
 
 /**
  * `value` with REMOTE_CHILD_TOKEN replaced by the child's own branch name, once `create` has
- * minted its public id. Only what spawn built for the child carries the token: a task that
- * happens to contain it was escaped by spawn and is restored here, unchanged.
+ * minted its public id. Only what spawn built for the child carries the token: the marker inside
+ * it is a NUL, which no task's own text carries, so a parent's words are never rewritten.
  */
 const resolveBranch = (value: string, publicId: string) =>
-  value
-    .replaceAll(REMOTE_CHILD_TOKEN, branchFor(publicId))
-    // The task's own text, put aside by spawn: it is restored verbatim, never rewritten.
-    .replaceAll(REMOTE_TASK_ESCAPE, REMOTE_CHILD_TOKEN);
+  value.replaceAll(REMOTE_CHILD_TOKEN, branchFor(publicId));
 
 /** One checkout config, named after the child once its public id is known. */
 const resolveCheckoutConfig = (config: WorkspaceConfig, publicId: string): WorkspaceConfig => ({
