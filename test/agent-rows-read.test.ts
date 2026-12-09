@@ -89,11 +89,24 @@ class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
   }
 
   raw<U extends SqlStorageValue[]>(): IterableIterator<U> {
-    return this.inner.raw<U>();
+    return this.counting(this.inner.raw<U>());
   }
 
   [Symbol.iterator](): IterableIterator<Row> {
-    return this.inner[Symbol.iterator]();
+    return this.counting(this.inner[Symbol.iterator]());
+  }
+
+  /** Steps one iterator, adding each row it reads: the storage adapter reads through all three. */
+  private *counting<Value>(iterator: Iterator<Value>): IterableIterator<Value> {
+    for (;;) {
+      const step = iterator.next();
+
+      this.settle();
+
+      if (step.done) return;
+
+      yield step.value;
+    }
   }
 
   /** Add the rows stepped since the last call; the cursor's counts only grow. */
