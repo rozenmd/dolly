@@ -6,6 +6,7 @@ import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
 import { Children } from "../src/coordination";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
+import type { SessionMetadata } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import * as Effect from "effect/Effect";
@@ -746,6 +747,116 @@ it("spawns the worker from a parent's turn, through spawn_task", async () => {
   expect(await owner().children(parent)).toMatchObject({
     children: [expect.objectContaining({ id: publicId })],
   });
+}, 30_000);
+
+it("sends two sibling workers' reports to the parent under their own keys", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const first = await create(remoteInput(parent, "First sibling"));
+  const second = await create(remoteInput(parent, "Second sibling"));
+
+  if ("error" in first || "error" in second) throw new Error("a sibling could not be created");
+
+  // The same delivery id from two different workers: each is its own report, because `owner`'s
+  // request key names the reporting child. Only a retry from that child deduplicates.
+  expect(
+    await owner().childReport({
+      childPublicId: first.publicId,
+      requestId: "report-1",
+      message: "From the first sibling",
+    }),
+  ).toMatchObject({ ok: true });
+
+  expect(
+    await owner().childReport({
+      childPublicId: second.publicId,
+      requestId: "report-1",
+      message: "From the second sibling",
+    }),
+  ).toMatchObject({ ok: true });
+
+  const reports = async () =>
+    (await parentUserTurns(parent)).filter((text) => text.startsWith("[Worker report"));
+
+  await expect.poll(async () => (await reports()).length, { timeout: 10_000 }).toBe(2);
+
+  const text = (await reports()).join("\n");
+
+  expect(text).toContain(`[Worker report ${first.publicId}]`);
+  expect(text).toContain(`[Worker report ${second.publicId}]`);
+  expect(text).toContain("From the first sibling");
+  expect(text).toContain("From the second sibling");
+
+  // A retry of the first worker's own report is still one delivery.
+  await owner().childReport({
+    childPublicId: first.publicId,
+    requestId: "report-1",
+    message: "From the first sibling",
+  });
+
+  expect((await reports()).length).toBe(2);
+}, 30_000);
+
+it("records a worker's fallback start the way a local spawn does, and schedules its return", async () => {
+  mockFetch(async () => answer("Started on the fallback"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const parentConversation = await conversationOf(parent);
+
+  // The owner's worker model (Claude) is not connected in this test, and a worker fallback is set:
+  // the worker starts on it, exactly as a local child does.
+  await runInDurableObject(owner(), async (_, state) => {
+    const key = `session-meta:${parentConversation}`;
+    const existing = await state.storage.get<SessionMetadata>(key);
+
+    await state.storage.put(key, {
+      ...existing,
+      workerModel: "claude-opus-5-5",
+      workerThinkingLevel: "off",
+      workerFallbackModel: "gpt-6-sol",
+      workerFallbackThinkingLevel: "low",
+    });
+  });
+
+  const spawned = await spawnChild(parent, "Worker task on the fallback");
+  const home = sessionObjectName(spawned.id);
+  const conversation = await adoptedConversationOf(home);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), spawned.id), { timeout: 10_000 })
+    .toContain("Started on the fallback");
+
+  // The fallback state, the return index and the transcript note a local spawn writes are here too:
+  // spreading `start` into metadata would have left the worker on the fallback for good.
+  expect(await stored(home, `session-meta:${conversation}`)).toMatchObject({
+    spawned: true,
+    fallback: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "unavailable" },
+  });
+  expect(await stored(home, `fallback-return:${conversation}`)).toBeTypeOf("number");
+
+  const notes = await runInDurableObject(env.AGENT.getByName(home), async (agent) => {
+    const view = await agent["harness"].conversation(
+      // SAFETY: the conversation id came from this object's own adoption record.
+      conversation as never,
+      BACKGROUND_CONTEXT,
+    );
+
+    if (!view) return [];
+
+    const page = await view.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT);
+
+    return page.items.filter((entry) => entry.kind === "dolly.fallback");
+  });
+
+  expect(notes).toHaveLength(1);
+  expect(JSON.stringify(notes[0]?.data)).toContain(
+    "claude-opus-5-5 was unavailable after its retries",
+  );
 }, 30_000);
 
 it("turning the setting off strands nothing and makes the next spawn local", async () => {
