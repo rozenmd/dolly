@@ -32,6 +32,9 @@ export type WorkspaceConfig = Omit<typeof WorkspaceInput.Type, "networkHosts" | 
   readOnly?: true;
 };
 
+/** The branch a session's own checkout runs on: one name, built in one place. */
+export const branchFor = (id: string) => `dolly/session-${id}`;
+
 /**
  * `id` names the session the checkout belongs to: its public id outside `owner`, where a
  * conversation id is only unique per object (Agent.publicIdFor). A child spawned into its own
@@ -47,7 +50,7 @@ export function workspaceConfig(
     repository: input.repository,
     ref: input.ref ?? "HEAD",
     networkHosts: Array.from(input.networkHosts ?? []),
-    branch: `dolly/session-${id}`,
+    branch: branchFor(id),
   };
 
   if (options.readOnly) config.readOnly = true;

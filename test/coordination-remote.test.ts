@@ -264,12 +264,14 @@ async function userMessages(id: string) {
 async function setWorkspace(
   parent: ConversationId,
   workspace: Parameters<typeof workspaceConfig>[0],
+  /** The name the parent's own checkout is named after: one name, as `publicIdFor` gives it. */
+  name: string,
 ) {
   await runInDurableObject(owner(), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       const state = await tx.doc(ConversationWorkspace, parent);
 
-      state.config = workspaceConfig(workspace, "parent");
+      state.config = workspaceConfig(workspace, name);
     }, BACKGROUND_CONTEXT);
   });
 }
@@ -442,7 +444,7 @@ it("names a remote child's own checkout by the token its object resolves, and sh
   const parent = await root();
   const conversation = await conversationOf(parent);
 
-  await setWorkspace(conversation, { repository: "rozenmd/dolly", ref: "HEAD" });
+  await setWorkspace(conversation, { repository: "rozenmd/dolly", ref: "HEAD" }, "parent-public");
 
   await withCoordination(
     remote,
@@ -452,13 +454,16 @@ it("names a remote child's own checkout by the token its object resolves, and sh
 
   const [shared] = remote.creates;
 
-  // Sharing the parent's checkout names the parent's sandbox and branch, by its public id: the
-  // child works in the parent's, so nothing here is named after the child.
+  // Sharing the parent's checkout names the parent's sandbox and branch, by one name: the child
+  // works in the parent's, so nothing here is named after the child.
   expect(shared?.workspace.checkout).toEqual({
     kind: "shared",
     repository: "rozenmd/dolly",
-    branch: "dolly/session-parent",
+    branch: "dolly/session-parent-public",
   });
+  expect(shared?.workspace.workspace?.config?.branch).toBe(
+    `dolly/session-${shared?.workspace.workspace?.sharedWith ?? ""}`,
+  );
   expect(shared?.workspace.workspace?.sharedWith).toBe("parent-public");
 
   // Its own checkout is named after its public id, which does not exist yet: the token goes in the
@@ -598,6 +603,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
   if (!status.ok) return;
 
   expect(status.text).toContain(`Task \`${child}\` — *running* (running)`);
+  expect(status.text).toContain("🟢");
   expect(status.text).toContain("*Evidence* (server-computed):");
   expect(status.text).toContain("• assistant: Working on it");
 
@@ -630,6 +636,7 @@ it("delivers to, reads and stops a remote child through its own object", async (
 
   if (!errored.ok) return;
 
+  expect(errored.text).toContain(`Task \`${child}\` — *error* (error)`);
   expect(errored.text).toContain("*Error:* the build failed");
   expect(errored.text).toContain("_(no transcript yet)_");
 
@@ -929,4 +936,127 @@ it("tells the model that a remote child cannot be watched with session_turn, and
 
   expect(localText).toContain("register wait_for kind=session_turn with session_id=");
   expect(localText).not.toContain("not supported yet");
+});
+
+it("keeps a remote child out of the pruning of its parent's registry", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  // A registry past its byte bound, with the remote child the oldest entry of all and plenty of
+  // settled local records: a spawn prunes, and the remote child must survive it.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+      const settled = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+      const record = state.children["tool:remote"];
+
+      if (record) record.createdAt = 1;
+
+      // Records from before titles and digests, each about 30 KB: 12 of them are past the bound.
+      for (let index = 0; index < 12; index++)
+        state.children[`old-${index}`] = {
+          id: settled.id,
+          model: "gpt-6-sol",
+          content: `Old task ${index}\n${"x".repeat(30_000)}`,
+          mode: "code",
+          createdAt: 2_000 + index,
+        };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const crowded = await childrenOfParent(conversation);
+
+  expect(Object.keys(crowded)).toHaveLength(13);
+  expect(crowded["tool:remote"]).toMatchObject({ id: hosted.taskId, remote: true });
+
+  // A local spawn past the bound prunes the settled records, and keeps the remote child.
+  remote.on = false;
+
+  await withCoordination(undefined, (coordination) =>
+    spawnFrom(coordination, conversation, "tool:local"),
+  );
+
+  const after = await childrenOfParent(conversation);
+
+  expect(after["tool:remote"]).toMatchObject({ id: hosted.taskId, remote: true });
+  expect(Object.keys(after).length).toBeLessThan(Object.keys(crowded).length);
+});
+
+it("stops a child's remote children too when that task is cancelled", async () => {
+  mockFetch(async () => answer());
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  // The local child's own registry says one of its children runs in its own session object: the
+  // shape a spawn there records, written here because a task in `owner` cannot adopt it.
+  const hostedId = "remote-grandchild";
+
+  await runInDurableObject(owner(), async (agent) => {
+    const childConversation = await conversationOf(local.id);
+
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, childConversation);
+
+      state.children["tool:remote"] = {
+        id: hostedId,
+        remote: true,
+        model: "gpt-6-sol",
+        title: "Remote grandchild",
+        digest: "f".repeat(64),
+        mode: "code",
+        createdAt: 1,
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const cancelled = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(coordination.cancel(conversation, local.id, BACKGROUND_CONTEXT)),
+    deps,
+  );
+
+  expect(cancelled).toBe(
+    `Cancelled task \`${local.id}\`. Its remote children run in their own session objects, so they were stopped there too: 1 of 1.`,
+  );
+  expect(remote.stopped).toEqual([hostedId]);
+});
+
+it("tells a session with only remote children that a no-id session_turn wait cannot watch them", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  const waited = await runInDurableObject(owner(), async (agent) =>
+    agent["ciWaiter"].waitFor(conversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
+  );
+
+  expect(waited).toEqual({
+    error: `session_turn can't watch the 1 child(ren) that run in their own session objects yet. Read them with task_status, or send_to_session and carry on without waiting.`,
+  });
+  expect(hosted.taskId).toBe("remote-1");
+
+  // A session with no children at all keeps today's answer.
+  const empty = await root();
+  const emptyConversation = await conversationOf(empty);
+
+  expect(
+    await runInDurableObject(owner(), async (agent) =>
+      agent["ciWaiter"].waitFor(emptyConversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
+    ),
+  ).toEqual({
+    error:
+      "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
+  });
 });

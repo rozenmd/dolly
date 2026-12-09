@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
-import type { WorkspaceConfig, WorkspaceState } from "./workspace";
+import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspace";
 
 /**
  * Spawning a child into its own Durable Object (behind a stored setting that is off by default).
@@ -40,10 +40,11 @@ export type RemoteStatus = {
  * the config and the worker briefing with this token in place and the session object replaces it
  * with the id it minted (resolveRemoteIds), so neither half has to guess.
  */
-export const REMOTE_CHILD_TOKEN = "dolly/session-{child}";
-
 /** What `workspaceConfig` needs to name the child's own branch before the id exists. */
 export const REMOTE_CHILD_PLACEHOLDER = "{child}";
+
+/** That branch name as it stands in a config or briefing until `create` mints the id. */
+export const REMOTE_CHILD_TOKEN = branchFor(REMOTE_CHILD_PLACEHOLDER);
 
 /** Everything the child's own object writes into the new conversation and its workspace. */
 export type RemoteChildConfig = {
@@ -91,9 +92,6 @@ export interface RemoteSessions {
   stop(publicId: string): Promise<{ ok: boolean }>;
 }
 
-/** The branch a remote child's own checkout runs on, once `create` has minted its public id. */
-const branchOf = (publicId: string) => `dolly/session-${publicId}`;
-
 /**
  * `value` with REMOTE_CHILD_TOKEN replaced by the child's own branch name, once `create` has
  * minted its public id. The token is a whole branch name (`dolly/session-{child}`), not a bare
@@ -101,7 +99,7 @@ const branchOf = (publicId: string) => `dolly/session-${publicId}`;
  * the child carries it.
  */
 const resolveBranch = (value: string, publicId: string) =>
-  value.replaceAll(REMOTE_CHILD_TOKEN, branchOf(publicId));
+  value.replaceAll(REMOTE_CHILD_TOKEN, branchFor(publicId));
 
 /** One checkout config, named after the child once its public id is known. */
 const resolveCheckoutConfig = (config: WorkspaceConfig, publicId: string): WorkspaceConfig => ({

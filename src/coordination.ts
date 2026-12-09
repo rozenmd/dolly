@@ -83,6 +83,12 @@ export const CHILDREN_LISTED = 50;
 const REMOTE_STATUS_LOOKUPS = 10;
 
 /**
+ * How many remote children one cancel_task stops in their own objects: each is a round trip, so a
+ * session with hundreds of them stops a page's worth and the result says how many were left.
+ */
+const REMOTE_STOP_LOOKUPS = 10;
+
+/**
  * A session's Children document keeps at most this many children, and at most CHILDREN_BYTES of
  * them: it is one stored value (2 MB at most), rewritten on every spawn and read on every list,
  * wait and status. A spawn past either bound forgets the oldest settled children (pruneChildren).
@@ -121,6 +127,10 @@ export function pruneChildren(
     if (count <= CHILDREN_KEPT && bytes <= CHILDREN_BYTES) break;
 
     if (key === keep || working.has(String(child.id))) continue;
+
+    // A remote child works in its own object, which this one cannot ask without a round trip per
+    // child, so it is kept: its registry entry is the only name that reaches it.
+    if (isRemote(child)) continue;
 
     bytes -= recordBytes(key, child);
     count--;
@@ -415,17 +425,34 @@ export async function isWorking(tx: Tx, id: ConversationId) {
  * A remote child is left out: it runs in another object, so it is not a conversation here, and
  * nothing about it may be read as one (its public id is not a conversation id).
  */
-export async function subtreeOf(harness: Harness, id: ConversationId, context: Context) {
+export async function subtreeOf(
+  harness: Harness,
+  id: ConversationId,
+  context: Context,
+  /** Filled with the remote children of every session in the subtree, by public id. */
+  remote: string[] = [],
+) {
   const ids = [id];
 
   for (let index = 0; index < ids.length; index++) {
     const state = await harness.snapshot(Children, ids[index], context);
 
     for (const child of Object.values(state?.children ?? {}))
-      if (isLocal(child)) ids.push(child.id);
+      if (isRemote(child)) remote.push(refOf(child));
+      else ids.push(child.id);
   }
 
   return ids;
+}
+
+/** The sessions `id` spawned that run in their own objects, by public id. */
+export async function remoteChildrenOf(harness: Harness, id: ConversationId, context: Context) {
+  const state = await harness.snapshot(Children, id, context);
+
+  return Object.values(state?.children ?? {})
+    .filter(isRemote)
+    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    .map(refOf);
 }
 
 /**
@@ -714,6 +741,13 @@ export type CoordinationDeps = {
    */
   remote?: RemoteSessions;
   /**
+   * The public id of the session that spawned the session object `publicId` names (the record
+   * `create` keeps beside a remote child's home), or undefined when no such object was spawned
+   * here. `reach` asks this before reading the caller's children document, so an id that names
+   * nothing still costs one key read, as a misspelt one always did.
+   */
+  remoteParentOf?: (publicId: string) => Promise<string | undefined>;
+  /**
    * Name a child just spawned from its task, in the background: called without waiting, after its
    * metadata is recorded, while its first run starts. It must not throw.
    */
@@ -880,6 +914,36 @@ export class Coordination {
    * A session `caller` may address: its own children and parent always, any other indexed
    * session only when it is allowed to reach every session.
    */
+  /**
+   * The remote child of `caller` named `id`, when it is one: the one name that reaches a session
+   * running in its own object, which the session index cannot carry.
+   *
+   * A session object records the session it was spawned from, so an id that names nothing is
+   * answered from that record and leaves the caller's children document unread; the registry is
+   * read only for an id that record places here. An object that wires no record falls back to the
+   * registry, which answers the same, only at the cost of one document read.
+   */
+  private async hostedChild(caller: ConversationId, id: string, context: Context) {
+    const remoteParentOf = this.deps.remoteParentOf;
+
+    if (remoteParentOf) {
+      const parent = await remoteParentOf(id);
+
+      if (parent === undefined) return undefined;
+
+      const callerName = this.deps.publicId ? await this.deps.publicId(caller) : String(caller);
+
+      // Only the parent that spawned it may address it, as for a local child.
+      if (parent !== callerName) return undefined;
+    }
+
+    const state = await this.harness.snapshot(Children, caller, context);
+
+    return Object.values(state?.children ?? {}).find(
+      (child): child is RemoteChildEntry => isRemote(child) && refOf(child) === id,
+    );
+  }
+
   private async reach(caller: ConversationId, id: string, context: Context): Promise<Reached> {
     const index = await this.harness.snapshot(SessionIndex, context);
 
@@ -889,21 +953,20 @@ export class Coordination {
     const alias = await this.deps.alias?.(id);
     const target = indexed(id) ?? (alias === undefined ? undefined : indexed(String(alias)));
 
+    if (target === undefined) {
+      // A remote child of the caller: it has no conversation here, so the session index above
+      // cannot name it. Its parent's registry does, by public id, and that id is how it is reached.
+      const hosted = await this.hostedChild(caller, id, context);
+
+      if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
+
+      return { ok: false as const, error: `No task/session with id \`${id}\`.` };
+    }
+
     const [state, parent] = await Promise.all([
       this.harness.snapshot(Children, caller, context),
       this.harness.commit((tx) => parentOf(tx, caller), context),
     ]);
-
-    // A remote child of the caller: it has no conversation here, so the session index above
-    // cannot name it. Its parent's registry does, by public id, and that id is how it is reached.
-    const hosted = Object.values(state?.children ?? {}).find(
-      (child): child is RemoteChildEntry => isRemote(child) && refOf(child) === id,
-    );
-
-    if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
-
-    if (target === undefined)
-      return { ok: false as const, error: `No task/session with id \`${id}\`.` };
 
     const child = findChild(state, target);
 
@@ -1761,13 +1824,14 @@ export class Coordination {
       ];
 
       const parts = [
-        `Task \`${target}\` — *${state}* (${status.state === "running" ? "running" : "idle"})`,
+        `Task \`${target}\` — *${state}* (${status.state})`,
         `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${target}\`\n   ${meta.join(" · ")}`,
       ];
 
       if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
 
-      if (status.evidence !== undefined) parts.push(status.evidence);
+      // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
+      if (status.evidence) parts.push(status.evidence);
 
       parts.push(
         `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
@@ -1854,8 +1918,13 @@ export class Coordination {
     const target = reached.target;
 
     // A child whose own turn ended while one of its children still runs is still cancellable,
-    // and cancelling it stops every session under it.
-    const ids = yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context));
+    // and cancelling it stops every session under it — including the ones that run in their own
+    // objects, which the walk hands back by public id instead of adding to the local subtree.
+    const hosted: string[] = [];
+
+    const ids = yield* attempt("target.subtree", () =>
+      subtreeOf(this.harness, target, context, hosted),
+    );
 
     const working = yield* attempt("target.working", () =>
       Promise.all(
@@ -1863,7 +1932,7 @@ export class Coordination {
       ),
     );
 
-    if (!working.some(Boolean))
+    if (!working.some(Boolean) && hosted.length === 0)
       return `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
 
     for (const [index, session] of ids.entries()) {
@@ -1879,7 +1948,28 @@ export class Coordination {
       }
     }
 
-    return `Cancelled task \`${id}\`.`;
+    // A remote child's runs belong to its own object, so it is stopped there: a cancel reaches
+    // what the task started, not only what this object holds. Bounded, and one child its object
+    // cannot be reached for doesn't undo the rest.
+    const remote = this.deps.remote;
+    const asked = hosted.slice(0, REMOTE_STOP_LOOKUPS);
+    let stopped = 0;
+
+    for (const publicId of asked) {
+      if (!remote) break;
+
+      const result = yield* attempt("target.remote_stop", () => remote.stop(publicId)).pipe(
+        Effect.catch(() => Effect.succeed({ ok: false })),
+      );
+
+      if (result.ok) stopped++;
+    }
+
+    if (hosted.length === 0) return `Cancelled task \`${id}\`.`;
+
+    const leftOut = hosted.length - asked.length;
+
+    return `Cancelled task \`${id}\`. Its remote children run in their own session objects, so they were stopped there too: ${stopped} of ${hosted.length}${leftOut > 0 ? ` (${leftOut} left out to stay bounded)` : ""}.`;
   });
 
   /**
