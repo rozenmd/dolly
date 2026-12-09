@@ -48,6 +48,12 @@ class Homes {
   /** Set to make `hasHomes()` reject, as an unhealthy owner would. */
   gateFails = false;
 
+  /** Set to make `homeOf()` reject, as an unhealthy owner would. */
+  homeOfFails = false;
+
+  /** Public ids `owner` has no conversation for: its routes answer not-found. */
+  readonly unknownAtOwner = new Set<string>();
+
   /** Public ids `homeOf` was asked about. */
   lookups: string[] = [];
 
@@ -73,11 +79,15 @@ function answers(name: string, homes: Homes, served: Served[]) {
     homeOf: async (publicId: string) => {
       homes.lookups.push(publicId);
 
+      if (homes.homeOfFails) throw new Error("owner is unavailable");
+
       return homes.recorded.get(publicId);
     },
     authSession: async (token: string) => (token === TOKEN ? { login: "octocat" } : null),
     transcript: async (id: string) => {
       record("transcript");
+
+      if (name === "owner" && homes.unknownAtOwner.has(id)) return undefined;
 
       return JSON.stringify({ object: name, id });
     },
@@ -296,6 +306,23 @@ describe("the gate", () => {
     expect(warn.mock.calls.filter(([event]) => event === "session_home.gate")).toHaveLength(1);
   });
 
+  it("serves from owner when homeOf rejects, logged once, instead of failing the request", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const homes = new Homes().record("90001");
+    homes.homeOfFails = true;
+
+    const { env } = fakeAgent(homes);
+
+    // A read, a write and the route all fall back to owner rather than answering 502.
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+      '"object":"owner"',
+    );
+    expect((await call(env, "/api/sessions/90001")).status).toBe(200);
+
+    expect(warn.mock.calls.filter(([event]) => event === "session_home.lookup")).toHaveLength(1);
+  });
+
   it("reports whether a session has a home without asking homeOf while nothing is homed", async () => {
     const homes = new Homes();
     const { env } = fakeAgent(homes);
@@ -478,6 +505,91 @@ describe("agentFor", () => {
     expect(served.at(-1)).toEqual({ object: "session-90007", operation: "prompt" });
     expect(homes.gateAsked).toBe(2);
   });
+
+  it("retries a read on the home when a cached 'no homes' made owner answer not-found", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+
+    // A public id is a UUID; a decimal id would be an owner conversation id (see the next test).
+    const id = crypto.randomUUID();
+
+    // A read while nothing is homed caches "no homes" for a minute.
+    expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The session is spawned: its home is recorded, and `owner` knows no conversation for its id.
+    homes.record(id);
+    homes.unknownAtOwner.add(id);
+
+    // Ten seconds later the page load still starts from the cached false, so owner answers
+    // not-found; the route re-asks the gate once and retries the read on the home.
+    vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
+
+    const page = await call(env, `/api/sessions/${id}`);
+    expect(page.status).toBe(200);
+    expect(await page.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.gateAsked).toBe(2);
+    expect(served).toEqual([
+      { object: "owner", operation: "transcript" },
+      { object: "owner", operation: "transcript" },
+      { object: sessionObjectName(id), operation: "transcript" },
+    ]);
+
+    // The gate is true for the isolate from then on: the next page load goes straight to the home.
+    expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
+    expect(homes.gateAsked).toBe(2);
+    expect(served.at(-1)).toEqual({ object: sessionObjectName(id), operation: "transcript" });
+  });
+
+  it("does not re-ask the gate for a decimal id's not-found", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    expect((await call(env, "/api/sessions/90009")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // A decimal id names a conversation in owner (a legacy alias): its not-found is final.
+    homes.unknownAtOwner.add("12345");
+
+    expect((await call(env, "/api/sessions/12345")).status).toBe(404);
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+  });
+
+  it("re-asks the gate at most once per five seconds for not-found public ids", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    expect((await call(env, "/api/sessions/90010")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    const [first, second] = [crypto.randomUUID(), crypto.randomUUID()];
+    homes.unknownAtOwner.add(first);
+    homes.unknownAtOwner.add(second);
+
+    // The first not-found re-asks once.
+    expect((await call(env, `/api/sessions/${first}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    // A second one seconds later does not: the re-ask is bounded to one per write TTL.
+    vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+    expect((await call(env, `/api/sessions/${second}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(2);
+
+    // Five seconds after that re-ask, the next not-found may ask again.
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
+    expect((await call(env, `/api/sessions/${second}`)).status).toBe(404);
+    expect(homes.gateAsked).toBe(3);
+  });
 });
 
 describe("Worker routes through a session's home", () => {
@@ -567,43 +679,74 @@ describe("Worker routes through a session's home", () => {
  * The per-session routes that still live on `owner` (a later change moves what a session object can
  * serve). A homed session must get a plain refusal, never `owner`'s answer about a different
  * conversation with the same local id, or a 404.
+ *
+ * `/workspace` stays refused too: a session object owns the sandbox the action would reach, so it
+ * could serve the route later, but the route is not moved in this change.
  */
-const ownerRoutes = [
-  ["PUT", "/api/sessions/90002", { archived: true }, 404],
-  ["PUT", "/api/sessions/90002/title", { title: "Renamed" }, 404],
-  ["PUT", "/api/sessions/90002/settings", { speed: "fast" }, 404],
-  ["POST", "/api/sessions/90002/workspace", { action: "status" }, 409],
-  ["GET", "/api/sessions/90002/children", undefined, 404],
+const refusedRoutes = [
+  ["PUT", "/api/sessions/:id", { archived: true }, 404],
+  ["PUT", "/api/sessions/:id/title", { title: "Renamed" }, 404],
+  ["PUT", "/api/sessions/:id/settings", { speed: "fast" }, 404],
+  ["POST", "/api/sessions/:id/workspace", { action: "status" }, 409],
+  ["GET", "/api/sessions/:id/children", undefined, 404],
+  ["POST", "/api/sessions/:id/children", { content: "hello", requestId: crypto.randomUUID() }, 404],
   [
     "POST",
-    "/api/sessions/90002/children",
+    "/api/sessions/:id/children/:childId/messages",
     { content: "hello", requestId: crypto.randomUUID() },
     404,
   ],
+  ["GET", "/api/sessions/:id/children/:childId", undefined, 404],
+  ["GET", "/api/sessions/:id/row", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
+  ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 404],
+  ["POST", "/api/sessions/:id/queue/:submissionId/edit", undefined, 404],
+  ["PUT", "/api/sessions/:id/queue", { order: [1] }, 404],
+  ["GET", "/api/sessions/:id/scheduled", undefined, 404],
   [
     "POST",
-    "/api/sessions/90002/children/90003/messages",
-    { content: "hello", requestId: crypto.randomUUID() },
-    404,
-  ],
-  ["GET", "/api/sessions/90002/children/90003", undefined, 404],
-  ["GET", "/api/sessions/90002/row", undefined, 404],
-  ["POST", "/api/sessions/90002/queue/1/steer", undefined, 404],
-  ["POST", "/api/sessions/90002/queue/1/interrupt", undefined, 404],
-  ["DELETE", "/api/sessions/90002/queue/1", undefined, 404],
-  ["POST", "/api/sessions/90002/queue/1/edit", undefined, 404],
-  ["PUT", "/api/sessions/90002/queue", { order: [1] }, 404],
-  ["GET", "/api/sessions/90002/scheduled", undefined, 404],
-  [
-    "POST",
-    "/api/sessions/90002/scheduled",
+    "/api/sessions/:id/scheduled",
     { content: "later", requestId: crypto.randomUUID(), at: "2026-01-01T00:00:00.000Z" },
     404,
   ],
-  ["DELETE", "/api/sessions/90002/scheduled/future", undefined, 404],
-  ["GET", "/api/sessions/90002/wait", undefined, 404],
-  ["DELETE", "/api/sessions/90002/wait", undefined, 404],
+  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId", undefined, 404],
+  ["GET", "/api/sessions/:id/wait", undefined, 404],
+  ["DELETE", "/api/sessions/:id/wait", undefined, 404],
 ] as const;
+
+/** The six per-session routes a session object already serves itself. */
+const servedRoutes = [
+  ["GET", "/api/sessions/:id"],
+  ["GET", "/api/sessions/:id/history"],
+  ["GET", "/api/sessions/:id/prompts"],
+  ["POST", "/api/sessions/:id/messages"],
+  ["POST", "/api/sessions/:id/abort"],
+  ["GET", "/api/sessions/:id/events"],
+] as const;
+
+/** A refused route pattern with concrete params, for the behaviour tests. */
+const ownerRoute = (path: string) =>
+  path
+    .replace(":id", "90002")
+    .replace(":childId", "90003")
+    .replace(":submissionId", "1")
+    .replace(":scheduleId", "future");
+
+describe("every per-session route is classified", () => {
+  it("has no /api/sessions/:id route outside the served and refused tables", () => {
+    const registered = app.routes
+      .filter(({ path }) => path === "/api/sessions/:id" || path.startsWith("/api/sessions/:id/"))
+      .map(({ method, path }) => `${method} ${path}`);
+
+    expect(new Set(registered)).toEqual(
+      new Set([
+        ...servedRoutes.map(([method, path]) => `${method} ${path}`),
+        ...refusedRoutes.map(([method, path]) => `${method} ${path}`),
+      ]),
+    );
+  });
+});
 
 describe("routes that still live on owner", () => {
   beforeEach(() => resetSessionHomesForTests());
@@ -611,7 +754,7 @@ describe("routes that still live on owner", () => {
   it("refuses every one of them for a homed session, without reaching owner", async () => {
     const { env, served } = fakeAgent(new Homes().record("90001"));
 
-    for (const [method, path, body] of ownerRoutes) {
+    for (const [method, path, body] of refusedRoutes) {
       const request: RequestInit = { method };
 
       if (body !== undefined) {
@@ -619,7 +762,7 @@ describe("routes that still live on owner", () => {
         request.headers = { "Content-Type": "application/json" };
       }
 
-      const response = await call(env, path.replace("90002", "90001"), request);
+      const response = await call(env, ownerRoute(path).replace("90002", "90001"), request);
 
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({ error: SESSION_NOT_HOME });
@@ -632,7 +775,7 @@ describe("routes that still live on owner", () => {
   it("serves every one of them from owner, unchanged, for a session without a home", async () => {
     const { env, served } = fakeAgent(new Homes().record("90001"));
 
-    for (const [method, path, body, status] of ownerRoutes) {
+    for (const [method, path, body, status] of refusedRoutes) {
       const request: RequestInit = { method };
 
       if (body !== undefined) {
@@ -640,9 +783,10 @@ describe("routes that still live on owner", () => {
         request.headers = { "Content-Type": "application/json" };
       }
 
-      const response = await call(env, path, request);
+      const concrete = ownerRoute(path);
+      const response = await call(env, concrete, request);
 
-      expect(response.status, `${method} ${path}`).toBe(status);
+      expect(response.status, `${method} ${concrete}`).toBe(status);
       expect(served.at(-1)?.object).toBe("owner");
     }
 

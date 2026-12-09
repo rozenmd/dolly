@@ -100,16 +100,14 @@ let anyHomes: { answer: boolean; askedAt: number } | undefined;
 /** The gate's failure is logged once an isolate, not once a request while `owner` is unhealthy. */
 let gateFailureLogged = false;
 
-async function homesExist(owner: DurableObjectStub<Agent>, write: boolean) {
-  if (anyHomes?.answer === true) return true;
+/** `owner.homeOf` failing is logged the same way: once an isolate, then failed closed to `owner`. */
+let homeLookupFailureLogged = false;
 
-  const trustedUntil =
-    anyHomes?.askedAt !== undefined
-      ? anyHomes.askedAt + (write ? NO_HOMES_WRITE_TTL_MS : NO_HOMES_TTL_MS)
-      : undefined;
+/** When a not-found last forced the gate to be re-asked; bounds what a flood of bad ids costs. */
+let lastGateRecheckAt = 0;
 
-  if (trustedUntil !== undefined && Date.now() < trustedUntil) return false;
-
+/** Ask `owner` and remember the answer. A rejection keeps the last answer and fails closed. */
+async function askGate(owner: DurableObjectStub<Agent>) {
   let answer: boolean;
 
   try {
@@ -129,11 +127,30 @@ async function homesExist(owner: DurableObjectStub<Agent>, write: boolean) {
   return answer;
 }
 
+type GateAnswer = {
+  /** True once any session has a home. */
+  any: boolean;
+  /** True when the answer is a cached false, not one this call asked for. */
+  cached: boolean;
+};
+
+async function homesExist(owner: DurableObjectStub<Agent>, write: boolean): Promise<GateAnswer> {
+  if (anyHomes?.answer === true) return { any: true, cached: false };
+
+  const ttl = write ? NO_HOMES_WRITE_TTL_MS : NO_HOMES_TTL_MS;
+
+  if (anyHomes && Date.now() < anyHomes.askedAt + ttl) return { any: false, cached: true };
+
+  return { any: await askGate(owner), cached: false };
+}
+
 type Destination = {
   /** The object that serves the session. */
   stub: DurableObjectStub<Agent>;
   /** True when that object is the session's own, not `owner`. */
   homed: boolean;
+  /** True when `owner` was chosen from a cached "no homes", without asking it this time. */
+  cachedNoHomes: boolean;
 };
 
 /**
@@ -150,26 +167,40 @@ async function destination(
   options: { write?: boolean },
 ): Promise<Destination> {
   const owner = env.AGENT.getByName(OWNER);
+  const gate = await homesExist(owner, options.write === true);
 
-  if (!(await homesExist(owner, options.write === true))) return { stub: owner, homed: false };
+  if (!gate.any) return { stub: owner, homed: false, cachedNoHomes: gate.cached };
 
   boundCaches();
 
   const home = homes.get(sessionId);
 
-  if (home !== undefined) return { stub: env.AGENT.getByName(home), homed: true };
+  if (home !== undefined)
+    return { stub: env.AGENT.getByName(home), homed: true, cachedNoHomes: false };
 
   const trustedUntil = noHome.get(sessionId);
 
   if (!options.write && trustedUntil !== undefined && trustedUntil > Date.now())
-    return { stub: owner, homed: false };
+    return { stub: owner, homed: false, cachedNoHomes: false };
 
-  const recorded = await owner.homeOf(sessionId);
+  let recorded: string | undefined;
+
+  try {
+    recorded = await owner.homeOf(sessionId);
+  } catch (error) {
+    // Fail closed to today's behaviour, like the gate: a broken lookup serves `owner`, never a 502.
+    if (!homeLookupFailureLogged) {
+      homeLookupFailureLogged = true;
+      console.warn("session_home.lookup", error);
+    }
+
+    return { stub: owner, homed: false, cachedNoHomes: false };
+  }
 
   if (recorded === undefined) {
     if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
 
-    return { stub: owner, homed: false };
+    return { stub: owner, homed: false, cachedNoHomes: false };
   }
 
   // A recorded home is trusted only when it names exactly this session's object. A typo, `owner` or
@@ -182,13 +213,13 @@ async function destination(
 
     if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
 
-    return { stub: owner, homed: false };
+    return { stub: owner, homed: false, cachedNoHomes: false };
   }
 
   homes.set(sessionId, recorded);
   noHome.delete(sessionId);
 
-  return { stub: env.AGENT.getByName(recorded), homed: true };
+  return { stub: env.AGENT.getByName(recorded), homed: true, cachedNoHomes: false };
 }
 
 function warnMisrecorded(sessionId: string, recorded: string) {
@@ -209,6 +240,8 @@ function warnMisrecorded(sessionId: string, recorded: string) {
 export const resetSessionHomesForTests = () => {
   anyHomes = undefined;
   gateFailureLogged = false;
+  homeLookupFailureLogged = false;
+  lastGateRecheckAt = 0;
   homes.clear();
   noHome.clear();
   warned.clear();
@@ -223,7 +256,9 @@ export const resetSessionHomesForTests = () => {
  * nothing is homed. The window that leaves is a message sent within five seconds of the very first
  * home ever recorded: it reaches `owner`, which has no conversation for a spawned session's public
  * id and answers not-found (the sender sees "Session not found"), never another session's
- * conversation. Once the gate is true, a write also skips the per-session "no home" cache and asks
+ * conversation. A read has no such window: `routedRead` re-asks the gate once and retries on the
+ * home when `owner` answers not-found after a cached "no homes" (bounded to one re-ask per five
+ * seconds). Once the gate is true, a write also skips the per-session "no home" cache and asks
  * `homeOf`, so a session whose home was recorded under a fresh negative is still found. (A spawned
  * worker's first prompt does not come through here at all: `owner` delivers it object to object.)
  */
@@ -233,6 +268,42 @@ export async function agentFor(
   options: { write?: boolean } = {},
 ): Promise<DurableObjectStub<Agent>> {
   return (await destination(env, sessionId, options)).stub;
+}
+
+/**
+ * Run one read through the object that serves the session, retrying once when a cached "no homes"
+ * made `owner` answer not-found for a session whose home was recorded since.
+ *
+ * A freshly spawned worker's page can arrive on an isolate that asked the gate shortly before the
+ * spawn: the cached false sends the request to `owner`, which answers not-found, and nothing would
+ * retry. For a public id (not a decimal conversation id, whose not-found is final) this drops the
+ * cached false, asks the gate once, and retries the read on the home when it turns true. The re-ask
+ * is bounded to one per `NO_HOMES_WRITE_TTL_MS`, so a flood of unknown public ids cannot hammer
+ * `owner`. Writes keep the five-second window in `agentFor` instead: a retried write would need the
+ * same idempotency argument, and `owner` answering not-found is an error the sender can see.
+ */
+export async function routedRead<T>(
+  env: Env,
+  sessionId: string,
+  read: (agent: DurableObjectStub<Agent>) => Promise<T | undefined>,
+): Promise<T | undefined> {
+  const first = await destination(env, sessionId, {});
+  const result = await read(first.stub);
+
+  // A decimal id names a conversation in `owner` (a legacy alias), never a session hosted
+  // elsewhere, so its not-found is final and must cost no request.
+  if (result !== undefined || !first.cachedNoHomes || /^\d+$/.test(sessionId)) return result;
+
+  // At most one re-ask per write TTL, whichever unknown ids ask: a flood cannot hammer `owner`.
+  if (Date.now() - lastGateRecheckAt < NO_HOMES_WRITE_TTL_MS) return result;
+
+  lastGateRecheckAt = Date.now();
+
+  if (!(await askGate(env.AGENT.getByName(OWNER)))) return result;
+
+  const retried = await destination(env, sessionId, {});
+
+  return retried.homed ? await read(retried.stub) : result;
 }
 
 /**

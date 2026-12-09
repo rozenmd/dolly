@@ -642,9 +642,11 @@ app.get("/api/debug/rows", (c) =>
  * `session-meta:<id>`, the child registry, the queue and its alarm, the scheduler, CI waits and the
  * workspace tool. None of them moves in this change, and each would answer about a different,
  * colliding local conversation (or 404) for a session hosted by its own object, so each refuses a
- * homed session instead (see `refuseHomedSession`). Registered before the routes so a refusal never
- * parses a body or reaches the control plane; while nothing is homed a route costs at most one tiny
- * `hasHomes` request a minute and no per-session lookup.
+ * homed session instead (see `refuseHomedSession`). `/workspace` stays refused too: a session object
+ * owns the sandbox the action would reach, so it could serve the route later, but not in this
+ * change. Registered before the routes so a refusal never parses a body or reaches the control
+ * plane; while nothing is homed a route costs at most one tiny `hasHomes` request a minute and no
+ * per-session lookup.
  */
 for (const [method, path] of [
   ["PUT", "/api/sessions/:id"],
