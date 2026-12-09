@@ -266,6 +266,8 @@ export class RemoteFacts {
   /** Parents `owner` recorded, including the ids it looked up and found none for (`checked`). */
   private readonly parents = new Map<string, string>();
   private readonly checked = new Set<string>();
+  /** True while some fact's parent has not been asked for yet, so an idle build scans nothing. */
+  private parentsPending = false;
   private loaded = false;
   private loading: Promise<void> | undefined;
   /** The facts as a list, rebuilt on a push rather than on every list build. */
@@ -332,6 +334,8 @@ export class RemoteFacts {
     this.facts.set(facts.publicId, facts);
     this.listed = undefined;
 
+    if (!this.checked.has(facts.publicId)) this.parentsPending = true;
+
     return true;
   }
 
@@ -340,6 +344,7 @@ export class RemoteFacts {
     this.facts.clear();
     this.parents.clear();
     this.checked.clear();
+    this.parentsPending = false;
     this.loaded = false;
     this.loading = undefined;
     this.listed = undefined;
@@ -382,9 +387,15 @@ export class RemoteFacts {
 
   /** The parents of the facts held now, in batched gets (`storage.get` takes 128 keys at most). */
   private async loadParents() {
+    if (!this.parentsPending) return;
+
     const missing = [...this.facts.keys()].filter((id) => !this.checked.has(id));
 
-    if (missing.length === 0) return;
+    if (missing.length === 0) {
+      this.parentsPending = false;
+
+      return;
+    }
 
     for (let offset = 0; offset < missing.length; offset += 100) {
       const batch = missing.slice(offset, offset + 100);
@@ -398,6 +409,8 @@ export class RemoteFacts {
         if (parent !== undefined) this.parents.set(id, parent);
       }
     }
+
+    this.parentsPending = false;
   }
 }
 
