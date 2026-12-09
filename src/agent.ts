@@ -918,6 +918,8 @@ export class Agent extends DurableObject<Env> {
   private factsActivityStop?: (() => void) | undefined;
   private factsActivityTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsActivityChecking = false;
+  /** A step moved while a check was running: schedule the next check when it settles. */
+  private factsActivityDirty = false;
   private factsActivityText: string | undefined;
   private factsActivityAt = 0;
   /**
@@ -2378,11 +2380,14 @@ export class Agent extends DurableObject<Env> {
     this.factsActivityStop = undefined;
     clearTimeout(this.factsActivityTimer);
     this.factsActivityTimer = undefined;
+    this.factsActivityDirty = false;
     this.factsActivityText = undefined;
   }
 
   /** One activity check per throttle window, as owner's feed schedules its own. */
   private scheduleOwnActivity(id: ConversationId) {
+    this.factsActivityDirty = true;
+
     if (this.factsActivityTimer !== undefined || this.factsActivityChecking) return;
 
     const wait = Math.max(0, this.factsActivityAt + REMOTE_ACTIVITY_THROTTLE_MS - Date.now());
@@ -2402,6 +2407,7 @@ export class Agent extends DurableObject<Env> {
 
     this.factsActivityAt = Date.now();
     this.factsActivityChecking = true;
+    this.factsActivityDirty = false;
 
     try {
       const text = await sessionActivity(this.harness, id, await this.titleSecrets());
@@ -2414,6 +2420,9 @@ export class Agent extends DurableObject<Env> {
       // Best effort: the next step or the run's end will push again.
     } finally {
       this.factsActivityChecking = false;
+
+      // A step moved while this read was in flight: check again after the throttle window.
+      if (this.factsActivityDirty) this.scheduleOwnActivity(id);
     }
   }
 
