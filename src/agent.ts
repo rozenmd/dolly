@@ -1508,7 +1508,11 @@ export class Agent extends DurableObject<Env> {
           message: input.message,
           evidence,
         }),
-        requestId: `session-message:${input.requestId}`,
+        // The key names the reporting child: task ids are per object's own SQLite, and a delivery id
+        // is the caller's, so two siblings could otherwise present the same one and Pi would drop
+        // the second report as a repeat of the first. The `session-message:` prefix stays, so a
+        // chief's Slack thread still attributes the report to the session the header names.
+        requestId: `session-message:worker:${input.childPublicId}:${input.requestId}`,
         whenBusy: "steer",
       });
 
@@ -1701,21 +1705,24 @@ export class Agent extends DurableObject<Env> {
           }, BACKGROUND_CONTEXT),
         );
 
-        // Its own metadata: the sidebar row is `owner`'s (a later change), but the title, the speed
-        // and the worker fallback it started with are this object's to keep. An existing title
-        // (one the session set for itself since) is never overwritten by the retry.
-        yield* attempt("session.begin.metadata", async () => {
+        // Its title: the task's first line (the sidebar row is `owner`'s, a later change). An
+        // existing title (one the session set for itself since) is never overwritten by a retry.
+        yield* attempt("session.begin.title", async () => {
           const key = sessionMetadataKey(adopted.conversation);
           const existing = await this.ctx.storage.get<SessionMetadata>(key);
 
-          await this.ctx.storage.put(key, {
-            ...existing,
-            createdAt: existing?.createdAt ?? Date.now(),
-            ...(existing?.title === undefined && { title }),
-            spawned: true,
-            ...start,
-          } satisfies SessionMetadata);
+          if (existing?.title !== undefined) return;
+
+          await this.ctx.storage.put(key, { ...existing, title } satisfies SessionMetadata);
         });
+
+        // The worker start a local spawn records, through the same code (recordChildStart): speed,
+        // auto-fallback and — when the worker model can't run — the fallback it starts on, with its
+        // return index, the alarm that takes an idle worker back to its configured model, and the
+        // one line in its transcript saying why. Recorded before the first prompt, as there.
+        yield* attempt("session.begin.start", () =>
+          this.recordChildStart(adopted.conversation, { spawned: true, ...start }, Date.now()),
+        );
 
         // The first prompt: one input per request id, so a retried create starts one turn.
         yield* attempt("session.begin.prompt", () =>
