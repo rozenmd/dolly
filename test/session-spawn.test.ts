@@ -1,0 +1,661 @@
+import { env } from "cloudflare:workers";
+import { reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { mockFetch } from "./titles";
+import { sessionObjectName } from "../src/session-home";
+import { Children } from "../src/coordination";
+import type { Agent } from "../src/agent";
+import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+/**
+ * Spawning a worker into its own session object, behind `settings:session-objects`.
+ *
+ * Real Durable Objects and real storage throughout: `owner` mints the public id, records the home,
+ * adopts the conversation in `session-<public id>` and delivers its first prompt over RPC, while
+ * the model is the fake provider (as PR 1's tests do). Only the container is unexercised: no test
+ * here runs a shell command or a git operation.
+ *
+ * The spawn path is driven through `Agent.spawnChild` (the owner-only RPC behind
+ * POST /api/sessions/:id/children) and the remote operations through the `RemoteSessions` object
+ * `owner` hands `Coordination`, so both halves are the production ones. The Worker's HTTP routing
+ * is deliberately not exercised: a remote session is read through its own object here, because
+ * routing a session id to its home is a later change.
+ */
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** An OpenAI catalogue model, so the fake provider's Responses request is used. */
+const MODEL = "gpt-6-luna";
+
+/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_spawn",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    { type: "response.created", response: { id: "resp_spawn", status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_spawn",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A Codex Responses SSE stream calling `name` with `args`, as the fake provider answers. */
+function toolCall(name: string, args: Record<string, string>, id = name) {
+  const call = {
+    type: "function_call",
+    id: `fc_${id}`,
+    call_id: `call_${id}`,
+    name,
+    arguments: JSON.stringify(args),
+  };
+
+  const events = [
+    { type: "response.created", response: { id: "resp_spawn", status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item: call },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_spawn",
+        status: "completed",
+        output: [call],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A model request that never answers until its request is aborted. */
+function blocked(init: RequestInit | undefined, onAbort?: () => void) {
+  return new Promise<Response>((_, reject) => {
+    init?.signal?.addEventListener(
+      "abort",
+      () => {
+        onAbort?.();
+        reject(new DOMException("Aborted", "AbortError"));
+      },
+      { once: true },
+    );
+  });
+}
+
+/** The text of a request the fake provider was handed. */
+async function sentBody(input: RequestInfo | URL, init?: RequestInit) {
+  if (Schema.is(Schema.String)(init?.body)) return init.body;
+
+  if (input instanceof Request && !input.bodyUsed) return input.clone().text();
+
+  return "";
+}
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** This object's key-value storage: settings, its adoption record and its metadata. */
+function keys(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+}
+
+function stored(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
+}
+
+/** The conversations one object's own Pi storage holds. */
+function conversations(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const page = await agent["harness"].commit(
+      (tx) => tx.scanConversations({}, 10),
+      BACKGROUND_CONTEXT,
+    );
+
+    return page.items.map((record) => String(record.id));
+  });
+}
+
+/** This object's own view of a session's transcript, as text. */
+async function transcriptOf(stub: DurableObjectStub<Agent>, id: string) {
+  return JSON.stringify(await stub.transcript(id));
+}
+
+/** The user turns one object's conversation holds, oldest first. */
+function userTurns(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent): Promise<string[]> => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) return [];
+
+    const conversation = await agent["harness"].conversation(
+      adopted.conversation,
+      BACKGROUND_CONTEXT,
+    );
+
+    if (!conversation) return [];
+
+    const page = await conversation.entries(
+      { order: "ascending" },
+      200,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    return page.items
+      .flatMap((entry) => entry.model ?? [])
+      .flatMap((message) => {
+        if (message.role !== "user") return [];
+
+        return [
+          Schema.is(Schema.String)(message.content)
+            ? message.content
+            : message.content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("\n"),
+        ];
+      });
+  });
+}
+
+/** The public id of a session `owner` created, as the composer would. */
+async function createSession() {
+  const created = await owner().createSession({});
+
+  if (!("id" in created)) throw new Error("owner could not create a session");
+
+  return created.id;
+}
+
+/** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
+async function spawnChild(parent: string, content: string) {
+  const spawned = await owner().spawnChild(parent, {
+    content,
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return spawned;
+}
+
+/** `owner`'s RemoteSessions, called inside its object: the exact object Coordination is handed. */
+function remote<T>(call: (sessions: RemoteSessions) => Promise<T> | T) {
+  return runInDurableObject(owner(), async (agent) => call(agent["remoteSessions"]()));
+}
+
+/** What a spawn built for the child, as `Coordination` builds it: only the prompt is ours here. */
+const childConfig = (title: string): RemoteChildConfig => ({
+  checkout: { kind: "none" },
+  keepsAskOwner: false,
+  start: {},
+  title,
+});
+
+const remoteInput = (
+  parentPublicId: string,
+  prompt: string,
+  spawnKey = crypto.randomUUID(),
+): Parameters<RemoteSessions["create"]>[0] => ({
+  spawnKey,
+  parentPublicId,
+  model: MODEL,
+  prompt,
+  requestId: crypto.randomUUID(),
+  workspace: childConfig(prompt),
+  mode: "code",
+  depth: 0,
+});
+
+const create = (input: Parameters<RemoteSessions["create"]>[0]) =>
+  remote((sessions) => sessions.create(input));
+
+const deliver = (publicId: string, content: string, requestId = crypto.randomUUID()) =>
+  remote((sessions) => sessions.deliver(publicId, { requestId, content }));
+
+const status = async (publicId: string, lines = 12): Promise<RemoteStatus> =>
+  remote((sessions) => sessions.status(publicId, lines));
+
+const stop = (publicId: string) => remote((sessions) => sessions.stop(publicId));
+
+beforeEach(async () => {
+  await reset();
+
+  // The owner is the only object with a credential: a session object reaches it through
+  // OwnerServices, never by keeping a copy.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+});
+
+afterEach(async () => {
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+});
+
+it("with the setting off, a spawn is today's spawn: no home, no flag, no session object", async () => {
+  const model = mockFetch(async () => answer("Answered in owner"));
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Child prompt");
+
+  // The setting is off with nothing saved, and the spawn took exactly today's path.
+  expect(await owner().sessionObjects()).toBe(false);
+  expect(await owner().homeOf(spawned.id)).toBeUndefined();
+  expect(await owner().hasHomes()).toBe(false);
+
+  // No home, no flag: nothing in `owner` records a session object at all.
+  const kept = await keys("owner");
+
+  expect(kept.filter((key) => key.startsWith("home:"))).toEqual([]);
+  expect(kept).not.toContain("homes:any");
+
+  // The child runs in `owner`, as every child does today, on the owner's credential.
+  await expect
+    .poll(() => transcriptOf(owner(), spawned.id), { timeout: 10_000 })
+    .toContain("Answered in owner");
+
+  expect(model).toHaveBeenCalled();
+
+  // And the object that would host it was never given anything: no adoption, no conversation.
+  const home = sessionObjectName(spawned.id);
+
+  expect(await conversations(home)).toEqual([]);
+  expect(await keys(home)).toEqual([]);
+  expect(await stored(home, "session-home:adopted")).toBeUndefined();
+}, 30_000);
+
+it("with the setting on, a spawn adopts the worker in its own session object", async () => {
+  const sent: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+
+    sent.push(JSON.stringify([...headers]));
+
+    return answer("Hello from the remote worker");
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Do the thing");
+
+  // The home and the flag `owner` records, and the answer the routing gate reads.
+  expect(await owner().sessionObjects()).toBe(true);
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+  expect(await owner().hasHomes()).toBe(true);
+  expect(await keys("owner")).toEqual(expect.arrayContaining([`home:${spawned.id}`, "homes:any"]));
+
+  // The session object hosts exactly one conversation, adopted under the spawn key, one spawn
+  // hop out from the parent.
+  const home = sessionObjectName(spawned.id);
+
+  expect(await conversations(home)).toHaveLength(1);
+  expect(await stored(home, "session-home:adopted")).toMatchObject({
+    publicId: spawned.id,
+    parentPublicId: parent,
+  });
+  expect(await stored(home, "session-home:depth")).toBe(1);
+
+  // `owner` holds no conversation for it: not in its storage and not in its session index.
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      Effect.runPromise(agent["coordination"].resolve(spawned.id)),
+    ),
+  ).toBeUndefined();
+  expect(await conversations("owner")).toHaveLength(1);
+
+  // The parent's registry lists it by public id.
+  const listed = await owner().children(parent);
+
+  expect(listed?.children.map((child) => child.id)).toContain(spawned.id);
+
+  // Its first prompt ran there, to a final answer, on the owner's credential lent over RPC.
+  const stub = env.AGENT.getByName(home);
+
+  await expect
+    .poll(() => transcriptOf(stub, spawned.id), { timeout: 10_000 })
+    .toContain("Hello from the remote worker");
+
+  await expect
+    .poll(() => sent.some((headers) => headers.includes(access)), { timeout: 8_000 })
+    .toBe(true);
+
+  // Lending is not copying: the child's object holds its adoption and no credential.
+  expect((await keys(home)).filter((key) => key.startsWith("credential:"))).toEqual([]);
+
+  // The parent's own transcript never received the child's prompt or answer.
+  expect(await transcriptOf(owner(), parent)).not.toContain("Hello from the remote worker");
+}, 30_000);
+
+it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
+  mockFetch(async () => answer("Only once"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = remoteInput(parent, "Do it once");
+
+  const first = await create(input);
+
+  if ("error" in first) throw new Error(first.error);
+
+  // Evicted between the spawn's steps (or before the tool call was answered): everything so far
+  // survives, and the retry repairs nothing that was already done.
+  await abortAllDurableObjects();
+
+  expect(await create(input)).toEqual({ publicId: first.publicId });
+  expect(await create(input)).toEqual({ publicId: first.publicId });
+
+  const home = sessionObjectName(first.publicId);
+
+  expect(await conversations(home)).toHaveLength(1);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), first.publicId), { timeout: 10_000 })
+    .toContain("Only once");
+
+  // One first prompt and nothing else: the same request id was admitted once.
+  expect(await userTurns(home)).toEqual(["Do it once"]);
+}, 30_000);
+
+it("delivers a parent's message into a second turn and reports the child's state", async () => {
+  let calls = 0;
+  let release!: () => void;
+
+  const holding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    // The first turn answers at once; the follow-up is held so `running` can be observed.
+    if (calls === 1) return answer("First answer");
+
+    await holding;
+
+    return answer("Second answer");
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = remoteInput(parent, "First prompt");
+  const created = await create(input);
+
+  if ("error" in created) throw new Error(created.error);
+
+  const home = sessionObjectName(created.publicId);
+  const stub = env.AGENT.getByName(home);
+
+  await expect
+    .poll(() => transcriptOf(stub, created.publicId), { timeout: 10_000 })
+    .toContain("First answer");
+
+  const idle = await status(created.publicId, 12);
+
+  expect(idle.state).toBe("idle");
+  expect(idle.lastAssistant).toContain("First answer");
+  expect(idle.tail.length).toBeGreaterThan(0);
+  expect(idle.evidence).toContain("computed by the server");
+
+  // A follow-up from the parent starts a second turn in the child's own object.
+  const requestId = crypto.randomUUID();
+
+  expect(await deliver(created.publicId, "A follow-up", requestId)).toEqual({ ok: true });
+
+  await expect
+    .poll(async () => (await status(created.publicId)).state, { timeout: 8_000 })
+    .toBe("running");
+
+  release();
+
+  await expect
+    .poll(() => transcriptOf(stub, created.publicId), { timeout: 10_000 })
+    .toContain("Second answer");
+
+  expect(await userTurns(home)).toEqual(["First prompt", "A follow-up"]);
+
+  // A retried delivery carries the same request id: the library admits it once, so no third turn.
+  expect(await deliver(created.publicId, "A follow-up", requestId)).toEqual({ ok: true });
+  expect(await userTurns(home)).toEqual(["First prompt", "A follow-up"]);
+}, 30_000);
+
+it("stops a run in flight, and says when there was nothing to stop", async () => {
+  let calls = 0;
+  let aborted = false;
+
+  mockFetch(async (input, init) => {
+    calls += 1;
+
+    if (calls === 1) return answer("First answer");
+
+    return blocked(init, () => {
+      aborted = true;
+    });
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const created = await create(remoteInput(parent, "First prompt"));
+
+  if ("error" in created) throw new Error(created.error);
+
+  const stub = env.AGENT.getByName(sessionObjectName(created.publicId));
+
+  await expect
+    .poll(() => transcriptOf(stub, created.publicId), { timeout: 10_000 })
+    .toContain("First answer");
+
+  expect(await deliver(created.publicId, "A long job")).toEqual({ ok: true });
+
+  await expect
+    .poll(async () => (await status(created.publicId)).state, { timeout: 8_000 })
+    .toBe("running");
+
+  expect(await stop(created.publicId)).toEqual({ ok: true });
+  expect(aborted).toBe(true);
+
+  await expect
+    .poll(async () => (await status(created.publicId)).state, { timeout: 8_000 })
+    .toBe("idle");
+
+  // Nothing is running now, and the child says so rather than pretending it stopped something.
+  expect(await stop(created.publicId)).toEqual({ ok: false });
+}, 30_000);
+
+it("delivers a worker's report to its parent once, and refuses any other session", async () => {
+  const parent = await createSession();
+  const other = await createSession();
+
+  let childCalls = 0;
+
+  mockFetch(async (input, init) => {
+    const body = await sentBody(input, init);
+
+    // The parent's turn starts on the report it received.
+    if (body.includes("[Worker report")) return answer("Thanks for the report");
+
+    // Anything carrying the child's own task is the child's turn, step by step: a report to a
+    // session that is not its parent, then the report itself, then the same report again under
+    // one delivery id.
+    if (body.includes("Do the task")) {
+      childCalls += 1;
+
+      if (childCalls === 1)
+        return toolCall("send_to_session", { id: other, message: "Wrong target" }, "wrong");
+
+      if (childCalls === 2 || childCalls === 3)
+        return toolCall(
+          "send_to_session",
+          { id: parent, message: "Done: the tests pass", delivery_id: "report-1" },
+          `report-${childCalls}`,
+        );
+    }
+
+    return answer("Finished.");
+  });
+
+  await owner().setSessionObjects(true);
+
+  // A real spawn, so the parent's registry holds the child by public id (which the last-report
+  // time is recorded on).
+  const created = await spawnChild(parent, "Do the task");
+  const publicId = created.id;
+
+  const home = sessionObjectName(publicId);
+  const stub = env.AGENT.getByName(home);
+
+  // The refused target never reached the other session.
+  await expect
+    .poll(() => transcriptOf(owner(), other), { timeout: 10_000 })
+    .not.toContain("Wrong target");
+
+  // The child was told plainly which session it may reach.
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 10_000 })
+    .toContain("can only report to its parent session");
+
+  // The report arrived in the parent's transcript exactly once, with the server's evidence.
+  const reports = async () =>
+    (await parentUserTurns(parent)).filter((text) => text.startsWith("[Worker report"));
+
+  await expect.poll(async () => (await reports()).length, { timeout: 10_000 }).toBe(1);
+
+  const [report] = await reports();
+
+  expect(report).toContain(`[Worker report ${publicId}]`);
+  expect(report).toContain("Done: the tests pass");
+  expect(report).toContain(`— evidence for \`${publicId}\``);
+
+  // `owner` recorded when the worker last reported, on the child's own registry entry.
+  const record = await runInDurableObject(owner(), async (agent, state) => {
+    const parentConversation = await state.storage.get<number>(`session:${parent}`);
+
+    if (parentConversation === undefined) throw new Error("the parent has no conversation");
+
+    const children = await agent["harness"].snapshot(
+      Children,
+      // SAFETY: the stored alias is a conversation id, the type Pi's ids are.
+      parentConversation as never,
+      BACKGROUND_CONTEXT,
+    );
+
+    return Object.values(children?.children ?? {}).find(
+      (child) => String(child.id) === publicId,
+    );
+  });
+
+  expect(record?.lastReportAt).toBeTypeOf("number");
+}, 30_000);
+
+it("turning the setting off strands nothing and makes the next spawn local", async () => {
+  mockFetch(async () => answer("Still answering"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const first = await spawnChild(parent, "First child");
+  const home = sessionObjectName(first.id);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), first.id), { timeout: 10_000 })
+    .toContain("Still answering");
+
+  // Off again: the child that already exists is still reachable through its recorded home, and
+  // the flag stays, so nothing that was recorded is forgotten.
+  await owner().setSessionObjects(false);
+
+  expect(await owner().hasHomes()).toBe(true);
+  expect(await owner().homeOf(first.id)).toBe(home);
+
+  expect((await status(first.id)).state).toBe("idle");
+  expect(await deliver(first.id, "Still there?")).toEqual({ ok: true });
+
+  await expect.poll(async () => (await userTurns(home)).length, { timeout: 10_000 }).toBe(2);
+
+  expect(await stop(first.id)).toEqual({ ok: false });
+
+  // Its report still reaches the parent: owner resolves the parent from its own record, not
+  // from the setting.
+  expect(
+    await owner().childReport({
+      childPublicId: first.id,
+      requestId: crypto.randomUUID(),
+      message: "Still reporting",
+    }),
+  ).toMatchObject({ ok: true });
+
+  // The next spawn is today's spawn again: a conversation in `owner`, no home, no new flag.
+  const second = await spawnChild(parent, "Second child");
+
+  expect(await owner().homeOf(second.id)).toBeUndefined();
+  expect(await keys("owner")).not.toContain(`home:${second.id}`);
+  expect(await conversations("owner")).toHaveLength(2);
+}, 30_000);
+
+/** The user turns `owner` holds for one of its sessions, oldest first. */
+function parentUserTurns(publicId: string) {
+  return runInDurableObject(owner(), async (agent, state): Promise<string[]> => {
+    const conversation = await state.storage.get<number>(`session:${publicId}`);
+
+    if (conversation === undefined) return [];
+
+    const view = await agent["harness"].conversation(
+      // SAFETY: the stored alias is a conversation id, the type Pi's ids are.
+      conversation as never,
+      BACKGROUND_CONTEXT,
+    );
+
+    if (!view) return [];
+
+    const page = await view.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT);
+
+    return page.items
+      .flatMap((entry) => entry.model ?? [])
+      .flatMap((message) => {
+        if (message.role !== "user") return [];
+
+        return [
+          Schema.is(Schema.String)(message.content)
+            ? message.content
+            : message.content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("\n"),
+        ];
+      });
+  });
+}
