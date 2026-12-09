@@ -14,6 +14,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { Anchor } from "../src/coordination";
 
 const repository = "example/project";
 const sha = "a".repeat(40);
@@ -3031,6 +3032,835 @@ it("edits only pull request titles and descriptions through the App, never state
   expect(writes).toEqual([]);
 });
 
+/** The head commit the draft-state fake serves checks for. */
+const draftHead = "d".repeat(40);
+
+/** The commit a race test moves the head to while the ready gate is reading. */
+const movedHead = "e".repeat(40);
+
+type DraftGitHubOptions = {
+  draft?: boolean;
+  checks?: { name: string; status: string; conclusion: string | null }[];
+  statuses?: { context: string; state: string }[];
+  mergeable?: boolean | null;
+  mergeableState?: string;
+  threads?: {
+    author: { login: string; __typename: string };
+    isResolved?: boolean;
+    isOutdated?: boolean;
+    /** Whether the thread read stopped before this one, as more than 100 threads do. */
+  }[];
+  /** As private repositories on some plans answer a create with a draft. */
+  draftUnsupported?: boolean;
+  /** Whether a push lands between the gate's reads of the head and its mutation. */
+  moveHeadWhileChecking?: boolean;
+  /** As GitHub answers a create it refuses for another reason than a draft. */
+  createError?: { message: string; errors?: string[] };
+  /** As GitHub answers a mutation that fails, with its own message. */
+  mutationError?: string;
+  /** Whether GitHub reports the draft state unchanged after a mark-ready mutation. */
+  mutationKeepsDraft?: boolean;
+};
+
+/**
+ * Fake GitHub for opening pull requests as drafts and changing their draft state: one pull
+ * request (#8), its head's check runs and commit statuses, its review threads, and the two
+ * draft-state mutations. It records every create body and mutation, and holds the draft state
+ * the create and the mutations set.
+ */
+function draftGitHub(options: DraftGitHubOptions = {}) {
+  const state = {
+    draft: options.draft ?? true,
+    head: draftHead,
+    checks: options.checks ?? [{ name: "verify", status: "completed", conclusion: "success" }],
+    statuses: options.statuses ?? [],
+    mergeable: options.mergeable === undefined ? true : options.mergeable,
+    mergeableState: options.mergeableState ?? "clean",
+    threads: options.threads ?? [],
+  };
+
+  /** The check-runs pages asked for, so a paging test sees what the gate read. */
+  const checkPages: number[] = [];
+
+  const creates: Array<{
+    head?: string;
+    base?: string;
+    title?: string;
+    body?: string;
+    draft?: boolean;
+  }> = [];
+
+  const mutations: Array<{ operation: string; pull: unknown }> = [];
+
+  // GraphQL's MergeableState for the mergeability the REST read reports.
+  const graphqlMergeable = new Map<boolean | null, string>([
+    [true, "MERGEABLE"],
+    [false, "CONFLICTING"],
+    [null, "UNKNOWN"],
+  ]);
+
+  const fetch = mockFetch(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+    if (pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "draft-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (pathname === `/repos/${repository}`)
+      return Response.json({ default_branch: "main", private: true });
+
+    if (pathname === `/repos/${repository}/pulls` && init?.method === "POST") {
+      creates.push(body);
+
+      if (options.createError)
+        return Response.json(
+          {
+            message: options.createError.message,
+            errors: (options.createError.errors ?? []).map((message) => ({ message })),
+          },
+          { status: 422 },
+        );
+
+      if (body.draft && options.draftUnsupported)
+        return Response.json(
+          {
+            message: "Validation Failed",
+            errors: [{ message: "Draft pull requests are not supported in this repository" }],
+          },
+          { status: 422 },
+        );
+
+      if (!body.draft) state.draft = false;
+
+      return Response.json({ number: 8, html_url: `https://github.com/${repository}/pull/8` });
+    }
+
+    if (pathname === `/repos/${repository}/pulls/8`) {
+      // GitHub sends no node id when the caller's token may not change it.
+      const node = options.mutationError === "no node" ? {} : { node_id: "PR_node_8" };
+
+      return Response.json({
+        number: 8,
+        ...node,
+        html_url: `https://github.com/${repository}/pull/8`,
+        title: "Fix",
+        body: "Details",
+        state: "open",
+        draft: state.draft,
+        merged: false,
+        mergeable: state.mergeable,
+        mergeable_state: state.mergeableState,
+        user: { login: "dolly-test[bot]" },
+        base: { ref: "main", sha },
+        head: { ref: "dolly/fix", sha: state.head, repo: { full_name: repository } },
+        labels: [],
+        requested_reviewers: [],
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-02T00:00:00Z",
+      });
+    }
+
+    // Any head's checks: a race test moves the head, and its reads still answer.
+    if (/\/commits\/[a-f0-9]{40}\/check-runs$/.test(pathname)) {
+      const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+
+      checkPages.push(page);
+
+      return Response.json({
+        total_count: state.checks.length,
+        check_runs: state.checks.slice((page - 1) * 100, page * 100),
+      });
+    }
+
+    if (/\/commits\/[a-f0-9]{40}\/status$/.test(pathname))
+      return Response.json({ state: "pending", statuses: state.statuses });
+
+    if (pathname === "/graphql") {
+      const query = String(body?.query ?? "");
+      // The ready gate pages its review threads; the summary reads only the first page.
+      const paged = query.includes("reviewThreads(first: 100, after: $after)");
+      const offset = paged ? Number(body.variables?.after ?? "0") : 0;
+      const page = state.threads.slice(offset, offset + 100);
+      const moreThreads = offset + page.length < state.threads.length;
+
+      const operation = query.includes("markPullRequestReadyForReview")
+        ? "markPullRequestReadyForReview"
+        : query.includes("convertPullRequestToDraft")
+          ? "convertPullRequestToDraft"
+          : undefined;
+
+      if (operation) {
+        mutations.push({ operation, pull: body.variables?.pull });
+
+        if (options.mutationError && options.mutationError !== "no node")
+          return Response.json({
+            data: { [operation]: null },
+            errors: [{ message: options.mutationError }],
+          });
+
+        if (options.mutationKeepsDraft) state.draft = true;
+        else state.draft = operation === "convertPullRequestToDraft";
+
+        return Response.json({ data: { [operation]: { pullRequest: { isDraft: state.draft } } } });
+      }
+
+      // The push lands after the gate read the pull request and its checks, before its mutation.
+      if (options.moveHeadWhileChecking) state.head = movedHead;
+
+      // The summary a ready gate reads: mergeability, check counts and review threads.
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              isDraft: state.draft,
+              title: "Fix",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              headRefOid: draftHead,
+              mergeable: graphqlMergeable.get(state.mergeable),
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: { checkRunCountsByState: [], statusContextCountsByState: [] },
+                      },
+                    },
+                  },
+                ],
+              },
+              reviews: { nodes: [] },
+              reviewThreads: {
+                pageInfo: {
+                  hasNextPage: moreThreads,
+                  endCursor: moreThreads ? String(offset + page.length) : null,
+                },
+                nodes: page.map((thread) => ({
+                  isResolved: thread.isResolved ?? false,
+                  isOutdated: thread.isOutdated ?? false,
+                  comments: { nodes: [{ author: thread.author }] },
+                })),
+              },
+            },
+          },
+        },
+      });
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method} ${pathname}`);
+  });
+
+  return { fetch, creates, mutations, state, checkPages };
+}
+
+/** The trusted and untrusted review-thread authors the gate is tested with. */
+const dollyBot = { login: "dolly-test", __typename: "Bot" };
+const outsider = { login: "outsider", __typename: "User" };
+
+const openDraft = {
+  action: "open_pull_request" as const,
+  repository,
+  branch: "dolly/fix",
+  base: "main",
+  title: "Fix",
+  body: "Details",
+};
+
+const markReady = { action: "mark_pull_request_ready" as const, repository, number: 8 };
+const backToDraft = { action: "convert_pull_request_to_draft" as const, repository, number: 8 };
+
+it("opens pull requests as drafts from both the github and workspace tools", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: false });
+
+  const { workspaceBranch, owner, session } = await runInDurableObject(
+    env.AGENT.getByName("owner"),
+    async (agent, state) => {
+      const harness = agent["harness"];
+
+      const conversation = await harness.createConversation(
+        { ownership: { kind: "ownerless" } },
+        BACKGROUND_CONTEXT,
+      );
+
+      expect(
+        await agent["githubForSession"](conversation.id, { operation: openDraft }),
+      ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 8, draft: true } });
+
+      // The container is the only simulated boundary: the push succeeds, GitHub is the fake.
+      // SAFETY: open_pull_request calls only prepareSettled() and run() on the sandbox stub.
+      vi.spyOn(agent["env"].SANDBOX, "getByName").mockImplementation(
+        () =>
+          ({
+            prepareSettled: async () => ({
+              prepared: { setup: { state: "ready", updatedAt: 0 } },
+            }),
+            run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+          }) as never,
+      );
+
+      await harness.commit(async (tx) => {
+        (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+          { repository },
+          "51",
+        );
+      }, BACKGROUND_CONTEXT);
+
+      // The github-tool open above already recorded the link; drop it, so only the workspace
+      // path can put it back and a workspace open that recorded nothing fails the assertion.
+      await state.storage.delete(`pr-owner:${repository}#8`);
+
+      expect(
+        await agent["runWorkspace"](conversation.id, {
+          action: "open_pull_request",
+          title: "Fix",
+          body: "Details",
+        }),
+      ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 8, draft: true } });
+
+      return {
+        workspaceBranch: "dolly/session-51",
+        owner: await state.storage.get<number>(`pr-owner:${repository}#8`),
+        session: conversation.id,
+      };
+    },
+  );
+
+  expect(fake.creates).toEqual([
+    { head: "dolly/fix", base: "main", title: "Fix", body: "Details", draft: true },
+    { head: workspaceBranch, base: "main", title: "Fix", body: "Details", draft: true },
+  ]);
+
+  // Whichever tool opened it, the session that opened the pull request is recorded: that link is
+  // what lets it (and its parent, and the chief) change the draft state afterwards.
+  expect(owner).toBe(session);
+});
+
+it("opens a normal pull request, with a note, where GitHub has no drafts", async () => {
+  await connect();
+  const fake = draftGitHub({ draftUnsupported: true });
+
+  const opened = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    return agent["githubForSession"](conversation.id, { operation: openDraft });
+  });
+
+  expect(opened).toMatchObject({
+    ok: true,
+    result: {
+      kind: "pull_request",
+      number: 8,
+      draft: false,
+      note: expect.stringContaining(
+        "GitHub doesn't offer draft pull requests in this repository, so this one is a normal pull request",
+      ),
+    },
+  });
+
+  // The draft is tried first, so a repository that does have drafts never takes the fallback.
+  expect(fake.creates).toEqual([
+    { head: "dolly/fix", base: "main", title: "Fix", body: "Details", draft: true },
+    { head: "dolly/fix", base: "main", title: "Fix", body: "Details" },
+  ]);
+});
+
+it("marks a pull request ready only when its head is verified", async () => {
+  await connect();
+
+  const refused: Array<[DraftGitHubOptions, string]> = [
+    [
+      { checks: [{ name: "verify", status: "completed", conclusion: "failure" }] },
+      "the 'verify' check failed (failure)",
+    ],
+    [
+      { checks: [{ name: "verify", status: "in_progress", conclusion: null }] },
+      "the 'verify' check is still in_progress",
+    ],
+    [
+      { checks: [{ name: "deploy", status: "waiting", conclusion: null }] },
+      "the 'deploy' check is waiting for a person's approval",
+    ],
+    [{ statuses: [{ context: "ci", state: "pending" }] }, "the 'ci' check is still pending"],
+    [{ checks: [] }, "no checks have run on the head commit"],
+    [
+      {
+        checks: [
+          { name: "docs", status: "completed", conclusion: "skipped" },
+          { name: "bench", status: "completed", conclusion: "neutral" },
+        ],
+      },
+      "no check on the head succeeded",
+    ],
+    [{ mergeable: false, mergeableState: "dirty" }, "it conflicts with main"],
+    [{ mergeable: null, mergeableState: "unknown" }, "try again shortly"],
+    [{ threads: [{ author: dollyBot }] }, "1 review thread is unresolved from trusted authors"],
+  ];
+
+  for (const [options, reason] of refused) {
+    const fake = draftGitHub({ draft: true, ...options });
+
+    const answer = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const conversation = await agent["harness"].createConversation(
+        { ownership: { kind: "ownerless" } },
+        BACKGROUND_CONTEXT,
+      );
+
+      await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+      return agent["githubForSession"](conversation.id, { operation: markReady });
+    });
+
+    expect(answer).toMatchObject({
+      ok: false,
+      code: "not_ready",
+      message: expect.stringContaining(`Not marking example/project#8 ready:`),
+    });
+    expect(answer).toMatchObject({ message: expect.stringContaining(reason) });
+
+    // Nothing changed on GitHub: no mutation ran.
+    expect(fake.mutations).toEqual([]);
+    expect(fake.state.draft).toBe(true);
+  }
+
+  // Everything holds: one mutation against the node id, and reads show it is not a draft.
+  const fake = draftGitHub({
+    draft: true,
+    checks: [
+      { name: "verify", status: "completed", conclusion: "success" },
+      { name: "build", status: "completed", conclusion: "success" },
+      // As pullReady treats a rollup: neither of these blocks marking ready.
+      { name: "docs", status: "completed", conclusion: "skipped" },
+      { name: "bench", status: "completed", conclusion: "neutral" },
+    ],
+    statuses: [{ context: "ci", state: "success" }],
+    mergeable: true,
+    threads: [
+      { author: dollyBot, isResolved: true },
+      { author: dollyBot, isOutdated: true },
+    ],
+  });
+
+  const outcome = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    const ready = await agent["githubForSession"](conversation.id, { operation: markReady });
+
+    const details = await agent["githubForSession"](conversation.id, {
+      operation: { action: "read_pull_request", repository, number: 8 },
+    });
+
+    const again = await agent["githubForSession"](conversation.id, { operation: markReady });
+
+    return { ready, details, again };
+  });
+
+  expect(outcome.ready).toEqual({
+    ok: true,
+    result: {
+      kind: "pull_request",
+      number: 8,
+      url: `https://github.com/${repository}/pull/8`,
+      draft: false,
+      note: "It is no longer a draft: it can now be reviewed and merged once its checks pass.",
+    },
+  });
+
+  // read_pull_request's draft follows the change, so a session reads the real state back.
+  expect(outcome.details).toMatchObject({ ok: true, result: { data: { draft: false } } });
+
+  // Marking ready again is a no-op rather than a second mutation.
+  expect(outcome.again).toMatchObject({
+    ok: true,
+    result: { draft: false, note: "It was already ready for review, so nothing changed." },
+  });
+
+  expect(fake.mutations).toEqual([
+    { operation: "markPullRequestReadyForReview", pull: "PR_node_8" },
+  ]);
+});
+
+it("reads every page of a head's check runs, and refuses when there are more than it reads", async () => {
+  await connect();
+
+  // More than one page, all passing: the gate pages until GitHub has no more and marks ready.
+  const paged = draftGitHub({
+    draft: true,
+    checks: Array.from({ length: 150 }, (_, index) => ({
+      name: `check-${index}`,
+      status: "completed",
+      conclusion: "success",
+    })),
+  });
+
+  const ready = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(ready).toMatchObject({ ok: true, result: { draft: false } });
+  // Opening the pull request subscribes the session to its checks, which reads them too; the
+  // gate's own read went past the first page and stopped at the end of the list.
+  expect(paged.checkPages).toContain(2);
+  expect(Math.max(...paged.checkPages)).toBe(2);
+
+  // Past the page cap the list is incomplete, so the gate refuses on the limit rather than pass.
+  const capped = draftGitHub({
+    draft: true,
+    checks: Array.from({ length: 1_001 }, (_, index) => ({
+      name: `check-${index}`,
+      status: "completed",
+      conclusion: "success",
+    })),
+  });
+
+  const refused = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(refused).toMatchObject({
+    ok: false,
+    code: "not_ready",
+    message: expect.stringContaining(
+      "its head has more than 1000 check runs, more than this check reads, so which of them passed is unknown",
+    ),
+  });
+  expect(capped.mutations).toEqual([]);
+});
+
+it("pages a long review-thread list, and past the cap leaves it to a person", async () => {
+  await connect();
+
+  /** A thread a trusted author started, unresolved and current. */
+  const thread = { author: dollyBot };
+
+  // 150 unresolved threads from trusted authors: two pages, and the refusal names the count.
+  const long = draftGitHub({ draft: true, threads: Array.from({ length: 150 }, () => thread) });
+
+  const answered = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answered).toMatchObject({
+    ok: false,
+    code: "not_ready",
+    message: expect.stringContaining("150 review threads are unresolved from trusted authors"),
+  });
+  expect(long.mutations).toEqual([]);
+
+  // Past 20 pages of threads nothing can be ruled out, so a person has to mark it ready.
+  const capped = draftGitHub({
+    draft: true,
+    threads: Array.from({ length: 2_001 }, () => thread),
+  });
+
+  const refused = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(refused).toMatchObject({
+    ok: false,
+    code: "not_ready",
+    message: expect.stringContaining(
+      "it has more than 2000 review threads, more than this check reads, so an unresolved finding can't be ruled out: a person has to mark it ready",
+    ),
+  });
+  expect(capped.mutations).toEqual([]);
+});
+
+it("keeps a 422 that only mentions a draft an error, not the draft fallback", async () => {
+  await connect();
+
+  const fake = draftGitHub({
+    draftUnsupported: false,
+    createError: {
+      message: "Validation Failed",
+      errors: ["No commits between main and draft-x"],
+    },
+  });
+
+  const opened = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    return agent["githubForSession"](conversation.id, {
+      operation: { ...openDraft, branch: "draft-x" },
+    });
+  });
+
+  expect(opened).toMatchObject({ ok: false, code: "provider_error" });
+  expect(opened).toMatchObject({
+    message: expect.stringContaining("No commits between main and draft-x"),
+  });
+  // One attempt: the draft was not silently dropped and retried.
+  expect(fake.creates).toHaveLength(1);
+});
+
+it("refuses to mark ready when a push lands between its reads and the mutation", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: true, moveHeadWhileChecking: true });
+
+  const answer = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answer).toMatchObject({
+    ok: false,
+    code: "head_moved",
+    message: `A new commit was pushed to example/project#8 while checking (the head is now ${movedHead}, was ${draftHead}).`,
+  });
+  expect(fake.mutations).toEqual([]);
+  expect(fake.state.draft).toBe(true);
+});
+
+it.each([
+  ["gitHub said no", /GitHub did not mark example\/project#8 ready for review: gitHub said no/],
+  ["no node", /GitHub returned no node id for pull request example\/project#8/],
+])("fails the mutation rather than reporting it ready: %s", async (mutationError, message) => {
+  await connect();
+  const fake = draftGitHub({ draft: true, mutationError: String(mutationError) });
+
+  const answer = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answer).toMatchObject({ ok: false, code: "provider_error" });
+  expect(answer).toMatchObject({ message: expect.stringMatching(message) });
+  expect(fake.state.draft).toBe(true);
+});
+
+it("refuses when GitHub reports the pull request still a draft after marking it ready", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: true, mutationKeepsDraft: true });
+
+  const answer = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answer).toMatchObject({
+    ok: false,
+    code: "provider_error",
+    message: expect.stringContaining("GitHub did not mark example/project#8 ready for review"),
+  });
+  expect(fake.state.draft).toBe(true);
+});
+
+it("doesn't let an untrusted author's unresolved thread block marking ready", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: true, threads: [{ author: outsider }] });
+
+  const answer = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    return agent["githubForSession"](conversation.id, { operation: markReady });
+  });
+
+  expect(answer).toMatchObject({ ok: true, result: { draft: false } });
+  expect(fake.mutations).toHaveLength(1);
+});
+
+it("converts a pull request back to a draft, once", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: false });
+
+  const outcome = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await agent["githubForSession"](conversation.id, { operation: openDraft });
+
+    const converted = await agent["githubForSession"](conversation.id, { operation: backToDraft });
+    const again = await agent["githubForSession"](conversation.id, { operation: backToDraft });
+
+    const details = await agent["githubForSession"](conversation.id, {
+      operation: { action: "read_pull_request", repository, number: 8 },
+    });
+
+    return { converted, again, details };
+  });
+
+  expect(outcome.converted).toEqual({
+    ok: true,
+    result: {
+      kind: "pull_request",
+      number: 8,
+      url: `https://github.com/${repository}/pull/8`,
+      draft: true,
+      note: "It is a draft again: it can be worked on without being merged.",
+    },
+  });
+  expect(outcome.again).toMatchObject({
+    ok: true,
+    result: { draft: true, note: "It was already a draft, so nothing changed." },
+  });
+  expect(outcome.details).toMatchObject({ ok: true, result: { data: { draft: true } } });
+  expect(fake.mutations).toEqual([{ operation: "convertPullRequestToDraft", pull: "PR_node_8" }]);
+});
+
+it("lets only the session that opened a pull request, its parent and the chief change its draft state", async () => {
+  await connect();
+  const fake = draftGitHub({ draft: true });
+
+  const outcome = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const harness = agent["harness"];
+
+    const parent = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    // Owned through an anchor task, as spawn_task creates its workers.
+    const child = await harness.commit(async (tx) => {
+      const anchor = await tx.createTask(Anchor, null, {
+        ownership: { kind: "conversation" },
+        conversationId: parent.id,
+        background: true,
+      });
+
+      return tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
+    }, BACKGROUND_CONTEXT);
+
+    const unrelated = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    const chief = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await state.storage.put("chief:session", { session: "chief", conversation: chief.id });
+
+    // The child session opens the pull request, which records it as the opener.
+    expect(await agent["githubForSession"](child.id, { operation: openDraft })).toMatchObject({
+      ok: true,
+      result: { draft: true },
+    });
+
+    const call = (
+      session: (typeof child)["id"],
+      operation: typeof markReady | typeof backToDraft,
+    ) => agent["githubForSession"](session, { operation });
+
+    const opener = await call(child.id, markReady);
+    const byParent = await call(parent.id, backToDraft);
+    const byChief = await call(chief.id, markReady);
+    const byUnrelated = await call(unrelated.id, backToDraft);
+
+    // The HTTP route runs no session's tool, so it may not change a session's pull request.
+    const noSession = await (await execute(markReady)).json();
+
+    // A pull request nobody recorded a session for belongs to a person.
+    await state.storage.delete(`pr-owner:${repository}#8`);
+
+    return {
+      opener,
+      byParent,
+      byChief,
+      byUnrelated,
+      noSession,
+      noOpener: await call(child.id, markReady),
+    };
+  });
+
+  expect(outcome.opener).toMatchObject({ ok: true, result: { draft: false } });
+  expect(outcome.byParent).toMatchObject({ ok: true, result: { draft: true } });
+  expect(outcome.byChief).toMatchObject({ ok: true, result: { draft: false } });
+  expect(outcome.byUnrelated).toMatchObject({
+    ok: false,
+    code: "not_pull_owner",
+    message: expect.stringContaining(
+      "Only the session that opened example/project#8, its parent session or the chief of staff may change whether it is a draft; this session is none of those.",
+    ),
+  });
+  expect(outcome.noOpener).toMatchObject({
+    ok: false,
+    code: "not_pull_owner",
+    message: expect.stringContaining("No Dolly session opened example/project#8"),
+  });
+  expect(outcome.noSession).toMatchObject({
+    ok: false,
+    code: "not_pull_owner",
+    message: expect.stringContaining("This request didn't come from a session."),
+  });
+
+  // The opener's, the parent's and the chief's mutations; the refusals changed nothing.
+  expect(fake.mutations).toHaveLength(3);
+});
+
 it("publishes selected screenshots to public R2 and returns markdown without commenting", async () => {
   await connect();
   const image = { mimeType: "image/png" as const, data: "iVBORw0KGgo=" };
@@ -3671,7 +4501,12 @@ it("lets a public repository's writes name itself, public repositories and commo
 
   expect(await (await execute(openPull(body))).json()).toEqual({
     ok: true,
-    result: { kind: "pull_request", number: 49, url: "https://github.com/example/project/pull/49" },
+    result: {
+      kind: "pull_request",
+      number: 49,
+      url: "https://github.com/example/project/pull/49",
+      draft: true,
+    },
   });
   expect(posted).toEqual(["/repos/example/project/pulls"]);
 });

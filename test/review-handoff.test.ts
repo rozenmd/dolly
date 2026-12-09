@@ -181,6 +181,25 @@ let reviewPrompts: string[] = [];
 /** The description GitHub reports for every pull request. */
 let pullBody = "";
 
+/**
+ * What the posting code's readiness read (GitHub.pullRequestSummary) reports: a ready pull request
+ * (mergeable, with passing checks) unless a test says otherwise.
+ */
+type PullFacts = {
+  draft: boolean;
+  mergeable: string;
+  checks: { state: string; count: number }[];
+};
+
+let pullFacts: PullFacts = {
+  draft: false,
+  mergeable: "MERGEABLE",
+  checks: [{ state: "SUCCESS", count: 1 }],
+};
+
+/** The posting code's readiness read fails like a GitHub outage while set. */
+let pullSummaryDown = false;
+
 /** What Dolly posted to Slack's Web API. */
 let slackPosts: {
   method: string;
@@ -297,6 +316,12 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       return Response.json({
         data: { repository: { pullRequest: { reviewThreads: laterThreads(variables.number) } } },
       });
+
+    // The posting code's readiness read, before an automatic review goes up.
+    if (query.includes("isDraft"))
+      return pullSummaryDown
+        ? Response.json({ message: "Unavailable" }, { status: 503 })
+        : Response.json(pullSummary(variables.number));
 
     return Response.json({ data: { repository: { pullRequest: pullReview(variables.number) } } });
   }
@@ -495,6 +520,43 @@ function pullReview(number: number) {
   };
 }
 
+/**
+ * What GitHub's GraphQL API reports for PR `number` to the posting code's readiness read
+ * (github.ts pullRequestSummary): its draft state, mergeability and the head's check counts.
+ */
+const pullSummary = (number: number) => ({
+  data: {
+    repository: {
+      pullRequest: {
+        state: "OPEN",
+        isDraft: pullFacts.draft,
+        title: "Change",
+        additions: 1,
+        deletions: 0,
+        changedFiles: 1,
+        headRefOid: github.heads[String(number)] ?? "a".repeat(40),
+        mergeable: pullFacts.mergeable,
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  contexts: {
+                    checkRunCountsByState: pullFacts.checks,
+                    statusContextCountsByState: [],
+                  },
+                },
+              },
+            },
+          ],
+        },
+        reviews: { nodes: [] },
+        reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+      },
+    },
+  },
+});
+
 /** GraphQL's id for the newest review Dolly stored on PR `number`, as a comment's review. */
 function currentReview(number: number) {
   const review = github.reviews.findLast((candidate) => candidate.number === number);
@@ -636,15 +698,27 @@ const transcript = async (id: string) =>
 
 const entry = new GitHubIngress(createExecutionContext(), env);
 
-/** A signed pull_request webhook for PR `number` at `sha`, sent by this App's bot. */
-async function pullRequestHook(action: string, number: number, sha: string) {
+/**
+ * A signed pull_request webhook for PR `number` at `sha`, sent by this App's bot: a draft of the
+ * session's own PR unless the test says who opened it.
+ */
+async function pullRequestHook(
+  action: string,
+  number: number,
+  sha: string,
+  pull: { draft?: boolean; user?: string } = {},
+) {
   const body = JSON.stringify({
     action,
     installation: { id: 7 },
     repository: { full_name: repository },
     sender: { login: "dolly-test[bot]", type: "Bot" },
     number,
-    pull_request: { draft: false, head: { sha, repo: { full_name: repository } } },
+    pull_request: {
+      draft: pull.draft ?? false,
+      user: { login: pull.user ?? "dolly-test[bot]" },
+      head: { sha, repo: { full_name: repository } },
+    },
   });
 
   const key = await crypto.subtle.importKey(
@@ -705,6 +779,8 @@ beforeEach(async () => {
   handoffs = [];
   reviewPrompts = [];
   pullBody = "Makes parse() accept a config file.";
+  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] };
+  pullSummaryDown = false;
   slackPosts = [];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
@@ -1283,6 +1359,316 @@ it("never publishes a review of a head that moved while it ran", async () => {
   await expect.poll(() => reviewsSettled(16), { timeout: 15_000 }).toBe(true);
   expect(github.reviews).toEqual([]);
   expect(handoffs).toEqual([]);
+}, 60_000);
+
+it("opens a review with the pull request's state, never a merge claim the state contradicts", async () => {
+  // Each case: what the posting code reads, the review's own answer, and the line that must lead.
+  const cases: {
+    number: number;
+    facts: PullFacts;
+    answer: string;
+    opens: string;
+    /** The reviewer's own words that must survive as written: a denial, or a conditional. */
+    keeps?: string;
+  }[] = [
+    {
+      number: 31,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe to merge. Nothing else to say.",
+      opens: "Draft: not ready to merge. Nothing else to say.",
+    },
+    {
+      number: 32,
+      facts: { draft: false, mergeable: "CONFLICTING", checks: [] },
+      answer: "Safe to merge. The parser change looks right.",
+      opens:
+        "Conflicts with its base and no checks have run on aaaaaaa: not ready to merge. The parser change looks right.",
+    },
+    {
+      // Nothing verified the head: no checks is not a pass either.
+      number: 38,
+      facts: { draft: false, mergeable: "MERGEABLE", checks: [] },
+      answer: "Safe to merge. Nothing else to say.",
+      opens: "No checks have run on aaaaaaa: not ready to merge. Nothing else to say.",
+    },
+    {
+      // A claim can sit anywhere in the first sentence, and none may survive.
+      number: 39,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe to merge 🎉",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      // A claim with anything else in its sentence takes the claim out, and nothing else.
+      number: 40,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Verdict: Safe to merge — nice work.",
+      opens: "Draft: not ready to merge. Verdict: not ready to merge — nice work.",
+    },
+    {
+      number: 44,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "No blocking findings in this diff. Safe to merge after the P1 is fixed.",
+      opens:
+        "Draft: not ready to merge. No blocking findings in this diff. not ready to merge after the P1 is fixed.",
+    },
+    {
+      // The prompt's own conditional wording is not a merge claim: it stays as written.
+      number: 45,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe once the P1 below is fixed.",
+      opens: "Draft: not ready to merge. Safe once the P1 below is fixed.",
+      keeps: "Safe once the P1 below is fixed.",
+    },
+    {
+      // Nor is a denial one: rewriting it would change what the reviewer said.
+      number: 46,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "It is not safe to merge until the P1 is fixed.",
+      opens: "Draft: not ready to merge. It is not safe to merge until the P1 is fixed.",
+      keeps: "It is not safe to merge until the P1 is fixed.",
+    },
+    {
+      // A finding sharing the sentence with a claim survives; only the claim goes.
+      number: 47,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise safe to merge.",
+      opens:
+        "Draft: not ready to merge. The auth bypass at src/auth.ts:12 is a real hole, but otherwise not ready to merge.",
+    },
+    {
+      // The other ways a reviewer says it, and the claim on a line of its own.
+      number: 48,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Ready to merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 49,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Good to merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      number: 50,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "safe-to-merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      // Wrapped over two lines, it is the same claim.
+      number: 51,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Safe\nto merge.",
+      opens: "Draft: not ready to merge.",
+    },
+    {
+      // And a second header line, above the first blank line.
+      number: 52,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "Findings on the diff so far: none.\nSafe to merge.",
+      opens: "Draft: not ready to merge. Findings on the diff so far: none.",
+    },
+    {
+      number: 33,
+      facts: { draft: false, mergeable: "MERGEABLE", checks: [{ state: "IN_PROGRESS", count: 1 }] },
+      answer: "Safe to merge.",
+      opens: "Checks are still running on aaaaaaa: not ready to merge.",
+    },
+    {
+      // Bold, as a reviewer may write it, is the same claim.
+      number: 37,
+      facts: { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "**Safe to merge.** Nothing else to say.",
+      opens: "Draft: not ready to merge. Nothing else to say.",
+    },
+    {
+      // GitHub hasn't worked out yet whether it merges: a caveat after the reviewer's words, whose
+      // own claim still goes.
+      number: 36,
+      facts: { draft: false, mergeable: "UNKNOWN", checks: [{ state: "SUCCESS", count: 1 }] },
+      answer: "No blocking findings in this diff. Safe to merge.",
+      opens:
+        "No blocking findings in this diff. GitHub hasn't worked out whether it merges cleanly yet.",
+    },
+    {
+      number: 34,
+      facts: {
+        draft: true,
+        mergeable: "CONFLICTING",
+        checks: [
+          { state: "FAILURE", count: 1 },
+          { state: "SUCCESS", count: 1 },
+        ],
+      },
+      answer: "Safe once the P1 below is fixed.",
+      opens:
+        "Draft, conflicts with its base and checks are failing on aaaaaaa: not ready to merge. Safe once the P1 below is fixed.",
+      keeps: "Safe once the P1 below is fixed.",
+    },
+  ];
+
+  for (const item of cases) {
+    github.number = item.number;
+    github.heads[String(item.number)] = "a".repeat(40);
+    pullFacts = item.facts;
+    verdicts.push(`${item.answer}\nVERDICT: verdict=comment blocking=0 findings=0 confidence=4`);
+    expect(await pullRequestHook("opened", item.number, "a".repeat(40))).toBe(202);
+    await expect
+      .poll(() => github.reviews.filter((review) => review.number === item.number).length, {
+        timeout: 15_000,
+      })
+      .toBe(1);
+    await expect.poll(() => reviewsSettled(item.number), { timeout: 15_000 }).toBe(true);
+
+    const posted = github.reviews.find((review) => review.number === item.number);
+
+    expect(posted?.body).toContain(`\n\n<!-- dolly:automatic-review -->`);
+    expect(posted?.body.slice(0, item.opens.length)).toBe(item.opens);
+    // No positive claim survives, in any wording, next to any other text ("not ready to merge"
+    // is the replacement, not a claim).
+    expect(posted?.body).not.toMatch(/(?<!not )(?:safe|ready|good)[\s-]+to[\s-]+merge/i);
+
+    if (item.keeps) expect(posted?.body).toContain(item.keeps);
+  }
+}, 90_000);
+
+it("reviews a session's draft pull request while it is one, and not again when it is marked ready", async () => {
+  github.number = 24;
+  await opener();
+
+  const sha = "a".repeat(40);
+
+  github.heads["24"] = sha;
+  verdicts.push("Fine.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+
+  // The session's PR opens as a draft, and is reviewed while the session still works on it.
+  expect(await pullRequestHook("opened", 24, sha, { draft: true })).toBe(202);
+  await expect.poll(() => reviewsSettled(24), { timeout: 15_000 }).toBe(true);
+  expect(reviewPrompts).toHaveLength(1);
+  expect(reviewPrompts[0]).toContain("Review PR example/project#24");
+
+  // A push to the draft while it is still one is reviewed too, so a fix round can land before
+  // anyone marks it ready.
+  const pushed = "b".repeat(40);
+
+  github.heads["24"] = pushed;
+  verdicts.push("Fixed.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+  expect(await pullRequestHook("synchronize", 24, pushed, { draft: true })).toBe(202);
+  await expect
+    .poll(() => github.reviews.filter((review) => review.number === 24).length, { timeout: 15_000 })
+    .toBe(2);
+  expect(reviewPrompts).toHaveLength(2);
+
+  // Marked ready on that same head: the review it already had, not a third one.
+  expect(await pullRequestHook("ready_for_review", 24, pushed, { draft: false })).toBe(202);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(reviewPrompts).toHaveLength(2);
+  expect(github.reviews.filter((review) => review.number === 24)).toHaveLength(2);
+}, 60_000);
+
+it("leaves a draft someone else opened alone until it is marked ready", async () => {
+  github.number = 25;
+  await opener();
+
+  const sha = "a".repeat(40);
+
+  github.heads["25"] = sha;
+
+  // A person's draft waits for ready_for_review: no review session starts for it.
+  expect(await pullRequestHook("opened", 25, sha, { draft: true, user: "trusted" })).toBe(204);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(reviewPrompts).toHaveLength(0);
+  expect(github.reviews).toEqual([]);
+
+  // Marked ready, it is reviewed.
+  verdicts.push("Fine.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+  expect(
+    await pullRequestHook("ready_for_review", 25, sha, { draft: false, user: "trusted" }),
+  ).toBe(202);
+  await expect.poll(() => reviewsSettled(25), { timeout: 15_000 }).toBe(true);
+  expect(reviewPrompts).toHaveLength(1);
+}, 60_000);
+
+it("adds the state to the review body the agent published for an unready pull request", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 41;
+  github.heads["41"] = sha;
+  await opener();
+  // A draft, so the tool's own review body is rewritten before it is posted.
+  pullFacts = { draft: true, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 1 }] };
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 41,
+      commit_id: sha,
+      body: "Safe to merge. The cache change is sound.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 41, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 41)?.body).toBe(
+    `Draft: not ready to merge. The cache change is sound.\n\n<!-- dolly:automatic-review -->`,
+  );
+}, 60_000);
+
+it("doesn't confirm a pull request is ready when its state can't be read", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 43;
+  github.heads["43"] = sha;
+  await opener();
+  // The readiness read fails, as it would in a GitHub outage: never a pass.
+  pullSummaryDown = true;
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 43,
+      commit_id: sha,
+      body: "Safe to merge. Nothing else to say.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 43, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 43)?.body).toBe(
+    `Nothing else to say. The pull request's state could not be read, so this review doesn't confirm it is ready to merge.\n\n<!-- dolly:automatic-review -->`,
+  );
+}, 60_000);
+
+it("keeps a ready pull request's verdict as the reviewer wrote it", async () => {
+  const sha = "a".repeat(40);
+
+  github.number = 42;
+  github.heads["42"] = sha;
+  await opener();
+  // Mergeable, not a draft, its checks passed: the reviewer's own verdict stands.
+  pullFacts = { draft: false, mergeable: "MERGEABLE", checks: [{ state: "SUCCESS", count: 2 }] };
+  reviewWrites = [
+    {
+      action: "create_review",
+      repository,
+      number: 42,
+      commit_id: sha,
+      body: "Safe to merge. No blocking findings in this diff.",
+      event: "COMMENT",
+      comments: [],
+    },
+  ];
+  expect(await pullRequestHook("opened", 42, sha)).toBe(202);
+  await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(1);
+  expect(writeResults[0]).toContain('"ok":true');
+  expect(github.reviews.find((review) => review.number === 42)?.body).toBe(
+    `Safe to merge. No blocking findings in this diff.\n\n<!-- dolly:automatic-review -->`,
+  );
 }, 60_000);
 
 it("stops after the round cap with one comment on the PR and one wrap-up, and leaves PRs no session opened alone", async () => {

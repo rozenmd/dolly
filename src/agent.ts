@@ -165,7 +165,7 @@ import {
   slackPromptText,
   verifySlackSignature,
 } from "./slack-events";
-import { GitHub } from "./github";
+import { GitHub, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
   GitHubAccounts,
@@ -173,7 +173,7 @@ import {
   GitHubReply,
   MAX_REVIEW_BODY,
 } from "./github-contracts";
-import { stampAutomaticReview } from "./github-review";
+import { reviewBody, stampAutomaticReview, type ReviewPostState } from "./github-review";
 import {
   ChildRequest,
   ChildMessage,
@@ -547,11 +547,6 @@ function closeSocket(socket: WebSocket, code: number, reason: string) {
   }
 }
 
-/** Which session opened a pull request, for handing its review findings back (review-handoff.ts). */
-function pullOwnerKey(repository: string, number: number) {
-  return `pr-owner:${repository.toLowerCase()}#${number}`;
-}
-
 /** Durable Object host. Pi owns durable task scheduling; Effect owns application workflows. */
 /** How often a running turn touches its checkouts (Sandbox.keepAlive throttles to this too). */
 const TURN_KEEPALIVE_MS = 60_000;
@@ -586,9 +581,21 @@ export class Agent extends DurableObject<Env> {
       ),
   });
   private readonly githubTask = githubDelivery({
+    // A review the agent didn't publish is posted from its answer, so it gets the same state line:
+    // an answer that opens with "Safe to merge" is still never posted on an unready PR.
     reply: (event, text) =>
-      Effect.flatMap(GitHub, (github) => github.reply(event, text)).pipe(
-        Effect.provide(this.services),
+      Effect.promise(() =>
+        "kind" in event
+          ? this.reviewState(event.repository, event.number, event.sha).then((state) =>
+              reviewBody(text, state),
+            )
+          : Promise.resolve(text),
+      ).pipe(
+        Effect.flatMap((body) =>
+          Effect.flatMap(GitHub, (github) => github.reply(event, body)).pipe(
+            Effect.provide(this.services),
+          ),
+        ),
       ),
     finished: (event) =>
       Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
@@ -1289,7 +1296,7 @@ export class Agent extends DurableObject<Env> {
       name: "github",
       description:
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       replay: "unsafe",
@@ -1316,7 +1323,7 @@ export class Agent extends DurableObject<Env> {
     const workspaceTool = {
       name: "workspace",
       description:
-        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
+        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body and opens the pull request as a draft (or a normal one where GitHub offers no drafts); see github mark_pull_request_ready for when it is ready. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
         `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit fails with names_private_repository when its message names a repository the App can reach that isn't public, and any push (workspace push, open_pull_request or git push from the shell) is refused when a pushed commit's message or added lines do.`,
       parameters: workspaceSchema,
       replay: "unsafe",
@@ -3296,7 +3303,7 @@ export class Agent extends DurableObject<Env> {
   }
   githubExecute(
     input: typeof GitHubRequest.Type,
-    options: { ownThreadsOnly?: boolean; head?: string } = {},
+    options: ExecuteOptions = {},
   ): Promise<typeof GitHubReply.Type> {
     return Effect.runPromise(
       Schema.decodeUnknownEffect(GitHubRequest)(input).pipe(
@@ -3321,6 +3328,43 @@ export class Agent extends DurableObject<Env> {
 
   /** Automatic reviews being published, by `repository#number@sha`: one at a time per head. */
   private readonly reviewPublishes = new Map<string, Promise<typeof GitHubReply.Type>>();
+
+  /** What the poster last read about a head it reviews, so both posting paths agree on its state. */
+  private readonly reviewStates = new Map<string, ReviewPostState>();
+
+  /**
+   * What the pull request looks like now, for the verdict line an automatic review opens with
+   * (github-review.ts reviewBody): a draft, a conflict with the base, unsettled checks or a head
+   * that moved must never be posted as "Safe to merge". A read that fails is never a pass either.
+   * Read once per head: the review's own post and the fallback that posts its answer share it.
+   */
+  private async reviewState(
+    repository: string,
+    number: number,
+    sha: string,
+  ): Promise<ReviewPostState> {
+    const key = `${repository.toLowerCase()}#${number}@${sha.toLowerCase()}`;
+    const cached = this.reviewStates.get(key);
+
+    if (cached) return cached;
+
+    const read = await Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.pullRequestSummary(repository, number)).pipe(
+        Effect.provide(this.services),
+        Effect.result,
+      ),
+    ).catch(() => undefined);
+
+    if (read === undefined || Result.isFailure(read)) return "unread";
+    const { draft, mergeable, checks, head } = read.success.readiness;
+    const state: ReviewPostState = { draft, mergeable, checks, head, reviewed: sha };
+
+    // Reviews are rare; this only keeps a long-lived object from holding every head it ever saw.
+    if (this.reviewStates.size > 50) this.reviewStates.clear();
+    this.reviewStates.set(key, state);
+
+    return state;
+  }
 
   /**
    * An automatic review's one review of its head. Attempts for the same head run one at a time,
@@ -3356,10 +3400,16 @@ export class Agent extends DurableObject<Env> {
             message: `This review of ${op.repository}#${op.number} at ${op.commit_id} is already on GitHub. Don't publish another; finish with your summary.`,
           };
 
-        // Stamped so this head's review is told apart from GitHub's records of thread replies.
+        // Opened with the pull request's own state, then stamped so this head's review is told
+        // apart from GitHub's records of thread replies.
+        const state = await this.reviewState(op.repository, op.number, op.commit_id);
+
         return this.githubExecute({
           ...input,
-          operation: { ...op, body: stampAutomaticReview(op.body, MAX_REVIEW_BODY) },
+          operation: {
+            ...op,
+            body: stampAutomaticReview(reviewBody(op.body, state), MAX_REVIEW_BODY),
+          },
         });
       });
 
@@ -3416,7 +3466,12 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    const reply = await this.githubExecute(input);
+    // The draft-state operations let a pull request's own session, its parent or the chief change
+    // it, so the tool is told which session is asking and how to walk that ownership edge.
+    const reply = await this.githubExecute(input, {
+      caller: id,
+      parentOf: (session) => this.sessionParent(session),
+    });
 
     if (
       input.operation.action === "open_pull_request" &&
@@ -3448,6 +3503,21 @@ export class Agent extends DurableObject<Env> {
     }
 
     return reply;
+  }
+
+  /**
+   * A session's parent session, from the harness's ownership edge: a spawned session is owned
+   * through the anchor task its parent created, so its record names the parent conversation.
+   */
+  private sessionParent(session: number) {
+    return this.harness
+      .commit(
+        async (tx) =>
+          // SAFETY: session ids are conversation ids (the tool is handed one by its own session).
+          (await tx.conversation(session as ConversationId))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      )
+      .then((parent) => (parent === undefined ? undefined : Number(parent)));
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {

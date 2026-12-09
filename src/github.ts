@@ -54,6 +54,7 @@ import {
 } from "./repository-privacy";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReadiness } from "./attention";
+import { CHIEF_KEY, type ChiefRecord } from "./chief";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 
@@ -248,6 +249,8 @@ const CheckRunOutput = Schema.NullOr(
 );
 
 const CheckRuns = Schema.Struct({
+  /** Every check run on the commit, so a page knows whether more follow. */
+  total_count: Schema.optional(Schema.Number),
   check_runs: Schema.Array(
     Schema.Struct({
       /** For GitHub Actions, the check run id is the job id read_job_log takes. */
@@ -283,10 +286,15 @@ const CombinedStatus = Schema.Struct({
 });
 
 const PullHead = Schema.Struct({
+  /** GitHub's GraphQL node id, for the draft-state mutations. */
+  node_id: Schema.optional(Schema.String),
+  html_url: Schema.optional(Schema.String),
   state: Schema.String,
   merged: Schema.optional(Schema.Boolean),
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.Boolean),
+  /** Who opened it: this App's bot for a Dolly session's pull request. */
+  user: Schema.optional(Schema.Struct({ login: Schema.String })),
   mergeable: Schema.optional(Schema.NullOr(Schema.Boolean)),
   mergeable_state: Schema.optional(Schema.String),
   base: Schema.optional(Schema.Struct({ ref: Schema.String })),
@@ -593,6 +601,10 @@ const REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: In
 /** Thread pages read at most, so a pathological PR can't stall a review. */
 const MAX_THREAD_PAGES = 20;
 
+/** Check runs GitHub serves in one page, and the pages a head's checks are read over. */
+const CHECKS_PER_PAGE = 100;
+const MAX_CHECK_PAGES = 10;
+
 /** Whether each review thread is resolved or outdated, keyed by its first comment's REST id. */
 const THREAD_STATES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -684,9 +696,97 @@ const ThreadLookupResponse = Schema.Struct({
   ),
 });
 
+/**
+ * One page of a pull request's review threads with the author of each thread's first comment, for
+ * the ready gate: it needs the author to tell a trusted finding from an outsider's, and the cursor
+ * to read past the first 100 threads.
+ */
+const TRUSTED_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          isOutdated
+          comments(first: 1) { nodes { author { login __typename } } }
+        }
+      }
+    }
+  }
+}`;
+
+const TrustedThreadsResponse = Schema.Struct({
+  data: Schema.NullOr(
+    Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({
+          pullRequest: Schema.NullOr(
+            Schema.Struct({
+              reviewThreads: Schema.Struct({
+                pageInfo: Schema.Struct({
+                  hasNextPage: Schema.Boolean,
+                  endCursor: Schema.NullOr(Schema.String),
+                }),
+                nodes: Schema.Array(
+                  Schema.Struct({
+                    isResolved: Schema.Boolean,
+                    isOutdated: Schema.Boolean,
+                    comments: Schema.Struct({
+                      nodes: Schema.Array(Schema.Struct({ author: Schema.NullOr(GraphActor) })),
+                    }),
+                  }),
+                ),
+              }),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+});
+
 const RESOLVE_THREAD_MUTATION = `mutation($thread: ID!) {
   resolveReviewThread(input: { threadId: $thread }) { thread { isResolved } }
 }`;
+
+/**
+ * The two mutations that change whether a pull request is a draft (docs.github.com GraphQL
+ * reference: markPullRequestReadyForReview and convertPullRequestToDraft, "Pull requests"). Each
+ * takes the pull request's node id; there is no REST endpoint for either.
+ */
+const DRAFT_STATE_MUTATIONS = {
+  mark_pull_request_ready: `mutation($pull: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $pull }) { pullRequest { isDraft } }
+}`,
+  convert_pull_request_to_draft: `mutation($pull: ID!) {
+  convertPullRequestToDraft(input: { pullRequestId: $pull }) { pullRequest { isDraft } }
+}`,
+} as const;
+
+const DraftMutationResponse = Schema.Struct({
+  data: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        markPullRequestReadyForReview: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              pullRequest: Schema.NullOr(Schema.Struct({ isDraft: Schema.Boolean })),
+            }),
+          ),
+        ),
+        convertPullRequestToDraft: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              pullRequest: Schema.NullOr(Schema.Struct({ isDraft: Schema.Boolean })),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+  errors: Schema.optional(Schema.Array(Schema.Struct({ message: Schema.String }))),
+});
 
 const ResolveThreadResponse = Schema.Struct({
   data: Schema.optional(
@@ -833,13 +933,61 @@ export type CiCheck = {
   url?: string;
 };
 
+/** A completed check run's conclusions that neither pass nor fail: the same rule pullReady uses. */
+const NEUTRAL_CONCLUSIONS = new Set(["neutral", "skipped"]);
+
+/**
+ * Why a head commit's checks do not count as verified: one phrase per check that isn't a pass, or
+ * a single phrase when the head has no checks at all. A completed check run passes with `success`,
+ * `neutral` or `skipped` (the rule attention.ts pullReady applies to a rollup), and a commit status
+ * passes with `success`. Pending, failed and waiting for a person's approval are not passes.
+ *
+ * It judges the checks that have reported on the head. A required check that has not reported at
+ * all yet is invisible here: Dolly doesn't read branch protection, so a check nobody has started
+ * cannot be waited for.
+ */
+export function checkGaps(checks: readonly CiCheck[]): string[] {
+  if (checks.length === 0)
+    return ["no checks have run on the head commit, so nothing verified this change"];
+
+  // pullReady needs one check that actually passed, not only checks nobody ran.
+  const passed = checks.some(
+    (check) =>
+      check.conclusion?.toLowerCase() === "success" ||
+      (check.conclusion === null && check.status.toLowerCase() === "success"),
+  );
+
+  const gaps = passed
+    ? []
+    : ["no check on the head succeeded: every check that ran was skipped, neutral or unsettled"];
+
+  for (const check of checks) {
+    const status = check.status.toLowerCase();
+    const conclusion = check.conclusion?.toLowerCase() ?? null;
+    const name = `the '${check.name}' check`;
+
+    if (conclusion === "success" || NEUTRAL_CONCLUSIONS.has(conclusion ?? "")) continue;
+
+    if (conclusion === null && status === "success") continue;
+
+    if (conclusion === null && (status === "failure" || status === "error"))
+      gaps.push(`${name} failed (${status})`);
+    else if (status === "waiting") gaps.push(`${name} is waiting for a person's approval`);
+    else if (status === "completed") gaps.push(`${name} failed (${conclusion ?? "no conclusion"})`);
+    else gaps.push(`${name} is still ${status}`);
+  }
+
+  return gaps;
+}
+
 export type PullChecks = {
   state: PullRequestState;
   headSha: string;
   checks: CiCheck[];
   /**
-   * Whether the automatic review would skip this PR whatever its automation says: a draft, or a
-   * head branch in another repository (github-webhook.ts reviewEvent). Unset when unknown.
+   * Whether the automatic review would skip this PR whatever its automation says: a draft this App
+   * did not open (a session's PR is reviewed while it is a draft), or a head branch in another
+   * repository (github-webhook.ts reviewEvent). Unset when unknown.
    */
   unreviewable?: boolean;
   /** Whether the head merges cleanly into the base (see mergeability). Unset when not read. */
@@ -1078,6 +1226,21 @@ export type CommentReaction = "eyes" | "rocket";
 /** The only pull request fields update_pull_request may send. */
 type PullRequestEdit = { title?: string; body?: string };
 
+/**
+ * What a caller adds to an operation besides the request itself. The draft-state operations allow
+ * only the session that opened a pull request, that session's parent session and the chief of
+ * staff, so they need to know which session is asking and how to find a session's parent (an edge
+ * the harness owns, which is why the caller supplies it).
+ */
+export type ExecuteOptions = {
+  ownThreadsOnly?: boolean;
+  head?: string;
+  /** The session running the tool; absent for a request that isn't a session's. */
+  caller?: number;
+  /** A session's parent session, or undefined for a top-level one. */
+  parentOf?: (session: number) => Promise<number | undefined>;
+};
+
 type GitHubBody =
   | {
       repositories?: readonly string[];
@@ -1087,7 +1250,7 @@ type GitHubBody =
   | { content: CommentReaction }
   | { query: string; variables: Readonly<Record<string, string | number>> }
   | { ref: string; sha: string }
-  | { head: string; base: string; title: string; body: string }
+  | { head: string; base: string; title: string; body: string; draft?: boolean }
   | PullRequestEdit
   | { message: string; branch: string; content: string; sha?: string }
   | { url: string; content_type: "json"; secret: string; insecure_ssl: "0" }
@@ -1106,6 +1269,37 @@ export function ingressHook(url: string) {
     .replace(/\/hooks\/github$/, "");
 
   return Schema.decodeUnknownOption(WebhookUrl)(`${base}/hooks/github`);
+}
+
+/**
+ * GitHub's refusal of a draft this repository can't have (its plan offers drafts in public
+ * repositories only). Matched on the sentence GitHub sends, not on the word "draft": a branch named
+ * `draft-…` or a title mentioning one must not turn a real 422 into a silent retry.
+ */
+const DRAFT_UNSUPPORTED = /draft pull requests? (?:are|is) not supported/i;
+
+/**
+ * Whether a create_pull_request failure is GitHub refusing a draft because this repository can't
+ * have one: a 422 with that sentence, so the same request without the draft works.
+ */
+export function draftUnsupported(error: OperationError) {
+  const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
+    error.details,
+  );
+
+  return (
+    Option.isSome(status) && status.value.status === 422 && DRAFT_UNSUPPORTED.test(error.message)
+  );
+}
+
+/**
+ * Which session opened a pull request, in the Agent durable object's storage: written when a
+ * session opens one, and the link a pull request's review findings are handed back through
+ * (review-handoff.ts). The draft-state operations read it to find the sessions allowed to change
+ * whether a pull request is a draft, and absent means a person opened it.
+ */
+export function pullOwnerKey(repository: string, number: number) {
+  return `pr-owner:${repository.toLowerCase()}#${number}`;
 }
 
 function makeGitHub(
@@ -2397,6 +2591,137 @@ function makeGitHub(
   );
 
   /**
+   * Why the session asking may not change whether a pull request is a draft, or undefined when it
+   * may: the session that opened it (pr-owner:*), that session's parent session (the orchestrator
+   * that spawned it, from the harness's ownership edge) and the chief of staff. A pull request no
+   * session opened is a person's, and no session may change it.
+   */
+  const draftAuthorityRefusal = Effect.fn("GitHub.draftAuthority")(function* (
+    repository: string,
+    number: number,
+    caller: number | undefined,
+    parentOf: ((session: number) => Promise<number | undefined>) | undefined,
+  ) {
+    const opener = yield* attempt("github.pull_owner.read", () =>
+      storage.get<number>(pullOwnerKey(repository, number)),
+    );
+
+    if (opener === undefined)
+      return `No Dolly session opened ${repository}#${number}, so no session may change whether it is a draft: it was opened on GitHub itself. Change it there.`;
+
+    if (caller === undefined)
+      return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may change whether it is a draft. This request didn't come from a session.`;
+
+    if (caller === opener) return undefined;
+
+    const chief = yield* attempt("github.chief.read", () => storage.get<ChiefRecord>(CHIEF_KEY));
+
+    if (chief?.conversation === caller) return undefined;
+
+    const parent = parentOf
+      ? yield* attempt("github.parent.read", () => parentOf(opener))
+      : undefined;
+
+    if (parent === caller) return undefined;
+
+    return `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
+  });
+
+  /**
+   * Unresolved review threads a trusted author started (this App, an allowed sender or another
+   * GitHub App), over every page the gate reads, and whether it read them all. The same trust rule
+   * and the same unresolved/outdated filter as pullRequestSummary, which reads only its first page.
+   */
+  const trustedThreads = Effect.fn("GitHub.trustedThreads")(function* (
+    repository: string,
+    number: number,
+  ) {
+    const connected = yield* read();
+    const token = yield* tokenFor(connected, repository, "read");
+    const { senders } = yield* webhookAccess;
+    const [owner = "", name = ""] = repository.split("/");
+    const self = `${connected.app.slug}[bot]`;
+    const allowed = new Set(senders.map((login) => login.toLowerCase()));
+
+    let count = 0;
+    let complete = false;
+    let after: string | null = null;
+
+    for (let pages = 0; pages < MAX_THREAD_PAGES && !complete; pages++) {
+      const response: typeof TrustedThreadsResponse.Type = yield* api("/graphql", token, {
+        query: TRUSTED_THREADS_QUERY,
+        variables: { owner, name, number, ...(after && { after }) },
+      }).pipe(Effect.flatMap(decode(TrustedThreadsResponse)));
+
+      const threads = response.data?.repository?.pullRequest?.reviewThreads;
+
+      if (!threads) break;
+
+      for (const thread of threads.nodes) {
+        if (thread.isResolved || thread.isOutdated) continue;
+
+        // GraphQL names an App by its slug alone; REST and the rest of Dolly use `slug[bot]`.
+        const actor = thread.comments.nodes[0]?.author ?? null;
+        const bot = actor?.__typename === "Bot";
+        const login = actor?.login ?? "ghost";
+        const author = bot && !login.endsWith("[bot]") ? `${login}[bot]` : login;
+
+        if (author === self || bot || allowed.has(author.toLowerCase())) count += 1;
+      }
+
+      complete = !threads.pageInfo.hasNextPage || !threads.pageInfo.endCursor;
+      after = threads.pageInfo.endCursor;
+    }
+
+    return { count, complete };
+  });
+
+  /**
+   * Everything a pull request must hold before it may be marked ready, each problem naming what is
+   * missing: every check on the head completed successfully (none at all is not a pass), GitHub
+   * reports it mergeable into its base, and no review thread from a trusted author is unresolved.
+   * It reads what the pull request's own reads already answer (headChecks, pullRequestSummary).
+   */
+  const readyProblems = Effect.fn("GitHub.readyProblems")(function* (
+    repository: string,
+    number: number,
+    pull: typeof PullHead.Type,
+  ) {
+    const head = yield* headChecks(repository, pull.head.sha);
+    const problems = checkGaps(head.checks);
+
+    // A partial list of checks can't say they all passed: refuse on the limit rather than pass.
+    if (!head.complete)
+      problems.push(
+        `its head has more than ${MAX_CHECK_PAGES * CHECKS_PER_PAGE} check runs, more than this check reads, so which of them passed is unknown`,
+      );
+
+    const merges = mergeability(pull.mergeable, pull.mergeable_state);
+
+    if (merges === "conflicting")
+      problems.push(
+        `it conflicts with ${pull.base?.ref ?? "its base branch"}: merge the base branch into the head branch, resolve the conflicts and push, then try again`,
+      );
+    else if (merges === "unknown")
+      problems.push("GitHub hasn't worked out whether it merges cleanly yet: try again shortly");
+
+    const threads = yield* trustedThreads(repository, number);
+
+    // Past the page cap a conversation is too long to rule anything out: that is a limit a person
+    // has to settle on GitHub, not something another try or another page would fix.
+    if (!threads.complete)
+      problems.push(
+        `it has more than ${MAX_THREAD_PAGES * 100} review threads, more than this check reads, so an unresolved finding can't be ruled out: a person has to mark it ready after reviewing them on GitHub`,
+      );
+    else if (threads.count > 0)
+      problems.push(
+        `${threads.count} review thread${threads.count === 1 ? " is" : "s are"} unresolved from trusted authors: fix what ${threads.count === 1 ? "it asks" : "they ask"} for and resolve ${threads.count === 1 ? "it" : "them"} (list_pull_request_comments with filter unresolved, then resolve_review_thread)`,
+      );
+
+    return problems;
+  });
+
+  /**
    * The boundary between an answer and a misconfiguration: a read's 404 is `not_found` guidance
    * (guidance.ts, never a papercut) only when it came from the requested object's own request
    * (readObject) and the repository itself is readable, which costs one more request on that
@@ -2404,10 +2729,7 @@ function makeGitHub(
    * owner who isn't approved, or the App can't see it) stays a provider_error, as do 404s from
    * writes, whose objects the agent has just read.
    */
-  const execute = (
-    input: typeof GitHubRequest.Type,
-    options: { ownThreadsOnly?: boolean; head?: string } = {},
-  ) =>
+  const execute = (input: typeof GitHubRequest.Type, options: ExecuteOptions = {}) =>
     executeOperation(input, options).pipe(
       Effect.catchTag("OperationError", (error) => {
         const missing = missingObject(input.operation);
@@ -2434,7 +2756,7 @@ function makeGitHub(
 
   const executeOperation = Effect.fn("GitHub.executeOperation")(function* (
     input: typeof GitHubRequest.Type,
-    options: { ownThreadsOnly?: boolean; head?: string } = {},
+    options: ExecuteOptions = {},
   ): Effect.fn.Return<typeof GitHubReply.Type, OperationError> {
     const op = input.operation;
 
@@ -2947,6 +3269,111 @@ function makeGitHub(
       };
     }
 
+    if (op.action === "mark_pull_request_ready" || op.action === "convert_pull_request_to_draft") {
+      const refusal = yield* draftAuthorityRefusal(
+        op.repository,
+        op.number,
+        options.caller,
+        options.parentOf,
+      );
+
+      if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };
+
+      const token = yield* tokenFor(connected, op.repository, "write");
+
+      const pull = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
+        Effect.flatMap(decode(PullHead)),
+      );
+
+      const merged = pull.merged === true || pull.merged_at != null;
+
+      if (pull.state !== "open" || merged)
+        return {
+          ok: false,
+          code: "pull_request_not_open",
+          message: `${op.repository}#${op.number} is ${merged ? "merged" : "closed"}: only an open pull request can change whether it is a draft.`,
+        };
+
+      const toDraft = op.action === "convert_pull_request_to_draft";
+      const draft = pull.draft === true;
+
+      // Idempotent: asking for the state it already holds changes nothing and reads nothing more.
+      if (toDraft === draft)
+        return {
+          ok: true,
+          result: {
+            kind: "pull_request",
+            number: op.number,
+            url: pull.html_url ?? `https://github.com/${op.repository}/pull/${op.number}`,
+            draft,
+            note: draft
+              ? "It was already a draft, so nothing changed."
+              : "It was already ready for review, so nothing changed.",
+          },
+        };
+
+      if (!toDraft) {
+        const problems = yield* readyProblems(op.repository, op.number, pull);
+
+        if (problems.length > 0)
+          return {
+            ok: false,
+            code: "not_ready",
+            message: `Not marking ${op.repository}#${op.number} ready: ${problems.join("; ")}. Fix these and call mark_pull_request_ready again.`,
+          };
+
+        // The gate verified one head; a push while it read would take a commit that is no longer
+        // the pull request's out of draft. Checked last, right before the write.
+        const current = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
+          Effect.flatMap(decode(PullHead)),
+        );
+
+        if (current.head.sha !== pull.head.sha)
+          return {
+            ok: false,
+            code: "head_moved",
+            message: `A new commit was pushed to ${op.repository}#${op.number} while checking (the head is now ${current.head.sha}, was ${pull.head.sha}).`,
+          };
+      }
+
+      if (pull.node_id === undefined)
+        return yield* new OperationError({
+          operation: `github.${op.action}`,
+          message: `GitHub returned no node id for pull request ${op.repository}#${op.number}, so its draft state can't be changed`,
+          details: null,
+        });
+
+      const changed = yield* api("/graphql", token, {
+        query: DRAFT_STATE_MUTATIONS[op.action],
+        variables: { pull: pull.node_id },
+      }).pipe(Effect.flatMap(decode(DraftMutationResponse)));
+
+      const payload =
+        op.action === "mark_pull_request_ready"
+          ? changed.data?.markPullRequestReadyForReview?.pullRequest
+          : changed.data?.convertPullRequestToDraft?.pullRequest;
+
+      if (changed.errors?.length || payload?.isDraft !== toDraft)
+        return yield* new OperationError({
+          operation: `github.${op.action}`,
+          message: `GitHub did not ${toDraft ? "convert" : "mark"} ${op.repository}#${op.number} ${toDraft ? "to a draft" : "ready for review"}: ${changed.errors?.map((error) => error.message).join("; ") || "GitHub returned no pull request"}`,
+          details: null,
+        });
+
+      return {
+        ok: true,
+        result: {
+          kind: "pull_request",
+          number: op.number,
+          url: pull.html_url ?? `https://github.com/${op.repository}/pull/${op.number}`,
+          draft: payload.isDraft,
+          note: toDraft
+            ? "It is a draft again: it can be worked on without being merged."
+            : "It is no longer a draft: it can now be reviewed and merged once its checks pass.",
+        },
+      };
+    }
+
     if (op.action === "repositories") {
       if ((yield* accounts).length === 0)
         return {
@@ -3027,16 +3454,42 @@ function makeGitHub(
       }
 
       case "open_pull_request": {
-        const pull = yield* api(`${root}/pulls`, token, {
+        const request = {
           head: op.branch,
           base: op.base,
           title: op.title,
           body: op.body,
-        }).pipe(Effect.flatMap(decode(PullResponse)));
+        };
+
+        // An unfinished pull request must not look finished. GitHub doesn't offer drafts
+        // everywhere (private repositories on some plans answer 422 for the draft), so open a
+        // normal pull request there and say so in the result rather than failing to open one.
+        const opened = yield* api(`${root}/pulls`, token, { ...request, draft: true }).pipe(
+          Effect.flatMap(decode(PullResponse)),
+          Effect.map((pull) => ({ pull, draft: true })),
+          Effect.catchTag("OperationError", (error) =>
+            draftUnsupported(error)
+              ? api(`${root}/pulls`, token, request).pipe(
+                  Effect.flatMap(decode(PullResponse)),
+                  Effect.map((pull) => ({ pull, draft: false })),
+                )
+              : Effect.fail(error),
+          ),
+        );
+
+        const draftNote = opened.draft
+          ? undefined
+          : "GitHub doesn't offer draft pull requests in this repository, so this one is a normal pull request: it is ready for review and can be merged as soon as its checks pass.";
 
         return {
           ok: true,
-          result: { kind: "pull_request", number: pull.number, url: pull.html_url },
+          result: {
+            kind: "pull_request",
+            number: opened.pull.number,
+            url: opened.pull.html_url,
+            draft: opened.draft,
+            ...(draftNote !== undefined && { note: draftNote }),
+          },
         };
       }
     }
@@ -3562,27 +4015,34 @@ function makeGitHub(
     return yield* api(path, token);
   });
 
-  const pullChecks = Effect.fn("GitHub.pullChecks")(function* (repository: string, number: number) {
+  /**
+   * A head commit's check runs, every page of them, and its commit statuses. `complete` says every
+   * check run was read: a head with more than {@link MAX_CHECK_PAGES} pages of them is a limit the
+   * ready gate refuses on rather than passing on a partial list.
+   */
+  const headChecks = Effect.fn("GitHub.headChecks")(function* (repository: string, sha: string) {
     const root = `/repos/${repository}`;
+    const runs: Array<(typeof CheckRuns.Type)["check_runs"][number]> = [];
+    let complete = false;
 
-    const pull = yield* ciRead(repository, `${root}/pulls/${number}`).pipe(
-      Effect.flatMap(decode(PullHead)),
+    for (let page = 1; page <= MAX_CHECK_PAGES && !complete; page++) {
+      const listing = yield* ciRead(
+        repository,
+        `${root}/commits/${sha}/check-runs?per_page=100&page=${page}`,
+      ).pipe(Effect.flatMap(decode(CheckRuns)));
+
+      runs.push(...listing.check_runs);
+      complete =
+        listing.check_runs.length < CHECKS_PER_PAGE ||
+        (listing.total_count !== undefined && runs.length >= listing.total_count);
+    }
+
+    const status = yield* ciRead(repository, `${root}/commits/${sha}/status`).pipe(
+      Effect.flatMap(decode(CombinedStatus)),
     );
 
-    const [runs, status] = yield* Effect.all([
-      ciRead(repository, `${root}/commits/${pull.head.sha}/check-runs?per_page=100`).pipe(
-        Effect.flatMap(decode(CheckRuns)),
-      ),
-      ciRead(repository, `${root}/commits/${pull.head.sha}/status`).pipe(
-        Effect.flatMap(decode(CombinedStatus)),
-      ),
-    ]);
-
-    const state: PullRequestState =
-      pull.merged || pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open";
-
-    const checks: CiCheck[] = [
-      ...runs.check_runs.map((run) => ({
+    const checks = [
+      ...runs.map((run) => ({
         name: run.name,
         status: run.status.toLowerCase(),
         conclusion: run.conclusion?.toLowerCase() ?? null,
@@ -3594,7 +4054,23 @@ function makeGitHub(
         conclusion: null,
         url: entry.target_url ?? undefined,
       })),
-    ];
+    ] satisfies CiCheck[];
+
+    return { checks, complete };
+  });
+
+  const pullChecks = Effect.fn("GitHub.pullChecks")(function* (repository: string, number: number) {
+    const root = `/repos/${repository}`;
+    const connected = yield* read();
+
+    const pull = yield* ciRead(repository, `${root}/pulls/${number}`).pipe(
+      Effect.flatMap(decode(PullHead)),
+    );
+
+    const { checks } = yield* headChecks(repository, pull.head.sha);
+
+    const state: PullRequestState =
+      pull.merged || pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open";
 
     const result: PullChecks = {
       state,
@@ -3605,12 +4081,17 @@ function makeGitHub(
 
     if (pull.base) result.baseRef = pull.base.ref;
 
-    // As reviewEvent decides: a head in another repository, or a deleted one (null), isn't reviewed.
+    // As reviewEvent decides: a head in another repository, or a deleted one (null), isn't reviewed,
+    // and a draft is reviewed only while this App opened it (a session's PR is reviewed as a draft).
     const fork =
       pull.head.repo !== undefined &&
       pull.head.repo?.full_name.toLowerCase() !== repository.toLowerCase();
 
-    if (pull.draft === true || fork) result.unreviewable = true;
+    const sessionOwned =
+      pull.user !== undefined &&
+      pull.user.login.toLowerCase() === `${connected.app.slug}[bot]`.toLowerCase();
+
+    if ((pull.draft === true && !sessionOwned) || fork) result.unreviewable = true;
 
     return result;
   });

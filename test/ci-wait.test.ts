@@ -158,6 +158,9 @@ type FakeGitHub = {
     /** REST's mergeable and mergeable_state; unset reads as clean. */
     mergeable?: boolean | null;
     mergeableState?: string;
+    /** Whether it is a draft, and who opened it: a Dolly session's PR, unless a test changes it. */
+    draft?: boolean;
+    user?: string;
   };
   checks: Check[];
   run?: Run;
@@ -312,7 +315,7 @@ function fakeGitHub(url: URL, init?: RequestInit) {
         repository: {
           pullRequest: {
             state: github.pull.merged ? "MERGED" : github.pull.state.toUpperCase(),
-            isDraft: false,
+            isDraft: github.pull.draft === true,
             title: "Fix",
             additions: 1,
             deletions: 1,
@@ -412,6 +415,8 @@ function fakeGitHub(url: URL, init?: RequestInit) {
     return Response.json({
       state: github.pull.state,
       merged: github.pull.merged,
+      draft: github.pull.draft === true,
+      user: { login: github.pull.user ?? "dolly-test[bot]" },
       mergeable: github.pull.mergeable ?? true,
       mergeable_state: github.pull.mergeableState ?? "clean",
       base: { ref: "main" },
@@ -1131,6 +1136,67 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
   expect(wakes[1]).toContain("still hasn't posted on ccccccc");
 });
 
+it("waits for the automatic review on a draft a session opened, like any other pull request", async () => {
+  const created = await SELF.fetch("https://worker/api/automations", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Review pull requests",
+      prompt: "Review it.",
+      event: "pull_request",
+    }),
+  });
+
+  expect(created.status).toBe(201);
+  // The session's pull request opens as a draft; its checks run anyway, and its review does too.
+  github.pull.draft = true;
+  github.checks = [done("lint", "success"), done("test", "success")];
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
+
+  // Checks pass, but the review of this draft hasn't posted: the wait still holds.
+  for (const ms of [20_000, 55_000, 90_000, 125_000, 160_000]) await at(ms);
+  expect(wakes).toHaveLength(0);
+  expect((await wait(id))?.last_seen).toContain("waiting for the automatic review");
+
+  // The review lands on the draft's head: that settles it.
+  github.reviews = [automaticReview(61, head, "Draft: not ready to merge.")];
+  await at(195_000);
+  await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
+  expect(wakes[0]).toContain("checks passed; new review feedback on aaaaaaa");
+});
+
+it("doesn't wait for a review that never comes on someone else's draft", async () => {
+  const created = await SELF.fetch("https://worker/api/automations", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Review pull requests",
+      prompt: "Review it.",
+      event: "pull_request",
+    }),
+  });
+
+  expect(created.status).toBe(201);
+  // A person's draft waits for ready_for_review, so nothing is coming: passing checks settle.
+  github.pull.draft = true;
+  github.pull.user = "trusted";
+  github.checks = [done("lint", "success"), done("test", "success")];
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
+
+  for (const ms of [20_000, 55_000, 90_000]) await at(ms);
+  await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
+  expect(wakes[0]).toContain("passed · PR #8: checks passed");
+  expect(wakes[0]).not.toContain("waiting for the automatic review");
+});
+
 it("another reviewer's feedback while the automatic review is awaited doesn't settle the checks", async () => {
   const created = await SELF.fetch("https://worker/api/automations", {
     method: "POST",
@@ -1250,6 +1316,11 @@ it("opening a pull request subscribes the session to its checks, unasked", async
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
   expect(wakes[0]).toContain("failed · PR #8");
   expect(wakes[0]).toContain("This is the pull request you opened in this session.");
+  // The session marks the pull request ready before it calls it ready, and puts it back when it
+  // stops being ready: a draft never is ready.
+  expect(wakes[0]).toContain("then mark it ready with github mark_pull_request_ready");
+  expect(wakes[0]).toContain("a pull request in draft is not ready however green its checks are");
+  expect(wakes[0]).toContain("put it back with github convert_pull_request_to_draft");
 });
 
 it("opening a pull request leaves an explicit wait in place", async () => {
@@ -1651,6 +1722,26 @@ it("marks a session whose own pull request is ready to merge, until the owner op
   github.pull = { ...github.pull, sha: "b".repeat(40) };
   await webhook("pull_request", {
     action: "synchronize",
+    number: 8,
+    pull_request: { merged: false, head: { sha: github.pull.sha } },
+  });
+  await expect
+    .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
+    .toBe("pr_ready");
+
+  // A draft is not ready to merge, however green its checks are: pr_ready means what it says.
+  github.pull = { ...github.pull, draft: true };
+  await webhook("pull_request", {
+    action: "ready_for_review",
+    number: 8,
+    pull_request: { merged: false, head: { sha: github.pull.sha } },
+  });
+  await expect.poll(async () => (await listed())?.attention, { timeout: 6000 }).toBeUndefined();
+
+  // Marked ready without a new head, it is.
+  github.pull = { ...github.pull, draft: false };
+  await webhook("pull_request", {
+    action: "ready_for_review",
     number: 8,
     pull_request: { merged: false, head: { sha: github.pull.sha } },
   });
