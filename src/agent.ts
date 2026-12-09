@@ -428,7 +428,7 @@ import {
   FALLBACK_ENTRY,
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
-import { sessionObjectName } from "./session-home";
+import { homeKey, sessionObjectName } from "./session-home";
 
 /** The model a new conversation starts with before its creator configures its own. */
 function placeholderModel(stored: string | null) {
@@ -461,9 +461,6 @@ export type AdoptInput = {
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
-
-/** `owner`'s index of which object hosts a public session ID (nothing writes it yet). */
-const HOME_PREFIX = "home:";
 
 /** The secrets, redaction fingerprint and chief one list build reads once. */
 type SessionListSnapshot = {
@@ -1040,13 +1037,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The object that hosts `publicId`, as recorded under `home:<publicId>` when it was spawned.
-   * Nothing writes that key yet: every session is still hosted here under `owner`.
+   * The object that hosts the session `id` names, as recorded under `home:<public id>` when it was
+   * spawned. `id` is whatever a request carries: a public ID or the session's conversation ID,
+   * whose alias is resolved here, so a caller never has to tell the two apart. Nothing writes that
+   * key yet: every session is still hosted here under `owner`, so this answers `undefined`.
    */
-  async homeOf(publicId: string) {
+  async homeOf(id: string) {
     this.ownerOnly();
 
-    return this.ctx.storage.get<string>(`${HOME_PREFIX}${publicId}`);
+    const alias = /^\d+$/.test(id)
+      ? await this.ctx.storage.get<string>(`session-alias:${id}`)
+      : undefined;
+
+    return this.ctx.storage.get<string>(homeKey(alias ?? id));
   }
 
   /**
