@@ -1,0 +1,263 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject, SELF } from "cloudflare:test";
+import { expect, it, vi } from "vite-plus/test";
+import { HOUR_KEY_PREFIX, RowsMeter, type RowsReport } from "../src/rows-meter";
+import { headers, signIn } from "./session";
+
+/**
+ * The meter on a real Durable Object SQLite storage. A fresh object keeps the Agent instance's own
+ * accounting out of the counts: each test's meter sees only its own statements.
+ */
+async function withMeter<T>(
+  run: (meter: RowsMeter, storage: DurableObjectStorage) => Promise<T> | T,
+): Promise<T> {
+  return runInDurableObject(
+    env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),
+    async (_agent, state) => run(new RowsMeter(state.storage), state.storage),
+  );
+}
+
+const sortedByKey = <T extends { key: string }>(keys: readonly T[]) =>
+  [...keys].sort((a, b) => a.key.localeCompare(b.key));
+
+/** What the engine itself reports for a statement, as the oracle the meter must match. */
+function oracle(sql: SqlStorage) {
+  const total = { statements: 0, rowsRead: 0, rowsWritten: 0 };
+
+  return {
+    total,
+    exec(query: string, ...bindings: SqlStorageValue[]) {
+      const cursor = sql.exec(query, ...bindings);
+
+      cursor.toArray();
+      total.statements += 1;
+      total.rowsRead += cursor.rowsRead;
+      total.rowsWritten += cursor.rowsWritten;
+    },
+  };
+}
+
+it("counts the engine's own rowsRead/rowsWritten and executes no SQL of its own", async () => {
+  await withMeter(async (meter, storage) => {
+    const expected = oracle(storage.sql);
+
+    const statements = (table: string): { sql: string; bindings: SqlStorageValue[] }[] => [
+      { sql: `CREATE TABLE ${table} (x INTEGER)`, bindings: [] },
+      ...[0, 1, 2, 3, 4].map((x) => ({
+        sql: `INSERT INTO ${table} (x) VALUES (?)`,
+        bindings: [x],
+      })),
+      { sql: `SELECT x FROM ${table}`, bindings: [] },
+    ];
+
+    // The same statements on two identical tables: one through the meter, one straight at the
+    // engine, whose cursor counters are the oracle the meter must reproduce exactly.
+    for (const { sql, bindings } of statements("meter_probe"))
+      meter.sql.exec(sql, ...bindings).toArray();
+
+    for (const { sql, bindings } of statements("meter_oracle")) expected.exec(sql, ...bindings);
+
+    const keys = meter.snapshot().keys;
+
+    const totals = keys.reduce(
+      (sum, key) => ({
+        statements: sum.statements + key.statements,
+        rowsRead: sum.rowsRead + key.rowsRead,
+        rowsWritten: sum.rowsWritten + key.rowsWritten,
+      }),
+      { statements: 0, rowsRead: 0, rowsWritten: 0 },
+    );
+
+    // Seven statements, one per call: the meter runs none of its own.
+    expect(totals).toEqual(expected.total);
+    expect(totals.statements).toBe(7);
+    expect(keys.map((key) => key.statement).sort()).toEqual([
+      "create table meter_probe",
+      "insert meter_probe",
+      "select meter_probe",
+    ]);
+    expect(keys.find((key) => key.statement === "select meter_probe")?.rowsRead).toBe(5);
+  });
+});
+
+it("settles rows as a cursor is consumed, and counts what an abandoned cursor wrote", async () => {
+  await withMeter(async (meter, storage) => {
+    meter.sql.exec("CREATE TABLE meter_cursor (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_cursor (x) VALUES (1), (2), (3), (4)");
+
+    // A cursor only partly consumed: `next()` then `toArray()` read the rest.
+    const cursor = meter.sql.exec<{ x: number }>("SELECT x FROM meter_cursor");
+
+    expect(cursor.next().done).toBe(false);
+    expect(cursor.toArray()).toHaveLength(3);
+
+    const read = meter.snapshot().keys.find((key) => key.statement === "select meter_cursor");
+    const engine = storage.sql.exec("SELECT x FROM meter_cursor");
+
+    engine.toArray();
+    expect(read).toMatchObject({ statements: 1, rowsRead: engine.rowsRead, rowsWritten: 0 });
+
+    // Never consumed: the write it already did still counts, exactly as the engine reports it.
+    meter.sql.exec("CREATE TABLE meter_writes (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_writes (x) VALUES (1), (2), (3), (4)");
+    storage.sql.exec("CREATE TABLE engine_writes (x INTEGER)");
+    storage.sql.exec("INSERT INTO engine_writes (x) VALUES (1), (2), (3), (4)");
+    meter.sql.exec("DELETE FROM meter_writes WHERE x = 4");
+
+    const deleted = storage.sql.exec("DELETE FROM engine_writes WHERE x = 4");
+
+    deleted.toArray();
+
+    const written = meter.snapshot().keys.find((key) => key.statement === "delete meter_writes");
+
+    expect(written).toMatchObject({ statements: 1, rowsWritten: deleted.rowsWritten });
+    expect(written?.rowsRead).toBe(deleted.rowsRead);
+  });
+});
+
+it("flushes one key-value entry for the hour, logs one line, and writes nothing when idle", async () => {
+  await withMeter(async (meter, storage) => {
+    const logged: string[] = [];
+
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+
+    meter.sql.exec("CREATE TABLE meter_flush (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_flush (x) VALUES (1)");
+
+    const counted = meter.snapshot().keys;
+
+    const statements = counted.reduce((sum, key) => sum + key.statements, 0);
+
+    await meter.flush();
+    log.mockRestore();
+
+    expect(meter.snapshot().keys).toHaveLength(0);
+
+    const lines = logged.filter((line) => line.includes('"event":"rows_read"'));
+
+    // SAFETY: the line is the meter's own JSON, written by the flush above.
+    const line = JSON.parse(lines[0] ?? "{}") as {
+      window_s: number;
+      total: { statements: number };
+      top: { statement: string }[];
+    };
+
+    expect(lines).toHaveLength(1);
+    expect(statements).toBe(2);
+    expect(line.total.statements).toBe(statements);
+    expect(line.window_s).toBeGreaterThanOrEqual(1);
+    expect(line.top.map((entry) => entry.statement).sort()).toEqual([
+      "create table meter_flush",
+      "insert meter_flush",
+    ]);
+
+    // ONE key-value entry for the hour, holding the same window.
+    const stored = [
+      ...(
+        await storage.list<{ total: { statements: number } }>({ prefix: HOUR_KEY_PREFIX })
+      ).values(),
+    ];
+
+    expect(stored).toHaveLength(1);
+    expect(stored[0].total.statements).toBe(statements);
+
+    // Nothing counted since the last flush: no second write, no second line.
+    await meter.flush();
+    expect((await storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(1);
+  });
+});
+
+it("attributes statements across an await to the scope, and the rest to unscoped", async () => {
+  await withMeter(async (meter) => {
+    meter.sql.exec("CREATE TABLE meter_scope (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_scope (x) VALUES (1), (2), (3)");
+
+    await meter.scope("test:awaited", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      meter.sql.exec("SELECT x FROM meter_scope").toArray();
+    });
+    meter.sql.exec("SELECT x FROM meter_scope").toArray();
+
+    expect(sortedByKey(meter.snapshot().keys)).toEqual([
+      {
+        key: "test:awaited|select meter_scope",
+        caller: "test:awaited",
+        statement: "select meter_scope",
+        statements: 1,
+        rowsRead: 3,
+        rowsWritten: 0,
+      },
+      {
+        key: "unscoped|create table meter_scope",
+        caller: "unscoped",
+        statement: "create table meter_scope",
+        statements: 1,
+        rowsRead: 1,
+        rowsWritten: 2,
+      },
+      {
+        key: "unscoped|insert meter_scope",
+        caller: "unscoped",
+        statement: "insert meter_scope",
+        statements: 1,
+        rowsRead: 0,
+        rowsWritten: 3,
+      },
+      {
+        key: "unscoped|select meter_scope",
+        caller: "unscoped",
+        statement: "select meter_scope",
+        statements: 1,
+        rowsRead: 3,
+        rowsWritten: 0,
+      },
+    ]);
+  });
+});
+
+it("labels the sessions list route on the Agent object", async () => {
+  await signIn();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent.sessionsPage("all");
+
+    expect(agent["rows"].snapshot().keys.some((key) => key.caller === "route:sessions")).toBe(true);
+  });
+});
+
+it("serves the aggregate from the owner-only debug route", async () => {
+  await signIn();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const meter = agent["rows"];
+
+    meter.sql.exec("CREATE TABLE meter_route (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_route (x) VALUES (1)");
+    meter.sql.exec("SELECT x FROM meter_route").toArray();
+    await meter.flush();
+  });
+
+  expect((await SELF.fetch("https://worker/api/debug/rows?hours=1")).status).toBe(401);
+
+  expect((await SELF.fetch("https://worker/api/debug/rows?hours=0", { headers })).status).toBe(400);
+
+  const response = await SELF.fetch("https://worker/api/debug/rows?hours=1", { headers });
+
+  expect(response.status).toBe(200);
+
+  const report = await response.json<RowsReport>();
+  const hour = report.hours.at(-1);
+
+  expect(report.since).toBeTypeOf("string");
+  expect(hour).toBeDefined();
+  expect(
+    hour?.keys.some((key) => key.statement === "select meter_route" && key.rowsRead === 1),
+  ).toBe(true);
+
+  // Sorted by rowsRead, most rows first.
+  const rowsRead = (hour?.keys ?? []).map((key) => key.rowsRead);
+
+  expect(rowsRead).toEqual([...rowsRead].sort((a, b) => b - a));
+});
