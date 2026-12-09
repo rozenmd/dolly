@@ -841,12 +841,17 @@ export class Agent extends DurableObject<Env> {
   /** One adoption at a time: concurrent spawns must not each create a conversation. */
   private readonly adoptionPermit = Semaphore.makeUnsafe(1);
   /**
-   * One remote create at a time. A create reads its spawn key before it writes it, so two concurrent
-   * creates for one key (the route called twice with the same request id) would otherwise mint two
-   * public IDs and deliver two first prompts. Spawns are user actions, so one permit for all of them
-   * costs nothing and needs no per-key bookkeeping.
+   * One remote create at a time **per spawn key**. A create reads its spawn key before it writes
+   * it, so two concurrent creates for one key (the route called twice with the same request id)
+   * would otherwise mint two public IDs and deliver two first prompts. Keyed rather than global
+   * because a create holds it across two RPCs to the child's object: one wedged object must not hold
+   * up every other spawn. An entry lives while creates for its key are in flight and goes with the
+   * last of them.
    */
-  private readonly remoteCreatePermit = Semaphore.makeUnsafe(1);
+  private readonly remoteCreatePermits = new Map<
+    string,
+    { permit: Semaphore.Semaphore; users: number }
+  >();
   /** `hasHomes()`'s answer for this instance: the flag is only ever set, so a miss is re-read. */
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
@@ -1322,6 +1327,33 @@ export class Agent extends DurableObject<Env> {
    * key behind (nothing is deleted, and they are what a retry repairs); the spawn record stays as
    * the failure's own trace.
    */
+  /**
+   * The permit for one spawn key, plus the release its holder owes: the entry (and the map slot) is
+   * gone once no create for that key is in flight. Acquiring and releasing are synchronous, so a
+   * create starting after the last release gets a fresh permit rather than a deleted one.
+   */
+  private remoteCreatePermit(spawnKey: string) {
+    let entry = this.remoteCreatePermits.get(spawnKey);
+
+    if (entry === undefined) {
+      entry = { permit: Semaphore.makeUnsafe(1), users: 0 };
+      this.remoteCreatePermits.set(spawnKey, entry);
+    }
+
+    const held = entry;
+
+    held.users += 1;
+
+    return {
+      permit: held.permit,
+      done: () => {
+        held.users -= 1;
+
+        if (held.users === 0) this.remoteCreatePermits.delete(spawnKey);
+      },
+    };
+  }
+
   private createRemoteSession(input: {
     spawnKey: string;
     parentPublicId: string;
@@ -1335,11 +1367,16 @@ export class Agent extends DurableObject<Env> {
   }): Promise<{ publicId: string } | { error: string }> {
     this.ownerOnly();
 
-    // Serialised: the spawn key is read before it is written, so concurrent creates for one key
-    // would mint two children. The second waits, then finds the record and answers it.
-    return Effect.runPromise(
-      this.remoteCreatePermit.withPermit(Effect.promise(() => this.createRemoteChild(input))),
+    // Serialised per spawn key: the key is read before it is written, so concurrent creates for one
+    // key would mint two children. The second waits, then finds the record and answers it. Creates
+    // for other keys run in parallel, so one slow child object delays only its own spawn.
+    const { permit, done } = this.remoteCreatePermit(
+      spawnKeyFor(input.parentPublicId, input.spawnKey),
     );
+
+    return Effect.runPromise(
+      permit.withPermit(Effect.promise(() => this.createRemoteChild(input))),
+    ).finally(done);
   }
 
   private async createRemoteChild(input: {
