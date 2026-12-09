@@ -326,10 +326,12 @@ for (const viewport of [
     await page.getByRole("option", { name: "Low" }).click();
 
     // The worker fallback is the session's own settings: the right route, the right keys.
-    expect(value.workerChanges).toEqual([
-      { id: "orch", body: { workerFallbackModel: "claude-opus-5-5" } },
-      { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
-    ]);
+    await expect
+      .poll(() => value.workerChanges)
+      .toEqual([
+        { id: "orch", body: { workerFallbackModel: "claude-opus-5-5" } },
+        { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
+      ]);
 
     // Saved on the server: reopening the menu shows both.
     await openWorkers(page);

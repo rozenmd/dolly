@@ -192,6 +192,7 @@ export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
   "read_pull_request",
   "list_pull_request_files",
   "list_pull_request_comments",
+  "list_pull_request_images",
   "read_pull_request_checks",
   "list_workflow_jobs",
   "read_job_log",

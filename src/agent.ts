@@ -142,6 +142,7 @@ import {
   SLACK_SENDER_RULE,
   SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
+  slackMessageRouted,
   slackOriginOf,
   slackSenderAllowed,
 } from "./slack-chief";
@@ -1250,23 +1251,54 @@ export class Agent extends DurableObject<Env> {
       name: "github",
       description:
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, closes, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate reviews. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       replay: "unsafe",
       executionMode: "sequential",
-      execute: (input: typeof GitHubRequest.Type, api) =>
+      execute: (input: typeof GitHubRequest.Type, api, context) =>
         Effect.runPromise(
           Schema.decodeUnknownEffect(GitHubRequest)(input).pipe(
             Effect.orDie,
             Effect.flatMap((parsed) =>
               Effect.tryPromise({
-                try: () => this.githubForSession(api.conversationId, parsed),
+                try: async () => {
+                  // Whether this session's model takes images is known here, not in the Worker's
+                  // GitHub service: a text-only model gets the list, never an image block.
+                  const agent = await api.agent(context);
+
+                  const model = agent.model
+                    ? api.models.getModel(agent.model.provider, agent.model.modelId)
+                    : undefined;
+
+                  // A URL in an untrusted body must not be able to carry a stored secret out, as
+                  // web_fetch refuses it (web-fetch.ts); only an image read needs them.
+                  const secrets =
+                    parsed.operation.action === "list_pull_request_images"
+                      ? await Effect.runPromise(this.credentials.secrets)
+                      : [];
+
+                  return this.githubForSession(api.conversationId, parsed, {
+                    canViewImages: model?.input.includes("image") === true,
+                    secrets,
+                  });
+                },
                 catch: toolError,
               }),
             ),
             Effect.map((result) => ({
-              output: [{ type: "text" as const, text: JSON.stringify(result) }],
+              output: [
+                { type: "text" as const, text: JSON.stringify(result) },
+                // A pull request's images, as the pictures themselves: the same r2:// references
+                // the preview tool returns, hydrated for one request by resolveAttachments.
+                ...(result.ok && result.result.kind === "pull_request_images"
+                  ? result.result.data.images.flatMap((image) =>
+                      image.image && image.mime_type
+                        ? [{ type: "image" as const, mimeType: image.mime_type, data: image.image }]
+                        : [],
+                    )
+                  : []),
+              ],
             })),
           ),
         ),
@@ -3375,7 +3407,11 @@ export class Agent extends DurableObject<Env> {
     return run;
   }
 
-  private async githubForSession(id: ConversationId, input: typeof GitHubRequest.Type) {
+  private async githubForSession(
+    id: ConversationId,
+    input: typeof GitHubRequest.Type,
+    options: { canViewImages?: boolean; secrets?: readonly string[] } = {},
+  ) {
     const workspace = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
 
     if (isReadOnly(workspace)) {
@@ -3421,8 +3457,10 @@ export class Agent extends DurableObject<Env> {
     }
 
     // The draft-state operations let a pull request's own session, its parent or the chief change
-    // it, so the tool is told which session is asking and how to walk that ownership edge.
+    // it, so the tool is told which session is asking and how to walk that ownership edge; the
+    // image read forwards whether this model can see pictures and the secrets to redact.
     const reply = await this.githubExecute(input, {
+      ...options,
       caller: id,
       parentOf: (session) => this.sessionParent(session),
     });
@@ -4049,19 +4087,37 @@ export class Agent extends DurableObject<Env> {
     // A thread an earlier run carried (it ended without text) is owed to the Slack message that
     // run was answering: only a run answering a message in that thread may claim it. An expired
     // one still asks for a task, which clears it without posting.
-    const carried = Object.values(
-      (await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT))?.carried ?? {},
-    ).some(
+    const state = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+    const now = Date.now();
+
+    const carried = Object.values(state?.carried ?? {}).some(
       (thread) =>
         direct.has(slackThreadKey(thread.channel, thread.threadTs)) ||
-        Date.now() - thread.at >= SLACK_THREAD_QUIET_MS,
+        now - thread.at >= SLACK_THREAD_QUIET_MS,
+    );
+
+    // Whether work this thread's messages routed is still to come, so a run that ends without
+    // text leaves the thread carried instead of answering it with Dolly's own line. It is asked by
+    // thread, not by message: a turn's routing is recorded against the newest message it answered
+    // (slackOriginOf), and a run can answer several queued messages of one thread.
+    const routed = new Set(
+      messages
+        .filter((message) => slackMessageRouted(state, message, now))
+        .map((message) => slackThreadKey(message.channel, message.threadTs)),
     );
 
     // Used before the relay runs, so nothing the next run answers can reuse them.
     await this.consumeSlackOrigins(origins);
 
     return threads.length || messages.length || carried
-      ? runEndTask(this.slackRelayTask, { answer: run.answer, threads, direct: messages })
+      ? runEndTask(this.slackRelayTask, {
+          answer: run.answer,
+          threads,
+          direct: messages.map((message) => ({
+            ...message,
+            routed: routed.has(slackThreadKey(message.channel, message.threadTs)),
+          })),
+        })
       : undefined;
   }
 
@@ -4160,6 +4216,7 @@ export class Agent extends DurableObject<Env> {
         const admitted = yield* admitSlackToChief(
           this.harness,
           this.slackTask,
+          this.slackReplyTask,
           chief.conversation,
           {
             kind: parsed.kind,
