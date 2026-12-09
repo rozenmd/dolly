@@ -58,10 +58,13 @@ async function seed() {
         for (let entry = 0; entry < ENTRIES; entry += 1) {
           const at = BASE + (session * ENTRIES + entry) * 60_000;
           const rare = session === 5 && entry === 3 ? " alpha" : "";
+          const bounded = session === 0 && entry < 5 ? " bravo" : "";
 
           await tx.appendEntry(conversation.id, {
             kind: "pi.user",
-            model: [user(`session ${session} entry ${entry} notes common words${rare}`, at)],
+            model: [
+              user(`session ${session} entry ${entry} notes common words${rare}${bounded}`, at),
+            ],
           });
           await tx.appendEntry(conversation.id, {
             kind: "pi.assistant",
@@ -175,6 +178,40 @@ it("answers a search and indexedThrough without reading the whole index", async 
 
   // indexedThrough() is one row, not a scan of the index.
   expect(through.rowsRead).toBeLessThanOrEqual(4);
+});
+
+it("reports the same total at every paging boundary", async () => {
+  await seed();
+
+  const pages = [
+    { limit: 10, offset: 0 },
+    { limit: 5, offset: 0 },
+    { limit: 2, offset: 0 },
+    { limit: 2, offset: 2 },
+    { limit: 2, offset: 4 },
+    { limit: 1, offset: 5 },
+    { limit: 2, offset: 6 },
+  ];
+
+  const answered = [];
+
+  for (const { limit, offset } of pages) {
+    const result = await reads((index) => index.search(filter("bravo", offset, limit)));
+
+    answered.push([limit, offset, result.value.total, result.value.hits.length]);
+  }
+
+  // Five parts hold the word. A short page ends the results (the total comes from it), a full page
+  // counts them, and a page past the end still reports the real total rather than its offset.
+  expect(answered).toEqual([
+    [10, 0, 5, 5],
+    [5, 0, 5, 5],
+    [2, 0, 5, 2],
+    [2, 2, 5, 2],
+    [2, 4, 5, 1],
+    [1, 5, 5, 0],
+    [2, 6, 5, 0],
+  ]);
 });
 
 it("keeps the newest indexed time when a write lands before the first read after upgrade", async () => {

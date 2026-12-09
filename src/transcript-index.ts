@@ -507,6 +507,8 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
 
   const reachedEnd = rows.length < filter.limit && (rows.length > 0 || filter.offset === 0);
 
+  // Counting over the FTS index alone is exact because text rows are only ever added: the join
+  // could only drop a row for a deleted part, which never happens.
   const total = reachedEnd
     ? filter.offset + rows.length
     : (sql
