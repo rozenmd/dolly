@@ -1,4 +1,5 @@
 import { env as bindings } from "cloudflare:workers";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app from "../src/index";
 import {
@@ -9,6 +10,7 @@ import {
   sessionObjectName,
 } from "../src/session-home";
 import type { Env } from "../src/env";
+import { signIn } from "./session";
 
 /**
  * The routing seam: one Durable Object per session, with `owner` as the control plane. Nothing
@@ -20,6 +22,9 @@ import type { Env } from "../src/env";
 const TOKEN = "test-session-token";
 
 const headers = { Cookie: `__Host-dolly-session=${TOKEN}` };
+
+/** The control plane, as the Worker addresses it. */
+const owner = () => bindings.AGENT.getByName("owner");
 
 type Served = { object: string; operation: string };
 
@@ -115,8 +120,6 @@ const call = (env: Env, path: string, init: RequestInit = {}) => {
   );
 };
 
-beforeEach(resetSessionHomes);
-
 afterEach(() => {
   resetSessionHomes();
   vi.useRealTimers();
@@ -143,6 +146,8 @@ describe("session object names", () => {
 });
 
 describe("agentFor", () => {
+  beforeEach(() => resetSessionHomes(true));
+
   it("returns the object owner recorded, or owner when it recorded none", async () => {
     const { env } = fakeAgent(new Map([["90001", "session-90001"]]));
 
@@ -185,6 +190,8 @@ describe("agentFor", () => {
 });
 
 describe("Worker routes through a session's home", () => {
+  beforeEach(() => resetSessionHomes(true));
+
   const homes = () =>
     new Map([
       ["90001", "session-90001"],
@@ -285,7 +292,7 @@ describe("Worker routes through a session's home", () => {
     ]);
   });
 
-  it("asks owner for a session's home once per request at most, and not again while cached", async () => {
+  it("asks owner for a session's home once, not once per request", async () => {
     const { env, lookups } = fakeAgent(homes());
 
     for (let i = 0; i < 3; i++) expect((await call(env, "/api/sessions/90003")).status).toBe(200);
@@ -294,5 +301,121 @@ describe("Worker routes through a session's home", () => {
 
     // One lookup per session, not one per request: the positive is permanent, the negative fresh.
     expect(lookups).toEqual(["90003", "90004"]);
+  });
+});
+
+describe("Worker routes through a real Agent object", () => {
+  beforeEach(() => resetSessionHomes(true));
+
+  /** A model connection, so creating a session over HTTP succeeds (as test/chief.test.ts does). */
+  const connectOpenAI = () =>
+    runInDurableObject(owner(), (_, state) =>
+      state.storage.put("credential:openai", {
+        type: "oauth",
+        access: `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`,
+        refresh: "test-refresh",
+        expires: Date.now() + 3_600_000,
+      }),
+    );
+
+  it("serves a session from owner until owner records a home, then from that object", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id } = await created.json<{ id: string }>();
+    const transcript = () => SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+
+    // No home recorded: this is the control plane's copy, exactly as today.
+    expect((await transcript()).status).toBe(200);
+
+    // A later change records the home when it creates the session's object; nothing else moves the
+    // session. Writing the key here is what that change writes.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put(homeKey(id), sessionObjectName(id)),
+    );
+
+    // The answer "no home" is cached briefly, so the request still reaches owner for a moment.
+    expect((await transcript()).status).toBe(200);
+
+    // The object named `session-<id>` hosts nothing yet, so the route's own 404 proves the request
+    // stopped going to owner's copy.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 6_000));
+
+    expect((await transcript()).status).toBe(404);
+  });
+});
+
+describe("with the programme's switch off", () => {
+  it("answers with owner and asks it nothing", async () => {
+    // resetSessionHomes with no argument is the production default: nothing records a home yet.
+    resetSessionHomes();
+
+    const { env, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
+
+    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+      '"object":"owner"',
+    );
+
+    // Not even a lookup: an inert seam costs nothing.
+    expect(lookups).toEqual([]);
+  });
+
+  it("serves every session route from owner, with no home lookup", async () => {
+    resetSessionHomes();
+
+    const { env, served, lookups } = fakeAgent(new Map([["90001", "session-90001"]]));
+
+    expect((await call(env, "/api/sessions/90001")).status).toBe(200);
+    expect(
+      (
+        await call(env, "/api/sessions/90001/messages", {
+          method: "POST",
+          body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+        })
+      ).status,
+    ).toBe(202);
+
+    expect(lookups).toEqual([]);
+    expect(served).toEqual([
+      { object: "owner", operation: "transcript" },
+      { object: "owner", operation: "prompt" },
+    ]);
+  });
+});
+
+describe('a cached "no home" gates reads only', () => {
+  beforeEach(() => resetSessionHomes(true));
+
+  it("sends a message and an abort to a home recorded a moment ago", async () => {
+    const homes = new Map<string, string>();
+    const { env, served, lookups } = fakeAgent(homes);
+
+    // A read records "no home" for a few seconds.
+    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
+    expect(lookups).toEqual(["90005"]);
+
+    // The session now has a home: a read may still reach owner for a moment, but a write may not,
+    // because a message sent to owner would never reach the session.
+    homes.set("90005", "session-90005");
+
+    const message = await call(env, "/api/sessions/90005/messages", {
+      method: "POST",
+      body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    });
+
+    expect(message.status).toBe(202);
+    expect(served).toContainEqual({ object: "session-90005", operation: "prompt" });
+
+    expect((await call(env, "/api/sessions/90005/abort", { method: "POST" })).status).toBe(200);
+    expect(served).toContainEqual({ object: "session-90005", operation: "abort" });
+
+    // The write found the home, so reads are routed correctly from now on without asking again.
+    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
+    expect(served.at(-1)).toEqual({ object: "session-90005", operation: "transcript" });
   });
 });

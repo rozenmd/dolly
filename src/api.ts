@@ -14,10 +14,11 @@ function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
 
   // Only what a session object can already serve on its own is routed to the object that serves
-  // that session (session-home.ts): its transcript, history, prompts, a new message and abort.
-  // Everything else below stays on `owner`, which owes the session-side state it needs first: the
-  // row and `session-meta:<id>` (list row, rename, archive, settings), the child registry, the
-  // scheduler and CI waits, and the submission queue with its alarm.
+  // that session (session-home.ts): its transcript, history, prompts, a new message and abort. A
+  // message and an abort are writes: they must reach the object that hosts the session, so they
+  // never trust a cached "no home". Everything else below stays on `owner`, which owes the
+  // session-side state it needs first: the row and `session-meta:<id>` (list row, rename, archive,
+  // settings), the child registry, the scheduler and CI waits, and the queue with its alarm.
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -70,7 +71,7 @@ function makeAgentApi(env: Env) {
           "agent.prompt",
           async () =>
             await (
-              await agentFor(env, id)
+              await agentFor(env, id, { write: true })
             ).prompt(id, content, requestId, images, documents, files),
         ),
     ),
@@ -92,7 +93,7 @@ function makeAgentApi(env: Env) {
       rpc("agent.ci-wait.cancel", async () => await agent.cancelCiWait(id)),
     ),
     abort: Effect.fn("AgentApi.abort")((id: string) =>
-      rpc("agent.abort", async () => await (await agentFor(env, id)).abort(id)),
+      rpc("agent.abort", async () => await (await agentFor(env, id, { write: true })).abort(id)),
     ),
     steerQueued: Effect.fn("AgentApi.steerQueued")((id: string, submissionId: number) =>
       rpc("agent.queue.steer", async () => await agent.steerQueued(id, submissionId)),
