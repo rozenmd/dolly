@@ -46,6 +46,12 @@ export const BACKFILL_DONE_KEY = "migration:transcript-index";
 const BACKFILL_CURSOR_KEY = "transcript-index:backfill-cursor";
 
 /**
+ * Meta key holding the newest `at` written to the index, so `indexedThrough()` reads one row
+ * instead of scanning the table. Rows are only ever added, so it never needs to go backwards.
+ */
+const LATEST_AT_KEY = "indexed-through";
+
+/**
  * Tools whose calls and results aren't indexed: the `dolly` tool's results are copies of other
  * sessions (read_session, search) or instance state (usage, listings), and its calls are past
  * searches, so indexing them would make every search find earlier searches for the same words.
@@ -177,6 +183,10 @@ export class TranscriptIndex {
       conversation_id INTEGER PRIMARY KEY,
       last_entry_id INTEGER NOT NULL
     )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS app_transcript_meta (
+      key TEXT PRIMARY KEY,
+      value INTEGER
+    )`);
   }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -243,11 +253,15 @@ export class TranscriptIndex {
     if (!entries.length) return;
 
     this.deps.storage.transactionSync(() => {
+      let latest: number | undefined;
+
       for (const entry of entries) {
         // History is fork-aware: an ancestor's entries are indexed under the ancestor.
         if (entry.conversationId !== conversationId) continue;
 
         for (const part of entryParts(entry, secrets)) {
+          if (part.at !== undefined) latest = Math.max(latest ?? part.at, part.at);
+
           const inserted = this.sql
             .exec<{ id: number }>(
               `INSERT INTO app_transcript_text (entry_id, seq, conversation_id, role, kind, tool, at, text)
@@ -272,6 +286,20 @@ export class TranscriptIndex {
               part.text,
             );
         }
+      }
+
+      if (latest !== undefined) {
+        // A page can be indexed before the first search after a deploy (the startup backfill
+        // resuming an older conversation). Seed the missing key from the rows already indexed, as
+        // the read path does, so the kept time never starts below the newest one in the index.
+        const through = this.indexedThrough();
+
+        this.sql.exec(
+          `INSERT INTO app_transcript_meta (key, value) VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = max(coalesce(value, excluded.value), excluded.value)`,
+          LATEST_AT_KEY,
+          Math.max(through ?? latest, latest),
+        );
       }
 
       this.sql.exec(
@@ -432,31 +460,38 @@ type HitRow = {
 export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   const where = ["app_transcript_fts MATCH ?"];
   const args: (string | number)[] = [filter.query];
+  // Set when the filter reads `app_transcript_text`; without it the count reads only the index.
+  let usesText = false;
 
   if (filter.conversations) {
     where.push("t.conversation_id IN (SELECT value FROM json_each(?))");
     args.push(JSON.stringify(filter.conversations));
+    usesText = true;
   }
 
   if (filter.since !== undefined) {
     where.push("t.at >= ?");
     args.push(filter.since);
+    usesText = true;
   }
 
   if (filter.until !== undefined) {
     where.push("t.at <= ?");
     args.push(filter.until);
+    usesText = true;
   }
 
-  where.push(`(${filter.roles.map((role) => ROLE_CLAUSES[role]).join(" OR ")})`);
+  // Asking for every role is the same as not filtering on them: the clauses cover every row.
+  if (!SEARCH_ROLES.every((role) => filter.roles.includes(role))) {
+    where.push(`(${filter.roles.map((role) => ROLE_CLAUSES[role]).join(" OR ") || "0"})`);
+    usesText = true;
+  }
 
   const from = `FROM app_transcript_fts JOIN app_transcript_text t ON t.id = app_transcript_fts.rowid
     WHERE ${where.join(" AND ")}`;
 
-  const total =
-    sql.exec<{ total: number }>(`SELECT count(*) AS total ${from}`, ...args).toArray()[0]?.total ??
-    0;
-
+  // One pass ranks and returns the page. A page shorter than asked for is the end of the
+  // results, so the total falls out of it; otherwise count the matches (once) for `total`.
   const rows = sql
     .exec<HitRow>(
       `SELECT t.conversation_id, t.entry_id, t.role, t.kind, t.tool, t.at, t.text,
@@ -469,6 +504,21 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
       filter.offset,
     )
     .toArray();
+
+  const reachedEnd = rows.length < filter.limit && (rows.length > 0 || filter.offset === 0);
+
+  // Counting over the FTS index alone is exact because text rows are only ever added: the join
+  // could only drop a row for a deleted part, which never happens.
+  const total = reachedEnd
+    ? filter.offset + rows.length
+    : (sql
+        .exec<{ total: number }>(
+          usesText
+            ? `SELECT count(*) AS total ${from}`
+            : `SELECT count(*) AS total FROM app_transcript_fts WHERE app_transcript_fts MATCH ?`,
+          ...(usesText ? args : [filter.query]),
+        )
+        .toArray()[0]?.total ?? 0);
 
   const hits: IndexHit[] = rows.map((row) => ({
     conversationId: row.conversation_id,
@@ -488,10 +538,34 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   return { total, hits };
 }
 
-/** When the newest indexed message was written; undefined for an empty index. */
+/**
+ * When the newest indexed message was written; undefined for an empty index.
+ *
+ * Reads the meta row that indexing keeps current. An object indexed before that row existed is
+ * seeded from `max(at)` once, by the first read or the first write after a deploy, whichever comes
+ * first: a single scan of the index, not one per search response, and no index on `at` to build
+ * (which would block the object on its first start after a deploy and add a write to every row
+ * from then on).
+ */
 export function indexedThrough(sql: SqlStorage) {
-  return (
-    sql.exec<{ at: number | null }>(`SELECT max(at) AS at FROM app_transcript_text`).toArray()[0]
-      ?.at ?? undefined
+  const read = () =>
+    sql
+      .exec<{ value: number | null }>(
+        `SELECT value FROM app_transcript_meta WHERE key = ?`,
+        LATEST_AT_KEY,
+      )
+      .toArray()[0];
+
+  const stored = read();
+
+  if (stored) return stored.value ?? undefined;
+
+  sql.exec(
+    `INSERT INTO app_transcript_meta (key, value)
+     VALUES (?, (SELECT max(at) FROM app_transcript_text))
+     ON CONFLICT (key) DO NOTHING`,
+    LATEST_AT_KEY,
   );
+
+  return read()?.value ?? undefined;
 }
