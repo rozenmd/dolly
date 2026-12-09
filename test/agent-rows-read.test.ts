@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { LiveDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
+import { LiveDoc, type ConversationId, type Cursor, type TaskId } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import { beforeEach, expect, it } from "vite-plus/test";
 import type { Agent } from "../src/agent";
@@ -389,8 +389,7 @@ async function markRunning(
 }
 
 /** Terminal task rows: every phase change of every session's history leaves one behind. */
-async function seedTaskHistory(agent: Agent, count: number) {
-  const storage = agent["ctx"].storage;
+async function seedTaskHistory(storage: DurableObjectStorage, count: number) {
   const first = TERMINAL_TASK_IDS;
 
   // One statement: 20k separate execs would make the seed, not the read, the slow part.
@@ -430,7 +429,7 @@ async function operations(agent: Agent, seeded: Seed): Promise<Report> {
     }),
   );
 
-  report["rowsChanged (one row)"] = await measure(() =>
+  report["rebuild of one stored row"] = await measure(() =>
     run((held) => held["rowsChanged"]("writer:running", [String(seeded.running[0])])),
   );
 
@@ -524,16 +523,17 @@ it("measures rows read per operation on a seeded object", async () => {
   expect(report["worker report (send_to_session)"]?.rowsRead).toBeGreaterThan(0);
 }, 120_000);
 
-it("measures how each operation grows with the object's history", async () => {
+it("keeps every operation within 1.5x of its no-history cost at 20,000 finished tasks", async () => {
   const lines: string[] = [];
+  const reports: Record<string, Report> = {};
 
-  const run = async (label: string, sessions: number, transcript: number, history: number) => {
+  const run = async (label: string, history: number) => {
     await reset();
     await signIn();
     await restart();
 
     const seeded = await runInDurableObject(OWNER(), async (held) => {
-      const seeded = await seed(held, sessions, transcript);
+      const seeded = await seed(held);
 
       await markRunning(held, seeded.running);
 
@@ -544,21 +544,308 @@ it("measures how each operation grows with the object's history", async () => {
 
     await runInDurableObject(OWNER(), (held) => held.sessionsPage("all"));
 
-    if (history) await runInDurableObject(OWNER(), (held) => seedTaskHistory(held, history));
+    if (history)
+      await runInDurableObject(OWNER(), (_, state) => seedTaskHistory(state.storage, history));
 
-    const report = await operations(agent, seeded);
-
-    lines.push(
-      `\n── ${label} (${sessions} sessions x ${transcript} entries, ${history} finished tasks)`,
-      table(report),
-    );
+    reports[label] = await operations(agent, seeded);
+    lines.push(`\n── ${label} (${history} finished tasks)`, table(reports[label]!));
   };
 
-  await run("baseline", SESSIONS, TRANSCRIPT, 0);
-  await run("double sessions", SESSIONS * 2, TRANSCRIPT, 0);
-  await run("double transcript", SESSIONS, TRANSCRIPT * 2, 0);
-  await run("20k finished tasks", SESSIONS, TRANSCRIPT, 20_000);
+  await run("baseline", 0);
+  await run("20k finished tasks", 20_000);
 
   console.log(lines.join("\n"));
-  expect(lines).toHaveLength(8);
-}, 600_000);
+
+  // The bound that fails on the unindexed scans: with 20,000 finished tasks they read 60,000 to
+  // 123,000 rows, where the no-history object reads a few hundred to a few thousand.
+  const base = reports["baseline"]!;
+  const history = reports["20k finished tasks"]!;
+
+  for (const [name, cost] of Object.entries(base)) {
+    const grew = history[name]?.rowsRead ?? 0;
+
+    expect(grew, `20k finished tasks: ${name}`).toBeLessThanOrEqual(
+      Math.round(cost.rowsRead * 1.5) + 50,
+    );
+  }
+}, 300_000);
+
+/** The SQL the library's `scanTasks` builds for a query, so a plan can be asked for it. */
+function taskScanSql(query: { status: string; conversationId?: number }) {
+  const clauses = ["id > -1"];
+  const params: (string | number)[] = [];
+
+  if (query.conversationId !== undefined) {
+    clauses.push("conversation_id = ?");
+    params.push(query.conversationId);
+  }
+
+  clauses.push("status = ?");
+  params.push(query.status);
+
+  // SAFETY: the placeholders the clauses added take exactly these bindings, then the page limit.
+  const bindings = [...params, 101] as never[];
+
+  return {
+    sql: `SELECT record FROM tasks WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`,
+    params: bindings,
+  };
+}
+
+it("reads only the status's rows for every live-task scan", async () => {
+  await restart();
+
+  const result = await runInDurableObject(OWNER(), async (held, state) => {
+    const seeded = await seed(held, 20, 20);
+
+    await markRunning(held, seeded.running.slice(0, 2));
+    // 20,000 finished tasks in the seeded conversation: what a busy object accumulates in weeks.
+    await seedTaskHistory(state.storage, 20_000);
+    await held.sessionsPage("all");
+
+    const exec = state.storage.sql.exec.bind(state.storage.sql);
+    const live = seeded.conversations[0]!;
+
+    const plan = (query: { status: string; conversationId?: number }) => {
+      const { sql, params } = taskScanSql(query);
+
+      return exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params)
+        .toArray()
+        .map((row) => row.detail)
+        .join("; ");
+    };
+
+    const scans = await measure(() =>
+      held["harness"].commit(async (tx) => {
+        const { scanLive, anyLive } = await import("../src/task-scans");
+        const rows: Record<string, number> = {};
+
+        // `runningSessions`, per status: every live task, not the object's history.
+        for (const status of ["running", "waiting", "sleeping"] as const)
+          rows[`scanLive {status: ${status}, background: false}`] = (
+            await scanLive(tx, { status, background: false })
+          ).items.length;
+
+        rows["scanLive {status: waiting, kind}"] = (
+          await scanLive(tx, { status: "waiting", kind: "app.first-message" })
+        ).items.length;
+
+        rows["anyLive {conversationId, status, background}"] = (await anyLive(tx, {
+          conversationId: live,
+          status: "running",
+          background: false,
+        }))
+          ? 1
+          : 0;
+
+        rows["anyLive {conversationId, status, kind}"] = (await anyLive(tx, {
+          conversationId: live,
+          status: "waiting",
+          kind: "app.first-message",
+        }))
+          ? 1
+          : 0;
+
+        return rows;
+      }, BACKGROUND_CONTEXT),
+    );
+
+    return {
+      planStatus: plan({ status: "running" }),
+      planConversation: plan({ status: "running", conversationId: Number(live) }),
+      scans,
+    };
+  });
+
+  console.log(
+    `local Miniflare, 20,000 finished tasks, 25 live\n` +
+      `status-only scan plan: ${result.planStatus}\n` +
+      `conversation+status plan: ${result.planConversation}\n` +
+      `live-task scans (rows read in total): ${result.scans.rowsRead} for ${result.scans.statements} statements`,
+  );
+
+  // The status's rows only: two running, and no finished task is ever stepped.
+  expect(result.planStatus).toContain("tasks_by_status (status=?");
+  expect(result.planConversation).toContain("tasks_by_conversation (conversation_id=?");
+  expect(result.scans.rowsRead).toBeLessThan(200);
+}, 120_000);
+
+it("measures the document delta chains and the cold context read", async () => {
+  const lines: string[] = [];
+
+  for (const writes of [600]) {
+    await reset();
+    await signIn();
+    await restart();
+
+    const seeded = await runInDurableObject(OWNER(), async (held) => {
+      const seeded = await seed(held, 4, TRANSCRIPT);
+
+      await markRunning(held, [seeded.conversations[0]!]);
+
+      // `Children` is one of the app's `checkpointWhen: () => false` documents: every write is a
+      // delta and no base ever replaces the chain.
+      for (let index = 0; index < writes; index++)
+        await held["harness"].commit(async (tx) => {
+          const children = await tx.doc(Children, seeded.parent);
+
+          children.children[`chain-${index}`] = {
+            id: seeded.conversations[1]!,
+            model: "gpt-6-sol",
+            mode: "code",
+            createdAt: index,
+          };
+        }, BACKGROUND_CONTEXT);
+
+      return seeded;
+    });
+
+    // One more commit that touches the document: the delta is computed in memory.
+    const commit = await measure(() =>
+      runInDurableObject(OWNER(), (held) =>
+        held["harness"].commit(async (tx) => {
+          const children = await tx.doc(Children, seeded.parent);
+
+          children.children[`tail-${writes}`] = {
+            id: seeded.conversations[1]!,
+            model: "gpt-6-sol",
+            mode: "code",
+            createdAt: writes,
+          };
+        }, BACKGROUND_CONTEXT),
+      ),
+    );
+
+    // Cold: a fresh instance has no document cache, so the next read replays base + the chain.
+    await abortAllDurableObjects();
+    await runInDurableObject(OWNER(), async (_, state) => instrument(state.storage.sql));
+
+    const cold = await measure(() =>
+      runInDurableObject(OWNER(), (held) =>
+        held["harness"].snapshot(Children, seeded.parent, BACKGROUND_CONTEXT),
+      ),
+    );
+
+    const chain = await runInDurableObject(OWNER(), (_, state) =>
+      state.storage.sql
+        .exec<{ revisions: number }>(
+          "SELECT COUNT(*) AS revisions FROM document_revisions WHERE kind = 'delta'",
+        )
+        .one(),
+    );
+
+    // Cold context: the first step after a start re-reads the conversation's visible transcript.
+    const coldContext = await measure(() =>
+      runInDurableObject(OWNER(), (held) =>
+        held["harness"].commit(async (tx) => {
+          let cursor: Cursor | undefined;
+          let entries = 0;
+
+          do {
+            const page = await tx.scanEntries(
+              { conversationId: seeded.conversations[0]!, order: "descending" },
+              256,
+              cursor,
+            );
+
+            entries += page.items.length;
+            cursor = page.next;
+          } while (cursor);
+
+          return entries;
+        }, BACKGROUND_CONTEXT),
+      ),
+    );
+
+    lines.push(
+      `${writes} writes: delta rows in the object ${chain.revisions}; ` +
+        `commit touching the document ${commit.rowsRead} rows read; ` +
+        `cold load of the document ${cold.rowsRead} rows read; ` +
+        `cold context of a ${TRANSCRIPT}-entry transcript ${coldContext.rowsRead} rows read`,
+    );
+  }
+
+  console.log(lines.join("\n"));
+  expect(lines.length).toBe(1);
+}, 300_000);
+
+it("measures the stored writes of one model step and one tool call", async () => {
+  await restart();
+
+  const seeded = await runInDurableObject(OWNER(), async (held) => {
+    const seeded = await seed(held, 3, 40);
+
+    await markRunning(held, [seeded.conversations[0]!]);
+
+    return seeded;
+  });
+
+  const conversation = seeded.conversations[0]!;
+
+  // One completed model step: the assistant entry, the live doc's generation cleared, the task's
+  // state settled.
+  const step = await measure(() =>
+    runInDurableObject(OWNER(), (held) =>
+      held["harness"].commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, conversation);
+
+        // SAFETY: the stored entry a completed step writes; only its role is read here.
+        await tx.appendEntry(conversation, {
+          kind: "pi.assistant",
+          model: [
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "Answer" }],
+              timestamp: Date.now(),
+            },
+          ],
+        } as never);
+
+        live.generation = undefined;
+        // SAFETY: the tool slot a round leaves behind; only its presence is read here.
+        live.tools = [
+          {
+            callId: "call_1",
+            name: "list_children",
+            status: "done",
+            result: "[]",
+          },
+        ] as never;
+      }, BACKGROUND_CONTEXT),
+    ),
+  );
+
+  // One tool call: its result entry and the slot it settles.
+  const tool = await measure(() =>
+    runInDurableObject(OWNER(), (held) =>
+      held["harness"].commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, conversation);
+
+        // SAFETY: the stored entry a tool result writes; only its role is read here.
+        await tx.appendEntry(conversation, {
+          kind: "pi.toolResult",
+          model: [
+            {
+              role: "toolResult",
+              toolCallId: "call_1",
+              toolName: "list_children",
+              content: [{ type: "text", text: "[]" }],
+              isError: false,
+              timestamp: Date.now(),
+            },
+          ],
+        } as never);
+
+        live.tools = [];
+      }, BACKGROUND_CONTEXT),
+    ),
+  );
+
+  console.log(
+    `local Miniflare, stored writes only (no model call)\n` +
+      `one completed model step: rows=${step.rowsRead} statements=${step.statements}\n` +
+      `one tool call: rows=${tool.rowsRead} statements=${tool.statements}`,
+  );
+
+  expect(step.rowsRead).toBeGreaterThan(0);
+}, 120_000);
