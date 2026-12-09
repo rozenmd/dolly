@@ -1952,9 +1952,11 @@ export class Agent extends DurableObject<Env> {
             .skills()
             .catch(() => ({ status: "unavailable" as const }));
 
-          // Read only: the inventory never starts a sandbox, so say plainly why it is missing.
+          // Read only: the inventory never starts a sandbox. A missing checkout and a failed read
+          // look the same here, so the text holds for both, and asks for a checkout only if the
+          // inventory is wanted.
           return skills.status === "unavailable"
-            ? `Skill inventory unavailable: this session's sandbox has no running, prepared checkout yet, which is no evidence the repository has no skills. Run workspace checkout for ${active.config.repository} (any repository, shell or file tool prepares it too) and the next request lists them, or list .claude/skills, .agents/skills and .opencode/skills with the shell.`
+            ? `Skill inventory unavailable: no running, prepared checkout in this session, or the inventory could not be read; neither is evidence the repository has no skills. If you need it, run workspace checkout for ${active.config.repository}, or list .claude/skills, .agents/skills and .opencode/skills with the shell.`
             : JSON.stringify({ repository: active.config.repository, ...skills });
         }),
         section("chief", async ({ conversationId }) => {
