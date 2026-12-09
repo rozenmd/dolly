@@ -271,16 +271,41 @@ export async function agentFor(
 }
 
 /**
+ * Whether a not-found is worth retrying on a home: only when the request reached `owner` from a
+ * cached "no homes" (an answer asked for this request is authoritative), and only for a public id.
+ * A decimal id names a conversation in `owner` (a legacy alias), never a session hosted elsewhere,
+ * so its not-found is final and must cost no request.
+ */
+const retryable = (first: Destination, sessionId: string) =>
+  first.cachedNoHomes && !/^\d+$/.test(sessionId);
+
+/**
+ * Re-ask the gate once after a not-found and answer the session's home when the freshness check
+ * finds one. Bounded to one re-ask per `NO_HOMES_WRITE_TTL_MS`, whichever unknown ids ask, so a
+ * flood cannot hammer `owner`; undefined means "keep the not-found you have".
+ */
+async function reaskForHome(env: Env, sessionId: string) {
+  if (Date.now() - lastGateRecheckAt < NO_HOMES_WRITE_TTL_MS) return undefined;
+
+  lastGateRecheckAt = Date.now();
+
+  if (!(await askGate(env.AGENT.getByName(OWNER)))) return undefined;
+
+  const retried = await destination(env, sessionId, {});
+
+  return retried.homed ? retried.stub : undefined;
+}
+
+/**
  * Run one read through the object that serves the session, retrying once when a cached "no homes"
  * made `owner` answer not-found for a session whose home was recorded since.
  *
  * A freshly spawned worker's page can arrive on an isolate that asked the gate shortly before the
  * spawn: the cached false sends the request to `owner`, which answers not-found, and nothing would
- * retry. For a public id (not a decimal conversation id, whose not-found is final) this drops the
- * cached false, asks the gate once, and retries the read on the home when it turns true. The re-ask
- * is bounded to one per `NO_HOMES_WRITE_TTL_MS`, so a flood of unknown public ids cannot hammer
- * `owner`. Writes keep the five-second window in `agentFor` instead: a retried write would need the
- * same idempotency argument, and `owner` answering not-found is an error the sender can see.
+ * retry. For a public id this drops the cached false, asks the gate once, and retries the read on
+ * the home when it turns true (see `retryable`/`reaskForHome`). Writes keep the five-second window
+ * in `agentFor` instead: a retried write would need the same idempotency argument, and `owner`
+ * answering not-found is an error the sender can see.
  */
 export async function routedRead<T>(
   env: Env,
@@ -290,20 +315,37 @@ export async function routedRead<T>(
   const first = await destination(env, sessionId, {});
   const result = await read(first.stub);
 
-  // A decimal id names a conversation in `owner` (a legacy alias), never a session hosted
-  // elsewhere, so its not-found is final and must cost no request.
-  if (result !== undefined || !first.cachedNoHomes || /^\d+$/.test(sessionId)) return result;
+  if (result !== undefined || !retryable(first, sessionId)) return result;
 
-  // At most one re-ask per write TTL, whichever unknown ids ask: a flood cannot hammer `owner`.
-  if (Date.now() - lastGateRecheckAt < NO_HOMES_WRITE_TTL_MS) return result;
+  const home = await reaskForHome(env, sessionId);
 
-  lastGateRecheckAt = Date.now();
+  return home === undefined ? result : await read(home);
+}
 
-  if (!(await askGate(env.AGENT.getByName(OWNER)))) return result;
+/**
+ * Open one live stream through the object that serves the session, retrying once when a cached "no
+ * homes" made `owner` answer not-found for a session whose home was recorded since.
+ *
+ * `/api/sessions/:id/events` cannot be replayed once it is open, so this retries the *upgrade*
+ * instead of the stream: an object that knows no such conversation answers 404 before it pairs the
+ * socket (`acceptSocket` in agent.ts), so a not-found reply means nothing was opened and nothing is
+ * lost by asking again. Any other answer — the 101 itself included — is final. The retry is bounded
+ * exactly like `routedRead`'s: one re-ask per write TTL per isolate, and no request at all while
+ * `owner` answers for the session.
+ */
+export async function routedStream(
+  env: Env,
+  sessionId: string,
+  open: (agent: DurableObjectStub<Agent>) => Promise<Response>,
+): Promise<Response> {
+  const first = await destination(env, sessionId, {});
+  const response = await open(first.stub);
 
-  const retried = await destination(env, sessionId, {});
+  if (response.status !== 404 || !retryable(first, sessionId)) return response;
 
-  return retried.homed ? await read(retried.stub) : result;
+  const home = await reaskForHome(env, sessionId);
+
+  return home === undefined ? response : await open(home);
 }
 
 /**

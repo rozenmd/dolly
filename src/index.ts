@@ -15,7 +15,7 @@ import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
-import { SESSION_NOT_HOME, agentFor, sessionHasHome } from "./session-home";
+import { SESSION_NOT_HOME, routedStream, sessionHasHome } from "./session-home";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
@@ -177,11 +177,13 @@ const session = (c: Context<{ Bindings: Env }>) =>
       );
 
 /**
- * A per-session route that still lives on `owner`: its list row and `session-meta:<id>`, the child
- * registry, the queue with its alarm, the scheduler, CI waits and the workspace tool. Answering one
- * for a session that has its own object would describe a different conversation with the same local
- * id, or 404 — so until the route moves, a homed session is refused plainly instead. Sessions
- * without a home are unchanged, and this asks `owner` nothing while no home exists (session-home.ts).
+ * A per-session route that still lives on `owner`: its rename, archive, settings and `session-meta:<id>`,
+ * the child registry, the queue with its alarm, the scheduler, CI waits and the workspace tool.
+ * Answering one for a session that has its own object would describe a different conversation with
+ * the same local id, or 404 — so until the route moves, a homed session is refused plainly instead.
+ * (The list row a homed session *reads* moved to `factsRoutes`: `owner` serves it from the facts the
+ * session pushed.) Sessions without a home are unchanged, and this asks `owner` nothing while no
+ * home exists (session-home.ts).
  */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");
@@ -647,8 +649,11 @@ app.get("/api/debug/rows", (c) =>
  * change. Registered before the routes so a refusal never parses a body or reaches the control
  * plane; while nothing is homed a route costs at most one tiny `hasHomes` request a minute and no
  * per-session lookup.
+ *
+ * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
+ * this list, `factsRoutes` and the routes a session object serves itself.
  */
-for (const [method, path] of [
+export const refusedRoutes = [
   ["PUT", "/api/sessions/:id"],
   ["PUT", "/api/sessions/:id/title"],
   ["PUT", "/api/sessions/:id/settings"],
@@ -657,7 +662,6 @@ for (const [method, path] of [
   ["POST", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children/:childId/messages"],
   ["GET", "/api/sessions/:id/children/:childId"],
-  ["GET", "/api/sessions/:id/row"],
   ["POST", "/api/sessions/:id/queue/:submissionId/steer"],
   ["POST", "/api/sessions/:id/queue/:submissionId/interrupt"],
   ["DELETE", "/api/sessions/:id/queue/:submissionId"],
@@ -668,7 +672,21 @@ for (const [method, path] of [
   ["DELETE", "/api/sessions/:id/scheduled/:scheduleId"],
   ["GET", "/api/sessions/:id/wait"],
   ["DELETE", "/api/sessions/:id/wait"],
-] as const)
+] as const;
+
+/**
+ * The per-session routes `owner` serves from the facts a homed session pushed to it (its session
+ * object reports `sessionFacts`, and `owner.remoteSessionRow` answers with what it stored), never
+ * from `owner`'s own records: a row that is safe for a session whose conversation lives elsewhere.
+ * A homed session with no facts yet answers not-found, which is a different answer from `owner`'s
+ * row for the local conversation that shares its id.
+ *
+ * While nothing is homed the route costs the same gate check the refusal middleware makes and then
+ * `owner`'s own row, exactly as before (`sessionRow` in api.ts).
+ */
+export const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
+
+for (const [method, path] of refusedRoutes)
   app.on(method, path, async (c, next) => {
     const refused = await refuseHomedSession(c);
 
@@ -943,10 +961,12 @@ app.get("/api/sessions/:id/events", async (c) => {
   const url = new URL("https://agent/");
   url.searchParams.set("session", id);
 
-  // A session that has a home publishes its own events (session-home.ts).
-  const session = await agentFor(c.env, id);
-
-  return session.fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
+  // A session that has a home publishes its own events (session-home.ts). A stream cannot be
+  // replayed, so this retries only the upgrade: a not-found from an object that hosts no such
+  // conversation opened nothing (see `routedStream`).
+  return routedStream(c.env, id, (session) =>
+    session.fetch(new Request(url, { headers: { Upgrade: "websocket" } })),
+  );
 });
 
 const HistoryQuery = Schema.Struct({
@@ -1013,6 +1033,12 @@ app.get("/api/sessions/:id/prompts", (c) =>
   ),
 );
 
+/**
+ * One row, for a deep link into a scope the sidebar has not loaded yet. `sessionRow` (api.ts) asks
+ * the gate which object owes it: a session without a home gets `owner`'s row, as before; a homed one
+ * gets the row its own object pushed to `owner` (`factsRoutes` in index.ts), and not-found until its
+ * first facts arrive — never `owner`'s row for the local conversation that shares its id.
+ */
 app.get("/api/sessions/:id/row", (c) =>
   handle(
     c,
