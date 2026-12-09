@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
-import { Children } from "../src/coordination";
+import { childPromptDigest, Children } from "../src/coordination";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
@@ -247,15 +247,18 @@ const childConfig = (title: string): RemoteChildConfig => ({
   title,
 });
 
-const remoteInput = (
+const remoteInput = async (
   parentPublicId: string,
   prompt: string,
   spawnKey = crypto.randomUUID(),
-): Parameters<RemoteSessions["create"]>[0] => ({
+): Promise<Parameters<RemoteSessions["create"]>[0]> => ({
   spawnKey,
   parentPublicId,
   model: MODEL,
   prompt,
+  // The digest is the parent's task text, the value Coordination passes, not the briefing: it is
+  // what a retried spawn is matched on.
+  contentDigest: await childPromptDigest(prompt),
   requestId: crypto.randomUUID(),
   workspace: childConfig(prompt),
   mode: "code",
@@ -400,7 +403,7 @@ it("converges on one child and one first prompt when a create is retried after a
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const input = remoteInput(parent, "Do it once");
+  const input = await remoteInput(parent, "Do it once");
 
   const first = await create(input);
 
@@ -431,7 +434,7 @@ it("refuses a create that reuses its spawn key for different content", async () 
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const input = remoteInput(parent, "Do it once");
+  const input = await remoteInput(parent, "Do it once");
 
   const first = await create(input);
 
@@ -439,9 +442,13 @@ it("refuses a create that reuses its spawn key for different content", async () 
 
   // The parent's registry entry is what normally answers this, and it can be pruned; the claim the
   // spawn was minted under cannot, so it answers the same conflict for itself.
-  expect(await create({ ...input, prompt: "Do something else" })).toEqual({
-    error: "requestId already used with different content or model",
-  });
+  expect(
+    await create({
+      ...input,
+      prompt: "Do something else",
+      contentDigest: await childPromptDigest("Do something else"),
+    }),
+  ).toEqual({ error: "requestId already used with different content or model" });
 
   // Refused, not repaired: no second child, and the first one is untouched.
   const home = sessionObjectName(first.publicId);
@@ -457,6 +464,43 @@ it("refuses a create that reuses its spawn key for different content", async () 
     .toContain("First only");
 
   expect(await userTurns(home)).toEqual(["Do it once"]);
+}, 30_000);
+
+it("finds the same child when only the parent's checkout changed", async () => {
+  mockFetch(async () => answer("Summarised"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = await remoteInput(parent, "Summarize the logs");
+
+  const first = await create(input);
+
+  if ("error" in first) throw new Error(first.error);
+
+  // The parent had no repository when it spawned and checked one out afterwards: the briefing
+  // `create` receives now names a shared checkout where it said there was none, while the task text
+  // — the digest Coordination compares — is unchanged. Replaying the request must find the worker,
+  // not answer a conflict.
+  const replayed = await create({
+    ...input,
+    prompt: `${input.prompt}\n\nYou share your parent's checkout.`,
+    workspace: { ...input.workspace, title: "Summarize the logs, with a checkout" },
+  });
+
+  expect(replayed).toEqual({ publicId: first.publicId });
+
+  const home = sessionObjectName(first.publicId);
+
+  // Still one child, one conversation, one first prompt: the briefing it got was its own.
+  expect(await conversations(home)).toHaveLength(1);
+  expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toHaveLength(1);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), first.publicId), { timeout: 10_000 })
+    .toContain("Summarised");
+
+  expect(await userTurns(home)).toEqual(["Summarize the logs"]);
 }, 30_000);
 
 it("delivers a parent's message into a second turn and reports the child's state", async () => {
@@ -481,7 +525,7 @@ it("delivers a parent's message into a second turn and reports the child's state
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const input = remoteInput(parent, "First prompt");
+  const input = await remoteInput(parent, "First prompt");
   const created = await create(input);
 
   if ("error" in created) throw new Error(created.error);
@@ -539,7 +583,7 @@ it("stops a run in flight, and says when there was nothing to stop", async () =>
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const created = await create(remoteInput(parent, "First prompt"));
+  const created = await create(await remoteInput(parent, "First prompt"));
 
   if ("error" in created) throw new Error(created.error);
 
@@ -706,7 +750,7 @@ it("creates one child when two creates race on one spawn key", async () => {
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const input = remoteInput(parent, "Do it once");
+  const input = await remoteInput(parent, "Do it once");
 
   const [first, second] = await Promise.all([create(input), create(input)]);
 
@@ -789,8 +833,8 @@ it("sends two sibling workers' reports to the parent under their own keys", asyn
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const first = await create(remoteInput(parent, "First sibling"));
-  const second = await create(remoteInput(parent, "Second sibling"));
+  const first = await create(await remoteInput(parent, "First sibling"));
+  const second = await create(await remoteInput(parent, "Second sibling"));
 
   if ("error" in first || "error" in second) throw new Error("a sibling could not be created");
 
