@@ -32,6 +32,12 @@ export type WorkspaceConfig = Omit<typeof WorkspaceInput.Type, "networkHosts" | 
   readOnly?: true;
 };
 
+/**
+ * `id` names the session the checkout belongs to: its public id outside `owner`, where a
+ * conversation id is only unique per object (Agent.publicIdFor). A child spawned into its own
+ * session object is named after an id that does not exist yet, so spawn passes
+ * REMOTE_CHILD_PLACEHOLDER and the object that adopts it resolves the branch (session-remote.ts).
+ */
 export function workspaceConfig(
   input: typeof WorkspaceInput.Type,
   id: string,
@@ -254,7 +260,11 @@ export function reviewWriteRefusal(
 export const READ_ONLY_REFUSAL =
   "This session is read-only: it can read code and comment on pull requests, but cannot change files, commit, push, open or edit pull requests. Ask with /dolly in a pull request comment, or start a new session, to make changes.";
 
-/** The sandbox that holds `config`'s checkout in this conversation. */
+/**
+ * The sandbox that holds `config`'s checkout for `id`: the session's public id, so two objects'
+ * sessions of the same conversation number never share a sandbox (Agent.publicIdFor). A child that
+ * shares its parent's checkout is named by the parent's id (`sharedWith`), never its own.
+ */
 function sandboxFor(state: WorkspaceState | null | undefined, config: WorkspaceConfig, id: string) {
   const owner = state?.sharedWith ?? id;
 

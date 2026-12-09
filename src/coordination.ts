@@ -98,6 +98,10 @@ const recordBytes = (key: string, child: Child) => key.length + JSON.stringify(c
  * child stays a session: it leaves list_children and the HTTP children routes, task_status and
  * send_to_session reach it only as any other session, cancel_task and a no-id wait no longer
  * cover it, a retry of its requestId spawns anew, and a Slack thread stops hearing its reports.
+ *
+ * A remote child has no live task here, so it counts as settled whenever its entry is the oldest:
+ * whether it works is its own object's business. Its report and status still name it by the id
+ * recorded here, so forgetting one only loses the parent's record of it, as for a local child.
  */
 export function pruneChildren(
   state: ChildrenState,
@@ -583,11 +587,6 @@ const depthRefusal = (depth: number) =>
 type ConversationHandle = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
 /**
- * Everything spawn resolved before the child's own object takes over: the same model, effort,
- * worker start, workspace and repository a local child would get, so the two paths differ only in
- * where the child runs and which object writes its documents.
- */
-/**
  * What a remote spawn reads before it creates anything: the child a retry already recorded, the
  * depth a new child starts at, or why the spawn is refused. Nothing here writes.
  */
@@ -596,6 +595,11 @@ type RemotePlan =
   | { state: "fresh"; depth: number }
   | { state: "refused"; error: string };
 
+/**
+ * Everything spawn resolved before the child's own object takes over: the same model, effort,
+ * worker start, workspace and repository a local child would get, so the two paths differ only in
+ * where the child runs and which object writes its documents.
+ */
 type RemoteSpawn = {
   remote: RemoteSessions;
   parent: ConversationId;
@@ -1882,7 +1886,9 @@ export class Coordination {
         child,
       );
 
-      if (!record) return "no-parent";
+      // A remote child's run fails in its own object, which reports its own failure: nothing here
+      // can read it, and its id names no conversation of this object to attach evidence from.
+      if (!record || isRemote(record)) return "no-parent";
 
       if (record.lastReportAt !== undefined && now - record.lastReportAt < REPORT_GRACE_MS)
         return "already-reported";
