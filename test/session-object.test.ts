@@ -548,12 +548,17 @@ it("redacts a transcript it serves against the owner's secrets", async () => {
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
   await stub.prompt(publicId, "What is the token?", crypto.randomUUID());
 
-  const served = await expect
-    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("[redacted]");
+  // Both conditions on the same served text: a transcript carrying the marker *and* the raw token
+  // must fail, which a polled matcher result would not catch.
+  await vi.waitFor(
+    async () => {
+      const served = await transcriptOf(stub, publicId);
 
-  // The same text without the masking would carry the owner's refresh token.
-  expect(served).not.toContain("test-refresh");
+      expect(served).toContain("[redacted]");
+      expect(served).not.toContain("test-refresh");
+    },
+    { timeout: 8000 },
+  );
 });
 
 it("answers which object hosts a public session ID, and nothing else", async () => {
