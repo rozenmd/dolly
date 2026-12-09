@@ -72,9 +72,11 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
  *
  * `id` is the public id (the row's own is ignored: a session object cannot name itself), `running`
  * and `activity` are the facts (never this object's task graph, which sees one object only), and
- * `parentId` is the parent `owner` recorded (`child-parent:`). `workspaceId` and `sidebarParentId`
- * are scope-dependent (`withWorkspaces`): a pushed row must not decide which workspace a scope
- * shows it in.
+ * `parentId` is the parent's sidebar row id: the value `owner` recorded in `child-parent:` resolved
+ * to the id that parent is listed by, which the caller does before calling this (a raw value is
+ * `publicIdFor`'s name for the parent, not its row id). `workspaceId` and `sidebarParentId` are
+ * scope-dependent (`withWorkspaces`): a pushed row must not decide which workspace a scope shows it
+ * in.
  */
 export function remoteRow(facts: SessionFacts, parentId?: string): SavedSession {
   const row: Editable<SavedSession> = { ...facts.row, id: facts.publicId, running: facts.running };
@@ -120,11 +122,19 @@ export function remoteProjection(
   };
 }
 
-/** Everything the list and the feed need from `owner`'s stored remote facts. Read-only. */
+/**
+ * Everything the list and the feed need from `owner`'s stored remote facts. Read-only.
+ *
+ * `parents` is keyed by the remote session's public id and valued by the parent's SIDEBAR ROW ID:
+ * what `owner` stores in `child-parent:` is how `publicIdFor` names the parent (in `owner`, its
+ * conversation id), which is not the id its row is listed by when it has a `session:` alias. The
+ * caller resolves each recorded value to the alias (`Agent.sidebarParentOf`) before merging, so
+ * every row id this contract sees is one a sidebar can nest under.
+ */
 export type RemoteSessionsView = {
   /** The newest facts per remote session. */
   facts: readonly SessionFacts[];
-  /** Public id → the public id of the session that spawned it (`child-parent:`). */
+  /** Public id → the sidebar row id of the session that spawned it. */
   parents: ReadonlyMap<string, string>;
 };
 
@@ -185,9 +195,9 @@ export const byUpdatedAt = (a: SavedSession, b: SavedSession) =>
  * The remote rows one scope serves, and their parent edges: the stored path's half of the list,
  * where the local rows are the table's own entries rather than `SavedSession` objects.
  *
- * A remote row carries the parent `owner` recorded; the caller merges `lineage` into the map it
- * hands `withWorkspaces`, which is what nests a remote row under its parent and puts it in its
- * parent's workspace.
+ * A remote row carries the parent's sidebar row id from `remote.parents`; the caller merges
+ * `lineage` into the map it hands `withWorkspaces`, which is what nests a remote row under its
+ * parent and puts it in its parent's workspace.
  */
 export function remoteRows(
   remote: RemoteSessionsView | undefined,
@@ -260,6 +270,12 @@ export function mergeRemoteRows(
  * REMOTE_FACTS_PAGE, every page so no session is left out) and fills in the parents it does not
  * have yet in batched gets; every later list build and every push after it is served from memory.
  * While nothing is homed every caller passes `homes: false` and this class reads nothing at all.
+ *
+ * The parents it hands back are RAW `child-parent:` values, exactly as `owner` recorded them when it
+ * minted a home: `publicIdFor`'s name for the parent (in `owner`, its conversation id), which is not
+ * the id that parent's row is listed by when it has a `session:` alias. Resolving them is the
+ * caller's one job here (`Agent.remoteSessionFacts` → `sidebarParentOf`); nothing in this file
+ * assumes a recorded value is a row id.
  */
 export class RemoteFacts {
   private readonly facts = new Map<string, SessionFacts>();
@@ -385,7 +401,10 @@ export class RemoteFacts {
     } while (start);
   }
 
-  /** The parents of the facts held now, in batched gets (`storage.get` takes 128 keys at most). */
+  /**
+   * The parents of the facts held now, in batched gets (`storage.get` takes 128 keys at most). They
+   * are recorded values, not row ids: the caller resolves them before merging (see the class doc).
+   */
   private async loadParents() {
     if (!this.parentsPending) return;
 

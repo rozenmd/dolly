@@ -158,6 +158,33 @@ describe("mergeRemoteRows", () => {
     expect(child?.sidebarParentId).toBe("grandparent");
   });
 
+  it("nests under the parent's row id, not the name owner recorded for it", () => {
+    // owner stores `child-parent:` as `publicIdFor` names the parent (its conversation id, "42"),
+    // while the sidebar lists that parent by its `session:` alias. Merging must be given the row id
+    // the caller resolved, and must never treat the raw value as one.
+    const parent = row("uuid-parent", 100, { workspaceId: "parent-workspace" });
+    const child = [facts("child", 1)];
+
+    const resolved = mergeRemoteRows([parent], view(child, [["child", "uuid-parent"]]));
+
+    const nested = withWorkspaces(resolved.rows, undefined, resolved.lineage).find(
+      ({ id }) => id === "child",
+    );
+
+    expect(nested?.parentId).toBe("uuid-parent");
+    expect(nested?.workspaceId).toBe("parent-workspace");
+
+    // Unresolved, "42" names no row here: the child is listed at the top level, never under a
+    // different session that happens to have that id.
+    const raw = mergeRemoteRows([parent], view(child, [["child", "42"]]));
+
+    const flat = withWorkspaces(raw.rows, undefined, raw.lineage).find(({ id }) => id === "child");
+
+    expect(flat?.parentId).toBe("42");
+    expect(flat?.sidebarParentId).toBeUndefined();
+    expect(flat?.workspaceId).toBe("child");
+  });
+
   it("lists a remote row whose parent is unknown at the top level", () => {
     const known = mergeRemoteRows([], view([facts("orphan", 1)], [["orphan", "ghost"]]));
     const listed = withWorkspaces(known.rows, undefined, known.lineage)[0];
@@ -325,7 +352,8 @@ describe("RemoteFacts", () => {
         [remoteFactsKey("a")]: first,
         [remoteFactsKey("b")]: second,
         [remoteFactsKey("c")]: third,
-        [remoteParentKey("a")]: "parent",
+        // The recorded value is `publicIdFor`'s name for the parent, not the id its row is listed by.
+        [remoteParentKey("a")]: "42",
       });
 
       // Two keys a page: the third session is on the second page, not left out.
@@ -333,7 +361,8 @@ describe("RemoteFacts", () => {
       const listed = await remote.view(true);
 
       expect(listed?.facts.map(({ publicId }) => publicId).sort()).toEqual(["a", "b", "c"]);
-      expect(listed?.parents.get("a")).toBe("parent");
+      // Raw: resolving "42" to the parent's sidebar alias is the caller's job (Agent.sidebarParentOf).
+      expect(listed?.parents.get("a")).toBe("42");
       expect(listed?.parents.get("b")).toBeUndefined();
 
       expect(await remote.one("c", true)).toEqual(third);
