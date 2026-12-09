@@ -716,6 +716,8 @@ export type ApiBody = {
   model?: string | null;
   /** An OpenCode Console API key, saved after OpenCode Go accepts it. */
   key?: string;
+  /** Which ChatGPT sign-in ChatGPT models use: the connected app or Codex. */
+  signIn?: "connected-app" | "codex";
   thinkingLevel?: string | null;
   speed?: Speed | null;
   autoFallback?: boolean | null;
@@ -929,6 +931,53 @@ export async function completeChatGPTLogin(callbackUrl: string) {
   const text = await request("/auth/chatgpt", { callbackUrl }, undefined, "PUT");
 
   return Schema.decodeUnknownSync(Schema.fromJsonString(ChatGPTStatus))(text);
+}
+
+/**
+ * The Codex sign-in: the same ChatGPT plan through the Codex CLI's client. It shows a device code
+ * to enter at ChatGPT rather than a redirect, and stores its own credential beside the connected
+ * app's.
+ */
+export const CodexStatus = Schema.Union([
+  Schema.Struct({ state: Schema.Literals(["connected", "not_connected", "expired"]) }),
+  /** The device route answered and refused the code the person entered. */
+  Schema.Struct({ state: Schema.Literal("refused"), reason: Schema.String }),
+  Schema.Struct({
+    state: Schema.Literal("awaiting_code"),
+    verificationUri: Schema.String,
+    userCode: Schema.String,
+    expiresAt: Schema.Number,
+    pollAfterSeconds: Schema.Number,
+  }),
+]);
+
+export type CodexStatus = typeof CodexStatus.Type;
+
+/** Reads and polls (GET), starts (POST) or cancels and signs out of (DELETE) the Codex sign-in. */
+export async function codexLogin(method: "GET" | "POST" | "DELETE" = "GET") {
+  const text = await request("/auth/codex", undefined, undefined, method);
+
+  return Schema.decodeUnknownSync(Schema.fromJsonString(CodexStatus))(text);
+}
+
+/** Which sign-in ChatGPT models use: the owner's choice, and the one requests use right now. */
+export const ChatGPTSignInStatus = Schema.Struct({
+  signIn: Schema.Literals(["connected-app", "codex"]),
+  active: Schema.Literals(["connected-app", "codex"]),
+});
+
+export type ChatGPTSignInStatus = typeof ChatGPTSignInStatus.Type;
+
+export async function chatgptSignIn() {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ChatGPTSignInStatus))(
+    await request("/auth/chatgpt/sign-in"),
+  );
+}
+
+export async function setChatGPTSignIn(signIn: ChatGPTSignInStatus["signIn"]) {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ChatGPTSignInStatus))(
+    await request("/auth/chatgpt/sign-in", { signIn }, undefined, "PUT"),
+  );
 }
 
 const GitHubApp = Schema.Union([
@@ -1412,7 +1461,7 @@ const UsageWindow = Schema.Struct({
 });
 
 const UsageReport = Schema.Struct({
-  providerId: Schema.Literals(["openai", "anthropic", "opencode-go"]),
+  providerId: Schema.Literals(["openai", "anthropic", "opencode-go", "openai-codex"]),
   connected: Schema.Boolean,
   usage: Schema.NullOr(
     Schema.Struct({

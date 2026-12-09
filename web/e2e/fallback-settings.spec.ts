@@ -242,11 +242,14 @@ for (const viewport of [
     await page.locator("#fallback-speed").click();
     await page.getByRole("option", { name: "Fast" }).click();
 
-    expect(value.changes).toEqual([
-      { fallbackModel: "claude-opus-5-5" },
-      { fallbackThinkingLevel: "low" },
-      { fallbackSpeed: "fast" },
-    ]);
+    // Each pick saves on its own, so wait for all three instead of racing the last request.
+    await expect
+      .poll(() => value.changes)
+      .toEqual([
+        { fallbackModel: "claude-opus-5-5" },
+        { fallbackThinkingLevel: "low" },
+        { fallbackSpeed: "fast" },
+      ]);
 
     // Saved on the server: a fresh load shows the fallback with its own effort and speed.
     await page.reload({ waitUntil: "networkidle" });
