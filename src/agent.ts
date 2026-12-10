@@ -3041,6 +3041,12 @@ export class Agent extends DurableObject<Env> {
    * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
    * the sidebar.
    *
+   * This is the parented creation path's publication step: the session was created with a parent
+   * (`SessionCreation.parent`), that parent recorded it, and this is how it is told. A kind created
+   * without a parent is recorded in no registry, so it has no commit to wait for and its own
+   * creation path publishes it; no such kind exists yet, which is why the registry check below is
+   * unconditional.
+   *
    * A rejection is the spawn's to report, never swallowed here: the child may have restarted
    * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
    * good. The retried spawn finds the recorded entry and publishes again, with the first prompt
