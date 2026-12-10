@@ -2522,3 +2522,36 @@ it("defines a papercut in the prompt as friction an agent noticed, not failures 
   ).toBe("system:github-5xx");
   expect(systemToolFailure('{"exitCode":1,"stderr":"Error: expected 1 to be 2"}')).toBeUndefined();
 });
+
+it("groups a worker's forwarded failure with the same failure from another worker", async () => {
+  const stub = env.AGENT.getByName("owner");
+
+  const report = await runInDurableObject(stub, (_, state) => {
+    const store = new Papercuts(state.storage.sql);
+    const failure = { repository: "org/repo", message: "rg: not found", source: "tool:shell" };
+
+    // Two session objects and `owner`'s own session hitting the same failed tool call: one group.
+    store.recordToolFailure({
+      ...failure,
+      conversationId: "worker-a",
+      source: "worker:a:tool:shell",
+    });
+    store.recordToolFailure({
+      ...failure,
+      conversationId: "worker-b",
+      source: "worker:b:tool:shell",
+    });
+    store.recordToolFailure({ ...failure, conversationId: "owner-session" });
+
+    return store.toolFailures();
+  });
+
+  expect(report.groups).toHaveLength(1);
+  expect(report.groups[0]).toMatchObject({ sessions: 3, count: 3, source: "tool:shell" });
+});
+
+it("keeps the worker attribution out of the signature", () => {
+  expect(papercutSignature("worker:abc:tool:shell", "rg: not found")).toBe(
+    papercutSignature("tool:shell", "rg: not found"),
+  );
+});

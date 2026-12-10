@@ -68,6 +68,15 @@ export type StoredDefaults = {
 export async function readDefaults(storage: DurableObjectStorage): Promise<StoredDefaults> {
   const values = await storage.get(Object.values(KEYS));
 
+  return defaultsFrom(values);
+}
+
+/**
+ * The owner's model defaults, decoded from a batched read that may also carry other settings
+ * (Agent.borrowedDefaults reads this object's keys, the Go list and the Claude transport in one
+ * `storage.get`).
+ */
+export function defaultsFrom(values: ReadonlyMap<string, unknown>): StoredDefaults {
   const text = (key: string) =>
     Option.getOrNull(
       Option.filter(
@@ -88,6 +97,9 @@ export async function readDefaults(storage: DurableObjectStorage): Promise<Store
     fallbackSpeed: Option.getOrNull(DECODERS.speed(values.get(KEYS.fallbackSpeed))),
   };
 }
+
+/** The storage keys {@link defaultsFrom} reads, for a caller batching them with other settings. */
+export const DEFAULTS_KEYS: readonly string[] = Object.values(KEYS);
 
 /** Saves the given settings; `null` clears one back to its built-in default, absent leaves it. */
 export async function writeDefaults(
