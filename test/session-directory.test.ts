@@ -195,13 +195,16 @@ it("writes the dev seed's record in the put that seeds it", async () => {
 
   await owner().devSeed();
 
-  const records = await directory();
-  const [key] = [...records.keys()];
-  const id = asPublicId(String(key).slice(SESSION_DIR_PREFIX.length));
+  const records = [...(await directory())];
+
+  expect(records).toHaveLength(1);
+
+  const [key, record] = records[0]!;
+  const id = asPublicId(key.slice(SESSION_DIR_PREFIX.length));
 
   // The seeded session is a web-app session: `devSeed` is local development only, and what it
   // creates is the ordinary session the web app lists.
-  expect(records.get(key)).toEqual({
+  expect(record).toEqual({
     home: "owner",
     kind: "web",
     createdAt: expect.any(Number),
