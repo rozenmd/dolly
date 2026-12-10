@@ -19,6 +19,7 @@ import {
 } from "../src/session-id";
 import type { Env } from "../src/env";
 import { remoteParentKey } from "../src/session-facts";
+import { CLAUDE_TRANSPORT_KEY } from "../src/claude-code";
 import { asPublicId } from "./session-id";
 import { signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -1210,6 +1211,14 @@ const choiceRoutes = [
  */
 const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
 
+/**
+ * The diagnostic route that reads one session object's own row meter. It is not an
+ * `/api/sessions/:id` route, so the classification test above does not cover it, but it has to
+ * decide whether a session exists: an id `owner` recorded no home for answers not-found, exactly as
+ * it did before a 16-character id was routed by its shape.
+ */
+const meterRoutes = [["GET", "/api/debug/rows/:id"]] as const;
+
 /** A route pattern with concrete params, for the behaviour tests. */
 const ownerRoute = (path: string) =>
   path
@@ -1226,9 +1235,10 @@ const routeFor = (path: string, id: string) => {
     .replace(":submissionId", "1")
     .replace(":scheduleId", "future");
 
-  return path.endsWith("/history") || path.endsWith("/prompts")
-    ? `${concrete}?through=999999`
-    : concrete;
+  if (path.endsWith("/history") || path.endsWith("/prompts")) return `${concrete}?through=999999`;
+
+  // The meter route reads a window of hours, from 1 to 48 (24 by default).
+  return path === "/api/debug/rows/:id" ? `${concrete}?hours=1` : concrete;
 };
 
 /**
@@ -1971,6 +1981,12 @@ describe("Worker routes through a real Agent object", () => {
   it("answers a guessed 16-character id as owner answers an unknown id, and writes no session record", async () => {
     await signIn();
 
+    // A distinctive Claude transport in `owner`: an object's start borrows `owner`'s defaults in one
+    // RPC (`ownerDefaults`), so an object that holds this value proves that borrow ran.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put(CLAUDE_TRANSPORT_KEY, "claude-code"),
+    );
+
     // Neither id was ever created: one has the shape of a session in its own object, the other the
     // shape of one in `owner`, which is today's path for an unknown id. Every served route must
     // answer the same either way: same status, same body.
@@ -1978,7 +1994,7 @@ describe("Worker routes through a real Agent object", () => {
     const unknown = mintPublicId();
     const home = bindings.AGENT.getByName(sessionObjectName(guessed));
 
-    for (const [method, path] of [...servedRoutes, ...factsRoutes]) {
+    for (const [method, path] of [...servedRoutes, ...factsRoutes, ...meterRoutes]) {
       const routed = await SELF.fetch(
         `https://worker${routeFor(path, guessed)}`,
         routeInit(method, path),
@@ -2005,7 +2021,7 @@ describe("Worker routes through a real Agent object", () => {
       (await listDurableObjectIds(bindings.AGENT)).some((objectId) => objectId.equals(home.id)),
     ).toBe(true);
 
-    // No session record and no key-value entry, from any of the 25 requests: no adoption, no
+    // No session record and no key-value entry, from any of the 26 requests: no adoption, no
     // metadata, no conversation, nothing in `session_list`.
     expect(
       await runInDurableObject(home, async (_, state) => ({
@@ -2019,19 +2035,32 @@ describe("Worker routes through a real Agent object", () => {
       })),
     ).toEqual({ keys: [], sessions: 0, conversations: 0 });
 
-    // The one footprint a guessed id does leave, which is not a session record: starting an `Agent`
-    // creates its SQLite schema (Dolly's `session_list`, `app_papercuts`, … and the harness's
-    // `conversations`), and `storage.list` only lists key-value entries, so it cannot see that. Any
-    // object's first request does this, whichever session (if any) it goes on to host.
+    // Starting the object is not free, and only `storage.list` makes it look so: it applies the
+    // harness's SQLite migrations (schema and seed rows, which key-value storage cannot list) and
+    // borrows `owner`'s defaults once. Neither is a session record; both outlive the request.
     expect(
-      await runInDurableObject(home, async (_, state) =>
-        [
+      await runInDurableObject(home, async (agent, state) => ({
+        schema: [
           ...state.storage.sql.exec<{ name: string }>(
             "select name from sqlite_master where type = 'table'",
           ),
         ].map((row) => row.name),
-      ),
-    ).toEqual(expect.arrayContaining(["session_list", "conversations"]));
+        seeds: state.storage.sql
+          .exec<{ n: number }>("select count(*) as n from durable_schema")
+          .one().n,
+        alarm: await state.storage.getAlarm(),
+        transport: agent["claudeTransport"],
+      })),
+    ).toMatchObject({
+      // Dolly's own table, the harness's table and the harness's migration record.
+      schema: expect.arrayContaining(["session_list", "conversations", "durable_schema"]),
+      seeds: expect.any(Number),
+      // The start arms an alarm and clears it again on a session object that has nothing to wake
+      // for; the id's shape is not what decides that (a guessed id is not a session).
+      alarm: null,
+      // `owner`'s stored default, borrowed over RPC during that start.
+      transport: "claude-code",
+    });
 
     // And `owner` recorded nothing for it: routing a guessed id mints no home and no alias, and the
     // object never reported facts.
