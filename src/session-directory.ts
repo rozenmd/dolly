@@ -1,0 +1,157 @@
+/**
+ * One record per session that has a public id: where it lives, what kind of session it is and when
+ * it was created. As `owner` becomes a control plane for one Durable Object per session, the facts
+ * about a session are scattered over its keys (`session:`, `session-alias:`, `home:`,
+ * `child-parent:`, `child-branch:`, `remote-facts:`, `chief:session`, `session-meta:`); this is the
+ * one record that says where a session runs: `session-dir:<public id>` →
+ * `{ home, kind, parent?, createdAt }`.
+ *
+ * **A record never precedes the session it describes.** Each write sits in a put that already
+ * happens, at the moment the session itself comes into being, and nothing reads a record back — not
+ * even the path that writes it. So a record existing means the session exists, and one change
+ * writes it exactly once:
+ *
+ * - a session `owner` hosts (`startSession` for the web app and an orchestrator; `devSeed`): the
+ *   record rides the put that writes `session:<public id>` and its `session-alias:`. That put is
+ *   where the session begins: the conversation exists, and from it `owner` can answer a request.
+ *   One more key in that batch, no storage operation added;
+ * - a session in its own object (`createRemoteChild`, behind `settings:session-objects`): nothing is
+ *   written when `owner` claims the spawn. The record rides the put that stores the session's
+ *   **first facts push** (`Agent.sessionFacts` → `RemoteFacts.save`), so it exists only once the
+ *   object exists and has spoken for itself. One more key in that put, no storage operation added,
+ *   and later pushes write nothing for it. Its `createdAt` is when the object first reported, not
+ *   when the spawn was claimed, and its `parent` is the `child-parent:` value that push already
+ *   reads, written only when that value is a public id.
+ *
+ * `kind` is the creation path that made the session, not a role it can take on later: an
+ * orchestrator and the chief of staff are `web` sessions in `owner` like any other, and the
+ * `chief:session` key is what names the chief. The kinds this change can tell apart are:
+ *
+ * - `kind: "web"` is a session `owner` started — the web app, an orchestrator (`orchestrator: true`
+ *   says it was started as one) and the dev seed, which is an ordinary web-app session in a local
+ *   checkout;
+ * - `kind: "worker"` is a session in its own object that has reported to `owner`. Its `home` is the
+ *   object's name, derived from the id in the one place that defines that name (session-id.ts), so
+ *   the record and the `home:` key `owner` recorded beside it cannot disagree.
+ *
+ * A new creation path adds a kind; it never changes the meaning of one that exists, so a reader can
+ * branch on `kind` without learning about the paths added after it. A kind whose session lives in
+ * its own object would also need to say what it is in its first push (`SessionFacts` in
+ * session-facts.ts is where that field would go); today there is one such kind, and the push carries
+ * no kind because nothing else could be true.
+ *
+ * Kinds with no public id get no record, because this mints none: a locally spawned child
+ * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
+ * automation run, an automatic review and a GitHub thread are not sessions with a public id yet.
+ * Sessions created before this exists have no record either: there is no backfill, no sweep and no
+ * read-path repair here (those are later, batched steps), so a reader must treat "no record" as
+ * "not written yet", never as "no such session".
+ *
+ * The record carries no conversation id, title, model or secret: a session is named by its public
+ * id everywhere in it, and a parent that has no public id (a session `owner` addresses by its
+ * decimal conversation id) is left out rather than written as an id nothing outside `owner` can
+ * resolve — `child-parent:` keeps the truth for every spawn.
+ */
+
+import { sessionObjectName, type PublicSessionId } from "./session-id";
+
+/** `owner`'s prefix for a session's directory record. */
+export const SESSION_DIR_PREFIX = "session-dir:";
+
+/**
+ * The key a session's directory record is stored under (`session-dir:<public id>`). Written in the
+ * put that first makes the session exist — the create that names it for a session in `owner`, the
+ * first facts push for one in its own object — and nothing reads it yet.
+ */
+export function sessionDirKey(publicId: PublicSessionId): string {
+  return `${SESSION_DIR_PREFIX}${publicId}`;
+}
+
+/**
+ * The name of the object a session created in its own object lives in: `session-<public id>`. The
+ * same string `home:<public id>` holds for it (session-id.ts's `sessionObjectName`).
+ */
+export type SessionObjectHome = `session-${PublicSessionId}`;
+
+/**
+ * A session's directory record, as stored.
+ *
+ * `home` and `kind` are a closed pair: a session `owner` started lives in `owner` and is `web`; one
+ * created in its own object lives in that object and is a `worker`. Nothing writes any other
+ * combination.
+ */
+export type SessionDirRecord =
+  | {
+      /** `owner` hosts it: every web-app session, an orchestrator and the dev seed. */
+      home: "owner";
+      kind: "web";
+      /** Epoch ms, from `owner`'s clock, when the session was created. */
+      createdAt: number;
+      /** Started as an orchestrator (orchestrator.ts): listed under the chief of staff. */
+      orchestrator?: true;
+    }
+  | {
+      /** Its own object, named after the public id it was minted with. */
+      home: SessionObjectHome;
+      kind: "worker";
+      /**
+       * The parent's public id, when `owner` recorded one: a parent that lives in its own object is
+       * addressed by its public id. Absent when the parent has no public id — `owner` addresses a
+       * session it hosts by its decimal conversation id, which is private to `owner` — so a reader
+       * never sees an id it cannot resolve, and `child-parent:` keeps that truth for the spawn.
+       */
+      parent?: PublicSessionId;
+      /**
+       * Epoch ms, from `owner`'s clock, when the object first reported this session to `owner` —
+       * not when the spawn was claimed (session-facts.ts writes them together).
+       */
+      createdAt: number;
+    };
+
+/** What a write site knows when it writes a record: the rest is derived here, once. */
+export type SessionDirEntry =
+  | {
+      kind: "web";
+      publicId: PublicSessionId;
+      createdAt: number;
+      /** `input.orchestrator` on a web-app start. */
+      orchestrator?: boolean;
+    }
+  | {
+      kind: "worker";
+      publicId: PublicSessionId;
+      /** The parent's public id, when `owner` recorded one (see `SessionDirRecord`). */
+      parent?: PublicSessionId;
+      createdAt: number;
+    };
+
+/**
+ * The record for one session, encoded for storage: `home` follows from the kind and the public id
+ * (`owner` for a web-app session, the session object's name for a worker), and an optional field is
+ * written only when it is known, so the stored value is the same handful of keys whatever created
+ * it.
+ */
+export function sessionDirRecord(entry: SessionDirEntry): SessionDirRecord {
+  if (entry.kind === "worker") {
+    return {
+      home: objectHome(entry.publicId),
+      kind: "worker",
+      ...(entry.parent !== undefined && { parent: entry.parent }),
+      createdAt: entry.createdAt,
+    };
+  }
+
+  return {
+    home: "owner",
+    kind: "web",
+    createdAt: entry.createdAt,
+    ...(entry.orchestrator === true && { orchestrator: true }),
+  };
+}
+
+/** The object name for a public id, narrowed to the shape `home:` records for it. */
+function objectHome(publicId: PublicSessionId): SessionObjectHome {
+  // SAFETY: `sessionObjectName` is the one definition of an object's name, `session-<public id>`,
+  // which is exactly this type.
+  return sessionObjectName(publicId) as SessionObjectHome;
+}

@@ -486,6 +486,7 @@ import {
   readBorrowedMcp,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
+import { sessionDirKey, sessionDirRecord } from "./session-directory";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -986,6 +987,25 @@ function chiefChildFacts(
   const { automation: _automation, ...row } = facts.row;
 
   return { ...facts, row };
+}
+
+/**
+ * The directory record a session object's first facts push writes: its home from its public id, the
+ * parent `owner` recorded in `child-parent:` when that is a public id, and `owner`'s instant at that
+ * push — when the object first reported, not when the spawn was claimed (session-directory.ts).
+ */
+function firstFactsDirectory(publicId: PublicSessionId, parent: string) {
+  const parentPublicId = parsePublicId(parent);
+
+  return {
+    publicId,
+    record: sessionDirRecord({
+      publicId,
+      kind: "worker",
+      ...(parentPublicId !== undefined && { parent: parentPublicId }),
+      createdAt: Date.now(),
+    }),
+  };
 }
 
 /**
@@ -2378,7 +2398,12 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    const saved = await this.remoteFacts.save(canonical);
+    // The session's directory record, built only for the session's first push: a later push compares
+    // `known` and does nothing else here. It rides the put that stores those facts, so a record never
+    // precedes the session it describes (session-directory.ts).
+    const directory = known === undefined ? firstFactsDirectory(publicId, parent) : undefined;
+
+    const saved = await this.remoteFacts.save(canonical, directory);
 
     if (saved.stored) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
@@ -8212,6 +8237,9 @@ export class Agent extends DurableObject<Env> {
         [`session:${id}`]: conversation.id,
         [`session-alias:${conversation.id}`]: id,
         [`workspace:${workspaceId}`]: conversation.id,
+        // The seeded session is a web-app session in `owner`, so its directory record rides the
+        // same put that names it (session-directory.ts).
+        [sessionDirKey(id)]: sessionDirRecord({ publicId: id, kind: "web", createdAt: now }),
         [sessionMetadataKey(conversation.id)]: {
           createdAt: now,
           workspaceId,
@@ -11203,10 +11231,22 @@ export class Agent extends DurableObject<Env> {
           );
 
         const id = mintPublicId();
+        // One instant for the session: its directory record and its metadata carry the same one.
+        const createdAt = Date.now();
+
+        // The session's directory record, in the write that names the session: it describes a
+        // session that exists as of this put, and adds no storage operation of its own
+        // (session-directory.ts).
         yield* attempt("session.write", () =>
           this.ctx.storage.put({
             [`session:${id}`]: conversation.id,
             [`session-alias:${conversation.id}`]: id,
+            [sessionDirKey(id)]: sessionDirRecord({
+              publicId: id,
+              kind: "web",
+              createdAt,
+              orchestrator: input.orchestrator === true,
+            }),
           }),
         );
 
@@ -11218,7 +11258,7 @@ export class Agent extends DurableObject<Env> {
         yield* attempt("session.metadata", () =>
           this.ctx.storage.put({
             [sessionMetadataKey(conversation.id)]: {
-              createdAt: Date.now(),
+              createdAt,
               workspaceId,
               archived: false,
               speed,
