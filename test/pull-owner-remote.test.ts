@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import {
   createExecutionContext,
   reset,
+  runDurableObjectAlarm,
   runInDurableObject,
   abortAllDurableObjects,
 } from "cloudflare:test";
@@ -115,6 +116,8 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
         },
       ],
     });
+
+  if (path === `/repos/${repository}/installation`) return Response.json({ id: 7 });
 
   if (path === `/repos/${repository}`)
     return Response.json({ default_branch: "main", private: false });
@@ -416,9 +419,9 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
   });
 
   // The registration is answered and kept, so a restart does not resend it.
-  expect(
-    await stored(home, `session-pull-owned:${repository}#${pull.number}`),
-  ).toMatchObject({ answeredAt: expect.any(Number) });
+  expect(await stored(home, `session-pull-owned:${repository}#${pull.number}`)).toMatchObject({
+    answeredAt: expect.any(Number),
+  });
 
   // `owner` sweeps it: the watch is registered there, and its alarm is armed for it.
   const watch = await runInDurableObject(owner(), (agent) =>
@@ -430,9 +433,9 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
     stage: "session",
   });
   expect(await ownerStored("draft-watch:next")).toBeTypeOf("number");
-  expect(
-    await runInDurableObject(owner(), (_, state) => state.storage.getAlarm()),
-  ).toBeTypeOf("number");
+  expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBeTypeOf(
+    "number",
+  );
 
   // A resent registration is idempotent: the same answer, the same owner.
   expect(
@@ -469,42 +472,73 @@ it("keeps the session object's alarm out of the draft sweep, so it cannot fire i
   expect(watcher.alarm === null || watcher.alarm > Date.now()).toBe(true);
   expect(await keys(home)).not.toContain("draft-watch:next");
 
-  // Its turn ends and its own work settles: nothing is left to wake for, so the alarm is cleared
-  // rather than being re-armed at a time in the past every time it fires.
-  await expect
-    .poll(() => runInDurableObject(child, (_, state) => state.storage.getAlarm()), {
-      timeout: 20_000,
-    })
-    .toBeNull();
-  expect(await occurrences(stub, publicId, "Opened")).toBe(1);
+  // Its turn ends, and firing its alarm leaves nothing it armed for a moment that has already
+  // passed: with the sweep in this object's own slot, every fire re-armed it in the past again.
+  await expect.poll(() => occurrences(stub, publicId, "Opened"), { timeout: 20_000 }).toBe(1);
+  await runDurableObjectAlarm(child);
+
+  const armed = await runInDurableObject(child, (_, state) => state.storage.getAlarm());
+
+  expect(armed === null || armed > Date.now()).toBe(true);
 }, 40_000);
 
-it("resends a registration owner never recorded, after an eviction", async () => {
+it("survives a rejected first attempt and an eviction before owner has it", async () => {
   const { home, publicId } = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBeDefined();
 
-  // Forget the claim in `owner` and leave the session object owing it, as a crash between the two
-  // writes would: the record is queued and unanswered.
+  const child = env.AGENT.getByName(home);
+  const registration = `session-pull-owned:${repository}#${pull.number}`;
+
+  // Forget the claim in `owner`, and make the next registration fail the way an unreachable
+  // control plane does.
   await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
-  await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
-    state.storage.put(`session-pull-owned:${repository}#${pull.number}`, {
-      repository,
-      number: pull.number,
-      at: Date.now(),
-    }),
+
+  let failing = true;
+
+  await runInDurableObject(child, (agent) => {
+    const original = agent["sendPullOwned"].bind(agent);
+
+    agent["sendPullOwned"] = async (sessionPublicId, record) =>
+      failing
+        ? { ok: false, retry: true, error: "control plane unreachable" }
+        : original(sessionPublicId, record);
+  });
+
+  await runInDurableObject(child, (agent) => agent["recordPullOwned"](repository, pull.number));
+
+  // Kept, not lost: the record is still pending and the alarm is armed to retry it.
+  expect(
+    await runInDurableObject(child, (agent) => ({
+      pending: [...agent["pullOwnedClaims"].keys()],
+      retryAt: agent["pullOwnedRetryAt"],
+    })),
+  ).toMatchObject({ pending: [registration], retryAt: expect.any(Number) });
+  expect(await ownerStored(prOwnerKey())).toBeUndefined();
+
+  // Its alarm retries: `owner` has the claim, and the record says it answered.
+  failing = false;
+  expect(await runDurableObjectAlarm(child)).toBe(true);
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+  expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
+
+  // An eviction between the claim being written and `owner` answering converges the same way: an
+  // unanswered record is read back at the next start and resent, once.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
+  await runInDurableObject(child, (_, state) =>
+    state.storage.put(registration, { repository, number: pull.number, at: Date.now() }),
   );
 
-  // Evicted and restarted, the object reads the pending record back and sends it.
   await abortAllDurableObjects();
 
-  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 30_000 }).toBe(publicId);
+  // Any call restarts the object, which reads its records back and sends what it still owes.
+  await env.AGENT.getByName(home)
+    .status(1)
+    .catch(() => undefined);
 
-  // `owner` answered: the record says so, so a further restart does not send it again.
-  expect(
-    await stored(home, `session-pull-owned:${repository}#${pull.number}`),
-  ).toMatchObject({ answeredAt: expect.any(Number) });
-}, 40_000);
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 30_000 }).toBe(publicId);
+  expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
+}, 60_000);
 
 it("forwards a CI webhook to the session object whose wait is on the pull request", async () => {
   const { home, publicId } = await remoteChild();

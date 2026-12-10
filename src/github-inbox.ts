@@ -518,7 +518,9 @@ export function githubDelivery({
                 if (owner.kind === "remote") {
                   if (content) remote = { publicId: owner.publicId, requestId, content, plan };
 
-                  return done;
+                  // Not `done`: the task stays open until the message is sent and recorded, in the
+                  // second commit below (a terminal commit here would refuse the next one).
+                  return undefined;
                 }
 
                 if (!target) return done;
@@ -566,7 +568,7 @@ export function githubDelivery({
                 }),
               );
 
-              if (!sent.ok)
+              if (!sent.ok) {
                 yield* Effect.logWarning({
                   event: "github_review_handoff_remote_failed",
                   pull: key,
@@ -574,7 +576,12 @@ export function githubDelivery({
                   owner: message.publicId,
                   error: sent.error,
                 });
-              else
+
+                // A missed handoff costs a fix round, never the review, which is already posted.
+                yield* attempt("github.handoff.remote.failed", () =>
+                  runtime.commit(() => done, context),
+                );
+              } else
                 yield* attempt("github.handoff.remote.record", () =>
                   runtime.commit(async (tx) => {
                     const state = await tx.doc(ReviewHandoffs);

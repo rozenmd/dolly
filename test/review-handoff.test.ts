@@ -22,6 +22,8 @@ import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import type { SlackProfile } from "../src/slack";
 import { ConversationWorkspace } from "../src/workspace";
+import { sessionObjectName } from "../src/session-home";
+import type { Agent } from "../src/agent";
 
 type GitHubOperation = typeof GitHubRequest.Type.operation;
 
@@ -2177,4 +2179,72 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
     .toBe("gpt-6-sol");
   expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+}, 60_000);
+
+/** How many times one session's transcript carries `needle`. */
+async function occurrences(stub: DurableObjectStub<Agent>, id: string, needle: string) {
+  const text = JSON.stringify(await stub.transcript(id));
+
+  return text.split(needle).length - 1;
+}
+
+it("hands an automatic review's findings to a session in its own object, exactly once", async () => {
+  // A worker spawned into its own object (session-home.ts), as the setting makes it.
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.setSessionObjects(true));
+
+  const { id: parent } = await root();
+
+  // The branch the worker opens its pull request from; the fake accepts any name.
+  openBranch = "dolly/session-remote";
+
+  const spawned = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.spawnChild(parent, { content: "Open a PR", requestId: crypto.randomUUID() }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const child = env.AGENT.getByName(sessionObjectName(spawned.id));
+
+  // It opened its pull request in its own object; `owner` recorded who owns it, by public id.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+          state.storage.get(`pr-owner:${repository}#8`),
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(spawned.id);
+
+  // The automatic review of the opened pull request finds a blocking bug.
+  verdicts.push(
+    "Found a null dereference in parse().\nVERDICT: verdict=request_changes blocking=1 findings=2 confidence=2",
+  );
+
+  const first = "a".repeat(40);
+
+  expect(await pullRequestHook("opened", 8, first)).toBe(202);
+
+  await expect
+    .poll(() => occurrences(child, spawned.id, "[Review handoff]"), { timeout: 20_000 })
+    .toBe(1);
+
+  // Its findings arrive as the fix round they are, and the round is recorded against its public id.
+  const state = await handoffState();
+
+  expect(state?.pulls[`${repository}#8`]).toMatchObject({
+    rounds: 1,
+    sessionId: spawned.id,
+    lastSha: first,
+  });
+
+  // A retried delivery of the same round is admitted once: the session's own object dedupes it by
+  // the request id `owner` sends, so a crash between the delivery and its record changes nothing.
+  expect(
+    await child.deliver({
+      requestId: `review-handoff:${repository}#8:${first}`,
+      content: "[Review handoff] delivered twice",
+    }),
+  ).toEqual({ ok: true });
+  expect(await occurrences(child, spawned.id, "[Review handoff] delivered twice")).toBe(0);
 }, 60_000);
