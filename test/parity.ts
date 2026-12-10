@@ -83,6 +83,13 @@ export class Home {
   /** The worker's public id: its conversation id in `owner`, its UUID in a session object. */
   publicId = "";
 
+  /**
+   * The parent's conversation id in `owner`, read before the spawn: the id the child's briefing
+   * names, and the id a scripted tool call needs. Reading it from inside a fetch handler would be
+   * Durable Object I/O on behalf of another object, which Workers refuses.
+   */
+  parentConversationId = "";
+
   private readonly requests: ModelRequest[] = [];
   private hosting: DurableObjectStub<Agent> | undefined;
 
@@ -111,11 +118,7 @@ export class Home {
     this.requests.length = 0;
 
     mockFetch(async (input, init) => {
-      if (modelUrl(input)) {
-        const body = await requestBody(input, init);
-
-        this.requests.push({ url: modelUrl(input) ?? "", body });
-      }
+      if (modelUrl(input)) this.requests.push({ url: modelUrl(input) ?? "", body: requestBody(init) });
 
       return implementation(input, init);
     });
@@ -134,6 +137,7 @@ export class Home {
     if (!("id" in created)) throw new Error(`owner refused to create a session: ${created.error}`);
 
     this.parent = created.id;
+    this.parentConversationId = await this.parentsConversation();
 
     const spawned = await this.owner.spawnChild(this.parent, {
       content,
@@ -274,23 +278,31 @@ export class Home {
     await expect
       .poll(
         async () => {
-          const response = await this.route("GET", `/api/sessions/${this.publicId}/row`);
+          const read = await this.readRow();
 
-          if (response.status !== 200) return { status: response.status, body: await response.text() };
+          row = read;
 
-          const candidate = JSON.parse(await response.text()) as SavedSession;
-
-          row = sidebarRow(candidate);
-
-          return row.id;
+          return read === undefined ? "no row" : read.id;
         },
         { timeout: 20_000, interval: 100 },
       )
       .toBe(this.publicId);
 
-    if (row === undefined) throw new Error(`no sidebar row for ${this.publicId}`);
+    // A session object pushes its facts on a coalesced timer (REMOTE_FACTS_COALESCE_MS, 250 ms), so
+    // a row that exists can still be the one before the change under test: read it once the push
+    // its run scheduled has drained.
+    await new Promise((resolve) => setTimeout(resolve, 500));
 
-    return row;
+    return (await this.readRow()) ?? (row as SavedSession);
+  }
+
+  /** One read of `owner`'s row for the session, or undefined when it serves none yet. */
+  private async readRow(): Promise<SavedSession | undefined> {
+    const response = await this.route("GET", `/api/sessions/${this.publicId}/row`);
+
+    if (response.status !== 200) return undefined;
+
+    return sidebarRow(JSON.parse(await response.text()) as SavedSession);
   }
 
   /** The key-value keys of the object that hosts the session. */
@@ -330,6 +342,12 @@ export class Home {
 
   /** The parent's conversation id in `owner`: the id its sandbox and branch were named by. */
   async parentConversation(): Promise<string> {
+    if (this.parentConversationId === "") throw new Error("call start() before reading the parent");
+
+    return this.parentConversationId;
+  }
+
+  private async parentsConversation(): Promise<string> {
     const id = await runInDurableObject(this.owner, (_, state) =>
       state.storage.get<number>(`session:${this.parent}`),
     );
@@ -371,7 +389,7 @@ export class Home {
     return runInDurableObject(this.owner, async (_, state) => {
       const papercuts = new Papercuts(state.storage.sql).list().entries.map((entry) => ({
         message: entry.message,
-        status: entry.status,
+        resolved: entry.resolved_at !== undefined,
         ...(entry.area !== undefined && { area: entry.area }),
       }));
 
@@ -407,7 +425,7 @@ export class Home {
 
 /** What `owner` stores, as `Home.ownerView` reports it. */
 export type OwnerView = {
-  papercuts: readonly { message: string; status: string; area?: string }[];
+  papercuts: readonly { message: string; resolved: boolean; area?: string }[];
   credentials: Record<string, { access: string; refresh: string; expires: number }>;
   mcpServers: readonly string[];
   pullOwners: Record<string, string>;
@@ -453,7 +471,15 @@ function sidebarRow(row: SavedSession): SavedSession {
 export function forEachHome(
   name: string,
   scenario: (home: Home) => Promise<Observation>,
-  options: { expectedGap?: (home: ParityHome) => { reason: string; expect: Observation } } = {},
+  options: {
+    expectedGap?: (home: ParityHome) => { reason: string; expect: Observation };
+    /**
+     * What the feature does today, asserted on the `owner` home's observation: the baseline the
+     * programme promises to preserve. It keeps a scenario honest — without it, two homes that fail
+     * the same way would compare equal and pass.
+     */
+    baseline?: (observation: Observation) => void;
+  } = {},
 ) {
   const observations: Partial<Record<ParityHome, Observation>> = {};
 
@@ -484,6 +510,8 @@ export function forEachHome(
       throw new Error(
         `the ${owner === undefined ? "owner" : "session-object"} run recorded no observation, so "${name}" has nothing to compare`,
       );
+
+    options.baseline?.(owner);
 
     const gap = options.expectedGap?.("session-object");
 
@@ -550,21 +578,17 @@ function modelUrl(input: RequestInfo | URL): string | undefined {
   }
 }
 
-/** A request's JSON body when it is a string, as the provider sends it, without consuming it. */
-async function requestBody(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): Promise<Record<string, unknown> | undefined> {
-  const sent = init?.body;
+/**
+ * A request's JSON body when the provider sent it as a string.
+ *
+ * A `Request`'s body is never read here: the provider runs inside a Durable Object, and reading a
+ * stream it owns from a fetch stub fails with "Cannot perform I/O on behalf of a different Durable
+ * Object". The provider passes a JSON string, so nothing is lost.
+ */
+function requestBody(init: RequestInit | undefined): Record<string, unknown> | undefined {
+  const text = init?.body;
 
-  const text =
-    typeof sent === "string"
-      ? sent
-      : input instanceof Request && !input.bodyUsed
-        ? await input.clone().text()
-        : undefined;
-
-  if (text === undefined) return undefined;
+  if (typeof text !== "string") return undefined;
 
   try {
     const parsed: unknown = JSON.parse(text);
@@ -577,9 +601,6 @@ async function requestBody(
   }
 }
 
-/** Epoch milliseconds: a clock, never a number the comparison is about. */
-const EPOCH_MS = /(?<![\w.])\d{13}(?![\w.])/g;
-
 /** An ISO timestamp: a clock in a route body or an evidence block. */
 const ISO_TIME = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
 
@@ -590,22 +611,46 @@ const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
  * Replace what is per-home and can never be equal — the session's own id in every form, its
  * parent's, other minted ids, and clocks — and nothing else. Two observations that differ in any
  * other number are meant to differ.
+ *
+ * An id is replaced where an id is used: as a whole value, backticked in prose, quoted in JSON, or
+ * as a branch name. It is not replaced inside arbitrary text, because `owner` names a local
+ * session by its conversation id — a small integer — and blind substitution would rewrite every
+ * "2" in a transcript.
  */
 export function normalise(home: Home, observation: Observation): Observation {
-  return walk(observation, (text) =>
-    text
-      .split(home.publicId)
-      .join("<self>")
-      .split(home.parent)
-      .join("<parent>")
+  const ids: [string, string][] = [
+    [home.publicId, "<self>"],
+    [home.parent, "<parent>"],
+  ];
+
+  return walk(observation, (text) => {
+    let result = text;
+
+    for (const [id, name] of ids) {
+      if (id.length === 0) continue;
+
+      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      if (result.trim() === id) result = name;
+      else
+        result = result
+          .replace(new RegExp(`\`${escaped}\``, "g"), `\`${name}\``)
+          .replace(new RegExp(`"${escaped}"`, "g"), `"${name}"`)
+          .replace(new RegExp(`dolly/session-${escaped}\\b`, "g"), `dolly/session-${name}`);
+    }
+
+    return result
+      // A task id is per object (`tool:<n>` names the run that sent a message): the delivery
+      // id in a `send_to_session` result is this home's task number, never a fact to compare.
+      .replace(/\btool:\d+\b/g, "tool:<task>")
       .split(ACCESS)
       .join("<access>")
       .split(REFRESH)
       .join("<refresh>")
       .replace(UUID, "<id>")
-      .replace(EPOCH_MS, "<ms>")
-      .replace(ISO_TIME, "<time>"),
-  ) as Observation;
+      .replace(/\b\d{13}\b/g, "<ms>")
+      .replace(ISO_TIME, "<time>");
+  }) as Observation;
 }
 
 function walk(value: unknown, text: (value: string) => string): unknown {
@@ -699,4 +744,99 @@ export async function expiredCredential(expires = 0): Promise<void> {
       scopes: ["chatgpt.tokens.use.direct"],
     }),
   );
+}
+
+/**
+ * Store a GitHub App configuration in `owner`, as a completed App setup leaves it: the App, the
+ * account allowlist and the enrolled repositories are `owner`'s, wherever the session asking runs.
+ */
+export async function connectApp(app: {
+  id: number;
+  slug: string;
+  pem: string;
+  webhook_secret?: string;
+  owner: { login: string };
+}): Promise<void> {
+  await runInDurableObject(ownerStub(), (_, state) =>
+    state.storage.put({
+      "github:connected": { app },
+      "github:accounts": [app.owner.login],
+      "github:repositories": [],
+      "github:ingress": "https://ingress.example/hooks/github",
+    }),
+  );
+}
+
+/** One step of a scripted model turn: call a tool, or answer in text. */
+export type Step =
+  | { call: { name: string; arguments: () => Record<string, unknown> | Promise<Record<string, unknown>> } }
+  | { say: string };
+
+/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
+export function answer(text: string): Response {
+  const item = {
+    type: "message",
+    id: "msg_parity",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  return stream(item);
+}
+
+/** A Codex Responses SSE stream calling `name` with `args`, as the fake provider answers. */
+export function toolCall(name: string, args: Record<string, unknown>): Response {
+  return stream({
+    type: "function_call",
+    id: `fc_${name}`,
+    call_id: `call_${name}`,
+    name,
+    arguments: JSON.stringify(args),
+  });
+}
+
+function stream(item: unknown): Response {
+  const events = [
+    { type: "response.created", response: { id: "resp_parity", status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_parity",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/**
+ * The scripted model: one step per model request, in order. A step's arguments are built when the
+ * request is answered, so a step can name an id the scenario only learns after the spawn.
+ *
+ * A request past the end repeats the last step when it is an answer, and fails the request
+ * otherwise: an extra model round the scenario did not plan is a mistake, not something to answer.
+ */
+export function scripted(steps: readonly Step[]): typeof fetch {
+  let next = 0;
+
+  return async () => {
+    const step = steps[Math.min(next, steps.length - 1)];
+
+    if (step === undefined) throw new Error("the scripted model has no steps");
+
+    next += 1;
+
+    if (next > steps.length && "call" in step)
+      throw new Error(`the scripted model was asked for round ${next}, past ${steps.length} steps`);
+
+    return "say" in step ? answer(step.say) : toolCall(step.call.name, await step.call.arguments());
+  };
 }
