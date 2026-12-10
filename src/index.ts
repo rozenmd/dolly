@@ -338,20 +338,18 @@ app.get("/api/auth/github", async (c) => {
 
   if (result.state === "expired") return c.json(result);
 
-  // The renewal credential first, so the browser keeps its sign-in even if minting the access
-  // cookie fails here; the next request then adopts it through the auth object.
-  c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
+  // Record the sign-in before anything reaches the browser: a credential nothing stored would
+  // sign the browser out again on its next request, so a failure here sets no cookie at all.
+  let registered;
 
   try {
-    const registered = await c.env.AUTH.getByName("auth").register(Date.now(), {
+    registered = await c.env.AUTH.getByName("auth").register(Date.now(), {
       token: result.session,
       ownerId: result.ownerId,
       login: result.login,
     });
-
-    if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
-    c.header("Set-Cookie", accessCookieHeader(registered.access), { append: true });
   } catch (cause) {
+    // Never the cause's details: they must not carry a token or key to a log.
     console.error(
       JSON.stringify({
         event: "auth_register_failed",
@@ -359,7 +357,14 @@ app.get("/api/auth/github", async (c) => {
         error: cause instanceof Error ? cause.message : String(cause),
       }),
     );
+
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
   }
+
+  if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
+
+  c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
+  c.header("Set-Cookie", accessCookieHeader(registered.access), { append: true });
 
   return c.json({ state: "signed_in", login: result.login });
 });
