@@ -661,10 +661,11 @@ it("delivers a worker's report to its parent once, and refuses any other session
     .poll(() => transcriptOf(owner(), other), { timeout: 10_000 })
     .not.toContain("Wrong target");
 
-  // The child was told plainly which session it may reach.
+  // The child was told plainly that it cannot reach that session: the one `send_to_session` a
+  // session object is offered addresses its own children and its parent, and `other` is neither.
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 10_000 })
-    .toContain("can only report to its parent session");
+    .toContain(`No task/session with id \`${other}\``);
 
   // The report arrived in the parent's transcript exactly once, with the server's evidence.
   const reports = async () =>

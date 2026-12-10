@@ -1632,7 +1632,7 @@ export class Agent extends DurableObject<Env> {
    * here, a public id there — so it costs no read either way.
    */
   private async turnEnded(parent: string, publicId: string) {
-    const remoteParent = this.remoteParentStub(parent);
+    const remoteParent = await this.remoteParentStub(parent);
 
     if (remoteParent !== undefined) return remoteParent.childTurnEnded(publicId);
 
@@ -1883,13 +1883,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The object that hosts the parent of a remote child, when `child-parent:` names a session object
-   * rather than a conversation here. A public id is never decimal, and `owner` records its own
-   * sessions by conversation id, so the two shapes cannot be confused; the two records are written
-   * together by the spawn that minted them.
+   * The object that hosts a remote child's parent, when the parent lives in an object of its own.
+   *
+   * A decimal `child-parent:` is a conversation here, which is what every spawn for an
+   * `owner`-hosted parent writes, so it costs no read. Any other value is one of `owner`'s public
+   * ids, which names a session in an object of its own only when `owner` recorded that object as
+   * its home — the record the spawn that created the parent wrote — so one key read settles it.
    */
-  private remoteParentStub(parent: string): DurableObjectStub<Agent> | undefined {
-    return /^\d+$/.test(parent) ? undefined : this.env.AGENT.getByName(sessionObjectName(parent));
+  private async remoteParentStub(parent: string): Promise<DurableObjectStub<Agent> | undefined> {
+    if (/^\d+$/.test(parent)) return undefined;
+
+    const home = await this.ctx.storage.get<string>(homeKey(parent));
+
+    return home === sessionObjectName(parent) ? this.env.AGENT.getByName(home) : undefined;
   }
 
   /**
@@ -2176,7 +2182,7 @@ export class Agent extends DurableObject<Env> {
     // A parent that lives in its own session object is not a conversation here: the report is
     // relayed to the object that hosts it, which owns the parent's conversation and its registry
     // and writes the same commit.
-    const remoteParent = this.remoteParentStub(parentPublicId);
+    const remoteParent = await this.remoteParentStub(parentPublicId);
 
     if (remoteParent !== undefined)
       return remoteParent.submitChildReport({
@@ -2378,7 +2384,7 @@ export class Agent extends DurableObject<Env> {
     // A parent that lives in its own session object: it holds the parent's conversation and its
     // children registry, so its own `Coordination` writes the notice, with the same dedupe, wording
     // and grace rules as here.
-    const remoteParent = this.remoteParentStub(parentPublicId);
+    const remoteParent = await this.remoteParentStub(parentPublicId);
 
     if (remoteParent !== undefined) {
       const relayed = await remoteParent.submitChildRunFailed({
