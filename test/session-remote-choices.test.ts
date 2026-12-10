@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -425,6 +426,11 @@ it("builds a read-only spawned worker's row as work, not as an automatic review"
   expect((await built({ parent: undefined, spawned: true }))?.automation).toBeUndefined();
 
   // A local child keeps today's row, which the sidebar hides as automated: this change is about
-  // what a remote row is, not about re-classifying `owner`'s own children.
-  expect((await built({ parent: parent as never }))?.automation).toBe("review");
+  // what a remote row is, not about re-classifying `owner`'s own children. Its owner edge is the
+  // conversation id `owner` minted, which is what a local row's parent is.
+  const parentConversation = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<ConversationId>(`session:${parent}`),
+  );
+
+  expect((await built({ parent: parentConversation }))?.automation).toBe("review");
 }, 60_000);

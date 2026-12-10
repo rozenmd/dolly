@@ -2979,6 +2979,7 @@ export class Agent extends DurableObject<Env> {
    */
   ownerTitleSecrets() {
     this.ownerOnly();
+    this.rows.count("ownerServices.titleSecrets");
 
     return this.localOwnerServices().titleSecrets();
   }
@@ -2989,6 +2990,7 @@ export class Agent extends DurableObject<Env> {
    */
   ownerGoModels() {
     this.ownerOnly();
+    this.rows.count("ownerServices.goModels");
 
     return this.localOwnerServices().goModels();
   }
