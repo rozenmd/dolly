@@ -1667,7 +1667,10 @@ const WEB_CREATION_REPAIR_MS = 30_000;
  */
 const WEB_CREATION_REPAIR_CLAIMS = 8;
 
-/** What one repair pass did: how many creations stayed unfinished, and whether its page was full. */
+/**
+ * What one repair pass did: how many decodable markers the current **cycle** has found still open so
+ * far, and whether its page was full (so the cycle goes on in the next pass).
+ */
 type WebRepairPass = { unfinished: number; more: boolean };
 
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
@@ -2030,20 +2033,14 @@ export class Agent extends DurableObject<Env> {
   private draftWatchAt = Infinity;
   /** The open markers this instance could not read, so it says so once and not every window. */
   private readonly unreadableWebClaims = new Set<string>();
-  /**
-   * The open markers this instance wrote and has not finished. The repair's deadline is cleared as
-   * soon as this is empty, so a create that finished leaves no pass behind it; a marker another
-   * instance left is not in here, and the instance-start probe is what finds those.
-   */
-  private readonly webOpen = new Set<string>();
   /** Where the last repair pass stopped in the marker list, so a page that never drains is still walked. */
   private webRepairAfter: string | undefined;
   /**
-   * A marker this instance found at its start and no pass has looked at yet. `webOpen` is only what
-   * this instance wrote, so a create that finishes must not clear the deadline such a marker set: the
-   * pass itself is what decides, once it has listed the page and knows what is left.
+   * The decodable markers this cycle found still open. A cycle starts at the beginning of the marker
+   * prefix and ends at a short page; only a cycle that ends having left nothing open drops the repair's
+   * deadline, so a page that ends clean cannot disarm a marker an earlier page of the same cycle left.
    */
-  private webRepairFromStartup = false;
+  private webCycleOpen = 0;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
 
@@ -3690,43 +3687,40 @@ export class Agent extends DurableObject<Env> {
    *   batched read of the claim keys it names. With nothing open — the steady state, and the state of
    *   an `owner` that never started a web session this way — a pass is that one bounded list, and no
    *   pass runs at all unless its deadline is due;
-   * - the list is a page, and the pass remembers where it stopped (`webRepairAfter`, in memory): a full
-   *   page continues after its last marker on the next pass, a short one starts at the beginning again.
-   *   A page that never drains — markers whose objects keep refusing — therefore cannot starve a marker
-   *   past it, and the pass says its page was full so the alarm keeps it armed for the next one;
+   * - the repairs run in cycles over the marker prefix, one page of `WEB_CREATION_REPAIR_CLAIMS` at a
+   *   time: a cycle starts at the beginning of the prefix, continues from `webRepairAfter` while its
+   *   pages are full, and ends at a short page. A page that never drains — markers whose objects keep
+   *   refusing — therefore cannot starve a marker past it;
    * - the deadline is set by a create (before its claim is written) and by an instance start that finds
-   *   a marker, and it is part of `arm`'s own deadline list, so the end of an alarm pass cannot drop it.
-   *   A marker a start probe found is due at once and only a pass may clear it — a create that finishes
-   *   first must not, because that marker is not in the set the create wrote. A pass that leaves nothing
-   *   open clears it;
+   *   a marker, never pushed later by either (`armWebCreationRepair` takes the earlier of the two), and
+   *   it is part of `arm`'s own deadline list, so the end of an alarm pass cannot drop it. Only a
+   *   **completed cycle that found nothing open** clears it: a pass that ends its page clean but leaves
+   *   an earlier marker of the same cycle open re-arms it, and a create that finished cannot clear it at
+   *   all — a marker a previous instance left is not knowable from here. The steady state is one pass
+   *   per window while something is stuck, and one list ~30 seconds after a create otherwise;
    * - a marker whose claim is missing, or whose claim this build cannot decode, is skipped and logged
-   *   once per instance, never rewritten or deleted, and counted for nobody: it cannot keep the alarm
-   *   armed for ever, and a later build can still read it.
+   *   once per instance, never rewritten or deleted, and counted for nobody: a cycle that meets only
+   *   such markers ends clean, so it cannot keep the alarm armed for ever, and a later build can still
+   *   read it.
    *
-   * It answers how many creations really stayed unfinished, and whether its page was full, so the
-   * alarm knows whether there is anything left to try again.
+   * It answers how much the current cycle has found open so far, and whether its page was full, so the
+   * alarm knows whether a completed cycle left anything behind.
    */
   private async repairWebCreations(): Promise<WebRepairPass> {
-    // This pass is the one that looked: from here on, what is open is what its page found and what this
-    // instance wrote, not a marker it only knew about from a start probe.
-    this.webRepairFromStartup = false;
-
     const open = await this.ctx.storage.list<string>({
       prefix: WEB_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
       ...(this.webRepairAfter !== undefined && { startAfter: this.webRepairAfter }),
     });
 
-    // A short page is the end of the prefix, so the next pass wraps; a full one continues after it.
-    this.webRepairAfter =
-      open.size < WEB_CREATION_REPAIR_CLAIMS ? undefined : [...open.keys()].at(-1);
-
-    if (open.size === 0) return { unfinished: 0, more: false };
+    // A full page means this cycle has more to read after it; a short one is where the cycle ends.
+    const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
 
     // One batched read of the claims those markers name: the creation is rebuilt from its own record.
-    const recorded = await this.ctx.storage.get<unknown>([...open.values()]);
-
-    let unfinished = 0;
+    const recorded =
+      open.size === 0
+        ? new Map<string, unknown>()
+        : await this.ctx.storage.get<unknown>([...open.values()]);
 
     for (const [marker, claimKey] of open) {
       const claim = recorded.get(claimKey);
@@ -3738,8 +3732,8 @@ export class Agent extends DurableObject<Env> {
         claim === undefined ? undefined : claimedWebCreation(claimKey, claim as SessionClaim);
 
       if (creation === undefined) {
-        // Not a creation this build can finish: say so once, leave it exactly as it is, and do not
-        // count it (a record nothing can run must not keep the alarm armed).
+        // Not a creation this build can finish: say so once, leave it exactly as it is, and count it for
+        // nobody (a record nothing can run must not keep the alarm armed for ever).
         if (!this.unreadableWebClaims.has(marker)) {
           this.unreadableWebClaims.add(marker);
           console.warn("web_creation_unreadable", {
@@ -3755,20 +3749,12 @@ export class Agent extends DurableObject<Env> {
         // The same creation, rebuilt from its own claim: its claim is found, so nothing is written
         // there, and the steps after it converge on the session it minted — including the delete of
         // this marker, once it has published. A refusal is an unfinished creation as much as a throw
-        // is: its marker is still open, so it counts and the alarm stays armed for it.
+        // is: its marker is still open, so the cycle counts it.
         const answered = await this.createSessionObject(creation);
 
-        if ("error" in answered) {
-          this.webOpen.add(marker);
-          unfinished += 1;
-          continue;
-        }
-
-        this.webOpen.delete(marker);
+        if ("error" in answered) this.webCycleOpen += 1;
       } catch (error) {
-        // It is still open: a create that finished after this pass cannot be what clears the deadline.
-        this.webOpen.add(marker);
-        unfinished += 1;
+        this.webCycleOpen += 1;
 
         // Bounded by the number of open creations and retried at the next window: nothing here can
         // make a session visible wrongly, and an object that is wedged stays unwatched until it
@@ -3780,7 +3766,23 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    return { unfinished, more: open.size === WEB_CREATION_REPAIR_CLAIMS };
+    if (more) {
+      // The cycle goes on: the next pass reads after this page.
+      this.webRepairAfter = [...open.keys()].at(-1);
+
+      return { unfinished: this.webCycleOpen, more: true };
+    }
+
+    // A short page ends the cycle. What it left open is what this cycle found, and the next pass starts
+    // a new one at the beginning of the prefix: a pass that ends clean cannot disarm a marker an
+    // earlier page of the same cycle left.
+    this.webRepairAfter = undefined;
+
+    const unfinished = this.webCycleOpen;
+
+    this.webCycleOpen = 0;
+
+    return { unfinished, more: false };
   }
 
   /**
@@ -4035,8 +4037,6 @@ export class Agent extends DurableObject<Env> {
       // routing gate reads, and the marker that says it is not published yet. Everything after this
       // point is idempotent, and a create that finds its claim and its marker is a repeat of the same
       // session, so nothing here is ever rewritten.
-      if (recorded === undefined) this.webOpen.add(webOpenKey(publicId));
-
       if (recorded === undefined)
         await this.ctx.storage.put({
           [plan.claimKey]: plan.claim(publicId),
@@ -4167,15 +4167,12 @@ export class Agent extends DurableObject<Env> {
 
     // Published: the creation is finished, and the marker goes. One delete, once in the session's
     // life; a crash between the publication and this delete costs one idempotent repair pass.
+    //
+    // The deadline stays: only a scheduled pass may drop it, and only once a whole cycle over the
+    // markers has ended at a short page having left nothing open. This create cannot tell whether
+    // another marker — one a previous instance left, found by the start probe — is still out there, and
+    // clearing it here would strand that creation for good. The pass it costs is one list.
     await this.ctx.storage.delete(webOpenKey(publicId));
-
-    // The deadline this create set for itself is now a pass with nothing to do, unless another marker
-    // this instance wrote is still open: drop it here, and the next alarm pass costs nothing at all.
-    this.webOpen.delete(webOpenKey(publicId));
-
-    // A marker found at startup is not in that set, and only a pass may decide it is finished: clearing
-    // the deadline here would strand a creation this instance never looked at.
-    if (this.webOpen.size === 0 && !this.webRepairFromStartup) this.webRepairAt = undefined;
 
     return { publicId };
   }
@@ -6815,10 +6812,7 @@ export class Agent extends DurableObject<Env> {
         this.ctx.storage.list({ prefix: WEB_OPEN_PREFIX, limit: 1 }),
       );
 
-      if (open.size > 0) {
-        this.webRepairAt = Date.now();
-        this.webRepairFromStartup = true;
-      }
+      if (open.size > 0) this.webRepairAt = Date.now();
     }
 
     yield* this.arm({ active: true });
@@ -9377,11 +9371,12 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
-              // Something is still open — this page left it so, an earlier page in the same sweep did,
-              // or the page was full and may hide more: the next window continues from the cursor. A pass
-              // that finished everything stands down until a create schedules its own deadline.
-              if (pass.unfinished > 0 || pass.more || this.webOpen.size > 0)
-                this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
+              // Only a completed cycle that left nothing open stands the repair down. Anything else —
+              // a marker this page left, one an earlier page of the same cycle left, or a full page
+              // that may hide more — re-arms it: one pass per window, whatever is stuck. The clear is
+              // explicit because a pass that ran a creation armed the deadline on its way in.
+              this.webRepairAt =
+                pass.unfinished > 0 || pass.more ? now + WEB_CREATION_REPAIR_MS : undefined;
             }
           }
 
