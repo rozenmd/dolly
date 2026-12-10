@@ -11,7 +11,6 @@ import { sessionObjectNameOf } from "./session-id";
 import { Snapshot } from "../src/transcript";
 import type { Agent } from "../src/agent";
 import { SavedSession } from "../src/session-contracts";
-import { NewSession } from "../src/models";
 import { headers, signIn } from "./session";
 import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
@@ -191,25 +190,22 @@ export class Home {
    *
    * This branch creates the session through the creator the composer's route will call
    * (`createSession`, or `createWebSession` for the object home): `POST /api/sessions` still hosts
-   * every session in `owner`. The signature and what a scenario sees are the route's, so a later
-   * change that wires the route to `createWebSession` replaces this body and nothing else.
+   * every session in `owner`, so there is no route contract to reproduce here. It takes the prompt
+   * and the expected answer its scenarios use and returns nothing; the body and the POST's status
+   * arrive with the change that wires the route to `createWebSession`, and can replace this whole
+   * method then.
    *
    * The first prompt is the owner's own words, not a spawn's briefing, so a web session has no
    * parent: `parent` stays empty and nothing nests its row.
    */
-  async startWeb(
-    content: string,
-    options: { body?: { readonly [key: string]: Schema.Json }; answer?: string } = {},
-  ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
+  async startWeb(content: string, options: { answer?: string } = {}): Promise<void> {
     // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
     // one, which `prepare` left off — a scenario cannot choose a home any other way.
     if (this.home === "session-object")
       await this.owner.setSessionObjects(true, undefined, { web: true });
 
-    const body = Schema.decodeUnknownSync(NewSession)(options.body ?? {});
-
     if (this.home === "owner") {
-      const created = await this.owner.createSession(body);
+      const created = await this.owner.createSession({});
 
       if (!("id" in created))
         throw new Error(`owner refused to create a session: ${created.error}`);
@@ -217,28 +213,9 @@ export class Home {
       this.publicId = created.id;
       this.hosting = this.owner;
     } else {
-      // `createWebSession` takes the start's own fields and no workspace to join or worker
-      // settings: the route that will reach it resolves those itself, and a parity scenario starts
-      // a session with the owner's model unless it names one.
-      if (
-        body.workspaceId !== undefined ||
-        body.workerModel !== undefined ||
-        body.workerThinkingLevel !== undefined ||
-        body.workerSpeed !== undefined ||
-        body.workerAutoFallback !== undefined ||
-        body.workerFallbackModel !== undefined ||
-        body.workerFallbackThinkingLevel !== undefined ||
-        body.workerFallbackSpeed !== undefined
-      )
-        throw new Error("startWeb creates a web session from only its own model and workspace");
-
       const created = await this.owner.createWebSession({
         requestId: crypto.randomUUID(),
-        model: body.model ?? WEB_SESSION_MODEL,
-        ...(body.thinkingLevel !== undefined && { thinkingLevel: body.thinkingLevel }),
-        ...(body.speed !== undefined && { speed: body.speed }),
-        ...(body.autoFallback !== undefined && { autoFallback: body.autoFallback }),
-        ...(body.workspace !== undefined && { workspace: body.workspace }),
+        model: WEB_SESSION_MODEL,
       });
 
       if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
@@ -268,9 +245,7 @@ export class Home {
             ),
           );
 
-    await this.prompt(content, { answer: options.answer });
-
-    return { status: 201, body: { id: this.publicId } };
+    await this.prompt(content, options);
   }
 
   /** Send one more message to the session, through the object that hosts it. */
