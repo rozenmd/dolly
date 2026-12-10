@@ -397,6 +397,7 @@ import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
 import { workspaceCheckpoint } from "./workspace-checkpoint";
 import {
+  boundWindow,
   selfQuery,
   selfQueryDescription,
   SelfQueryRequest,
@@ -543,6 +544,14 @@ const SessionFactsInput = Schema.Struct({
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
 const REMOTE_FACTS_COALESCE_MS = 250;
+
+/**
+ * How long `owner` waits for a session object's transcript RPC. The read is bounded work in that
+ * object (one page scan and one secrets read), so a longer wait is an object that is wedged or
+ * cold beyond use: the answer then says the transcript could not be read, rather than hanging the
+ * tool call.
+ */
+const REMOTE_TAIL_DEADLINE_MS = 15_000;
 
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
@@ -2477,8 +2486,10 @@ export class Agent extends DurableObject<Env> {
    * A window of this session's transcript for `owner`'s `dolly` `read_session` (role `session`):
    * the same whole entries, in the same order, as a session in `owner` answers, because `owner`
    * has no conversation here to read. Redacted with `owner`'s secrets before it leaves this
-   * object, as `status` is. The entry ids it answers are this object's own numbering, so they are
-   * cursors for this session only.
+   * object, as `status` is, and **clipped to the window's own `maxChars`/`maxTotalChars`** so what
+   * crosses is what the answer will show: a megabyte message is cut here, not after it has crossed.
+   * The entry ids it answers are this object's own numbering, so they are cursors for this session
+   * only.
    */
   readTranscriptTail(window: TranscriptWindow) {
     return Effect.runPromise(
@@ -2497,9 +2508,16 @@ export class Agent extends DurableObject<Env> {
 
         const secrets = yield* this.secrets();
 
-        return yield* attempt("session.read.tail", () =>
+        const tail = yield* attempt("session.read.tail", () =>
           this.tailWindow(conversation, window, secrets),
         );
+
+        return boundWindow(tail, {
+          maxChars: window.maxChars,
+          maxTotalChars: window.maxTotalChars,
+          around: window.around,
+          after: window.after,
+        });
       }),
     );
   }
@@ -10596,9 +10614,12 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The `dolly` tool's answer for the session that asked it. In `owner` it is answered here, from
-   * what `owner` holds. In a session object the sessions, their index and the usage keys are all
-   * in `owner`, so the whole request goes there in one RPC (`selfQueryFor`) and comes back exactly
-   * as a local caller's would; a session object answers nothing from its own storage.
+   * what `owner` holds. In a session object the sessions, their index and the usage keys are all in
+   * `owner`, so the whole request goes there in one RPC (`selfQueryFor`) and comes back exactly as
+   * a local caller's would: the only thing a session object contributes is the one fact only it
+   * holds, the checkout it is working in, and only for the two actions whose private note uses it.
+   * (Before this, the same call ran in the session object, so `usage` answered from its own empty
+   * credential storage — every provider disconnected — and its sessions list and index were empty.)
    */
   private async answerSelfQuery(request: SelfQueryRequest, caller: ConversationId) {
     if (this.role === "owner") return selfQuery(request, this.selfQueryDeps(caller));
@@ -10609,7 +10630,8 @@ export class Agent extends DurableObject<Env> {
 
     // The private-session note is decided from the checkout the caller is working in, and this
     // object is the only one holding it: `owner` is sent the repository its own workspace state
-    // names, never anything the model wrote, and only for the two actions that use it.
+    // names, never anything the model wrote, and only for the two actions that use it (a hosted
+    // caller's `usage` was answered here before this change, by a credential store that is empty).
     const repository =
       request.action === "read_session" || request.action === "search_sessions"
         ? await this.activeRepository(adopted)
@@ -10646,7 +10668,12 @@ export class Agent extends DurableObject<Env> {
    * the caller's home, names the session that spawned it, and a spawned session's origin is its
    * root's — the rule `sessionOrigin` applies to a local child, while a hosted session has no
    * conversation here to read it from. No record (an object `owner` did not spawn), a parent that
-   * is gone, or an intake origin leaves the answer refused, as an unknown origin always does.
+   * is gone, or an intake origin leaves the answer refused, as an unknown origin always does. It is
+   * read only when the request needs it, and a failed read refuses.
+   *
+   * `caller` is claimed by the calling object: Durable Object RPC names no caller, so `owner`
+   * verifies the origin, not the identity (no per-session token exists yet). Every session object
+   * is this codebase's and hosts the one session it was spawned for.
    */
   async selfQueryFor(input: { caller: string; request: SelfQueryRequest; repository?: string }) {
     this.ownerOnly();
@@ -10657,18 +10684,22 @@ export class Agent extends DurableObject<Env> {
 
     const caller = input.caller.trim();
 
-    const parentPublicId = caller
-      ? await this.ctx.storage.get<string>(remoteParentKey(caller))
-      : undefined;
+    // Lazy, as the local path's `mayReadSessions(...).catch(() => false)` is: `usage` never asks,
+    // and a failed lookup refuses rather than failing the tool call.
+    const mayRead = async () => {
+      const parentPublicId = caller
+        ? await this.ctx.storage.get<string>(remoteParentKey(caller))
+        : undefined;
 
-    const parent =
-      parentPublicId === undefined
-        ? undefined
-        : Option.getOrUndefined(await Effect.runPromise(this.conversation(parentPublicId)));
+      const parent =
+        parentPublicId === undefined
+          ? undefined
+          : Option.getOrUndefined(await Effect.runPromise(this.conversation(parentPublicId)));
 
-    const mayRead = originMayReadSessions(
-      parent === undefined ? undefined : await this.sessionOrigin(parent.id),
-    );
+      return originMayReadSessions(
+        parent === undefined ? undefined : await this.sessionOrigin(parent.id),
+      );
+    };
 
     return selfQuery(request.value, this.remoteSelfQueryDeps(caller, mayRead, input.repository));
   }
@@ -10692,12 +10723,13 @@ export class Agent extends DurableObject<Env> {
   /**
    * The same view for a caller hosted in its own object (`selfQueryFor`): `owner` holds no
    * conversation of it, so what started it comes from `owner`'s own record — the parent it
-   * recorded — never from the caller, and `mayRead` is decided before this is built and fails
-   * closed. `repository` is the checkout that object named as active.
+   * recorded — never from the caller. `mayRead` is asked only when the request needs it (never for
+   * `usage`) and a failed lookup refuses, as the local path does. `repository` is the checkout that
+   * object named as active.
    */
   private remoteSelfQueryDeps(
     publicId: string,
-    mayRead: boolean,
+    mayRead: () => Promise<boolean>,
     repository: string | undefined,
   ): SelfQueryDeps {
     return {
@@ -10709,7 +10741,7 @@ export class Agent extends DurableObject<Env> {
         repository ??
         ((await this.remoteFacts.one(publicId, this.homesRecorded === true))?.row.repository ||
           undefined),
-      canReadSessions: async () => mayRead,
+      canReadSessions: () => mayRead().catch(() => false),
     };
   }
 
@@ -10720,13 +10752,24 @@ export class Agent extends DurableObject<Env> {
       sessions: () => this.sessions(),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
       // A session hosted in its own object: one home lookup, then one RPC. The object answers the
-      // same window a local tail does, redacted with `owner`'s secrets (it borrows them by RPC,
-      // as `status` does). Nothing answers for an id with no home, or whose object failed, which
-      // is not an empty transcript.
+      // same window a local tail does, already bounded to it (`maxChars`/`maxTotalChars`), redacted
+      // with `owner`'s secrets (it borrows them by RPC, as `status` does). Nothing answers for an id
+      // with no home, a home that does not name the object that session is named after, or an object
+      // that failed or ran past the deadline — none of which is an empty transcript.
       remoteTail: async (session: string, window: TranscriptWindow) => {
-        const stub = await this.homeStub(session);
+        // The home must be the object the id names, as `sessionFacts` checks on a push: a home
+        // recorded for something else must not read another session's transcript here.
+        const home = await this.ctx.storage.get<string>(homeKey(session));
 
-        return stub ? await stub.readTranscriptTail(window).catch(() => undefined) : undefined;
+        if (home !== sessionObjectName(session)) return undefined;
+
+        const stub = this.env.AGENT.getByName(home);
+
+        return await deadline(
+          stub.readTranscriptTail(window),
+          REMOTE_TAIL_DEADLINE_MS,
+          `session ${session}`,
+        ).catch(() => undefined);
       },
       remoteSession: async (session: string) => {
         // One cached lookup, or one small get when the cache is cold; while nothing is homed this

@@ -190,6 +190,14 @@ export type TranscriptWindow = {
   after?: number;
   before?: number;
   full: boolean;
+  /**
+   * The most one message's text (or tool-call arguments, or tool-result text) may carry. A read
+   * that crosses objects clips to this before it is sent, so a huge message is cut where it is
+   * read rather than after it has crossed.
+   */
+  maxChars: number;
+  /** What the window's messages may serialize to: the answer's own cap, applied before sending. */
+  maxTotalChars: number;
 };
 
 /**
@@ -225,9 +233,11 @@ export interface SelfQueryDeps {
   /**
    * The transcript window of a session hosted in its own object, read over RPC from the object
    * hosting it (`Agent.readTranscriptTail`): the same whole entries, in the same order, redacted
-   * with the same secrets a local session's tail is. Undefined when nothing answers for that id
-   * here: outside `owner`; when `owner` holds no home for it; or when its object failed, which is
-   * not an empty transcript.
+   * with the same secrets a local session's tail is, and already clipped to the window's
+   * `maxChars`/`maxTotalChars` so only what an answer can show crosses. Undefined when nothing
+   * answers for that id here: outside `owner`; when `owner` holds no home for it; when the home is
+   * not the object that session is named after; or when its object failed or ran past its
+   * deadline, which is not an empty transcript.
    */
   remoteTail: (session: string, window: TranscriptWindow) => Promise<TailWindow | undefined>;
   /**
@@ -424,7 +434,69 @@ const LOCAL_PAGE_NOTE =
  * this object's search index: it is a cursor for this session only.
  */
 const HOSTED_PAGE_NOTE =
-  "Page with before: nextBefore (older) or after: nextAfter (newer) on this same session: each object numbers its entries itself, so these ids are not comparable with another session's entry ids or with search_sessions hits, which are indexed here.";
+  "Page with before: nextBefore (older) or after: nextAfter (newer) on this same session, and around with an id from this session's own transcript: each object numbers its entries itself, so these ids are not comparable with another session's entry ids or with search_sessions hits, which are indexed here and name nothing there.";
+
+/**
+ * One read_session window as an answer serves it: each message clipped to `maxChars`, then whole
+ * entries dropped — so a cursor never splits an entry — until the messages serialize to
+ * `maxTotalChars` at most, with `more`/`newer` widened to say what was dropped. Reading forward
+ * (`after`) keeps the oldest; `around` keeps its anchor and drops the farther edge first; otherwise
+ * the newest are the most useful.
+ *
+ * A session object applies this before a window crosses to `owner` (`readTranscriptTail`), so a
+ * cross-object read carries what its answer will show instead of a whole transcript, and `owner`
+ * applying it again is a no-op.
+ */
+export function boundWindow(
+  tail: TailWindow,
+  limits: {
+    maxChars: number;
+    maxTotalChars: number;
+    around?: number | undefined;
+    after?: number | undefined;
+  },
+): TailWindow {
+  const messages = tail.messages.map((message) => clipMessage(message, limits.maxChars));
+
+  let droppedOlder = false;
+  let droppedNewer = false;
+  const size = () => JSON.stringify(messages).length;
+
+  while (size() > limits.maxTotalChars) {
+    const first = messages[0];
+    const last = messages.at(-1);
+
+    if (!first || !last || first.entry === last.entry) break;
+
+    const anchor = limits.around;
+
+    const fromEnd =
+      limits.after !== undefined ||
+      (anchor !== undefined &&
+        (first.entry === anchor ||
+          (last.entry !== anchor && last.entry - anchor > anchor - first.entry)));
+
+    const edge = fromEnd ? last.entry : first.entry;
+
+    if (edge === anchor) break;
+
+    while (messages.length && (fromEnd ? messages.at(-1) : messages[0])?.entry === edge)
+      if (fromEnd) messages.pop();
+      else messages.shift();
+
+    if (fromEnd) droppedNewer = true;
+    else droppedOlder = true;
+  }
+
+  // One entry alone can still be too big: cut its messages' text further.
+  if (messages.length && size() > limits.maxTotalChars) {
+    const share = Math.max(200, Math.floor(limits.maxTotalChars / (messages.length * 2) - 200));
+
+    messages.splice(0, messages.length, ...messages.map((message) => clipMessage(message, share)));
+  }
+
+  return { messages, more: tail.more || droppedOlder, newer: tail.newer || droppedNewer };
+}
 
 async function readSession(
   request: Extract<SelfQueryRequest, { action: "read_session" }>,
@@ -444,6 +516,8 @@ async function readSession(
     after: request.after,
     before: request.before,
     full,
+    maxChars: request.maxChars ?? MAX_MESSAGE_CHARS,
+    maxTotalChars: MAX_RESPONSE_CHARS,
   };
 
   const tail = await deps.sessionTail(id, window);
@@ -500,53 +574,19 @@ async function transcriptAnswer(
   exposed: () => Promise<boolean>,
 ) {
   const full = request.full ?? false;
-  const limit = request.maxChars ?? MAX_MESSAGE_CHARS;
-  const messages = tail.messages.map((message) => clipMessage(message, limit));
 
-  let droppedOlder = false;
-  let droppedNewer = false;
-  const size = () => JSON.stringify(messages).length;
+  const bounded = boundWindow(tail, {
+    maxChars: request.maxChars ?? MAX_MESSAGE_CHARS,
+    maxTotalChars: MAX_RESPONSE_CHARS,
+    around: request.around,
+    after: request.after,
+  });
 
-  // Drop whole entries until the response fits, so a cursor never splits an entry. Reading
-  // forward (after) keeps the oldest; around keeps its anchor and drops the farther edge first;
-  // otherwise the newest are the most useful.
-  while (size() > MAX_RESPONSE_CHARS) {
-    const first = messages[0];
-    const last = messages.at(-1);
-
-    if (!first || !last || first.entry === last.entry) break;
-
-    const anchor = request.around;
-
-    const fromEnd =
-      request.after !== undefined ||
-      (anchor !== undefined &&
-        (first.entry === anchor ||
-          (last.entry !== anchor && last.entry - anchor > anchor - first.entry)));
-
-    const edge = fromEnd ? last.entry : first.entry;
-
-    if (edge === anchor) break;
-
-    while (messages.length && (fromEnd ? messages.at(-1) : messages[0])?.entry === edge)
-      if (fromEnd) messages.pop();
-      else messages.shift();
-
-    if (fromEnd) droppedNewer = true;
-    else droppedOlder = true;
-  }
-
-  // One entry alone can still be too big: cut its messages' text further.
-  if (size() > MAX_RESPONSE_CHARS) {
-    const share = Math.max(200, Math.floor(MAX_RESPONSE_CHARS / (messages.length * 2) - 200));
-
-    messages.splice(0, messages.length, ...messages.map((message) => clipMessage(message, share)));
-  }
-
+  const messages = bounded.messages;
   const privateSession = await privateNote(deps, exposed);
 
-  const older = tail.more || droppedOlder;
-  const newer = tail.newer || droppedNewer;
+  const older = bounded.more;
+  const newer = bounded.newer;
 
   return {
     ok: true,
