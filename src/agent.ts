@@ -66,6 +66,7 @@ import {
   resolveRemoteIds,
   SESSION_OBJECT_PARENTS_MAX,
   SESSION_OBJECTS_KEY,
+  sessionObjectParents,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
@@ -1447,15 +1448,18 @@ export class Agent extends DurableObject<Env> {
   async setSessionObjects(enabled: boolean, parents?: readonly string[]) {
     this.ownerOnly();
 
-    // The route refuses a longer list with a 400; this is the owner-only method's own guard.
-    if (parents !== undefined && parents.length > SESSION_OBJECT_PARENTS_MAX)
+    // The route decodes and refuses a bad list with a 400; this is the owner-only method's own
+    // guard, storing the same canonical form (trimmed, lower-case UUIDs).
+    const checked = parents === undefined ? undefined : sessionObjectParents(parents);
+
+    if (parents !== undefined && checked === undefined)
       throw new Error(
-        `A session-objects allowlist names at most ${SESSION_OBJECT_PARENTS_MAX} parents`,
+        `A session-objects allowlist names at most ${SESSION_OBJECT_PARENTS_MAX} session ids, each a UUID or a decimal id without leading zeros`,
       );
 
     const value: SessionObjectsSetting = {
       enabled: enabled === true,
-      ...(parents !== undefined && { parents: [...parents] }),
+      ...(checked !== undefined && { parents: checked }),
     };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
@@ -1491,10 +1495,13 @@ export class Agent extends DurableObject<Env> {
 
     // A session created in the web app is addressed by the UUID alias `createSession` wrote for
     // its conversation, while a locally spawned session has no alias and its URL id is `publicId`
-    // itself. Only a listed setting whose direct match missed pays for this one small read.
+    // itself. Only a listed setting whose direct match missed pays for resolving the alias: the
+    // reverse key, the stored row, or the cached alias scan the sidebar uses (sessions created
+    // before the reverse index wrote only `session:<UUID>`).
     if (!/^\d+$/.test(publicId)) return false;
 
-    const alias = await this.ctx.storage.get<string>(`session-alias:${publicId}`);
+    // SAFETY: the guard proves the string is a decimal conversation id.
+    const alias = await this.sessionAlias(Number(publicId) as ConversationId);
 
     return alias !== undefined && setting.parents.includes(alias);
   }

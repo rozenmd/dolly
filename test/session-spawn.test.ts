@@ -452,6 +452,35 @@ it("matches an allowlisted parent by the id in its URL and by its conversation i
   const fromUnmatched = await spawnChild(unmatched, "Matches nothing");
 
   expect(await owner().homeOf(fromUnmatched.id)).toBeUndefined();
+
+  // A UUID is accepted in either case: it is stored in the lower-case form its alias has, so an
+  // upper-case entry still selects its session.
+  const upper = await createSession();
+
+  await owner().setSessionObjects(true, [upper.toUpperCase()]);
+
+  const fromUpper = await spawnChild(upper, "Matched by an upper-case URL id");
+
+  expect(await owner().homeOf(fromUpper.id)).toBe(sessionObjectName(fromUpper.id));
+}, 30_000);
+
+it("matches a session created before the reverse alias index by its URL id", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const parent = await createSession();
+  const conversation = await conversationOf(parent);
+
+  // Before the reverse index, only `session:<UUID>` was written; the URL still resolves through
+  // it, while this gate used to read only `session-alias:<conversation>`.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.delete(`session-alias:${conversation}`),
+  );
+
+  await owner().setSessionObjects(true, [parent]);
+
+  const spawned = await spawnChild(parent, "A legacy parent's worker");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
 }, 30_000);
 
 it("with an empty allowlist, no spawn goes remote", async () => {
@@ -553,7 +582,7 @@ it("reads a stored setting that is not the expected value as off", async () => {
   expect(await conversations("owner")).toHaveLength(2);
 }, 30_000);
 
-it("refuses an allowlist longer than the cap in setSessionObjects", async () => {
+it("refuses an invalid or over-long allowlist in setSessionObjects", async () => {
   // Called inside the object: a thrown RPC error is also reported as an unhandled rejection by
   // the runtime, which would muddy the run even though the test asserts it.
   await runInDurableObject(owner(), async (agent) => {
@@ -562,7 +591,11 @@ it("refuses an allowlist longer than the cap in setSessionObjects", async () => 
         true,
         Array.from({ length: SESSION_OBJECT_PARENTS_MAX + 1 }, (_, index) => String(index + 1)),
       ),
-    ).rejects.toThrow(`at most ${SESSION_OBJECT_PARENTS_MAX} parents`);
+    ).rejects.toThrow(`at most ${SESSION_OBJECT_PARENTS_MAX} session ids`);
+
+    await expect(agent["setSessionObjects"](true, ["042"])).rejects.toThrow(
+      `at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
+    );
   });
 });
 

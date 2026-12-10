@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
 import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspace";
@@ -30,16 +31,25 @@ export const SESSION_OBJECTS_KEY = "settings:session-objects";
 
 /**
  * What one allowlist entry may be: the decimal conversation id a locally spawned session is
- * addressed by, or the UUID alias a session created in the web app is linked by. Anything else is
- * a typo, not a session id.
+ * addressed by (no leading zeros, so it is the one string the alias comparison can match), or the
+ * UUID alias a session created in the web app is linked by. Anything else is a typo, not a session
+ * id.
  */
 const SESSION_OBJECT_PARENT_ID =
-  /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+  /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
-/** One parent id as a PUT sends it: trimmed, non-empty, and shaped like a session id. */
+/**
+ * One parent id as a PUT sends it: trimmed, non-empty, shaped like a session id, and stored in the
+ * canonical form its alias has (a UUID's lower-case form; a decimal id has none to change).
+ */
 const ParentId = Schema.Trim.check(
   Schema.isMinLength(1),
   Schema.makeFilter((id) => SESSION_OBJECT_PARENT_ID.test(id)),
+).pipe(
+  Schema.decodeTo(Schema.String, {
+    decode: SchemaGetter.transform((id: string) => id.toLowerCase()),
+    encode: SchemaGetter.transform((id: string) => id),
+  }),
 );
 
 /** The allowlist a stored value and a PUT body both carry. */
@@ -50,8 +60,19 @@ const Parents = Schema.optional(
 /** The value `settings:session-objects` stores, and the PUT body that writes it. */
 const StoredSessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean, parents: Parents });
 
-/** The PUT body: exactly the stored value, with trimmed, validated parent ids. */
+/** The PUT body: exactly the stored value, with canonical, validated parent ids. */
 export const SessionObjectsSettingBody = StoredSessionObjectsSetting;
+
+/**
+ * Canonicalise and validate allowlist entries the way the PUT does: trimmed, lower-case UUIDs,
+ * decimal ids without leading zeros, at most SESSION_OBJECT_PARENTS_MAX of them. Undefined when
+ * the list does not fit that shape, so `setSessionObjects` refuses it too.
+ */
+export function sessionObjectParents(parents: readonly string[]): readonly string[] | undefined {
+  const decoded = Schema.decodeUnknownOption(Parents)(parents);
+
+  return Option.isNone(decoded) ? undefined : decoded.value;
+}
 
 /**
  * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
@@ -154,7 +175,9 @@ export interface RemoteSessions {
    * The stored setting is answered from memory after its first read. `parentPublicId` is a thunk
    * because only a setting that names an allowlist needs it: off, or on for every spawn, never
    * resolves it, so a spawn there costs exactly the one in-memory answer it did before the list
-   * existed. Only a setting that names a list pays for one resolution.
+   * existed. Only a setting that names a list pays for one resolution, and — when the id itself is
+   * not listed — one alias resolution (a stored alias, or the cached scan the sidebar uses) to
+   * match the id a session is linked by.
    */
   enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
   /**
