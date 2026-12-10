@@ -766,6 +766,7 @@ it("begins a remote child with a title redacted from the parent's secrets", asyn
   });
 
   const worker = await remoteWorker();
+
   const spawned = await worker.stub.spawnChild(worker.publicId, {
     content: `The key is ${SECRET} and the rest of the task`,
     requestId: crypto.randomUUID(),

@@ -2351,6 +2351,7 @@ export class Agent extends DurableObject<Env> {
     // The parent as the directory names it: a canonical public id, or nothing. A decimal id is a
     // conversation inside some object and names no session of its own (session-id.ts).
     const parentPublicId = parsePublicId(claimed);
+
     const home =
       parentPublicId === undefined
         ? undefined
@@ -11849,10 +11850,13 @@ export class Agent extends DurableObject<Env> {
         : undefined;
 
       for (let hop = 0; current !== undefined && hop <= REMOTE_ORIGIN_HOPS; hop += 1) {
-        // SAFETY: `remoteParentKey` stores a conversation id as `String(id)`, the decimal form
-        // `isLocalConversationId` accepts; the library's ids are canonical integers.
-        if (isLocalConversationId(current))
-          return originMayReadSessions(await this.sessionOrigin(Number(current) as ConversationId));
+        if (isLocalConversationId(current)) {
+          // SAFETY: `remoteParentKey` stores a conversation id as `String(id)`, the canonical
+          // decimal form `isLocalConversationId` accepts, and the library's ids are integers.
+          const root = Number(current) as ConversationId;
+
+          return originMayReadSessions(await this.sessionOrigin(root));
+        }
 
         current = await this.ctx.storage.get<string>(remoteParentKey(current));
       }
