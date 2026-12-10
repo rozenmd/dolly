@@ -2215,7 +2215,9 @@ export class Coordination {
     /** The child's server-computed facts, from its own object when it could be read. */
     evidence?: string;
     now: number;
-  }): Promise<"sent" | "already-reported" | "already-notified" | "throttled" | "failed"> => {
+  }): Promise<
+    "sent" | "already-reported" | "already-notified" | "throttled" | "no-parent" | "failed"
+  > => {
     try {
       const now = input.now;
 
@@ -2224,21 +2226,25 @@ export class Coordination {
         input.child,
       );
 
-      // The parent's registry is where a local child's failure is read from; a remote child's
-      // entry is there too, or the caller named a child this session never spawned.
-      if (!record || !isRemote(record)) return "failed";
+      // A local child's failure is not this path's, and a record that is here but local means the
+      // caller named the wrong child: nothing to notify, however often it is retried.
+      if (record !== undefined && !isRemote(record)) return "no-parent";
 
-      if (record.notifiedRun === input.runKey) return "already-notified";
+      // The parent's registry is where a local child's failure is read from. A remote child's
+      // entry can be pruned once it is idle, so a missing one still notifies: the submission's
+      // request id is the dedupe that keeps at-least-once retries to one notice.
+      if (record?.notifiedRun === input.runKey) return "already-notified";
 
-      if (record.lastReportAt !== undefined && now - record.lastReportAt < REPORT_GRACE_MS)
+      if (record?.lastReportAt !== undefined && now - record.lastReportAt < REPORT_GRACE_MS)
         return "already-reported";
 
-      if (record.notifiedAt !== undefined && now - record.notifiedAt < BEACON_THROTTLE_MS)
+      if (record?.notifiedAt !== undefined && now - record.notifiedAt < BEACON_THROTTLE_MS)
         return "throttled";
 
       const conversation = await this.harness.conversation(input.parent, BACKGROUND_CONTEXT);
 
-      if (!conversation) return "failed";
+      // The parent session is not hosted here: no retry can find it, so this is terminal too.
+      if (!conversation) return "no-parent";
 
       await conversation.commit(async (tx) => {
         await conversation.submit(tx, {
