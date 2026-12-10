@@ -15,7 +15,6 @@ import { ciWaitMessage, sessionWaitMessage, type CiWaitOutcome } from "./ci-wait
 import {
   childrenByHome,
   pendingDelivery,
-  remoteChildrenOf,
   subtreeOf,
   workingChildren,
   workingIn,
@@ -1596,10 +1595,7 @@ async function sessionTurnWake(
  * task_status. `watched` is how its turn ended; an unreadable state still wakes the waiter and
  * says so.
  */
-function remoteTurnWake(
-  wake: RemoteWake,
-  watched: "idle" | "timed_out" | "missing",
-): { outcome: CiWaitOutcome; headline: string; detail: string } {
+function remoteTurnWake(wake: RemoteWake, watched: "idle" | "timed_out" | "missing") {
   const status = wake.status;
   const label = `Session \`${wake.child}\``;
   const lines: string[] = [];
@@ -1678,8 +1674,11 @@ function sessionTurnTask(
           }
 
           const [child] = remote;
+
           const read =
-            child === undefined ? { readError: "no child named" } : await readRemote(sessions(), child);
+            child === undefined
+              ? { readError: "no child named" }
+              : await readRemote(sessions(), child);
 
           wake = remoteTurnWake({ child: child ?? "", ...read, at: runtime.now() }, "timed_out");
         } else {
@@ -1910,7 +1909,7 @@ export class CiWaiter {
       const at = this.now();
       let woke = false;
 
-      for (const conversationId of [...waiters]) {
+      for (const conversationId of waiters) {
         const replaced = await this.replaceWithWake(conversationId, input.child, {
           ...(status !== undefined && { status }),
           ...(readError !== undefined && { readError }),
@@ -2050,7 +2049,7 @@ export class CiWaiter {
     // the working ones are visited, from the live tasks: a session may have hundreds of children.
     // The registry is read once, and says which children run here and which in their own objects.
     const spawned = named.length
-      ? { local: [] as ConversationId[], remote: [] as string[] }
+      ? { local: [] satisfies ConversationId[], remote: [] satisfies string[] }
       : await childrenByHome(this.harness, conversationId, context);
 
     const children = spawned.local;
@@ -2119,7 +2118,9 @@ export class CiWaiter {
     // already idle would wake the wait straight away, every time it is registered again. Only an
     // explicit single session_id keeps the immediate wake for an idle session.
     const several =
-      targets.length + remotes.length > 1 || !input.session_id?.trim() || !!input.session_ids?.length;
+      targets.length + remotes.length > 1 ||
+      !input.session_id?.trim() ||
+      !!input.session_ids?.length;
 
     const busy: ConversationId[] = [];
 
@@ -2140,8 +2141,7 @@ export class CiWaiter {
     // wake below is never lost between a read and an insert. The idle ones are dropped after.
     const watching = remotes.length ? await this.remotesWatched() : undefined;
 
-    if (watching)
-      for (const id of remotes) rememberRemoteWaiter(watching, id, conversationId);
+    if (watching) for (const id of remotes) rememberRemoteWaiter(watching, id, conversationId);
 
     // A remote child's state is its own object's answer. With several (or the implicit children),
     // a cheap state-only read skips the idle ones; a no-id wait asks at most REMOTE_IDLE_LOOKUPS
@@ -2180,12 +2180,12 @@ export class CiWaiter {
       if (immediate !== undefined) this.forgetRemoteWaiter(immediate.child, conversationId);
     }
 
+    const idleTargets: string[] = [];
+
+    if (several) for (const id of targets) if (!busy.includes(id)) idleTargets.push(String(id));
+
     // The idle ones by id, newest last, at most IDLE_NAMED of them, and how many there are.
-    const idle: string[] = [
-      ...idleChildren.map(String),
-      ...(several ? targets.filter((id) => !busy.includes(id)).map(String) : []),
-      ...idleRemote,
-    ];
+    const idle: string[] = [...idleChildren.map(String), ...idleTargets, ...idleRemote];
 
     const idleShown = {
       idle: implicit ? idle.slice(-IDLE_NAMED) : idle,
