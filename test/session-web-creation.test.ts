@@ -292,13 +292,14 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   // record, its home). The batched settings read is the new session object borrowing `owner`'s defaults
   // when it starts (`remoteDefaults`), which is that object's own cost, not the creation's.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
-    // The model and its subscription are settled first, as `startSession` settles them: three
-    // credentials (one connected, two not) and the Go account's model list.
+    // The claim first: a repeat answers it before anything is validated.
+    `create:${requestId}`,
+    // The model's subscription, settled as `startSession` settles it: three credentials (one
+    // connected, two not) and the Go account's model list.
     "credential:openai",
     "credential:anthropic",
     "credential:opencode-go",
     "opencode-go:models",
-    `create:${requestId}`,
     [
       "settings:default-model",
       "settings:default-effort",
@@ -471,6 +472,11 @@ it("answers a finished repeat with the same session, writes nothing, and republi
   const facts = await stored<SessionFacts>("owner", remoteFactsKey(first));
   const record = await recordOf(first);
 
+  // The subscription behind that session is disconnected between the two calls (the owner deletes their
+  // ChatGPT connection): the retry still answers the id it minted, exactly as a retry of a session
+  // `owner` hosts does — the model was settled when the session was created, not on every repeat.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+
   const puts = await countStorage();
   const adopt = vi.spyOn(Agent.prototype, "adopt");
   const begin = vi.spyOn(Agent.prototype, "begin");
@@ -560,10 +566,11 @@ it("finishes a create that died after its claim, from its alarm, across a restar
 
   await abortAllDurableObjects();
 
-  // The instance start finds the marker and schedules the repair a window out; bring that window due, as
-  // waiting 30 seconds would.
+  // The instance start finds the marker and schedules the repair **due now**, so the alarm that woke it
+  // runs the repair: a deadline a window out would make that pass skip it, and every cold wake after it
+  // defer again.
   await runInDurableObject(owner(), async (agent) => {
-    agent["webRepairAt"] = Date.now() - 1;
+    expect(agent["webRepairAt"]).toBeLessThanOrEqual(Date.now());
 
     await agent.alarm();
   });

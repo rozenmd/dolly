@@ -112,7 +112,6 @@ import {
   WorkspaceToolInput,
   shellQuote,
   branchFor,
-  type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
 import {
@@ -801,6 +800,13 @@ export type SessionCreation = SessionCreationJob &
          * conversation-keyed record here.
          */
         meta: WebSessionMeta;
+        /**
+         * The model and subscription check, run by the creator **before it writes the claim** and
+         * only when there is no claim yet: a model that cannot be run must never be claimed, and a
+         * retry of a session that already exists must still answer its id, even if the subscription
+         * behind it was disconnected in between (the documented retry contract).
+         */
+        verify?: () => Promise<string | undefined>;
       }
   );
 
@@ -1486,6 +1492,11 @@ type CreateWebSession = {
    * object of its own is a later change, and the switch it is gated by is chosen from this flag.
    */
   orchestrator?: boolean;
+  /**
+   * The model and subscription check, run by the creator before it writes a first claim (never for a
+   * repeat that finds one): `createWebSession` passes `modelUnavailable`'s answer read here.
+   */
+  verify?: () => Promise<string | undefined>;
 };
 
 /** The parts of a web creation its own claim stores, so a retry rebuilds it from that record. */
@@ -1496,6 +1507,8 @@ type WebCreationParts = {
   workspace?: WorkspaceState;
   startedOn?: WebCreationStart;
   meta: WebSessionMeta;
+  /** The first create's model check (`CreateWebSession.verify`): never stored in the claim. */
+  verify?: () => Promise<string | undefined>;
 };
 
 /**
@@ -1522,6 +1535,7 @@ function webCreation(input: CreateWebSession): SessionCreation {
     claimKey,
     model: input.model,
     ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+    ...(input.verify !== undefined && { verify: input.verify }),
     ...(workspace !== undefined && { workspace }),
     ...(input.startedOn !== undefined && { startedOn: input.startedOn }),
     meta: {
@@ -1580,12 +1594,13 @@ function claimedWebCreation(
  * `adopt` and `begin` deduplicate a repeat on the same session whatever the caller says now.
  */
 function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
-  const { claimKey, model, thinkingLevel, workspace, startedOn, meta } = parts;
+  const { claimKey, model, thinkingLevel, workspace, startedOn, meta, verify } = parts;
 
   return {
     kind: "web",
     spawnKey: claimKey,
     claimKey,
+    ...(verify !== undefined && { verify }),
     claim: (publicId) => ({
       publicId,
       model,
@@ -3893,6 +3908,15 @@ export class Agent extends DurableObject<Env> {
       return { error: "requestId already used with different content or model" };
 
     if (plan.kind === "web") {
+      // The model and its subscription are checked here, inside the per-claim critical section and
+      // only on the branch that is about to claim: a create that already ran answers its id whatever
+      // the caller's credentials say now, and a first create that could never run writes nothing.
+      if (recorded === undefined && plan.verify !== undefined) {
+        const refused = await plan.verify();
+
+        if (refused !== undefined) return { error: refused };
+      }
+
       // The wake that finishes a web creation this one does not is scheduled **before** its claim is
       // written: after that put the session exists, and a crash before the adoption runs no code at
       // all, so nothing could arm it afterwards. An arm with no claim behind it costs one probe.
@@ -4096,28 +4120,30 @@ export class Agent extends DurableObject<Env> {
           "An orchestrator in its own session object is not built yet, so this start made nothing.",
       };
 
-    // The model and its effort are settled before anything is claimed, exactly as `startSession`
-    // settles them for a session `owner` hosts: a creation that could never run must not be claimable,
-    // and these are the same refusals in the same words (the route's own message for an unknown model,
-    // and `modelUnavailable`'s for a subscription that is not connected). Nothing is written by any of
-    // them.
+    // The model is decoded here (no reads), and its subscription is checked by the creator, in the
+    // per-claim critical section and only when it is about to claim: the same refusals in the same
+    // words as `startSession` (`modelUnavailable`'s for a subscription that is not connected, the
+    // route's for an unknown model), but a retry of a session that already exists still answers its id.
     const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(input.model));
 
     if (modelId === undefined)
       return { error: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog" };
 
-    const { connected, goModels } = await Effect.runPromise(this.modelAccess);
-    const unavailable = modelUnavailable(modelId, connected, goModels);
-
-    if (unavailable) return { error: unavailable };
-
     // The effort the session runs at, normalised for that model once, so its claim and its adoption
     // carry the value the conversation is configured with.
     const thinkingLevel = normalizeEffort(modelId, input.thinkingLevel ?? DEFAULT_THINKING_LEVEL);
 
+    const verify = async () => {
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+
+      return modelUnavailable(modelId, connected, goModels);
+    };
+
     // The claim may be written before the rest of the creation is: its repair deadline is put in the
     // alarm before that write (`armWebCreationRepair`), so `owner` always finishes it later.
-    return this.createSessionObject(webCreation({ ...input, model: modelId, thinkingLevel }));
+    return this.createSessionObject(
+      webCreation({ ...input, model: modelId, thinkingLevel, verify }),
+    );
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
@@ -5002,31 +5028,10 @@ export class Agent extends DurableObject<Env> {
               }, BACKGROUND_CONTEXT),
             );
 
-          // Its checkout is warmed here, by the object that will run in it: the same RPC `startSession`
-          // makes for a session `owner` hosts, called by this object on its own sandbox. A web start
-          // has no first prompt, so this is what makes the owner's first message find a prepared
-          // checkout rather than pay for it while they wait.
-          if (workspace?.config)
-            this.ctx.waitUntil(
-              Effect.runPromise(
-                rpc("workspace.prewarm", () =>
-                  this.env.SANDBOX.getByName(this.workspaceNameOf(adopted.conversation)).warm(
-                    // SAFETY: the guard above reads the same field, and a web creation's workspace
-                    // document is `{ config }` or absent (session-remote.ts builds it).
-                    workspace.config as WorkspaceConfig,
-                    this.objectName,
-                  ),
-                ).pipe(
-                  Effect.asVoid,
-                  Effect.catch((error) =>
-                    Effect.logWarning({
-                      event: "workspace_prewarm_failed",
-                      error: exceptionDetails(error),
-                    }),
-                  ),
-                ),
-              ),
-            );
+          // No sandbox is warmed here: a create has no first prompt, and the warm RPC persists the
+          // checkout's intent, sets an alarm and starts preparing a sandbox the owner may never use.
+          // The write below records the checkout, and the run that carries the first prompt warms it
+          // exactly as a session `owner` hosts does (`startSession`'s prewarm).
 
           // Its own meta, in this object's storage and keyed by this object's conversation: the
           // workspace it belongs to, its speed and auto-fallback, the flag it was started with and
@@ -6666,13 +6671,19 @@ export class Agent extends DurableObject<Env> {
     // one bounded read here is what puts the repair back in the alarm after an eviction, a restart or a
     // redeploy. Nothing open, nothing found: no deadline, and the alarm path does nothing for this at
     // all until a create schedules one.
+    //
+    // A marker found here is due **now**, not after the backoff: the alarm that woke this instance is
+    // the one that would run it, and it is already due, so a later deadline would make that pass skip
+    // the repair — and a wake that finds the deadline still in the future would skip it again, for as
+    // long as the object keeps waking cold. The backoff belongs to a pass that ran and could not
+    // finish (the alarm sets it), never to one that has not run yet.
 
     if (this.role === "owner") {
       const open = yield* attempt("web.creation.probe", () =>
         this.ctx.storage.list({ prefix: WEB_OPEN_PREFIX, limit: 1 }),
       );
 
-      if (open.size > 0) this.webRepairAt = Date.now() + WEB_CREATION_REPAIR_MS;
+      if (open.size > 0) this.webRepairAt = Date.now();
     }
 
     yield* this.arm({ active: true });
