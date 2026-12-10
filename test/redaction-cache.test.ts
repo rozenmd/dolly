@@ -103,7 +103,10 @@ afterEach(() => {
 it("redacts N accepted facts pushes with one load of the list, not one per push", async () => {
   const publicId = crypto.randomUUID();
 
+  // A storage reset does not evict the object, so the list could have survived a previous test.
+  // The absolute cold count below assumes an object that has just started: wake it, then evict.
   await recordHome(publicId);
+  await evictDurableObject(owner());
 
   const calls = await runInDurableObject(owner(), (_, state) => recordStorageGets(state));
 
@@ -277,6 +280,69 @@ it("retries a failed load instead of keeping an empty list", async () => {
   // And the successful load is kept: the next read costs nothing.
   expect(result.again).toContain(SAVED);
   expect(result.afterAgain).toBe(0);
+}, 20_000);
+
+it("starts a fresh load for a caller that arrives after a secret was written", async () => {
+  const result = await runInDurableObject(owner(), async (agent) => {
+    let release: () => void = () => {};
+    let reached: () => void = () => {};
+    let reachedSecond: () => void = () => {};
+
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const firstReached = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+
+    const secondReached = new Promise<void>((resolve) => {
+      reachedSecond = resolve;
+    });
+
+    const mcp = agent["mcp"];
+    const original = mcp.secrets.bind(mcp);
+    let calls = 0;
+
+    // Only the first load pauses at its MCP half; a load started after the write finishes.
+    mcp.secrets = async () => {
+      const call = ++calls;
+
+      if (call === 1) {
+        reached();
+
+        await held;
+      } else if (call === 2) reachedSecond();
+
+      return original();
+    };
+
+    const before = agent["ownerSecrets"]();
+
+    // The first load has read its credentials and is paused; now the secret is stored.
+    await firstReached;
+    await Effect.runPromise(
+      agent["credentials"].put("opencode-go", { type: "api_key", key: SAVED }),
+    );
+
+    const after = agent["ownerSecrets"]();
+
+    // A fresh load reaches its MCP half on its own; one shared with the paused load cannot.
+    // Releasing after the wait keeps the stale-load answer observable instead of a timeout.
+    await Promise.race([secondReached, new Promise<void>((resolve) => setTimeout(resolve, 100))]);
+    release();
+
+    const afterList = await after;
+    await before;
+
+    // The stale load answers only its own callers and is never kept.
+    const later = await agent["ownerSecrets"]();
+
+    return { after: afterList.includes(SAVED), later: later.includes(SAVED) };
+  });
+
+  expect(result.after).toBe(true);
+  expect(result.later).toBe(true);
 }, 20_000);
 
 it("loads the list again after an eviction", async () => {

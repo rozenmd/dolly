@@ -9,9 +9,10 @@
  * nothing is stored. An eviction drops it with the rest of the object's memory and the next read
  * loads it again.
  *
- * A load is shared by every caller that arrives while it runs. A failed load is not kept — it
- * rejects its callers, and the next call reads again — while an empty list is a complete answer
- * and is kept like any other, so a failure is never served as "no secrets".
+ * A load is shared by every caller that arrives while it runs and no write has begun since. A
+ * failed load is not kept — it rejects its callers, and the next call reads again — while an
+ * empty list is a complete answer and is kept like any other, so a failure is never served as
+ * "no secrets".
  *
  * `invalidate` bumps a version, and a load is only kept if no write began or ended while it ran:
  * a writer invalidates on both sides of its storage write, so a load that read the old value
@@ -24,10 +25,17 @@ export class RedactionSecrets {
 
   constructor(private readonly read: () => Promise<readonly string[]>) {}
 
-  /** Drop the list; the next caller loads it again. Called by every writer of a secret. */
+  /**
+   * Drop the list; the next caller loads it again. Called by every writer of a secret.
+   *
+   * A load already running may predate this write, so it is also unshared: a caller that arrives
+   * now starts a fresh load instead of being handed the older one (which still answers the
+   * callers already waiting on it, and is never kept because its version no longer matches).
+   */
   invalidate() {
     this.version++;
     this.value = undefined;
+    this.loading = undefined;
   }
 
   /** The current list, from memory, or one load shared by every concurrent caller. */
