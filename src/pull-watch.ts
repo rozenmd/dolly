@@ -7,7 +7,10 @@ import {
   type Harness,
   type SubmissionId,
 } from "@earendil-works/pi-durable";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { REVIEW_WAIT_MS } from "./ci-wait";
+import { PullOwner } from "./github";
 
 /**
  * A durable watch on a draft pull request a session opened, independent of any session's single
@@ -73,7 +76,13 @@ export type PullWatchRecord = {
    * sent for: that object's conversation is not readable here, so its `submission` receipt is not
    * either, and what the rung waits for is the session's own state (see `askRemote`).
    */
-  remote?: { stage: PullWatchStage; head?: string; at: number };
+  nudged?: { stage: PullWatchStage; head?: string; at: number };
+  /**
+   * The opener runs in its own object, so `opener` is its public id: the same discriminator the
+   * `pr-owner:` keys carry (a conversation id there is a number, a public id is a string), kept
+   * here because this record's `opener` is always text.
+   */
+  remote?: true;
   /**
    * How many times this watch has been reset to the session rung: a new head, or different problems
    * on the same head. A rung's message carries it, so a reset asks again with a request id of its
@@ -101,7 +110,7 @@ export const PullWatches = defineDoc<PullWatchDocState>({
 export const pullWatchKey = (repository: string, number: number) =>
   `${repository.toLowerCase()}#${number}`;
 
-type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener">;
+type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener" | "remote">;
 
 type Read = { head: string; problems: string[]; awaitingReview: boolean };
 
@@ -120,9 +129,6 @@ export type RemoteWatch = {
 };
 
 export const DRAFT_WATCH_INTERVAL = 120_000;
-
-/** A watch's opener is a public ID when it names a session hosted outside this object. */
-const isRemoteOpener = (opener: string) => !/^\d+$/.test(opener);
 
 /** What the watch asks the session at `stage`, in the words it has always used. */
 const rungMessage = (key: string, stage: PullWatchStage) =>
@@ -164,7 +170,7 @@ export class DraftWatch {
     // Reserve one slot per pass for old ownership keys, even when live watches are busy.
     // After a complete scan, give closed PRs six hours before checking for reopened drafts.
     if ((state?.nextScan ?? 0) <= now) {
-      const entries = await this.storage.list<ConversationId>({
+      const entries = await this.storage.list<unknown>({
         prefix: "pr-owner:",
         limit: 1,
         ...(state?.cursor && { startAfter: state.cursor }),
@@ -173,18 +179,22 @@ export class DraftWatch {
       const entry = entries.entries().next().value;
 
       if (entry) {
-        const [key, id] = entry;
+        const [key, value] = entry;
         const split = key.lastIndexOf("#");
         const repository = key.slice("pr-owner:".length, split);
         const number = Number(key.slice(split + 1));
+        const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(value));
 
-        if (!state?.watches[pullWatchKey(repository, number)]) {
+        if (opener !== undefined && !state?.watches[pullWatchKey(repository, number)]) {
           const candidate: PullWatchRecord = {
             repository,
             number,
-            opener: String(id),
+            opener: String(opener),
             stage: "session",
             problems: [],
+            // The same discriminator the key carries: a conversation id is a number, a session
+            // object's public id is a string.
+            ...(Schema.is(Schema.String)(opener) && { remote: true as const }),
           };
 
           // Persist before moving the cursor. A failed first read or eviction must retry
@@ -268,7 +278,7 @@ export class DraftWatch {
         delete watch.stuckSince;
         delete watch.submission;
         delete watch.pausedForQuestion;
-        delete watch.remote;
+        delete watch.nudged;
       }
 
       watch.head = read.head;
@@ -290,7 +300,7 @@ export class DraftWatch {
     // A session hosted in its own object is asked through that object; from the parent rung on the
     // recipient is a conversation here, as it is for any opener (a session object cannot spawn, so
     // its parent is hosted here).
-    if (this.remote && isRemoteOpener(pull.opener)) {
+    if (this.remote && pull.remote === true) {
       if (stage === "session") return this.askRemote(key, pull, now);
 
       const parent = await this.remote.parent(pull.opener);
@@ -396,7 +406,7 @@ export class DraftWatch {
     // Asked once inside one run of the rung: wait for what it does with it.
     if (available === "busy") return;
 
-    if (available === "available" && watch.remote === undefined) {
+    if (available === "available" && watch.nudged === undefined) {
       const delivered = await remote.deliver(pull.opener, {
         requestId: `draft-watch:${key}:session:${watch.epoch ?? 0}:${watch.head ?? "none"}`,
         content: rungMessage(key, "session"),
@@ -410,7 +420,7 @@ export class DraftWatch {
 
         if (!current || current.stage !== "session" || current.evaluatedAt !== now) return;
 
-        current.remote = {
+        current.nudged = {
           stage: "session",
           ...(current.head !== undefined && { head: current.head }),
           at: now,
@@ -430,7 +440,7 @@ export class DraftWatch {
 
       if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
 
-      delete watch.remote;
+      delete watch.nudged;
       delete watch.submission;
       delete watch.pausedForQuestion;
       watch.stage = stage === "session" ? "parent" : "owner";

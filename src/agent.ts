@@ -99,6 +99,7 @@ import {
   WorkspaceToolInput,
   shellQuote,
   pushScanScript,
+  branchFor,
   type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
@@ -684,6 +685,8 @@ const PullOwnedClaim = Schema.Struct({
   sessionPublicId: Schema.Trim.check(Schema.isMinLength(1)),
   repository: Schema.Trim.check(Schema.isMinLength(3)),
   number: Schema.Int.check(Schema.isGreaterThan(0)),
+  /** The head branch the session opened the pull request from: what binds the claim to it. */
+  branch: Schema.Trim.check(Schema.isMinLength(1)),
 });
 
 /** A registration `owner` answered (recorded, or refused outright); a restart does not resend it. */
@@ -691,6 +694,8 @@ type PullOwnedRecord = {
   repository: string;
   number: number;
   at: number;
+  /** The head branch the open call asked for: `owner` checks it before it records the claim. */
+  branch?: string;
   answeredAt?: number;
   attempts?: number;
 };
@@ -946,7 +951,8 @@ export class Agent extends DurableObject<Env> {
       owner: (review) => this.pullOwner(review.repository, review.number),
       // A session in its own object has no conversation here: its findings go over
       // `RemoteSessions.deliver`, which admits one input per request id.
-      remote: (publicId, message) => this.deliverToRemote(publicId, message),
+      remote: (publicId, message) =>
+        this.deliverToRemote(publicId, { ...message, whenBusy: "followUp" }),
       slackNotice: this.slackNoticeTask,
       comment: (review, body) =>
         Effect.flatMap(GitHub, (github) =>
@@ -1147,13 +1153,19 @@ export class Agent extends DurableObject<Env> {
           return Number(parent) as ConversationId;
         },
         available: async (publicId) => {
+          const stub = await this.homeStub(publicId);
+
+          // No home for it: nothing there to take the message, and the rung moves up.
+          if (!stub) return "unavailable";
+
           try {
-            const status = await this.remoteStatus(publicId, 1, { stateOnly: true });
+            const status = await stub.status(1, true);
 
             return status.state === "running" ? "busy" : "available";
           } catch {
-            // No home for it, or its object could not answer: nobody there can take the message.
-            return "unavailable";
+            // Its object could not answer. That is not proof it is gone, so the rung waits for the
+            // next pass rather than escalating a healthy worker's draft to its parent.
+            return "busy";
           }
         },
         deliver: async (publicId, message) => (await this.deliverToRemote(publicId, message)).ok,
@@ -1952,7 +1964,7 @@ export class Agent extends DurableObject<Env> {
 
   private async deliverToRemote(
     publicId: string,
-    message: { requestId: string; content: string },
+    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     this.ownerOnly();
 
@@ -2176,6 +2188,7 @@ export class Agent extends DurableObject<Env> {
     sessionPublicId: string;
     repository: string;
     number: number;
+    branch: string;
   }): Promise<PullOwnedAnswer> {
     this.ownerOnly();
 
@@ -2185,12 +2198,14 @@ export class Agent extends DurableObject<Env> {
       return {
         ok: false as const,
         retry: false as const,
-        error: "A pull request's owner needs a session public id, a repository and its number.",
+        error:
+          "A pull request's owner needs a session public id, a repository, its number and the head branch it was opened from.",
       };
 
     const publicId = claim.sessionPublicId;
     const repository = claim.repository.toLowerCase();
     const number = claim.number;
+    const branch = claim.branch;
 
     const home = await this.ctx.storage.get<string>(homeKey(publicId));
 
@@ -2202,8 +2217,59 @@ export class Agent extends DurableObject<Env> {
       };
 
     const key = pullOwnerKey(repository, number);
+    const owner = await this.pullOwnerAt(key);
 
-    if ((await this.ctx.storage.get<unknown>(key)) !== undefined) return { ok: true as const };
+    // A claim for a pull request another session owns is refused, distinguishably: a retry of the
+    // owner's own claim is the only one that answers `ok`.
+    if (owner !== undefined)
+      return String(owner) === publicId
+        ? { ok: true as const }
+        : {
+            ok: false as const,
+            retry: false as const,
+            error: `${repository}#${number} already belongs to another session.`,
+          };
+
+    // A session's own branch is its public id's (`branchFor`), so a head branch names the session
+    // that opened the pull request: a claim for any other head is another session's, and refused
+    // without a read. (A session that opened one from a branch of its own choosing is not
+    // registered: the claim has to be checkable to be worth anything.)
+    if (branch !== branchFor(publicId))
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: `${repository}#${number} is not on this session's own branch, so it does not own it.`,
+      };
+
+    // And the branch has to be that pull request's actual head, in this repository and open, so a
+    // claim is about a pull request rather than about a number: one read, remote claims only.
+    const verified = await this.pullHeadIs(repository, number, branch);
+
+    if (verified === "unknown")
+      return {
+        ok: false as const,
+        retry: true as const,
+        error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
+      };
+
+    if (!verified)
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: `${repository}#${number} is not an open pull request of this repository on ${branch}.`,
+      };
+
+    // Between the check and this write another claim could have landed; keep the first owner.
+    const raced = await this.pullOwnerAt(key);
+
+    if (raced !== undefined)
+      return String(raced) === publicId
+        ? { ok: true as const }
+        : {
+            ok: false as const,
+            retry: false as const,
+            error: `${repository}#${number} already belongs to another session.`,
+          };
 
     await this.ctx.storage.put(key, publicId);
 
@@ -2211,9 +2277,34 @@ export class Agent extends DurableObject<Env> {
     this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
     await this.ctx.storage.put("draft-watch:next", this.draftWatchAt);
     await Effect.runPromise(this.arm(this.harness.wake()));
-    await this.draftWatch().opened({ repository, number, opener: publicId });
+    await this.draftWatch().opened({ repository, number, opener: publicId, remote: true });
 
     return { ok: true as const };
+  }
+
+  /** The owner recorded for a pull request's key, parsed: a conversation id or a public id. */
+  private async pullOwnerAt(key: string): Promise<PullOwner | undefined> {
+    return Option.getOrUndefined(
+      Schema.decodeUnknownOption(PullOwner)(await this.ctx.storage.get<unknown>(key)),
+    );
+  }
+
+  /**
+   * Whether GitHub reports `repository#number` as an open pull request of this repository whose
+   * head is `branch`: the one read a remote session's claim costs, and what makes it a claim about
+   * that pull request rather than about a number. "unknown" when GitHub could not be read, which is
+   * not a refusal: the claim is retried.
+   */
+  private async pullHeadIs(repository: string, number: number, branch: string) {
+    const head = await Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
+        Effect.provide(this.services),
+      ),
+    ).catch(() => undefined);
+
+    if (head === undefined) return "unknown" as const;
+
+    return head.open && head.ref === branch && head.repository === repository.toLowerCase();
   }
 
   /**
@@ -2443,7 +2534,12 @@ export class Agent extends DurableObject<Env> {
    * or a report). Idempotent on `requestId`: the library admits one input per request id, so a
    * retried delivery doesn't start a second turn.
    */
-  deliver(input: { requestId: string; content: string }) {
+  deliver(input: {
+    requestId: string;
+    content: string;
+    /** Wait for the run in flight instead of steering it. A hand-off queues, as a local one does. */
+    whenBusy?: "steer" | "followUp";
+  }) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
@@ -2454,6 +2550,21 @@ export class Agent extends DurableObject<Env> {
 
         if (!input.content.trim())
           return { ok: false as const, error: "Nothing to send (empty message)." };
+
+        // A stopped session takes no new work: this object is where its archive and read-only state
+        // live, so it is the only place that can tell, and delivering would revive it.
+        const meta = yield* attempt("session.deliver.meta", () =>
+          this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(adopted.conversation)),
+        );
+
+        if (
+          meta?.archived ||
+          (yield* attempt("session.deliver.readonly", () => this.isReadOnly(adopted.conversation)))
+        )
+          return {
+            ok: false as const,
+            error: "This session is archived or read-only, so it cannot take new work.",
+          };
 
         const conversation = yield* attempt("session.deliver.open", () =>
           this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
@@ -2467,7 +2578,7 @@ export class Agent extends DurableObject<Env> {
               type: "input",
               content: input.content,
               requestId: input.requestId,
-              whenBusy: "steer",
+              whenBusy: input.whenBusy ?? "steer",
             });
           }, BACKGROUND_CONTEXT),
         );
@@ -2946,11 +3057,11 @@ export class Agent extends DurableObject<Env> {
    * so a restart between opening the pull request and `owner`'s answer reads the record back
    * (`recoverPullOwned`) and resends the same claim, which `owner` records idempotently.
    */
-  private async recordPullOwned(repository: string, number: number) {
+  private async recordPullOwned(repository: string, number: number, branch: string) {
     if (this.role !== "session" || this.adopted === undefined) return;
 
     const key = pullOwnedKey(repository, number);
-    const record: PullOwnedRecord = { repository, number, at: Date.now() };
+    const record: PullOwnedRecord = { repository, number, branch, at: Date.now() };
 
     try {
       await this.ctx.storage.put(key, record);
@@ -3022,10 +3133,18 @@ export class Agent extends DurableObject<Env> {
           });
         }
 
-        // Answered, or given up on: this instance and a restart both stop asking.
+        // Answered, or given up on: this instance stops asking. A given-up claim is left
+        // unanswered, so a restart reads it back and sends it again rather than losing the
+        // pull request's owner for good after one bad spell of `owner`.
         this.pullOwnedClaims.delete(key);
+
         await this.ctx.storage
-          .put(key, { ...record, answeredAt: Date.now() } satisfies PullOwnedRecord)
+          .put(
+            key,
+            answer.retry && attempts >= PULL_OWNED_ATTEMPTS
+              ? ({ ...record, attempts } satisfies PullOwnedRecord)
+              : ({ ...record, answeredAt: Date.now() } satisfies PullOwnedRecord),
+          )
           .catch(() => undefined);
       }
     } finally {
@@ -3052,6 +3171,7 @@ export class Agent extends DurableObject<Env> {
         sessionPublicId,
         repository: record.repository,
         number: record.number,
+        branch: record.branch ?? "",
       });
 
       return {
@@ -6090,7 +6210,13 @@ export class Agent extends DurableObject<Env> {
       const repository = input.operation.repository;
       const number = reply.result.number;
       const nextDraftWatch = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
-      const claim: PullOwnedRecord = { repository, number, at: Date.now() };
+
+      const claim: PullOwnedRecord = {
+        repository,
+        number,
+        branch: input.operation.branch,
+        at: Date.now(),
+      };
 
       // Record before returning: workspace RPCs need not produce transcript entries,
       // and a long conversation may outlive the historical transcript scan window.

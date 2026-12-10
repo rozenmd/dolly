@@ -112,9 +112,13 @@ export interface RemoteSessions {
     mode: string;
     depth: number;
   }): Promise<RemoteChild | { error: string }>;
+  /**
+   * The message waits for the run in flight (`followUp`) rather than steering it, when asked: a
+   * review hand-off queues behind the worker's work, as one delivered to a session here does.
+   */
   deliver(
     publicId: string,
-    message: { requestId: string; content: string },
+    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
   ): Promise<{ ok: true } | { ok: false; error: string }>;
   /**
    * Its state, tail and evidence, or with `stateOnly` just its state: the children list asks that

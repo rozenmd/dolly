@@ -17,6 +17,7 @@ import { ingress } from "../src/ingress";
 import { GitHubIngress } from "../src/github-ingress";
 import type { GitHubRequest } from "../src/github-contracts";
 import { sessionObjectName } from "../src/session-home";
+import { branchFor } from "../src/workspace";
 import { PullWatches } from "../src/pull-watch";
 import type { Agent } from "../src/agent";
 
@@ -32,9 +33,6 @@ import type { Agent } from "../src/agent";
  */
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
-
-/** An OpenAI catalogue model, so the fake provider's Responses request is used. */
-const MODEL = "gpt-6-luna";
 
 const repository = "example/project";
 const WEBHOOK_SECRET = "test-webhook-secret-at-least-32-characters";
@@ -94,6 +92,9 @@ let conclusion = "success";
 /** Pull requests opened in this test, so a second open gets a number of its own. */
 let opened = 0;
 
+/** The head branch each pull request was opened from, as GitHub reports it back. */
+const refs = new Map<number, string>();
+
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
   const path = url.pathname;
   const method = init?.method ?? "GET";
@@ -132,6 +133,8 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     const number = pull.number + opened;
 
     opened += 1;
+    // SAFETY: this fake only ever answers the request body the GitHub layer sends: `{ head }`.
+    refs.set(number, (JSON.parse(body) as { head: string }).head);
 
     return Response.json(
       { number, html_url: `https://github.com/${repository}/pull/${number}` },
@@ -139,11 +142,15 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     );
   }
 
-  if (path === `/repos/${repository}/pulls/${pull.number}`)
+  const pullPath = path.match(new RegExp(`^/repos/${repository}/pulls/(\\d+)$`));
+
+  if (pullPath) {
+    const number = Number(pullPath[1]);
+
     return Response.json({
-      number: pull.number,
+      number,
       node_id: "PR_node",
-      html_url: `https://github.com/${repository}/pull/${pull.number}`,
+      html_url: `https://github.com/${repository}/pull/${number}`,
       title: "Change",
       body: "Details",
       state: "open",
@@ -153,8 +160,13 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       mergeable_state: "clean",
       user: { login: "dolly-test[bot]" },
       base: { ref: "main", sha: "f".repeat(40) },
-      head: { ref: `dolly/session-${pull.number}`, sha: HEAD, repo: { full_name: repository } },
+      head: {
+        ref: refs.get(number) ?? branchFor(String(number)),
+        sha: HEAD,
+        repo: { full_name: repository },
+      },
     });
+  }
 
   if (path === `/repos/${repository}/commits/${HEAD}/check-runs`)
     return Response.json({
@@ -265,27 +277,39 @@ type GitHubOperation = typeof GitHubRequest.Type.operation;
 
 type ToolInput = { operation: GitHubOperation } | { command: string };
 
-const openPull = {
+/** The branch a remote worker was spawned on, as its briefing names it. */
+const spawnedBranch = (prompt: string) => prompt.match(/dolly\/session-[0-9a-f-]{36}/)?.[0];
+
+/**
+ * The branch the next pull request is opened from: the one a spawned worker's briefing names, and
+ * for a session of `owner`'s (whose briefing is not rewritten) a stand-in the fake accepts.
+ */
+let openBranch = "dolly/session-local";
+
+const openPull = (branch: string) => ({
   operation: {
     action: "open_pull_request" as const,
     repository,
-    branch: `dolly/session-${MODEL}`,
+    branch,
     base: "main",
     title: "Change",
     body: "Details",
   },
-};
+});
 
 /**
- * The fake provider: a session opens a pull request on its first turn with the `github` tool and
- * says something short to everything else — a draft-watch nudge included, which must not open a
+ * The fake provider: a session opens a pull request on its first turn with the `github` tool, from
+ * the branch its briefing named (the claim on it is only accepted for the session's own branch),
+ * and says something short to everything else — a draft-watch nudge included, which must not open a
  * second pull request.
  */
 function model({ lastUser, lastIsTool }: Awaited<ReturnType<typeof modelRequest>>) {
   if (lastUser.includes("[Draft pull request watch]") || lastUser.includes("[Review handoff]"))
     return answer("Noted");
 
-  return lastIsTool ? answer("Opened") : toolCall("github", openPull);
+  openBranch = spawnedBranch(lastUser) ?? openBranch;
+
+  return lastIsTool ? answer("Opened") : toolCall("github", openPull(openBranch));
 }
 
 const ownerStored = (key: string) =>
@@ -320,7 +344,15 @@ async function remoteChild(content = "Open a PR") {
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const spawned = await owner().spawnChild(parent, { content, requestId: crypto.randomUUID() });
+
+  // A checkout of its own, as a worker that opens a pull request has: its briefing names the branch
+  // it works on, and the claim on the pull request is only accepted for that branch.
+  const spawned = await owner().spawnChild(parent, {
+    content,
+    requestId: crypto.randomUUID(),
+    isolatedWorktree: true,
+    repo: repository,
+  });
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
@@ -380,6 +412,8 @@ beforeEach(async () => {
 
   sent = [];
   opened = 0;
+  openBranch = "dolly/session-local";
+  refs.clear();
   conclusion = "success";
   pull.number = 8;
   pull.draft = true;
@@ -455,7 +489,12 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
 
   // A resent registration is idempotent: the same answer, the same owner.
   expect(
-    await owner().pullOwned({ sessionPublicId: publicId, repository, number: pull.number }),
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+    }),
   ).toEqual({ ok: true });
   expect(await ownerStored(prOwnerKey())).toBe(publicId);
 
@@ -465,6 +504,7 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
       sessionPublicId: crypto.randomUUID(),
       repository: "example/other",
       number: 9,
+      branch: "dolly/session-someone-else",
     }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored("pr-owner:example/other#9")).toBeUndefined();
@@ -521,7 +561,9 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
         : original(sessionPublicId, record);
   });
 
-  await runInDurableObject(child, (agent) => agent["recordPullOwned"](repository, pull.number));
+  await runInDurableObject(child, (agent) =>
+    agent["recordPullOwned"](repository, pull.number, branchFor(publicId)),
+  );
 
   // Kept, not lost: the record is still pending and the alarm is armed to retry it.
   expect(
@@ -535,14 +577,21 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
   // Its alarm retries: `owner` has the claim, and the record says it answered.
   failing = false;
   expect(await runDurableObjectAlarm(child)).toBe(true);
-  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+  await expect
+    .poll(() => ownerStored(prOwnerKey()), { timeout: 20_000, interval: 500 })
+    .toBe(publicId);
   expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
 
   // An eviction between the claim being written and `owner` answering converges the same way: an
   // unanswered record is read back at the next start and resent, once.
   await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
   await runInDurableObject(child, (_, state) =>
-    state.storage.put(registration, { repository, number: pull.number, at: Date.now() }),
+    state.storage.put(registration, {
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+      at: Date.now(),
+    }),
   );
 
   await abortAllDurableObjects();
@@ -627,6 +676,99 @@ it("asks again when a draft's problems change on the same head", async () => {
     .toBe(2);
 }, 60_000);
 
+it("refuses a claim for a pull request another session owns, or one that is not its own", async () => {
+  const first = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(first.publicId);
+
+  // A second worker, spawned the same way: it opens its own pull request (#9) and may not take #8.
+  const second = await remoteChild();
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${pull.number + 1}`), { timeout: 20_000 })
+    .toBe(second.publicId);
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: second.publicId,
+      repository,
+      number: pull.number,
+      branch: branchFor(second.publicId),
+    }),
+  ).toMatchObject({ ok: false, retry: false, error: expect.stringContaining("another session") });
+  expect(await ownerStored(prOwnerKey())).toBe(first.publicId);
+
+  // A pull request nobody owns yet cannot be claimed either, unless the claim names the session's
+  // own branch: the head branch is what ties a claim to the session that opened it.
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: second.publicId,
+      repository,
+      number: 99,
+      branch: first.publicId,
+    }),
+  ).toMatchObject({ ok: false, retry: false });
+  expect(await ownerStored(`pr-owner:${repository}#99`)).toBeUndefined();
+
+  // And a claim naming its own branch is only recorded when GitHub reports that pull request on it.
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: second.publicId,
+      repository,
+      number: 98,
+      branch: branchFor(second.publicId),
+    }),
+  ).toMatchObject({ ok: false, retry: false });
+  expect(await ownerStored(`pr-owner:${repository}#98`)).toBeUndefined();
+}, 60_000);
+
+it("keeps a claim it gave up on unanswered, so a restart resends it", async () => {
+  const { home, publicId } = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  const child = env.AGENT.getByName(home);
+  const registration = `session-pull-owned:${repository}#${pull.number}`;
+
+  // `owner` cannot record it at all, for longer than the retry budget allows.
+  await runInDurableObject(child, (agent) => {
+    agent["sendPullOwned"] = async () => ({
+      ok: false,
+      retry: true,
+      error: "the control plane is unavailable",
+    });
+  });
+
+  await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
+  await runInDurableObject(child, (agent) =>
+    agent["pendPullOwned"]({
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+      at: Date.now(),
+    }),
+  );
+
+  // Attempts until the budget runs out: the record stays, unanswered, so the owner is not lost.
+  for (let attempt = 0; attempt < 5; attempt++)
+    await runInDurableObject(child, (agent) => agent["flushPullOwned"]());
+
+  expect(await runInDurableObject(child, (agent) => agent["pullOwnedClaims"].size)).toBe(0);
+  expect(await stored(home, registration)).toMatchObject({ attempts: 5 });
+  expect(await stored(home, registration)).not.toHaveProperty("answeredAt");
+  expect(await ownerStored(prOwnerKey())).toBeUndefined();
+
+  // A restart sends it again, and `owner` records it: ownership survives the bad spell.
+  await abortAllDurableObjects();
+
+  await env.AGENT.getByName(home)
+    .status(1)
+    .catch(() => undefined);
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 30_000 }).toBe(publicId);
+  expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
+}, 60_000);
+
 it("forwards a CI webhook to the session object whose wait is on the pull request", async () => {
   const { home, publicId } = await remoteChild();
   const child = env.AGENT.getByName(home);
@@ -694,8 +836,10 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
 
   // Its run ended with nothing changed: the rung moves to the parent session, which is a session
   // of `owner`'s and is asked the way it always was.
+  // A pass that finds the worker busy holds the rung for the next one, and only then moves it.
   await sweep(Date.now() + 400_000);
   await sweep(Date.now() + 600_000);
+  await sweep(Date.now() + 800_000);
 
   await expect
     .poll(() => occurrences(owner(), parent, "[Draft pull request watch]"), { timeout: 20_000 })

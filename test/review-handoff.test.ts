@@ -603,6 +603,10 @@ async function model({
 
   if (lastIsTool) return answer("Opened");
 
+  // A worker spawned into its own object opens from the branch its briefing names: the claim on the
+  // pull request is only accepted for the session's own branch.
+  openBranch = lastUser.match(/dolly\/session-[0-9a-f-]{36}/)?.[0] ?? openBranch;
+
   return call("github", openPull());
 }
 
@@ -2193,10 +2197,13 @@ it("retries a hand-off whose delivery rejected, on the same request id", async (
 
   const { id: parent } = await root();
 
-  openBranch = "dolly/session-remote";
-
   const spawned = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
-    agent.spawnChild(parent, { content: "Open a PR", requestId: crypto.randomUUID() }),
+    agent.spawnChild(parent, {
+      content: "Open a PR",
+      requestId: crypto.randomUUID(),
+      isolatedWorktree: true,
+      repo: repository,
+    }),
   );
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
@@ -2255,11 +2262,13 @@ it("hands an automatic review's findings to a session in its own object, exactly
 
   const { id: parent } = await root();
 
-  // The branch the worker opens its pull request from; the fake accepts any name.
-  openBranch = "dolly/session-remote";
-
   const spawned = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
-    agent.spawnChild(parent, { content: "Open a PR", requestId: crypto.randomUUID() }),
+    agent.spawnChild(parent, {
+      content: "Open a PR",
+      requestId: crypto.randomUUID(),
+      isolatedWorktree: true,
+      repo: repository,
+    }),
   );
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
