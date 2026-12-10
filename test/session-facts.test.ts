@@ -207,6 +207,71 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
   expect(idsOf(result.next.body)).toContain(publicId);
 }, 40_000);
 
+it("publishes a push in another case as the delta for the row the list holds", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const publicId = mintPublicId();
+  const parentConversation = await conversationOf(parent);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
+      [remoteParentKey(publicId)]: parentConversation,
+      "homes:any": true,
+    }),
+  );
+
+  const row = {
+    id: publicId,
+    model: "gpt-6-sol",
+    title: "First push",
+    repository: "",
+    updatedAt: Date.now(),
+  };
+
+  const result = await runInDurableObject(owner(), async (agent) => {
+    const previous = agent["env"].DOLLY_TEST;
+
+    agent["env"].DOLLY_TEST = "0";
+
+    try {
+      // The first push is a membership change; the warm scope below then holds the row.
+      await agent.sessionFacts({ publicId, seq: 1, row, running: true, at: Date.now() });
+      await agent.sessionsPage("active");
+      const warm = await agent.sessionsPage("active");
+      const version = agent["sessionsVersion"];
+
+      // A session object always pushes its own canonical id. This proves the boundary holds if a
+      // caller sends another case: the delta must name the row the list holds, or the cached scope
+      // advances its version without replacing it.
+      await agent.sessionFacts({
+        publicId: publicId.toUpperCase(),
+        seq: 2,
+        row: { ...row, title: "Second push", updatedAt: Date.now() },
+        running: true,
+        at: Date.now(),
+      });
+
+      const held = agent["sessionsCache"].get("active");
+      const next = await agent.sessionsPage("active", [version]);
+
+      return { warm, held, next };
+    } finally {
+      agent["env"].DOLLY_TEST = previous;
+    }
+  });
+
+  const shown = result.held?.rows.find((entry) => entry.id === publicId);
+
+  expect(shown?.title).toBe("Second push");
+  expect(result.next.notModified).toBe(false);
+  expect(idsOf(result.next.body)).toContain(publicId);
+  expect(idsOf(result.next.body)).not.toContain(publicId.toUpperCase());
+}, 40_000);
+
 it("restores the home flag at startup, so an idle worker is listed after owner restarts", async () => {
   mockFetch(async () => answer("Done"));
 

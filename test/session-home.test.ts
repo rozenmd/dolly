@@ -1236,6 +1236,38 @@ describe("Worker routes through a real Agent object", () => {
     expect(id).not.toMatch(/^[0-9]+$/);
   });
 
+  it("answers /row for an upper-case id the same cold and after a list build", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id } = await created.json<{ id: string }>();
+    const upper = id.toUpperCase();
+
+    expect(upper).not.toBe(id);
+
+    // Cold row store: the route answers from the live list.
+    const cold = await SELF.fetch(`https://worker/api/sessions/${upper}/row`, { headers });
+    expect(cold.status).toBe(200);
+
+    const coldBody = await cold.text();
+
+    // A list read builds and stores the rows; the same question now takes the stored path. Both
+    // paths must name the same session, not merely both answer something.
+    const list = await SELF.fetch("https://worker/api/sessions", { headers });
+    expect(list.status).toBe(200);
+
+    const warm = await SELF.fetch(`https://worker/api/sessions/${upper}/row`, { headers });
+    expect(warm.status).toBe(200);
+    expect(await warm.text()).toBe(coldBody);
+
+    // The canonical id is the same row too.
+    const canonical = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+    expect(await canonical.text()).toBe(coldBody);
+  });
+
   it("answers a homed session's row from the facts the session pushed, not owner's own row", async () => {
     await signIn();
     await connectOpenAI();

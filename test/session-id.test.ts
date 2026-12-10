@@ -41,6 +41,24 @@ describe("mintPublicId", () => {
     expect(seen.size).toBe(400);
   });
 
+  it("rejects bytes at or above 252, so no symbol is likelier than another", () => {
+    let calls = 0;
+
+    // SAFETY: the spy keeps the real signature; the production code only passes a Uint8Array.
+    vi.spyOn(crypto, "getRandomValues").mockImplementation(((bytes: Uint8Array) => {
+      calls += 1;
+
+      // 252..255 are the four byte values that would bias `% 36`; a whole draw of them is
+      // rejected and the next draw is used instead.
+      bytes.fill(calls === 1 ? 255 : 10);
+
+      return bytes;
+    }) as typeof crypto.getRandomValues);
+
+    expect(mintPublicId()).toBe("aaaaaaaaaaaa");
+    expect(calls).toBe(2);
+  });
+
   it("re-rolls an all-digit draw, which would read as a conversation id", () => {
     let calls = 0;
 

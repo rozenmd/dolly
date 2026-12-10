@@ -397,6 +397,12 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
 
   // The parent's own transcript never received the child's prompt or answer.
   expect(await transcriptOf(owner(), parent)).not.toContain("Hello from the remote worker");
+
+  // The direct-child routes normalise the id the URL carried: the same child in another case is
+  // the child, not "not a direct child".
+  expect(await owner().childStatus(parent, spawned.id.toUpperCase())).toMatchObject({
+    id: spawned.id,
+  });
 }, 30_000);
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
