@@ -750,24 +750,96 @@ it("serves the queue, the scheduler, the wait and the workspace from its own con
   expect(await stub.workspace(other, { action: "status" })).toEqual({ error: "Session not found" });
 }, 30_000);
 
-it("refuses the workspace actions a session object cannot do, before any sandbox work", async () => {
+it("changes its own checkout with the App state owner lends it", async () => {
+  await connectOwnerApp();
+
+  // The GitHub half of these actions: the App signs its own JWTs from the borrowed snapshot and
+  // takes an installation token for itself, as `owner` would.
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.pathname === "/app/installations")
+      return Response.json([{ id: 7, account: { login: "example" } }]);
+
+    if (url.pathname === "/app/installations/7/access_tokens")
+      return Response.json({
+        token: "installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    // The installation that owns the repository, and the repository's default branch.
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.startsWith("/repos/")) return Response.json({ default_branch: "main" });
+
+    throw new Error(`unexpected GitHub request ${url.pathname}`);
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // The container is the only simulated boundary: it records the sandbox each action prepared and
+  // the commands it would have run, and nothing reaches a real container.
+  const prepared: string[] = [];
+  const ran: string[] = [];
+
+  await runInDurableObject(stub, (agent) => {
+    // SAFETY: checkout and attach call only prepareSettled() on the sandbox stub, and the refusal
+    // for open_pull_request comes before any call at all.
+    vi.spyOn(agent["env"].SANDBOX, "getByName").mockImplementation(
+      (sandboxName: string) =>
+        ({
+          prepareSettled: async () => {
+            prepared.push(sandboxName);
+
+            return { prepared: { setup: { state: "ready", updatedAt: 0 } } };
+          },
+          run: async (command: string) => {
+            ran.push(command);
+
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        }) as never,
+    );
+  });
+
+  // The branch is the session's public name, and the sandbox is the one this object owns: never the
+  // adopted conversation's local id, which names `owner`'s sandbox of the same number.
+  expect(await stub.workspace(publicId, { action: "checkout", repository })).toMatchObject({
+    repository,
+    branch: `dolly/session-${publicId}`,
+    sandboxId: publicId,
+  });
+
+  expect(
+    await stub.workspace(publicId, { action: "attach", repository: "example/unique" }),
+  ).toMatchObject({
+    repository: "example/unique",
+    sandboxId: `${publicId}:repo:example/unique`,
+  });
+
+  expect(prepared).toEqual([publicId, `${publicId}:repo:example/unique`]);
+
+  // Opening a pull request still refuses before its push, so a caller never publishes a branch for
+  // a pull request this route cannot open. Nothing ran in a sandbox.
+  expect(
+    await stub.workspace(publicId, { action: "open_pull_request", title: "Fix", body: "Details" }),
+  ).toEqual({
+    error:
+      "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
+  });
+  expect(ran).toEqual([]);
+
+  // Lending, not copying: the App configuration stays in `owner`'s storage.
+  expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
+}, 30_000);
+
+it("restarts a checkout it owns, and never one it shares with another session", async () => {
   const { publicId, name, stub } = spawned();
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
   await checkout(name, publicId);
-
-  // The GitHub App these read is `owner`'s and this object holds none of it: each answers plainly
-  // rather than failing inside a repository lookup, or after a push for a pull request that could
-  // not then be opened (so no branch is published here either).
-  for (const input of [
-    { action: "checkout", repository: "octocat/other" },
-    { action: "attach", repository: "octocat/other" },
-    { action: "open_pull_request", title: "Move the fixtures", body: "A body" },
-  ] as const)
-    expect(await stub.workspace(publicId, input), input.action).toEqual({
-      error:
-        "Changing the repository or opening a pull request is not available for this session yet",
-    });
 
   // A checkout of its own is its sandbox to reset.
   expect(
@@ -792,38 +864,6 @@ it("refuses the workspace actions a session object cannot do, before any sandbox
   expect(await stub.workspace(publicId, { action: "diagnostics" })).toMatchObject({
     running: false,
   });
-}, 30_000);
-
-it("commits with the owner's git identity, not the checkout's default", async () => {
-  // The App's bot user is resolved through GitHub's API; answer it with an id.
-  mockFetch(async () => Response.json({ id: 7 }));
-
-  const { publicId, name, stub } = spawned();
-
-  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
-
-  // The identity is `owner`'s to compute: a session object holds no App record, so it cannot answer
-  // for itself.
-  expect(await refusal(stub.gitIdentityEnv())).toContain("owner only");
-
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put("github:connected", {
-      app: { id: 1, slug: "dolly-test", pem: "pem", owner: { login: "octocat" } },
-    }),
-  );
-
-  // A commit made here is authored and committed by the installed App's bot, as one made in
-  // `owner` is, rather than falling back to the checkout's `Dolly <dolly@users.noreply.github.com>`.
-  // This is the environment a sandbox command in this object is handed.
-  expect(await runInDurableObject(stub, (agent) => agent["agentGitEnv"]())).toMatchObject({
-    GIT_AUTHOR_NAME: "dolly-test[bot]",
-    GIT_AUTHOR_EMAIL: "7+dolly-test[bot]@users.noreply.github.com",
-    GIT_COMMITTER_NAME: "dolly-test[bot]",
-    GIT_COMMITTER_EMAIL: "7+dolly-test[bot]@users.noreply.github.com",
-  });
-
-  // Lending, not copying: the App configuration stays in `owner`'s storage.
-  expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
 }, 30_000);
 
 it("stages and reads an attachment in the session's own sandbox, not one named by the local ID", async () => {

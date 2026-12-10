@@ -193,18 +193,6 @@ export const READ_ONLY_WORKSPACE_ACTIONS: ReadonlySet<string> = new Set([
   "diff",
 ]);
 
-/**
- * Workspace actions that read `owner`'s GitHub App configuration: the App itself, for a repository
- * lookup and an installation token. A session object holds none of it, so it refuses these until
- * that configuration is lent to it (and `open_pull_request` refuses before its push, so a branch is
- * never published for a pull request that cannot be opened).
- */
-export const GITHUB_WORKSPACE_ACTIONS: ReadonlySet<string> = new Set([
-  "checkout",
-  "attach",
-  "open_pull_request",
-]);
-
 /** GitHub actions a read-only session may use: reads, plus reviews and replies on pull requests. */
 export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
   "repositories",

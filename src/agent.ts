@@ -92,7 +92,6 @@ import {
   READ_ONLY_REFUSAL,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
-  GITHUB_WORKSPACE_ACTIONS,
   selectRepository,
   workspaceSandboxes,
   workspacePrompt,
@@ -5398,14 +5397,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Bot author and committer plus the owner co-author, for sandbox commands that may commit. The
-   * App record and the owner this read are `owner`'s, so a session object — which holds neither —
-   * asks the control plane for the environment rather than committing as the checkout's default
-   * identity.
+   * Bot author and committer plus the owner co-author, for sandbox commands that may commit. Both
+   * halves are `owner`'s, and a session object reads them through OwnerServices: the App state it
+   * borrows (github-borrowed.ts) for the bot, and the lent owner identity for the co-author, so the
+   * same environment is built in either role (owner-services.ts).
    */
   private async agentGitEnv(): Promise<Record<string, string>> {
-    if (this.role === "session") return this.env.AGENT.getByName("owner").gitIdentityEnv();
-
     const bot = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.botIdentity).pipe(
         Effect.orElseSucceed(() => null),
@@ -5414,16 +5411,6 @@ export class Agent extends DurableObject<Env> {
     );
 
     return agentGitIdentityEnv(bot, await this.commitCoauthor());
-  }
-
-  /**
-   * The environment a sandbox command commits with (`agentGitEnv`), for a session object: it holds
-   * no App configuration, and copying it there is not what lending means. Owner-only.
-   */
-  gitIdentityEnv(): Promise<Record<string, string>> {
-    this.ownerOnly();
-
-    return this.agentGitEnv();
   }
 
   private githubRun<A>(program: Effect.Effect<A, OperationError, GitHub | GitHubAuth>) {
@@ -6798,15 +6785,15 @@ export class Agent extends DurableObject<Env> {
     if (!READ_ONLY_WORKSPACE_ACTIONS.has(input.action) && (await this.isReadOnly(id)))
       return { ok: false, code: "read_only", message: READ_ONLY_REFUSAL };
 
-    // What this object cannot do for itself yet: resolving a repository and opening a pull request
-    // read `owner`'s GitHub App record from the storage of the object that asks, and a session
-    // object holds none (lending it over RPC is another change). Refused before any sandbox work,
-    // because `open_pull_request` pushes first: a push that published the branch before the pull
-    // request could be opened would leave the two apart.
-    if (this.role === "session" && GITHUB_WORKSPACE_ACTIONS.has(input.action))
+    // One action stays refused in a session object: it publishes the branch in its first half and
+    // opens the pull request in its second, and no test in this change exercises both halves from a
+    // session object. Refusing before the push means a caller never publishes a branch for a pull
+    // request that then cannot be opened; `push` is a separate action and the `github` tool opens a
+    // pull request for a branch that is already there.
+    if (this.role === "session" && input.action === "open_pull_request")
       return {
         error:
-          "Changing the repository or opening a pull request is not available for this session yet",
+          "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
       };
 
     if (input.action === "diagnostics" || input.action === "restart") {
@@ -6837,15 +6824,9 @@ export class Agent extends DurableObject<Env> {
 
     if (input.action === "repositories") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-
-      // The App, its accounts and the enrolled repositories are `owner`'s stored configuration, not
-      // this session's: a session object holds neither, and an empty list would be a wrong answer
-      // rather than an unavailable one. It asks the control plane, which is where the route read
-      // them before a session had an object of its own.
-      const enrolled =
-        this.role === "session"
-          ? await this.env.AGENT.getByName("owner").githubRepositories(false)
-          : await this.githubRepositories(false);
+      // A session object reads the same enrolment from the App state `owner` lends it
+      // (github-borrowed.ts), so this is one call in both roles.
+      const enrolled = await this.githubRepositories(false);
 
       return {
         ...enrolled,
