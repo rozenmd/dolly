@@ -366,6 +366,13 @@ const title = (content: string, secrets: readonly string[]) =>
  */
 const titleOf = (child: Child) => child.title ?? firstLine(child.content ?? "").slice(0, 80);
 
+/**
+ * A child's title when the secrets to redact it against could not be read: it names nothing of the
+ * task, because a list that failed half way holds none of the credentials read before it failed,
+ * and a first line stored against it would keep a fragment of one for good.
+ */
+const UNTITLED_TASK = "Spawned task";
+
 /** SHA-256 of a task, so a retry with the same request id is matched to the same content. */
 export async function childPromptDigest(text: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -1317,14 +1324,15 @@ export class Coordination {
     let spawned: ConversationId | undefined;
 
     // The title the child is recorded (and, remotely, begun) with, from its task: one read of the
-    // list every session title is redacted against, then redacted before it is cut. Best effort:
-    // a list that can't be read leaves the title as its first line, as every title was stored.
+    // list every session title is redacted against, then redacted before it is cut. A read that
+    // fails is not an empty list — the credentials loaded before it failed go with the whole list
+    // — so the child gets a title naming nothing of the task instead of its bare first line.
     const secrets = yield* attempt(
       "child.title_secrets",
       async () => (await this.deps.titleSecrets?.()) ?? [],
-    ).pipe(Effect.orElseSucceed((): readonly string[] => []));
+    ).pipe(Effect.orElseSucceed((): readonly string[] | undefined => undefined));
 
-    const childTitle = title(input.prompt, secrets);
+    const childTitle = secrets === undefined ? UNTITLED_TASK : title(input.prompt, secrets);
 
     // The stored setting (off by default) gates new spawns only, and is read once per spawn.
     // Off, this call takes exactly the path it took before remote children existed.

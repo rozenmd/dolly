@@ -3,6 +3,7 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
+import * as Effect from "effect/Effect";
 import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -445,6 +446,52 @@ it("redacts a child's title before it cuts it, so no fragment of a secret is sto
 
   expect(served.sidebar).toBeDefined();
   expect(JSON.stringify(served)).not.toContain(fragment);
+}, 30_000);
+
+it("stores no task line when the secrets to redact it against cannot be read", async () => {
+  mockFetch(async () => answer());
+
+  const secret = opaqueSecret();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+  });
+
+  const fragment = secret.slice(0, 10);
+  const parent = await root();
+
+  // The one read a title is redacted against fails, as a rejected MCP auth-record read does: the
+  // credentials loaded before it fail with the whole list, so a first-line title here would keep
+  // a fragment of one. The spawn itself still runs, under a title naming nothing of the task.
+  const spawned = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+
+    const coordination = new Coordination(() => harness, {
+      titleSecrets: () => Promise.reject(new Error("MCP secrets unreadable")),
+    });
+
+    const result = await Effect.runPromise(
+      coordination.spawn(conversation, {
+        prompt: straddling(secret),
+        requestId: crypto.randomUUID(),
+      }),
+    );
+
+    if (!result.ok) throw new Error(result.error);
+
+    const state = await harness.snapshot(Children, conversation, BACKGROUND_CONTEXT);
+
+    return {
+      id: result.taskId,
+      title: Object.values(state?.children ?? {}).find(
+        (record) => String(record.id) === result.taskId,
+      )?.title,
+    };
+  });
+
+  expect(spawned.id).toBeTruthy();
+  expect(spawned.title).toBe("Spawned task");
+  expect(spawned.title).not.toContain(fragment);
 }, 30_000);
 
 it("lets the model spawn, wait with session_turn, and get the worker's report with evidence", async () => {
