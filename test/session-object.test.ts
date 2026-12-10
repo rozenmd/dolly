@@ -813,29 +813,35 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
     .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
     .toContain("Logged and listed");
 
-  // The entry is in the owner's shared log; the session object wrote none of its own.
+  // The entry is in the owner's shared log, named by the session's public id rather than its
+  // per-object conversation id; the session object wrote none of its own.
   expect(
     await row(
       "owner",
-      "SELECT COUNT(*) AS n FROM app_papercuts WHERE message = 'A worker papercut'",
+      "SELECT conversation_id FROM app_papercuts WHERE message = 'A worker papercut'",
     ),
-  ).toEqual({ n: 1 });
+  ).toEqual({ conversation_id: publicId });
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
 
   // Listing here refuses rather than serving an empty local copy.
   expect(await transcriptOf(stub, publicId)).toContain(NOT_IN_A_SESSION);
 
   // An automatic `system:` capture forwards too, from a real capture path.
+  const conversation = await runInDurableObject(
+    env.AGENT.getByName(name),
+    (agent) => agent["adopted"]?.conversation,
+  );
+
   await runInDurableObject(env.AGENT.getByName(name), (agent) =>
-    agent["capturePapercut"]("system:session-object-test", "captured in the worker"),
+    agent["capturePapercut"]("system:session-object-test", "captured in the worker", conversation),
   );
 
   expect(
     await row(
       "owner",
-      "SELECT COUNT(*) AS n FROM app_papercuts WHERE source = 'system:session-object-test'",
+      "SELECT conversation_id FROM app_papercuts WHERE source = 'system:session-object-test'",
     ),
-  ).toEqual({ n: 1 });
+  ).toEqual({ conversation_id: publicId });
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
 }, 20_000);
 

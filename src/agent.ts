@@ -5289,6 +5289,10 @@ export class Agent extends DurableObject<Env> {
    * The papercut log is `owner`'s one shared table: a session object forwards every write there
    * rather than filling its own, which nothing lists. A failed forward is handled by the caller's
    * best-effort guard (the automatic captures) and never replaces the work that reported it.
+   *
+   * A session object's conversation ID is a small integer per object and collides with `owner`'s,
+   * so a forwarded entry names the session by its public ID — the only name it has outside its own
+   * object — and a once-per-event key is prefixed with it so two workers cannot share one.
    */
   private writePapercut(
     write: PapercutWrite,
@@ -5306,7 +5310,28 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    return this.env.AGENT.getByName("owner").ownerPapercut(write);
+    const owner = this.env.AGENT.getByName("owner");
+    const publicId = this.adopted?.publicId;
+
+    const attributed = <Input extends { conversationId?: string }>(input: Input): Input =>
+      publicId === undefined || input.conversationId === undefined
+        ? input
+        : { ...input, conversationId: publicId };
+
+    if (write.action === "log")
+      return owner.ownerPapercut({ action: "log", input: attributed(write.input) });
+
+    if (write.action === "recordToolFailure")
+      return owner.ownerPapercut({
+        action: "recordToolFailure",
+        input: attributed(write.input),
+      });
+
+    return owner.ownerPapercut({
+      action: "logOnce",
+      key: publicId === undefined ? write.key : `session:${publicId}:${write.key}`,
+      input: attributed(write.input),
+    });
   }
 
   private logPapercut(input: Parameters<Papercuts["log"]>[0]) {
