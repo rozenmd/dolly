@@ -3,7 +3,12 @@ import type { Env } from "./env";
 import { READ_ONLY_REFUSAL, pushScanScript, type WorkspaceConfig } from "./workspace";
 import { dependencyCache } from "./dependency-cache";
 import { BROWSER_HOST, browserRoute, SandboxOutbound } from "./browser-workspace";
-import { privateMentions, privateNames, privacyRefusal, type KnownRepository } from "./repository-privacy";
+import {
+  privateMentions,
+  privateNames,
+  privacyRefusal,
+  type KnownRepository,
+} from "./repository-privacy";
 import { exceptionDetails } from "./diagnostics";
 
 /**
@@ -329,8 +334,9 @@ export async function gitTransport(
   if (route.write && workspace.readOnly) return new Response(READ_ONLY_REFUSAL, { status: 403 });
 
   const failure = (cause?: unknown) => {
-    console.error("git_transport_failed", {
-      ...(cause === undefined ? {} : exceptionDetails(cause, secrets)),
+    const details = cause === undefined ? {} : exceptionDetails(cause, secrets);
+
+    console.error("git_transport_failed", details, {
       repository: workspace.repository,
       write: route.write,
     });
@@ -340,7 +346,7 @@ export async function gitTransport(
 
   const granted = await deps
     .grant({ repository: workspace.repository, write: route.write })
-    .catch((error: unknown) => {
+    .catch((error) => {
       console.error("git_grant_unavailable", exceptionDetails(error));
 
       return { ok: false, code: "failed" } as const;

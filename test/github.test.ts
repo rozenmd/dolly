@@ -15,11 +15,7 @@ import { mockFetch } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
-import {
-  ConversationWorkspace,
-  workspaceConfig,
-  type WorkspaceConfig,
-} from "../src/workspace";
+import { ConversationWorkspace, workspaceConfig, type WorkspaceConfig } from "../src/workspace";
 import type { WorkspaceOutbound, GitGrantRequest } from "../src/git-transport";
 import type { Sandbox } from "../src/sandbox";
 import { Anchor } from "../src/coordination";
@@ -1624,6 +1620,7 @@ async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner
 
   await runInDurableObject(sandbox, async (instance, state) => {
     await state.storage.put("workspace", config);
+
     // `null` is a checkout made before git grants existed: it recorded no host object at all.
     if (agent !== null) await state.storage.put("workspace:agent", agent);
 
@@ -1692,6 +1689,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
 
     return Response.json({ default_branch: "main", private: true });
   });
+
   const read = await gitRequest(
     sandbox,
     config,
@@ -1699,6 +1697,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
       "http://github.workspace/another-owner/project.git/info/refs?service=git-upload-pack",
     ),
   );
+
   expect(read.text).toBe("Git response without credentials");
 
   for (const branch of ["main", "dolly/someone-else", config.branch]) {
@@ -1713,6 +1712,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
         body,
       }),
     );
+
     expect(response.status).toBe(branch === "main" ? 403 : 200);
   }
 
@@ -4696,7 +4696,6 @@ it("refuses a push to a public repository that it can't check for private reposi
   expect(upstream).toBe(0);
 });
 
-
 it("asks the control plane for one git grant per operation, not one per request", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "46");
@@ -4721,6 +4720,7 @@ it("asks the control plane for one git grant per operation, not one per request"
   const info = new Request(
     "http://github.workspace/another-owner/project.git/info/refs?service=git-upload-pack",
   );
+
   const pack = new Request("http://github.workspace/another-owner/project.git/git-upload-pack", {
     method: "POST",
     body: "0000PACK",
@@ -4808,10 +4808,12 @@ it("scopes a git grant to the one repository, read for a fetch and code for a pu
     if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
     if (url.pathname.endsWith("/access_tokens")) {
+      // SAFETY: the App's own token request, which this test wrote: two fields it sets.
       const body = JSON.parse(String(init?.body)) as {
         repositories: string[];
         permissions: Record<string, string>;
       };
+
       const write = body.permissions.contents === "write";
 
       minted.push({ scope: write ? "write" : "read", repositories: body.repositories });

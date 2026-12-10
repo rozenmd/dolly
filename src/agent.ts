@@ -103,7 +103,6 @@ import {
   WorkspaceRequest,
   WorkspaceToolInput,
   shellQuote,
-  type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
 import {
@@ -6966,9 +6965,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         const policy = input.write
-          ? yield* Effect.flatMap(GitHub, (github) =>
-              github.publicWriteContext(input.repository),
-            )
+          ? yield* Effect.flatMap(GitHub, (github) => github.publicWriteContext(input.repository))
           : null;
 
         return {

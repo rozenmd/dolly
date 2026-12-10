@@ -1421,7 +1421,6 @@ export class Sandbox extends DurableObject<Env> {
     return { ...prepared, restored: restored ? restoreNotice(restored) : undefined };
   }
 
-
   /**
    * Keep the name of the Agent object that hosts this checkout's session, so the sandbox can ask it
    * for git grants. One small put per sandbox object (and again after an eviction, or if the host
@@ -1519,7 +1518,10 @@ export class Sandbox extends DurableObject<Env> {
    * every rejected Durable Object RPC as an uncaught exception. The Agent rethrows it as the tool's
    * error. Anything else, such as a timeout, still rejects.
    */
-  async prepareSettled(config: WorkspaceConfig, agent?: string): Promise<
+  async prepareSettled(
+    config: WorkspaceConfig,
+    agent?: string,
+  ): Promise<
     | { readonly prepared: Awaited<ReturnType<Sandbox["prepare"]>> }
     | {
         readonly failure: {
