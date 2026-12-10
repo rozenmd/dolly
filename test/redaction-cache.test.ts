@@ -218,19 +218,17 @@ it("redacts with an MCP OAuth token written after the list was loaded", async ()
 }, 20_000);
 
 it("retries a failed load instead of keeping an empty list", async () => {
-  const publicId = crypto.randomUUID();
-
-  await recordHome(publicId);
   await runInDurableObject(owner(), (agent) =>
     Effect.runPromise(agent["credentials"].put("opencode-go", { type: "api_key", key: SAVED })),
   );
 
-  // Two loads fail at the MCP half, after the credentials half was read; then it works again.
-  await runInDurableObject(owner(), (agent) => {
+  const result = await runInDurableObject(owner(), async (agent, state) => {
+    const reads = instrumentRedactionReads(state);
     const mcp = agent["mcp"];
     const original = mcp.secrets.bind(mcp);
     let failures = 2;
 
+    // Two loads fail at the MCP half, after the credentials half was read; then it works again.
     mcp.secrets = async () => {
       if (failures > 0) {
         failures--;
@@ -240,21 +238,36 @@ it("retries a failed load instead of keeping an empty list", async () => {
 
       return original();
     };
+
+    const error = await agent["ownerSecrets"]().then(
+      () => undefined,
+      (cause: unknown) => String(cause),
+    );
+
+    // The failure is an error, never a list: a title saved now would not be persisted unredacted.
+    const titleError = await agent["titleSecrets"]().then(
+      () => undefined,
+      (cause: unknown) => String(cause),
+    );
+
+    // Neither failure was kept: this load reads the real list, with the stored secret.
+    const beforeRetry = reads.length;
+    const list = await agent["ownerSecrets"]();
+    const afterRetry = reads.length - beforeRetry;
+    const cachedAt = reads.length;
+    const again = await agent["ownerSecrets"]();
+
+    return { error, titleError, list, afterRetry, again, afterAgain: reads.length - cachedAt };
   });
 
-  // The failure is an error, never a list: a title saved now would not be persisted unredacted.
-  await expect(ownerSecrets()).rejects.toThrow("cache-probe-load-failed");
-  await expect(
-    runInDurableObject(owner(), (agent) => agent["titleSecrets"]()),
-  ).rejects.toThrow("cache-probe-load-failed");
+  expect(result.error).toContain("cache-probe-load-failed");
+  expect(result.titleError).toContain("cache-probe-load-failed");
+  expect(result.list).toContain(SAVED);
+  expect(result.afterRetry).toBe(2);
 
-  // Neither failure was kept: this load reads the real list, with the stored secret.
-  expect(await ownerSecrets()).toContain(SAVED);
-
-  // And the successful load is kept.
-  const stored = await push(publicId, 1, `saved ${SAVED}`);
-
-  expect(stored?.row.title).toBe("saved [redacted]");
+  // And the successful load is kept: the next read costs nothing.
+  expect(result.again).toContain(SAVED);
+  expect(result.afterAgain).toBe(0);
 }, 20_000);
 
 it("loads the list again after an eviction", async () => {
