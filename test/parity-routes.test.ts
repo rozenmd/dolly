@@ -1,11 +1,25 @@
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vite-plus/test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { reportTotals, type RowsReport } from "../src/rows-meter";
 import { SavedSession } from "../src/session-contracts";
 import { HistoryPage, PromptIndex, Snapshot } from "../src/transcript";
-import { forEachHome, Home, messageText, ownerStub, prepare, scripted, whoIs } from "./parity";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import {
+  forEachHome,
+  Home,
+  messageText,
+  ownerStub,
+  prepare,
+  REFRESH,
+  scripted,
+  whoIs,
+} from "./parity";
 
 /**
  * Parity for the per-session routes the web app calls: the same request against a worker hosted in
@@ -238,17 +252,80 @@ it("serves a homed session's row from its own object, field for field what owner
 }, 60_000);
 
 /**
+ * The masking that does not come from the builder.
+ *
+ * `buildSessionRow` masks what it reads through its secrets (a title, a status line, the activity),
+ * but it copies `repository` and `ref` straight from workspace config. `owner` has always masked
+ * those when it stores a push (`redactFacts`), and the route read that stored copy, so they reached
+ * the browser redacted; a route that served the object's fresh build would return them in the clear.
+ * This writes a value `owner` holds as a secret into both fields, then reads the route.
+ */
+it("masks the row fields only owner's facts sanitizer masks", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    // SAFETY: a session object's adopted conversation is a Pi conversation id.
+    const conversation = Number(home.localConversationId()) as ConversationId;
+
+    await runInDurableObject(home.stub, async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        const doc = await tx.doc(ConversationWorkspace, conversation);
+
+        // `REFRESH` is the refresh token `prepare` seeds, so it is in `owner`'s redaction list and
+        // is not caught by `redact`'s own patterns: only the list masks it.
+        doc.config = workspaceConfig(
+          { repository: `octocat/${REFRESH}`, ref: REFRESH },
+          home.sandboxName(),
+        );
+      }, BACKGROUND_CONTEXT);
+    });
+
+    // `owner` masks every push before storing it, so this waits for the masked copy to be stored.
+    await expect
+      .poll(async () => (await ownerStub().remoteFact(home.publicId))?.row.repository, {
+        timeout: 30_000,
+        interval: 100,
+      })
+      .toBe("octocat/[redacted]");
+
+    const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+    expect(response.status).toBe(200);
+
+    const body = await response.text();
+
+    expect(body).not.toContain(REFRESH);
+    expect(JSON.parse(body)).toMatchObject({
+      repository: "octocat/[redacted]",
+      ref: "[redacted]",
+    });
+    // And field for field what `owner` answers for the same session, masking included.
+    expect(JSON.parse(body)).toEqual(
+      JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
+    );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
  * A chief of staff's child: the one row where `owner` decides something from a record the object
  * cannot see — its parent is the chief, so its row is a delegation rather than an automatic review
  * and it keeps a workspace of its own instead of joining the chief's (`RowOrigin`'s `chiefChild`).
  *
- * The parent is recorded as the chief after the spawn and before the route is first read, because
- * the object asks `owner` for its row origin once per instance, on the first row request. A worker
- * the chief really spawned is spawned differently (a workspace of its own from the start); what this
- * proves is that the flag reaches both paths and that they answer one row, and the rule it turns on
- * is tested with both answers in `test/session-facts.test.ts` (`remoteRowAtOrigin`).
+ * The fixture is what `owner` reads: a real `ChiefRecord` (chief.ts) for the parent, and a workspace
+ * of its own on the child, as a worker the chief spawns gets at spawn. Both are written before the
+ * route is first read, because the object asks `owner` for its row origin once per instance, on the
+ * first row request.
  */
-it("answers a chief's child row as owner does", async () => {
+it("answers a chief's child row from its own workspace, as owner does", async () => {
   await prepare("session-object");
 
   const home = new Home("session-object");
@@ -258,24 +335,58 @@ it("answers a chief's child row as owner does", async () => {
 
     await home.start("Investigate it", { answer: "Investigated it" });
 
-    await runInDurableObject(ownerStub(), (_, state) =>
-      state.storage.put("chief:session", home.parent),
-    );
+    // A workspace of the delegation's own: without it the child would share the parent's, which it
+    // joined at spawn while the parent was not yet the chief. Not a session id.
+    const ownWorkspace = crypto.randomUUID();
 
+    // SAFETY: a session object's adopted conversation is a Pi conversation id.
+    const childConversation = Number(home.localConversationId()) as ConversationId;
+    // SAFETY: the parent's conversation id is the number `createSession` minted (a Pi conversation).
+    const chiefConversation = Number(home.parentConversation()) as ConversationId;
+
+    await runInDurableObject(home.stub, async (_, state) => {
+      const key = sessionMetadataKey(childConversation);
+      const metadata = (await state.storage.get<SessionMetadata>(key)) ?? {};
+
+      await state.storage.put(key, { ...metadata, workspaceId: ownWorkspace });
+    });
+
+    const chief: ChiefRecord = { session: home.parent, conversation: chiefConversation };
+
+    await runInDurableObject(ownerStub(), (_, state) => state.storage.put(CHIEF_KEY, chief));
+
+    // `owner`'s answer is built from the pushed facts, so wait for the push to carry both.
     await expect
-      .poll(() => ownerStub().remoteFact(home.publicId), { timeout: 30_000, interval: 100 })
-      .toBeDefined();
+      .poll(async () => (await ownerStub().remoteFact(home.publicId))?.row.workspaceId, {
+        timeout: 30_000,
+        interval: 100,
+      })
+      .toBe(ownWorkspace);
 
     const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
 
     expect(response.status).toBe(200);
 
     const row = await response.json<{ parentId?: string; workspaceId?: string }>();
-    const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
 
-    // `owner`'s record of the chief is the only place the flag comes from, and both answers have it.
+    // The chief's child, with a workspace of its own. The parent's recorded workspace is what the
+    // other branch of `remoteRowAtOrigin` would have joined instead (`parentWorkspaceId`, falling
+    // back to the parent's id), so the two branches answer differently here.
+    const chiefWorkspace = await runInDurableObject(ownerStub(), async (_, state) => {
+      const metadata = await state.storage.get<SessionMetadata>(
+        sessionMetadataKey(chiefConversation),
+      );
+
+      return metadata?.workspaceId ?? home.parent;
+    });
+
     expect(row.parentId).toBe(home.parent);
-    expect(JSON.parse(JSON.stringify(row))).toEqual(JSON.parse(JSON.stringify(ownerRow)));
+    expect(row.workspaceId).toBe(ownWorkspace);
+    expect(row.workspaceId).not.toBe(chiefWorkspace);
+    // And field for field what `owner` answers for the same session.
+    expect(JSON.parse(JSON.stringify(row))).toEqual(
+      JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
+    );
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

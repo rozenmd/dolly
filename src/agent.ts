@@ -506,6 +506,7 @@ import {
   remoteRow,
   remoteRowAtOrigin,
   type RemoteSessionsView,
+  type RowFacts,
   type RowOrigin,
   type SessionFacts,
 } from "./session-facts";
@@ -2480,6 +2481,18 @@ export class Agent extends DurableObject<Env> {
    * the row, so it redacts at receipt rather than trusting the worker's list.
    */
   private redactFacts(facts: SessionFacts, secrets: readonly string[]): SessionFacts {
+    return { ...facts, ...this.redactRowFacts(facts, secrets) };
+  }
+
+  /**
+   * The masking `redactFacts` does, for the row alone: every text field of a row, with `secrets`.
+   *
+   * `owner` masks a push before it stores it, and the object that hosts the session masks the row it
+   * serves to the browser: `buildSessionRow` masks only what it reads through `ctx.secrets` (a
+   * title, a status line, the activity), so a field it copies from workspace config (`repository`,
+   * `ref`), a cached pull summary or an automation's name is masked by this and nowhere else.
+   */
+  private redactRowFacts(facts: RowFacts, secrets: readonly string[]): RowFacts {
     const text = (value: string) => redact(value, secrets);
     const row = facts.row;
 
@@ -12204,9 +12217,12 @@ export class Agent extends DurableObject<Env> {
    * (`remoteRowAtOrigin`). Field for field what `owner.remoteSessionRow` answers for the same
    * session, from one conversation's state instead of a pushed copy of it.
    *
-   * Redacted with the borrow the two-second facts push already uses (`pollingTitleSecrets`), never
-   * a per-request RPC: a credential rotated in the last minute can therefore appear in a title on
-   * this route (see the PR's limits), where `owner` re-redacts a push with its own fresh list.
+   * Masked exactly as `owner` masks a push before storing it (`redactRowFacts`): the builder only
+   * masks what it reads through its secrets (a title, a status line, the activity), so the
+   * repository, the ref and a cached pull summary are masked here and nowhere else. The list is the
+   * one borrow the two-second facts push uses (`pollingTitleSecrets`), never a per-request RPC, so a
+   * credential rotated in the last minute can appear on this route until the borrow refreshes (see
+   * the PR's limits), where `owner` re-redacts a push with its own fresh list.
    */
   private async buildOwnRow(raw: string): Promise<SavedSession | undefined> {
     const adopted = this.adopted;
@@ -12223,7 +12239,9 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
-    return remoteRowAtOrigin(facts, await this.ownRowOrigin(adopted.publicId));
+    const origin = await this.ownRowOrigin(adopted.publicId);
+
+    return remoteRowAtOrigin(this.redactRowFacts(facts, await this.pollingTitleSecrets()), origin);
   }
 
   /**
