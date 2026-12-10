@@ -9,21 +9,22 @@ import type { PromptFile } from "./files";
 import type { PromptImage } from "./images";
 import type { Env } from "./env";
 import type { LoginCallback } from "./chatgpt-login";
+import type { WorkspaceRequest } from "./workspace";
 
 function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
 
-  // Only what a session object can already serve on its own is routed to the object that serves
-  // that session (session-home.ts): its transcript, history, prompts, a new message and abort. The
-  // reads retry once on the home when a stale cached "no homes" made `owner` answer not-found. A
-  // message and an abort are writes: they must reach the object that hosts the session, so they
-  // never trust the per-session "no home". `sessionRow` is the exception that stays on `owner`: a
-  // homed session's row is the one its own object pushed there, so `owner` answers it from those
-  // facts instead of its own records (see `sessionRow` below). Everything else below stays on
-  // `owner`, which owes the session-side state it needs first: `session-meta:<id>` (rename,
-  // archive, settings), the child registry, the scheduler and CI waits, and the queue with its
-  // alarm. Those routes refuse a session that has a home rather than answer about `owner`'s own
-  // copy (index.ts).
+  // Only what a session object can serve from its own storage is routed to the object that serves
+  // that session (session-home.ts): its transcript, history, prompts, a new message and abort, the
+  // queue and its order, the scheduler, the CI wait and the workspace. The reads retry once on the
+  // home when a stale cached "no homes" made `owner` answer not-found. A message, an abort and
+  // every queue, schedule, wait and workspace change are writes: they must reach the object that
+  // hosts the session, so they never trust the per-session "no home". `sessionRow` is the exception
+  // that stays on `owner`: a homed session's row is the one its own object pushed there, so `owner`
+  // answers it from those facts instead of its own records (see `sessionRow` below). Everything
+  // else below stays on `owner`, which owes the session-side state it needs first:
+  // `session-meta:<id>` (rename, archive, settings) and the child registry. Those routes refuse a
+  // session that has a home rather than answer about `owner`'s own copy (index.ts).
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -98,39 +99,75 @@ function makeAgentApi(env: Env) {
         ),
     ),
     scheduledPrompts: Effect.fn("AgentApi.scheduledPrompts")((id: string) =>
-      rpc("agent.schedule.list", async () => await agent.scheduledPrompts(id)),
+      rpc(
+        "agent.schedule.list",
+        async () => await routedRead(env, id, (agent) => agent.scheduledPrompts(id)),
+      ),
     ),
     schedulePrompt: Effect.fn("AgentApi.schedulePrompt")(
       (id: string, input: { content: string; at: string; requestId: string }) =>
-        rpc("agent.schedule.create", async () => await agent.schedulePrompt(id, input)),
+        rpc(
+          "agent.schedule.create",
+          async () => await (await agentFor(env, id, { write: true })).schedulePrompt(id, input),
+        ),
     ),
     cancelScheduledPrompt: Effect.fn("AgentApi.cancelScheduledPrompt")(
       (id: string, scheduleId: string) =>
-        rpc("agent.schedule.cancel", async () => await agent.cancelScheduledPrompt(id, scheduleId)),
+        rpc(
+          "agent.schedule.cancel",
+          async () =>
+            await (await agentFor(env, id, { write: true })).cancelScheduledPrompt(id, scheduleId),
+        ),
     ),
     ciWait: Effect.fn("AgentApi.ciWait")((id: string) =>
-      rpc("agent.ci-wait.read", async () => await agent.ciWait(id)),
+      rpc("agent.ci-wait.read", async () => await routedRead(env, id, (agent) => agent.ciWait(id))),
     ),
     cancelCiWait: Effect.fn("AgentApi.cancelCiWait")((id: string) =>
-      rpc("agent.ci-wait.cancel", async () => await agent.cancelCiWait(id)),
+      rpc(
+        "agent.ci-wait.cancel",
+        async () => await (await agentFor(env, id, { write: true })).cancelCiWait(id),
+      ),
     ),
     abort: Effect.fn("AgentApi.abort")((id: string) =>
       rpc("agent.abort", async () => await (await agentFor(env, id, { write: true })).abort(id)),
     ),
     steerQueued: Effect.fn("AgentApi.steerQueued")((id: string, submissionId: number) =>
-      rpc("agent.queue.steer", async () => await agent.steerQueued(id, submissionId)),
+      rpc(
+        "agent.queue.steer",
+        async () => await (await agentFor(env, id, { write: true })).steerQueued(id, submissionId),
+      ),
     ),
     interruptQueued: Effect.fn("AgentApi.interruptQueued")((id: string, submissionId: number) =>
-      rpc("agent.queue.interrupt", async () => await agent.interruptQueued(id, submissionId)),
+      rpc(
+        "agent.queue.interrupt",
+        async () =>
+          await (await agentFor(env, id, { write: true })).interruptQueued(id, submissionId),
+      ),
     ),
     withdrawQueued: Effect.fn("AgentApi.withdrawQueued")((id: string, submissionId: number) =>
-      rpc("agent.queue.withdraw", async () => await agent.withdrawQueued(id, submissionId)),
+      rpc(
+        "agent.queue.withdraw",
+        async () =>
+          await (await agentFor(env, id, { write: true })).withdrawQueued(id, submissionId),
+      ),
     ),
     editQueued: Effect.fn("AgentApi.editQueued")((id: string, submissionId: number) =>
-      rpc("agent.queue.edit", async () => await agent.editQueued(id, submissionId)),
+      rpc(
+        "agent.queue.edit",
+        async () => await (await agentFor(env, id, { write: true })).editQueued(id, submissionId),
+      ),
     ),
     reorderQueue: Effect.fn("AgentApi.reorderQueue")((id: string, order: readonly number[]) =>
-      rpc("agent.queue.reorder", async () => await agent.reorderQueue(id, order)),
+      rpc(
+        "agent.queue.reorder",
+        async () => await (await agentFor(env, id, { write: true })).reorderQueue(id, order),
+      ),
+    ),
+    workspace: Effect.fn("AgentApi.workspace")((id: string, input: typeof WorkspaceRequest.Type) =>
+      rpc(
+        "agent.workspace",
+        async () => await (await agentFor(env, id, { write: true })).workspace(id, input),
+      ),
     ),
   };
 }

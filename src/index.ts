@@ -641,14 +641,15 @@ app.get("/api/debug/rows", (c) =>
 
 /**
  * The per-session routes that still read and write `owner`'s copy of a session: its list row and
- * `session-meta:<id>`, the child registry, the queue and its alarm, the scheduler, CI waits and the
- * workspace tool. None of them moves in this change, and each would answer about a different,
- * colliding local conversation (or 404) for a session hosted by its own object, so each refuses a
- * homed session instead (see `refuseHomedSession`). `/workspace` stays refused too: a session object
- * owns the sandbox the action would reach, so it could serve the route later, but not in this
- * change. Registered before the routes so a refusal never parses a body or reaches the control
- * plane; while nothing is homed a route costs at most one tiny `hasHomes` request a minute and no
- * per-session lookup.
+ * `session-meta:<id>` (rename, archive, kept, pinned, model settings), and the child registry. Each
+ * would answer about a different, colliding local conversation (or 404) for a session hosted by its
+ * own object, so each refuses a homed session instead (see `refuseHomedSession`). Registered before
+ * the routes so a refusal never parses a body or reaches the control plane; while nothing is homed
+ * a route costs at most one tiny `hasHomes` request a minute and no per-session lookup.
+ *
+ * The queue, the scheduler, the CI wait, the workspace and the routes `owner` answers from the
+ * facts a homed session pushed to it are served by the object that hosts the session (api.ts routes
+ * them through `agentFor`/`routedRead`), so they are not here.
  *
  * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
  * this list, `factsRoutes` and the routes a session object serves itself.
@@ -657,21 +658,10 @@ export const refusedRoutes = [
   ["PUT", "/api/sessions/:id"],
   ["PUT", "/api/sessions/:id/title"],
   ["PUT", "/api/sessions/:id/settings"],
-  ["POST", "/api/sessions/:id/workspace"],
   ["GET", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children/:childId/messages"],
   ["GET", "/api/sessions/:id/children/:childId"],
-  ["POST", "/api/sessions/:id/queue/:submissionId/steer"],
-  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt"],
-  ["DELETE", "/api/sessions/:id/queue/:submissionId"],
-  ["POST", "/api/sessions/:id/queue/:submissionId/edit"],
-  ["PUT", "/api/sessions/:id/queue"],
-  ["GET", "/api/sessions/:id/scheduled"],
-  ["POST", "/api/sessions/:id/scheduled"],
-  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId"],
-  ["GET", "/api/sessions/:id/wait"],
-  ["DELETE", "/api/sessions/:id/wait"],
 ] as const;
 
 /**
@@ -847,10 +837,11 @@ app.post("/api/sessions/:id/workspace", (c) =>
         Effect.mapError(() => new InvalidInput({ message: "Expected a workspace action" })),
       );
 
-      // Still `owner`'s: a workspace action relays to a sandbox and the GitHub connection it holds.
-      const result = yield* rpc("workspace.execute", async () =>
-        owner(c).workspace(c.req.param("id"), input),
-      );
+      const agent = yield* AgentApi;
+
+      // The sandbox and the checkout belong to the object that hosts the session; `owner` holds
+      // only the repository enrolment a session object asks it for (agent.ts's runWorkspace).
+      const result = yield* agent.workspace(c.req.param("id"), input);
 
       return c.json(result, "error" in result ? 409 : 200);
     }),

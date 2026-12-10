@@ -2718,8 +2718,10 @@ export class Agent extends DurableObject<Env> {
       running: running ? new Set([adopted.conversation]) : new Set(),
       reviews: new Map(),
       backfill: false,
-      // A remote worker has no waits or schedule of its own; its parent is `owner`'s record.
-      pending: async () => ({ scheduled: 0 }),
+      // What may wake this session by itself: its own CI wait and its own scheduled prompts, read
+      // here exactly as `owner` reads them for a local row. Without this the sidebar would claim a
+      // worker waits on the owner whatever it is really waiting for.
+      pending: (id) => this.pendingWork(id),
       state: { mutated: false },
     };
 
@@ -6682,7 +6684,15 @@ export class Agent extends DurableObject<Env> {
 
     if (input.action === "repositories") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-      const enrolled = await this.githubRepositories(false);
+
+      // The App, its accounts and the enrolled repositories are `owner`'s stored configuration, not
+      // this session's: a session object holds neither, and an empty list would be a wrong answer
+      // rather than an unavailable one. It asks the control plane, which is where the route read
+      // them before a session had an object of its own.
+      const enrolled =
+        this.role === "session"
+          ? await this.env.AGENT.getByName("owner").githubRepositories(false)
+          : await this.githubRepositories(false);
 
       return {
         ...enrolled,
@@ -6720,7 +6730,7 @@ export class Agent extends DurableObject<Env> {
     // Checked before the sandbox is prepared: the message alone decides it.
     if (input.action === "commit") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-      const active = activeWorkspace(state, String(id));
+      const active = activeWorkspace(state, this.publicIdFor(id));
 
       const refusal =
         active && (await this.publicCommitRefusal(active.config.repository, input.message));

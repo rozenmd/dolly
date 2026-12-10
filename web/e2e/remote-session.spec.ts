@@ -1,10 +1,11 @@
 import { expect, test, type Page } from "./browser";
 
 // A session hosted by its own object: `owner` lists the row its session pushed (session-facts),
-// nests it under its parent and lights its running dot, and its per-session routes answer 409
-// "Not available for this session yet" until the route moves. The transcript, prompts and messages
-// already come from the object that hosts it, so the page must still open — and say plainly that
-// the one panel is not available, never present that sentence as an error.
+// nests it under its parent and lights its running dot, and the per-session routes that read and
+// write the session's own object — its transcript, queue, schedule and workspace — are answered
+// there. The routes that still live on `owner` (a session's list row: rename, archive, kept,
+// pinned, settings; and the child registry) answer 409 "Not available for this session yet", which
+// the page must show as a plain status rather than an error the owner is expected to act on.
 const now = Date.now();
 
 /** A spawned worker's names are UUIDs; nothing in the app parses a session id as a number. */
@@ -70,12 +71,17 @@ const transcript = () => ({
       ],
     },
   ],
-  // One message waiting for the run: its actions are `owner` routes too, so they answer the same
-  // refusal (`pi.inbox` is the queue the composer shows).
+  // One message waiting for the run: `pi.inbox` is the queue the composer shows, published by the
+  // object that hosts the session.
   docs: { "pi.inbox": { items: [{ id: 7, mode: "followUp", content: "A second task" }] } },
 });
 
+type Pending = { id: string; at: string; prompt: string; source: "agent" | "owner" };
+
 async function open(page: Page) {
+  // What the session object's scheduler holds, as the menu reads it back.
+  const pending: Pending[] = [];
+
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -84,12 +90,26 @@ async function open(page: Page) {
 
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
-    // Every route still on `owner` for a session with a home: scheduling and the queue are the two
-    // this journey needs, and they answer the refusal the app turns into a plain "not yet" line.
-    if (path === `/api/sessions/${remote}/scheduled`)
-      return route.fulfill({ status: 409, json: { error: NOT_HOME } });
+    // The scheduler lives in the session's own object: the menu lists what is pending there and
+    // schedules into it.
+    if (path === `/api/sessions/${remote}/scheduled` && route.request().method() === "POST") {
+      const body = route.request().postDataJSON();
 
-    if (path === `/api/sessions/${remote}/queue/7/steer`)
+      pending.push({ id: "41", at: body.at, prompt: body.content, source: "owner" });
+
+      return route.fulfill({ status: 201, json: { id: "41", at: body.at } });
+    }
+
+    if (path === `/api/sessions/${remote}/scheduled`)
+      return route.fulfill({ json: { now: new Date().toISOString(), scheduled: pending } });
+
+    // The queue lives there too: a "Send now" no longer answers the refusal.
+    if (path === `/api/sessions/${remote}/queue/7/interrupt`)
+      return route.fulfill({ status: 202, json: { state: "interrupted" } });
+
+    // Archive is still `owner`'s route for a session with a home: the refusal the app turns into a
+    // plain status line.
+    if (path === `/api/sessions/${remote}` && route.request().method() === "PUT")
       return route.fulfill({ status: 409, json: { error: NOT_HOME } });
 
     return route.fulfill({ json: { state: "connected" } });
@@ -137,7 +157,7 @@ test("lists a remote session under its parent, with its running state", async ({
   await expect(child.locator(".status-dot.working")).toBeVisible();
 });
 
-test("opens a remote session's transcript and says a panel is not available yet, not an error", async ({
+test("opens a remote session's transcript, and schedules and steers in its own object", async ({
   page,
 }) => {
   await open(page);
@@ -150,16 +170,30 @@ test("opens a remote session's transcript and says a panel is not available yet,
     .poll(() => page.evaluate(() => window.location.pathname))
     .toBe(`/workspace/parent/session/${remote}`);
 
-  // The panel that cannot answer yet says so plainly: not the raw Worker sentence, and not as an
-  // alert the owner is expected to act on.
-  await page.getByRole("button", { name: "Send later", exact: true }).click();
+  // Scheduling is answered by the object that hosts the session, so the menu offers its picks
+  // instead of saying the panel is missing.
+  const trigger = page.getByRole("button", { name: "Send later", exact: true });
+  await trigger.click();
+
   const menu = page.getByRole("menu", { name: "Send later" });
-  await expect(menu.getByText("Scheduling is not available for this session yet.")).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /^Tomorrow at / })).toBeVisible();
+  await expect(page.getByText(/Scheduling is not available/)).toHaveCount(0);
   await expect(page.getByText(NOT_HOME, { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("alert")).not.toContainText(NOT_HOME);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  // A pick schedules the draft there, and the menu counts it.
+  await page.press("Escape");
+  await page.getByLabel("Message your agent").fill("Try the second fixture file");
+  await trigger.click();
+  await menu.getByRole("menuitem", { name: /^Tomorrow at / }).click();
+
+  await expect(page.getByLabel("Message your agent")).toHaveValue("");
+  await expect(
+    page.getByRole("button", { name: "Send later (1 scheduled)", exact: true }),
+  ).toBeVisible();
 });
 
-test("says a queue action is not available yet without raising an alert", async ({ page }) => {
+test("sends a queued message now, from the object that hosts the session", async ({ page }) => {
   await open(page);
   await page.goto(`/workspace/parent/session/${remote}`);
 
@@ -168,12 +202,31 @@ test("says a queue action is not available yet without raising an alert", async 
   await expect(queue).toContainText("A second task");
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
 
-  // The action's 409 is the same missing-route sentence, said as a plain status: the transcript and
-  // the queue stay as they are, and nothing is styled or announced as a failure to act on.
+  // The action reached the session's own object: no refusal line, no alert, and the queue the
+  // stream publishes is left alone.
+  await expect(page.getByText(NOT_HOME, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(queue).toContainText("A second task");
+});
+
+test("says what still lives on owner is not available yet without raising an alert", async ({
+  page,
+}) => {
+  await open(page);
+  await page.goto(`/workspace/parent/session/${remote}`);
+
+  // Archiving a session is still `owner`'s route for a session it does not host: the plain refusal
+  // reads as a status beside the working transcript, never as a failure to act on.
+  const child = sidebar(page).locator(".workspace-item").filter({ hasText: "Move the fixtures" });
+
+  // The row's actions show on hover, as for any other worker.
+  await child.hover();
+  await child.getByRole("button", { name: "Archive session: Move the fixtures" }).click();
+
   const feedback = page.getByText(NOT_HOME, { exact: true });
   await expect(feedback).toBeVisible();
   await expect(feedback).toHaveAttribute("role", "status");
   // The banner's only class, with no `error-text` on it.
   await expect(feedback).toHaveAttribute("class", /^feedback\s*$/);
-  await expect(page.getByRole("alert")).not.toContainText(NOT_HOME);
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });

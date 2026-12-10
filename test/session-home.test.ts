@@ -166,40 +166,67 @@ function answers(name: string, homes: Homes, served: Served[]) {
       // home at all: a homed session with no facts answers 404 rather than `owner`'s local row.
       return homes.recorded.has(publicId) ? homes.facts.get(publicId) : undefined;
     },
+    // The queue, the scheduler, the CI wait and the workspace: each answers for the conversation
+    // its own object hosts, so the answer names the object that served it.
     steerQueued: async () => {
       record("steerQueued");
+
+      return { state: "steering", object: name };
     },
     interruptQueued: async () => {
       record("interruptQueued");
+
+      return { state: "interrupted", object: name };
     },
     withdrawQueued: async () => {
       record("withdrawQueued");
+
+      return { state: "withdrawn", object: name };
     },
     editQueued: async () => {
       record("editQueued");
+
+      return { content: "edited", object: name };
     },
     reorderQueue: async () => {
       record("reorderQueue");
+
+      return { state: "reordered", object: name };
     },
     scheduledPrompts: async () => {
       record("scheduledPrompts");
+
+      return { now: new Date(0).toISOString(), scheduled: [], object: name };
     },
     schedulePrompt: async () => {
       record("schedulePrompt");
+
+      return {
+        id: "future",
+        at: new Date(0).toISOString(),
+        now: new Date(0).toISOString(),
+        object: name,
+      };
     },
     cancelScheduledPrompt: async () => {
       record("cancelScheduledPrompt");
+
+      return { id: "future", state: "cancelled", object: name };
     },
     ciWait: async () => {
       record("ciWait");
+
+      return { wait: null, object: name };
     },
     cancelCiWait: async () => {
       record("cancelCiWait");
+
+      return { id: "1", state: "cancelled", object: name };
     },
     workspace: async () => {
       record("workspace");
 
-      return { error: "Not now" };
+      return { object: name };
     },
     fetch: async (request: Request) => {
       record("fetch");
@@ -832,18 +859,15 @@ describe("the row a homed session reads", () => {
 });
 
 /**
- * The per-session routes that still live on `owner` (a later change moves what a session object can
- * serve). A homed session must get a plain refusal, never `owner`'s answer about a different
- * conversation with the same local id, or a 404.
- *
- * `/workspace` stays refused too: a session object owns the sandbox the action would reach, so it
- * could serve the route later, but the route is not moved in this change.
+ * The per-session routes that still live on `owner`: a session's list row and `session-meta:<id>`
+ * (rename, archive, kept, pinned, model settings) and the child registry. A homed session must get a
+ * plain refusal, never `owner`'s answer about a different conversation with the same local id, or a
+ * 404.
  */
 const refusedRoutes = [
   ["PUT", "/api/sessions/:id", { archived: true }, 404],
   ["PUT", "/api/sessions/:id/title", { title: "Renamed" }, 404],
   ["PUT", "/api/sessions/:id/settings", { speed: "fast" }, 404],
-  ["POST", "/api/sessions/:id/workspace", { action: "status" }, 409],
   ["GET", "/api/sessions/:id/children", undefined, 404],
   ["POST", "/api/sessions/:id/children", { content: "hello", requestId: crypto.randomUUID() }, 404],
   [
@@ -853,24 +877,35 @@ const refusedRoutes = [
     404,
   ],
   ["GET", "/api/sessions/:id/children/:childId", undefined, 404],
-  ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
-  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
-  ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 404],
-  ["POST", "/api/sessions/:id/queue/:submissionId/edit", undefined, 404],
-  ["PUT", "/api/sessions/:id/queue", { order: [1] }, 404],
-  ["GET", "/api/sessions/:id/scheduled", undefined, 404],
+] as const;
+
+/**
+ * The per-session routes this change moved to the object that hosts the session: the queue (steer,
+ * interrupt, withdraw, edit, reorder), the scheduler, the CI wait and the workspace. Each reads and
+ * writes only the session's own conversation, tasks, documents and sandbox, so the object that
+ * hosts it answers for it. The bodies and statuses are the object's own answers, spelled by
+ * `answers()` above with the object's name in them.
+ */
+const homedRoutes = [
+  ["POST", "/api/sessions/:id/workspace", { action: "status" }, 200],
+  ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 202],
+  ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 202],
+  ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 200],
+  ["POST", "/api/sessions/:id/queue/:submissionId/edit", undefined, 200],
+  ["PUT", "/api/sessions/:id/queue", { order: [1] }, 200],
+  ["GET", "/api/sessions/:id/scheduled", undefined, 200],
   [
     "POST",
     "/api/sessions/:id/scheduled",
     { content: "later", requestId: crypto.randomUUID(), at: "2026-01-01T00:00:00.000Z" },
-    404,
+    201,
   ],
-  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId", undefined, 404],
-  ["GET", "/api/sessions/:id/wait", undefined, 404],
-  ["DELETE", "/api/sessions/:id/wait", undefined, 404],
+  ["DELETE", "/api/sessions/:id/scheduled/:scheduleId", undefined, 200],
+  ["GET", "/api/sessions/:id/wait", undefined, 200],
+  ["DELETE", "/api/sessions/:id/wait", undefined, 200],
 ] as const;
 
-/** The per-session routes a session object already serves itself. */
+/** The per-session routes a session object serves itself. */
 const servedRoutes = [
   ["GET", "/api/sessions/:id"],
   ["GET", "/api/sessions/:id/history"],
@@ -878,6 +913,7 @@ const servedRoutes = [
   ["POST", "/api/sessions/:id/messages"],
   ["POST", "/api/sessions/:id/abort"],
   ["GET", "/api/sessions/:id/events"],
+  ...homedRoutes.map(([method, path]) => [method, path] as const),
 ] as const;
 
 /**
@@ -986,6 +1022,103 @@ describe("routes that still live on owner", () => {
 
     // A homed session was never confused with these: `owner` answered each of its own routes.
     expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
+  });
+});
+
+describe("routes the object that hosts the session serves itself", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("serves every one of them from the session's own object, for a homed session", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    for (const [method, path, body, status] of homedRoutes) {
+      const request: RequestInit = { method };
+
+      if (body !== undefined) {
+        request.body = JSON.stringify(body);
+        request.headers = { "Content-Type": "application/json" };
+      }
+
+      const concrete = ownerRoute(path).replace("90002", "90001");
+      const response = await call(env, concrete, request);
+
+      expect(response.status, `${method} ${concrete}`).toBe(status);
+      // The object that hosts the session answered, not `owner`'s conversation of the same number.
+      expect(served.at(-1)?.object).toBe("session-90001");
+      expect(await response.text()).toContain("session-90001");
+    }
+
+    expect(served.map(({ object }) => object)).not.toContain("owner");
+  });
+
+  it("serves every one of them from owner, unchanged, for a session without a home", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    for (const [method, path, body, status] of homedRoutes) {
+      const request: RequestInit = { method };
+
+      if (body !== undefined) {
+        request.body = JSON.stringify(body);
+        request.headers = { "Content-Type": "application/json" };
+      }
+
+      const concrete = ownerRoute(path);
+      const response = await call(env, concrete, request);
+
+      expect(response.status, `${method} ${concrete}`).toBe(status);
+      expect(served.at(-1)?.object).toBe("owner");
+      expect(await response.text()).toContain('"owner"');
+    }
+
+    expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
+  });
+
+  it("costs one gate answer and no lookup for each of them while nothing is homed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    for (const [method, path, body] of homedRoutes) {
+      const init: RequestInit = { method };
+
+      if (body !== undefined) {
+        init.body = JSON.stringify(body);
+        init.headers = { "Content-Type": "application/json" };
+      }
+
+      await call(env, ownerRoute(path), init);
+    }
+
+    // Every route reused the one cached answer, exactly as the refusal middleware did: no `homeOf`
+    // and no gate request of its own while nothing is homed. (A read trusts "no homes" for a
+    // minute and a write for five seconds; both are cached, so one ask covers them all.)
+    expect(homes.lookups).toEqual([]);
+    expect(homes.gateAsked).toBe(1);
+  });
+
+  it("finds a home recorded after a cached 'no homes' for a write, never for a read's window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+
+    // Nothing homed yet: a read caches "no homes" for a minute.
+    expect((await call(env, "/api/sessions/90001/scheduled")).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The session is spawned into its own object a moment later.
+    homes.record("90001");
+
+    // Six seconds on, a write does not trust the read's minute: it finds the home and the queue
+    // action reaches the object that hosts the session.
+    vi.setSystemTime(new Date("2026-01-01T00:00:06.000Z"));
+    expect((await call(env, "/api/sessions/90001/queue/1/steer", { method: "POST" })).status).toBe(
+      202,
+    );
+    expect(served.at(-1)?.object).toBe("session-90001");
   });
 });
 

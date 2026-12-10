@@ -12,6 +12,8 @@ import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
+import { OwnerInputDoc } from "../src/automation-tool";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import type { Agent } from "../src/agent";
 
 /**
@@ -183,6 +185,54 @@ function spawned(publicId: string = crypto.randomUUID()) {
   const name = sessionObjectName(publicId);
 
   return { publicId, name, stub: env.AGENT.getByName(name) };
+}
+
+/**
+ * Queue an input in the session object's own conversation, as a scheduled prompt, a report or an
+ * older web app does: a follow-up for the next turn, or a steer for the next step boundary.
+ */
+function queueHere(name: string, content: string, ownerInput = false) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the session object adopted no conversation");
+
+    const conversation = await agent["harness"].conversation(
+      adopted.conversation,
+      BACKGROUND_CONTEXT,
+    );
+
+    if (conversation === undefined) throw new Error("the adopted conversation is gone");
+
+    return await conversation.commit(async (tx) => {
+      const submission = await conversation.submit(tx, {
+        type: "input",
+        content,
+        requestId: crypto.randomUUID(),
+        whenBusy: "followUp",
+      });
+
+      if (ownerInput)
+        (await tx.doc(OwnerInputDoc, adopted.conversation)).submissions.push(submission);
+
+      return submission;
+    }, BACKGROUND_CONTEXT);
+  });
+}
+
+/** Record a checkout in the object's own conversation, as `begin` does for a spawn. */
+function checkout(name: string, publicId: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the session object adopted no conversation");
+
+    await agent["harness"].commit(async (tx) => {
+      Object.assign(await tx.doc(ConversationWorkspace, adopted.conversation), {
+        config: workspaceConfig({ repository: "octocat/project" }, publicId),
+      });
+    }, BACKGROUND_CONTEXT);
+  });
 }
 
 /** The conversations one object's own Pi storage holds. */
@@ -494,6 +544,152 @@ it("resumes its harness from its own alarm after an eviction mid-run", async () 
     .poll(() => transcriptOf(restarted, publicId), { timeout: 8000 })
     .toContain("Answered after the restart");
 }, 20_000);
+
+it("serves the queue, the scheduler, the wait and the workspace from its own conversation", async () => {
+  // A turn is held open, so what is queued below waits in this object's own inbox rather than
+  // starting turns of its own.
+  let release!: () => void;
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const model = mockFetch(async () => {
+    await held;
+
+    return answer("Done");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Start the turn", crypto.randomUUID());
+  await expect.poll(() => model.mock.calls.length, { timeout: 8000 }).toBeGreaterThan(0);
+
+  // The queue: the inbox of this object's own conversation, changed through its own handlers.
+  // Nothing here names a conversation in `owner`.
+  const followUp = await queueHere(name, "A queued follow-up");
+  const typed = await queueHere(name, "Typed by the owner", true);
+  const dropped = await queueHere(name, "Dropped by the owner", true);
+  const steered = await queueHere(name, "A steer");
+
+  // Only what the owner typed can be taken back into the composer, and taking it back withdraws
+  // it from the queue.
+  expect(await stub.editQueued(publicId, followUp)).toEqual({
+    error: "Only text you typed can be edited; delete it instead",
+  });
+  expect(await stub.editQueued(publicId, typed)).toEqual({ content: "Typed by the owner" });
+  expect(await stub.withdrawQueued(publicId, typed)).toEqual({
+    error: "This message is no longer queued",
+  });
+  expect(await stub.withdrawQueued(publicId, dropped)).toEqual({ state: "withdrawn" });
+
+  // Every queued follow-up, each exactly once.
+  expect(await stub.reorderQueue(publicId, [steered, followUp])).toEqual({ state: "reordered" });
+  expect(await stub.reorderQueue(publicId, [999])).toEqual({
+    error: "The queue changed. Try again.",
+  });
+
+  // Steered last: the message leaves the follow-up slots, so the queue it names is now just one.
+  expect(await stub.steerQueued(publicId, steered)).toEqual({ state: "steering" });
+  expect(await stub.reorderQueue(publicId, [followUp])).toEqual({ state: "reordered" });
+
+  // The held turn ends and delivers them, which leaves the object idle for the rest of the test.
+  release();
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Done");
+
+  // The scheduler: the object's own pending doc, and its own alarm to wake for it.
+  expect(await stub.scheduledPrompts(publicId)).toEqual({ now: expect.any(String), scheduled: [] });
+
+  const at = new Date(Date.now() + 90 * 60_000).toISOString();
+
+  const created = await stub.schedulePrompt(publicId, {
+    content: "Send this later",
+    at,
+    requestId: crypto.randomUUID(),
+  });
+
+  const scheduleId = created !== undefined && "id" in created ? created.id : undefined;
+
+  if (scheduleId === undefined)
+    throw new Error(`scheduling was refused: ${JSON.stringify(created)}`);
+
+  expect(await stub.scheduledPrompts(publicId)).toMatchObject({
+    scheduled: [{ id: scheduleId, prompt: "Send this later", source: "owner" }],
+  });
+  expect(await stub.cancelScheduledPrompt(publicId, scheduleId)).toEqual({
+    id: scheduleId,
+    state: "cancelled",
+  });
+  expect(await stub.scheduledPrompts(publicId)).toMatchObject({ scheduled: [] });
+
+  // The CI wait: this session's own registration (none yet), and its own cancel.
+  expect(await stub.ciWait(publicId)).toEqual({ wait: null });
+  expect(await stub.cancelCiWait(publicId)).toEqual({
+    error: "No background wait is registered for this session.",
+  });
+
+  // The workspace: the object's own checkout doc and its own sandbox.
+  expect(await stub.workspace(publicId, { action: "status" })).toEqual({
+    error: "Select a repository using workspace checkout first",
+  });
+
+  const conversation = await runInDurableObject(stub, (agent) =>
+    String(agent["adopted"]?.conversation),
+  );
+
+  // Two objects' conversation ids collide, their sandboxes must not: the public id names this
+  // session's sandbox, so the action reads the setup recorded there and never the local id's.
+  await runInDurableObject(env.SANDBOX.getByName(publicId), (_, state) =>
+    state.storage.put("workspace:setup", { sandbox: "public" }),
+  );
+  await runInDurableObject(env.SANDBOX.getByName(conversation), (_, state) =>
+    state.storage.put("workspace:setup", { sandbox: "local" }),
+  );
+  await checkout(name, publicId);
+
+  expect(await stub.workspace(publicId, { action: "diagnostics" })).toMatchObject({
+    setup: { sandbox: "public" },
+  });
+
+  // The repository enrolment is `owner`'s GitHub App data, not this session's: the object holds no
+  // App record and asks the control plane, which answers from its own. A local read would answer
+  // "Connect a GitHub App first" instead of the (empty) enrolment it has.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("github:connected", {
+      app: { id: 1, slug: "dolly-test", pem: "pem", owner: { login: "octocat" } },
+    }),
+  );
+
+  expect(await stub.workspace(publicId, { action: "repositories" })).toEqual({
+    repositories: [],
+    primary: "octocat/project",
+    active: "octocat/project",
+    attached: [],
+  });
+  expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
+
+  // Any other id is not found: a session object answers for the one conversation it adopted (its
+  // public id or that id), never for a conversation of `owner`'s that shares a number with it.
+  const other = crypto.randomUUID();
+
+  expect(await stub.steerQueued(other, followUp)).toBeUndefined();
+  expect(await stub.withdrawQueued(other, followUp)).toBeUndefined();
+  expect(await stub.editQueued(other, followUp)).toBeUndefined();
+  expect(await stub.reorderQueue(other, [])).toBeUndefined();
+  expect(await stub.scheduledPrompts(other)).toBeUndefined();
+  expect(
+    await stub.schedulePrompt(other, {
+      content: "Never",
+      at,
+      requestId: crypto.randomUUID(),
+    }),
+  ).toBeUndefined();
+  expect(await stub.cancelScheduledPrompt(other, scheduleId)).toBeUndefined();
+  expect(await stub.ciWait(other)).toBeUndefined();
+  expect(await stub.cancelCiWait(other)).toBeUndefined();
+  expect(await stub.workspace(other, { action: "status" })).toEqual({ error: "Session not found" });
+}, 30_000);
 
 it("stages and reads an attachment in the session's own sandbox, not one named by the local ID", async () => {
   // A session in `owner` shares the adopted conversation's local ID: both objects count from the
