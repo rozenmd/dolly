@@ -105,6 +105,22 @@ function countStorage() {
   }));
 }
 
+/** The prefix each recorded `list` call asked for, so a probe is counted by its own prefix. */
+function listPrefixes(spies: { list: { mock: { calls: readonly unknown[][] } } }) {
+  return spies.list.mock.calls.map((call) => {
+    // SAFETY: the storage API's only `list` overload takes one options object, so a recorded call's
+    // first argument is the options this test passed it, and `prefix` is what it asked for.
+    const options = call[0] as { prefix?: string } | undefined;
+
+    return options?.prefix;
+  });
+}
+
+/** How many times those calls read one prefix, which is what a repair pass costs when it is due. */
+function probesOf(spies: { list: { mock: { calls: readonly unknown[][] } } }, prefix: string) {
+  return listPrefixes(spies).filter((listed) => listed === prefix).length;
+}
+
 /** The keys one `get` call read: the batched array of keys, or the single key. */
 function getKeys(call: readonly unknown[]): string[] {
   const [first] = call;
@@ -415,6 +431,8 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
 
   if (key === undefined) throw new Error("the claim put wrote no home");
 
+  // SAFETY: `home:` is only ever written for a public id (`homeKey`), so the suffix of a recorded
+  // home key is one: a 16-character id, which `sessionObjectNameOf` takes.
   const publicId = key.slice("home:".length) as PublicSessionId;
   const home = sessionObjectNameOf(publicId);
 
@@ -451,11 +469,7 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
 
   // One bounded read of the prefix, one batched read of the facts a finished creation leaves, and
   // nothing written: whatever else `owner` does in this window, the repair adds no create.
-  expect(
-    puts.list.mock.calls.filter(
-      (call) => (call[0] as { prefix?: string } | undefined)?.prefix === "create:",
-    ),
-  ).toHaveLength(1);
+  expect(probesOf(puts, "create:")).toBe(1);
   expect(
     puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
   ).toEqual([[remoteFactsKey(publicId)]]);
@@ -547,9 +561,7 @@ it("begins a web session with no prompt, keeps ask_owner, and stores no secret",
 
 it("costs owner nothing per alarm pass once it has found there is no web creation to repair", async () => {
   const probes = (spies: { list: { mock: { calls: readonly unknown[][] } } }) =>
-    spies.list.mock.calls.filter(
-      (call) => (call[0] as { prefix?: string } | undefined)?.prefix === "create:",
-    );
+    probesOf(spies, "create:");
 
   // An owner that never created a web session: the first pass reads the prefix once, and every pass
   // after it costs no storage operation at all.
@@ -559,13 +571,13 @@ it("costs owner nothing per alarm pass once it has found there is no web creatio
     await agent.alarm();
   });
 
-  expect(probes(spies)).toHaveLength(1);
+  expect(probes(spies)).toBe(1);
 
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
 
-  expect(probes(spies)).toHaveLength(1);
+  expect(probes(spies)).toBe(1);
 
   // And with a web session created and published, a pass is one list and one batched read: no
   // creation runs, because its facts push already stored its row.
@@ -590,11 +602,7 @@ it("costs owner nothing per alarm pass once it has found there is no web creatio
 
   // One bounded read of the prefix and one batched read of the facts it already has; no write, and no
   // creation run: the row is there, so there is nothing to repair.
-  expect(
-    after.list.mock.calls.filter(
-      (call) => (call[0] as { prefix?: string } | undefined)?.prefix === "create:",
-    ),
-  ).toHaveLength(1);
+  expect(probesOf(after, "create:")).toBe(1);
   expect(
     after.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
   ).toEqual([[remoteFactsKey(publicId)]]);
