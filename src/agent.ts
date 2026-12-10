@@ -762,6 +762,8 @@ const PullOwnedClaim = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
   /** The head branch the session opened the pull request from: what binds the claim to it. */
   branch: Schema.Trim.check(Schema.isMinLength(1)),
+  /** How many times this object has already asked (0 on the first send): the 404 budget. */
+  attempts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 
 /** A registration `owner` answered (recorded, or refused outright); a restart does not resend it. */
@@ -2248,12 +2250,19 @@ export class Agent extends DurableObject<Env> {
     const config = resolveRemoteIds(input.workspace, publicId);
     const prompt = resolveRemoteIds(input.prompt, publicId);
 
-    // The branches this spawn handed the child: its checkout's (its own, its parent's when the
-    // checkout is shared, or the one the spawn named). Recorded with the home, so a claim can be
-    // checked against what `owner` gave it rather than against a name the caller supplies.
-    const assigned = [...new Set([branchFor(publicId), config.workspace?.config?.branch])].filter(
-      (branch): branch is string => branch !== undefined,
-    );
+    // The branches this spawn handed the child: its own, its primary checkout's (its own, its
+    // parent's when the checkout is shared, or the one the spawn named), and every repository it
+    // inherits attached to that checkout, each of which has a branch of its own. Recorded with the
+    // home, so a claim is checked against what `owner` gave it rather than a name it supplies.
+    const assigned = [
+      ...new Set(
+        [
+          branchFor(publicId),
+          config.workspace?.config?.branch,
+          ...(config.workspace?.attached ?? []).map((item) => item.branch),
+        ].filter((branch): branch is string => branch !== undefined),
+      ),
+    ];
 
     // The claim lives as long as the spawn does, while the parent's registry entry for the child can
     // be pruned: a create that reuses the key for different content is the same conflict the
@@ -2562,6 +2571,7 @@ export class Agent extends DurableObject<Env> {
     repository: string;
     number: number;
     branch: string;
+    attempts: number;
   }): Promise<PullOwnedAnswer> {
     this.ownerOnly();
 
@@ -2607,11 +2617,11 @@ export class Agent extends DurableObject<Env> {
     if (owner !== undefined)
       return String(owner) === publicId
         ? { ok: true as const }
-        : {
-            ok: false as const,
-            retry: false as const,
-            error: `${repository}#${number} already belongs to another session.`,
-          };
+        : this.refusePullOwned(`${repository}#${number} already belongs to another session.`, {
+            session: publicId,
+            pull: `${repository}#${number}`,
+            branch,
+          });
 
     // A claim is checkable when its head is a branch this object handed the session at spawn. That
     // covers every way a worker gets a checkout: its own branch (and a repository it attached
@@ -2634,7 +2644,16 @@ export class Agent extends DurableObject<Env> {
         error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
       };
 
-    if (verified === "closed")
+    // A just-created pull request GitHub does not show yet is a retry, not a refusal: the open call
+    // answered with a number, so a moment later it is there. Terminal only once the budget is spent.
+    if (verified === "missing" && claim.attempts + 1 < PULL_OWNED_ATTEMPTS)
+      return {
+        ok: false as const,
+        retry: true as const,
+        error: `GitHub does not report ${repository}#${number} yet; retry the claim.`,
+      };
+
+    if (verified === "missing" || verified === "closed")
       return this.refusePullOwned(
         `${repository}#${number} is not an open pull request on ${branch}.`,
         { session: publicId, pull: `${repository}#${number}`, branch },
@@ -2652,11 +2671,11 @@ export class Agent extends DurableObject<Env> {
     if (raced !== undefined)
       return String(raced) === publicId
         ? { ok: true as const }
-        : {
-            ok: false as const,
-            retry: false as const,
-            error: `${repository}#${number} already belongs to another session.`,
-          };
+        : this.refusePullOwned(`${repository}#${number} already belongs to another session.`, {
+            session: publicId,
+            pull: `${repository}#${number}`,
+            branch,
+          });
 
     await this.ctx.storage.put(key, publicId);
 
@@ -2696,7 +2715,7 @@ export class Agent extends DurableObject<Env> {
     repository: string,
     number: number,
     branch: string,
-  ): Promise<"yes" | "closed" | "foreign" | "unknown"> {
+  ): Promise<"yes" | "missing" | "closed" | "foreign" | "unknown"> {
     const head = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
         Effect.provide(this.services),
@@ -2713,7 +2732,7 @@ export class Agent extends DurableObject<Env> {
       ),
     ).catch(() => ({ kind: "failed" as const, status: undefined }));
 
-    if (head.kind === "failed") return head.status === 404 ? "closed" : "unknown";
+    if (head.kind === "failed") return head.status === 404 ? "missing" : "unknown";
 
     const pull = head.value;
 
@@ -3580,6 +3599,7 @@ export class Agent extends DurableObject<Env> {
         repository: record.repository,
         number: record.number,
         branch: record.branch ?? "",
+        attempts: (record.attempts ?? 0) + 1,
       });
 
       return {

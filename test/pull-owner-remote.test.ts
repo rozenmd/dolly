@@ -95,6 +95,9 @@ let opened = 0;
 /** The head branch each pull request was opened from, as GitHub reports it back. */
 const refs = new Map<number, string>();
 
+/** A pull request this test says someone else opened, by number: the author check's fixture. */
+const foreign = new Set<number>();
+
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
   const path = url.pathname;
   const method = init?.method ?? "GET";
@@ -147,6 +150,10 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
   if (pullPath) {
     const number = Number(pullPath[1]);
 
+    // A pull request GitHub does not have: the 404 the claim treats as "not yet, ask again".
+    if (!refs.has(number) && number !== pull.number)
+      return new Response("Not Found", { status: 404 });
+
     return Response.json({
       number,
       node_id: "PR_node",
@@ -158,7 +165,7 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       merged: pull.merged,
       mergeable: true,
       mergeable_state: "clean",
-      user: { login: "dolly-test[bot]" },
+      user: { login: foreign.has(number) ? "someone-else" : "dolly-test[bot]" },
       base: { ref: "main", sha: "f".repeat(40) },
       head: {
         ref: refs.get(number) ?? branchFor(String(number)),
@@ -444,6 +451,7 @@ beforeEach(async () => {
   opened = 0;
   openBranch = "dolly/session-local";
   refs.clear();
+  foreign.clear();
   conclusion = "success";
   pull.number = 8;
   pull.draft = true;
@@ -524,6 +532,7 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
       repository,
       number: pull.number,
       branch: branchFor(publicId),
+      attempts: 0,
     }),
   ).toEqual({ ok: true });
   expect(await ownerStored(prOwnerKey())).toBe(publicId);
@@ -535,6 +544,7 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
       repository: "example/other",
       number: 9,
       branch: "dolly/session-someone-else",
+      attempts: 0,
     }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored("pr-owner:example/other#9")).toBeUndefined();
@@ -737,6 +747,7 @@ it("refuses a claim for a pull request another session owns, or one that is not 
       repository,
       number: pull.number,
       branch: branchFor(second.publicId),
+      attempts: 0,
     }),
   ).toMatchObject({ ok: false, retry: false, error: expect.stringContaining("another session") });
   expect(await ownerStored(prOwnerKey())).toBe(first.publicId);
@@ -749,19 +760,22 @@ it("refuses a claim for a pull request another session owns, or one that is not 
       repository,
       number: 99,
       branch: first.publicId,
+      attempts: 0,
     }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#99`)).toBeUndefined();
 
-  // And a claim naming its own branch is only recorded when GitHub reports that pull request on it.
+  // And a claim naming its own branch is only recorded when GitHub reports that pull request on it;
+  // one GitHub does not have yet is retried (the open call may be a moment ahead of the read).
   expect(
     await owner().pullOwned({
       sessionPublicId: second.publicId,
       repository,
       number: 98,
       branch: branchFor(second.publicId),
+      attempts: 0,
     }),
-  ).toMatchObject({ ok: false, retry: false });
+  ).toMatchObject({ ok: false, retry: true });
   expect(await ownerStored(`pr-owner:${repository}#98`)).toBeUndefined();
 }, 60_000);
 
@@ -777,6 +791,73 @@ it("registers a worker that shares its parent's checkout, on the parent's branch
   // Its head is the root session's branch, which `owner` assigned at spawn — not its own.
   expect(record?.branch).toBe(refs.get(pull.number));
   expect(record?.branch).not.toBe(branchFor(publicId));
+}, 60_000);
+
+it("refuses a pull request this App did not open, even on a branch it handed out", async () => {
+  const { publicId } = await remoteChild("Investigate", { shared: true });
+
+  // A person's pull request that happens to sit on a branch this session was given.
+  refs.set(73, branchFor(publicId));
+  foreign.add(73);
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 73,
+      branch: branchFor(publicId),
+      attempts: 0,
+    }),
+  ).toMatchObject({ ok: false, retry: false, error: expect.stringContaining("not opened by this App") });
+  expect(await ownerStored(`pr-owner:${repository}#73`)).toBeUndefined();
+}, 60_000);
+
+it("retries a claim GitHub does not report yet, and refuses it once the budget is spent", async () => {
+  const { publicId } = await remoteChild("Investigate", { shared: true });
+
+  // GitHub has no such pull request (a 404): the first attempts are retried, not refused.
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 74,
+      branch: branchFor(publicId),
+      attempts: 0,
+    }),
+  ).toMatchObject({ ok: false, retry: true });
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 74,
+      branch: branchFor(publicId),
+      attempts: 4,
+    }),
+  ).toMatchObject({ ok: false, retry: false });
+  expect(await ownerStored(`pr-owner:${repository}#74`)).toBeUndefined();
+}, 60_000);
+
+it("accepts a branch of a repository the checkout inherits attached", async () => {
+  const { publicId } = await remoteChild("Investigate", { shared: true });
+
+  // What `childWorkspace` copies from a parent with an attachment: a second repository whose own
+  // branch is the parent's (`selectRepository` names an attachment after the session that made it).
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`child-branch:${publicId}`, [branchFor(publicId), "dolly/session-42"]),
+  );
+
+  refs.set(72, "dolly/session-42");
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 72,
+      branch: "dolly/session-42",
+      attempts: 0,
+    }),
+  ).toEqual({ ok: true });
+  expect(await ownerStored(`pr-owner:${repository}#72`)).toBe(publicId);
 }, 60_000);
 
 it("accepts the branch a spawn named, and refuses one it did not hand out", async () => {
@@ -796,6 +877,7 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
       repository,
       number: named,
       branch: "feature/x",
+      attempts: 0,
     }),
   ).toEqual({ ok: true });
   expect(await ownerStored(`pr-owner:${repository}#${named}`)).toBe(publicId);
@@ -809,6 +891,7 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
       repository,
       number: 71,
       branch: "someone/elses-branch",
+      attempts: 0,
     }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#71`)).toBeUndefined();

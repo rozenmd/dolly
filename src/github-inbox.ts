@@ -123,7 +123,7 @@ export type HandoffDeps = {
   remote: (
     publicId: string,
     message: { requestId: string; content: string },
-  ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  ) => Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
   /** Runs a handoff turn in a Slack-owned session and posts its answer in the thread. */
   slackNotice: ReturnType<typeof slackNotice>;
   /** Posts a comment on the PR. */
@@ -580,12 +580,19 @@ export function githubDelivery({
                 }),
               ).pipe(
                 Effect.catchTag("OperationError", (error) =>
-                  Effect.succeed({ ok: false as const, error: error.message }),
+                  Effect.succeed({ ok: false as const, error: error.message, permanent: undefined }),
                 ),
               );
 
               if (!sent.ok) {
                 const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
+                // A refusal no retry can change (a read-only session and automation): give the task
+                // up now rather than five times, and without recording a round for it.
+                if (sent.permanent === true)
+                  return yield* attempt("github.handoff.remote.unavailable", () =>
+                    runtime.commit(() => done, context),
+                  );
 
                 yield* Effect.logWarning({
                   event: "github_review_handoff_remote_failed",
