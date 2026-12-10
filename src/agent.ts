@@ -1903,10 +1903,11 @@ export class Agent extends DurableObject<Env> {
    * run, submits it to the parent's conversation and marks the registry in one commit — the same
    * place, and the same wording, a local child's notice is written.
    *
-   * At least once from the child: `{ ok: true }` (sent, or already sent for this run) and a
+   * At least once from the child: `{ ok: true }` — the notice was written, this run's was already
+   * there, the worker had reported, or the beacon throttle had already told the parent — and a
    * definitive `{ ok: false, retry: false }` (no parent recorded here, or its parent is not hosted
-   * here) both end its retries, while a thrown RPC — or `{ ok: false, retry: true }`, a commit that
-   * failed — leaves the notice queued for the child's alarm.
+   * here) both end its retries, while a thrown RPC, or `{ ok: false, retry: true }` for a commit
+   * that failed, leaves the notice queued for the child's alarm.
    */
   async childRunFailed(input: {
     childPublicId: string;
