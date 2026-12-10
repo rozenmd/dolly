@@ -2620,8 +2620,6 @@ export class Agent extends DurableObject<Env> {
   private async recoverRunFailures() {
     if (this.role !== "session" || this.adopted === undefined || this.failedRecovered) return;
 
-    this.failedRecovered = true;
-
     try {
       const page = await this.ctx.storage.list<RunFailedRecord>({
         prefix: RUN_FAILED_PREFIX,
@@ -2632,9 +2630,11 @@ export class Agent extends DurableObject<Env> {
         if (record.answeredAt === undefined)
           this.failedRuns.set(key.slice(RUN_FAILED_PREFIX.length), record);
     } catch {
-      // Nothing to recover: the next failure writes a fresh record.
+      // A failed read leaves the flag clear: the next start (or adoption) asks once more.
       return;
     }
+
+    this.failedRecovered = true;
 
     await this.flushRunFailures();
   }
