@@ -16,8 +16,9 @@ import { Agent } from "../src/agent";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 
 /**
- * The session directory: one `session-dir:<public id>` record per session with a public id, riding
- * the storage put that already makes the session exist, and read by nothing at all.
+ * The session directory: one `session-dir:<public id>` record per session with a public id, written
+ * in the storage put that already brings the session into being — the create that names it, or the
+ * first facts push its own object sends — and read by nothing at all.
  *
  * Real Durable Objects and real storage throughout: `owner` starts a web-app session, an
  * orchestrator and the chief of staff, and spawns a worker into its own object behind
@@ -109,6 +110,34 @@ async function spawnChild(parent: string, content: string, requestId = crypto.ra
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
   return spawned;
+}
+
+/** `owner`'s records for a spawn it claimed: its home, the parent it recorded, and the gate's flag. */
+function recordSpawn(publicId: PublicSessionId, parent: string) {
+  return runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [remoteParentKey(publicId)]: parent,
+      "homes:any": true,
+    }),
+  );
+}
+
+/** One facts push, as a session object's own loop sends it. */
+function push(publicId: PublicSessionId, seq: number) {
+  return owner().sessionFacts({
+    publicId,
+    seq,
+    row: {
+      id: publicId,
+      model: MODEL,
+      title: `push ${seq}`,
+      repository: "",
+      updatedAt: Date.now(),
+    },
+    running: false,
+    at: Date.now(),
+  });
 }
 
 /** `owner`'s RemoteSessions, called inside its object: the exact object Coordination is handed. */
@@ -303,75 +332,136 @@ it("flags an orchestrator beside kind web, and writes the chief as an ordinary w
   expect(Object.keys((await recordOf(id)) ?? {}).sort()).toEqual(["createdAt", "home", "kind"]);
 });
 
-it("writes a spawned worker's record in the put that records its home", async () => {
-  mockFetch(async () => answer("Answered from my own object"));
+it("writes a session object's record in the put that stores its first facts", async () => {
+  const id = mintObjectSessionId();
 
-  await owner().setSessionObjects(true);
+  // `owner`'s spawn records: a home, and a parent `owner` addresses by its decimal conversation id
+  // (the form this parent has, so the record leaves it out rather than write an id nothing outside
+  // `owner` can resolve).
+  await recordSpawn(id, "2");
 
-  const parent = await createSession();
   const spies = await countStorage();
-  const spawned = await spawnChild(parent, "Do the thing");
-  const id = asPublicId(spawned.id);
-  const home = sessionObjectNameOf(spawned.id);
-  const record = await recordOf(id);
 
-  // This parent is a session `owner` hosts, which `owner` addresses by its decimal conversation id:
-  // that id is private to `owner`, so the directory leaves the parent out rather than write an id
-  // nothing outside `owner` can resolve (`child-parent:` keeps it).
-  expect(record).toEqual({ home, kind: "worker", createdAt: expect.any(Number) });
-  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind"]);
+  expect(await push(id, 1)).toEqual({ stored: true, woke: true });
 
-  // The record's home is the object `home:` names for the session, so the two cannot disagree.
-  expect(await owner().homeOf(spawned.id)).toBe(home);
+  // The push never reads the record: it is written, and only written (checked before the storage
+  // assertions below, whose own reads the spy counts too).
+  expect(
+    spies.get.mock.calls.map(getKeys).filter((keys) => keys.includes(sessionDirKey(id))),
+  ).toEqual([]);
 
-  // One put writes the spawn's claim, the home, the parent, the branches and the record: the
-  // record costs the spawn no storage operation.
-  const naming = spies.put.mock.calls
+  const factsPut = spies.put.mock.calls
     .map(putKeys)
-    .filter((keys) => keys.includes(homeKey(spawned.id)));
+    .filter((keys) => keys.includes(`remote-facts:${id}`));
 
-  expect(naming).toHaveLength(1);
-  expect(naming[0]).toContain(sessionDirKey(id));
-  expect(naming[0]).toContain(remoteParentKey(spawned.id));
-}, 30_000);
+  // One put stores the facts and the record together: the record appears when the object has spoken,
+  // and costs the push no storage operation.
+  expect(factsPut).toEqual([[`remote-facts:${id}`, sessionDirKey(id)]]);
 
-it("names the parent when the spawn recorded a public id for it", async () => {
-  mockFetch(async () => answer("Answered for a parent with a public id"));
-
-  await owner().setSessionObjects(true);
-
-  // A spawn from a session object records that object's public id as the parent: the one form of
-  // parent id the directory can carry.
-  const parent = mintObjectSessionId();
-
-  const created = await remote((sessions) =>
-    sessions.create({
-      spawnKey: crypto.randomUUID(),
-      parentPublicId: parent,
-      model: MODEL,
-      prompt: "Do the thing",
-      requestId: crypto.randomUUID(),
-      workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "A child" },
-      mode: "code",
-      depth: 0,
-    }),
-  );
-
-  if ("error" in created) throw new Error(`spawn refused: ${created.error}`);
-
-  const id = asPublicId(created.publicId);
   const record = await recordOf(id);
 
   expect(record).toEqual({
-    home: sessionObjectNameOf(created.publicId),
+    home: sessionObjectNameOf(id),
+    kind: "worker",
+    createdAt: expect.any(Number),
+  });
+  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind"]);
+  expect(await owner().homeOf(id)).toBe(sessionObjectNameOf(id));
+});
+
+it("names the parent only when `owner` recorded a public id for it", async () => {
+  const parent = mintObjectSessionId();
+  const id = mintObjectSessionId();
+
+  await recordSpawn(id, parent);
+  await push(id, 1);
+
+  const record = await recordOf(id);
+
+  // A spawn from a session object records that object's public id: the one form of parent id the
+  // directory carries.
+  expect(record).toEqual({
+    home: sessionObjectNameOf(id),
     kind: "worker",
     parent,
     createdAt: expect.any(Number),
   });
   expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "parent"]);
-}, 30_000);
+});
 
-it("keeps a worker's record when adoption fails, and the retry converges on it", async () => {
+it("writes nothing for a later push or a resend, and keeps the first push's instant", async () => {
+  const id = mintObjectSessionId();
+
+  await recordSpawn(id, "2");
+  await push(id, 1);
+
+  const first = await recordOf(id);
+
+  expect(first).toMatchObject({ kind: "worker", createdAt: expect.any(Number) });
+
+  // A marker where the record is: a later push that rewrote it could land in the same millisecond
+  // and look equal, so the marker is what proves it wrote nothing.
+  const marker = { home: "owner", kind: "web", createdAt: 0 };
+
+  await runInDurableObject(owner(), (_, state) => state.storage.put(sessionDirKey(id), marker));
+
+  await push(id, 2);
+  // The same seq again: `owner` stores nothing for it, so the record cannot move either.
+  await push(id, 2);
+
+  expect(await recordOf(id)).toEqual(marker);
+
+  // A restart reloads the facts from storage: the push is still not the session's first, so the
+  // record is left alone.
+  await abortAllDurableObjects();
+  await push(id, 3);
+
+  expect(await recordOf(id)).toEqual(marker);
+});
+
+it("writes nothing for a push the home guard refuses", async () => {
+  const id = mintObjectSessionId();
+
+  // No `home:` was recorded for this id (it was never spawned here), so the push is refused before
+  // anything is stored, and no record is written.
+  expect((await push(id, 1)).stored).toBe(false);
+  expect(await stored("owner", sessionDirKey(id))).toBeUndefined();
+});
+
+it("adds no storage operation to a session object's first push", async () => {
+  const id = mintObjectSessionId();
+
+  await recordSpawn(id, "2");
+
+  const spies = await countStorage();
+
+  await push(id, 1);
+
+  // Measured on main (b853204) with the same warm-up: a first push makes 5 gets, 2 puts and 1 list
+  // (the prefix read, the facts put and the list version it bumps). The record adds none — it is one
+  // more key in the put that stores the facts.
+  expect({
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+  }).toEqual({ get: 5, put: 2, list: 1 });
+
+  spies.get.mockClear();
+  spies.put.mockClear();
+  spies.list.mockClear();
+
+  await push(id, 2);
+
+  // A later push is main's too: one read, the facts put and the version bump, and nothing written
+  // for the record.
+  expect({
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+  }).toEqual({ get: 1, put: 2, list: 0 });
+});
+
+it("writes nothing when the spawn is claimed: a worker's record waits for its object to report", async () => {
   mockFetch(async () => answer("Adopted on the retry"));
 
   await owner().setSessionObjects(true);
@@ -380,10 +470,8 @@ it("keeps a worker's record when adoption fails, and the retry converges on it",
   const requestId = crypto.randomUUID();
   const parentRecord = sessionDirKey(asPublicId(parent));
 
-  // The put that records the session succeeds; the object then refuses the adoption, so the spawn
-  // fails with no conversation there yet. The record is a reservation in exactly the sense `home:`
-  // and `child-parent:` are: `owner`'s record that it created the session for that object and that
-  // parent, not proof that the object has hosted a conversation.
+  // The put that records the spawn succeeds; the object then refuses the adoption, so no object ever
+  // speaks for this session.
   const adopted = vi
     .spyOn(Agent.prototype, "adopt")
     .mockRejectedValueOnce(new Error("the object refused the adoption"));
@@ -392,29 +480,27 @@ it("keeps a worker's record when adoption fails, and the retry converges on it",
 
   adopted.mockRestore();
 
-  const children = [...(await directory())].filter(([key]) => key !== parentRecord);
+  // The claim and the home exist, but no record: a record never precedes the session it describes.
+  expect([...(await directory())].filter(([key]) => key !== parentRecord)).toEqual([]);
 
-  expect(children).toHaveLength(1);
+  // The retry adopts, the object speaks, and the record appears with what the object's first push
+  // knows: its home, no parent (a web-app parent is a decimal id), and the instant it first reported.
+  const retried = await spawnChild(parent, "Do it once", requestId);
 
-  const [childKey, record] = children[0]!;
-  const id = asPublicId(childKey.slice(SESSION_DIR_PREFIX.length));
+  await expect
+    .poll(async () => recordOf(asPublicId(retried.id)), { timeout: 20_000 })
+    .toBeDefined();
+
+  const record = await recordOf(asPublicId(retried.id));
 
   expect(record).toEqual({
-    home: sessionObjectNameOf(id),
+    home: sessionObjectNameOf(retried.id),
     kind: "worker",
     createdAt: expect.any(Number),
   });
+}, 40_000);
 
-  // The retry finds the claim, adopts, and writes no second record: the reservation becomes the
-  // session it named, with the instant the first create wrote.
-  const retried = await spawnChild(parent, "Do it once", requestId);
-
-  expect(retried.id).toBe(id);
-  expect(await recordOf(id)).toEqual(record);
-  expect([...(await directory())].filter(([key]) => key === childKey)).toHaveLength(1);
-}, 30_000);
-
-it("writes no second record for a retried spawn, and keeps the instant the first wrote", async () => {
+it("writes no second record for a retried spawn", async () => {
   mockFetch(async () => answer("Done once"));
 
   await owner().setSessionObjects(true);
@@ -424,14 +510,10 @@ it("writes no second record for a retried spawn, and keeps the instant the first
   const first = await spawnChild(parent, "Do it once", requestId);
   const id = asPublicId(first.id);
 
-  expect(await recordOf(id)).toMatchObject({
-    home: sessionObjectNameOf(first.id),
-    kind: "worker",
-    createdAt: expect.any(Number),
-  });
+  await expect.poll(async () => recordOf(id), { timeout: 20_000 }).toBeDefined();
 
-  // A retry finds the claim and writes none. Put a marker where the record is, and find it intact
-  // afterwards: a retry that rewrote the record could land in the same millisecond and look equal.
+  // A retry finds the claim and writes no record of its own. Put a marker where the record is, and
+  // find it intact afterwards.
   const marker = { home: "owner", kind: "web", createdAt: 0 };
 
   await runInDurableObject(owner(), (_, state) => state.storage.put(sessionDirKey(id), marker));
@@ -440,7 +522,7 @@ it("writes no second record for a retried spawn, and keeps the instant the first
 
   expect(retried.id).toBe(first.id);
   expect(await recordOf(id)).toEqual(marker);
-}, 30_000);
+}, 40_000);
 
 it("writes no record for a child that has no public id", async () => {
   mockFetch(async () => answer("Stayed in owner"));

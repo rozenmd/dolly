@@ -1,4 +1,6 @@
 import type { SavedSession, SessionScope } from "./session-contracts";
+import { sessionDirKey, type SessionDirRecord } from "./session-directory";
+import type { PublicSessionId } from "./session-id";
 import type { SessionLineage, SessionListCounts } from "./session-list";
 import { sameCounts, type RowProjection } from "./session-list-updates";
 import type { ActivityChange } from "./sessions-feed";
@@ -9,8 +11,12 @@ import type { ActivityChange } from "./sessions-feed";
  * A session that runs in its own Durable Object (session-home.ts) has no conversation, no
  * `session:` row and no alias in `owner`: the only thing `owner` can list for it is what its own
  * object pushes. One push is ONE stored key, `remote-facts:<public id>`, read back as a bounded,
- * cached prefix list (RemoteFacts below) and merged into the list and the feed in memory. Nothing
- * is moved, rewritten or deleted: a remote session's facts are additive beside the local rows.
+ * cached prefix list (RemoteFacts below) and merged into the list and the feed in memory; the first
+ * push a session stores also carries its directory record (session-directory.ts) in that same put,
+ * so a record exists only once the object has reported. A
+ * later kind of session would say so in the push itself (a field on `SessionFacts`); today there is
+ * one kind of session with a public id and no such field. Nothing is moved, rewritten or deleted: a
+ * remote session's facts are additive beside the local rows.
  *
  * `owner` drops a push that is not newer than the last one it stored (`newer`), so a retry, a
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
@@ -586,15 +592,31 @@ export class RemoteFacts {
    * the push was kept and whether it moved a scope count, so a duplicated or late RPC costs one
    * small read and no write, and a push that moved a badge is published as the membership change it
    * is rather than as a row delta.
+   *
+   * `first` is the session's directory record, written in the same put and only when this is the
+   * first push `owner` stores for the session: the record exists once the object has reported, never
+   * before (session-directory.ts). A later push, a resend of the first one and a push the home guard
+   * refused write nothing for it, and a first push whose put failed leaves neither the facts nor the
+   * record, so the resend writes both together.
    */
-  async save(facts: SessionFacts): Promise<{ stored: boolean; counted: boolean }> {
+  async save(
+    facts: SessionFacts,
+    first?: { publicId: PublicSessionId; record: SessionDirRecord },
+  ): Promise<{ stored: boolean; counted: boolean }> {
     const stored =
       this.facts.get(facts.publicId) ??
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
     if (!newer(facts, stored)) return { stored: false, counted: false };
 
-    await this.storage.put(remoteFactsKey(facts.publicId), facts);
+    // One put: the facts, and beside them the session's directory record when this is its first.
+    await this.storage.put({
+      [remoteFactsKey(facts.publicId)]: facts,
+      ...(stored === undefined &&
+        first !== undefined && {
+          [sessionDirKey(first.publicId)]: first.record,
+        }),
+    });
 
     const counted = { ...this.counted };
 

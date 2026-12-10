@@ -2226,7 +2226,28 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    const saved = await this.remoteFacts.save(canonical);
+    // The session's directory record, written in the same put as its first stored facts: `owner`
+    // recorded the claim, the home and the parent when it spawned this session, but the session
+    // exists once its object has reported, so a record never precedes the session it describes.
+    // Its `createdAt` is when the object first reported, not when the spawn was claimed, and its
+    // parent is the `child-parent:` value read above, only when that is a public id
+    // (session-directory.ts).
+    const directoryParent = parsePublicId(parent);
+
+    const directory =
+      known === undefined
+        ? {
+            publicId,
+            record: sessionDirRecord({
+              publicId,
+              kind: "worker",
+              ...(directoryParent !== undefined && { parent: directoryParent }),
+              createdAt: Date.now(),
+            }),
+          }
+        : undefined;
+
+    const saved = await this.remoteFacts.save(canonical, directory);
 
     if (saved.stored) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
@@ -2660,16 +2681,6 @@ export class Agent extends DurableObject<Env> {
     )
       return { error: "requestId already used with different content or model" };
 
-    // One instant for this create: the spawn claim and the directory record carry the same one.
-    const createdAt = Date.now();
-
-    // The parent as the directory can name it: a public id. `owner` addresses a session it hosts by
-    // its decimal conversation id, which is `owner`'s own name for it, so such a parent is left out
-    // of the record rather than written as an id nothing outside `owner` resolves (`child-parent:`
-    // keeps the truth for every spawn, and a later change that knows the parent's public id here
-    // fills it in for new sessions).
-    const parent = parsePublicId(input.parentPublicId);
-
     // One write: which spawn this is, where the session lives, who its parent is, and the flag the
     // routing gate reads. Everything after this point is idempotent, so a failure here leaves
     // nothing an object can't be retried into.
@@ -2679,23 +2690,12 @@ export class Agent extends DurableObject<Env> {
         ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
         parentPublicId: input.parentPublicId,
         model: input.model,
-        createdAt,
+        createdAt: Date.now(),
       },
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: input.parentPublicId,
       [childBranchKey(publicId)]: assigned,
       [HOMES_KEY]: true,
-      // The new session's directory record, in the same write as the home and the claim it
-      // describes: only the create that mints the id writes it, so a retry that finds the claim
-      // writes no second record and keeps the instant the first one stored (session-directory.ts).
-      ...(recorded === undefined && {
-        [sessionDirKey(publicId)]: sessionDirRecord({
-          publicId,
-          kind: "worker",
-          ...(parent !== undefined && { parent }),
-          createdAt,
-        }),
-      }),
     });
 
     this.homesRecorded = true;

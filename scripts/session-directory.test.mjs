@@ -5,15 +5,23 @@ import { test } from "node:test";
 
 /**
  * A source guard for the rule the session directory record is written under: `src/session-directory.ts`
- * writes one record per session with a public id, the three puts that already make a session exist
- * carry it, and no production code reads it back. test/session-directory.test.ts proves the
- * behaviour (including that corrupting or deleting a record changes nothing); this proves the shape
- * of the code, so a later change that starts reading the record has to change this test and say so.
+ * writes one record per session with a public id, the puts that already make a session exist carry
+ * it, and no production code reads it back. test/session-directory.test.ts proves the behaviour
+ * (including that corrupting or deleting a record changes nothing); this proves the shape of the
+ * code, so a later change that starts reading the record has to change this test and say so.
  *
  * It reads `src/` as text: the record is written by Worker code, which cannot run under `node --test`.
  */
 
 const MODULE = "src/session-directory.ts";
+
+/** The two files allowed to touch the record, and what each is allowed to do with it. */
+const WRITERS = {
+  // The three writes: a session `owner` starts, the dev seed, and the first facts push.
+  "src/agent.ts": { keys: 2, records: 3 },
+  // The one put that stores a push, which carries the record on the session's first.
+  "src/session-facts.ts": { keys: 1, records: 0 },
+};
 
 const sources = execFileSync("git", ["ls-files", "src"], { encoding: "utf8" })
   .split("\n")
@@ -21,57 +29,64 @@ const sources = execFileSync("git", ["ls-files", "src"], { encoding: "utf8" })
 
 const read = (file) => readFileSync(file, "utf8");
 
-test("no module but the write sites names the session directory", () => {
-  // Nothing outside the write sites may import the module, and nobody may spell the key out: a
+test("no module but the write paths names the session directory", () => {
+  // Nothing outside the write paths may import the module, and nobody may spell the key out: a
   // reader would have to do one of the two.
   assert.deepEqual(
-    sources.filter((file) => read(file).includes('"./session-directory"')),
-    ["src/agent.ts"],
-    "only src/agent.ts writes a session directory record; a reader is a change of its own",
+    sources.filter((file) => read(file).includes('"./session-directory"')).sort(),
+    Object.keys(WRITERS).sort(),
+    "only the write paths use the record; a reader is a change of its own",
   );
   assert.deepEqual(
     sources.filter((file) => read(file).includes("session-dir:")),
     [],
     "the key is built only by sessionDirKey, in src/session-directory.ts",
   );
+
+  // The facts path hands the record to the put, so it imports the type only: it cannot decide what a
+  // record says, and it never builds the key itself.
+  assert.match(
+    read("src/session-facts.ts"),
+    /import \{ sessionDirKey, type SessionDirRecord \} from "\.\/session-directory";/,
+    "session-facts.ts imports the key helper and the record's type, nothing else",
+  );
 });
 
-test("owner builds the key only inside the puts that make a session exist", () => {
-  const agent = read("src/agent.ts");
+test("every use of the key is inside the put that already happens", () => {
+  // A session `owner` starts and the dev seed build the key in agent.ts; the first facts push builds
+  // it inside `RemoteFacts.save`. A use anywhere else means a new write path (or a reader).
+  for (const [file, uses] of Object.entries(WRITERS)) {
+    const source = read(file);
 
-  assert.deepEqual(
-    agent
-      .match(/import \{([^}]+)\} from "\.\/session-directory";/)?.[1]
-      .split(",")
-      .map((name) => name.trim())
-      .sort(),
-    ["sessionDirKey", "sessionDirRecord"],
-    "the only import is the key helper and the encoder, never a reader",
-  );
-
-  // startSession (a web-app session, including an orchestrator), devSeed and createRemoteChild: the
-  // three puts that already make a session exist. A fourth use means a new write path (or a
-  // reader), which this change does not have.
-  assert.equal(agent.match(/sessionDirKey\(/g)?.length, 3, "three write sites build the key");
-  assert.equal(agent.match(/sessionDirRecord\(/g)?.length, 3, "three write sites encode a record");
-
-  // And every use of the key is inside a `storage.put(...)` batch: the storage call that most
-  // recently started before it is a put, never a get, a list or a delete. This is what tells a
-  // write from a read, which a count alone cannot.
-  for (const match of agent.matchAll(/sessionDirKey\(/g)) {
-    const before = agent.slice(0, match.index);
-    const put = before.lastIndexOf("storage.put(");
-
-    const read = Math.max(
-      before.lastIndexOf("storage.get("),
-      before.lastIndexOf("storage.list("),
-      before.lastIndexOf("storage.delete("),
+    assert.equal(
+      source.match(/sessionDirKey\(/g)?.length ?? 0,
+      uses.keys,
+      `${file} builds the key at its write sites only`,
+    );
+    assert.equal(
+      source.match(/sessionDirRecord\(/g)?.length ?? 0,
+      uses.records,
+      `${file} encodes the records its write sites write`,
     );
 
-    assert.ok(
-      put > read,
-      "every sessionDirKey use is inside a storage.put batch, never a read of the record",
-    );
+    // And every use of the key is inside a `storage.put(...)` batch: the storage call that most
+    // recently started before it is a put, never a get, a list or a delete. This is what tells a
+    // write from a read, which a count alone cannot.
+    for (const match of source.matchAll(/sessionDirKey\(/g)) {
+      const before = source.slice(0, match.index);
+      const put = before.lastIndexOf("storage.put(");
+
+      const read = Math.max(
+        before.lastIndexOf("storage.get("),
+        before.lastIndexOf("storage.list("),
+        before.lastIndexOf("storage.delete("),
+      );
+
+      assert.ok(
+        put > read,
+        `every sessionDirKey use in ${file} is inside a storage.put batch, never a read`,
+      );
+    }
   }
 });
 
