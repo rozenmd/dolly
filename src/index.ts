@@ -16,7 +16,7 @@ import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import { SESSION_NOT_HOME, routedStream, sessionHasHome } from "./session-home";
-import { SESSION_OBJECT_PARENTS_MAX } from "./session-remote";
+import { SESSION_OBJECT_PARENTS_MAX, SessionObjectsSettingBody } from "./session-remote";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
@@ -591,16 +591,9 @@ app.put("/api/settings/preferences", (c) =>
  * The stored switch that lets `spawn_task` create workers in their own session objects. Off until
  * the owner turns it on; it governs new spawns only, so turning it off again leaves every recorded
  * home routing (session-home.ts). An optional `parents` list limits it to the parent sessions it
- * names (absent: every spawn, empty: none); every parent id is a string, and there are at most
- * SESSION_OBJECT_PARENTS_MAX of them.
+ * names (absent: every spawn, empty: none); each entry is a session id (the id its URL shows, or
+ * its conversation id), trimmed, and there are at most SESSION_OBJECT_PARENTS_MAX of them.
  */
-const SessionObjectsSetting = Schema.Struct({
-  enabled: Schema.Boolean,
-  parents: Schema.optional(
-    Schema.Array(Schema.String).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
-  ),
-});
-
 app.get("/api/settings/session-objects", (c) =>
   handle(
     c,
@@ -616,12 +609,12 @@ app.put("/api/settings/session-objects", (c) =>
         // Reject an unknown key instead of stripping it: a misspelt `parents` must be a 400, not
         // an unrestricted `{ enabled: true }` that sends every new spawn to its own object.
         Effect.flatMap(
-          Schema.decodeUnknownEffect(SessionObjectsSetting, { onExcessProperty: "error" }),
+          Schema.decodeUnknownEffect(SessionObjectsSettingBody, { onExcessProperty: "error" }),
         ),
         Effect.mapError(
           () =>
             new InvalidInput({
-              message: `Expected { enabled: boolean, parents?: string[] }, with at most ${SESSION_OBJECT_PARENTS_MAX} parents`,
+              message: `Expected { enabled: boolean, parents?: string[] } with at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
             }),
         ),
       );

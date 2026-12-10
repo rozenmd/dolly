@@ -21,8 +21,36 @@ import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspac
 /** A child that runs in its own session object: the only name it has outside that object. */
 export type RemoteChild = { publicId: string };
 
-/** The most parent public ids a stored allowlist may name. */
+/** The most parent session ids a stored allowlist may name. */
 export const SESSION_OBJECT_PARENTS_MAX = 20;
+
+/** The key `settings:session-objects` is stored under. */
+export const SESSION_OBJECTS_KEY = "settings:session-objects";
+
+/**
+ * What one allowlist entry may be: the decimal conversation id a locally spawned session is
+ * addressed by, or the UUID alias a session created in the web app is linked by. Anything else is
+ * a typo, not a session id.
+ */
+const SESSION_OBJECT_PARENT_ID =
+  /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/** One parent id as a PUT sends it: trimmed, non-empty, and shaped like a session id. */
+const ParentId = Schema.Trim.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter((id) => SESSION_OBJECT_PARENT_ID.test(id)),
+);
+
+/** The allowlist a stored value and a PUT body both carry. */
+const Parents = Schema.optional(
+  Schema.Array(ParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+);
+
+/** The value `settings:session-objects` stores, and the PUT body that writes it. */
+const StoredSessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean, parents: Parents });
+
+/** The PUT body: exactly the stored value, with trimmed, validated parent ids. */
+export const SessionObjectsSettingBody = StoredSessionObjectsSetting;
 
 /**
  * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
@@ -36,18 +64,23 @@ export type SessionObjectsSetting = {
 };
 
 /**
- * What `settings:session-objects` holds, as this contract reads it: a boolean written before the
- * allowlist existed is a setting with no list, and nothing stored is a setting that is off.
+ * Read `settings:session-objects`: a boolean written before the allowlist existed is a setting
+ * with no list, and a stored value that is not the expected value at all (a string in `parents`,
+ * a null) reads as off rather than being spread into a malformed list.
  */
-export function storedSessionObjects(
-  stored: boolean | SessionObjectsSetting | undefined,
-): SessionObjectsSetting {
+export async function storedSessionObjects(
+  storage: Pick<DurableObjectStorage, "get">,
+): Promise<SessionObjectsSetting> {
+  const stored = await storage.get<unknown>(SESSION_OBJECTS_KEY);
+
   if (stored === undefined) return { enabled: false };
 
   if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
 
+  if (!Schema.is(StoredSessionObjectsSetting)(stored)) return { enabled: false };
+
   return {
-    enabled: stored.enabled === true,
+    enabled: stored.enabled,
     ...(stored.parents !== undefined && { parents: [...stored.parents] }),
   };
 }
