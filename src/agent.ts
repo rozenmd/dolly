@@ -2712,6 +2712,14 @@ export class Agent extends DurableObject<Env> {
    * is create a worker that reports to that session, which is inside the parent/child pair it names.
    * The spawn also has to be allowed: the setting gates it here, so a tree that is already running
    * stops minting objects the moment it is switched off.
+   *
+   * The gate is structural only, and this is its blast radius: a worker created under a claimed
+   * parent is, for `owner`, that session's child — it reports there, and it inherits that session's
+   * root's MCP scope (#320), so whoever claims the same id can start work that borrows the root's
+   * servers and is driven by the real parent's replies. It is reachable only from code today: the
+   * one caller passes `this.adopted.publicId`, the id the object was spawned under. Closing it
+   * properly needs a per-session token the object presents and `owner` checks, which is a boundary
+   * this PR does not build.
    */
   async createChildForSessionObject(
     input: CreateChild,
@@ -5380,8 +5388,14 @@ export class Agent extends DurableObject<Env> {
     // id; a grandchild's parent may itself be hosted (#312), and its record names that parent's
     // parent. The walk continues until the value resolves to a conversation, which is the one that
     // hosts the chain's root — whose origin and automation run decide what this session may use.
-    // Bounded like every other origin walk, fail-closed on a missing or over-long chain, and one
-    // key read per hosted hop — paid on a borrow or a refresh, never per push.
+    // Bounded like every other origin walk, and fail-closed on a missing, cyclic or over-long chain.
+    //
+    // A hosted hop is not one read: `conversation()` misses its in-memory list, then reads one
+    // `session:` alias, then snapshots `SessionIndex`, and only then does the hop read
+    // `child-parent:` — so a grandchild costs that, once per walk. The walk is paid per borrow
+    // window (120 s) and per `dolly` self-query, never per push or per MCP call. An archived root
+    // keeps its scope on purpose: a local grandchild of an archived session is scoped the same way,
+    // and archiving is a sidebar choice, not a revocation.
     for (let hops = 0; ; hops += 1) {
       const parent = Option.getOrUndefined(await Effect.runPromise(this.conversation(root)));
 

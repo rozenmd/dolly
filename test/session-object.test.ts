@@ -3404,3 +3404,116 @@ it("gives a grandchild its root's MCP scope through the walk, and nothing from a
   expect(refused.scope).toBe(false);
   expect(refused.servers).toEqual({});
 }, 60_000);
+
+/** `child-parent:` for an id nothing spawned, as a hand-written or stale record would be. */
+function recordParent(publicId: string, parent: string) {
+  return runInDurableObject(owner(), (_, state) =>
+    state.storage.put(remoteParentKey(publicId), parent),
+  );
+}
+
+it("resolves a parent by its record, not its shape: a decimal naming no conversation refuses", async () => {
+  // A canonical decimal that names no conversation in `owner`: the old shape test would have taken
+  // it for a local parent, and the walk must not.
+  const ghost = spawned();
+
+  await recordParent(ghost.publicId, "424242");
+
+  // Both predicates that read `hostedFrom` refuse it: no MCP, and no `dolly` read.
+  expect(await owner().ownerMcp(ghost.publicId)).toMatchObject({ scope: false, servers: {} });
+  expect(
+    await owner().selfQueryFor({ caller: ghost.publicId, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+});
+
+it("refuses the scope for a cycle, an over-long chain and a dangling hop, without hanging", async () => {
+  // A two-cycle: the walk is bounded, so it answers rather than following it forever.
+  const [first, second] = [spawned(), spawned()];
+
+  await recordParent(first.publicId, second.publicId);
+  await recordParent(second.publicId, first.publicId);
+
+  expect(await owner().ownerMcp(first.publicId)).toMatchObject({ scope: false, servers: {} });
+
+  // Six hosted hops, then nothing: longer than the walk allows.
+  const chain = Array.from({ length: 6 }, () => spawned());
+
+  for (const [index, hop] of chain.entries())
+    await recordParent(hop.publicId, chain[index + 1]?.publicId ?? mintPublicId());
+
+  expect(await owner().ownerMcp(chain[0]!.publicId)).toMatchObject({ scope: false, servers: {} });
+
+  // One hop that names an id `owner` never recorded: the chain is broken, so the scope is refused.
+  const dangling = spawned();
+
+  await recordParent(dangling.publicId, mintPublicId());
+
+  expect(await owner().ownerMcp(dangling.publicId)).toMatchObject({ scope: false, servers: {} });
+});
+
+it("narrows a grandchild's scope to its root's run, and refuses a refresh outside it", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: {
+        type: "http",
+        id: "linear-1",
+        url: MCP_URL,
+        headers: { Authorization: MCP_HEADER },
+      },
+      posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+    }),
+  );
+
+  const { handler } = model([() => answer("Noted"), () => answer("Noted too")]);
+
+  network({
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  await owner().setSessionObjects(true);
+
+  // The root's run allows one server; two hops away, the grandchild inherits exactly that.
+  const root = await webParent();
+  const rootConversation = await ownerConversationOf(root);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      (await tx.doc(AutomationRunDoc, rootConversation)).run = {
+        automationId: "nightly",
+        name: "Nightly",
+        trigger: "manual",
+        mcpServers: ["linear"],
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const worker = await owner().spawnChild(root, {
+    content: "Say hello",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!worker || "error" in worker) throw new Error(`spawn refused`);
+
+  const grandchild = await env.AGENT.getByName(sessionObjectNameOf(worker.id)).spawnChild(
+    worker.id,
+    { content: "Say hello twice", requestId: crypto.randomUUID() },
+  );
+
+  if (!grandchild || "error" in grandchild) throw new Error(`second spawn refused`);
+
+  const borrowed = await owner().ownerMcp(grandchild.id);
+
+  expect(borrowed.scope).toEqual({ allow: ["linear"] });
+  expect(Object.keys(borrowed.servers)).toEqual(["linear"]);
+
+  // A refresh for a server the root's run does not allow is refused in `owner` for a grandchild
+  // too — the same refusal a worker one hop out gets.
+  expect(
+    await owner().ownerMcpRefresh(grandchild.id, "posthog", {
+      serverId: "posthog-1",
+      epoch: 0,
+      serverUrl: "https://mcp.posthog.example/mcp",
+    }),
+  ).toBeUndefined();
+}, 60_000);
