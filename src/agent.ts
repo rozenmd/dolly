@@ -10695,6 +10695,13 @@ export class Agent extends DurableObject<Env> {
       usage: (refresh: boolean) => this.usage(refresh),
       sessions: () => this.sessions(),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
+      remoteSession: async (session: string) => {
+        // One cached lookup, or one small get when the cache is cold; while nothing is homed this
+        // returns before touching storage, so a `dolly` miss adds no read.
+        const facts = await this.remoteFacts.one(session, this.homesRecorded === true);
+
+        return facts === undefined ? undefined : remoteRow(facts);
+      },
       conversationIds: () => this.sessionConversations(),
       attachedRepositories: async (conversations: readonly number[]) => {
         const attached = new Map<number, string[]>();
