@@ -1,5 +1,5 @@
 import { env as bindings } from "cloudflare:workers";
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { SELF, listDurableObjectIds, runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app, {
@@ -1993,6 +1993,15 @@ describe("Worker routes through a real Agent object", () => {
         body: await today.text(),
       });
     }
+
+    // The platform knows the object now: those requests addressed it, which is what makes the
+    // empty storage below a statement about this object rather than about an object that was never
+    // created. (On `main` the same requests stopped at `owner` and no such object existed.)
+    expect(
+      (await listDurableObjectIds(bindings.AGENT)).some(
+        (objectId) => objectId.name === sessionObjectName(guessed),
+      ),
+    ).toBe(true);
 
     // The object the id names was addressed by every one of those requests and wrote nothing: no
     // adoption record, no metadata, no conversation and no key of any kind.
