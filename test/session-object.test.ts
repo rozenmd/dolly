@@ -167,7 +167,7 @@ async function digest(data: Uint8Array) {
     .join("");
 }
 
-/** The child-session tools an adopted conversation must not be offered (agent.ts CHILD_TOOLS). */
+/** The child tools a session uses to be a parent (coordination.ts): every one is offered here. */
 const CHILD_TOOLS: ReadonlySet<string> = new Set([
   "spawn_task",
   "send_to_session",
@@ -405,14 +405,13 @@ it("runs a prompt to a final answer on the owner's credential, keeping no secret
   ).toBe(0);
 }, 20_000);
 
-it("offers an adopted session only the report tool, and refuses the child registry", async () => {
+it("offers an adopted session its own children, and records no second conversation here", async () => {
   const { publicId, name, stub } = spawned();
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
 
-  // The conversation still has the tools a session works with. Of the child tools it keeps exactly
-  // one: send_to_session, which reports to the parent that spawned it. Spawning or addressing any
-  // other session would create a second conversation here and link it by a local ID.
+  // A session that lives in its own object is a parent like any other: the conversation has the
+  // tools a session works with, including all five child tools, with their existing descriptions.
   const tools = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
 
@@ -424,30 +423,19 @@ it("offers an adopted session only the report tool, and refuses the child regist
   const offered: readonly string[] = Array.isArray(tools) ? tools : (tools?.remove ?? []);
 
   expect(offered).toEqual(expect.arrayContaining(["shell", "read_file", "send_to_session"]));
-  expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual(["send_to_session"]);
+  expect(offered.filter((tool) => CHILD_TOOLS.has(tool)).sort()).toEqual([...CHILD_TOOLS].sort());
 
-  // The RPC boundary refuses too, so no route or retry can open the child registry here.
+  // Its registry is its own: an adopted session lists no children, and answers here rather than
+  // refusing (the registry lives in the object that hosts the parent).
+  expect(await stub.children(publicId)).toMatchObject({ children: [], total: 0 });
+
+  // A spawn still needs `owner` to have minted the session: this object was adopted by hand, so its
+  // directory has no parent record and the create is refused rather than trusted. No conversation
+  // is created here either way.
   expect(
-    await refusal(stub.spawnChild(publicId, { content: "Do it", requestId: crypto.randomUUID() })),
-  ).toContain("owner only");
-  expect(await refusal(stub.children(publicId))).toContain("owner only");
+    await stub.spawnChild(publicId, { content: "Do it", requestId: crypto.randomUUID() }),
+  ).toMatchObject({ error: expect.stringContaining("is not a session in its own object") });
 
-  // And the shared spawn boundary itself refuses, so a replayed or checkpointed tool call cannot
-  // create a second conversation in this object either.
-  const refused = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
-    const adopted = agent["adopted"];
-
-    if (adopted === undefined) throw new Error("the session object adopted no conversation");
-
-    return Effect.runPromise(
-      agent["coordination"].spawn(adopted.conversation, {
-        prompt: "Do it",
-        requestId: crypto.randomUUID(),
-      }),
-    );
-  });
-
-  expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("cannot spawn") });
   expect(await conversations(name)).toHaveLength(1);
 });
 

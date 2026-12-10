@@ -8,6 +8,7 @@ import type { PromptDocument } from "./documents";
 import type { PromptFile } from "./files";
 import type { PromptImage } from "./images";
 import type { Env } from "./env";
+import type { ChildStatusReply } from "./agent";
 import type { LoginCallback } from "./chatgpt-login";
 
 function makeAgentApi(env: Env) {
@@ -21,9 +22,9 @@ function makeAgentApi(env: Env) {
   // homed session's row is the one its own object pushed there, so `owner` answers it from those
   // facts instead of its own records (see `sessionRow` below). Everything else below stays on
   // `owner`, which owes the session-side state it needs first: `session-meta:<id>` (rename,
-  // archive, settings), the child registry, the scheduler and CI waits, and the queue with its
-  // alarm. Those routes refuse a session that has a home rather than answer about `owner`'s own
-  // copy (index.ts).
+  // archive, settings), the scheduler and CI waits, and the queue with its alarm. Those routes
+  // refuse a session that has a home rather than answer about `owner`'s own copy (index.ts). The
+  // child registry is the parent's own document, so it is served where the parent lives.
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -38,18 +39,33 @@ function makeAgentApi(env: Env) {
       (id: string, settings: typeof SessionSettings.Type) =>
         rpc("agent.session.configure", async () => await agent.configureSession(id, settings)),
     ),
+    // The child registry is the parent's own document: it lives in the object that hosts the
+    // parent, so a session with a home answers these from its own object instead of `owner` (which
+    // would describe a different, colliding local conversation). A spawn and a follow-up are
+    // writes: they must reach the object that hosts the parent, never a cached "no homes".
     children: Effect.fn("AgentApi.children")((id: string) =>
-      rpc("agent.children", async () => await agent.children(id)),
+      rpc("agent.children", async () => await routedRead(env, id, (agent) => agent.children(id))),
     ),
     spawnChild: Effect.fn("AgentApi.spawnChild")((id: string, input: typeof ChildRequest.Type) =>
-      rpc("agent.child.spawn", async () => await agent.spawnChild(id, input)),
+      rpc(
+        "agent.child.spawn",
+        async () => await (await agentFor(env, id, { write: true })).spawnChild(id, input),
+      ),
     ),
     sendChild: Effect.fn("AgentApi.sendChild")(
       (id: string, childId: string, input: typeof ChildMessage.Type) =>
-        rpc("agent.child.send", async () => await agent.sendChild(id, childId, input)),
+        rpc(
+          "agent.child.send",
+          async () =>
+            await (await agentFor(env, id, { write: true })).sendChild(id, childId, input),
+        ),
     ),
     childStatus: Effect.fn("AgentApi.childStatus")((id: string, childId: string) =>
-      rpc("agent.child.status", async () => await agent.childStatus(id, childId)),
+      rpc(
+        "agent.child.status",
+        async () =>
+          await routedRead<ChildStatusReply>(env, id, (agent) => agent.childStatus(id, childId)),
+      ),
     ),
     transcript: Effect.fn("AgentApi.transcript")((id: string) =>
       rpc(

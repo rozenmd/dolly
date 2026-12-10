@@ -641,14 +641,15 @@ app.get("/api/debug/rows", (c) =>
 
 /**
  * The per-session routes that still read and write `owner`'s copy of a session: its list row and
- * `session-meta:<id>`, the child registry, the queue and its alarm, the scheduler, CI waits and the
- * workspace tool. None of them moves in this change, and each would answer about a different,
- * colliding local conversation (or 404) for a session hosted by its own object, so each refuses a
- * homed session instead (see `refuseHomedSession`). `/workspace` stays refused too: a session object
- * owns the sandbox the action would reach, so it could serve the route later, but not in this
- * change. Registered before the routes so a refusal never parses a body or reaches the control
- * plane; while nothing is homed a route costs at most one tiny `hasHomes` request a minute and no
- * per-session lookup.
+ * `session-meta:<id>`, the queue and its alarm, the scheduler, CI waits and the workspace tool.
+ * None of them moves in this change, and each would answer about a different, colliding local
+ * conversation (or 404) for a session hosted by its own object, so each refuses a homed session
+ * instead (see `refuseHomedSession`). The child registry is not here: it is the parent's own
+ * document, so a session with a home answers it from its own object (api.ts's `children`).
+ * `/workspace` stays refused too: a session object owns the sandbox the action would reach, so it
+ * could serve the route later, but not in this change. Registered before the routes so a refusal
+ * never parses a body or reaches the control plane; while nothing is homed a route costs at most
+ * one tiny `hasHomes` request a minute and no per-session lookup.
  *
  * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
  * this list, `factsRoutes` and the routes a session object serves itself.
@@ -658,10 +659,6 @@ export const refusedRoutes = [
   ["PUT", "/api/sessions/:id/title"],
   ["PUT", "/api/sessions/:id/settings"],
   ["POST", "/api/sessions/:id/workspace"],
-  ["GET", "/api/sessions/:id/children"],
-  ["POST", "/api/sessions/:id/children"],
-  ["POST", "/api/sessions/:id/children/:childId/messages"],
-  ["GET", "/api/sessions/:id/children/:childId"],
   ["POST", "/api/sessions/:id/queue/:submissionId/steer"],
   ["POST", "/api/sessions/:id/queue/:submissionId/interrupt"],
   ["DELETE", "/api/sessions/:id/queue/:submissionId"],
