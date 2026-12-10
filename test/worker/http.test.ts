@@ -26,14 +26,18 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
 
   const counted = { renew: 0 };
 
-  // The bundle's own class is not reachable from here, so count on the live instance instead.
+  // The bundle's own class is not importable here, so count on the live object's prototype — the
+  // same seam the RPC layer calls through.
   await runInDurableObject(env.AUTH.getByName("auth"), async (auth) => {
-    const renew = auth.renew.bind(auth);
+    // SAFETY: the prototype of the bundle's Auth class, which declares `renew`.
+    const prototype = Object.getPrototypeOf(auth) as { renew: typeof auth.renew };
+    const renew = prototype.renew;
 
-    auth.renew = async (...args: Parameters<typeof renew>) => {
+    prototype.renew = async (...args: Parameters<typeof renew>) => {
       counted.renew += 1;
 
-      return renew(...args);
+      // SAFETY: the object the RPC layer addressed; `renew` reads only its own bindings.
+      return renew.apply(auth, args);
     };
   });
 
