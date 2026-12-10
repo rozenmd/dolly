@@ -336,6 +336,7 @@ import {
   listSessions,
   PROMPTED_BACKFILL_KEY,
   redactionFingerprint,
+  NO_COUNTS,
   reviewTitles,
   runningSessions,
   withWorkspaces,
@@ -1421,10 +1422,21 @@ export class Agent extends DurableObject<Env> {
       "writer:remote_facts",
       [publicId],
       [remoteActivity(facts)],
-      [remoteProjection(facts, await this.sidebarParentOf(parent), this.sessionList.counts())],
+      [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
     );
 
     return { stored: true };
+  }
+
+  /**
+   * The count roll-up a remote row projection compares against: the one the last cached scope was
+   * built with. A remote row cannot change a count, so a push (about every two seconds while a
+   * session runs) must not aggregate the stored table again just to prove that.
+   */
+  private cachedListCounts(): SessionListCounts {
+    for (const baseline of this.sessionsCache.values()) return baseline.counts;
+
+    return NO_COUNTS;
   }
 
   /**
