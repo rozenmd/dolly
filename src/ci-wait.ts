@@ -259,20 +259,23 @@ const LAST_MESSAGE_TAIL_CHARS = 4_000;
 /** At most this many remote children of a no-id wait are read to tell the idle ones apart. */
 const REMOTE_IDLE_LOOKUPS = 10;
 
-/** Public id → the waits watching it, by task id: the in-memory mirror of the shared index. */
-type RemoteWaiters = Map<string, Map<string, ConversationId>>;
+/**
+ * Public id → the conversations with a wait watching it: the in-memory mirror of the shared index.
+ * A session has one wait at a time, so a conversation identifies it without a task id — which a
+ * registration racing a facts push would not have minted yet.
+ */
+type RemoteWaiters = Map<string, Set<ConversationId>>;
 
 const rememberRemoteWaiter = (
   map: RemoteWaiters,
   publicId: string,
-  taskId: string,
   conversationId: ConversationId,
 ) => {
   let waiters = map.get(publicId);
 
-  if (waiters === undefined) map.set(publicId, (waiters = new Map()));
+  if (waiters === undefined) map.set(publicId, (waiters = new Set()));
 
-  waiters.set(taskId, conversationId);
+  waiters.add(conversationId);
 };
 
 /** A session's wait as the agent's tools and the owner's composer see it. */
@@ -1639,7 +1642,10 @@ function remoteTurnWake(
 function sessionTurnTask(
   getHarness: () => Harness,
   sessions: () => SessionWatch | undefined,
-  watched: { finished(taskId: string, target: SessionTarget): void },
+  watched: {
+    /** The wait ended: forget its remote ids, except those `keep` (its successor's) still names. */
+    finished(conversationId: ConversationId, target: SessionTarget, keep: readonly string[]): void;
+  },
 ) {
   return defineTask<SessionWaitInput, { phase: "watch" }, WaitResult>({
     name: "app.session-turn-wait",
@@ -1720,21 +1726,26 @@ function sessionTurnTask(
         }
 
         await deliver(harness, runtime, task.id, input, wake, context);
-        watched.finished(String(task.id), input.target);
+        watched.finished(runtime.conversationId, input.target, []);
       },
     },
     abort: (task, runtime, context) =>
       runtime.commit(async (tx) => {
         const waits = await tx.doc(CiWaits, runtime.conversationId);
         const current = waits.current;
+        const held = String(current?.taskId) === String(task.id);
 
-        if (String(current?.taskId) === String(task.id)) delete waits.current;
+        if (held) delete waits.current;
 
         // Only a wait that watches remote children is listed in the shared index.
         if (task.input.target.remote?.length)
           delete (await tx.doc(CiWaitIndex)).waits[String(task.id)];
 
-        watched.finished(String(task.id), task.input.target);
+        // A wait registered beside this one (the same conversation's next wait) keeps its own ids.
+        const keep =
+          held || current === undefined || isCiWait(current) ? [] : (current.target.remote ?? []);
+
+        watched.finished(runtime.conversationId, task.input.target, keep);
 
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context),
@@ -1820,8 +1831,11 @@ export class CiWaiter {
   ) {
     this.task = ciWaitTask(reads);
     this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
-      finished: (taskId, target) => {
-        for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, taskId);
+      // The wait ended: it watches its remote children no more, except the ones the conversation's
+      // current wait (`keep`) still watches.
+      finished: (conversationId, target, keep) => {
+        for (const id of target.remote ?? [])
+          if (!keep.includes(id)) this.forgetRemoteWaiter(id, conversationId);
       },
     });
   }
@@ -1839,9 +1853,9 @@ export class CiWaiter {
       .then((index) => {
         const map: RemoteWaiters = new Map();
 
-        for (const [taskId, entry] of Object.entries(index?.waits ?? {}))
+        for (const entry of Object.values(index?.waits ?? {}))
           for (const publicId of entry.remote ?? [])
-            rememberRemoteWaiter(map, publicId, taskId, entry.conversationId);
+            rememberRemoteWaiter(map, publicId, entry.conversationId);
 
         this.watchedRemotes = map;
 
@@ -1854,12 +1868,12 @@ export class CiWaiter {
     return loading;
   }
 
-  private forgetRemoteWaiter(publicId: string, taskId: string) {
+  private forgetRemoteWaiter(publicId: string, conversationId: ConversationId) {
     const waiters = this.watchedRemotes?.get(publicId);
 
     if (waiters === undefined) return;
 
-    waiters.delete(taskId);
+    waiters.delete(conversationId);
 
     if (waiters.size === 0) this.watchedRemotes?.delete(publicId);
   }
@@ -1870,9 +1884,9 @@ export class CiWaiter {
    * built its index, so a push for an id nobody watches costs no read, write or RPC — and `read`
    * is only called when a wait is actually found.
    *
-   * The wake is one commit per waiting conversation: the sleeping wait is replaced by a task
-   * carrying `read`'s answer, as a webhook nudges a CI wait, so it survives an eviction and the
-   * waiter is woken exactly once.
+   * It is safe to call more than once for one run: a wait that was woken no longer names the child
+   * (`replaceWithWake` removes it), and one whose wait is gone is dropped from the index. A child
+   * that was never seen running costs the same in-memory check and nothing else.
    */
   async remoteTurnEnded(input: {
     child: string;
@@ -1896,16 +1910,17 @@ export class CiWaiter {
       const at = this.now();
       let woke = false;
 
-      for (const [taskId, conversationId] of [...waiters]) {
-        const replaced = await this.replaceWithWake(conversationId, taskId, input.child, {
+      for (const conversationId of [...waiters]) {
+        const replaced = await this.replaceWithWake(conversationId, input.child, {
           ...(status !== undefined && { status }),
           ...(readError !== undefined && { readError }),
           at,
         });
 
         if (replaced === undefined) {
-          // Replaced or cancelled since the index was built: the task is not current.
-          this.forgetRemoteWaiter(input.child, taskId);
+          // No wait of that conversation watches the child any more (finished, cancelled or
+          // replaced): drop it, so the next push for that id is one lookup again.
+          this.forgetRemoteWaiter(input.child, conversationId);
 
           continue;
         }
@@ -1921,12 +1936,11 @@ export class CiWaiter {
 
   /**
    * Replace one wait's sleeping task with a wake carrying `wake`, in one commit against the
-   * waiter's conversation. Returns undefined when the wait is no longer the one this instance saw
-   * (replaced or cancelled meanwhile), so a stale index entry never delivers a wake.
+   * waiter's conversation. Returns undefined when no wait of that conversation watches the child
+   * (finished, cancelled or replaced meanwhile), so a stale index entry never delivers a wake.
    */
   private async replaceWithWake(
     conversationId: ConversationId,
-    taskId: string,
     child: string,
     wake: Omit<RemoteWake, "child">,
   ) {
@@ -1941,7 +1955,6 @@ export class CiWaiter {
       if (
         current === undefined ||
         isCiWait(current) ||
-        String(current.taskId) !== taskId ||
         !(current.target.remote ?? []).includes(child)
       )
         return undefined;
@@ -1971,26 +1984,21 @@ export class CiWaiter {
 
       const index = await tx.doc(CiWaitIndex);
 
-      delete index.waits[taskId];
+      delete index.waits[String(previous)];
 
       if (remaining.length) index.waits[String(next)] = { conversationId, remote: remaining };
 
-      return { previous, next: String(next), remaining };
+      return { previous, next: String(next) };
     }, BACKGROUND_CONTEXT);
 
     if (replaced === undefined) return undefined;
 
+    // The old task is a sleep or an in-memory watch: replaced, as a webhook nudges a CI wait.
     await this.harness.abortTask(replaced.previous, BACKGROUND_CONTEXT).catch(() => {});
 
-    // The old task is gone: move what it watched (less the woken child) to the wake task.
-    const map = this.watchedRemotes;
-
-    if (map !== undefined) {
-      for (const id of [...replaced.remaining, child])
-        this.forgetRemoteWaiter(id, String(replaced.previous));
-      for (const id of replaced.remaining)
-        rememberRemoteWaiter(map, id, replaced.next, conversationId);
-    }
+    // The woken child is no longer watched by this wait; the ids it still watches stay, and the
+    // wake task carries them, so their entries already name this conversation.
+    this.forgetRemoteWaiter(child, conversationId);
 
     return replaced;
   }
@@ -2066,8 +2074,9 @@ export class CiWaiter {
       : [];
 
     // The named sessions, split by where they run: a remote child is watched through the facts its
-    // own object pushes, so its id never becomes a conversation id here.
-    const remotes: string[] = [];
+    // own object pushes, so its id never becomes a conversation id here. A wait with no session
+    // named starts from the remote children the registry just listed.
+    const remotes: string[] = named.length ? [] : [...spawned.remote];
 
     for (const id of named) {
       const reached = await sessions.reach(conversationId, id, context);
@@ -2126,6 +2135,14 @@ export class CiWaiter {
           busy.push(target);
       }
 
+    // Every remote id this registration may watch is put in the in-memory index BEFORE it is
+    // read: a child that ends while its state is being read makes that read answer idle, so the
+    // wake below is never lost between a read and an insert. The idle ones are dropped after.
+    const watching = remotes.length ? await this.remotesWatched() : undefined;
+
+    if (watching)
+      for (const id of remotes) rememberRemoteWaiter(watching, id, conversationId);
+
     // A remote child's state is its own object's answer. With several (or the implicit children),
     // a cheap state-only read skips the idle ones; a no-id wait asks at most REMOTE_IDLE_LOOKUPS
     // of them and watches the rest as working, so a session with many stays bounded.
@@ -2154,6 +2171,13 @@ export class CiWaiter {
         if (read.status === undefined || read.status.state === "running") remoteBusy.push(id);
         else immediate = { child: id, status: read.status, at: now };
       }
+    }
+
+    // Not watched by this wait after all: nothing should find it through them.
+    if (watching) {
+      for (const id of idleRemote) this.forgetRemoteWaiter(id, conversationId);
+
+      if (immediate !== undefined) this.forgetRemoteWaiter(immediate.child, conversationId);
     }
 
     // The idle ones by id, newest last, at most IDLE_NAMED of them, and how many there are.
@@ -2238,17 +2262,13 @@ export class CiWaiter {
     if (registered.previous)
       await this.harness.abortTask(registered.previous, context).catch(() => {});
 
-    // From here a facts push for one of these ids finds the wait in memory; the same entry is in
-    // the shared index, so an eviction converges when the next push rebuilds it.
-    if (remoteBusy.length) {
-      const map = await this.remotesWatched();
+    const named_ = [
+      ...watched.map(String),
+      ...remoteBusy,
+      ...(immediate === undefined ? [] : [immediate.child]),
+    ];
 
-      for (const id of remoteBusy)
-        rememberRemoteWaiter(map, id, String(registered.taskId), conversationId);
-    }
-
-    const count = watched.length + remoteBusy.length;
-    const named_ = target === undefined ? remoteBusy : watched.map(String);
+    const count = named_.length;
 
     return {
       id: String(registered.taskId),
