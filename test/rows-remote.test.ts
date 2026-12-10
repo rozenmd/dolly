@@ -10,7 +10,7 @@ import {
   type RowsTotals,
 } from "../src/rows-meter";
 import { resetSessionHomesForTests } from "../src/session-home";
-import type { PublicSessionId } from "../src/session-id";
+import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 import { headers, signIn } from "./session";
@@ -149,6 +149,29 @@ it("refuses to read a home that does not name the session's own object", async (
   });
 
   expect(response.status).toBe(404);
+});
+
+it("404s a 16-character id no spawn recorded, instead of reporting an empty object's meter", async () => {
+  // Routing answers a 16-character id from its shape alone, so a guessed one would reach the
+  // object `session-<id>`; every object can report a row meter, and an unrecorded id must keep
+  // answering not-found as it did before the shape was routed directly.
+  const guessed = mintObjectSessionId();
+
+  await signIn();
+
+  const response = await SELF.fetch(`https://worker/api/debug/rows/${guessed}?hours=1`, {
+    headers,
+  });
+
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "Session not found" });
+
+  // The same id, recorded the way a spawn records one, is a session the route reports.
+  await recordHome(guessed);
+
+  expect(
+    (await SELF.fetch(`https://worker/api/debug/rows/${guessed}?hours=1`, { headers })).status,
+  ).toBe(200);
 });
 
 it("totals owner and its session objects, newest first, with each failure listed", async () => {

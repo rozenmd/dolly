@@ -1257,15 +1257,17 @@ const routeBodies: readonly (readonly [string, () => object])[] = [
 /** A request for one served route, with its body and, for the stream, its upgrade. */
 function routeInit(method: string, path: string): RequestInit {
   const body = routeBodies.find(([key]) => key === `${method} ${path}`)?.[1]();
-  const init: RequestInit = { method };
+  // The signed-in session's cookie travels with every request, as `call` sends it for the fake env:
+  // without it the `/api/*` middleware answers 401 before any route is reached.
+  const init: RequestInit = { method, headers: { ...headers } };
 
   if (body !== undefined) {
     init.body = JSON.stringify(body);
-    init.headers = { "Content-Type": "application/json" };
+    init.headers = { ...headers, "Content-Type": "application/json" };
   }
 
   // The events route checks the upgrade before it routes a request: a plain GET answers 426.
-  if (path.endsWith("/events")) init.headers = { Upgrade: "websocket" };
+  if (path.endsWith("/events")) init.headers = { ...headers, Upgrade: "websocket" };
 
   return init;
 }
@@ -1966,7 +1968,7 @@ describe("Worker routes through a real Agent object", () => {
       { headers: { "Content-Type": "text/event-stream" } },
     );
 
-  it("answers a guessed 16-character id as owner answers an unknown id, and writes nothing", async () => {
+  it("answers a guessed 16-character id as owner answers an unknown id, and writes no session record", async () => {
     await signIn();
 
     // Neither id was ever created: one has the shape of a session in its own object, the other the
@@ -1995,29 +1997,41 @@ describe("Worker routes through a real Agent object", () => {
     }
 
     // The platform knows the object now: those requests addressed it, which is what makes the
-    // empty storage below a statement about this object rather than about an object that was never
-    // created. (On `main` the same requests stopped at `owner` and no such object existed.)
+    // assertions below statements about this object rather than about one that was never created.
+    // (On `main` the same requests stopped at `owner` and no such object existed.) `getByName`'s
+    // name does not survive `listDurableObjectIds`, which rebuilds each id from its string, so the
+    // ids are compared directly.
     expect(
-      (await listDurableObjectIds(bindings.AGENT)).some(
-        (objectId) => objectId.name === sessionObjectName(guessed),
-      ),
+      (await listDurableObjectIds(bindings.AGENT)).some((objectId) => objectId.equals(home.id)),
     ).toBe(true);
 
-    // The object the id names was addressed by every one of those requests and wrote nothing: no
-    // adoption record, no metadata, no conversation and no key of any kind.
+    // No session record and no key-value entry, from any of the 25 requests: no adoption, no
+    // metadata, no conversation, nothing in `session_list`.
     expect(
-      await runInDurableObject(home, async (_, state) => [...(await state.storage.list()).keys()]),
-    ).toEqual([]);
-    expect(
-      await runInDurableObject(home, async (agent) => {
-        const page = await agent["harness"].commit(
-          (tx) => tx.scanConversations({}, 10),
-          BACKGROUND_CONTEXT,
-        );
+      await runInDurableObject(home, async (_, state) => ({
+        keys: [...(await state.storage.list()).keys()],
+        sessions: state.storage.sql
+          .exec<{ n: number }>("select count(*) as n from session_list")
+          .one().n,
+        conversations: state.storage.sql
+          .exec<{ n: number }>("select count(*) as n from conversations")
+          .one().n,
+      })),
+    ).toEqual({ keys: [], sessions: 0, conversations: 0 });
 
-        return page.items.length;
-      }),
-    ).toBe(0);
+    // The one footprint a guessed id does leave, which is not a session record: starting an `Agent`
+    // creates its SQLite schema (Dolly's `session_list`, `app_papercuts`, … and the harness's
+    // `conversations`), and `storage.list` only lists key-value entries, so it cannot see that. Any
+    // object's first request does this, whichever session (if any) it goes on to host.
+    expect(
+      await runInDurableObject(home, async (_, state) =>
+        [
+          ...state.storage.sql.exec<{ name: string }>(
+            "select name from sqlite_master where type = 'table'",
+          ),
+        ].map((row) => row.name),
+      ),
+    ).toEqual(expect.arrayContaining(["session_list", "conversations"]));
 
     // And `owner` recorded nothing for it: routing a guessed id mints no home and no alias, and the
     // object never reported facts.

@@ -418,3 +418,36 @@ export async function routedStream(
 export async function sessionHasHome(env: Env, sessionId: string) {
   return (await destination(env, sessionId, {})).homed;
 }
+
+/**
+ * Whether `owner` recorded a home for `sessionId` that names exactly that session's object: the
+ * existence check `/api/debug/rows/:id` makes before it reads a session object's own row meter.
+ *
+ * Routing no longer needs a record for a 16-character id (`destination` answers the shape), but this
+ * diagnostic route must keep answering not-found for an id no spawn minted: every object can report
+ * a row meter, so the recorded home is the only thing that says a session is there. It therefore
+ * asks `homeOf` for any shape and validates the answer exactly as `destination` does — one `owner`
+ * RPC on a diagnostic route, and it never routes a request. Failure answers false, as the routing
+ * path fails closed to `owner`.
+ */
+export async function homeRecorded(env: Env, sessionId: string): Promise<boolean> {
+  const id = canonicalSessionId(sessionId);
+  const publicId = parsePublicId(id);
+
+  if (publicId === undefined) return false;
+
+  let recorded: string | undefined;
+
+  try {
+    recorded = await env.AGENT.getByName(OWNER).homeOf(id);
+  } catch (error) {
+    if (!homeLookupFailureLogged) {
+      homeLookupFailureLogged = true;
+      console.warn("session_home.lookup", error);
+    }
+
+    return false;
+  }
+
+  return recorded === sessionObjectName(publicId);
+}
