@@ -10,10 +10,10 @@ import { forEachHome, messageText, scripted, type Home } from "./parity";
  *
  * `GET /:id`, `/history`, `/prompts`, `POST /messages` and `POST /abort` are routed to the object
  * that hosts the session (session-home.ts `agentFor`/`routedRead`): they must answer the same from
- * either home, and the abort must really cancel the run, not just acknowledge it. `PUT /:id/title`
- * is one of the routes that still lives on `owner`, which refuses a session that has a home
- * (`refuseHomedSession` in index.ts) — that refusal is its own recorded gap, kept apart so it
- * cannot mask a regression in the routes that must match.
+ * either home, and the abort must really cancel the run, not just acknowledge it. The sidebar's own
+ * choices — a rename, archive and the session's model settings — used to be `owner`'s routes that
+ * refused a session with a home; since #310 they are the session's own metadata, written by the
+ * object that hosts it and pushed back as fresh facts, so they are compared directly too.
  */
 
 forEachHome(
@@ -124,31 +124,45 @@ forEachHome(
 );
 
 forEachHome(
-  "the rename route renames an owner-hosted session",
+  "the sidebar's own choices reach the session in either home",
   async (home) => {
     home.script(scripted([{ say: "Hello from the worker" }]));
 
     await home.start("Say hello", { answer: "Hello from the worker" });
 
+    // The three choices the sidebar writes: a title, an archive and the session's model settings.
+    // Each is the session's own metadata, so the object that hosts it applies it and pushes the
+    // row the web app then shows.
     const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
       title: "Parity rename",
     });
 
-    // Only the route's answer and the title it set: the rest of the body (`previous`, a timestamp)
-    // is per-home, and a PR that serves this route from the session's home must be able to close
-    // the gap by comparing the outcome the caller acts on.
+    const archived = await read(home, `/api/sessions/${home.publicId}`, "PUT", { archived: true });
+
+    const settings = await read(home, `/api/sessions/${home.publicId}/settings`, "PUT", {
+      thinkingLevel: "high",
+    });
+
+    const row = await home.row((settled) => settled.title === "Parity rename");
+
+    // Only the answer and the choice each route sets: the rest of a body (`previous`, timestamps,
+    // the model a home would fall back to) is per-home and says nothing about the route.
     return {
       renamed: { status: renamed.status, title: json(renamed.body)["title"] ?? null },
+      archived: { status: archived.status, archived: row.archived === true },
+      settings: {
+        status: settings.status,
+        thinkingLevel: json(settings.body)["thinkingLevel"] ?? null,
+      },
     };
   },
   {
-    expectedGap: () => ({
-      reason:
-        "PUT /api/sessions/:id/title is served by owner, which refuses a session that has a home (`refuseHomedSession`, index.ts: 409 `Not available for this session yet`) because the rename writes owner's own `session-meta:<id>` for a colliding local conversation; a session object serves its own title",
-      expect: { renamed: { status: 409, title: null } },
-    }),
+    // No gap: since #310 these are the session's own metadata, routed to the object that hosts it
+    // (`updateSession`/`renameSession`/`configureSession` in api.ts), so both homes answer the same.
     baseline: (observation) => {
       expect(observation.renamed).toEqual({ status: 200, title: "Parity rename" });
+      expect(observation.archived).toEqual({ status: 200, archived: true });
+      expect(observation.settings).toEqual({ status: 200, thinkingLevel: "high" });
     },
   },
 );
