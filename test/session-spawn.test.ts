@@ -483,6 +483,42 @@ it("matches a session created before the reverse alias index by its URL id", asy
   expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
 }, 30_000);
 
+it("bounds an allowlist miss to the allowlist and never scans the alias history", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  const parent = await createSession();
+
+  // One web session is listed, but this spawn comes from an unlisted local session whose URL id
+  // is its conversation id. The miss may read the listed UUID's forward alias; it must never fall
+  // back to scanning every `session:` key.
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+
+  const run = await runInDurableObject(owner(), async (agent) => {
+    let scans = 0;
+    const aliases = agent["sessionAliases"].bind(agent);
+
+    agent["sessionAliases"] = async (force?: boolean) => {
+      scans += 1;
+
+      return aliases(force);
+    };
+
+    const spawned = await agent["spawnChild"](parent, {
+      content: "An unlisted parent's worker",
+      requestId: crypto.randomUUID(),
+    });
+
+    return { scans, spawned };
+  });
+
+  expect(run.scans).toBe(0);
+
+  if (!run.spawned || "error" in run.spawned) throw new Error("spawn refused");
+
+  // It stayed local, as an unlisted parent's spawn must.
+  expect(await owner().homeOf(run.spawned.id)).toBeUndefined();
+}, 30_000);
+
 it("with an empty allowlist, no spawn goes remote", async () => {
   mockFetch(async () => answer("Answered in owner"));
 

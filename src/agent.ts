@@ -1495,15 +1495,16 @@ export class Agent extends DurableObject<Env> {
 
     // A session created in the web app is addressed by the UUID alias `createSession` wrote for
     // its conversation, while a locally spawned session has no alias and its URL id is `publicId`
-    // itself. Only a listed setting whose direct match missed pays for resolving the alias: the
-    // reverse key, the stored row, or the cached alias scan the sidebar uses (sessions created
-    // before the reverse index wrote only `session:<UUID>`).
-    if (!/^\d+$/.test(publicId)) return false;
+    // itself. Both an old and a new URL alias have the forward `session:<UUID>` key, so one
+    // batched read of just the allowlist's UUID entries resolves it: bounded by the 20-entry cap,
+    // never a scan of every alias, and skipped when the list names only conversation ids.
+    const urls = setting.parents.filter((parent) => !/^\d+$/.test(parent));
 
-    // SAFETY: the guard proves the string is a decimal conversation id.
-    const alias = await this.sessionAlias(Number(publicId) as ConversationId);
+    if (urls.length === 0) return false;
 
-    return alias !== undefined && setting.parents.includes(alias);
+    const linked = await this.ctx.storage.get<ConversationId>(urls.map((url) => `session:${url}`));
+
+    return [...linked.values()].some((conversation) => String(conversation) === publicId);
   }
 
   /**

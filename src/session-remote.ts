@@ -176,8 +176,8 @@ export interface RemoteSessions {
    * because only a setting that names an allowlist needs it: off, or on for every spawn, never
    * resolves it, so a spawn there costs exactly the one in-memory answer it did before the list
    * existed. Only a setting that names a list pays for one resolution, and — when the id itself is
-   * not listed — one alias resolution (a stored alias, or the cached scan the sidebar uses) to
-   * match the id a session is linked by.
+   * not listed — one batched read of the list's URL aliases (`session:<UUID>` keys) to match the
+   * id a session is linked by, bounded by the allowlist's size.
    */
   enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
   /**
