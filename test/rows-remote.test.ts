@@ -1,0 +1,339 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, reset, runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import {
+  HOUR_KEY_PREFIX,
+  reportTotals,
+  type RowsAllReport,
+  type RowsReport,
+  type RowsTotals,
+} from "../src/rows-meter";
+import { resetSessionHomesForTests, sessionObjectName } from "../src/session-home";
+import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
+import { headers, signIn } from "./session";
+
+/**
+ * The two debug routes that make the session-object programme measurable: one session object's own
+ * report (`GET /api/debug/rows/:id`) and the sum of `owner` and its session objects
+ * (`GET /api/debug/rows/all`), including the non-SQL calls a session object costs `owner`.
+ *
+ * Real Durable Objects and real storage throughout: a real `owner` records real homes, session
+ * objects run real statements through their own meter, and the Worker routes a real request to
+ * them. Only the container is unexercised: no test here runs a shell command or a git operation.
+ */
+
+const owner = () => env.AGENT.getByName("owner");
+
+const sessionObject = (publicId: string) => env.AGENT.getByName(sessionObjectName(publicId));
+
+/** Record a home for `publicId`, as `owner`'s spawn does, and turn the gate's flag on. */
+async function recordHome(publicId: string, parent = "90001") {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${publicId}`]: sessionObjectName(publicId),
+      [remoteParentKey(publicId)]: parent,
+      "homes:any": true,
+    }),
+  );
+}
+
+/** The facts a session object pushes: enough for `owner` to order it in `rows/all`. */
+function factsFor(publicId: string, updatedAt = Date.now()): SessionFacts {
+  return {
+    publicId,
+    seq: 1,
+    row: {
+      id: publicId,
+      model: "gpt-6-sol",
+      title: "A worker in its own object",
+      repository: "",
+      updatedAt,
+    },
+    running: false,
+    at: updatedAt,
+  };
+}
+
+/**
+ * Run `statements` inserts in an object's own storage through its meter, then flush: what a session
+ * object's report is expected to show, counted by the same meter `owner` uses.
+ */
+async function countStatements(publicId: string, statements: number) {
+  await runInDurableObject(sessionObject(publicId), async (agent) => {
+    const meter = agent["rows"];
+
+    meter.sql.exec("CREATE TABLE IF NOT EXISTS probe_rows (x INTEGER)");
+
+    for (let x = 0; x < statements; x++) meter.sql.exec("INSERT INTO probe_rows (x) VALUES (?)", x);
+
+    meter.sql.exec("SELECT x FROM probe_rows").toArray();
+
+    await meter.flush();
+  });
+}
+
+/** One session's entry in `rows/all`, checked to have answered. */
+function sessionTotals(report: RowsAllReport, id: string): RowsTotals {
+  const entry = report.sessions.find((session) => session.id === id);
+
+  if (entry === undefined || "error" in entry) throw new Error(`${id} did not answer`);
+
+  return entry.totals;
+}
+
+/** The calls counted over a report's hours, added up the way the route's grand total does. */
+const callsOf = (report: RowsReport) => reportTotals(report).calls;
+
+beforeEach(async () => {
+  await reset();
+  // The gate's caches live for an isolate: each test starts from a cold one, as a fresh Worker does.
+  resetSessionHomesForTests();
+});
+
+afterEach(async () => {
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+  resetSessionHomesForTests();
+});
+
+it("serves one session object's own rows, owner-only, and 404s an id with no home", async () => {
+  const publicId = crypto.randomUUID();
+
+  await recordHome(publicId);
+  await countStatements(publicId, 3);
+  await signIn();
+
+  const path = (id: string, hours = 1) => `https://worker/api/debug/rows/${id}?hours=${hours}`;
+
+  // Owner-only, as every `/api/*` route is, and the same window `GET /api/debug/rows` accepts.
+  expect((await SELF.fetch(path(publicId))).status).toBe(401);
+  expect((await SELF.fetch(path(publicId, 0), { headers })).status).toBe(400);
+  expect((await SELF.fetch(path(publicId, 49), { headers })).status).toBe(400);
+
+  // An id with no recorded home names no session object: never `owner`'s own report.
+  const unknown = await SELF.fetch(path(crypto.randomUUID()), { headers });
+
+  expect(unknown.status).toBe(404);
+  expect(await unknown.json()).toEqual({ error: "Session not found" });
+
+  const response = await SELF.fetch(path(publicId), { headers });
+
+  expect(response.status).toBe(200);
+
+  const report = await response.json<RowsReport>();
+  const hour = report.hours.at(-1);
+  const probe = hour?.keys.find((key) => key.statement === "select probe_rows");
+
+  expect(report.since).toBeTypeOf("string");
+  expect(report.now).toBeTypeOf("string");
+
+  // The session object's own counters, as its meter counted them in that object.
+  expect(probe).toMatchObject({ statements: 1, rowsRead: 3 });
+  expect(hour?.keys.some((key) => key.statement === "insert probe_rows")).toBe(true);
+});
+
+it("refuses to read a home that does not name the session's own object", async () => {
+  const publicId = crypto.randomUUID();
+
+  // A record naming another object (or `owner`) would answer about a different conversation.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({ [`home:${publicId}`]: "owner", "homes:any": true }),
+  );
+  await signIn();
+
+  const response = await SELF.fetch(`https://worker/api/debug/rows/${publicId}?hours=1`, {
+    headers,
+  });
+
+  expect(response.status).toBe(404);
+});
+
+it("totals owner and its session objects, newest first, with each failure listed", async () => {
+  const older = crypto.randomUUID();
+  const newer = crypto.randomUUID();
+  const failed = crypto.randomUUID();
+
+  for (const id of [older, newer, failed]) await recordHome(id);
+
+  // Pushed facts give `owner` each session's recency: `newer` was touched last.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [remoteFactsKey(older)]: factsFor(older, 1),
+      [remoteFactsKey(newer)]: factsFor(newer, 2),
+    }),
+  );
+
+  await countStatements(older, 2);
+  await countStatements(newer, 5);
+
+  // `owner`'s own counters, so the grand total is provably the sum of the parts.
+  await runInDurableObject(owner(), async (agent) => {
+    const meter = agent["rows"];
+
+    meter.sql.exec("CREATE TABLE meter_owner (x INTEGER)");
+    meter.sql.exec("INSERT INTO meter_owner (x) VALUES (1), (2), (3)");
+    meter.sql.exec("SELECT x FROM meter_owner").toArray();
+    await meter.flush();
+  });
+
+  // One object that cannot answer is listed, never thrown as a 502 for the whole report. The
+  // failure is the aggregation's own catch, driven here because a real session object answers.
+  await runInDurableObject(owner(), async (agent) => {
+    const answer = agent["sessionRows"].bind(agent);
+
+    agent["sessionRows"] = async (id: string, hours: number) =>
+      id === failed ? { id, error: "the object did not answer" } : answer(id, hours);
+  });
+
+  await signIn();
+
+  const response = await SELF.fetch("https://worker/api/debug/rows/all?hours=1", { headers });
+
+  expect(response.status).toBe(200);
+
+  const report = await response.json<RowsAllReport>();
+
+  expect(report.hours).toBe(1);
+  expect(report.truncated).toBe(false);
+
+  // `owner`'s own report is exactly what `GET /api/debug/rows` answers.
+  expect(
+    report.owner.hours.at(-1)?.keys.some((key) => key.statement === "select meter_owner"),
+  ).toBe(true);
+
+  // Newest first, from the facts each object pushed; the object that failed is listed last.
+  expect(report.sessions.map((session) => session.id)).toEqual([newer, older, failed]);
+  expect(report.sessions.at(-1)).toEqual({ id: failed, error: "the object did not answer" });
+
+  // Each session's totals are its own object's meter: its own rows, no one else's.
+  const countedOlder = sessionTotals(report, older);
+  const countedNewer = sessionTotals(report, newer);
+
+  expect(countedOlder.rowsRead).toBeGreaterThanOrEqual(2);
+  expect(countedNewer.rowsRead).toBeGreaterThanOrEqual(5);
+  expect(countedNewer.rowsRead).toBeGreaterThan(countedOlder.rowsRead);
+
+  // The grand total is `owner` plus every session that answered, and nothing else.
+  const own = reportTotals(report.owner);
+
+  expect(report.total.rowsRead).toBe(own.rowsRead + countedOlder.rowsRead + countedNewer.rowsRead);
+  expect(report.total.statements).toBe(
+    own.statements + countedOlder.statements + countedNewer.statements,
+  );
+  expect(report.total.rowsWritten).toBe(
+    own.rowsWritten + countedOlder.rowsWritten + countedNewer.rowsWritten,
+  );
+});
+
+it("costs owner no session read while nothing is homed", async () => {
+  await signIn();
+
+  // A spy on the storage the meter, the route and the list share, live during the read.
+  const list = await runInDurableObject(owner(), async (_, state) =>
+    vi.spyOn(state.storage, "list"),
+  );
+
+  try {
+    const response = await SELF.fetch("https://worker/api/debug/rows/all?hours=1", { headers });
+
+    expect(response.status).toBe(200);
+
+    const report = await response.json<RowsAllReport>();
+
+    expect(report.sessions).toEqual([]);
+    expect(report.truncated).toBe(false);
+    expect(report.total).toEqual(reportTotals(report.owner));
+
+    const prefixes = list.mock.calls.map(([options]) => String(options?.prefix ?? ""));
+
+    // The spy does see the route's own reads, so the negative below is not vacuous.
+    expect(prefixes).toContain(HOUR_KEY_PREFIX);
+    // No `home:` prefix is listed and no session object is asked anything: the cached gate's
+    // "nothing is homed" answers first.
+    expect(prefixes.filter((prefix) => prefix.startsWith("home:"))).toEqual([]);
+  } finally {
+    list.mockRestore();
+  }
+});
+
+it("reads the newest session objects only, and says so when it truncates", async () => {
+  const homes = Array.from({ length: 51 }, () => crypto.randomUUID());
+  const oldest = homes[0] ?? "";
+
+  await signIn();
+
+  for (const id of homes) await recordHome(id);
+
+  // One push per session, in the order recorded: the first one is the oldest.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(
+      Object.fromEntries(homes.map((id, at) => [remoteFactsKey(id), factsFor(id, 1_000 + at)])),
+    ),
+  );
+
+  const response = await SELF.fetch("https://worker/api/debug/rows/all?hours=1", { headers });
+
+  expect(response.status).toBe(200);
+
+  const report = await response.json<RowsAllReport>();
+  const ids = report.sessions.map((session) => session.id);
+
+  // The cap is 50, and it is the newest 50: the oldest session is the one left out.
+  expect(report.truncated).toBe(true);
+  expect(ids).toHaveLength(50);
+  expect(ids).not.toContain(oldest);
+  expect(ids[0]).toBe(homes.at(-1));
+}, 40_000);
+
+it("counts the key-value and RPC work a session object costs owner", async () => {
+  await signIn();
+
+  const pushed = factsFor(crypto.randomUUID());
+
+  // A push and an owner-services RPC are key-value and RPC work: no statement the SQL meter sees.
+  await owner().sessionFacts(pushed);
+  await owner().sessionFacts(pushed);
+  await owner().ownerSecrets();
+
+  await runInDurableObject(owner(), (agent) => agent["rows"].flush());
+
+  const response = await SELF.fetch("https://worker/api/debug/rows?hours=1", { headers });
+
+  expect(response.status).toBe(200);
+
+  const calls = callsOf(await response.json<RowsReport>());
+
+  // The two refused pushes and the secrets read, in the same report as the rows.
+  expect(calls["sessionFacts"]).toBe(2);
+  expect(calls["ownerServices.secrets"]).toBe(1);
+});
+
+it("flushes calls alone into the hour entry, from the alarm's one-a-minute check", async () => {
+  const publicId = crypto.randomUUID();
+
+  const stored = await runInDurableObject(sessionObject(publicId), async (agent, state) => {
+    const meter = agent["rows"];
+
+    meter.count("sessionFacts");
+    meter.count("sessionFacts");
+    meter.count("remoteStatus");
+
+    // The alarm's own check: nothing is due before a minute has passed, so the window is flushed
+    // from the same place a statement-driven flush writes its hour.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+
+    try {
+      await meter.flushIfDue();
+    } finally {
+      clock.mockRestore();
+    }
+
+    return [
+      ...(
+        await state.storage.list<{ calls: Record<string, number> }>({ prefix: HOUR_KEY_PREFIX })
+      ).values(),
+    ].map((hour) => hour.calls);
+  });
+
+  expect(stored).toEqual([{ sessionFacts: 2, remoteStatus: 1 }]);
+});

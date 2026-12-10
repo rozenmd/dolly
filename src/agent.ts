@@ -383,7 +383,13 @@ import {
   type RowProjection,
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
-import { RowsMeter } from "./rows-meter";
+import {
+  RowsMeter,
+  addTotals,
+  reportTotals,
+  type RowsAllReport,
+  type RowsAllSession,
+} from "./rows-meter";
 import { SavedSession, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -440,7 +446,7 @@ import {
   FALLBACK_ENTRY,
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
-import { homeKey, publicIdOf, sessionObjectName } from "./session-home";
+import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
   remoteActivity,
@@ -590,6 +596,19 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
   };
 }
+
+/**
+ * The most session objects `GET /api/debug/rows/all` reads, newest first: enough to measure what a
+ * deployment's session objects cost, bounded so one call cannot fan out over thousands of objects.
+ * The response says `truncated` when more exist than were read.
+ */
+const ROWS_ALL_CAP = 50;
+
+/** How many session objects that route asks at once: bounded, so one call is not a stampede. */
+const ROWS_ALL_PARALLEL = 5;
+
+/** The most `home:` keys one `storage.list` returns; every page is read, so none is left out. */
+const HOME_PAGE = 1_000;
 
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
@@ -1461,6 +1480,8 @@ export class Agent extends DurableObject<Env> {
    */
   async sessionFacts(input: SessionFacts): Promise<{ stored: boolean }> {
     this.ownerOnly();
+    // A push is key-value work only: one batched get, one put. Counted by name here, not by SQL.
+    this.rows.count("sessionFacts");
 
     // The RPC boundary: a push that does not decode as facts stores nothing.
     const facts = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
@@ -1530,6 +1551,9 @@ export class Agent extends DurableObject<Env> {
     });
 
     if (!woken) return false;
+
+    // A wake that found a wait: a status read of the child plus the waiter's commit, per wake.
+    this.rows.count("remoteTurnEnded");
 
     this.harness.resume();
     await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
@@ -1810,6 +1834,8 @@ export class Agent extends DurableObject<Env> {
     options: { stateOnly?: boolean } = {},
   ): Promise<RemoteStatus> {
     this.ownerOnly();
+    // A status read is two RPCs and some key-value reads, and no statement the meter's SQL sees.
+    this.rows.count("remoteStatus");
 
     const stub = await this.homeStub(publicId);
 
@@ -1929,6 +1955,7 @@ export class Agent extends DurableObject<Env> {
     error: string;
   }): Promise<RunFailedAnswer> {
     this.ownerOnly();
+    this.rows.count("childRunFailed");
 
     const child = input.childPublicId.trim();
     const runKey = input.runKey.trim();
@@ -2871,6 +2898,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.credential` for a session object: the stored credential, read-only. */
   ownerCredential(providerId: string) {
     this.ownerOnly();
+    this.rows.count("ownerServices.credential");
 
     return this.localOwnerServices().credential(providerId);
   }
@@ -2878,6 +2906,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.connected` for a session object. */
   ownerConnected() {
     this.ownerOnly();
+    this.rows.count("ownerServices.connected");
 
     return this.localOwnerServices().connected();
   }
@@ -2885,6 +2914,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.defaults` for a session object. */
   ownerDefaults() {
     this.ownerOnly();
+    this.rows.count("ownerServices.defaults");
 
     return this.localOwnerServices().defaults();
   }
@@ -2892,6 +2922,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.secrets` for a session object: the redaction list, and nothing else. */
   ownerSecrets() {
     this.ownerOnly();
+    this.rows.count("ownerServices.secrets");
 
     return this.localOwnerServices().secrets();
   }
@@ -11633,6 +11664,93 @@ export class Agent extends DurableObject<Env> {
     this.ownerOnly();
 
     return this.rows.report(hours);
+  }
+
+  /**
+   * The rows one session object read and wrote, per UTC hour, for the owner-only
+   * `GET /api/debug/rows/:id` route: the same meter as `owner` (rows-meter.ts), answering about the
+   * storage of this object alone. The report never leaves the object that produced it, and nothing
+   * asks unless the route is called for a session whose home is recorded.
+   */
+  sessionRowsReport(hours: number) {
+    this.sessionOnly();
+
+    return this.rows.report(hours);
+  }
+
+  /**
+   * Every object's rows for the owner-only `GET /api/debug/rows/all` route: this object's own
+   * report, one entry per session object `owner` recorded a home for (newest first, at most
+   * `ROWS_ALL_CAP` of them, so `truncated` says what was left out), and the grand total over all of
+   * them. Each object is asked a batch at a time (`ROWS_ALL_PARALLEL`) and one that fails is listed
+   * with its error, never thrown. It runs only when the route is called: no timer, no alarm, and
+   * nothing is stored. With nothing homed it reads no `home:` key at all (`remoteSessionIds`).
+   */
+  async allRowsReport(hours: number): Promise<RowsAllReport> {
+    this.ownerOnly();
+
+    const owner = await this.rows.report(hours);
+    const homes = await this.remoteSessionIds();
+    const chosen = homes.slice(0, ROWS_ALL_CAP);
+    const sessions: RowsAllSession[] = [];
+
+    for (let at = 0; at < chosen.length; at += ROWS_ALL_PARALLEL)
+      sessions.push(
+        ...(await Promise.all(
+          chosen.slice(at, at + ROWS_ALL_PARALLEL).map((id) => this.sessionRows(id, hours)),
+        )),
+      );
+
+    const total = reportTotals(owner);
+
+    for (const session of sessions) if ("totals" in session) addTotals(total, session.totals);
+
+    return { hours, owner, sessions, total, truncated: homes.length > chosen.length };
+  }
+
+  /**
+   * The session objects `owner` recorded a home for, newest first: its own `home:` records, ordered
+   * by the `updatedAt` of the facts each object pushed (an id that has never pushed sorts last, by
+   * id). An id whose record does not name exactly its own object is skipped, as the routing gate
+   * skips it (session-home.ts): a misrecorded home must never be asked about a session.
+   *
+   * The gate's cached answer comes first, so while nothing is homed this reads no key.
+   */
+  private async remoteSessionIds(): Promise<string[]> {
+    if (!(await this.homesExist())) return [];
+
+    const records = new Map<string, string>();
+    let start: string | undefined;
+
+    do {
+      const page: Map<string, string> = await this.ctx.storage.list<string>({
+        prefix: HOME_KEY_PREFIX,
+        startAfter: start,
+        limit: HOME_PAGE,
+      });
+
+      for (const [key, home] of page) records.set(key.slice(HOME_KEY_PREFIX.length), home);
+
+      start = page.size === HOME_PAGE ? [...page.keys()].at(-1) : undefined;
+    } while (start);
+
+    const facts = (await this.remoteFacts.view(this.homesRecorded === true))?.facts ?? [];
+    const updatedAt = new Map(facts.map((one) => [one.publicId, one.row.updatedAt]));
+
+    return [...records]
+      .flatMap(([publicId, home]) => (home === sessionObjectName(publicId) ? [publicId] : []))
+      .sort((a, b) => (updatedAt.get(b) ?? 0) - (updatedAt.get(a) ?? 0) || a.localeCompare(b));
+  }
+
+  /** One session object's totals for `rows/all`, or the error it answered with. */
+  private async sessionRows(id: string, hours: number): Promise<RowsAllSession> {
+    try {
+      const report = await this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsReport(hours);
+
+      return { id, totals: reportTotals(report) };
+    } catch (error) {
+      return { id, error: exceptionDetails(error).message };
+    }
   }
 
   transcript(id: string) {

@@ -17,9 +17,12 @@ import { exceptionDetails } from "./diagnostics";
  * from a timer: the object is never kept awake for it, and an unflushed window is lost on eviction
  * (at most about a minute of counts).
  *
- * Key-value storage calls (`ctx.storage.get/put/list/delete`) are NOT counted: they are made from
- * hundreds of call sites in the object, so covering them would mean threading a wrapped storage
- * everywhere; this meter only counts what goes through `storage.sql`.
+ * Key-value storage calls (`ctx.storage.get/put/list/delete`) are mostly NOT counted: they are made
+ * from hundreds of call sites in the object, so covering them would mean threading a wrapped storage
+ * everywhere; this meter counts what goes through `storage.sql`. The few calls the session-object
+ * programme adds to a hot path — `owner`'s `sessionFacts` pushes, the `status` RPC it serves and the
+ * owner-services RPCs a session object borrows — are counted by name with `count()`, in the same
+ * window, hour entry and report.
  */
 
 /** Statements and rows for one caller, statement description, flush window or hour. */
@@ -28,6 +31,14 @@ export type RowsCounters = {
   rowsRead: number;
   rowsWritten: number;
 };
+
+/**
+ * Non-SQL work counted in the same window and hour: the key-value calls and the RPCs `owner`
+ * serves for session objects. They are billed as rows too, and no SQL cursor can see them, so they
+ * are counted by name where the call is made (`count`). Names are a handful of literals in
+ * agent.ts, never anything a request carries, so the map cannot grow with traffic.
+ */
+export type RowsCallCounts = Record<string, number>;
 
 /** One `${caller}|${statement}` bucket. */
 export type RowsKeyCounters = RowsCounters & {
@@ -42,6 +53,8 @@ export type RowsLogLine = {
   event: "rows_read";
   window_s: number;
   total: RowsCounters;
+  /** The non-SQL calls counted in the same window, by name. */
+  calls: RowsCallCounts;
   top: RowsKeyCounters[];
   other: RowsCounters;
 };
@@ -54,6 +67,8 @@ export type RowsHour = {
   /** Keys past the cap, summed, so `keys` + `other` still add up to `total`. */
   other: RowsCounters;
   keys: RowsKeyCounters[];
+  /** The non-SQL calls counted that hour, by name: the key-value and RPC cost rows miss. */
+  calls: RowsCallCounts;
 };
 
 /** The debug route's response: the retained hours, oldest first. */
@@ -64,11 +79,36 @@ export type RowsReport = {
   hours: RowsHour[];
 };
 
+/** One object's totals over a whole window: every hour's counters summed and calls added up. */
+export type RowsTotals = RowsCounters & { calls: RowsCallCounts };
+
+/** One session object's entry in `GET /api/debug/rows/all`: its totals, or why it did not answer. */
+export type RowsAllSession = { id: string; totals: RowsTotals } | { id: string; error: string };
+
+/**
+ * What `GET /api/debug/rows/all` answers: `owner`'s own report, one entry per session object it
+ * recorded a home for, and the grand total over all of them. Nothing here is stored: the route
+ * asks the objects it names, and only when it is called.
+ */
+export type RowsAllReport = {
+  /** The window asked for, in hours (1–48). */
+  hours: number;
+  owner: RowsReport;
+  /** The session objects read, newest first; one that failed carries `error` instead of `totals`. */
+  sessions: RowsAllSession[];
+  /** `owner` plus every session object that answered. */
+  total: RowsTotals;
+  /** True when more session objects exist than were read: the newest `ROWS_ALL_CAP` are read. */
+  truncated: boolean;
+};
+
 /** The window's counters so far, without flushing them. For tests and diagnostics. */
 export type RowsSnapshot = {
   since: number;
   windowStart: number;
   keys: RowsKeyCounters[];
+  /** The non-SQL calls counted in the window so far, by name. */
+  calls: RowsCallCounts;
 };
 
 /** One hour's aggregate as stored: numbers and plain objects, in ONE key-value entry. */
@@ -78,6 +118,8 @@ type StoredHour = {
   total: RowsCounters;
   other: RowsCounters;
   keys: RowsKeyCounters[];
+  /** Absent from an entry written before calls were counted. */
+  calls?: RowsCallCounts;
 };
 
 /** A statement being consumed: its counters grow as its cursor is iterated. */
@@ -92,6 +134,7 @@ type PendingCursor = {
 type PendingWindow = {
   keys: RowsKeyCounters[];
   total: RowsCounters;
+  calls: RowsCallCounts;
   since: number;
 };
 
@@ -143,6 +186,31 @@ const sum = (entries: readonly RowsCounters[]): RowsCounters => {
 
   return total;
 };
+
+/** The empty totals one object's window is summed into. */
+export const zeroTotals = (): RowsTotals => ({ ...NO_COUNTERS, calls: {} });
+
+/** Add `from` into `into`: how `GET /api/debug/rows/all` builds its grand total. */
+export function addTotals(into: RowsTotals, from: RowsTotals) {
+  add(into, from);
+
+  for (const [name, count] of Object.entries(from.calls))
+    into.calls[name] = (into.calls[name] ?? 0) + count;
+}
+
+/** A report's window totals: every hour's counters summed and its calls added together. */
+export function reportTotals(report: RowsReport): RowsTotals {
+  const total = zeroTotals();
+
+  for (const hour of report.hours) {
+    add(total, hour.total);
+
+    for (const [name, count] of Object.entries(hour.calls))
+      total.calls[name] = (total.calls[name] ?? 0) + count;
+  }
+
+  return total;
+}
 
 const byRowsRead = (a: RowsCounters, b: RowsCounters) =>
   b.rowsRead - a.rowsRead || b.statements - a.statements;
@@ -252,6 +320,8 @@ export class RowsMeter {
   private readonly target: DurableObjectStorage;
   private readonly labels = new AsyncLocalStorage<string>();
   private readonly counts = new Map<string, RowsCounters>();
+  /** Non-SQL calls counted in this window, by name (see `count`). */
+  private readonly calls = new Map<string, number>();
   private readonly descriptions = new Map<string, string>();
   private readonly pending: PendingCursor[] = [];
   private readonly openedAt = Date.now();
@@ -296,13 +366,29 @@ export class RowsMeter {
       since: this.openedAt,
       windowStart: this.windowStart,
       keys: [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts })),
+      calls: Object.fromEntries(this.calls),
     };
+  }
+
+  /**
+   * Count one call that the SQL cursor cannot see: one key-value entry read or written, or one RPC
+   * `owner` serves for a session object. One Map write, no storage, no log line of its own: it is
+   * flushed with the window's statements, from the next one or from the alarm's one-a-minute check.
+   */
+  count(name: string): void {
+    try {
+      this.closeHour();
+
+      this.calls.set(name, (this.calls.get(name) ?? 0) + 1);
+    } catch {
+      // Counting never changes what a call does.
+    }
   }
 
   /**
    * Close the window: log one line, and queue it for its UTC hour's stored aggregate. Called from
    * the next counted statement after a minute (or at an hour boundary), and from the alarm; a
-   * no-op when empty.
+   * no-op when nothing was counted.
    */
   flush(): Promise<void> {
     try {
@@ -311,11 +397,13 @@ export class RowsMeter {
       // A counter that cannot be read any more is dropped, never an error for the caller.
     }
 
-    if (!this.counts.size) return this.queued.length ? this.drain() : this.writing;
+    if (!this.counts.size && !this.calls.size)
+      return this.queued.length ? this.drain() : this.writing;
 
     const at = Date.now();
     const since = this.windowStart;
     const keys = [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts }));
+    const calls = Object.fromEntries(this.calls);
     const total = sum(keys);
     const sorted = [...keys].sort(byRowsRead);
     const top = sorted.slice(0, TOP_KEYS);
@@ -323,6 +411,7 @@ export class RowsMeter {
     const window = Math.max(1, Math.round((at - since) / 1000));
 
     this.counts.clear();
+    this.calls.clear();
     this.windowStart = at;
 
     // One line, no per-statement or per-row logging.
@@ -331,12 +420,13 @@ export class RowsMeter {
         event: "rows_read",
         window_s: window,
         total,
+        calls,
         top,
         other,
       } satisfies RowsLogLine),
     );
 
-    this.queued.push({ keys: sorted, total, since });
+    this.queued.push({ keys: sorted, total, calls, since });
 
     return this.drain();
   }
@@ -346,7 +436,11 @@ export class RowsMeter {
    * couple of seconds while the session list fills or drains, and each one must not log or write.
    */
   flushIfDue(): Promise<void> {
-    if (!this.counts.size || Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return this.writing;
+    if (
+      (!this.counts.size && !this.calls.size) ||
+      Date.now() - this.windowStart < FLUSH_INTERVAL_MS
+    )
+      return this.writing;
 
     return this.flush();
   }
@@ -368,6 +462,7 @@ export class RowsMeter {
         total: entry.total,
         other: entry.other ?? { ...NO_COUNTERS },
         keys: [...entry.keys].sort(byRowsRead).slice(0, MAX_KEYS),
+        calls: entry.calls ?? {},
       });
     }
 
@@ -389,12 +484,7 @@ export class RowsMeter {
 
       // The window at an hour boundary closes where it was counted, even when a flush just left
       // it empty: the next hour starts clean before this statement is recorded.
-      const at = Date.now();
-
-      if (hourStart(at) !== hourStart(this.windowStart)) {
-        if (this.counts.size) void this.flush();
-        else this.windowStart = at;
-      }
+      this.closeHour();
 
       key = `${this.labels.getStore() ?? "unscoped"}|${this.describe(query)}`;
     } catch {
@@ -594,7 +684,7 @@ export class RowsMeter {
         if (!window) break;
 
         try {
-          await this.store(window.keys, window.total, window.since);
+          await this.store(window.keys, window.total, window.calls, window.since);
         } catch (error) {
           console.warn("rows_meter_write_failed", {
             event: "rows_meter_write_failed",
@@ -613,10 +703,24 @@ export class RowsMeter {
     void this.flush();
   }
 
+  /**
+   * Start a new window when the UTC hour moved, so a window never spans a boundary and every count
+   * is stored under the hour it was counted in. Statements and counted calls both call this.
+   */
+  private closeHour(): void {
+    const at = Date.now();
+
+    if (hourStart(at) === hourStart(this.windowStart)) return;
+
+    if (this.counts.size || this.calls.size) void this.flush();
+    else this.windowStart = at;
+  }
+
   /** Merge a closed window into its hour's one key-value entry, then prune old hours. */
   private async store(
     keys: readonly RowsKeyCounters[],
     total: RowsCounters,
+    calls: RowsCallCounts,
     since: number,
   ): Promise<void> {
     // The window's own hour: a window flushed after a boundary still belongs where it was counted.
@@ -630,11 +734,16 @@ export class RowsMeter {
       total: { ...NO_COUNTERS },
       other: { ...NO_COUNTERS },
       keys: [],
+      calls: {},
     };
 
     merged.other ??= { ...NO_COUNTERS };
     add(merged.total, total);
     merged.since = Math.min(merged.since, since);
+
+    const counted = (merged.calls ??= {});
+
+    for (const [name, count] of Object.entries(calls)) counted[name] = (counted[name] ?? 0) + count;
 
     for (const entry of keys) {
       const known = merged.keys.find((one) => one.key === entry.key);
