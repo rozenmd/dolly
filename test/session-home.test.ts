@@ -1252,18 +1252,28 @@ describe("nothing per-session still refuses on owner", () => {
     expect(refusedRoutes).toEqual([]);
 
     const { env, served } = fakeAgent(new Homes().record(S90001));
+    const home = sessionObjectName(S90001);
+    const statuses: number[] = [];
 
-    // Every one of them reaches the object that hosts the session instead, never `owner`.
+    // Every one of them reaches the object that hosts the session instead, never `owner`. A route
+    // whose body or query is only a placeholder here answers 400 before it routes, so the count is
+    // the routes that got past validation — each of those reaches exactly one object, the home.
     for (const [method, path] of servedRoutes) {
       const init: RequestInit = { method };
 
       if (method === "POST" || method === "PUT")
         init.body = JSON.stringify({ content: "hello", requestId: crypto.randomUUID() });
 
-      await call(env, ownerRoute(path).replaceAll(S90002, S90001), init);
+      // The events route checks the upgrade before it routes a request: a plain GET answers 426
+      // without ever asking where the session lives.
+      if (path.endsWith("/events")) init.headers = { Upgrade: "websocket" };
+
+      statuses.push((await call(env, ownerRoute(path).replaceAll(S90002, S90001), init)).status);
     }
 
     expect(served.map(({ object }) => object)).not.toContain("owner");
+    expect(new Set(served.map(({ object }) => object))).toEqual(new Set([home]));
+    expect(served).toHaveLength(statuses.filter((status) => status < 400).length);
   });
 });
 

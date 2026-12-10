@@ -244,7 +244,7 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   expect(await owner().homeOf(grand.id)).toBe(sessionObjectNameOf(grand.id));
 }, 60_000);
 
-it("publishes a grandchild's row after the remote parent records it, and asks that parent", async () => {
+it("publishes a grandchild's row only once the remote parent's registry holds it", async () => {
   mockFetch(async () => answer("Ran once"));
 
   await owner().setSessionObjects(true);
@@ -274,7 +274,9 @@ it("publishes a grandchild's row after the remote parent records it, and asks th
   // While it is unpublished nothing is pushed: a row nobody could cancel must not appear.
   expect(await owner().remoteFact(publicId)).toBeUndefined();
 
-  // The child repairs the publication itself, from the relayed answer, when its first run ends.
+  // The child repairs the publication itself, from the relayed answer. Here the only path that can
+  // run it is the end of its first turn: the object is not restarted, and nothing reads its status,
+  // so the start-up and status-read repairs cannot have fired.
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
     .toBe(true);
@@ -306,6 +308,10 @@ it("keeps a grandchild hidden when the remote parent never recorded it", async (
 
   // No row, and the child's own repair asks the parent's registry — which does not hold it.
   expect(await owner().recordsChild(created.publicId)).toBe(false);
+
+  // Publishing it is refused at the boundary rather than answered as success — the call a session
+  // object's `publish` forward makes — so a begun child nobody can cancel never appears.
+  expect(await refusal(owner().publishRemote(created.publicId))).toContain("registry does not hold");
 
   await expect
     .poll(

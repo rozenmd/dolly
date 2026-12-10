@@ -1398,9 +1398,11 @@ export class Agent extends DurableObject<Env> {
         parent: async (publicId) => {
           const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
 
-          // A session object cannot spawn, so its parent is one of this object's conversations;
-          // anything else has nobody here to escalate to, and the watch goes to the owner.
-          if (parent === undefined || !/^\d+$/.test(parent)) return undefined;
+          // A session object in this programme can spawn, so its parent may itself be hosted: a
+          // public id here names no conversation this object can ask, and the rung is skipped (the
+          // watch goes to the owner, which is the same message one rung later). A decimal parent is
+          // still one of this object's conversations.
+          if (parent === undefined || !isLocalConversationId(parent)) return undefined;
 
           // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
           return Number(parent) as ConversationId;
@@ -2100,7 +2102,7 @@ export class Agent extends DurableObject<Env> {
     // itself. Both an old and a new URL alias have the forward `session:<UUID>` key, so one
     // batched read of just the allowlist's UUID entries resolves it: bounded by the 20-entry cap,
     // never a scan of every alias, and skipped when the list names only conversation ids.
-    const urls = setting.parents.filter((parent) => !/^\d+$/.test(parent));
+    const urls = setting.parents.filter((parent) => !isLocalConversationId(parent));
 
     if (urls.length === 0) return false;
 
@@ -2722,6 +2724,15 @@ export class Agent extends DurableObject<Env> {
     const id = parsePublicId(publicId);
 
     if (id === undefined) return;
+
+    // #315's invariant, at the boundary: a child publishes only once its parent's registry holds
+    // it. `Coordination` calls this right after that commit, but this method is reachable by any
+    // session object (it is the forward `remoteSessions().publish` makes), so a begun child whose
+    // parent never recorded it must not be publishable at all — a row nobody could cancel. A
+    // refusal throws: the spawn's publish step reports the failure instead of answering success for
+    // a publication that did not happen, and a retried spawn publishes it once it is recorded.
+    if (!(await this.recordsChild(id)))
+      throw new Error(`The parent's registry does not hold ${id}, so it cannot be published`);
 
     const stub = await this.homeStub(id);
 
@@ -8110,8 +8121,9 @@ export class Agent extends DurableObject<Env> {
    * through the anchor task its parent created, so its record names the parent conversation.
    *
    * A session hosted in its own object has no conversation here: `owner` recorded who spawned it
-   * (`child-parent:<public id>`), and that parent is one of this object's sessions — a session
-   * object cannot spawn — so its public ID is that parent's conversation ID.
+   * (`child-parent:<public id>`), and that value is a conversation id only when this object hosts
+   * the parent too. A public id names a session in an object of its own, which has no conversation
+   * here, so there is no owner to name.
    */
   private sessionParent(session: PullOwner): Promise<PullOwner | undefined> {
     if (Schema.is(Schema.String)(session))
