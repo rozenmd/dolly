@@ -489,9 +489,11 @@ import { HOME_KEY_PREFIX, homeKey } from "./session-home";
 import {
   sessionDirKey,
   sessionDirRecord,
+  type SessionDirEntry,
   type SessionDirRecord,
   type SessionObjectHome,
 } from "./session-directory";
+import { sessionOriginKey, type SessionOriginRecord } from "./session-origin";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -718,12 +720,14 @@ type SessionCreation = {
    */
   claim: (publicId: PublicSessionId) => SessionClaim;
   /**
-   * The parent this session reports to, recorded under `child-parent:<public id>`. Required: a
-   * session in its own object is created for a parent today, and a creation with no parent cannot
-   * work — `owner.sessionFacts` refuses a push whose id has no recorded `child-parent:`, so such a
-   * session would never get a row. The creation path that adds the first parentless kind makes this
-   * optional together with that facts path (and publishes the session itself: it is recorded in no
-   * parent's registry, so it has no registry commit to wait for — session-remote.ts's `publish`).
+   * The parent this session reports to, recorded under `child-parent:<public id>`. Required: every
+   * session in its own object is created for a parent today, and `owner.sessionFacts` accepts a push
+   * whose id has no recorded parent only when `owner` itself created the session (its
+   * `session-origin:` record, session-origin.ts), which no `SessionCreation` writes yet — so a
+   * creation with no parent and no origin record would never get a row. The creation path that adds
+   * the first parentless kind makes this optional, writes that record in the same put as the home,
+   * and publishes the session itself: it is recorded in no parent's registry, so it has no registry
+   * commit to wait for (session-remote.ts's `publish`).
    */
   parent: string;
   /**
@@ -1114,8 +1118,9 @@ function chiefChildFacts(
 
 /**
  * What a session in an object of its own can be, as its own record says it: the object-hosted half
- * of `SessionDirRecord`'s `kind`, so a kind added to the record widens this with it. `web` is not
- * one — a session `owner` hosts lives in `owner`.
+ * of `SessionDirRecord`'s `kind`, so a kind added to the record widens this with it. `web` is one of
+ * them: a session `owner` hosts is web, and so is one `owner` created in an object of its own with
+ * no parent (its `session-origin:` record, session-origin.ts) — the record's `home` says which.
  */
 type SessionObjectKind = Extract<SessionDirRecord, { home: SessionObjectHome }>["kind"];
 
@@ -1125,6 +1130,7 @@ type SessionObjectKind = Extract<SessionDirRecord, { home: SessionObjectHome }>[
  * to compile, instead of the new kind being silently recorded as the wrong one.
  */
 const SESSION_OBJECT_KINDS = {
+  web: true,
   worker: true,
 } as const satisfies Readonly<Record<SessionObjectKind, true>>;
 
@@ -1135,8 +1141,11 @@ const SESSION_OBJECT_KINDS = {
  * decision about what `owner` may keep from it: a kind this build knows is returned, and everything
  * else — no kind at all (an object built before the field existed), a kind this build does not know
  * (an object built for a kind this build predates), or a value that never parsed as a string — is
- * undefined. The caller drops that from the value it stores and records the session as a worker, so
- * no string an unauthenticated push chose is ever stored, and the row is kept either way.
+ * undefined. The caller drops that from the value it stores, so no string an unauthenticated push
+ * chose is ever stored as something else, and the row is kept either way.
+ *
+ * What the value may decide is narrower than what it may name: the directory record's `kind` is
+ * built from `owner`'s own evidence (`firstFactsDirectory`), never from this field alone.
  *
  * The value is already parsed as a string at the RPC boundary (`sessionFacts`); `Object.hasOwn`
  * rather than `in` is what keeps a name like `toString` from being mistaken for a kind this build has.
@@ -1151,27 +1160,52 @@ function statedSessionKind(kind: string | undefined): SessionObjectKind | undefi
 
 /**
  * The directory record a session object's first facts push writes: its home from its public id, the
- * kind that push stated when this build knows it (a worker otherwise, the only kind that can be
- * silent about it), the parent `owner` recorded in `child-parent:` when that is a public id, and
- * `owner`'s instant at that push — when the object first reported, not when the spawn was claimed
- * (session-directory.ts).
+ * kind `owner` can tell, and `owner`'s instant at that push — when the object first reported, not
+ * when the session was created (session-directory.ts).
+ *
+ * Where the session came from is `owner`'s own record, and it decides what the record says:
+ *
+ * - a `child-parent:` value means a parent spawned it, so it is a worker whatever its push states
+ *   (`web` is not a kind a spawn can be: `owner` only records that for a session it created itself),
+ *   and the parent is named when that value is a public id;
+ * - no parent, and a `session-origin:` value (session-origin.ts): `owner` created this session
+ *   itself, in an object of its own, with no parent. The record is `web`, its `orchestrator` comes
+ *   from that value, and it names no parent. The push's own `kind` cannot change it: the push carries
+ *   no caller identity, and this record is the one `owner` can prove.
  */
 function firstFactsDirectory(
   publicId: PublicSessionId,
-  parent: string,
+  recorded: { parent: string } | { origin: SessionOriginRecord },
   kind: SessionObjectKind | undefined,
 ) {
-  const parentPublicId = parsePublicId(parent);
+  const createdAt = Date.now();
 
-  return {
-    publicId,
-    record: sessionDirRecord({
-      publicId,
-      kind: kind ?? "worker",
-      ...(parentPublicId !== undefined && { parent: parentPublicId }),
-      createdAt: Date.now(),
-    }),
-  };
+  // The web session `owner` created itself, with no parent: its kind and its flag are that record's.
+  const origin = "origin" in recorded ? recorded.origin : undefined;
+
+  // The parent a spawn recorded, when it is one `owner` can name outside itself.
+  const parentPublicId = "parent" in recorded ? parsePublicId(recorded.parent) : undefined;
+
+  // A kind the push states and this build knows, except `web`: a spawned session is a worker.
+  const spawned: "worker" = kind === undefined || kind === "web" ? "worker" : kind;
+
+  const entry: SessionDirEntry =
+    origin === undefined
+      ? {
+          kind: spawned,
+          publicId,
+          ...(parentPublicId !== undefined && { parent: parentPublicId }),
+          createdAt,
+        }
+      : {
+          kind: origin.kind,
+          publicId,
+          inObject: true,
+          createdAt,
+          ...(origin.orchestrator === true && { orchestrator: true }),
+        };
+
+  return { publicId, record: sessionDirRecord(entry) };
 }
 
 /**
@@ -2512,8 +2546,11 @@ export class Agent extends DurableObject<Env> {
    * conversation for a remote session, so the object sends the row it built from its own
    * conversation, whether it runs, and what it is doing.
    *
-   * Guarded by the recorded home: the id must have a `child-parent:` and a `home:` naming exactly
-   * its own object (`session-<public id>`), both read in one batched get. The contract's
+   * Guarded by the recorded home, and by where the session came from: the id must have a `home:`
+   * naming exactly its own object (`session-<public id>`), and either a `child-parent:` — a parent
+   * spawned it — or a `session-origin:` record, which says `owner` created it itself with no parent
+   * (session-origin.ts). All of them are read in one batched get, so the second route costs the push
+   * one more key in a read that already happens, never a storage operation. The contract's
    * `RemoteFacts.save` keeps one key per remote session and writes only a strictly newer `seq`, so
    * a duplicate, a retry or an out-of-order push changes nothing. A kept push then bumps the list
    * and feed exactly as a local row change does, with the row projection the sidebar can apply
@@ -2524,7 +2561,9 @@ export class Agent extends DurableObject<Env> {
    * and answers whether that step ran (`woke`). A resend of the same `seq` is not stored again and
    * bumps nothing, but it runs the wake step again: the previous instance may have been cut off
    * between the write and the wake. The waiter's commit requires the exact task that was waiting,
-   * so a wait woken by the first attempt cannot be woken or committed twice.
+   * so a wait woken by the first attempt cannot be woken or committed twice. A session `owner`
+   * created itself has no parent to wake: it answers `woke: true` without a step, as a stop with no
+   * wait registered does.
    */
   async sessionFacts(input: SessionFacts): Promise<SessionFactsAnswer> {
     this.ownerOnly();
@@ -2542,12 +2581,15 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined) return { stored: false };
 
-    // One batched read, three keys: the parent is the authorization (a home with no recorded parent
-    // was never spawned here), the home proves the id names this exact object rather than another
-    // one, and the chief record is what a chief-spawned row is compared against (see below).
-    const recorded = await this.ctx.storage.get<string | ChiefRecord>([
+    // One batched read, four keys: the parent is one authorization (a home with no recorded parent
+    // and no origin record was never created here), the origin record is the other (a session
+    // `owner` created itself, with no parent), the home proves the id names this exact object rather
+    // than another one, and the chief record is what a chief-spawned row is compared against (see
+    // below).
+    const recorded = await this.ctx.storage.get<string | ChiefRecord | SessionOriginRecord>([
       remoteParentKey(publicId),
       homeKey(publicId),
+      sessionOriginKey(publicId),
       CHIEF_KEY,
     ]);
 
@@ -2555,14 +2597,27 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId)) as string | undefined;
     // SAFETY: `homeKey` holds the session object's name, a string.
     const home = recorded.get(homeKey(publicId)) as string | undefined;
+    // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
+    const origin = recorded.get(sessionOriginKey(publicId)) as SessionOriginRecord | undefined;
     // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
     const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
 
-    if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
+    // Where this session came from, from `owner`'s own records only: a recorded parent, or `owner`'s
+    // record that it created the session itself with none. Neither, and the push is refused exactly
+    // as it always was for an id no spawn recorded a home for.
+    const provenance =
+      parent !== undefined
+        ? ({ parent } as const)
+        : origin !== undefined
+          ? ({ origin } as const)
+          : undefined;
+
+    if (home !== sessionObjectName(publicId) || provenance === undefined) return { stored: false };
 
     // The row id the parent is listed under: the delta carries it, and it is how the chief-child
-    // exception is decided. Cached per parent in `owner`, so a repeat push reads nothing.
-    const parentId = await this.sidebarParentOf(parent);
+    // exception is decided. Cached per parent in `owner`, so a repeat push reads nothing. A session
+    // with no parent has no row to nest under, so there is nothing to resolve.
+    const parentId = parent === undefined ? undefined : await this.sidebarParentOf(parent);
 
     // The session object redacted what it sent with its own borrow: the facts/activity loop's copy
     // can be a minute old, so a credential saved or rotated since could slip through. `owner` is
@@ -2574,7 +2629,7 @@ export class Agent extends DurableObject<Env> {
     // stored, so `owner` never keeps a string an unauthenticated push chose. That is also what keeps
     // `redactFacts`' contract — every string a session object put in the push is masked — true for
     // this field without masking it: the only value that can reach the stored facts is a kind this
-    // build knows ("worker" today), and no kind's name is secret text.
+    // build knows (`web` or `worker`), and no kind's name is secret text.
     const { kind: stated, ...rest } = pushed;
 
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
@@ -2629,9 +2684,11 @@ export class Agent extends DurableObject<Env> {
 
     // The session's directory record, built only for the session's first push: a later push compares
     // `known` and does nothing else here. It rides the put that stores those facts, so a record never
-    // precedes the session it describes, and its kind is the one this session stated for itself —
-    // narrowed above, so a kind this build cannot record is a worker (session-directory.ts).
-    const directory = known === undefined ? firstFactsDirectory(publicId, parent, kind) : undefined;
+    // precedes the session it describes, and its `kind` comes from `owner`'s own record of where the
+    // session came from — the parent it recorded, or the origin record it wrote when it created the
+    // session itself — never from the push (session-directory.ts).
+    const directory =
+      known === undefined ? firstFactsDirectory(publicId, provenance, kind) : undefined;
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
@@ -2669,6 +2726,11 @@ export class Agent extends DurableObject<Env> {
 
     if (facts.running || current === undefined || current.seq !== facts.seq)
       return { stored: saved.stored };
+
+    // A session `owner` created itself has no parent, so there is no parent's wait to wake and no
+    // object to relay the stop to: the step ran and had nothing to do, which is what a stop with no
+    // wait registered answers.
+    if (parent === undefined) return { stored: saved.stored, woke: true };
 
     try {
       // A decimal `child-parent:` is a conversation here and wakes in this object, under the cutoff
@@ -3082,11 +3144,14 @@ export class Agent extends DurableObject<Env> {
    * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
    * the sidebar.
    *
-   * This is the parented creation path's publication step: every session in its own object is created
-   * with a parent (`SessionCreation.parent`), that parent recorded it, and this is how it is told. A
-   * session with no parent cannot be created today, which is why the registry check below is
-   * unconditional; the creation path that adds one changes that first, then publishes the session
-   * itself and makes `parent` optional (session-remote.ts's `publish`).
+   * This is the parented creation path's publication step: a session in its own object that a parent
+   * spawned is created with a parent (`SessionCreation.parent`), that parent recorded it, and this is
+   * how it is told. A session with no parent is created by `owner` itself (session-origin.ts), so it
+   * is in no parent's registry and its creator publishes it: the origin record is the evidence that
+   * `owner` brought it into being, exactly as the registry commit is for a spawned child. Nothing
+   * creates such a session yet; the creation path that does adds its publication repair (a session
+   * object cannot ask `recordsChild` for one — that is `healPublication`'s path for a spawned child —
+   * so its creator re-publishes it, from the claim that created it).
    *
    * A rejection is the spawn's to report, never swallowed here: the child may have restarted
    * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
@@ -3112,7 +3177,12 @@ export class Agent extends DurableObject<Env> {
     // parent never recorded it must not be publishable at all — a row nobody could cancel. A
     // refusal throws: the spawn's publish step reports the failure instead of answering success for
     // a publication that did not happen, and a retried spawn publishes it once it is recorded.
-    if (!(await this.recordsChild(id)))
+    //
+    // A session `owner` created itself has no registry to be in, so the second half of the same
+    // invariant is `owner`'s own origin record: it exists only for a session `owner` brought into
+    // being, read from `owner`'s storage, never from the caller's word about itself. One more get,
+    // paid only when the registry does not hold the id — a spawned child's publish reads neither.
+    if (!(await this.recordsChild(id)) && !(await this.ownedOrigin(id)))
       throw new Error(`The parent's registry does not hold ${id}, so it cannot be published`);
 
     const stub = await this.homeStub(id);
@@ -3122,6 +3192,16 @@ export class Agent extends DurableObject<Env> {
     const answer = await stub.published();
 
     if ("error" in answer) throw new Error(answer.error);
+  }
+
+  /**
+   * `owner`'s own record that it created this session itself, in an object of its own with no parent
+   * (`session-origin:<public id>`): the evidence a parentless session is published on, and the record
+   * its directory `kind` and MCP/dolly origin come from. One key read; undefined for every session a
+   * parent spawned.
+   */
+  private async ownedOrigin(publicId: PublicSessionId): Promise<SessionOriginRecord | undefined> {
+    return await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
   }
 
   /**
@@ -4674,6 +4754,10 @@ export class Agent extends DurableObject<Env> {
    * most one check is in flight. The cost is one small RPC and one parent-registry read, paid only
    * by an unpublished session when it starts and when its first run ends; a failed check is retried
    * at the next of those, and nothing is stored unless the record is there.
+   *
+   * A session `owner` created itself has no parent's registry to be repaired from, so this path never
+   * publishes one: its creator does, and the creation path that adds one brings its own repair (see
+   * `publishRemote`).
    */
   private healPublication(): Promise<void> {
     const adopted = this.adopted;
@@ -5599,8 +5683,9 @@ export class Agent extends DurableObject<Env> {
   /**
    * What a session object may use of the owner's MCP servers, resolved here and failing closed: a
    * session object has no origin and no automation run of its own (`sessionOrigin` there always
-   * reads "web" and `AutomationRunDoc` is never written), so the answer comes from the session that
-   * spawned it — walked through `owner`'s own records — and anything unresolvable allows none.
+   * reads "web" and `AutomationRunDoc` is never written), so the answer comes from what `owner`
+   * recorded about where the session came from — walked through `owner`'s own records — and anything
+   * unresolvable allows none.
    */
   private async workerScope(publicId: string): Promise<InheritedMcpScope> {
     const id = parsePublicId(publicId);
@@ -5613,10 +5698,14 @@ export class Agent extends DurableObject<Env> {
 
     // Only a session the owner starts from the web app gets MCP: a GitHub- or Slack-started parent
     // can be steered by other people, and a review is read-only. Its automation run, when it has
-    // one, decides which servers.
+    // one, decides which servers. A run belongs to a conversation here, and a session `owner`
+    // created in its own object has none, so it is scoped as a web-started session with no run: every
+    // server.
     if (host !== undefined && host.origin?.kind === "web") {
-      const run = (await this.harness.snapshot(AutomationRunDoc, host.parent, BACKGROUND_CONTEXT))
-        ?.run;
+      const run =
+        "parent" in host
+          ? (await this.harness.snapshot(AutomationRunDoc, host.parent, BACKGROUND_CONTEXT))?.run
+          : undefined;
 
       scope = !run ? {} : run.mcpServers.length ? { allow: run.mcpServers } : false;
     }
@@ -5663,19 +5752,28 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * What started a session object's session, from `owner`'s own records: `child-parent:<public id>`,
-   * written when it minted the caller's home, names the session that spawned it, and a spawned
-   * session's origin is its root's — the rule `sessionOrigin` applies to a local child, while a
-   * hosted session has no conversation here to read it from. The one walk every owner-side question
-   * about a hosted caller takes (`selfQueryFor` and the MCP scope differ only in the predicate they
-   * apply to `origin`).
+   * What started a session object's session, from `owner`'s own records.
    *
-   * Undefined for an id that is not a public id, an object `owner` did not spawn, or a parent that
+   * `child-parent:<public id>`, written when it minted the caller's home, names the session that
+   * spawned it, and a spawned session's origin is its root's — the rule `sessionOrigin` applies to a
+   * local child, while a hosted session has no conversation here to read it from. The one walk every
+   * owner-side question about a hosted caller takes (`selfQueryFor` and the MCP scope differ only in
+   * the predicate they apply to `origin`).
+   *
+   * A session `owner` created itself has no `child-parent:` at all and no conversation here either:
+   * `session-origin:<public id>` is what says where it came from, and it answers the same shape the
+   * walk ends with — the web origin a web-started conversation in `owner` has — with no parent
+   * conversation, because there is none. That costs a second key read only for an id with no
+   * `child-parent:`, so a spawned session's walk is unchanged.
+   *
+   * Undefined for an id that is not a public id, an object `owner` did not create, or a parent that
    * is gone: every caller refuses on that rather than defaulting to anything.
    */
   private async hostedFrom(
     publicId: string,
-  ): Promise<{ parent: ConversationId; origin?: SessionOrigin } | undefined> {
+  ): Promise<
+    { parent: ConversationId; origin?: SessionOrigin } | { origin: SessionOrigin } | undefined
+  > {
     const id = parsePublicId(publicId);
 
     if (id === undefined) return undefined;
@@ -5684,7 +5782,13 @@ export class Agent extends DurableObject<Env> {
     // session, and storage keys are compared byte-exactly.
     const recorded = await this.ctx.storage.get<string>(remoteParentKey(id));
 
-    if (recorded === undefined) return undefined;
+    if (recorded === undefined) {
+      // A session `owner` created itself, with no parent: its origin is the one its own record says,
+      // which is the same answer a web-started session in `owner` gets from the walk below.
+      const origin = await this.ownedOrigin(id);
+
+      return origin === undefined ? undefined : { origin: { kind: origin.kind } };
+    }
 
     let root: string = recorded;
 

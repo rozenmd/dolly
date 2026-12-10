@@ -22,6 +22,9 @@
  *   and later pushes write nothing for it. Its `createdAt` is when the object first reported, not
  *   when the spawn was claimed, its `kind` is the one that push states, and its `parent` is the
  *   `child-parent:` value that push already reads, written only when that value is a public id.
+ *   The exception is a session `owner` created there itself, with no parent (`session-origin:`,
+ *   session-origin.ts): its `kind` and `orchestrator` come from that record of `owner`'s own, never
+ *   from the push, and it names no parent.
  *
  * `kind` is the creation path that made the session, not a role it can take on later: an
  * orchestrator and the chief of staff are `web` sessions in `owner` like any other, and the
@@ -29,7 +32,8 @@
  *
  * - `kind: "web"` is a session `owner` started — the web app, an orchestrator (`orchestrator: true`
  *   says it was started as one) and the dev seed, which is an ordinary web-app session in a local
- *   checkout;
+ *   checkout. `owner` hosts those; a web session it starts in an object of its own (no parent, the
+ *   path session-origin.ts records) is the same kind with a different `home`;
  * - `kind: "worker"` is a session in its own object that has reported to `owner`. Its `home` is the
  *   object's name, derived from the id in the one place that defines that name (session-id.ts), so
  *   the record and the `home:` key `owner` recorded beside it cannot disagree.
@@ -46,6 +50,13 @@
  * been, and so is a kind this build does not know. Because Durable Object RPC carries no caller
  * identity, `owner` trusts whatever kind a push states: what that can do today is write a kind into
  * a record nothing reads, so a wrong one is inert.
+ *
+ * The one session in its own object whose kind does not travel is the one `owner` created itself,
+ * with no parent: there is no object state to carry it, because the kind is `owner`'s decision, so
+ * `owner` records it in its own `session-origin:` value and builds the record's `kind` and
+ * `orchestrator` from that instead of from the push (a push is unauthenticated and cannot choose
+ * them). That record is also what makes the push acceptable at all: there is no `child-parent:` for
+ * such a session.
  *
  * Kinds with no public id get no record, because this mints none: a locally spawned child
  * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
@@ -83,11 +94,11 @@ export type SessionObjectHome = `session-${PublicSessionId}`;
 /**
  * A session's directory record, as stored.
  *
- * `home` and `kind` are a closed pair: a session `owner` started lives in `owner` and is `web`; one
- * created in its own object lives in that object, and is the kind its own object stated in its first
- * facts push — and a kind this build does not know is narrowed to a worker where the push is read
- * (`Agent.sessionFacts`), so a record only ever says one of these. Nothing writes any other
- * combination.
+ * `home` and `kind` are a pair, not an independent choice: a session `owner` hosts is `web`; one in
+ * an object of its own is the kind its own object stated in its first facts push (a worker, and a
+ * kind this build does not know is narrowed to one where the push is read — `Agent.sessionFacts`) —
+ * or `web`, for the session `owner` created there itself with no parent, whose kind comes from
+ * `owner`'s own `session-origin:` record (session-origin.ts). Nothing writes any other combination.
  */
 export type SessionDirRecord =
   | {
@@ -97,6 +108,18 @@ export type SessionDirRecord =
       /** Epoch ms, from `owner`'s clock, when the session was created. */
       createdAt: number;
       /** Started as an orchestrator (orchestrator.ts): listed under the chief of staff. */
+      orchestrator?: true;
+    }
+  | {
+      /**
+       * Its own object, named after the public id it was minted with: a session `owner` created
+       * there itself, with no parent (`session-origin:`).
+       */
+      home: SessionObjectHome;
+      kind: "web";
+      /** Epoch ms, from `owner`'s origin record, when `owner` created the session. */
+      createdAt: number;
+      /** Started as an orchestrator, as that record says. */
       orchestrator?: true;
     }
   | {
@@ -125,6 +148,12 @@ export type SessionDirEntry =
       createdAt: number;
       /** `input.orchestrator` on a web-app start. */
       orchestrator?: boolean;
+      /**
+       * `owner` created it in an object of its own, with no parent (`session-origin:`), instead of
+       * hosting it. Its home is the object named after its public id, as for every other kind that
+       * lives in one; absent means `owner` hosts it.
+       */
+      inObject?: true;
     }
   | {
       /** The kind the session stated for itself (narrowed at the push, `Agent.sessionFacts`). */
@@ -148,6 +177,17 @@ export function sessionDirRecord(entry: SessionDirEntry): SessionDirRecord {
       kind: entry.kind,
       ...(entry.parent !== undefined && { parent: entry.parent }),
       createdAt: entry.createdAt,
+    };
+  }
+
+  // A web session `owner` created in an object of its own: the one kind of web session that does
+  // not live in `owner`.
+  if (entry.inObject === true) {
+    return {
+      home: objectHome(entry.publicId),
+      kind: "web",
+      createdAt: entry.createdAt,
+      ...(entry.orchestrator === true && { orchestrator: true }),
     };
   }
 
