@@ -178,14 +178,15 @@ const session = (c: Context<{ Bindings: Env }>) =>
       );
 
 /**
- * A per-session route that still lives on `owner` (`refusedRoutes` below): its list row and
- * `session-meta:<id>` for rename, archive, kept, pinned and model settings, and the child registry.
- * Answering one for a session that has its own object would describe a different conversation with
- * the same local id, or 404 — so until the route moves, a homed session is refused plainly instead.
- * (The list row a homed session *reads* comes from `factsRoutes`, and its queue, scheduler, CI wait
- * and workspace are served by the object that hosts it: api.ts routes those through
- * `agentFor`/`routedRead`.) Sessions without a home are unchanged, and this asks `owner` nothing
- * while no home exists (session-home.ts).
+ * The refusal a per-session route would answer for a session that has its own object, when the
+ * route lives only on `owner`.
+ *
+ * Nothing routes through this any more: `refusedRoutes` is empty, because every `/api/sessions/:id…`
+ * route is served by the object that hosts the session (`agentFor`/`routedRead`/`routedWrite`, and
+ * `factsRoutes` for the row `owner` keeps from the facts a session pushed). It is kept, and pinned
+ * to `refusedRoutes` by the route-walk test, so a route that ever has to stay on `owner` gets the
+ * plain 409 instead of describing a different conversation with the same local id. It asks `owner`
+ * nothing while no home exists (session-home.ts).
  */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");
@@ -706,26 +707,21 @@ app.get("/api/debug/rows/:id", (c) =>
 );
 
 /**
- * The per-session routes that still read and write `owner`'s copy of a session: the child registry.
- * It would answer about a different, colliding local conversation (or 404) for a session hosted by
- * its own object, so each refuses a homed session instead (see `refuseHomedSession`). Registered
- * before the routes so a refusal never parses a body or reaches the control plane; while nothing is
- * homed a route costs at most one tiny `hasHomes` request a minute and no per-session lookup.
+ * Empty: with this change and the ones beside it, no `/api/sessions/:id…` route reads `owner`'s copy
+ * of a session any more. A homed session answers its own transcript, history, prompts, messages and
+ * abort, the sidebar choices it owns (a rename, archive, "keep in sidebar", a pin, a seen mark, the
+ * model settings), its child registry (the parent's own document; api.ts's `children`), and its
+ * queue with its order, scheduler, CI wait and workspace (api.ts). `owner` serves the list row from
+ * the facts the session pushed here (`factsRoutes`).
  *
- * Everything else is served elsewhere: the sidebar's own choices (a rename, archive, "keep in
- * sidebar", a pin, a seen mark, the model settings) by the object that hosts the session, so do the
- * queue and its order, the scheduler, the CI wait and the workspace (api.ts), and the list row comes
- * from the facts a homed session pushed here (`factsRoutes`).
+ * The list and the middleware below are kept as the seam the route-walk test pins: a route that ever
+ * needs to stay on `owner` goes here, and a refusal never parses a body or reaches the control
+ * plane. While nothing is homed it costs at most one tiny `hasHomes` request a minute.
  *
  * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
  * this list, `factsRoutes` and the routes a session object serves itself.
  */
-export const refusedRoutes = [
-  ["GET", "/api/sessions/:id/children"],
-  ["POST", "/api/sessions/:id/children"],
-  ["POST", "/api/sessions/:id/children/:childId/messages"],
-  ["GET", "/api/sessions/:id/children/:childId"],
-] as const;
+export const refusedRoutes: readonly (readonly [string, string])[] = [];
 
 /**
  * The per-session routes `owner` serves from the facts a homed session pushed to it (its session

@@ -303,9 +303,9 @@ export class DraftWatch {
 
     if (!stage || stage === "owner") return;
 
-    // A session hosted in its own object is asked through that object; from the parent rung on the
-    // recipient is a conversation here, as it is for any opener (a session object cannot spawn, so
-    // its parent is hosted here).
+    // A session hosted in its own object is asked through that object. The parent rung resolves a
+    // parent only when it is a conversation here, so a grandchild whose parent is itself hosted
+    // skips it and the nudge goes to the owner: the watch still reaches a person, one rung later.
     if (this.remote && pull.remote === true) {
       if (stage === "session") return this.askRemote(key, pull, now);
 

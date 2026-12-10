@@ -21,7 +21,7 @@ import {
 
 const OWNER = "owner";
 
-/** The reply for a per-session route that still lives on `owner` (see `sessionHasHome`). */
+/** The reply a per-session route that had to stay on `owner` would send (see `sessionHasHome`). */
 export const SESSION_NOT_HOME = "Not available for this session yet";
 
 /** `owner`'s prefix for the home it recorded: every session object `owner` spawned has one. */
@@ -386,12 +386,12 @@ export async function routedStream(
 /**
  * Whether this session is served by its own object.
  *
- * The per-session routes that still live on `owner` (children, queue, scheduler, CI wait,
- * workspace) ask this first: answering one for a homed session would describe a
- * different, colliding local conversation or 404. So does the one row route `owner` serves for a
- * homed session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to
- * choose between its own row and those facts. It costs no request while nothing is homed (the gate
- * answers false), and otherwise reuses `agentFor`'s per-session cache.
+ * Every per-session route is served where the session lives (`agentFor`/`routedRead`/`routedWrite`),
+ * so nothing needs a refusal any more — `refusedRoutes` in index.ts is empty and keeps this gate
+ * only as the seam that test walks. What still asks is the one row route `owner` serves for a homed
+ * session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to choose
+ * between its own row and those facts. It costs no request while nothing is homed (the gate answers
+ * false), and otherwise reuses `agentFor`'s per-session cache.
  */
 export async function sessionHasHome(env: Env, sessionId: string) {
   return (await destination(env, sessionId, {})).homed;
