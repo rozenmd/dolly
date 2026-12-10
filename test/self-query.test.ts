@@ -12,6 +12,7 @@ import { SlackThreads } from "../src/slack-inbox";
 import { GitHubThreads } from "../src/github-inbox";
 import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { sessionObjectName } from "../src/session-home";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 const claudeToken = `sk-ant-oat01-${"a".repeat(40)}`;
@@ -767,6 +768,78 @@ it("reads a hosted worker's transcript through its own object, and answers its o
     ]),
   });
   expect(local).not.toHaveProperty("unavailableTranscript");
+}, 90_000);
+
+it("warns a hosted worker that reads private text from a public checkout", async () => {
+  const publicRepo = "example-org/open-site";
+  const privateRepo = "example-org/secret-app";
+
+  const ids = { other: "" };
+
+  model([
+    // The session it reads first says something of its own.
+    () => answer("Private work done"),
+    () => answer("Hosted child done"),
+    // The worker reads a session in the private repository while its own checkout is that private
+    // repository: nothing to warn about.
+    dolly(() => ({ action: "read_session", session: ids.other })),
+    () => answer("Read the private session"),
+    // The same read after it switched to an attached public checkout: the warning is the caller's
+    // *active* checkout, not the primary one its sidebar row carries.
+    dolly(() => ({ action: "read_session", session: ids.other })),
+    () => answer("Read it again"),
+  ]);
+
+  await visibilities({ [publicRepo]: "public", [privateRepo]: "private" });
+
+  // A session in the private repository with something to read.
+  const other = await session(privateRepo);
+  ids.other = other;
+  await run(other, "Do the private work");
+
+  const parent = await session(privateRepo);
+
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  // It shares its parent's private checkout, so its primary repository is the private one.
+  const hosted = await spawn(parent, "Do the hosted thing");
+
+  await settled(hosted);
+  await expect
+    .poll(async () => (await owner().remoteFact(hosted))?.row.repository, { timeout: 15_000 })
+    .toBe(privateRepo);
+
+  await run(hosted, "Read the private session");
+  const [quiet] = await dollyResults(hosted);
+
+  expect(quiet).toMatchObject({ ok: true, session: { id: other } });
+  expect(quiet).not.toHaveProperty("privateSession");
+
+  // Its own object switches to an attached public checkout, as the workspace tool does. The row it
+  // pushed still names the private primary: only its own object knows where its work lands.
+  await runInDurableObject(env.AGENT.getByName(sessionObjectName(hosted)), async (agent, state) => {
+    const adopted = (await state.storage.get<{ conversation: ConversationId }>(
+      "session-home:adopted",
+    ))!;
+
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, adopted.conversation);
+
+      workspace.attached = [
+        workspaceConfig({ repository: publicRepo, ref: "main" }, String(adopted.conversation)),
+      ];
+      workspace.activeRepository = publicRepo;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await run(hosted, "Read the private session again");
+  const [, switched] = await dollyResults(hosted);
+
+  expect(switched).toMatchObject({
+    ok: true,
+    session: { id: other },
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+  });
 }, 90_000);
 
 it("refuses a hosted worker whose parent started in a Slack thread", async () => {

@@ -10494,7 +10494,34 @@ export class Agent extends DurableObject<Env> {
 
     if (adopted === undefined) return { ok: false, error: "This object hosts no session." };
 
-    return this.env.AGENT.getByName("owner").selfQueryFor({ caller: adopted.publicId, request });
+    // The private-session note is decided from the checkout the caller is working in, and this
+    // object is the only one holding it: `owner` is sent the repository its own workspace state
+    // names, never anything the model wrote, and only for the two actions that use it.
+    const repository =
+      request.action === "read_session" || request.action === "search_sessions"
+        ? await this.activeRepository(adopted)
+        : undefined;
+
+    return this.env.AGENT.getByName("owner").selfQueryFor({
+      caller: adopted.publicId,
+      request,
+      repository,
+    });
+  }
+
+  /**
+   * The repository of the checkout this session is working in (role `session`): its active
+   * attachment when it switched to one, else its primary checkout. The row it pushes carries the
+   * primary only, so this is the one place that knows where its work actually lands.
+   */
+  private async activeRepository(adopted: AdoptedSession) {
+    const state = await this.harness
+      .snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    return state
+      ? (activeWorkspace(state, adopted.publicId)?.config.repository ?? undefined)
+      : undefined;
   }
 
   /**
@@ -10508,7 +10535,7 @@ export class Agent extends DurableObject<Env> {
    * conversation here to read it from. No record (an object `owner` did not spawn), a parent that
    * is gone, or an intake origin leaves the answer refused, as an unknown origin always does.
    */
-  async selfQueryFor(input: { caller: string; request: SelfQueryRequest }) {
+  async selfQueryFor(input: { caller: string; request: SelfQueryRequest; repository?: string }) {
     this.ownerOnly();
 
     const request = Schema.decodeUnknownOption(SelfQueryRequest)(input.request);
@@ -10530,7 +10557,7 @@ export class Agent extends DurableObject<Env> {
       parent === undefined ? undefined : await this.sessionOrigin(parent.id),
     );
 
-    return selfQuery(request.value, this.remoteSelfQueryDeps(caller, mayRead));
+    return selfQuery(request.value, this.remoteSelfQueryDeps(caller, mayRead, input.repository));
   }
 
   /** The `dolly` tool's view of this instance, for one calling conversation (see self-query.ts). */
@@ -10551,18 +10578,24 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The same view for a caller hosted in its own object (`selfQueryFor`): `owner` holds no
-   * conversation of it, so what it works in and what started it come from `owner`'s own records —
-   * the row it pushed and the parent it recorded — never from the caller. `mayRead` is decided
-   * before this is built and fails closed.
+   * conversation of it, so what started it comes from `owner`'s own record — the parent it
+   * recorded — never from the caller, and `mayRead` is decided before this is built and fails
+   * closed. `repository` is the checkout that object named as active.
    */
-  private remoteSelfQueryDeps(publicId: string, mayRead: boolean): SelfQueryDeps {
+  private remoteSelfQueryDeps(
+    publicId: string,
+    mayRead: boolean,
+    repository: string | undefined,
+  ): SelfQueryDeps {
     return {
       ...this.sharedSelfQueryDeps(),
-      // The row it pushed is `owner`'s record of the repository it works in; nothing is asked of
-      // its object, and a caller that pushed no row reads as working in none.
+      // The active checkout when its object named one. The row it pushed carries its primary
+      // repository, which is not where work in an attached checkout lands, so it is only the
+      // answer for an object that sent nothing (one from before this change).
       callerRepository: async () =>
-        (await this.remoteFacts.one(publicId, this.homesRecorded === true))?.row.repository ||
-        undefined,
+        repository ??
+        ((await this.remoteFacts.one(publicId, this.homesRecorded === true))?.row.repository ||
+          undefined),
       canReadSessions: async () => mayRead,
     };
   }
