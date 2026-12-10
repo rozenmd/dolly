@@ -154,9 +154,10 @@ type Destination = {
  * needs the stub) and `sessionHasHome` (which needs the classification), so both read one gate and
  * one per-session cache.
  *
- * `sessionId` is whatever the URL carries: a public id (either form) or a conversation id alias, in
- * any case (a public id is normalised first). Resolving an alias stays in `owner` (`homeOf` in agent.ts), so this module
- * never needs to tell the two apart.
+ * `sessionId` is whatever the URL carries: a public id (a 12-character NanoID for a session hosted
+ * in `owner`, a 16-character one for a session hosted in its own object, or a legacy UUID), or a
+ * conversation id alias, in any case (a public id is normalised first). Resolving an alias stays in
+ * `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart.
  */
 async function destination(
   env: Env,

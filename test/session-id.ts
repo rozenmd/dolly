@@ -3,7 +3,8 @@ import { parsePublicId, sessionObjectName, type PublicSessionId } from "../src/s
 /**
  * The canonical public id for an id a test got back at runtime — a spawn's answer, a link, a stored
  * row — proving it really is one instead of casting it (session-id.ts is the boundary). A test that
- * mints an id itself uses `mintPublicId()` directly.
+ * mints an id itself uses `mintPublicId()` (a session in `owner`) or `mintObjectSessionId()` (a
+ * session in its own object) directly.
  */
 export function asPublicId(text: string): PublicSessionId {
   const id = parsePublicId(text);

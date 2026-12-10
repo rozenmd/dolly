@@ -475,6 +475,7 @@ import { HOME_KEY_PREFIX, homeKey } from "./session-home";
 import {
   canonicalSessionId,
   isLocalConversationId,
+  mintObjectSessionId,
   mintPublicId,
   parsePublicId,
   publicIdOf,
@@ -2535,10 +2536,16 @@ export class Agent extends DurableObject<Env> {
     const key = spawnKeyFor(input.parentPublicId, input.spawnKey);
     const recorded = await this.ctx.storage.get<{ publicId: string; contentDigest?: string }>(key);
 
-    // A retried create keeps the id it minted: the home and the object's name are already that id.
-    // The record is this object's own write of a minted id, so a value that is not a public id is
-    // not a stale id to replace: it is a record this spawn cannot be resumed from.
-    const publicId = recorded === undefined ? mintPublicId() : parsePublicId(recorded.publicId);
+    // A retried create keeps the id it minted, whatever its length: the home and the object's name
+    // are already that id. The record is this object's own write of a minted id, so a value that is
+    // not a public id is not a stale id to replace: it is a record this spawn cannot be resumed
+    // from.
+    //
+    // A worker created in its own object is minted the 16-character form (`mintObjectSessionId`):
+    // its length alone says where it lives, so a later change can route without asking `owner` which
+    // session it is. A 12-character id keeps meaning "minted for a session in `owner`".
+    const publicId =
+      recorded === undefined ? mintObjectSessionId() : parsePublicId(recorded.publicId);
 
     if (publicId === undefined) return { error: "The recorded spawn has no public session id" };
 

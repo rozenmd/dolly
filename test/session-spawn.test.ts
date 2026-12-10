@@ -3,7 +3,7 @@ import { reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:te
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
-import { isLocalConversationId } from "../src/session-id";
+import { isLocalConversationId, isObjectSessionId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import { childPromptDigest, Children } from "../src/coordination";
 import { selfQuery } from "../src/self-query";
@@ -344,9 +344,12 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   const parent = await createSession();
   const spawned = await spawnChild(parent, "Do the thing");
 
-  // A new child gets a NanoID public id: 12 lower-case characters, never all digits.
-  expect(spawned.id).toMatch(/^[0-9a-z]{12}$/);
+  // A worker created in its own object gets the 16-character form: 16 lower-case characters, never
+  // all digits, and its length alone says where it lives (session-id.ts `isObjectSessionId`).
+  expect(spawned.id).toMatch(/^[0-9a-z]{16}$/);
   expect(spawned.id).not.toMatch(/^[0-9]+$/);
+  expect(isObjectSessionId(spawned.id)).toBe(true);
+  expect(isObjectSessionId(parent)).toBe(false);
 
   // The home and the flag `owner` records, and the answer the routing gate reads.
   expect(await owner().sessionObjects()).toEqual({ enabled: true });
@@ -402,6 +405,57 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   expect(await owner().childStatus(parent, spawned.id.toUpperCase())).toMatchObject({
     id: spawned.id,
   });
+}, 30_000);
+
+it("names a worker in its own object by its 16-character id: object, row, status and delivery", async () => {
+  mockFetch(async () => answer("Working in my own object"));
+
+  await owner().setSessionObjects(true);
+
+  // A web session still gets the 12-character form: its conversation lives in `owner`.
+  const parent = await createSession();
+
+  expect(parent).toMatch(/^[0-9a-z]{12}$/);
+  expect(isObjectSessionId(parent)).toBe(false);
+
+  const spawned = await spawnChild(parent, "Own object, own id");
+
+  // 16 characters, never all digits: the id's shape says the session lives in its own object.
+  expect(spawned.id).toMatch(/^[0-9a-z]{16}$/);
+  expect(spawned.id).not.toMatch(/^[0-9]+$/);
+  expect(isObjectSessionId(spawned.id)).toBe(true);
+
+  // The object it was minted for, and the home `owner` recorded under that same id.
+  const home = sessionObjectNameOf(spawned.id);
+
+  expect(home).toBe(`session-${spawned.id}`);
+  expect(await owner().homeOf(spawned.id)).toBe(home);
+  expect(await conversations(home)).toHaveLength(1);
+
+  // Its first prompt ran there, and its facts row reached `owner` under the same id: the row the
+  // sidebar and `/api/sessions/:id/row` serve for it.
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), spawned.id), { timeout: 10_000 })
+    .toContain("Working in my own object");
+
+  await expect
+    .poll(async () => (await owner().remoteFact(spawned.id))?.running, { timeout: 15_000 })
+    .toBe(false);
+
+  const row = async () => owner().remoteSessionRow(spawned.id);
+
+  expect(await row()).toMatchObject({ id: spawned.id });
+  expect((await owner().sessions()).map((session) => session.id)).toContain(spawned.id);
+
+  // Status and delivery reach the same object through the same id, and the delivery is a second
+  // user turn in that object's own conversation.
+  expect((await status(spawned.id)).lastAssistant).toContain("Working in my own object");
+  expect(await deliver(spawned.id, "A follow-up")).toEqual({ ok: true });
+
+  // The first turn is the briefing the spawn built around the prompt; the delivery is the second.
+  await expect
+    .poll(() => userTurns(home), { timeout: 10_000 })
+    .toEqual([expect.stringContaining("Own object, own id"), "A follow-up"]);
 }, 30_000);
 
 it("pushes no row from a session that adopted and never began, until a retried spawn begins it", async () => {
@@ -872,12 +926,20 @@ it("converges on one child and one first prompt when a create is retried after a
 
   if ("error" in first) throw new Error(first.error);
 
+  // The id it minted is the object-hosted form, and its object is named after it.
+  expect(isObjectSessionId(first.publicId)).toBe(true);
+  expect(await owner().homeOf(first.publicId)).toBe(sessionObjectNameOf(first.publicId));
+
   // Evicted between the spawn's steps (or before the tool call was answered): everything so far
   // survives, and the retry repairs nothing that was already done.
   await abortAllDurableObjects();
 
+  // A retry converges on the id already recorded under its `spawn:` key, whatever its length.
   expect(await create(input)).toEqual({ publicId: first.publicId });
   expect(await create(input)).toEqual({ publicId: first.publicId });
+  expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([
+    `home:${first.publicId}`,
+  ]);
 
   const home = sessionObjectNameOf(first.publicId);
 
