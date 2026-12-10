@@ -2104,9 +2104,14 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The address another session or `owner` reaches this one by: the parent a spawned child records
-   * in `child-parent:`, the id the session-objects allowlist names a parent by, and the `from` a
+   * in `child-parent:`, the id the session-objects allowlist is compared against, and the `from` a
    * delivered message carries. The conversation ID in `owner`, which mints every public ID, and the
    * public ID a session object adopted, whose own conversation ID names another object's session.
+   *
+   * A comparison the address decides has to move with it: `sessionObjectsEnabled` also resolves a
+   * public-id alias to the conversation ID, so an allowlist entry naming this session still matches
+   * when the address stops being that ID. The same for `hostedChild`'s check against a recorded
+   * `child-parent:`, which must accept the values written under either rule.
    *
    * The same string as `workspaceNameOf` in both homes today, and deliberately a separate question:
    * an address is what a session hosted in `owner` can gain of its own without renaming a sandbox,
