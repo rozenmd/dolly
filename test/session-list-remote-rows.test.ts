@@ -508,9 +508,29 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
       );
     }
 
+    // A session's first push is the one push that costs a generation install: `all` and `active`
+    // are copied and the new row inserted, with every other warm scope reused. Once per spawn.
+    const firstPushes: number[] = [];
+
+    for (let run = 0; run < 3; run++) {
+      const spawned = facts(`spawn-${run}`, 1, { updatedAt: 30_000 + run });
+
+      pushing.remember(spawned);
+
+      let next: RemoteSessionsView | undefined;
+
+      const measured = await measure(async () => {
+        next = await pushing.view(true);
+      });
+
+      expect(next?.facts.some(({ publicId }) => publicId === spawned.publicId)).toBe(true);
+      firstPushes.push(measured.ms);
+    }
+
     console.log(
       `20,000 remote sessions, all + active warm: pushTotalMs(${PUSH_RUNS})=` +
-        median(manyPushes).toFixed(2),
+        median(manyPushes).toFixed(2) +
+        ` firstPushMs=${median(firstPushes).toFixed(2)}`,
     );
 
     // The local table is what the scope reads: a remote session adds no SQL read of its own.

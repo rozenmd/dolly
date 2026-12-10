@@ -484,6 +484,11 @@ export class RemoteFacts {
 
     await this.loadParents();
 
+    // A first push can land while the parent gets are in flight above. Keep loading until every
+    // fact this view will hand out has an answer (the loop exits with no await before the rebuild,
+    // so nothing can slip in between).
+    while (this.parentsPending) await this.loadParents();
+
     if (this.pending.size > 0 && this.all !== undefined) this.rebuild();
 
     return { facts: this.rows(), parents: this.parents };
@@ -720,7 +725,10 @@ export class RemoteFacts {
       }
     }
 
-    this.parentsPending = false;
+    // A first push that landed during a get added a fact nobody has fetched a parent for: leave
+    // the flag set (checked is a subset of facts, so the sizes compare cheaply) and let the
+    // caller's loop fetch it rather than clearing it without its edge.
+    this.parentsPending = this.facts.size > this.checked.size;
   }
 }
 
