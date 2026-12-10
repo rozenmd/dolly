@@ -9371,12 +9371,15 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
-              // Only a completed cycle that left nothing open stands the repair down. Anything else —
-              // a marker this page left, one an earlier page of the same cycle left, or a full page
-              // that may hide more — re-arms it: one pass per window, whatever is stuck. The clear is
-              // explicit because a pass that ran a creation armed the deadline on its way in.
-              this.webRepairAt =
-                pass.unfinished > 0 || pass.more ? now + WEB_CREATION_REPAIR_MS : undefined;
+              // A pass never clears the deadline at its end: it takes it at its start (above) and, when
+              // its cycle is not finished or not clean, only arms it — `min`, so a create or a probe that
+              // armed it while the pass was awaiting its RPCs keeps the deadline it set. A clean cycle
+              // therefore leaves whatever was armed during it alone, and an untouched one stays cleared.
+              if (pass.unfinished > 0 || pass.more)
+                this.webRepairAt = Math.min(
+                  this.webRepairAt ?? Infinity,
+                  now + WEB_CREATION_REPAIR_MS,
+                );
             }
           }
 

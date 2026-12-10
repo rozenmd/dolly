@@ -940,6 +940,11 @@ it("walks past a page of open markers that cannot drain, so a later one still fi
   await alarm();
 
   expect(await open()).toEqual([]);
+
+  // The pass that finished it repaired a creation, which armed the deadline on its way in; a pass that
+  // only looks at an empty prefix leaves it cleared.
+  await alarm();
+
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
 }, 60_000);
 
@@ -984,7 +989,14 @@ it("keeps a repair deadline a start probe set, though a create finishes first", 
 
   expect(await removed("owner", markers[0] ?? "")).toBe(true);
 
-  // And the cycle that finished it stood the repair down.
+  // The pass that finished it repaired a creation, which armed the deadline on its way in; a pass that
+  // has nothing to look at leaves it cleared.
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
 }, 60_000);
 
@@ -1033,6 +1045,85 @@ it("keeps the repair armed when an earlier page of the same sweep left a marker 
   expect(
     (await keysOf("owner")).filter((key) => key.startsWith("create-open:")).length,
   ).toBeLessThan(8);
+}, 60_000);
+
+it("keeps the wake for a claim created while a clean pass is waiting", async () => {
+  await switchWebOn();
+
+  // One creation dies at its adoption and leaves its marker open: the pass below has a session to repair.
+  const notReady = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
+    error: "the session object is not ready",
+  });
+
+  notReady.mockRestore();
+
+  const markers = (await keysOf("owner")).filter((key) => key.startsWith("create-open:"));
+
+  expect(markers).toHaveLength(1);
+
+  const first = (markers[0] ?? "").slice("create-open:".length);
+
+  // The pass is held at that session's adoption, so a second creation can claim while it waits.
+  const realAdopt = Agent.prototype.adopt;
+  let release: () => void = () => {};
+
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  let entered: () => void = () => {};
+
+  const inPass = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+
+  const adopt = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: Parameters<Agent["adopt"]>[0],
+  ) {
+    if (input.publicId !== first)
+      return Promise.resolve({ error: "the session object is not ready" });
+
+    entered();
+
+    return gate.then(() => realAdopt.call(this, input));
+  });
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    const pass = agent.alarm();
+
+    await inPass;
+
+    // The second creation claims and fails its adoption inside the pass's await: its marker stays open
+    // and it arms the deadline the pass never took.
+    expect(await agent.createWebSession({ model: MODEL, requestId: crypto.randomUUID() })).toEqual({
+      error: "the session object is not ready",
+    });
+
+    release();
+
+    await pass;
+
+    // The pass finished its own session cleanly, but it must not clear the wake the second one set.
+    expect(await state.storage.getAlarm()).toEqual(expect.any(Number));
+  });
+
+  // The objects answer again, and a later pass finishes the second one.
+  adopt.mockRestore();
+
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 60_000);
 
 it("answers the row route for a web session as a root row, the same on both paths", async () => {
