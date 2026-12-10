@@ -1,4 +1,6 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
 import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspace";
@@ -20,6 +22,92 @@ import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspac
 
 /** A child that runs in its own session object: the only name it has outside that object. */
 export type RemoteChild = { publicId: string };
+
+/** The most parent session ids a stored allowlist may name. */
+export const SESSION_OBJECT_PARENTS_MAX = 20;
+
+/** The key `settings:session-objects` is stored under. */
+export const SESSION_OBJECTS_KEY = "settings:session-objects";
+
+/**
+ * What one allowlist entry may be: a NanoID (12 lower-case alphanumerics, never all digits) as new
+ * sessions are named, the UUID alias a session created in the web app is linked by, or the decimal
+ * conversation id a locally spawned session is addressed by (no leading zeros, so it is the one
+ * string the alias comparison can match). Anything else is a typo, not a session id.
+ */
+const SESSION_OBJECT_PARENT_ID =
+  /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?![0-9]{12}$)[0-9a-z]{12})$/i;
+
+/**
+ * One parent id as a PUT sends it: trimmed, non-empty, shaped like a session id, and stored in the
+ * canonical form its alias has (a UUID's lower-case form; a decimal id has none to change).
+ */
+const ParentId = Schema.Trim.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter((id) => SESSION_OBJECT_PARENT_ID.test(id)),
+).pipe(
+  Schema.decodeTo(Schema.String, {
+    decode: SchemaGetter.transform((id: string) => id.toLowerCase()),
+    encode: SchemaGetter.transform((id: string) => id),
+  }),
+);
+
+/** The allowlist a stored value and a PUT body both carry. */
+const Parents = Schema.optional(
+  Schema.Array(ParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+);
+
+/** The value `settings:session-objects` stores, and the PUT body that writes it. */
+const StoredSessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean, parents: Parents });
+
+/** The PUT body: exactly the stored value, with canonical, validated parent ids. */
+export const SessionObjectsSettingBody = StoredSessionObjectsSetting;
+
+/**
+ * Canonicalise and validate allowlist entries the way the PUT does: trimmed, lower-case UUIDs,
+ * decimal ids without leading zeros, at most SESSION_OBJECT_PARENTS_MAX of them. Undefined when
+ * the list does not fit that shape, so `setSessionObjects` refuses it too.
+ */
+export function sessionObjectParents(parents: readonly string[]): readonly string[] | undefined {
+  const decoded = Schema.decodeUnknownOption(Parents)(parents);
+
+  return Option.isNone(decoded) ? undefined : decoded.value;
+}
+
+/**
+ * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
+ * `parents` is present it limits them to the parent sessions it names, and an empty list allows
+ * none. A setting stored before the list existed is a plain boolean, which reads as `{ enabled }`:
+ * no list, so every spawn.
+ */
+export type SessionObjectsSetting = {
+  enabled: boolean;
+  parents?: readonly string[];
+};
+
+/**
+ * Read `settings:session-objects`: a boolean written before the allowlist existed is a setting
+ * with no list, and a stored value that does not decode as the expected value (a string in
+ * `parents`, a null) reads as off rather than being spread into a malformed list.
+ */
+export async function storedSessionObjects(
+  storage: Pick<DurableObjectStorage, "get">,
+): Promise<SessionObjectsSetting> {
+  const stored = await storage.get<unknown>(SESSION_OBJECTS_KEY);
+
+  if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
+
+  const decoded = Schema.decodeUnknownOption(StoredSessionObjectsSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
+
+  return {
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+  };
+}
 
 /** What `task_status` shows for a child that runs in its own session object. */
 export type RemoteStatus = {
@@ -82,8 +170,16 @@ export type RemoteChildConfig = {
 };
 
 export interface RemoteSessions {
-  /** The stored setting. Off by default. Only gates NEW spawns. */
-  enabled(): Promise<boolean>;
+  /**
+   * Whether a spawn from the session whose public id is `parentPublicId` runs in its own object.
+   * The stored setting is answered from memory after its first read. `parentPublicId` is a thunk
+   * because only a setting that names an allowlist needs it: off, or on for every spawn, never
+   * resolves it, so a spawn there costs exactly the one in-memory answer it did before the list
+   * existed. Only a setting that names a list pays for one resolution, and — when the id itself is
+   * not listed — one batched read of the list's URL aliases (`session:<UUID>` keys) to match the
+   * id a session is linked by, bounded by the allowlist's size.
+   */
+  enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
   /**
    * Idempotent on spawnKey: mint the public id, record the home, adopt, write the child's
    * workspace/config, deliver the first prompt. `requestId` is the first prompt's idempotency

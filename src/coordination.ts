@@ -1325,10 +1325,19 @@ export class Coordination {
     // The child this call created, not one an earlier call with the same requestId did.
     let spawned: ConversationId | undefined;
 
-    // The stored setting (off by default) gates new spawns only, and is read once per spawn.
-    // Off, this call takes exactly the path it took before remote children existed.
+    // The stored setting (off by default) gates new spawns only, and is read once per spawn. Off,
+    // this call takes exactly the path it took before remote children existed. Its allowlist, when
+    // it has one, names parents by public id: that is resolved only then, so the gate costs one
+    // in-memory answer while the setting is off or on for every spawn.
     const remote = this.deps.remote;
-    const hosted = remote !== undefined && (yield* attempt("child.remote", () => remote.enabled()));
+
+    const hosted =
+      remote !== undefined &&
+      (yield* attempt("child.remote", () =>
+        remote.enabled(() =>
+          this.deps.publicId ? this.deps.publicId(parent) : Promise.resolve(String(parent)),
+        ),
+      ));
 
     if (hosted && remote !== undefined)
       return yield* this.spawnRemotely({

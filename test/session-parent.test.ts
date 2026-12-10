@@ -508,15 +508,15 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
   expect(await working(sessionObjectName(worker.publicId))).toBe(false);
 }, 60_000);
 
-it("asks owner to resolve a cross-repository spawn", async () => {
+it("refuses a cross-repository spawn it cannot resolve, and registers nothing", async () => {
   mockFetch(async () => answer("Noted"));
 
   const worker = await remoteWorker();
 
-  // No GitHub App is installed in this test Worker, so the resolution fails — but it is `owner`'s
-  // resolution that fails, and the spawn names the repository it could not use. Resolving against
-  // the session object's own (empty) storage would answer "This session can't start children in
-  // another repository" instead, which is the branch a session without a resolver takes.
+  // No GitHub App is installed in this test Worker, so a spawn into another repository is refused
+  // by the App's own resolution. What the test proves is the refusal path: the spawn reaches the
+  // resolution and names the repository, and the attempt leaves no claim and no child. The success
+  // path — an App answering with a canonical name — needs a live installation and is not exercised.
   const refused = await worker.stub.spawnChild(worker.publicId, {
     content: "Work in another repository",
     requestId: crypto.randomUUID(),
@@ -527,8 +527,6 @@ it("asks owner to resolve a cross-repository spawn", async () => {
     error: expect.stringContaining("Could not use someone/elsewhere"),
   });
 
-  // Nothing of the child exists: a spawn refused before it was created registers no claim and no
-  // child of the worker's own.
   const claims = await runInDurableObject(owner(), async (_, state) => [
     ...(await state.storage.list({ prefix: `spawn:${worker.publicId}:` })).keys(),
   ]);
@@ -536,6 +534,63 @@ it("asks owner to resolve a cross-repository spawn", async () => {
   expect(claims).toEqual([]);
   expect(await worker.stub.children(worker.publicId)).toMatchObject({ total: 0 });
 }, 60_000);
+
+it("accepts a report from a child whose edge it lost, and repairs the edge", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+  const grand = await grandchild(worker, "Report before the edge");
+
+  // The window: `owner` created and began the child, and the parent was evicted before it wrote its
+  // own copy of the edge. Without the fallback this child could never report again.
+  await runInDurableObject(home(worker.publicId), async (_, state) => {
+    await state.storage.delete(`child-parent:${grand.id}`);
+  });
+
+  const reported = await reportFrom(
+    sessionObjectName(grand.id),
+    worker.publicId,
+    "The edge was lost",
+    "report-repair",
+  );
+
+  expect(reported).toMatchObject({ ok: true, status: "sent" });
+
+  await expect
+    .poll(
+      () =>
+        occurrences(
+          sessionObjectName(worker.publicId),
+          worker.publicId,
+          `[Worker report ${grand.id}]`,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(1);
+
+  // The edge is back, written by the object that accepted the report.
+  expect(await stored(sessionObjectName(worker.publicId), `child-parent:${grand.id}`)).toBe(
+    worker.publicId,
+  );
+
+  // And the retry of the same report is still one report, now on the normal path.
+  expect(
+    await reportFrom(
+      sessionObjectName(grand.id),
+      worker.publicId,
+      "The edge was lost",
+      "report-repair",
+    ),
+  ).toMatchObject({ ok: true });
+
+  expect(
+    await occurrences(
+      sessionObjectName(worker.publicId),
+      worker.publicId,
+      `[Worker report ${grand.id}]`,
+    ),
+  ).toBe(1);
+}, 90_000);
 
 it("creates one child when two session-object creates race on one spawn key", async () => {
   mockFetch(async () => answer("Noted"));
@@ -781,7 +836,7 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   const child = await spawnFrom(owner(), parent, "A local child");
 
   expect(child.id).toMatch(/^\d+$/);
-  expect(await owner().sessionObjects()).toBe(false);
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
 
   // A local child's report reaches its parent through the same in-process commit as ever: it is a
   // conversation in the same object, so `owner.childReport` — the RPC a session object uses — is
