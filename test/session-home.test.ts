@@ -1,5 +1,5 @@
 import { env as bindings } from "cloudflare:workers";
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { SELF, listDurableObjectIds, runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app, {
@@ -19,8 +19,10 @@ import {
 } from "../src/session-id";
 import type { Env } from "../src/env";
 import { remoteParentKey } from "../src/session-facts";
+import { CLAUDE_TRANSPORT_KEY } from "../src/claude-code";
 import { asPublicId } from "./session-id";
 import { signIn } from "./session";
+import { mockFetch } from "./titles";
 
 /**
  * The routing seam: one Durable Object per session, with `owner` as the control plane. `owner`'s
@@ -925,21 +927,37 @@ describe("Worker routes through a session's home", () => {
     expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "transcript" }]);
   });
 
-  it("routes a minted NanoID of either length to the object its home names", async () => {
-    // A 12-character id with a home record is the fixture shape only: production has never hosted
-    // an object session under one (the setting has never been on). Both lengths route the same way,
-    // because the gate asks `owner` for the home rather than reading the id's shape.
-    for (const id of [mintPublicId(), mintObjectSessionId()]) {
-      const homes = new Homes().record(id);
-      const { env, served } = fakeAgent(homes);
+  it("routes a 12-character NanoID to the object its home names", async () => {
+    // A 12-character id is minted for a session in `owner`, so where it lives is `owner`'s record:
+    // the gate says a home exists and `homeOf` names the object. (A home under a 12-character id is
+    // a fixture shape only: production has never hosted an object session under one.)
+    const id = mintPublicId();
+    const homes = new Homes().record(id);
+    const { env, served } = fakeAgent(homes);
 
-      const transcript = await call(env, `/api/sessions/${id}`);
+    const transcript = await call(env, `/api/sessions/${id}`);
 
-      expect(transcript.status).toBe(200);
-      expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
-      expect(homes.lookups).toEqual([id]);
-      expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
-    }
+    expect(transcript.status).toBe(200);
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.lookups).toEqual([id]);
+    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
+  });
+
+  it("routes a 16-character NanoID to `session-<id>` from its shape, asking owner nothing", async () => {
+    // A 16-character id is minted only for a session `owner` spawned into its own object, so its
+    // length names that object: `session-<id>` is what `home:<id>` would say, and nothing has to
+    // record it for the request to be served. Here `owner` has no home at all.
+    const id = mintObjectSessionId();
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+
+    const transcript = await call(env, `/api/sessions/${id}`);
+
+    expect(transcript.status).toBe(200);
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.gateAsked).toBe(0);
+    expect(homes.lookups).toEqual([]);
+    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
   });
 
   it("opens the session's events WebSocket on its own object", async () => {
@@ -1193,6 +1211,14 @@ const choiceRoutes = [
  */
 const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
 
+/**
+ * The diagnostic route that reads one session object's own row meter. It is not an
+ * `/api/sessions/:id` route, so the classification test above does not cover it, but it has to
+ * decide whether a session exists: an id `owner` recorded no home for answers not-found, exactly as
+ * it did before a 16-character id was routed by its shape.
+ */
+const meterRoutes = [["GET", "/api/debug/rows/:id"]] as const;
+
 /** A route pattern with concrete params, for the behaviour tests. */
 const ownerRoute = (path: string) =>
   path
@@ -1200,6 +1226,61 @@ const ownerRoute = (path: string) =>
     .replace(":childId", S90003)
     .replace(":submissionId", "1")
     .replace(":scheduleId", "future");
+
+/** The same, for any session id, with the query each paging route needs to parse its own input. */
+const routeFor = (path: string, id: string) => {
+  const concrete = path
+    .replace(":id", id)
+    .replace(":childId", S90003)
+    .replace(":submissionId", "1")
+    .replace(":scheduleId", "future");
+
+  if (path.endsWith("/history") || path.endsWith("/prompts")) return `${concrete}?through=999999`;
+
+  // The meter route reads a window of hours, from 1 to 48 (24 by default).
+  return path === "/api/debug/rows/:id" ? `${concrete}?hours=1` : concrete;
+};
+
+/**
+ * The body each served route's own schema requires, so the route parses its input and routes
+ * instead of answering 400 first. A fresh body per request: a request id or an order is the
+ * request's, not the table's.
+ */
+const routeBodies: readonly (readonly [string, () => object])[] = [
+  ["PUT /api/sessions/:id", () => ({ archived: true })],
+  ["PUT /api/sessions/:id/title", () => ({ title: "Renamed" })],
+  ["PUT /api/sessions/:id/settings", () => ({ speed: "fast" })],
+  ["PUT /api/sessions/:id/queue", () => ({ order: [1] })],
+  ["POST /api/sessions/:id/messages", () => ({ content: "hello", requestId: crypto.randomUUID() })],
+  ["POST /api/sessions/:id/children", () => ({ content: "hello", requestId: crypto.randomUUID() })],
+  [
+    "POST /api/sessions/:id/children/:childId/messages",
+    () => ({ content: "hello", requestId: crypto.randomUUID() }),
+  ],
+  ["POST /api/sessions/:id/workspace", () => ({ action: "status" })],
+  [
+    "POST /api/sessions/:id/scheduled",
+    () => ({ content: "later", requestId: crypto.randomUUID(), at: "2026-01-01T00:00:00.000Z" }),
+  ],
+];
+
+/** A request for one served route, with its body and, for the stream, its upgrade. */
+function routeInit(method: string, path: string): RequestInit {
+  const body = routeBodies.find(([key]) => key === `${method} ${path}`)?.[1]();
+  // The signed-in session's cookie travels with every request, as `call` sends it for the fake env:
+  // without it the `/api/*` middleware answers 401 before any route is reached.
+  const init: RequestInit = { method, headers: { ...headers } };
+
+  if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    init.headers = { ...headers, "Content-Type": "application/json" };
+  }
+
+  // The events route checks the upgrade before it routes a request: a plain GET answers 426.
+  if (path.endsWith("/events")) init.headers = { ...headers, Upgrade: "websocket" };
+
+  return init;
+}
 
 describe("every per-session route is classified", () => {
   const key = ([method, path]: readonly [string, string]) => `${method} ${path}`;
@@ -1325,6 +1406,150 @@ describe("the child registry is served where the parent lives", () => {
     expect((await call(env, "/api/sessions/90001/children/90003")).status).toBe(200);
 
     expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
+  });
+});
+
+describe("a 16-character id names its own object", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("routes every served route there without asking owner which object serves it", async () => {
+    // Nothing has a home: the gate would answer false and `homeOf` would answer undefined, which is
+    // the path this id shape no longer takes. Every route must still reach `session-<id>`.
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = mintObjectSessionId();
+    const home = sessionObjectName(id);
+    const statuses: number[] = [];
+
+    for (const [method, path] of [...servedRoutes, ...factsRoutes])
+      statuses.push((await call(env, routeFor(path, id), routeInit(method, path))).status);
+
+    // Zero routing calls to the control plane: not the gate, not one lookup.
+    expect(homes.gateAsked).toBe(0);
+    expect(homes.lookups).toEqual([]);
+
+    // Every route parsed its own input and reached the one object the id names. The row is the one
+    // exception: its facts live in `owner` (`remoteSessionRow`), which is data, not routing.
+    expect(
+      served.filter(({ object }) => object === "owner").map(({ operation }) => operation),
+    ).toEqual(["remoteSessionRow"]);
+    expect(
+      new Set(
+        served
+          .filter(({ operation }) => operation !== "remoteSessionRow")
+          .map(({ object }) => object),
+      ),
+    ).toEqual(new Set([home]));
+    // The only refusal is the row with no facts yet, exactly as for any homed session.
+    expect(statuses.filter((status) => status >= 400)).toEqual([404]);
+  });
+
+  it("normalises the case before it reads the shape", async () => {
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = mintObjectSessionId();
+    const upper = id.toUpperCase();
+
+    expect(upper).not.toBe(id);
+
+    const transcript = await call(env, `/api/sessions/${upper}`);
+
+    expect(transcript.status).toBe(200);
+    // The object the canonical id names, and the id the URL carried through to its method.
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id: upper });
+    expect(homes.gateAsked).toBe(0);
+    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
+  });
+
+  it("keeps a 12-character, UUID and decimal id on exactly today's path", async () => {
+    // No home yet: one gate answer for the isolate and no per-session lookup, however many ids.
+    const cold = new Homes();
+    const { env } = fakeAgent(cold);
+    const twelve = mintPublicId();
+    const uuid = crypto.randomUUID();
+
+    // The last one is 16 characters of digits: a conversation id, never a session in its own object.
+    for (const id of [twelve, uuid, "90001", "1234567890123456"])
+      expect(await (await agentFor(env, id)).transcript(id)).toContain('"object":"owner"');
+
+    expect(cold.gateAsked).toBe(1);
+    expect(cold.lookups).toEqual([]);
+
+    // One home exists: one gate answer, then one `homeOf` per id, in request order.
+    resetSessionHomesForTests();
+
+    const warm = new Homes().record(twelve);
+    const second = fakeAgent(warm);
+
+    expect(await (await agentFor(second.env, twelve)).transcript(twelve)).toContain(
+      sessionObjectName(twelve),
+    );
+
+    for (const id of [uuid, "90002", "1234567890123456"])
+      expect(await (await agentFor(second.env, id)).transcript(id)).toContain('"object":"owner"');
+
+    expect(warm.gateAsked).toBe(1);
+    expect(warm.lookups).toEqual([twelve, uuid, "90002", "1234567890123456"]);
+
+    // A 16-character NanoID adds nothing to either count: it is answered from its shape itself.
+    const objectId = mintObjectSessionId();
+
+    expect(await (await agentFor(second.env, objectId)).transcript(objectId)).toContain(
+      sessionObjectName(objectId),
+    );
+    expect(warm.gateAsked).toBe(1);
+    expect(warm.lookups).toEqual([twelve, uuid, "90002", "1234567890123456"]);
+  });
+});
+
+describe("the access gates run before a 16-character id is routed", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  it("answers the Access refusal before any object is addressed", async () => {
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = mintObjectSessionId();
+
+    // Cloudflare Access is the first `/api/*` middleware, with the deployment's own configuration:
+    // a request without its assertion is refused before routing, whatever the id's shape.
+    const response = await app.fetch(
+      new Request(`https://worker/api/sessions/${id}`, { headers }),
+      {
+        ...env,
+        ACCESS_LOCAL_DEV: "false",
+        ACCESS_TEAM_DOMAIN: "example-team.cloudflareaccess.com",
+        ACCESS_AUD: "test-access-application-audience",
+      },
+      // SAFETY: no route under test reads the execution context.
+      {} as ExecutionContext,
+    );
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Cloudflare Access authentication required" });
+    expect(served).toEqual([]);
+    expect(homes.gateAsked).toBe(0);
+    expect(homes.lookups).toEqual([]);
+  });
+
+  it("answers the sign-in refusal before any object is addressed", async () => {
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = mintObjectSessionId();
+
+    // Access passed, but no signed-in owner: the `/api/*` session middleware answers 401 for this
+    // id exactly as for any other, before the route is reached.
+    const response = await app.fetch(
+      new Request(`https://worker/api/sessions/${id}`),
+      env,
+      // SAFETY: no route under test reads the execution context.
+      {} as ExecutionContext,
+    );
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Sign in with GitHub" });
+    expect(served).toEqual([]);
+    expect(homes.gateAsked).toBe(0);
+    expect(homes.lookups).toEqual([]);
   });
 });
 
@@ -1720,4 +1945,180 @@ describe("Worker routes through a real Agent object", () => {
     expect(await message.json()).toEqual({ error: "Session not found" });
     expect(await (await transcript()).text()).toBe(before);
   });
+
+  /**
+   * A Codex Responses SSE stream answering `text`, so a spawned worker's first prompt runs on the
+   * fake provider (the shape test/session-spawn.test.ts uses).
+   */
+  const answer = (text: string) =>
+    new Response(
+      [
+        {
+          type: "response.created",
+          response: { id: "resp_spawn", status: "in_progress", output: [] },
+        },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "message",
+            id: "msg_spawn",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text, annotations: [] }],
+          },
+        },
+        {
+          type: "response.completed",
+          response: { id: "resp_spawn", status: "completed", output: [] },
+        },
+      ]
+        .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+        .join(""),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+
+  it("answers a guessed 16-character id as owner answers an unknown id, and writes no session record", async () => {
+    await signIn();
+
+    // A distinctive Claude transport in `owner`: an object's start borrows `owner`'s defaults in one
+    // RPC (`ownerDefaults`), so an object that holds this value proves that borrow ran.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put(CLAUDE_TRANSPORT_KEY, "claude-code"),
+    );
+
+    // Neither id was ever created: one has the shape of a session in its own object, the other the
+    // shape of one in `owner`, which is today's path for an unknown id. Every served route must
+    // answer the same either way: same status, same body.
+    const guessed = mintObjectSessionId();
+    const unknown = mintPublicId();
+    const home = bindings.AGENT.getByName(sessionObjectName(guessed));
+
+    for (const [method, path] of [...servedRoutes, ...factsRoutes, ...meterRoutes]) {
+      const routed = await SELF.fetch(
+        `https://worker${routeFor(path, guessed)}`,
+        routeInit(method, path),
+      );
+
+      const today = await SELF.fetch(
+        `https://worker${routeFor(path, unknown)}`,
+        routeInit(method, path),
+      );
+
+      expect({ path, status: routed.status, body: await routed.text() }).toEqual({
+        path,
+        status: today.status,
+        body: await today.text(),
+      });
+    }
+
+    // The platform knows the object now: those requests addressed it, which is what makes the
+    // assertions below statements about this object rather than about one that was never created.
+    // (On `main` the same requests stopped at `owner` and no such object existed.) `getByName`'s
+    // name does not survive `listDurableObjectIds`, which rebuilds each id from its string, so the
+    // ids are compared directly.
+    expect(
+      (await listDurableObjectIds(bindings.AGENT)).some((objectId) => objectId.equals(home.id)),
+    ).toBe(true);
+
+    // No session record and no key-value entry, from any of the 26 requests: no adoption, no
+    // metadata, no conversation, nothing in `session_list`.
+    expect(
+      await runInDurableObject(home, async (_, state) => ({
+        keys: [...(await state.storage.list()).keys()],
+        sessions: state.storage.sql
+          .exec<{ n: number }>("select count(*) as n from session_list")
+          .one().n,
+        conversations: state.storage.sql
+          .exec<{ n: number }>("select count(*) as n from conversations")
+          .one().n,
+      })),
+    ).toEqual({ keys: [], sessions: 0, conversations: 0 });
+
+    // Starting the object is not free, and only `storage.list` makes it look so: it applies the
+    // harness's SQLite migrations (schema and seed rows, which key-value storage cannot list) and
+    // borrows `owner`'s defaults once. Neither is a session record; both outlive the request.
+    const started = await runInDurableObject(home, async (agent, state) => ({
+      schema: [
+        ...state.storage.sql.exec<{ name: string }>(
+          "select name from sqlite_master where type = 'table'",
+        ),
+      ].map((row) => row.name),
+      seeds: state.storage.sql.exec<{ n: number }>("select count(*) as n from durable_schema").one()
+        .n,
+      alarm: await state.storage.getAlarm(),
+      transport: agent["claudeTransport"],
+    }));
+
+    expect(started).toMatchObject({
+      // Dolly's own table, the harness's table and the harness's migration record.
+      schema: expect.arrayContaining(["session_list", "conversations", "durable_schema"]),
+      // The start arms an alarm and clears it again on a session object that has nothing to wake
+      // for; the id's shape is not what decides that (a guessed id is not a session).
+      alarm: null,
+      // `owner`'s stored default, borrowed over RPC during that start.
+      transport: "claude-code",
+    });
+
+    // The migrations seed the harness's own rows, not just its tables: a start that wrote the schema
+    // and nothing else would leave `durable_schema` empty, and the comment above would claim more
+    // than the object does.
+    expect(started.seeds).toBeGreaterThan(0);
+
+    // And `owner` recorded nothing for it: routing a guessed id mints no home and no alias, and the
+    // object never reported facts.
+    expect(await owner().homeOf(guessed)).toBeUndefined();
+    expect(await owner().hasHomes()).toBe(false);
+  });
+
+  it("routes a spawned worker's 16-character id to the object home:<id> names", async () => {
+    mockFetch(async () => answer("Working in my own object"));
+
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id: parent } = await created.json<{ id: string }>();
+
+    // The spawn setting is what makes `owner` mint the 16-character form and record the home.
+    await owner().setSessionObjects(true);
+
+    const spawned = await owner().spawnChild(parent, {
+      content: "Own object, own id",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (!spawned || "error" in spawned)
+      throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+    const publicId = asPublicId(spawned.id);
+    const home = sessionObjectName(publicId);
+
+    // The one object `owner` records for the id, and the one the Worker's routing answers, agree.
+    expect(isObjectSessionId(publicId)).toBe(true);
+    expect(await owner().homeOf(publicId)).toBe(home);
+
+    const recorded = await runInDurableObject(owner(), (_, state) =>
+      state.storage.get<string>(homeKey(publicId)),
+    );
+
+    expect(recorded).toBe(home);
+
+    // `destination` answers that same object, from the shape alone: the id's length and the
+    // recorded home cannot disagree.
+    expect((await agentFor(bindings, spawned.id)).id.name).toBe(recorded);
+    expect(await sessionHasHome(bindings, spawned.id)).toBe(true);
+
+    // The Worker serves the session from it: the transcript holding the spawn's prompt is the one
+    // the home object holds, and `owner` has no conversation for the id to answer with.
+    const transcript = await SELF.fetch(`https://worker/api/sessions/${spawned.id}`, { headers });
+
+    expect(transcript.status).toBe(200);
+    expect(await transcript.text()).toContain("Own object, own id");
+
+    // The parent, a 12-character id with no `home:` record, still routes through the gate to owner.
+    expect((await agentFor(bindings, parent)).id.name).toBe("owner");
+  }, 30_000);
 });
