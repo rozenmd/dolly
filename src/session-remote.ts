@@ -30,13 +30,13 @@ export const SESSION_OBJECT_PARENTS_MAX = 20;
 export const SESSION_OBJECTS_KEY = "settings:session-objects";
 
 /**
- * What one allowlist entry may be: the decimal conversation id a locally spawned session is
- * addressed by (no leading zeros, so it is the one string the alias comparison can match), or the
- * UUID alias a session created in the web app is linked by. Anything else is a typo, not a session
- * id.
+ * What one allowlist entry may be: a NanoID (12 lower-case alphanumerics, never all digits) as new
+ * sessions are named, the UUID alias a session created in the web app is linked by, or the decimal
+ * conversation id a locally spawned session is addressed by (no leading zeros, so it is the one
+ * string the alias comparison can match). Anything else is a typo, not a session id.
  */
 const SESSION_OBJECT_PARENT_ID =
-  /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+  /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?![0-9]{12}$)[0-9a-z]{12})$/i;
 
 /**
  * One parent id as a PUT sends it: trimmed, non-empty, shaped like a session id, and stored in the

@@ -149,6 +149,12 @@ describe("Hono Worker in workerd", () => {
       parents: [urlId],
     });
 
+    // A new-style session id is a 12-character lower-case alphanumeric NanoID (never all digits).
+    expect(await (await put({ enabled: true, parents: ["abc123def456"] })).json()).toEqual({
+      enabled: true,
+      parents: ["abc123def456"],
+    });
+
     // An empty list is stored as one: it means no spawn goes remote, not "every spawn".
     expect(await (await put({ enabled: true, parents: [] })).json()).toEqual({
       enabled: true,
@@ -169,6 +175,8 @@ describe("Hono Worker in workerd", () => {
     expect((await put({ enabled: true, parents: ["not-a-session"] })).status).toBe(400);
     // A decimal id with a leading zero is not the string its alias comparison would see.
     expect((await put({ enabled: true, parents: ["042"] })).status).toBe(400);
+    // Twelve digits with a leading zero are neither a canonical decimal id nor a NanoID.
+    expect((await put({ enabled: true, parents: ["012345678901"] })).status).toBe(400);
     expect(
       (
         await put({

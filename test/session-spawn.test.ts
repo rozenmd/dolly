@@ -519,6 +519,26 @@ it("bounds an allowlist miss to the allowlist and never scans the alias history"
   expect(await owner().homeOf(run.spawned.id)).toBeUndefined();
 }, 30_000);
 
+it("matches an allowlisted parent whose URL id is a NanoID", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const parent = await createSession();
+  const conversation = await conversationOf(parent);
+  const nanoId = "abc123def456";
+
+  // A new-style session is linked by its NanoID through the same forward `session:<id>` key a
+  // UUID uses; write that link for this conversation and list the NanoID.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`session:${nanoId}`, Number(conversation)),
+  );
+
+  await owner().setSessionObjects(true, [nanoId]);
+
+  const spawned = await spawnChild(nanoId, "Matched by a NanoID");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+}, 30_000);
+
 it("with an empty allowlist, no spawn goes remote", async () => {
   mockFetch(async () => answer("Answered in owner"));
 
