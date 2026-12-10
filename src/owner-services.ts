@@ -1,4 +1,5 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import type { GitIdentity } from "./git-identity";
 import type { GitHubAppState } from "./github-borrowed";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
@@ -27,6 +28,11 @@ export interface OwnerServices {
    * to read the App with and never write a copy of.
    */
   github(): Promise<GitHubAppState>;
+  /**
+   * The signed-in owner's public commit identity (git-identity.ts `githubNoreplyIdentity`), so a
+   * session object credits the same person on its commits. Null before anyone has signed in.
+   */
+  coauthor(): Promise<GitIdentity | null>;
 }
 
 /**

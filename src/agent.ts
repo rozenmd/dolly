@@ -1339,6 +1339,14 @@ export class Agent extends DurableObject<Env> {
       defaults: () => Effect.runPromise(this.storedDefaults()),
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
+      coauthor: () =>
+        Effect.runPromise(
+          Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
+            Effect.map(Option.match({ onNone: () => null, onSome: githubNoreplyIdentity })),
+            Effect.orElseSucceed(() => null),
+            Effect.provide(this.services),
+          ),
+        ),
     };
   }
 
@@ -1355,6 +1363,7 @@ export class Agent extends DurableObject<Env> {
       defaults: () => owner().ownerDefaults(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
+      coauthor: () => owner().ownerCoauthor(),
     };
   }
 
@@ -2923,6 +2932,13 @@ export class Agent extends DurableObject<Env> {
     this.ownerOnly();
 
     return this.localOwnerServices().github();
+  }
+
+  /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
+  ownerCoauthor() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().coauthor();
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
@@ -5188,8 +5204,8 @@ export class Agent extends DurableObject<Env> {
         const now = yield* Clock.currentTimeMillis;
         const harnessAt = wake.active ? Math.min(now + 60_000, wake.at ?? Infinity) : wake.at;
 
-        // Automations and the list table are `owner`'s: a session object keeps neither, so its
-        // alarm holds only its own harness wake, fallback return and (never armed) draft sweep.
+        // Automations, the list table and the draft sweep are `owner`'s: a session object keeps
+        // none of them, so its alarm holds only its own harness wake and retries.
         const automationAt =
           this.role === "owner"
             ? Math.min(this.automationWake ?? Infinity, ...this.automationSaves.values())
@@ -5221,7 +5237,9 @@ export class Agent extends DurableObject<Env> {
           fallbackAt,
           factsAt,
           failedAt,
-          this.draftWatchAt,
+          // Only `owner` advances this deadline; a session object must never keep waking for one
+          // it cannot clear (see the open_pull_request bookkeeping).
+          this.role === "owner" ? this.draftWatchAt : Infinity,
         );
 
         yield* at === Infinity
@@ -5313,15 +5331,12 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** The person agent commits credit: this instance's single owner, at their GitHub noreply address. */
+  /**
+   * The person agent commits credit: the signed-in owner, at their GitHub noreply address, read
+   * from `owner` itself in a session object (owner-services.ts).
+   */
   private commitCoauthor() {
-    return Effect.runPromise(
-      Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
-        Effect.map(Option.match({ onNone: () => null, onSome: githubNoreplyIdentity })),
-        Effect.orElseSucceed(() => null),
-        Effect.provide(this.services),
-      ),
-    );
+    return this.ownerServices.coauthor();
   }
 
   /** Bot author and committer plus the owner co-author, for sandbox commands that may commit. */
@@ -5392,6 +5407,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   githubEnrollRepository(repository: string, remove: boolean) {
+    this.ownerOnly();
+
     if (remove)
       return this.githubRun(
         Effect.flatMap(GitHub, (github) => github.removeRepository(repository)),
@@ -5676,6 +5693,8 @@ export class Agent extends DurableObject<Env> {
       reply.ok &&
       reply.result.kind === "pull_request"
     ) {
+      const nextDraftWatch = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+
       // Record before returning: workspace RPCs need not produce transcript entries,
       // and a long conversation may outlive the historical transcript scan window.
       await this.ctx.storage.put({
@@ -5686,9 +5705,13 @@ export class Agent extends DurableObject<Env> {
         },
         // The other direction, for handing the PR's review findings back to this session.
         [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
-        "draft-watch:next": Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL),
+        // The draft sweep is `owner`'s. A session object runs no sweep, and a deadline it can never
+        // advance would keep waking its own alarm, so only `owner` stores and schedules one.
+        ...(this.role === "owner" && { "draft-watch:next": nextDraftWatch }),
       });
-      this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+
+      if (this.role === "owner") this.draftWatchAt = nextDraftWatch;
+
       await Effect.runPromise(this.arm(this.harness.wake()));
       await this.draftWatch().opened({
         repository: input.operation.repository,
