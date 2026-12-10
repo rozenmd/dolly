@@ -9,7 +9,7 @@ import { childPromptDigest, Children } from "../src/coordination";
 import { selfQuery } from "../src/self-query";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
-import type { Agent } from "../src/agent";
+import { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import { SESSION_OBJECT_PARENTS_MAX } from "../src/session-remote";
 import * as Effect from "effect/Effect";
@@ -226,11 +226,8 @@ async function createSession() {
 }
 
 /** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
-async function spawnChild(parent: string, content: string) {
-  const spawned = await owner().spawnChild(parent, {
-    content,
-    requestId: crypto.randomUUID(),
-  });
+async function spawnChild(parent: string, content: string, requestId = crypto.randomUUID()) {
+  const spawned = await owner().spawnChild(parent, { content, requestId });
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
@@ -406,6 +403,91 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
     id: spawned.id,
   });
 }, 30_000);
+
+it("pushes no row from a session that adopted and never began, until a retried spawn begins it", async () => {
+  mockFetch(async () => answer("Done after the retry"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = await remoteInput(parent, "Do it once");
+
+  // `begin` dies after its start: the metadata write that comes before the first prompt has
+  // already told the object's own list the row moved, and the RPC then fails. That is the window
+  // a gate on `startRemoteFacts` alone does not close.
+  const real = Agent.prototype["recordChildStart"];
+
+  const begin = vi.spyOn(Agent.prototype, "recordChildStart").mockImplementationOnce(function (
+    this: Agent,
+    ...args: Parameters<typeof real>
+  ) {
+    return real.call(this, ...args).then(() => {
+      throw new Error("begin died after its start");
+    });
+  });
+
+  await expect(create(input)).rejects.toThrow();
+
+  begin.mockRestore();
+
+  const recorded = (await keys("owner")).find((key) => key.startsWith("home:"));
+  const publicId = recorded?.slice("home:".length) ?? "";
+
+  expect(publicId).not.toBe("");
+
+  const home = sessionObjectNameOf(publicId);
+
+  expect(await stored(home, "session-home:adopted")).toMatchObject({ publicId });
+
+  // The window the bug lived in: adoption alone must not appear as a sidebar row. A row pushed
+  // here would be one nobody can cancel or archive, because the parent has no child for it.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
+  expect(await userTurns(home)).toEqual([]);
+
+  // A row change on the never-begun session (a rename, like the start metadata write above) must
+  // not arm a push either: every change notification is gated, not just the start-up one.
+  expect(await env.AGENT.getByName(home).renameSession(publicId, "Ghost")).toMatchObject({
+    title: "Ghost",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
+
+  // A restart of the never-begun object reads the same record and still pushes nothing: the
+  // start-up path must not undo what only `begin` turns on.
+  await abortAllDurableObjects();
+  await runInDurableObject(env.AGENT.getByName(home), () => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
+
+  // The retried spawn converges on the child adoption recorded and runs its one first prompt.
+  // `create` is only half the spawn: the parent's registry commit and the publication that
+  // follows it are `Coordination`'s, so the test calls the same publish boundary `spawnChild`
+  // reaches, and only then does the session push the one row the sidebar should show.
+  expect(await create(input)).toEqual({ publicId });
+  expect(await conversations(home)).toHaveLength(1);
+
+  await owner().publishRemote(publicId);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
+    .toContain("Done after the retry");
+
+  expect(await userTurns(home)).toEqual(["Do it once"]);
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([
+    `remote-facts:${publicId}`,
+  ]);
+}, 40_000);
 
 it("begins a worker's title redacted before it is cut, so its row holds no fragment of a secret", async () => {
   mockFetch(async () => answer("Hello from the remote worker"));
@@ -727,6 +809,56 @@ it("refuses an invalid or over-long allowlist in setSessionObjects", async () =>
     );
   });
 });
+
+it("reports a failed publication, and the retry publishes the recorded child", async () => {
+  mockFetch(async () => answer("Ran once"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const requestId = crypto.randomUUID();
+
+  // Publication is the last spawn step: the child restarts before writing its begun mark.
+  const published = vi
+    .spyOn(Agent.prototype, "published")
+    .mockRejectedValueOnce(new Error("the child restarted before its begun mark"));
+
+  await expect(spawnChild(parent, "Do it once", requestId)).rejects.toThrow();
+
+  published.mockRestore();
+
+  // The parent's registry holds the child now, but the child never marked itself begun: the spawn
+  // failed instead of answering success. Its own object repairs the publication when its first
+  // turn ends, so the session is not stranded even if the parent never retries.
+  const listed = await owner().children(parent);
+  const publicId = listed?.children[0]?.id ?? "";
+
+  expect(publicId).not.toBe("");
+
+  const home = sessionObjectNameOf(publicId);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // The retry finds the already-recorded, now-published child, and its first prompt is still
+  // admitted once.
+  expect(await spawnChild(parent, "Do it once", requestId)).toMatchObject({ id: publicId });
+  expect(await conversations(home)).toHaveLength(1);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
+    .toContain("Ran once");
+
+  const turns = await userTurns(home);
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toContain("Do it once");
+}, 40_000);
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
   mockFetch(async () => answer("Only once"));

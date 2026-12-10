@@ -183,7 +183,7 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
       expect(idsOf(warm.body)).toContain(parent);
       expect(idsOf(warm.body)).not.toContain(publicId);
 
-      expect(await agent.sessionFacts(facts)).toEqual({ stored: true });
+      expect(await agent.sessionFacts(facts)).toEqual({ stored: true, woke: true });
 
       const version = agent["sessionsVersion"];
       const next = await agent.sessionsPage("active", [version]);
@@ -503,18 +503,20 @@ it("keeps only a strictly newer push, so a stale or duplicate seq changes nothin
       at,
     });
 
-  expect(await push(100_000, "Newer")).toEqual({ stored: true });
+  expect(await push(100_000, "Newer")).toEqual({ stored: true, woke: true });
   expect((await owner().remoteFact(publicId))?.row.title).toBe("Newer");
 
-  // Lower is stale: the facts `owner` holds are newer and stay exactly as they were.
+  // Lower is stale: the facts `owner` holds are newer and stay exactly as they were, and its wake
+  // step is not run again for a stop that has been superseded.
   expect(await push(99_999, "Older")).toEqual({ stored: false });
   expect((await owner().remoteFact(publicId))?.row.title).toBe("Newer");
 
-  // The same number is the duplicate a retried RPC sends: also dropped.
-  expect(await push(100_000, "Duplicate")).toEqual({ stored: false });
+  // The same number is the duplicate a retried RPC sends: nothing is stored again, but the wake
+  // step runs again, so a resend after a lost wake can still finish its job.
+  expect(await push(100_000, "Duplicate")).toEqual({ stored: false, woke: true });
   expect((await owner().remoteFact(publicId))?.row.title).toBe("Newer");
 
-  expect(await push(100_001, "Newest")).toEqual({ stored: true });
+  expect(await push(100_001, "Newest")).toEqual({ stored: true, woke: true });
   expect((await owner().remoteFact(publicId))?.row.title).toBe("Newest");
 }, 30_000);
 
@@ -540,6 +542,19 @@ it("refuses facts for an id no spawn recorded a home for, and stores nothing", a
   ).toEqual({ stored: false });
 
   expect(await owner().remoteFact(unknown)).toBeUndefined();
+
+  // A public id outside the format names no session object: it is refused before any storage
+  // read, so it writes no key — and an all-digit id could otherwise collide with a local
+  // conversation id.
+  expect(
+    await owner().sessionFacts({
+      ...base,
+      publicId: "12",
+      seq: 1,
+      row: { ...base.row, id: "12" },
+    }),
+  ).toEqual({ stored: false });
+
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([
     `remote-facts:${publicId}`,
   ]);

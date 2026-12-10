@@ -12,7 +12,7 @@ import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { mintPublicId } from "../src/session-id";
 import { Children, isWorking } from "../src/coordination";
-import type { Agent } from "../src/agent";
+import { Agent } from "../src/agent";
 
 /**
  * A session that lives in its own object as a parent: it spawns workers of its own (each in its own
@@ -242,6 +242,83 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   );
 
   expect(await owner().homeOf(grand.id)).toBe(sessionObjectNameOf(grand.id));
+}, 60_000);
+
+it("publishes a grandchild's row after the remote parent records it, and asks that parent", async () => {
+  mockFetch(async () => answer("Ran once"));
+
+  await owner().setSessionObjects(true);
+
+  const worker = await remoteWorker();
+
+  // Publication is the last spawn step: the child restarts before writing its begun mark, so the
+  // spawn reports the failure with the parent's registry already holding the child.
+  const published = vi
+    .spyOn(Agent.prototype, "published")
+    .mockRejectedValueOnce(new Error("the child restarted before its begun mark"));
+
+  await expect(grandchild(worker, "Do the grandchild's thing")).rejects.toThrow();
+
+  published.mockRestore();
+
+  const listed = await worker.stub.children(worker.publicId);
+  const publicId = listed?.children[0]?.id ?? "";
+
+  expect(publicId).not.toBe("");
+
+  // The registry that makes the row cancellable lives in the parent's object, so `owner` relays
+  // the question there: true for the child the parent committed, false for one it never saw.
+  expect(await owner().recordsChild(publicId)).toBe(true);
+  expect(await owner().recordsChild(mintPublicId())).toBe(false);
+
+  // While it is unpublished nothing is pushed: a row nobody could cancel must not appear.
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+
+  // The child repairs the publication itself, from the relayed answer, when its first run ends.
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  expect(await stored("owner", `remote-facts:${publicId}`)).toMatchObject({ publicId });
+}, 60_000);
+
+it("keeps a grandchild hidden when the remote parent never recorded it", async () => {
+  mockFetch(async () => answer("Ran unrecorded"));
+
+  await owner().setSessionObjects(true);
+
+  const worker = await remoteWorker();
+
+  // `owner`'s create alone: the home and the edge are recorded, the parent's registry is not (that
+  // commit is the parent object's, one step later). This is the begun-but-unrecorded child.
+  const created = await owner().createChildForSessionObject({
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: worker.publicId,
+    model: "gpt-6-luna",
+    prompt: "Do the unrecorded thing",
+    requestId: crypto.randomUUID(),
+    workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "Unrecorded" },
+    mode: "default",
+    depth: 1,
+  });
+
+  if ("error" in created) throw new Error(`create refused: ${created.error}`);
+
+  // No row, and the child's own repair asks the parent's registry — which does not hold it.
+  expect(await owner().recordsChild(created.publicId)).toBe(false);
+
+  await expect
+    .poll(
+      () => occurrences(sessionObjectNameOf(created.publicId), created.publicId, "Ran unrecorded"),
+      {
+        timeout: 20_000,
+      },
+    )
+    .toBe(1);
+
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(created.publicId)).toBeUndefined();
 }, 60_000);
 
 it("carries a grandchild's report to a parent that is itself remote", async () => {
