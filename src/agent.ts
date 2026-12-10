@@ -4384,10 +4384,14 @@ export class Agent extends DurableObject<Env> {
    * the model), and its parent is the session that spawned it, whose children registry must hold it
    * before it may publish (session-remote.ts's `publish`).
    */
-  private createRemoteSession(
+  private async createRemoteSession(
     input: CreateRemoteSession,
   ): Promise<{ publicId: string } | { error: string }> {
-    return this.createSessionObject(workerCreation(input));
+    const answered = await this.createSessionObject(workerCreation(input));
+
+    // A worker's answer is its id alone, exactly as it always was: `finished` belongs to a web
+    // creation's answer (`created` by its own claim) and is not part of the spawn contract.
+    return "error" in answered ? answered : { publicId: answered.publicId };
   }
 
   /**
