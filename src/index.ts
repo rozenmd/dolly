@@ -15,7 +15,7 @@ import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
-import { SESSION_NOT_HOME, routedStream, sessionHasHome } from "./session-home";
+import { SESSION_NOT_HOME, agentFor, routedStream, sessionHasHome } from "./session-home";
 import { SESSION_OBJECT_PARENTS_MAX, SessionObjectsSettingBody } from "./session-remote";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
@@ -630,6 +630,19 @@ app.put("/api/settings/session-objects", (c) =>
 );
 
 /**
+ * The window a rows route reads: `hours` from 1 to 48 (24 by default), or the body of the 400 that
+ * says so. Shared by the three debug rows routes, so all three accept the same window and refuse
+ * the same values.
+ */
+function rowsWindow(c: Context<{ Bindings: Env }>): { hours: number } | { error: string } {
+  const hours = Number(c.req.query("hours") ?? 24);
+
+  return Number.isInteger(hours) && hours >= 1 && hours <= 48
+    ? { hours }
+    : { error: "Expected hours from 1 to 48" };
+}
+
+/**
  * Owner-only like every `/api/*` route: the Agent's own SQLite row counters, per UTC hour, as the
  * `rows_read` log line sees them (rows-meter.ts). Read-only: it changes nothing.
  */
@@ -637,12 +650,56 @@ app.get("/api/debug/rows", (c) =>
   handle(
     c,
     Effect.gen(function* () {
-      const hours = Number(c.req.query("hours") ?? 24);
+      const window = rowsWindow(c);
 
-      if (!Number.isInteger(hours) || hours < 1 || hours > 48)
-        return c.json({ error: "Expected hours from 1 to 48" }, 400);
+      if ("error" in window) return c.json(window, 400);
 
-      return c.json(yield* rpc("debug.rows", () => owner(c).rowsReport(hours)));
+      return c.json(yield* rpc("debug.rows", () => owner(c).rowsReport(window.hours)));
+    }),
+  ),
+);
+
+/**
+ * `owner`'s report plus, for each session object it recorded a home for (the newest
+ * `ROWS_ALL_CAP` of them), that object's totals, and the grand total: one call, only when it is
+ * made, so the programme's last measurement can compare the control plane with its sessions.
+ * Registered before `/api/debug/rows/:id`, which matches `all` as an id otherwise.
+ */
+app.get("/api/debug/rows/all", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const window = rowsWindow(c);
+
+      if ("error" in window) return c.json(window, 400);
+
+      return c.json(yield* rpc("debug.rows.all", () => owner(c).allRowsReport(window.hours)));
+    }),
+  ),
+);
+
+/**
+ * The same report from the object that hosts one session (`session-<public id>`), for measuring
+ * what the session objects cost: `GET /api/debug/rows` reads `owner`, this reads a session's own
+ * meter, which never leaves that object. A session is named by its public id, its only unique
+ * name; an id with no recorded home answers 404, and `owner` is never asked for its own report here.
+ */
+app.get("/api/debug/rows/:id", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const window = rowsWindow(c);
+
+      if ("error" in window) return c.json(window, 400);
+
+      const id = c.req.param("id");
+      const homed = yield* rpc("debug.rows.session.home", () => sessionHasHome(c.env, id));
+
+      if (!homed) return c.json({ error: "Session not found" }, 404);
+
+      const agent = yield* rpc("debug.rows.session.object", () => agentFor(c.env, id));
+
+      return c.json(yield* rpc("debug.rows.session", () => agent.sessionRowsReport(window.hours)));
     }),
   ),
 );
