@@ -7,7 +7,8 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { mintPublicId } from "../src/session-id";
+import { sessionObjectNameOf } from "./session-id";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 
 /**
@@ -138,14 +139,14 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
   const parentConversation = await conversationOf(parent);
 
   // Record the home, the parent and the gate's flag as a spawn does, but do not push the worker's
   // facts yet: the warm list below is built without it.
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
-      [`home:${publicId}`]: sessionObjectName(publicId),
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
       [remoteParentKey(publicId)]: parentConversation,
       "homes:any": true,
     }),
@@ -241,7 +242,7 @@ async function remoteChild() {
   const parent = await createSession();
   const spawned = await spawnChild(parent, "Do the thing");
 
-  return { parent, publicId: spawned.id, home: sessionObjectName(spawned.id) };
+  return { parent, publicId: spawned.id, home: sessionObjectNameOf(spawned.id) };
 }
 
 beforeEach(async () => {
@@ -511,7 +512,7 @@ it("with the setting off, no session object exists and owner stores no remote fa
   expect(await stored("owner", remoteFactsKey(spawned.id))).toBeUndefined();
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([]);
-  expect(await keys(sessionObjectName(spawned.id))).toEqual([]);
+  expect(await keys(sessionObjectNameOf(spawned.id))).toEqual([]);
 
   // The list still serves the local child, from `owner`'s own storage.
   const listed = await owner().sessions();

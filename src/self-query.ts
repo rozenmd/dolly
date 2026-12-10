@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import type { SavedSession } from "./session-contracts";
+import { canonicalSessionId, isLocalConversationId, parsePublicId } from "./session-id";
 import { PUBLIC_WRITE_RULE, type Visibility } from "./repository-privacy";
 import { SEARCH_ROLES, type IndexHit, type SearchFilter } from "./transcript-index";
 import type { UsageReport } from "./usage";
@@ -548,17 +549,21 @@ function leastPublic(
   return each.includes("internal") ? "internal" : "unknown";
 }
 
-/** A UUID: the shape of every public id `owner` mints for a session hosted in its own object. */
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
- * The conversation a session id names in this object, or undefined when it names none here. A
- * non-numeric id is never a conversation id: a web session's UUID names its conversation through
- * its `session:` alias, and a session hosted in its own object has no conversation here at all.
- * Coercing one would turn a real id into NaN and hide what its repositories actually are.
+ * The conversation a session id names in this object, or undefined when it names none here. Only a
+ * canonical decimal id is a conversation id (session-id.ts): a web session's UUID names its
+ * conversation through its `session:` alias, and a session hosted in its own object has no
+ * conversation here at all. Coercing one would turn a real id into NaN and hide what its
+ * repositories actually are. An alias key is canonical, so a public id in another case is
+ * normalised before the lookup.
  */
 function localConversation(id: string, conversations: ReadonlyMap<string, number>) {
-  return conversations.get(id) ?? (/^\d+$/.test(id) ? Number(id) : undefined);
+  const sessionId = canonicalSessionId(id);
+
+  return (
+    conversations.get(sessionId) ??
+    (isLocalConversationId(sessionId) ? Number(sessionId) : undefined)
+  );
 }
 
 /**
@@ -568,12 +573,15 @@ function localConversation(id: string, conversations: ReadonlyMap<string, number
  * repositories it attached live in the other object.
  */
 async function hostedSession(deps: SelfQueryDeps, id: string): Promise<SavedSession | undefined> {
-  // Every such session is named by a UUID (`owner` mints it with crypto.randomUUID), and a UUID
-  // that names a local session resolved before this is asked. Anything else names nothing here,
-  // so it answers without asking: while nothing is homed the lookup below reads nothing anyway.
-  if (!UUID.test(id)) return undefined;
+  // Every such session is named by a public id (`owner` mints it with crypto.randomUUID), and one
+  // that names a local session resolved before this is asked. Anything else names nothing here, so
+  // it answers without asking: while nothing is homed the lookup below reads nothing anyway. The
+  // id is canonicalised first: its facts are keyed by that one form.
+  const publicId = parsePublicId(id);
 
-  return await deps.remoteSession(id);
+  if (publicId === undefined) return undefined;
+
+  return await deps.remoteSession(publicId);
 }
 
 /**
@@ -668,7 +676,7 @@ async function searchSessions(
     // is there, not here. Reading its UUID as a number would report that nothing matched, which
     // reads as "no such session"; say plainly that its text is not searchable here yet.
     if (wanted !== undefined && target === undefined)
-      return bySession.has(wanted)
+      return bySession.has(canonicalSessionId(wanted))
         ? {
             ok: false,
             error: `Session ${JSON.stringify(wanted)} runs in its own object, so its transcript is not searchable through this tool yet.`,

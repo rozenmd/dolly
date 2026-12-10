@@ -3,7 +3,8 @@ import { reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:te
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { isLocalConversationId } from "../src/session-id";
+import { sessionObjectNameOf } from "./session-id";
 import { childPromptDigest, Children } from "../src/coordination";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
@@ -321,12 +322,9 @@ it("with the setting off, a spawn is today's spawn: no home, no flag, no session
 
   expect(model).toHaveBeenCalled();
 
-  // And the object that would host it was never given anything: no adoption, no conversation.
-  const home = sessionObjectName(spawned.id);
-
-  expect(await conversations(home)).toEqual([]);
-  expect(await keys(home)).toEqual([]);
-  expect(await stored(home, "session-home:adopted")).toBeUndefined();
+  // The child is named by its local conversation id, not a public id: with the setting off no
+  // public id is minted, so no session object name exists to adopt into.
+  expect(isLocalConversationId(spawned.id)).toBe(true);
 }, 30_000);
 
 it("with the setting on, a spawn adopts the worker in its own session object", async () => {
@@ -349,13 +347,13 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
 
   // The home and the flag `owner` records, and the answer the routing gate reads.
   expect(await owner().sessionObjects()).toBe(true);
-  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectNameOf(spawned.id));
   expect(await owner().hasHomes()).toBe(true);
   expect(await keys("owner")).toEqual(expect.arrayContaining([`home:${spawned.id}`, "homes:any"]));
 
   // The session object hosts exactly one conversation, adopted under the spawn key, one spawn
   // hop out from the parent.
-  const home = sessionObjectName(spawned.id);
+  const home = sessionObjectNameOf(spawned.id);
 
   expect(await conversations(home)).toHaveLength(1);
   expect(await stored(home, "session-home:adopted")).toMatchObject({
@@ -416,7 +414,7 @@ it("converges on one child and one first prompt when a create is retried after a
   expect(await create(input)).toEqual({ publicId: first.publicId });
   expect(await create(input)).toEqual({ publicId: first.publicId });
 
-  const home = sessionObjectName(first.publicId);
+  const home = sessionObjectNameOf(first.publicId);
 
   expect(await conversations(home)).toHaveLength(1);
 
@@ -451,7 +449,7 @@ it("refuses a create that reuses its spawn key for different content", async () 
   ).toEqual({ error: "requestId already used with different content or model" });
 
   // Refused, not repaired: no second child, and the first one is untouched.
-  const home = sessionObjectName(first.publicId);
+  const home = sessionObjectNameOf(first.publicId);
 
   expect(await conversations(home)).toHaveLength(1);
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toHaveLength(1);
@@ -490,7 +488,7 @@ it("finds the same child when only the parent's checkout changed", async () => {
 
   expect(replayed).toEqual({ publicId: first.publicId });
 
-  const home = sessionObjectName(first.publicId);
+  const home = sessionObjectNameOf(first.publicId);
 
   // Still one child, one conversation, one first prompt: the briefing it got was its own.
   expect(await conversations(home)).toHaveLength(1);
@@ -530,7 +528,7 @@ it("delivers a parent's message into a second turn and reports the child's state
 
   if ("error" in created) throw new Error(created.error);
 
-  const home = sessionObjectName(created.publicId);
+  const home = sessionObjectNameOf(created.publicId);
   const stub = env.AGENT.getByName(home);
 
   await expect
@@ -587,7 +585,7 @@ it("stops a run in flight, and says when there was nothing to stop", async () =>
 
   if ("error" in created) throw new Error(created.error);
 
-  const stub = env.AGENT.getByName(sessionObjectName(created.publicId));
+  const stub = env.AGENT.getByName(sessionObjectNameOf(created.publicId));
 
   await expect
     .poll(() => transcriptOf(stub, created.publicId), { timeout: 10_000 })
@@ -653,7 +651,7 @@ it("delivers a worker's report to its parent once, and refuses any other session
   const created = await spawnChild(parent, "Do the task");
   const publicId = created.id;
 
-  const home = sessionObjectName(publicId);
+  const home = sessionObjectNameOf(publicId);
   const stub = env.AGENT.getByName(home);
 
   // The refused target never reached the other session.
@@ -710,7 +708,7 @@ it("gives a shared-checkout worker its parent's sandbox, not one named by its ow
   const parent = created.id;
   const parentConversation = await conversationOf(parent);
   const spawned = await spawnChild(parent, "Work in the shared checkout");
-  const home = sessionObjectName(spawned.id);
+  const home = sessionObjectNameOf(spawned.id);
 
   // The child's workspace is the parent's, and it says whose sandboxes it uses: the parent's name.
   const childWorkspace = await workspaceOf(home, await adoptedConversationOf(home));
@@ -759,7 +757,7 @@ it("creates one child when two creates race on one spawn key", async () => {
 
   if ("error" in first) throw new Error(first.error);
 
-  const home = sessionObjectName(first.publicId);
+  const home = sessionObjectNameOf(first.publicId);
 
   expect(await conversations(home)).toHaveLength(1);
 
@@ -811,7 +809,7 @@ it("spawns the worker from a parent's turn, through spawn_task", async () => {
     { timeout: 10_000 },
   );
 
-  const home = sessionObjectName(publicId);
+  const home = sessionObjectNameOf(publicId);
 
   expect(await owner().homeOf(publicId)).toBe(home);
 
@@ -902,7 +900,7 @@ it("records a worker's fallback start the way a local spawn does, and schedules 
   });
 
   const spawned = await spawnChild(parent, "Worker task on the fallback");
-  const home = sessionObjectName(spawned.id);
+  const home = sessionObjectNameOf(spawned.id);
   const conversation = await adoptedConversationOf(home);
 
   await expect
@@ -944,7 +942,7 @@ it("turning the setting off strands nothing and makes the next spawn local", asy
 
   const parent = await createSession();
   const first = await spawnChild(parent, "First child");
-  const home = sessionObjectName(first.id);
+  const home = sessionObjectNameOf(first.id);
 
   await expect
     .poll(() => transcriptOf(env.AGENT.getByName(home), first.id), { timeout: 10_000 })
