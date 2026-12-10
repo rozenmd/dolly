@@ -546,6 +546,14 @@ const REMOTE_FACTS_COALESCE_MS = 250;
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
 
+/**
+ * How many times a stopped push is resent (same seq, same wake) before the newer state it holds
+ * back is let through: a wake `owner` never confirms must not wedge the sidebar row on an old
+ * stop. The fresh push that follows shows what the session is doing now, and if it is still
+ * stopped it is a new push that wakes again.
+ */
+const REMOTE_FACTS_WAKE_ATTEMPTS = 5;
+
 /** Activity is read at most this often while the session runs (as owner's feed does). */
 const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
 
@@ -1041,6 +1049,8 @@ export class Agent extends DurableObject<Env> {
    * `owner` stores nothing again; any newer change waits behind it.
    */
   private factsWakePending: SessionFacts | undefined;
+  /** Resends of `factsWakePending` so far; bounded so a wake that never lands frees the row. */
+  private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
   private factsRetryAt: number | undefined;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
@@ -1589,11 +1599,23 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    const stored = await this.remoteFacts.save({
+    // What a replay of this stopped push may wake, recorded in the same value and the same put
+    // (no extra I/O): the `owner`-clock instant it is stored at, and the wait tasks that name
+    // the child now. A wait registered later belongs to a later turn and is not completed by a
+    // replay of this one. Both are `owner`'s bookkeeping, never sent by the session object.
+    const wake =
+      facts.running === true
+        ? undefined
+        : { wakeAt: Date.now(), wakeTasks: await this.ciWaiter.remoteWaitTasks(publicId) };
+
+    const storedFacts: SessionFacts = {
       ...facts,
       publicId,
       row: { ...facts.row, id: publicId },
-    });
+      ...(wake !== undefined && wake),
+    };
+
+    const stored = await this.remoteFacts.save(storedFacts);
 
     if (stored) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
@@ -1621,12 +1643,14 @@ export class Agent extends DurableObject<Env> {
     // its stop has been superseded. With no wait registered on the id the check is in memory and
     // nothing is read, written or sent. The wake is reported, never left to fail the push: the
     // facts are already stored, and the session object resends this exact push until it is done.
-    const current = stored ? facts : known;
+    // On a resend the cutoff and the eligible tasks are the ones stored with the push, not fresh
+    // ones: a wait registered since is watching a later turn and must keep waiting.
+    const current = stored ? storedFacts : known;
 
     if (facts.running || current === undefined || current.seq !== facts.seq) return { stored };
 
     try {
-      await this.wakeRemoteTurn(publicId);
+      await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeTasks);
 
       return { stored, woke: true };
     } catch {
@@ -1642,13 +1666,20 @@ export class Agent extends DurableObject<Env> {
    * step that completes with nothing to wake (no wait names the child, or the wait already moved
    * on) returns normally.
    *
+   * `cutoff` and `only` are what the stopped push was stored with: a wait registered after it,
+   * or a task that was not among the waits it named, belongs to a later turn and is left alone,
+   * so replaying the stop cannot complete the next turn's wait. Absent (a push stored before
+   * they existed) wakes whoever waits now, as it always did.
+   *
    * A woken wait is a task this object has to run: `resume` starts it now, and the alarm is the
    * backstop if this instance goes away first (Pi's own task record is what makes it durable).
    */
-  private async wakeRemoteTurn(publicId: string) {
+  private async wakeRemoteTurn(publicId: string, cutoff?: number, only?: readonly string[]) {
     const woken = await this.ciWaiter.remoteTurnEnded({
       child: publicId,
       read: () => this.remoteStatus(publicId, 1).then(plainStatus),
+      ...(cutoff !== undefined && { cutoff }),
+      ...(only !== undefined && { only }),
     });
 
     if (!woken) return;
@@ -2602,7 +2633,10 @@ export class Agent extends DurableObject<Env> {
 
   /** A change to the row, running state or activity: fold it into the next push. */
   private remoteFactsChanged() {
-    if (this.role !== "session" || this.adopted === undefined) return;
+    // Every row change in a session object comes through here, including the session metadata
+    // `begin` writes before its first prompt: none of it may publish a row before the session
+    // has begun. `begin` starts the push itself once its last step has run.
+    if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
 
@@ -2638,7 +2672,7 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = this.adopted;
 
-    if (this.role !== "session" || adopted === undefined) return;
+    if (this.role !== "session" || adopted === undefined || adopted.begun !== true) return;
 
     // A fresh build supersedes the pending flag; a resend leaves it for the change it is holding
     // back to take the trailing edge once the wake is confirmed.
@@ -2654,8 +2688,25 @@ export class Agent extends DurableObject<Env> {
 
         // `woke` is absent only for a definitive answer (no home, or newer facts already stored):
         // there is nothing to converge on. `false` is owner not having completed the wake.
-        if (answer.woke === false) retry = true;
-        else this.factsWakePending = undefined;
+        if (answer.woke !== false) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+
+          return;
+        }
+
+        this.factsWakeAttempts += 1;
+
+        // Bounded: a wake `owner` never confirms must not hold the row on an old stop for ever.
+        // The fresh push after this window shows what the session is doing now, and a stopped
+        // one is a new push that wakes again.
+        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+          this.factsPending = true;
+        }
+
+        retry = true;
 
         return;
       }
@@ -2675,21 +2726,47 @@ export class Agent extends DurableObject<Env> {
       this.factsSeq = seq;
 
       const pushed = { ...facts, seq };
+
+      // A stop's wake is owed from the moment the push is sent: `owner` may store it and then be
+      // evicted before answering, which rejects this RPC. Keeping the push before the await is
+      // what makes the retry replay the stop (and its wake) instead of a newer running state.
+      if (!pushed.running) {
+        this.factsWakePending = pushed;
+        this.factsWakeAttempts = 1;
+      }
+
       const answer = await this.sendRemoteFacts(pushed);
 
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
       // lost push, so it is not retried.
-      if (answer.stored === false) return;
+      if (answer.stored === false) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
 
-      // The row is stored; a stop still owes its parent's wait the wake. Keep this exact push,
-      // same seq, so the resend cannot store a second row or bump the list again.
-      if (!pushed.running && answer.woke !== true) {
-        this.factsWakePending = pushed;
-        retry = true;
+        return;
       }
+
+      if (pushed.running) return;
+
+      // The row is stored; a stop is done only once its wake is confirmed. Keep this exact push,
+      // same seq, so the resend cannot store a second row or bump the list again.
+      if (answer.woke === true) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
+      } else retry = true;
     } catch {
       retry = true;
       this.factsPending = true;
+
+      // A rejected send is one attempt too: an unreachable `owner` must not hold the row for ever.
+      if (this.factsWakePending !== undefined) {
+        this.factsWakeAttempts += 1;
+
+        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+        }
+      }
     } finally {
       this.factsSending = false;
 

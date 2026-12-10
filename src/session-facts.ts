@@ -34,6 +34,16 @@ export type SessionFacts = {
   activity?: string;
   /** When its object observed this (ms). Not used for ordering: the row's `updatedAt` orders it. */
   at: number;
+  /**
+   * Recorded by `owner` on a push that says the session stopped running, never sent by the
+   * session object: the `owner`-clock instant that push was stored, and the `session_turn` wait
+   * tasks that named the child then (none when none did). A wait registered after that point
+   * belongs to a later turn, so replaying the stop to finish a wake the previous attempt could
+   * not confirm may complete only those tasks. Absent on a running push, and on a stopped one
+   * stored before these fields existed (a replay then keeps the old behaviour).
+   */
+  wakeAt?: number;
+  wakeTasks?: readonly string[];
 };
 
 /** `remote-facts:<public id>`: one key per remote session, and the prefix a cold cache lists. */
