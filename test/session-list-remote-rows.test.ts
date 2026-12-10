@@ -361,8 +361,13 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
         });
       };
 
-      // A session pushes while it runs (about every two seconds): folding a push into the cache
-      // must not throw the list away for the next build to rebuild.
+      // Warm the scope lists the way a served sidebar has them, so the push measurement includes
+      // the splice a running session's activity push pays on a live list.
+      await scoped("all");
+      await scoped("active");
+
+      // A session pushes while it runs (about every two seconds): folding an activity-only push
+      // into the cache must not throw the list away or move the row.
       const pushes: number[] = [];
 
       for (let run = 0; run < 3; run++) {
@@ -545,17 +550,35 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     ]);
     expect(remoteRows(view, { scope: "archived" }).rows).toEqual([]);
 
-    // A push for a session the cache never held joins the list where its `updatedAt` orders it.
+    // An activity-only push keeps the row's slot: its `updatedAt` did not move.
+    remote.remember({ ...active, seq: 2, running: true, activity: "Working" });
+
+    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "paused",
+      "active",
+    ]);
+
+    // A session's first push waits for the next build: this view already copied the parents it
+    // resolves, so it must not list a row whose edge that copy cannot hold. The next view folds it
+    // in, in a new generation, and every build after it sees the row where its time orders it.
     const late = facts("late", 1, { updatedAt: 50 });
 
     remote.remember(late);
 
     expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
-      "late",
       "paused",
       "active",
     ]);
     expect(view?.facts).toBe(factsArray);
+
+    const next = await remote.view(true);
+
+    expect(next?.facts).not.toBe(factsArray);
+    expect(remoteRows(next, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "late",
+      "paused",
+      "active",
+    ]);
   });
 });
 

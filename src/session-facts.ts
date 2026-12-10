@@ -250,6 +250,39 @@ function factsFor(
   return scopeRows.get(facts)?.(scope, only) ?? facts;
 }
 
+/** One scope's rows of a generation, ordered as the sidebar shows them. */
+function orderScope(all: readonly SessionFacts[], scope: SessionScope) {
+  return all.filter((facts) => inScope(facts.row, scope)).sort(byRemoteOrder);
+}
+
+/**
+ * One generation's rows for a scope: built on first use and kept current in place by pushes, so
+ * the arrays a build already holds never change under it through another generation's install.
+ */
+function selectScope(
+  all: readonly SessionFacts[],
+  scopes: Map<SessionScope, SessionFacts[]>,
+  scope: SessionScope | undefined,
+  only: string | undefined,
+): readonly SessionFacts[] {
+  // A deep link asks for one row of this generation, never one a later push added.
+  if (only !== undefined) {
+    const facts = all.find((held) => held.publicId === only);
+
+    return facts !== undefined && inScope(facts.row, scope) ? [facts] : NO_FACTS;
+  }
+
+  const key = scope ?? "all";
+  let rows = scopes.get(key);
+
+  if (rows === undefined) {
+    rows = orderScope(all, key);
+    scopes.set(key, rows);
+  }
+
+  return rows;
+}
+
 /**
  * The remote rows one scope serves, and their parent edges: the stored path's half of the list,
  * where the local rows are the table's own entries rather than `SavedSession` objects.
@@ -362,10 +395,11 @@ export function mergeRemoteRows(
  * them. Nothing is bounded away and nothing is deleted.
  *
  * After it, every list build is in memory and proportional to the rows its scope shows: each scope
- * has one list, built on its first request and kept ordered in place by every push (a binary-search
- * insert, never a rebuild or a sort), and the rows it hands out carry only their own edges and their
- * remote ancestors'. A push updates those lists and the fact map in place; it never marks a list
- * for a full rebuild.
+ * has one list, built on its first request and kept ordered in place by every push that updates a
+ * session it already holds (an activity-only push replaces its slot; a moved row is removed and
+ * re-inserted by binary search). A session's first push starts a new generation at the next `view`,
+ * because a build already in flight copied the parents it resolves and must not list that row
+ * without its edge: the generation rebuild is once per new session, not once per push or build.
  *
  * While nothing is homed every caller passes `homes: false` and this class reads nothing at all.
  *
@@ -389,7 +423,13 @@ export class RemoteFacts {
   /** Public id → its slot in `all`, so a push replaces one fact instead of rebuilding the array. */
   private readonly slots = new Map<string, number>();
   /** One ordered list per scope, built on its first build and updated in place by every push. */
-  private readonly scopes = new Map<SessionScope, SessionFacts[]>();
+  private scopes = new Map<SessionScope, SessionFacts[]>();
+  /**
+   * Sessions the current generation does not hold yet: a first push, folded in by the next
+   * `view` (see `remember`). Their parent edges are not in a build's copied map, so a build that
+   * already took its view must keep not seeing them.
+   */
+  private readonly pending = new Set<string>();
 
   constructor(
     private readonly storage: DurableObjectStorage,
@@ -410,6 +450,8 @@ export class RemoteFacts {
     if (this.facts.size === 0) return undefined;
 
     await this.loadParents();
+
+    if (this.pending.size > 0 && this.all !== undefined) this.rebuild();
 
     return { facts: this.rows(), parents: this.parents };
   }
@@ -444,9 +486,15 @@ export class RemoteFacts {
    * Fold a push into the cache. False for a stale or duplicate seq, so the caller publishes
    * nothing: a repeated push must not move a sidebar row backwards.
    *
-   * A kept push replaces the fact in place, in the fact array and in every scope list built so
-   * far: no list is thrown away for the next build to rebuild. At most the six scope lists move a
-   * few thousand references between them, not the whole prefix.
+   * A push for a session the current generation already holds is replaced in place: its slot in
+   * the fact array, and its slot in every scope list built so far (an activity-only push keeps its
+   * slot; a moved row is removed and re-inserted by binary search). No list is thrown away for the
+   * next build to rebuild.
+   *
+   * A session's **first** push waits for the next `view`: a build that already took its view has
+   * already copied the parents it resolves, and it must not list a new row whose parent edge that
+   * copy cannot hold (`remoteRow` would show the child as a root). The next `view` folds it in by
+   * rebuilding the generation once, with its parent loaded, and every build after it sees the row.
    */
   remember(facts: SessionFacts) {
     const stored = this.facts.get(facts.publicId);
@@ -454,7 +502,9 @@ export class RemoteFacts {
     if (!newer(facts, stored)) return false;
 
     this.facts.set(facts.publicId, facts);
-    this.replace(stored, facts);
+
+    if (stored === undefined || this.pending.has(facts.publicId)) this.pending.add(facts.publicId);
+    else this.replace(stored, facts);
 
     if (!this.checked.has(facts.publicId)) this.parentsPending = true;
 
@@ -471,68 +521,72 @@ export class RemoteFacts {
     this.loading = undefined;
     this.all = undefined;
     this.slots.clear();
-    this.scopes.clear();
+    this.pending.clear();
+    this.scopes = new Map();
   }
 
-  /** Put one kept push where it now belongs, without rebuilding a list. */
-  private replace(stored: SessionFacts | undefined, facts: SessionFacts) {
+  /** Put one kept push for a held session where it now belongs, without rebuilding a list. */
+  private replace(stored: SessionFacts, facts: SessionFacts) {
     if (this.all !== undefined) {
       const slot = this.slots.get(facts.publicId);
 
-      if (slot === undefined) {
-        this.slots.set(facts.publicId, this.all.length);
-        this.all.push(facts);
-      } else this.all[slot] = facts;
+      if (slot !== undefined) this.all[slot] = facts;
     }
 
     for (const [scope, rows] of this.scopes) {
-      if (stored !== undefined && inScope(stored.row, scope)) removeRow(rows, stored);
+      const was = inScope(stored.row, scope);
+      const is = inScope(facts.row, scope);
 
-      if (inScope(facts.row, scope)) insertRow(rows, facts);
+      // An activity-only push keeps the row's sort key and its scope: replace its slot in place
+      // instead of shifting the rest of the list out and back in.
+      if (was && is && stored.row.updatedAt === facts.row.updatedAt) {
+        const index = lowerBound(rows, stored);
+
+        if (rows[index]?.publicId === facts.publicId) {
+          rows[index] = facts;
+          continue;
+        }
+      }
+
+      if (was) removeRow(rows, stored);
+
+      if (is) insertRow(rows, facts);
     }
   }
 
   /**
-   * The facts array `view` hands out, built once: every fact, in the order first seen, plus the
-   * per-scope selector for the list to ask its own scope's ordered rows.
+   * The first generation of facts, in the order first seen, plus the per-scope selector for the
+   * list to ask its own scope's ordered rows.
    */
   private rows(): readonly SessionFacts[] {
-    if (this.all === undefined) {
-      this.all = [...this.facts.values()];
-      this.slots.clear();
+    if (this.all === undefined) this.install([...this.facts.values()]);
 
-      for (const [index, facts] of this.all.entries()) this.slots.set(facts.publicId, index);
-
-      const all = this.all;
-
-      scopeRows.set(all, (scope, only) => this.scopeRows(all, scope, only));
-    }
-
-    return this.all;
+    return this.all ?? NO_FACTS;
   }
 
-  /** One scope's ordered rows: built on first use, then kept current by every push. */
-  private scopeRows(
-    all: readonly SessionFacts[],
-    scope: SessionScope | undefined,
-    only: string | undefined,
-  ): readonly SessionFacts[] {
-    // A deep link asks for one row: the cache answers from the fact map, not the whole scope.
-    if (only !== undefined) {
-      const facts = this.facts.get(only);
+  /** Fold the first pushes held since the last generation into a new one, once. */
+  private rebuild() {
+    this.install([...this.facts.values()]);
+  }
 
-      return facts !== undefined && inScope(facts.row, scope) ? [facts] : NO_FACTS;
-    }
+  /**
+   * One generation: the facts array a view hands out and the ordered rows of every scope already
+   * served. A generation is replaced, never mutated, when a first push joins; the arrays an older
+   * in-flight build holds keep their own rows (and its copied parents still match them).
+   */
+  private install(all: SessionFacts[]) {
+    const scopes = new Map<SessionScope, SessionFacts[]>();
 
-    const key = scope ?? "all";
-    let rows = this.scopes.get(key);
+    for (const scope of this.scopes.keys()) scopes.set(scope, orderScope(all, scope));
 
-    if (rows === undefined) {
-      rows = all.filter((facts) => inScope(facts.row, key)).sort(byRemoteOrder);
-      this.scopes.set(key, rows);
-    }
+    this.all = all;
+    this.scopes = scopes;
+    this.pending.clear();
+    this.slots.clear();
 
-    return rows;
+    for (const [index, facts] of all.entries()) this.slots.set(facts.publicId, index);
+
+    scopeRows.set(all, (scope, only) => selectScope(all, scopes, scope, only));
   }
 
   /**
