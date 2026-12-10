@@ -388,6 +388,7 @@ it("gives repeats of one failure the same signature and different failures diffe
 
 it("groups a public session id of either minted length, and keeps numbers numbers", () => {
   const shell = (stderr: string) => JSON.stringify({ exitCode: 1, stderr });
+
   const line = (token: string) =>
     papercutSignature("tool:shell", shell(`Error: no session object hosts ${token}`));
 

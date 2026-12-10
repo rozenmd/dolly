@@ -120,7 +120,8 @@ describe("mintObjectSessionId", () => {
       calls += 1;
 
       // A rejected draw, then sixteen zeros (an all-digit id, thrown away), then sixteen `a`s.
-      bytes.fill(calls === 1 ? 255 : calls === 2 ? 0 : 10);
+      if (calls === 1) bytes.fill(255);
+      else bytes.fill(calls === 2 ? 0 : 10);
 
       return bytes;
     }) as typeof crypto.getRandomValues);

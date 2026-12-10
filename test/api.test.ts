@@ -149,10 +149,16 @@ describe("Hono Worker in workerd", () => {
       parents: [urlId],
     });
 
-    // A new-style session id is a 12-character lower-case alphanumeric NanoID (never all digits).
+    // A new-style session id is a lower-case alphanumeric NanoID (never all digits): 12 characters
+    // for a session in `owner`, 16 for one in its own object (session-id.ts). The list names
+    // sessions, so either shape is a session id here.
     expect(await (await put({ enabled: true, parents: ["abc123def456"] })).json()).toEqual({
       enabled: true,
       parents: ["abc123def456"],
+    });
+    expect(await (await put({ enabled: true, parents: ["abcdefghij123456"] })).json()).toEqual({
+      enabled: true,
+      parents: ["abcdefghij123456"],
     });
 
     // An empty list is stored as one: it means no spawn goes remote, not "every spawn".
