@@ -522,11 +522,32 @@ export class McpConnections {
     private readonly store: McpStore,
     private readonly discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS,
     private readonly programTimeoutMs = CODE_LIMITS.timeoutMs,
+    /**
+     * Called before and after every write that can store or remove a server secret, so a
+     * redaction list `owner` keeps in memory (redaction-secrets.ts) is never missing one this
+     * object has stored. Defaults to nothing: connections built outside `owner` have no list.
+     */
+    private readonly changed: () => void = () => {},
   ) {}
 
   /** Whether this object may change MCP servers and grants: only where Settings writes. */
   private writable() {
     if (this.store.writable === false) throw new Error(MCP_SETTINGS_READ_ONLY);
+  }
+
+  /**
+   * Run a write of the server map or a server's auth record, dropping the redaction list on both
+   * sides: the first so a list being loaded now is not kept, the second so one loaded while the
+   * write was in flight is not either.
+   */
+  private async write<A>(write: () => Promise<A>): Promise<A> {
+    this.changed();
+
+    try {
+      return await write();
+    } finally {
+      this.changed();
+    }
   }
 
   async servers(): Promise<Record<string, McpServerEntry>> {
@@ -536,7 +557,20 @@ export class McpConnections {
   private async writeServers(servers: Record<string, McpServerEntry>) {
     this.writable();
     this.statusCache = null;
-    await this.store.put(MCP_SERVERS_KEY, servers);
+    await this.write(() => this.store.put(MCP_SERVERS_KEY, servers));
+  }
+
+  /**
+   * Write a server's auth record: a registration (no secret yet, or a carried-over grant) or its
+   * grant, including a rotated one. The redaction list is dropped around it.
+   */
+  private async writeAuth(name: string, auth: ServerAuth) {
+    await this.write(() => this.store.put(mcpAuthKey(name), auth));
+  }
+
+  /** Delete a server's auth record and tool list: the grant (a secret) goes with it. */
+  private async removeAuth(name: string) {
+    await this.write(() => this.store.delete([mcpAuthKey(name), mcpToolsKey(name)]));
   }
 
   /**
@@ -595,7 +629,7 @@ export class McpConnections {
     if (headers.size) entry.headers = Object.fromEntries(headers);
     servers[name] = entry;
     // A record a removed server of this name left behind must never attach to the new one.
-    await this.store.delete([mcpAuthKey(name), mcpToolsKey(name)]);
+    await this.removeAuth(name);
     await this.writeServers(servers);
 
     return { ok: true };
@@ -608,7 +642,7 @@ export class McpConnections {
     if (!servers[name]) return { error: `Server "${name}" not found` };
     delete servers[name];
     await this.writeServers(servers);
-    await this.store.delete([mcpAuthKey(name), mcpToolsKey(name)]);
+    await this.removeAuth(name);
 
     return { ok: true };
   }
@@ -788,7 +822,7 @@ export class McpConnections {
     // A new registration keeps the grant the old one produced until the owner reconnects.
     if (fresh?.shared) next.shared = fresh.shared;
 
-    await this.store.put(mcpAuthKey(name), next);
+    await this.writeAuth(name, next);
 
     return next;
   }
@@ -889,7 +923,7 @@ export class McpConnections {
     fresh.shared = grant(res.access_token, res.refresh_token, res.expires_in);
 
     if (flow.connectedBy) fresh.shared.connectedBy = flow.connectedBy;
-    await this.store.put(mcpAuthKey(flow.name), fresh);
+    await this.writeAuth(flow.name, fresh);
     this.statusCache = null;
 
     return { name: flow.name };
@@ -913,7 +947,7 @@ export class McpConnections {
     if (auth) {
       delete auth.shared;
       auth.epoch = entry.epoch;
-      await this.store.put(mcpAuthKey(name), auth);
+      await this.writeAuth(name, auth);
     }
 
     return had;
@@ -954,7 +988,7 @@ export class McpConnections {
     next.shared = grant(token);
 
     if (connectedBy) next.shared.connectedBy = connectedBy;
-    await this.store.put(mcpAuthKey(name), next);
+    await this.writeAuth(name, next);
     this.statusCache = null;
   }
 
@@ -1029,7 +1063,7 @@ export class McpConnections {
 
       if (current.shared.connectedBy) next.connectedBy = current.shared.connectedBy;
       current.shared = next;
-      await this.store.put(mcpAuthKey(name), current);
+      await this.writeAuth(name, current);
     })()
       .catch((error) =>
         console.error(`[mcp] ${error instanceof Error ? error.message : "token refresh failed"}`),

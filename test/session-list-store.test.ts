@@ -744,9 +744,11 @@ it("rebuilds every stored row when a secret is added", async () => {
 
   expect(before).toContain(key);
 
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:anthropic", { type: "api_key", key });
-  });
+  // Through the credential writer, as connecting a subscription stores one: that is what drops
+  // owner's in-memory redaction list (redaction-secrets.ts).
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key })),
+  );
 
   // A title saved before the secret, and a row built from it, are both redacted again.
   expect((await list()).find((row) => row.id === session.id)?.title).toBe("Check [redacted]");
