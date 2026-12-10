@@ -37,6 +37,7 @@ import {
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
+import { redact } from "./diagnostics";
 import {
   REMOTE_CHILD_PLACEHOLDER,
   type RemoteChildConfig,
@@ -347,10 +348,30 @@ export async function indexSession(tx: Tx, id: ConversationId) {
 const findChild = (state: ChildrenState | undefined, id: ConversationId | string) =>
   Object.values(state?.children ?? {}).find((child) => String(child.id) === String(id));
 
-const title = (content: string) => content.trim().split("\n")[0]?.slice(0, 80) ?? "";
+/** A task's first line, as long as it is. */
+const firstLine = (content: string) => content.trim().split("\n")[0] ?? "";
 
-/** A child's title, from its record of either shape. */
-const titleOf = (child: Child) => child.title ?? title(child.content ?? "");
+/**
+ * The title stored with a child, from its task: its first line, redacted and then cut to 80
+ * characters. In that order, as session-list.ts does for first-line titles: a secret cut at the
+ * limit no longer matches the list it was cut from, so truncating first would store (and later
+ * serve) a fragment of it that nothing redacts.
+ */
+const title = (content: string, secrets: readonly string[]) =>
+  redact(firstLine(content), secrets).slice(0, 80);
+
+/**
+ * A child's title, from its record of either shape. A record with none is an older one: its task
+ * line, cut as titles always were, and redacted when it is served.
+ */
+const titleOf = (child: Child) => child.title ?? firstLine(child.content ?? "").slice(0, 80);
+
+/**
+ * A child's title when the secrets to redact it against could not be read: it names nothing of the
+ * task, because a list that failed half way holds none of the credentials read before it failed,
+ * and a first line stored against it would keep a fragment of one for good.
+ */
+const UNTITLED_TASK = "Spawned task";
 
 /** SHA-256 of a task, so a retry with the same request id is matched to the same content. */
 export async function childPromptDigest(text: string) {
@@ -693,6 +714,8 @@ type RemoteSpawn = {
   now: number;
   ownerModel: string | undefined;
   parentWorkspace: WorkspaceState | undefined;
+  /** The title the child is begun with and recorded under: its task's first line, redacted. */
+  childTitle: string;
 };
 
 /** What a session's worker settings give its new children; see CoordinationDeps.workerSettings. */
@@ -787,6 +810,13 @@ export type CoordinationDeps = {
    * nothing still costs one key read, as a misspelt one always did.
    */
   remoteParentOf?: (publicId: string) => Promise<string | undefined>;
+  /**
+   * The secrets every session title is redacted against, as titles are saved (Agent.titleSecrets:
+   * the model credentials and the stored MCP secrets). A child's title is redacted before it is
+   * cut, here and in its own object, so a stored title never holds half a secret the list it came
+   * from can no longer match. Absent, titles are stored as their first line, as before.
+   */
+  titleSecrets?: () => Promise<readonly string[]>;
   /**
    * Name a child just spawned from its task, in the background: called without waiting, after its
    * metadata is recorded, while its first run starts. It must not throw.
@@ -1293,6 +1323,17 @@ export class Coordination {
     // The child this call created, not one an earlier call with the same requestId did.
     let spawned: ConversationId | undefined;
 
+    // The title the child is recorded (and, remotely, begun) with, from its task: one read of the
+    // list every session title is redacted against, then redacted before it is cut. A read that
+    // fails is not an empty list — the credentials loaded before it failed go with the whole list
+    // — so the child gets a title naming nothing of the task instead of its bare first line.
+    const secrets = yield* attempt(
+      "child.title_secrets",
+      async () => (await this.deps.titleSecrets?.()) ?? [],
+    ).pipe(Effect.orElseSucceed((): readonly string[] | undefined => undefined));
+
+    const childTitle = secrets === undefined ? UNTITLED_TASK : title(input.prompt, secrets);
+
     // The stored setting (off by default) gates new spawns only, and is read once per spawn. Off,
     // this call takes exactly the path it took before remote children existed. Its allowlist, when
     // it has one, names parents by public id: that is resolved only then, so the gate costs one
@@ -1326,6 +1367,7 @@ export class Coordination {
         now,
         ownerModel: owner.model,
         parentWorkspace,
+        childTitle,
       });
 
     // Only a spawn the commit below finds over a bound, holding remote children, prunes after it:
@@ -1420,7 +1462,7 @@ export class Coordination {
         state.children[key] = {
           id: child.id,
           model,
-          title: title(input.prompt),
+          title: childTitle,
           digest,
           mode,
           createdAt: now,
@@ -1499,6 +1541,7 @@ export class Coordination {
       now,
       ownerModel,
       parentWorkspace,
+      childTitle,
     } = params;
 
     // What the parent is called outside this object: the child addresses it by this id, and its
@@ -1571,7 +1614,7 @@ export class Coordination {
       }),
       keepsAskOwner,
       start,
-      title: title(input.prompt),
+      title: childTitle,
     };
 
     const created = yield* attempt("child.remote_create", () =>
@@ -1630,7 +1673,7 @@ export class Coordination {
           id: created.publicId,
           remote: true,
           model,
-          title: title(input.prompt),
+          title: childTitle,
           digest,
           mode,
           createdAt: now,
