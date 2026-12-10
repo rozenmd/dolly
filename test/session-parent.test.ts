@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
+import { mintPublicId } from "../src/session-id";
 import { Children, isWorking } from "../src/coordination";
 import type { Agent } from "../src/agent";
 
@@ -814,6 +815,61 @@ it("walks a grandchild's dolly origin through the edges it was spawned under", a
     await owner().selfQueryFor({ caller: "zzzzzzzzzzzz", request: { action: "list_sessions" } }),
   ).toMatchObject({ ok: false });
 }, 60_000);
+
+it("refuses a dolly origin whose chain is broken or longer than the walk", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const root = await createSession();
+
+  const conversation = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<string | number>(`session:${root}`),
+  );
+
+  if (conversation === undefined) throw new Error("the root session has no conversation");
+
+  // A chain of six hosted parents, each naming the next, ending at the root conversation: one hop
+  // more than the walk follows.
+  const hops = Array.from({ length: 6 }, () => mintPublicId());
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(`child-parent:${hops[0]}`, String(conversation));
+
+    for (let index = 1; index < hops.length; index += 1)
+      await state.storage.put(`child-parent:${hops[index]}`, hops[index - 1]);
+  });
+
+  // One hop to the same root is inside the walk and is allowed, so the bound is what refuses the
+  // long chain rather than the origin rule.
+  const near = mintPublicId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`child-parent:${near}`, String(conversation)),
+  );
+
+  expect(
+    await owner().selfQueryFor({ caller: near, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+
+  expect(
+    await owner().selfQueryFor({
+      caller: hops[hops.length - 1] ?? "",
+      request: { action: "list_sessions" },
+    }),
+  ).toMatchObject({ ok: false });
+
+  // A real chain with one hop deleted fails closed the same way: the worker is a session `owner`
+  // spawned, and without its record the grandchild's walk has nowhere to go.
+  const worker = await remoteWorker();
+  const grand = await grandchild(worker, "No chain");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.delete(`child-parent:${worker.publicId}`),
+  );
+
+  expect(
+    await owner().selfQueryFor({ caller: grand.id, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+}, 90_000);
 
 it("refuses a spawn from a running session object once the setting is off", async () => {
   mockFetch(async () => answer("Noted"));
