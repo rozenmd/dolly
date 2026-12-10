@@ -160,6 +160,7 @@ it("redacts with a credential rotated after the list was loaded", async () => {
       access_token: ROTATED_ACCESS,
       refresh_token: ROTATED_REFRESH,
       expires_in: 3_600,
+      scope: "openid chatgpt.tokens.use.direct",
     }),
   );
 
