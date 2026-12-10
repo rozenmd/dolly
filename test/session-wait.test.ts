@@ -203,6 +203,160 @@ it("wakes a session_turn wait on a remote child when its turn ends", async () =>
   expect(transcript).toContain("idle");
 }, 40_000);
 
+it("wakes a wait on a child whose publication failed once and was retried", async () => {
+  let calls = 0;
+  let release!: () => void;
+
+  const holding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    // The child's first turn is held, so the wait is registered while it is still running.
+    if (calls === 1) {
+      await holding;
+
+      return answer("Finished after a failed publication");
+    }
+
+    return answer("Noted");
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const requestId = crypto.randomUUID();
+
+  // The registry commit lands, then the publication fails: the spawn must fail rather than answer
+  // success for a child that will never send facts.
+  restore = await runInDurableObject(owner(), (agent) => {
+    const method = agent["publishRemote"];
+    const original = method.bind(agent);
+    let failing = true;
+
+    agent["publishRemote"] = async (childPublicId: string) => {
+      if (failing) {
+        failing = false;
+
+        throw new Error("the child restarted before its begun mark");
+      }
+
+      return original(childPublicId);
+    };
+
+    return () => {
+      agent["publishRemote"] = method;
+    };
+  });
+
+  const failed = owner()
+    .spawnChild(parent, { content: "Do it once", requestId })
+    .catch((error: Error) => error);
+
+  await expect(failed).resolves.toBeInstanceOf(Error);
+
+  restore();
+  restore = undefined;
+
+  const listed = await owner().children(parent);
+  const publicId = listed?.children[0]?.id ?? "";
+
+  expect(publicId).not.toBe("");
+
+  // The retry publishes the recorded child; its first prompt is still admitted once.
+  expect(await owner().spawnChild(parent, { content: "Do it once", requestId })).toMatchObject({
+    id: publicId,
+  });
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 20_000 })
+    .toBe(true);
+
+  const waited = await waitForTurn(parent, publicId);
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  expect(await occurrences(parent, "[Session wait ")).toBe(0);
+
+  // The published child's turn ends in its own object and the push that says so wakes the wait.
+  release();
+
+  await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
+
+  expect(await transcriptOf(owner(), parent)).toContain("Finished after a failed publication");
+}, 45_000);
+
+it("publishes a recorded child without a spawn retry when its first turn ends", async () => {
+  let calls = 0;
+  let release!: () => void;
+
+  const holding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    if (calls === 1) {
+      await holding;
+
+      return answer("Finished without a retry");
+    }
+
+    return answer("Noted");
+  });
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const requestId = crypto.randomUUID();
+
+  restore = await runInDurableObject(owner(), (agent) => {
+    const method = agent["publishRemote"];
+    const original = method.bind(agent);
+    let failing = true;
+
+    agent["publishRemote"] = async (childPublicId: string) => {
+      if (failing) {
+        failing = false;
+
+        throw new Error("the child restarted before its begun mark");
+      }
+
+      return original(childPublicId);
+    };
+
+    return () => {
+      agent["publishRemote"] = method;
+    };
+  });
+
+  const failed = owner()
+    .spawnChild(parent, { content: "Do it once", requestId })
+    .catch((error: Error) => error);
+
+  await expect(failed).resolves.toBeInstanceOf(Error);
+
+  restore();
+  restore = undefined;
+
+  const listed = await owner().children(parent);
+  const publicId = listed?.children[0]?.id ?? "";
+
+  expect(publicId).not.toBe("");
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+
+  // No retry and no status read: the child's own object notices its first run ending, asks
+  // `owner` whether the registry entry landed, and publishes itself.
+  release();
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 20_000 })
+    .toBe(false);
+}, 45_000);
+
 it("resends a stopped push owner did not wake for, and wakes the wait exactly once", async () => {
   let calls = 0;
   let release!: () => void;

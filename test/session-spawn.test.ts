@@ -754,8 +754,9 @@ it("reports a failed publication, and the retry publishes the recorded child", a
 
   published.mockRestore();
 
-  // The parent's registry holds the child now, but the child never marked itself begun: no row
-  // appears (and never will without a retry), so the sidebar cannot show an orphan.
+  // The parent's registry holds the child now, but the child never marked itself begun: the spawn
+  // failed instead of answering success. Its own object repairs the publication when its first
+  // turn ends, so the session is not stranded even if the parent never retries.
   const listed = await owner().children(parent);
   const publicId = listed?.children[0]?.id ?? "";
 
@@ -763,11 +764,12 @@ it("reports a failed publication, and the retry publishes the recorded child", a
 
   const home = sessionObjectName(publicId);
 
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
 
-  expect(await owner().remoteFact(publicId)).toBeUndefined();
-
-  // The retry finds the recorded child, publishes it, and its first prompt is still admitted once.
+  // The retry finds the already-recorded, now-published child, and its first prompt is still
+  // admitted once.
   expect(await spawnChild(parent, "Do it once", requestId)).toMatchObject({ id: publicId });
   expect(await conversations(home)).toHaveLength(1);
 

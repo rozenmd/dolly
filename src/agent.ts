@@ -566,10 +566,10 @@ const REMOTE_FACTS_COALESCE_MS = 250;
 const REMOTE_FACTS_RETRY_MS = 5_000;
 
 /**
- * How many times a stopped push is resent (same seq, same wake) before the newer state it holds
- * back is let through: a wake `owner` never confirms must not wedge the sidebar row on an old
- * stop. The fresh push that follows shows what the session is doing now, and if it is still
- * stopped it is a new push that wakes again.
+ * How many attempts a stopped push gets (the first send and its resends, same seq and same wake)
+ * before the newer state it holds back is let through: a wake `owner` never confirms must not
+ * wedge the sidebar row on an old stop. The fresh push that follows shows what the session is
+ * doing now, and if it is still stopped it is a new push that wakes again.
  */
 const REMOTE_FACTS_WAKE_ATTEMPTS = 5;
 
@@ -1116,6 +1116,8 @@ export class Agent extends DurableObject<Env> {
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
   private factsGraph?: AbortController | undefined;
   private factsRunning: boolean | undefined;
+  /** One self-publication check in flight for a session `owner` never confirmed publishing. */
+  private healingPublication: Promise<void> | undefined;
   /** Its own live-doc watch: a step change while running is an activity change. */
   private factsActivityStop?: (() => void) | undefined;
   private factsActivityTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -1892,13 +1894,17 @@ export class Agent extends DurableObject<Env> {
     const known = await this.remoteFacts.one(publicId, true);
 
     // What a replay of this stopped push may wake, recorded in the same value and the same put
-    // (no extra I/O): the `owner`-clock instant it is stored at, and the wait tasks that name
-    // the child now. A wait registered later belongs to a later turn and is not completed by a
-    // replay of this one. Both are `owner`'s bookkeeping, never sent by the session object.
-    const wake =
-      facts.running === true
-        ? undefined
-        : { wakeAt: Date.now(), wakeTasks: await this.ciWaiter.remoteWaitTasks(publicId) };
+    // (no extra I/O): the conversations with a wait on the child now (a registration still reading
+    // its children included), captured before the `owner`-clock instant it is stored at, and that
+    // instant. A wait registered later belongs to a later turn and is not completed by a replay
+    // of this one. Both are `owner`'s bookkeeping, never sent by the session object.
+    let wake: { wakeAt: number; wakeConversations: readonly string[] } | undefined;
+
+    if (facts.running !== true) {
+      const wakeConversations = await this.ciWaiter.remoteWaitConversations(publicId);
+
+      wake = { wakeAt: Date.now(), wakeConversations };
+    }
 
     const storedFacts: SessionFacts = {
       ...facts,
@@ -1935,14 +1941,14 @@ export class Agent extends DurableObject<Env> {
     // its stop has been superseded. With no wait registered on the id the check is in memory and
     // nothing is read, written or sent. The wake is reported, never left to fail the push: the
     // facts are already stored, and the session object resends this exact push until it is done.
-    // On a resend the cutoff and the eligible tasks are the ones stored with the push, not fresh
-    // ones: a wait registered since is watching a later turn and must keep waiting.
+    // On a resend the cutoff and the eligible conversations are the ones stored with the push,
+    // not fresh ones: a wait registered since is watching a later turn and must keep waiting.
     const current = stored ? storedFacts : known;
 
     if (facts.running || current === undefined || current.seq !== facts.seq) return { stored };
 
     try {
-      await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeTasks);
+      await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeConversations);
 
       return { stored, woke: true };
     } catch {
@@ -2019,9 +2025,9 @@ export class Agent extends DurableObject<Env> {
    * on) returns normally.
    *
    * `cutoff` and `only` are what the stopped push was stored with: a wait registered after it,
-   * or a task that was not among the waits it named, belongs to a later turn and is left alone,
-   * so replaying the stop cannot complete the next turn's wait. Absent (a push stored before
-   * they existed) wakes whoever waits now, as it always did.
+   * or a conversation that was not among the waits it named, belongs to a later turn and is left
+   * alone, so replaying the stop cannot complete the next turn's wait. Absent (a push stored
+   * before they existed) wakes whoever waits now, as it always did.
    *
    * A woken wait is a task this object has to run: `resume` starts it now, and the alarm is the
    * backstop if this instance goes away first (Pi's own task record is what makes it durable).
@@ -2149,6 +2155,10 @@ export class Agent extends DurableObject<Env> {
    * good. The retried spawn finds the recorded entry and publishes again, with the first prompt
    * still admitted once under its request id. A missing home is the one case with nothing to tell:
    * the recorded id names no object, so there is no row to publish.
+   *
+   * A child that is recorded but still unpublished also repairs itself: it asks `ownsChild` at
+   * its start and when its first run ends, so a parent that never retries is not left watching a
+   * session whose facts never arrive.
    */
   async publishRemote(publicId: string) {
     this.ownerOnly();
@@ -2157,7 +2167,34 @@ export class Agent extends DurableObject<Env> {
 
     if (!stub) return;
 
-    await stub.published();
+    const answer = await stub.published();
+
+    if ("error" in answer) throw new Error(answer.error);
+  }
+
+  /**
+   * Whether the parent's children registry holds `publicId`: the commit that makes a row a child
+   * `owner` can cancel or archive. A session object asks before publishing itself, so a
+   * publication that failed after that commit is repaired without a spawn retry, while a child
+   * that was never recorded stays hidden. One recorded-parent read and one parent-registry
+   * snapshot, paid only on that repair path.
+   */
+  async ownsChild(publicId: string) {
+    this.ownerOnly();
+
+    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+
+    if (parentPublicId === undefined) return false;
+
+    const parent = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(parentPublicId)),
+    );
+
+    if (parent === undefined) return false;
+
+    const state = await this.harness.snapshot(Children, parent.id, BACKGROUND_CONTEXT);
+
+    return Object.values(state?.children ?? {}).some((child) => String(child.id) === publicId);
   }
 
   /**
@@ -2741,8 +2778,10 @@ export class Agent extends DurableObject<Env> {
           }, BACKGROUND_CONTEXT),
         );
 
-        // Nothing is published here: `owner` calls `published` once the parent's children
-        // registry holds this session, which is the first moment its row can be cancelled.
+        // Watch this session's runs from the first prompt, before `owner` publishes: a publication
+        // that failed after the registry commit is repaired when this first turn ends.
+        this.watchOwnRunsOnce();
+
         return { ok: true, publicId: adopted.publicId };
       }),
     );
@@ -2806,6 +2845,10 @@ export class Agent extends DurableObject<Env> {
         const adopted = this.adopted;
 
         if (!adopted) throw new Error("This object hosts no session");
+
+        // A parent asking about a session it recorded but never saw publish gets it listed first:
+        // the registry commit precedes the publication, so `owner` can confirm the record here.
+        yield* attempt("session.status.heal", () => this.healPublication());
 
         const working = yield* attempt("session.status.working", () =>
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
@@ -2934,7 +2977,16 @@ export class Agent extends DurableObject<Env> {
     // Until `owner` publishes it, this session has no row: the spawn died before the parent's
     // children registry held it, so there is no child to cancel or archive, and a row here would
     // be a ghost. `published` and a published object's restart are what start the push.
-    if (this.adopted.begun !== true) return;
+    //
+    // A publication that failed after the registry commit is repaired here instead of waiting
+    // for a spawn retry the parent may never make: the run watcher below notices the first turn
+    // ending, and `healPublication` asks `owner` whether that commit happened.
+    if (this.adopted.begun !== true) {
+      this.watchOwnRunsOnce();
+      void this.healPublication();
+
+      return;
+    }
 
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
     // builds the facts now and only a newer `seq` is stored at the other end.
@@ -2944,9 +2996,15 @@ export class Agent extends DurableObject<Env> {
     // and resent once per instance, with the run key it was queued under.
     void this.recoverRunFailures().catch(() => undefined);
 
-    if (this.factsGraph !== undefined) return;
+    this.watchOwnRunsOnce();
+  }
 
+  /** One task-graph watch per instance, whether or not this session has published yet. */
+  private watchOwnRunsOnce() {
     const adopted = this.adopted;
+
+    if (adopted === undefined || this.factsGraph !== undefined) return;
+
     const graph = (this.factsGraph = new AbortController());
 
     void this.watchOwnRuns(adopted.conversation, graph)
@@ -2954,6 +3012,49 @@ export class Agent extends DurableObject<Env> {
       .finally(() => {
         if (this.factsGraph === graph) this.factsGraph = undefined;
       });
+  }
+
+  /**
+   * Repair a publication `owner` never confirmed (its `published` RPC failed after the registry
+   * commit, or this object restarted before writing the mark): ask `owner` whether the parent's
+   * children registry holds this session, and publish it here if so. Never runs once begun, and at
+   * most one check is in flight. The cost is one small RPC and one parent-registry read, paid only
+   * by an unpublished session when it starts and when its first run ends; a failed check is retried
+   * at the next of those, and nothing is stored unless the record is there.
+   */
+  private healPublication(): Promise<void> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.begun === true) return Promise.resolve();
+
+    this.healingPublication ??= (async () => {
+      try {
+        if (!(await this.env.AGENT.getByName("owner").ownsChild(adopted.publicId))) return;
+
+        const current = this.adopted;
+
+        // A concurrent `published` won: it marked the record and started the push.
+        if (
+          current === undefined ||
+          current.publicId !== adopted.publicId ||
+          current.begun === true
+        )
+          return;
+
+        const begun: AdoptedSession = { ...current, begun: true };
+
+        await this.ctx.storage.put(ADOPTED_KEY, begun);
+
+        this.adopted = begun;
+        this.startRemoteFacts();
+      } catch {
+        // A check that could not be made is retried at the next start or run end.
+      } finally {
+        this.healingPublication = undefined;
+      }
+    })();
+
+    return this.healingPublication;
   }
 
   /**
@@ -2996,10 +3097,18 @@ export class Agent extends DurableObject<Env> {
   private setRemoteRunning(id: ConversationId, running: boolean) {
     if (this.factsRunning === running) return;
 
+    const ended = this.factsRunning === true;
     this.factsRunning = running;
 
     if (running) this.watchOwnActivity(id);
-    else this.stopOwnActivity();
+    else {
+      this.stopOwnActivity();
+
+      // A run that actually ended without this session having published: the registry commit
+      // precedes the publication, so `owner` can say by now whether the spawn's record landed.
+      // The watcher's first reading of an idle graph is not an end and asks nothing.
+      if (ended) void this.healPublication();
+    }
 
     this.remoteFactsChanged();
   }

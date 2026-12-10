@@ -1959,12 +1959,22 @@ it("keeps a completion that lands while a wait is being registered, and wakes on
     let buffered: Promise<boolean> | undefined;
 
     // The registration's own read still says running (it was taken before the end) and the
-    // completion push lands while it is in flight: the window a wait must not lose.
+    // completion push lands while it is in flight: the window a wait must not lose. The push
+    // records the conversation, not a task id (a registration has none yet), so the wake must
+    // still be buffered for this registration and delivered when it installs.
     remote.onStatus = () => {
-      buffered ??= waiter.remoteTurnEnded({
-        child: child.taskId,
-        read: async () => ({ state: "idle", lastAssistant: "Ended mid-read", tail: [] }),
-      });
+      buffered ??= (async () => {
+        const only = await waiter.remoteWaitConversations(child.taskId);
+
+        expect(only).toEqual([String(conversation)]);
+
+        return waiter.remoteTurnEnded({
+          child: child.taskId,
+          cutoff: Date.now(),
+          only,
+          read: async () => ({ state: "idle", lastAssistant: "Ended mid-read", tail: [] }),
+        });
+      })();
     };
 
     const result = await waiter.waitFor(

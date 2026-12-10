@@ -1938,18 +1938,21 @@ export class CiWaiter {
   }
 
   /**
-   * The `session_turn` wait tasks that name `child` right now: the eligible set `owner` records
-   * with a stopped push, so a replay of it cannot wake a task registered later. The lookup is in
-   * memory once this instance has built its index (one snapshot read when it is cold), the same
-   * read `remoteTurnEnded` makes when a wait exists.
+   * The conversations with a `session_turn` wait naming `child` right now: the eligible set
+   * `owner` records with a stopped push, so a replay of it cannot wake a wait registered later.
+   * A registration still reading its children is included (it has no task yet, but it is the same
+   * wait, and its completion is buffered for it); the conversation, not the task, is what a
+   * registration keeps across provisional and installed. The lookup is in memory once this
+   * instance has built its index (one snapshot read when it is cold), the same read
+   * `remoteTurnEnded` makes when a wait exists.
    */
-  async remoteWaitTasks(child: string): Promise<readonly string[]> {
+  async remoteWaitConversations(child: string): Promise<readonly string[]> {
     const watched = await this.remotesWatched();
     const waiters = watched.get(child);
 
     if (waiters === undefined) return [];
 
-    return [...waiters.values()].flatMap((waiter) => ("task" in waiter ? [waiter.task] : []));
+    return [...waiters.keys()].map(String);
   }
 
   /**
@@ -1963,11 +1966,15 @@ export class CiWaiter {
    * lost. The task id captured here is required by the commit, so a read that finishes after the
    * parent replaced its wait wakes nothing.
    *
-   * `cutoff` and `only` are what the stopped push was stored with (`owner`'s clock and the wait
-   * tasks that named the child then): a wait registered after it, or a task that was not among
-   * them, is waiting for a later turn, and replaying the stop (to finish a wake the first attempt
-   * could not confirm) must leave it alone. Its own status read already handles an idle child.
-   * Absent (a push stored before they existed) wakes whoever waits now, as it always did.
+   * `cutoff` and `only` are what the stopped push was stored with (`owner`'s clock and the
+   * conversations whose waits named the child then): a wait registered after it, or a
+   * conversation that was not among them, is waiting for a later turn, and replaying the stop
+   * (to finish a wake the first attempt could not confirm) must leave it alone. Its own status
+   * read already handles an idle child. A registration that was still reading its children when
+   * the push was stored is among them — it is the same wait, which is why the conversation is
+   * recorded rather than the task id it may not have had yet — and its `since` keeps a later
+   * registration in the same conversation out. Absent (a push stored before they existed) wakes
+   * whoever waits now, as it always did.
    *
    * A step that fails throws rather than answering "nothing was woken": the caller reports it to
    * the session object, which resends the push, and the task id makes that resend a no-op for a
@@ -2011,8 +2018,11 @@ export class CiWaiter {
 
     for (const [conversationId, namedWaiter] of named) {
       if ("provisional" in namedWaiter) {
-        // A registration that began after this stop was stored is a later turn's wait: leave it
-        // (and its buffered-wake slot) alone.
+        // A conversation this push did not name is a later turn's wait, and one that began after
+        // the stop was stored is too: leave it (and its buffered-wake slot) alone. A registration
+        // this push did name is owed the completion, whether it installed its task yet or not.
+        if (input.only !== undefined && !input.only.includes(String(conversationId))) continue;
+
         if (input.cutoff !== undefined && namedWaiter.since > input.cutoff) continue;
 
         // A registration was reading its children when this push arrived: keep the completion
@@ -2037,8 +2047,8 @@ export class CiWaiter {
         continue;
       }
 
-      // A task the stopped push did not name is a later turn's wait: leave it watching.
-      if (input.only !== undefined && !input.only.includes(namedWaiter.task)) continue;
+      // A conversation the stopped push did not name is a later turn's wait: leave it watching.
+      if (input.only !== undefined && !input.only.includes(String(conversationId))) continue;
 
       const replaced = await this.replaceWithWake(
         conversationId,
