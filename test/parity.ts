@@ -696,7 +696,11 @@ const GITHUB_TASK_ID = /\btool:\d+\b/g;
 export function whoIs(home: Home, value: Schema.Json): string {
   const id = String(value);
 
-  if (id === home.publicId || id === home.localId) return "the session";
+  // Only the public id names the session in `owner`: an owner-side record resolves its value there,
+  // where the local conversation id of an adopted session (a small integer) names another session
+  // entirely — the parent, when the two objects' first conversations collide. Accepting it would
+  // report a record that hands a pull request's review findings to the parent as the worker's own.
+  if (id === home.publicId) return "the session";
 
   return id === home.parent ? "the parent" : "another session";
 }
@@ -820,10 +824,16 @@ export async function expiredCredential(expires = 0): Promise<void> {
   );
 }
 
-/** One step of a scripted model turn: call a tool, or answer in text. */
+/**
+ * One step of a scripted model turn: call a tool, answer in text, or hold the request open.
+ *
+ * A `hold` step never answers: it reports when the request reached the provider (`started`) and
+ * when its signal was aborted (`aborted`), so a scenario can prove a route really cancelled a run.
+ */
 export type Step =
   | { call: { name: string; arguments: () => ToolArguments | Promise<ToolArguments> } }
-  | { say: string };
+  | { say: string }
+  | { hold: { started: () => void; aborted: () => void } };
 
 /** A message item of a Codex Responses stream. */
 type CodexItem = {
@@ -897,7 +907,7 @@ function stream(item: CodexItem): Response {
 export function scripted(steps: readonly Step[]): typeof fetch {
   let next = 0;
 
-  return async () => {
+  return async (_input, init) => {
     const step = steps[Math.min(next, steps.length - 1)];
 
     if (step === undefined) throw new Error("the scripted model has no steps");
@@ -906,6 +916,20 @@ export function scripted(steps: readonly Step[]): typeof fetch {
 
     if (next > steps.length && "call" in step)
       throw new Error(`the scripted model was asked for round ${next}, past ${steps.length} steps`);
+
+    if ("hold" in step)
+      return new Promise<Response>((_, reject) => {
+        step.hold.started();
+
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            step.hold.aborted();
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
 
     return "say" in step ? answer(step.say) : toolCall(step.call.name, await step.call.arguments());
   };

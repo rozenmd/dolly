@@ -73,14 +73,21 @@ forEachHome(
     const model = scripted([{ say: "Answered on a refreshed credential" }]);
 
     home.script(async (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
+      const request = new Request(input, init);
+      const headers = request.headers;
 
-      if (url === "https://auth.openai.com/api/accounts/oauth/token")
+      if (request.url === "https://auth.openai.com/api/accounts/oauth/token")
         return Response.json({
           access_token: "rotated-access",
           refresh_token: "rotated-refresh",
           expires_in: 3600,
         });
+
+      // Inference only answers the token the refresh just issued: a run that stored the rotated
+      // credential but still sent the expired one is refused like any bad credential, so the
+      // successful answer below proves the request carried what was refreshed.
+      if (headers.get("authorization") !== "Bearer rotated-access")
+        return Response.json({ error: { message: "Incorrect API key provided" } }, { status: 401 });
 
       return model(input, init);
     });

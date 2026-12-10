@@ -10,8 +10,10 @@ import { forEachHome, messageText, scripted, type Home } from "./parity";
  *
  * `GET /:id`, `/history`, `/prompts`, `POST /messages` and `POST /abort` are routed to the object
  * that hosts the session (session-home.ts `agentFor`/`routedRead`): they must answer the same from
- * either home. `PUT /:id/title` is one of the routes that still lives on `owner`, which refuses a
- * session that has a home (index.ts `refuseHomedSession`) — that refusal is recorded as the gap.
+ * either home, and the abort must really cancel the run, not just acknowledge it. `PUT /:id/title`
+ * is one of the routes that still lives on `owner`, which refuses a session that has a home
+ * (`refuseHomedSession` in index.ts) — that refusal is its own recorded gap, kept apart so it
+ * cannot mask a regression in the routes that must match.
  */
 
 forEachHome(
@@ -38,11 +40,6 @@ forEachHome(
     const transcript = await read(home, `/api/sessions/${home.publicId}`);
     const history = await read(home, `/api/sessions/${home.publicId}/history${through}`);
     const prompts = await read(home, `/api/sessions/${home.publicId}/prompts${through}`);
-    const aborted = await read(home, `/api/sessions/${home.publicId}/abort`, "POST");
-
-    const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
-      title: "Parity rename",
-    });
 
     return {
       sent: { status: sent.status, accepted: accepted(await sent.text()) },
@@ -51,31 +48,100 @@ forEachHome(
       // is compared by how many prompts it holds and the newest one's text.
       history: summary(history.status, historyPrompts(history.body)),
       prompts: summary(prompts.status, promptIndex(prompts.body)),
-      aborted: { status: aborted.status, ...json(aborted.body) },
-      renamed: { status: renamed.status, ...json(renamed.body) },
     };
+  },
+  {
+    // No gap: these routes are served by the object that hosts the session, whichever it is.
+    baseline: (observation) => {
+      expect(observation.sent).toEqual({ status: 202, accepted: true });
+      expect(observation.transcript).toEqual({
+        status: 200,
+        answers: ["Hello from the worker", "Second answer from the worker"],
+      });
+      expect(observation.history).toEqual({ status: 200, count: 2, latest: "Say it again" });
+      expect(observation.prompts).toEqual({ status: 200, count: 2, latest: "Say it again" });
+    },
+  },
+);
+
+forEachHome(
+  "aborting a running worker cancels its model request",
+  async (home) => {
+    let started = false;
+    let aborted = false;
+
+    home.script(
+      scripted([
+        { say: "Hello from the worker" },
+        // The second turn's request is held open until the route aborts it, so the abort has work
+        // to stop: only the signal firing proves the run was cancelled, not acknowledged.
+        {
+          hold: {
+            started: () => {
+              started = true;
+            },
+            aborted: () => {
+              aborted = true;
+            },
+          },
+        },
+      ]),
+    );
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    const sent = await home.route("POST", `/api/sessions/${home.publicId}/messages`, {
+      content: "Think for a long time",
+      requestId: crypto.randomUUID(),
+    });
+
+    await expect.poll(() => started, { timeout: 20_000, interval: 25 }).toBe(true);
+
+    const stop = await read(home, `/api/sessions/${home.publicId}/abort`, "POST");
+
+    await expect.poll(() => aborted, { timeout: 20_000, interval: 25 }).toBe(true);
+
+    const row = await home.row();
+
+    return {
+      sent: { status: sent.status, accepted: accepted(await sent.text()) },
+      stopped: { status: stop.status, ...json(stop.body) },
+      cancelled: aborted,
+      running: row.running === true,
+      answers: await home.answers(),
+    };
+  },
+  {
+    // No gap: a hosted session's abort reaches the object that runs it, and cancels the run there.
+    baseline: (observation) => {
+      expect(observation.sent).toEqual({ status: 202, accepted: true });
+      expect(observation.stopped).toEqual({ status: 200, state: "aborted" });
+      expect(observation.cancelled).toBe(true);
+      expect(observation.running).toBe(false);
+    },
+  },
+);
+
+forEachHome(
+  "the rename route renames an owner-hosted session",
+  async (home) => {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
+      title: "Parity rename",
+    });
+
+    return { renamed: { status: renamed.status, ...json(renamed.body) } };
   },
   {
     expectedGap: () => ({
       reason:
         "PUT /api/sessions/:id/title is served by owner, which refuses a session that has a home (`refuseHomedSession`, index.ts: 409 `Not available for this session yet`) because the rename writes owner's own `session-meta:<id>` for a colliding local conversation; a session object serves its own title",
-      expect: {
-        sent: { status: 202, accepted: true },
-        transcript: {
-          status: 200,
-          answers: ["Hello from the worker", "Second answer from the worker"],
-        },
-        history: { status: 200, count: 2, latest: "Say it again" },
-        prompts: { status: 200, count: 2, latest: "Say it again" },
-        aborted: { status: 200, state: "aborted" },
-        renamed: { status: 409, error: "Not available for this session yet" },
-      },
+      expect: { renamed: { status: 409, error: "Not available for this session yet" } },
     }),
     baseline: (observation) => {
-      expect(observation.transcript).toEqual({
-        status: 200,
-        answers: ["Hello from the worker", "Second answer from the worker"],
-      });
       // `previous` is the automatic title, a different feature: this scenario is the route's answer.
       expect(observation.renamed).toMatchObject({ status: 200, title: "Parity rename" });
     },
@@ -128,7 +194,7 @@ function promptIndex(body: string) {
   );
 }
 
-/** A route body as the flat JSON object these two routes answer. */
+/** A route body as the flat JSON object these routes answer. */
 function json(body: string): { readonly [key: string]: Schema.Json } {
   return Option.getOrElse(
     Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)))(
