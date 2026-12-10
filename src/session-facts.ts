@@ -14,9 +14,11 @@ import type { ActivityChange } from "./sessions-feed";
  * cached prefix list (RemoteFacts below) and merged into the list and the feed in memory; the first
  * push a session stores also carries its directory record (session-directory.ts) in that same put,
  * so a record exists only once the object has reported. What kind of session it is travels in that
- * value (`kind`), decided by the creation path that made it, so `owner` writes the record from the
- * session's own answer rather than assuming the one kind it used to be able to see. Nothing is
- * moved, rewritten or deleted: a remote session's facts are additive beside the local rows.
+ * value (`kind`), decided by the creation path that made it; `owner` stores it as it came and
+ * decides what its own record says from its own records — the parent it recorded for a spawned
+ * session, or the origin record it wrote for one it created itself with no parent
+ * (session-origin.ts) — rather than from the session's answer. Nothing is moved, rewritten or
+ * deleted: a remote session's facts are additive beside the local rows.
  *
  * `owner` drops a push that is not newer than the last one it stored (`newer`), so a retry, a
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
@@ -42,9 +44,11 @@ export type SessionFacts = {
   at: number;
   /**
    * What kind of session this is, in its own words: the kind its creation path decided, recorded
-   * with its adoption and stated in every push. Read once, when `owner` writes the session's
-   * directory record from its first push (agent.ts's `statedSessionKind` narrows it, and a push that
-   * states none is a worker).
+   * with its adoption and stated in every push. `owner` narrows it at the RPC boundary (agent.ts's
+   * `statedSessionKind`) and keeps it only when its own records agree — a spawned session is a
+   * worker, and one `owner` created itself is the kind its `session-origin:` record names — so a
+   * push never persists a kind that record denies. That record's `kind` itself comes from `owner`'s
+   * own storage, never from this field.
    *
    * A push is unauthenticated, so this is a `string` on the wire and nothing more: `owner` keeps
    * only a kind this build knows and drops anything else — a missing value, a kind from a build this

@@ -1,0 +1,533 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { mockFetch } from "./titles";
+import { sessionObjectNameOf } from "./session-id";
+import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src/session-directory";
+import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
+import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
+import { homeKey } from "../src/session-home";
+import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
+
+/**
+ * A session that has no parent: `owner` created it itself, in an object of its own, and recorded
+ * that in `session-origin:<public id>` (session-origin.ts). Nothing creates one yet — this change is
+ * the half that lets `owner` accept one — so the tests write the record directly, exactly as the
+ * creation path will: in the same storage put as the session's `home:`.
+ *
+ * What these tests prove, through the production paths: a first facts push is accepted on that
+ * record alone and costs the push no storage operation more than a spawned child's; its directory
+ * record says `web` in the object, with no parent, built from `owner`'s own record rather than from
+ * the push; a push with a home and neither record is still refused; the publication step accepts it;
+ * and the origin walk, the MCP scope and the `dolly` tool's session reads answer it as they answer a
+ * web-started session in `owner` today.
+ *
+ * Real Durable Objects and real storage throughout: the model is the fake provider, and no test here
+ * runs a shell command or a git operation.
+ */
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** An OpenAI catalogue model, so the fake provider's Responses request is used. */
+const MODEL = "gpt-6-luna";
+
+/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_origin",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_origin", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_origin",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** One session's directory record as stored, or undefined when nothing wrote one. */
+function recordOf(publicId: PublicSessionId) {
+  return stored<SessionDirRecord>("owner", sessionDirKey(publicId));
+}
+
+/**
+ * The message a throwing call answered with, or undefined when it answered: an RPC the object
+ * refuses rejects over the boundary, so it is read rather than expected on a bare promise.
+ */
+async function refusal(call: Promise<unknown>) {
+  try {
+    await call;
+
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/** A session `owner` started, through the same call the web app's composer makes. */
+async function createSession() {
+  const created = await owner().createSession({});
+
+  if (!("id" in created)) throw new Error(`owner could not create a session: ${created.error}`);
+
+  return created.id;
+}
+
+/** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
+async function spawnChild(parent: string, content: string) {
+  const spawned = await owner().spawnChild(parent, { content, requestId: crypto.randomUUID() });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return spawned;
+}
+
+/**
+ * What the creation path writes for a session `owner` created itself, in one put as it will: the
+ * home the routing gate and every `owner` check read, the origin record, and the gate's own flag.
+ * Answers the record it wrote, so a test can compare what `owner` builds from it.
+ */
+async function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
+  const record = sessionOriginRecord({
+    kind: "web",
+    at: Date.now(),
+    ...(orchestrator !== undefined && { orchestrator }),
+  });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: record,
+      "homes:any": true,
+    }),
+  );
+
+  return record;
+}
+
+/** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
+function push(publicId: PublicSessionId, seq: number, kind?: string) {
+  return owner().sessionFacts({
+    publicId,
+    seq,
+    row: {
+      id: publicId,
+      model: MODEL,
+      title: `push ${seq}`,
+      repository: "",
+      updatedAt: Date.now() + seq,
+    },
+    running: false,
+    at: Date.now(),
+    ...(kind !== undefined && { kind }),
+  });
+}
+
+/** The runtime's key-value calls on `owner`'s storage, from here until the spies are restored. */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const prototype = Object.getPrototypeOf(state.storage);
+
+    return {
+      get: vi.spyOn(prototype, "get"),
+      put: vi.spyOn(prototype, "put"),
+      list: vi.spyOn(prototype, "list"),
+    };
+  });
+}
+
+/** The keys one `get` call read: the batched array of keys, or the single key. */
+function getKeys(call: readonly unknown[]): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
+}
+
+/** The keys one `put` call wrote: the entries object it was handed, or the single key. */
+function putKeys(call: readonly unknown[]): string[] {
+  const [first, ...rest] = call;
+
+  if (rest.length > 0) return [String(first)];
+
+  // SAFETY: the entries form hands `put` one object, whose own keys are the keys it writes.
+  return Object.keys(first as object);
+}
+
+beforeEach(async () => {
+  await reset();
+
+  // The owner is the only object with a credential: a session object reaches it through
+  // OwnerServices, never by keeping a copy.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await abortAllDurableObjects();
+});
+
+it("accepts a parentless session's first push on owner's own origin record", async () => {
+  const id = mintObjectSessionId();
+
+  // What the creation path writes, and nothing else: no `child-parent:` — this session was not
+  // spawned — and the origin record that says `owner` created it itself.
+  const origin = await recordOrigin(id, true);
+
+  const spies = await countStorage();
+
+  // The push states a kind a spawned session would: it cannot decide what `owner` records about a
+  // session it created itself.
+  expect(await push(id, 1, "worker")).toEqual({ stored: true, woke: true });
+
+  // What the push's own storage operations were, read before this test's assertions read anything
+  // (their reads are counted by the same spy).
+  const gets = spies.get.mock.calls.map(getKeys);
+  const writes = spies.put.mock.calls.map(putKeys);
+
+  const counted = {
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+  };
+
+  // The record is `owner`'s own answer: a web session, an orchestrator because its origin record
+  // says so, living in the object named after its id, and with no parent at all.
+  const record = await recordOf(id);
+
+  expect(record).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "web",
+    orchestrator: true,
+    // When `owner` created the session, from its own record: the push reporting later does not move
+    // it, as it would for a worker's record.
+    createdAt: origin.at,
+  });
+  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "orchestrator"]);
+
+  // The record rode the put that stored the facts: it is never written on its own, and the push
+  // reads it never.
+  expect(writes.filter((keys) => keys.includes(sessionDirKey(id)))).toEqual([
+    [`remote-facts:${id}`, sessionDirKey(id)],
+  ]);
+  expect(gets.filter((keys) => keys.includes(sessionDirKey(id)))).toEqual([]);
+
+  // The origin record is one more key in the batched get the home guard already makes: the same
+  // storage operations a spawned child's first push makes (test/session-directory.test.ts pins
+  // those at 5 gets / 2 puts / 1 list), one key inside a read that already happened.
+  expect(gets.filter((keys) => keys.includes(homeKey(id)))).toEqual([
+    [expect.any(String), homeKey(id), sessionOriginKey(id), expect.any(String)],
+  ]);
+  expect(counted).toEqual({ get: 4, put: 2, list: 1 });
+});
+
+it("gives a parentless session a row with no parent, and writes its record once", async () => {
+  const id = mintObjectSessionId();
+
+  await recordOrigin(id);
+  await push(id, 1);
+
+  expect(await recordOf(id)).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "web",
+    createdAt: expect.any(Number),
+  });
+
+  // The row the sidebar merges: the pushed facts, with no parent edge of any kind — `owner` recorded
+  // none, so the row is a root and nests under nothing.
+  const listed = (await owner().sessions()).find((row) => row.id === id);
+
+  expect(listed).toMatchObject({ id, title: "push 1" });
+  expect(listed?.parentId).toBeUndefined();
+  expect(await owner().remoteSessionRow(id)).toMatchObject({ id, title: "push 1" });
+
+  // A marker where the record is: a later push that rewrote it could land in the same millisecond
+  // and look equal, so the marker is what proves it wrote nothing. The second push states another
+  // kind again, and a record is not built from a push.
+  const marker = { home: sessionObjectNameOf(id), kind: "worker", createdAt: 0 };
+
+  await runInDurableObject(owner(), (_, state) => state.storage.put(sessionDirKey(id), marker));
+
+  expect(await push(id, 2, "web")).toEqual({ stored: true, woke: true });
+  expect(await push(id, 2)).toEqual({ stored: false, woke: true });
+  expect(await recordOf(id)).toEqual(marker);
+});
+
+it("still refuses a push for an id with a home but neither a parent nor an origin record", async () => {
+  const id = mintObjectSessionId();
+
+  // The home alone: no spawn recorded a parent, and `owner` did not create this session itself, so
+  // nothing says it exists. This is the refusal `owner` has always made, unchanged.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({ [homeKey(id)]: sessionObjectNameOf(id), "homes:any": true }),
+  );
+
+  expect(await push(id, 1)).toEqual({ stored: false });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(id))).toBeUndefined();
+  expect(await stored("owner", sessionDirKey(id))).toBeUndefined();
+
+  // And a home naming another object is refused too, whatever else is recorded for the id: the home
+  // is what proves the caller hosts this session.
+  const other = mintObjectSessionId();
+
+  await recordOrigin(other);
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(homeKey(other), sessionObjectNameOf(mintObjectSessionId())),
+  );
+
+  expect(await push(other, 1)).toEqual({ stored: false });
+  expect(await stored("owner", sessionDirKey(other))).toBeUndefined();
+});
+
+it("publishes a parentless session on its origin record, and still refuses one with neither", async () => {
+  const id = mintObjectSessionId();
+  const home = sessionObjectNameOf(id);
+
+  await recordOrigin(id);
+
+  // The object hosts the session, as the creation path will have made it, but `owner` never
+  // confirmed the publication (the spawn's step is what fails in this shape): the session is
+  // unpublished until it is.
+  const adopted = await env.AGENT.getByName(home).adopt({
+    publicId: id,
+    spawnKey: crypto.randomUUID(),
+    model: MODEL,
+  });
+
+  if ("error" in adopted) throw new Error(`the object refused the adoption: ${adopted.error}`);
+
+  expect(await stored<{ begun?: boolean }>(home, "session-home:adopted")).not.toHaveProperty(
+    "begun",
+  );
+
+  // No parent's registry holds it, and none ever will: the origin record is the evidence, and it is
+  // `owner`'s own, so the publication goes ahead.
+  await expect(owner().publishRemote(id)).resolves.toBeUndefined();
+
+  expect(await stored<{ begun?: boolean }>(home, "session-home:adopted")).toMatchObject({
+    begun: true,
+  });
+
+  // An id with a home and neither record is refused exactly as before: a row nobody could cancel
+  // or archive is not published.
+  const orphan = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({ [homeKey(orphan)]: sessionObjectNameOf(orphan), "homes:any": true }),
+  );
+
+  expect(await refusal(owner().publishRemote(orphan))).toContain(
+    `The parent's registry does not hold ${orphan}, so it cannot be published`,
+  );
+});
+
+it("answers a parentless session where it came from, as a web-started session in owner", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+    }),
+  );
+
+  const id = mintObjectSessionId();
+
+  await recordOrigin(id);
+
+  // The walk `selfQueryFor` and the MCP scope both make: no `child-parent:` to follow, so the answer
+  // is `owner`'s own origin record — the web origin a web-started conversation here reads, with no
+  // parent conversation because there is none.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toEqual({
+    origin: { kind: "web" },
+  });
+
+  // What a non-web origin and an unknown id answer: the refusals beneath, unchanged.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"]("zzzzzzzzzzzz"))).toBe(
+    undefined,
+  );
+
+  // The MCP scope: every server the owner has, because a web-started session with no automation run
+  // gets `{}` — the answer below is compared against a real worker of a web-started parent.
+  const borrowed = await owner().ownerMcp(id);
+
+  expect(borrowed.scope).toEqual({});
+  expect(Object.keys(borrowed.servers)).toEqual(["linear"]);
+
+  // The `dolly` tool's session reads are allowed, as they are for a web-started session here.
+  expect(
+    await owner().selfQueryFor({ caller: id, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+
+  // The same two answers, measured on a session `owner` really did create: a worker whose parent is
+  // a web-started session in `owner` — the shape that gets all of the owner's servers and may read
+  // other sessions today.
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const worker = await spawnChild(parent, "Do the worker's thing");
+
+  await expect
+    .poll(async () => (await owner().remoteFact(worker.id)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  expect((await owner().ownerMcp(worker.id)).scope).toEqual(borrowed.scope);
+  expect(
+    await owner().selfQueryFor({ caller: worker.id, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+
+  // A session `owner` hosts is not reachable by the same walk (it has no home and no origin record),
+  // and an id with neither record is refused: the new route is the record, not a default.
+  const unknown = mintObjectSessionId();
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](unknown))).toBe(
+    undefined,
+  );
+  expect((await owner().ownerMcp(unknown)).scope).toBe(false);
+}, 60_000);
+
+it("stores a push's kind only when owner's own records agree with it", async () => {
+  // A session a parent spawned is a worker, whatever its push says: a stated `web` is dropped from
+  // the value stored, exactly as a kind this build did not know always was, and the record says
+  // worker.
+  const worker = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(worker)]: sessionObjectNameOf(worker),
+      [remoteParentKey(worker)]: "2",
+      "homes:any": true,
+    }),
+  );
+
+  expect(await push(worker, 1, "web")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(worker))).not.toHaveProperty("kind");
+  expect(await recordOf(worker)).toMatchObject({ kind: "worker" });
+
+  // A session `owner` created itself is the kind its origin record names, so a stated `worker` is
+  // dropped the same way, and the record still says web.
+  const parentless = mintObjectSessionId();
+
+  await recordOrigin(parentless);
+
+  expect(await push(parentless, 1, "worker")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(parentless))).not.toHaveProperty(
+    "kind",
+  );
+  expect(await recordOf(parentless)).toMatchObject({ kind: "web" });
+
+  // The kind the push states is kept when it is the one `owner` recorded: an object that says what
+  // it is keeps saying it in the stored facts.
+  const agreeing = mintObjectSessionId();
+
+  await recordOrigin(agreeing);
+
+  expect(await push(agreeing, 1, "web")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(agreeing))).toMatchObject({
+    kind: "web",
+  });
+});
+
+it("walks a worker's ancestry through a parentless parent to the web origin", async () => {
+  const parentless = mintObjectSessionId();
+  const worker = mintObjectSessionId();
+
+  await recordOrigin(parentless);
+
+  // A spawn from that session records the worker's home and its parent: the edge the walk follows,
+  // and the only edge there is — the parent has no conversation in `owner` and no parent of its own,
+  // so the walk has to end at the parent's own origin record.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(worker)]: sessionObjectNameOf(worker),
+      [remoteParentKey(worker)]: parentless,
+      "homes:any": true,
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](worker))).toEqual({
+    origin: { kind: "web" },
+  });
+
+  // Which is what the two callers ask for: every server, and other sessions' history readable —
+  // the answers its parent gets.
+  expect((await owner().ownerMcp(worker)).scope).toEqual({});
+  expect(
+    await owner().selfQueryFor({ caller: worker, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+
+  // An edge that ends at an id with no origin record and no conversation still refuses: the record
+  // is the only thing that ends a walk, never the absence of a parent edge.
+  const broken = mintObjectSessionId();
+  const nowhere = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(broken)]: sessionObjectNameOf(broken),
+      [remoteParentKey(broken)]: nowhere,
+      "homes:any": true,
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](broken))).toBe(undefined);
+  expect((await owner().ownerMcp(broken)).scope).toBe(false);
+});
+
+it("keeps the directory record out of the creation put: only the first push writes it", async () => {
+  const id = mintObjectSessionId();
+
+  // The creation path's put records the home and the origin, and no directory record: a record must
+  // never precede the session it describes, and this is the rule the creation PR inherits. Nothing
+  // has reported, so there is none — and the home, which is what `owner` recorded, is there.
+  await recordOrigin(id);
+
+  const records = await runInDurableObject(owner(), (_, state) =>
+    state.storage.list({ prefix: SESSION_DIR_PREFIX }),
+  );
+
+  expect([...records.keys()]).toEqual([]);
+  expect(await recordOf(id)).toBeUndefined();
+  expect(await stored("owner", homeKey(id))).toBe(sessionObjectNameOf(id));
+
+  // The session speaks, and the record appears with it: the one write, and only after the session
+  // exists.
+  await push(id, 1);
+
+  expect(await recordOf(id)).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "web",
+    createdAt: expect.any(Number),
+  });
+});
