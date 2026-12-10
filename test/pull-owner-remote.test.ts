@@ -16,7 +16,7 @@ import { mockFetch } from "./titles";
 import { ingress } from "../src/ingress";
 import { GitHubIngress } from "../src/github-ingress";
 import type { GitHubRequest } from "../src/github-contracts";
-import { sessionObjectName } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PullWatches } from "../src/pull-watch";
 import type { Agent } from "../src/agent";
@@ -393,7 +393,7 @@ async function remoteChild(
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
-  const home = sessionObjectName(spawned.id);
+  const home = sessionObjectNameOf(spawned.id);
 
   return { parent, publicId: spawned.id, home, stub: env.AGENT.getByName(home) };
 }
@@ -702,7 +702,7 @@ it("asks again when a draft's problems change on the same head", async () => {
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
 
-  const child = env.AGENT.getByName(sessionObjectName(publicId));
+  const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
@@ -808,7 +808,11 @@ it("refuses a pull request this App did not open, even on a branch it handed out
       branch: branchFor(publicId),
       attempts: 0,
     }),
-  ).toMatchObject({ ok: false, retry: false, error: expect.stringContaining("not opened by this App") });
+  ).toMatchObject({
+    ok: false,
+    retry: false,
+    error: expect.stringContaining("not opened by this App"),
+  });
   expect(await ownerStored(`pr-owner:${repository}#73`)).toBeUndefined();
 }, 60_000);
 
@@ -900,7 +904,7 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
 it("leaves a read-only worker's messages from its parent alone, and refuses automation", async () => {
   // A remote `ask` worker with a checkout is read-only by design; it opens no pull request.
   const { publicId } = await remoteChild("Investigate", { mode: "ask" });
-  const child = env.AGENT.getByName(sessionObjectName(publicId));
+  const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
   await expect
     .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
@@ -1036,7 +1040,6 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
   // A pass that finds the worker busy holds the rung for the next one, and only then moves it.
   await sweep(Date.now() + 400_000);
   await sweep(Date.now() + 600_000);
-  await sweep(Date.now() + 800_000);
 
   await expect
     .poll(() => occurrences(owner(), parent, "[Draft pull request watch]"), { timeout: 20_000 })

@@ -580,7 +580,11 @@ export function githubDelivery({
                 }),
               ).pipe(
                 Effect.catchTag("OperationError", (error) =>
-                  Effect.succeed({ ok: false as const, error: error.message, permanent: undefined }),
+                  Effect.succeed({
+                    ok: false as const,
+                    error: error.message,
+                    permanent: undefined,
+                  }),
                 ),
               );
 

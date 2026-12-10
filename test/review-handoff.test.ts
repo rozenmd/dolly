@@ -22,7 +22,7 @@ import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import type { SlackProfile } from "../src/slack";
 import { ConversationWorkspace } from "../src/workspace";
-import { sessionObjectName } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 import type { Agent } from "../src/agent";
 
 type GitHubOperation = typeof GitHubRequest.Type.operation;
@@ -2208,7 +2208,7 @@ it("retries a hand-off whose delivery rejected, on the same request id", async (
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
-  const child = env.AGENT.getByName(sessionObjectName(spawned.id));
+  const child = env.AGENT.getByName(sessionObjectNameOf(spawned.id));
 
   await expect
     .poll(
@@ -2273,7 +2273,7 @@ it("hands an automatic review's findings to a session in its own object, exactly
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
-  const child = env.AGENT.getByName(sessionObjectName(spawned.id));
+  const child = env.AGENT.getByName(sessionObjectNameOf(spawned.id));
 
   // It opened its pull request in its own object; `owner` recorded who owns it, by public id.
   await expect

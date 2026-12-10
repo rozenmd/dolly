@@ -7,7 +7,7 @@ import { expect, test, type Page } from "./browser";
 // the one panel is not available, never present that sentence as an error.
 const now = Date.now();
 
-/** A spawned worker's names are UUIDs; nothing in the app parses a session id as a number. */
+/** The fixture's public id is a legacy UUID; nothing in the app parses a session id as a number. */
 const remote = "6f1c2f0e-0a44-4e8b-9a1e-2e2f0f5a4d10";
 
 const signedIn = {
@@ -142,7 +142,8 @@ test("opens a remote session's transcript and says a panel is not available yet,
 }) => {
   await open(page);
 
-  // A bare session link works with a UUID id, and the app rewrites it to the session's workspace.
+  // A bare session link works with a legacy UUID public id, and the app rewrites it to the
+  // session's workspace.
   await page.goto(`/session/${remote}`);
   await expect(page.getByRole("heading", { name: "Move the fixtures", exact: true })).toBeVisible();
   await expect(page.getByText("Both fixture files are moved.", { exact: true })).toBeVisible();

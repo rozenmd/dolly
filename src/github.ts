@@ -76,7 +76,7 @@ import { CHIEF_KEY, type ChiefRecord } from "./chief";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 import { githubStore, type BorrowedGitHubState, type GitHubStore } from "./github-borrowed";
-
+import { App } from "./github-app";
 import {
   GITHUB_APP_GRANT_PERMISSIONS,
   GITHUB_APP_READ_PERMISSIONS,
@@ -85,15 +85,6 @@ import {
   GITHUB_APP_EVENTS,
   appGaps,
 } from "./github-permissions";
-
-const App = Schema.Struct({
-  id: Schema.Number,
-  slug: Schema.NonEmptyString,
-  pem: Schema.NonEmptyString,
-  client_id: Schema.optional(Schema.NonEmptyString),
-  webhook_secret: Schema.optional(Schema.NonEmptyString),
-  owner: Schema.Struct({ login: Schema.String, type: Schema.optional(Schema.String) }),
-});
 
 const Connected = Schema.Struct({ app: App });
 
@@ -1430,6 +1421,7 @@ function makeGitHub(
         commentSnapshots.clear();
         lastComments.clear();
         known = undefined;
+        mergedKnown = undefined;
       }
 
       allowedAccounts = next;
@@ -1456,6 +1448,8 @@ function makeGitHub(
           tokens.clear();
           commentSnapshots.clear();
           lastComments.clear();
+          known = undefined;
+          mergedKnown = undefined;
 
           return { accounts: allowed };
         }),
@@ -1577,6 +1571,14 @@ function makeGitHub(
     return result.token;
   });
 
+  /**
+   * Names the guard has known to be non-public, kept across visibility rebuilds and allowlist
+   * changes: revoking an account does not erase what a session already read, so a name the guard
+   * once refused must not start looking safe to publish. It grants no access; only
+   * `knownRepositories()` reads it, for redaction and visibility labels.
+   */
+  const guardInventory = new Map<string, KnownRepository>();
+
   const repositories = Effect.fn("GitHub.repositories")(function* () {
     const connected = yield* read();
     const appToken = yield* jwt(connected.app);
@@ -1630,16 +1632,27 @@ function makeGitHub(
           );
 
           for (const repository of result.repositories) {
+            const key = repository.full_name.toLowerCase();
+
             // Every repository the App can reach, for the public-write guard: one whose
             // visibility GitHub left out counts as private.
-            seen.set(repository.full_name.toLowerCase(), {
+            const entry = {
               fullName: repository.full_name,
               private: repository.private ?? true,
               visibility: repository.visibility ?? null,
-            });
+            };
+
+            seen.set(key, entry);
+
+            // A repository this rebuild cannot see keeps the guard's last answer: only an account
+            // that is still allowed can tell the guard a name has become public.
+            if (entry.private) guardInventory.set(key, entry);
+            else guardInventory.delete(key);
+
+            mergedKnown = undefined;
 
             if (yield* accountAllowed(repository.full_name.split("/")[0]))
-              found.set(repository.full_name.toLowerCase(), {
+              found.set(key, {
                 fullName: repository.full_name,
                 defaultBranch: repository.default_branch ?? "main",
                 private: repository.private ?? false,
@@ -1655,6 +1668,7 @@ function makeGitHub(
     }
 
     known = { repositories: [...seen.values()], expires: Date.now() + KNOWN_REPOSITORIES_MS };
+    mergedKnown = undefined;
 
     return [...found.values()].sort((a, b) => a.fullName.localeCompare(b.fullName));
   });
@@ -1662,10 +1676,28 @@ function makeGitHub(
   /** Every repository the App can reach and its visibility, listed at most every few minutes. */
   let known: { repositories: KnownRepository[]; expires: number } | undefined;
 
+  /** The list `knownRepositories()` last merged (`known` plus the guard inventory), until either moves. */
+  let mergedKnown: KnownRepository[] | undefined;
+
   const knownRepositories = Effect.fn("GitHub.knownRepositories")(function* () {
     if (!known || known.expires <= Date.now()) yield* repositories();
 
-    return known?.repositories ?? [];
+    // The guard runs on every prompt and public write: build the merged list once, until a
+    // rebuild or an inventory change says it moved.
+    if (mergedKnown !== undefined) return mergedKnown;
+
+    const listed = new Map<string, KnownRepository>();
+
+    for (const repository of known?.repositories ?? [])
+      listed.set(repository.fullName.toLowerCase(), repository);
+
+    // A name seen non-public stays guarded after a rebuild that no longer lists its account.
+    for (const [key, repository] of guardInventory)
+      if (!listed.has(key)) listed.set(key, repository);
+
+    mergedKnown = [...listed.values()];
+
+    return mergedKnown;
   });
 
   /** A repository's visibility as GitHub reports it now. */
