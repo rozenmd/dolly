@@ -1,5 +1,8 @@
 import { expect } from "vite-plus/test";
-import { forEachHome, scripted, type Home } from "./parity";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { HistoryPage, PromptIndex, Snapshot } from "../src/transcript";
+import { forEachHome, messageText, scripted, type Home } from "./parity";
 
 /**
  * Parity for the per-session routes the web app calls: the same request against a worker hosted in
@@ -15,10 +18,7 @@ forEachHome(
   "the per-session routes answer the same from either home",
   async (home) => {
     home.script(
-      scripted([
-        { say: "Hello from the worker" },
-        { say: "Second answer from the worker" },
-      ]),
+      scripted([{ say: "Hello from the worker" }, { say: "Second answer from the worker" }]),
     );
 
     await home.start("Say hello", { answer: "Hello from the worker" });
@@ -39,6 +39,7 @@ forEachHome(
     const history = await read(home, `/api/sessions/${home.publicId}/history${through}`);
     const prompts = await read(home, `/api/sessions/${home.publicId}/prompts${through}`);
     const aborted = await read(home, `/api/sessions/${home.publicId}/abort`, "POST");
+
     const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
       title: "Parity rename",
     });
@@ -48,10 +49,10 @@ forEachHome(
       transcript: { status: transcript.status, answers: answers(transcript.body) },
       // The first prompt is the spawn's own briefing, which names per-home ids: the route's answer
       // is compared by how many prompts it holds and the newest one's text.
-      history: summary(history.status, promptsOf(history.body)),
-      prompts: summary(prompts.status, promptsOf(prompts.body)),
-      aborted: { status: aborted.status, ...JSON.parse(aborted.body || "{}") },
-      renamed: { status: renamed.status, ...JSON.parse(renamed.body || "{}") },
+      history: summary(history.status, historyPrompts(history.body)),
+      prompts: summary(prompts.status, promptIndex(prompts.body)),
+      aborted: { status: aborted.status, ...json(aborted.body) },
+      renamed: { status: renamed.status, ...json(renamed.body) },
     };
   },
   {
@@ -86,57 +87,60 @@ async function read(
   home: Home,
   path: string,
   method = "GET",
-  body?: unknown,
+  body?: Schema.Json,
 ): Promise<{ status: number; body: string }> {
   const response = await home.route(method, path, body);
 
   return { status: response.status, body: await response.text() };
 }
 
+/** The answer the messages route gives an accepted turn. */
+const Submission = Schema.Struct({ submissionId: Schema.optional(Schema.Number) });
+
 /** Whether the messages route accepted the turn: the submission it answers with. */
 function accepted(body: string) {
-  const parsed = JSON.parse(body || "{}") as { submissionId?: number };
-
-  return parsed.submissionId !== undefined;
+  return Schema.decodeUnknownOption(Schema.fromJsonString(Submission))(body).pipe(
+    Option.exists((parsed) => parsed.submissionId !== undefined),
+  );
 }
 
 /** The assistant answers a transcript body holds, in order. */
 function answers(body: string) {
-  const snapshot = JSON.parse(body || "{}") as {
-    entries?: { model?: { role: string; content: unknown }[] }[];
-  };
-
-  return (snapshot.entries ?? [])
-    .flatMap((entry) => entry.model ?? [])
+  return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(body)
+    .entries.flatMap((entry) => entry.model ?? [])
     .filter((message) => message.role === "assistant")
-    .map((message) =>
-      typeof message.content === "string"
-        ? message.content
-        : (message.content as { text?: string }[]).map((block) => block.text ?? "").join(""),
-    )
+    .map(messageText)
     .filter((text) => text.length > 0);
 }
 
-/** What a history page or a prompt index holds: how many prompts, and the newest one. */
-function promptsOf(body: string): string[] {
-  const parsed = JSON.parse(body || "{}") as {
-    prompts?: { text: string }[];
-    entries?: { model?: { role: string; content: unknown }[] }[];
-  };
-
-  if (parsed.prompts !== undefined) return parsed.prompts.map((prompt) => prompt.text);
-
-  return (parsed.entries ?? [])
-    .flatMap((entry) => entry.model ?? [])
+/** The prompts a history page holds, oldest first. */
+function historyPrompts(body: string) {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(HistoryPage))(body)
+    .entries.flatMap((entry) => entry.model ?? [])
     .filter((message) => message.role === "user")
-    .map((message) =>
-      typeof message.content === "string"
-        ? message.content
-        : (message.content as { text?: string }[]).map((block) => block.text ?? "").join(""),
-    );
+    .map(messageText);
+}
+
+/** The prompts a prompt index holds, oldest first. */
+function promptIndex(body: string) {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(PromptIndex))(body).prompts.map(
+    (prompt) => prompt.text,
+  );
+}
+
+/** A route body as the flat JSON object these two routes answer. */
+function json(body: string): { readonly [key: string]: Schema.Json } {
+  return Option.getOrElse(
+    Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)))(
+      body,
+    ),
+    () => ({}),
+  );
 }
 
 /** A prompt list, reduced to the two facts a route comparison needs. */
 function summary(status: number, prompts: readonly string[]) {
-  return { status, count: prompts.length, latest: prompts.at(-1) };
+  const latest = prompts.at(-1);
+
+  return { status, count: prompts.length, ...(latest !== undefined && { latest }) };
 }

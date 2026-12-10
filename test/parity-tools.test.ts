@@ -1,6 +1,8 @@
 import { expect } from "vite-plus/test";
+import * as Schema from "effect/Schema";
 import { parseSessionMessage } from "../src/child-report-message";
-import { expiredCredential, forEachHome, Home, scripted } from "./parity";
+import { Snapshot } from "../src/transcript";
+import { expiredCredential, forEachHome, Home, messageText, scripted } from "./parity";
 
 /**
  * Parity for the tools a session calls: the same tool call, in a worker hosted in `owner` and in a
@@ -97,7 +99,8 @@ forEachHome(
           ? null
           : {
               // The fake refresh answers these two: the token `owner` stores was rotated or not.
-              rotated: credential.access === "rotated-access" && credential.refresh === "rotated-refresh",
+              rotated:
+                credential.access === "rotated-access" && credential.refresh === "rotated-refresh",
               usable: credential.expires > Date.now(),
             },
     };
@@ -108,7 +111,9 @@ forEachHome(
         "a session object borrows owner's credentials read-only (BorrowedCredentials.modify in owner-services.ts throws `Not available in a session object yet`), so an OAuth refresh inside a session object fails the run and owner's stored token is never rotated",
       expect: {
         answers: [],
-        failures: ["Credential store modify failed for openai: Not available in a session object yet"],
+        failures: [
+          "Credential store modify failed for openai: Not available in a session object yet",
+        ],
         // Owner's own read path rotated the token even here: the gap is the run, not the token.
         credential: { rotated: true, usable: true },
       },
@@ -157,7 +162,12 @@ forEachHome(
     home.script(
       scripted([
         { say: "Ready" },
-        { call: { name: "write_file", arguments: () => ({ path: "notes.txt", content: "parity\n" }) } },
+        {
+          call: {
+            name: "write_file",
+            arguments: () => ({ path: "notes.txt", content: "parity\n" }),
+          },
+        },
         { call: { name: "read_file", arguments: () => ({ path: "notes.txt" }) } },
         { say: "Written" },
       ]),
@@ -191,53 +201,56 @@ forEachHome(
   },
 );
 
-forEachHome("a worker's report reaches its parent's transcript", async (home) => {
-  home.script(
-    scripted([
-      {
-        call: {
-          name: "send_to_session",
-          // The briefing names the parent by the id `owner` records for it, which the scenario can
-          // only read once the spawn has created the parent.
-          arguments: () => ({
-            id: home.parentConversationId,
-            message: "Parity report from the worker",
-          }),
+forEachHome(
+  "a worker's report reaches its parent's transcript",
+  async (home) => {
+    home.script(
+      scripted([
+        {
+          call: {
+            name: "send_to_session",
+            // The briefing names the parent by the id `owner` records for it, which the scenario can
+            // only read once the spawn has created the parent.
+            arguments: () => ({
+              id: home.parentConversationId,
+              message: "Parity report from the worker",
+            }),
+          },
         },
-      },
-      { say: "Reported" },
-    ]),
-  );
+        { say: "Reported" },
+      ]),
+    );
 
-  await home.start("Report back to your parent", { answer: "Reported" });
+    await home.start("Report back to your parent", { answer: "Reported" });
 
-  return {
-    // Only whether the call worked: the receipt's wording (`status=started` from a local child's
-    // delivery, `status=delivered` through `owner.childReport`) is the tool's own bookkeeping and
-    // differs between the homes today, though both deliver the same message.
-    results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
-    messages: await parentMessages(home),
-  };
-}, {
-  // No gap: both homes write the parent's transcript in `owner`, a local child directly and an
-  // adopted one through `owner.childReport`. The scenario fails if a report stops arriving.
-  baseline: (observation) => {
-    expect(observation.results).toEqual([{ tool: "send_to_session", isError: false }]);
-    expect(observation.messages).toEqual([
-      {
-        kind: "report",
-        failed: false,
-        fromSelf: true,
-        text: "Parity report from the worker",
-        evidence: expect.stringContaining("evidence for"),
-      },
-    ]);
+    return {
+      // Only whether the call worked: the receipt's wording (`status=started` from a local child's
+      // delivery, `status=delivered` through `owner.childReport`) is the tool's own bookkeeping and
+      // differs between the homes today, though both deliver the same message.
+      results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
+      messages: await parentMessages(home),
+    };
   },
-});
-
+  {
+    // No gap: both homes write the parent's transcript in `owner`, a local child directly and an
+    // adopted one through `owner.childReport`. The scenario fails if a report stops arriving.
+    baseline: (observation) => {
+      expect(observation.results).toEqual([{ tool: "send_to_session", isError: false }]);
+      expect(observation.messages).toEqual([
+        {
+          kind: "report",
+          failed: false,
+          fromSelf: true,
+          text: "Parity report from the worker",
+          evidence: expect.stringContaining("evidence for"),
+        },
+      ]);
+    },
+  },
+);
 
 /** The tool results the model was handed, reduced to the facts a comparison is about. */
-async function toolFacts(home: Home): Promise<{ tool: string; isError: boolean; text?: string }[]> {
+async function toolFacts(home: Home) {
   return (await home.toolResults()).map(({ tool, isError, text }) => ({
     tool,
     isError,
@@ -256,28 +269,18 @@ async function parentMessages(home: Home) {
 
   if (text === undefined) throw new Error("owner serves no transcript for the parent");
 
-  const messages = JSON.parse(text) as {
-    entries: { model?: { role: string; content: unknown }[] }[];
-  };
+  const messages = Schema.decodeUnknownSync(Snapshot)(JSON.parse(text));
 
   return messages.entries
     .flatMap((entry) => entry.model ?? [])
     .filter((message) => message.role === "user")
-    .map((message) =>
-      // SAFETY: a transcript entry's content is a string or text/image blocks (src/transcript.ts).
-      parseSessionMessage(
-        typeof message.content === "string"
-          ? message.content
-          : (message.content as { text?: string }[]).map((block) => block.text ?? "").join(""),
-      ),
-    )
-    .filter((message) => message !== undefined)
+    .map((message) => parseSessionMessage(messageText(message)))
+    .flatMap((message) => (message === undefined ? [] : [message]))
     .map((message) => ({
       kind: message.kind,
       failed: message.kind === "report" && message.failed,
       // The reporter is named in the label; comparing the name itself would compare a per-home id.
       fromSelf: message.session === home.publicId,
-      text: message.kind === "report" ? message.text : undefined,
-      evidence: message.kind === "report" ? message.evidence : undefined,
+      ...(message.kind === "report" && { text: message.text, evidence: message.evidence }),
     }));
 }
