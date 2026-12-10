@@ -2588,6 +2588,10 @@ export class Agent extends DurableObject<Env> {
    */
   async remoteSessionRow(id: string) {
     this.ownerOnly();
+    // Counted by name: the route reaches the object that hosts the session now, so a row request
+    // that still lands here is measurable (`GET /api/debug/rows`), and the answer it gives is what
+    // `test/parity-routes.test.ts` holds the object's own answer to.
+    this.rows.count("remoteSessionRow");
 
     // The route passes what the URL carried; the facts are keyed by the canonical public id.
     const publicId = canonicalSessionId(id);

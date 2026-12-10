@@ -183,10 +183,10 @@ const session = (c: Context<{ Bindings: Env }>) =>
  *
  * Nothing routes through this any more: `refusedRoutes` is empty, because every `/api/sessions/:id…`
  * route is served by the object that hosts the session (`agentFor`/`routedRead`/`routedWrite`, and
- * `sessionRow` for the row). It is kept, and pinned
- * to `refusedRoutes` by the route-walk test, so a route that ever has to stay on `owner` gets the
- * plain 409 instead of describing a different conversation with the same local id. It asks `owner`
- * nothing while no home exists (session-home.ts).
+ * `sessionRow` for the row). It is kept, and pinned to `refusedRoutes` by the route-walk test, so a
+ * route that ever has to stay on `owner` gets the plain 409 instead of describing a different
+ * conversation with the same local id. It asks `owner` nothing while no home exists
+ * (session-home.ts).
  */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");
