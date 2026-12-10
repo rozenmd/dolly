@@ -121,9 +121,9 @@ type BorrowedCredential = { readonly until: number; readonly value: Credential }
  * comes back as the fresh credential. Nothing is written to a session object's storage; logging
  * out stays in Settings, where `owner` performs it.
  *
- * A credential read is kept in memory for at most {@link BORROWED_CREDENTIAL_MS} per provider, so
- * a turn's model requests do not each send `ownerCredential` to `owner`; a credential inside Pi's
- * refresh window is returned for the request that asked for it but never kept.
+ * A credential read is served from memory for at most {@link BORROWED_CREDENTIAL_MS} per provider,
+ * so a turn's model requests do not each send `ownerCredential` to `owner`; a credential inside
+ * Pi's refresh window is returned for the request that asked for it but never kept.
  */
 export class BorrowedCredentials implements CredentialStore {
   /** Per provider, in memory only: never written to a session object's storage. */
@@ -223,9 +223,10 @@ export class BorrowedCredentials implements CredentialStore {
 
   /**
    * Drop a provider's borrowed credential — every provider's when none is named — so the next
-   * read asks `owner` again. `Agent.afterResponse` calls this when the provider rejects the
-   * credential it was sent (a 401), and `modify` calls it for a refresh. A credential `owner`
-   * replaces or removes is seen when the minute (or its expiry cap) runs out.
+   * read asks `owner` again. `Agent.rejectBorrowedCredential` (the provider-stream guard) calls
+   * this when the provider rejects the credential it was sent (a 401), and `modify` calls it for
+   * a refresh. A credential `owner` replaces or removes is seen when the serving bound (or its
+   * expiry cap) runs out.
    */
   forget(providerId?: string) {
     this.version++;

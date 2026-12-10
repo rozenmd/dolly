@@ -2625,9 +2625,9 @@ export class Agent extends DurableObject<Env> {
   private borrowedTransport?: { at: number; value: ClaudeTransport };
 
   /**
-   * The session object's borrowed-credential cache, held so a credential the provider rejects can
-   * be dropped from `afterResponse` (`BorrowedCredentials.forget`, owner-services.ts). `owner` has
-   * none: its own paths read its storage directly.
+   * The session object's borrowed-credential cache, held so the provider-stream guard can drop a
+   * credential the provider rejects (`guardBorrowedCredential` → `BorrowedCredentials.forget`,
+   * owner-services.ts). `owner` has none: its own paths read its storage directly.
    */
   private borrowedCredentials?: BorrowedCredentials;
 
