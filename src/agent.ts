@@ -525,8 +525,57 @@ const REMOTE_FACTS_RETRY_MS = 5_000;
 /** Activity is read at most this often while the session runs (as owner's feed does). */
 const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
 
+/**
+ * A session object's record of a run that ended in error without reporting back:
+ * `session-failed:<run key>`, written before the notice is sent so an eviction neither loses it nor
+ * mints a second key for the same run. `answeredAt` marks the ones `owner` has answered for;
+ * nothing deletes them.
+ */
+const RUN_FAILED_PREFIX = "session-failed:";
+
+const runFailedKey = (runKey: string) => `${RUN_FAILED_PREFIX}${runKey}`;
+
+/** The most failed-run records a start reads back: a session with more pending than this is absurd. */
+const RUN_FAILED_PAGE = 100;
+
+/**
+ * How many times a notice `owner` could not write is retried before it is given up. It is only
+ * retried when the answer says the write failed or the RPC itself did; a child that keeps failing
+ * runs would otherwise retry an unwritable notice forever.
+ */
+const RUN_FAILED_ATTEMPTS = 5;
+
+/** A notice `owner` answered (written, or refused outright); a restart does not resend it. */
+type RunFailedRecord = { error: string; at: number; answeredAt?: number; attempts?: number };
+
+/**
+ * What `owner` answers a session object's failed-run notice: `ok` ends the child's retries (the
+ * notice was written, or this run's was already there), and `retry` asks for another attempt from
+ * its alarm.
+ */
+type RunFailedAnswer =
+  | {
+      ok: true;
+      notice: "sent" | "already-reported" | "already-notified" | "throttled";
+    }
+  | { ok: false; retry: boolean; error: string };
+
 /** The live task states that make a session look running in the sidebar (sessions-feed.ts). */
 const REMOTE_LIVE_STATUSES: ReadonlySet<string> = new Set(["running", "waiting", "sleeping"]);
+
+/**
+ * A remote child's status as plain data. The value a Durable Object RPC hands back carries a
+ * disposer symbol, and a wait stores what it read inside a task's input, which must be strict JSON:
+ * only the four fields of `RemoteStatus` cross that boundary.
+ */
+function plainStatus(status: RemoteStatus): RemoteStatus {
+  return {
+    state: status.state,
+    tail: [...status.tail],
+    ...(status.lastAssistant !== undefined && { lastAssistant: status.lastAssistant }),
+    ...(status.evidence !== undefined && { evidence: status.evidence }),
+  };
+}
 
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
@@ -924,6 +973,16 @@ export class Agent extends DurableObject<Env> {
   private factsActivityText: string | undefined;
   private factsActivityAt = 0;
   /**
+   * Failed runs this session object owes `owner` a notice for, by run key (role `session` only):
+   * sent once, retried from the object's alarm, and read back from storage when the object starts
+   * so an eviction between the failure and the notice loses nothing.
+   */
+  private readonly failedRuns = new Map<string, RunFailedRecord>();
+  private failedSending = false;
+  private failedRetryAt: number | undefined;
+  /** The records already read back on this instance: a start reads the prefix once. */
+  private failedRecovered = false;
+  /**
    * The one child tool an adopted session keeps (`send_to_session`, reporting to its parent):
    * built only in role `session`, and kept in its conversation's tool list by `toolsHere`.
    */
@@ -1024,6 +1083,13 @@ export class Agent extends DurableObject<Env> {
         Effect.runPromise(this.coordination.evidence(id, undefined, context)).then((facts) =>
           formatHandoffEvidence(facts),
         ),
+      // A remote child's state, read from the object hosting it: the wait a parent registers on a
+      // worker in its own object is woken by that worker's facts push, and this is what the wake
+      // carries. `stateOnly` passes through for a registration's cheap check.
+      remote: {
+        status: (publicId, lines, options) =>
+          this.remoteStatus(publicId, lines, options).then(plainStatus),
+      },
     }),
     (conversationId) => this.rowsChanged("writer:ci_wait", [String(conversationId)]),
   );
@@ -1414,18 +1480,47 @@ export class Agent extends DurableObject<Env> {
 
     if (known === undefined) {
       this.sessionsVersionBump("writer:remote_facts", [publicId]);
-
-      return { stored: true };
+    } else {
+      this.sessionsVersionBump(
+        "writer:remote_facts",
+        [publicId],
+        [remoteActivity(facts)],
+        [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+      );
     }
 
-    this.sessionsVersionBump(
-      "writer:remote_facts",
-      [publicId],
-      [remoteActivity(facts)],
-      [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
-    );
+    // A push that says the child stopped running is the one signal `owner` ever gets that a remote
+    // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
+    // wakes. Every stored push that says so is handed over, whatever the last one said: a start and
+    // an end can be coalesced into one push, and a wait registered between two of them must still
+    // wake. The check is in memory: with no wait registered on the id nothing is read, written or
+    // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
+    // not fail the push: the facts are already stored.
+    if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
+  }
+
+  /**
+   * Wake the `session_turn` waits a parent registered on a remote child, if any, reading the
+   * child's final state from the object hosting it (`read` is only asked when a wait exists). The
+   * waiter carries the wake in its own durable task; nothing here is stored.
+   *
+   * A woken wait is a task this object has to run: `resume` starts it now, and the alarm is the
+   * backstop if this instance goes away first (Pi's own task record is what makes it durable).
+   */
+  private async wakeRemoteTurn(publicId: string) {
+    const woken = await this.ciWaiter.remoteTurnEnded({
+      child: publicId,
+      read: () => this.remoteStatus(publicId, 1).then(plainStatus),
+    });
+
+    if (!woken) return false;
+
+    this.harness.resume();
+    await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+
+    return true;
   }
 
   /**
@@ -1672,7 +1767,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
-  private async homeStub(publicId: string) {
+  private async homeStub(publicId: string): Promise<DurableObjectStub<Agent> | undefined> {
     const home = await this.ctx.storage.get<string>(homeKey(publicId));
 
     return home === undefined ? undefined : this.env.AGENT.getByName(home);
@@ -1797,6 +1892,90 @@ export class Agent extends DurableObject<Env> {
       deliveryId: input.requestId,
       message: "Your report reached your parent session.",
     };
+  }
+
+  /**
+   * A session object telling `owner` its run ended in error without reporting back. `owner` is the
+   * only writer of a parent's conversation and of its children registry, so a remote child's notice
+   * is written here, beside the local one: `owner` resolves the parent from its own
+   * `child-parent:` record (the same record `childReport` reads), reads the child's evidence from
+   * the object hosting it, and hands the notice to `Coordination`, which dedupes it by child and
+   * run, submits it to the parent's conversation and marks the registry in one commit — the same
+   * place, and the same wording, a local child's notice is written.
+   *
+   * At least once from the child: `{ ok: true }` (sent, or already sent for this run) and a
+   * definitive `{ ok: false, retry: false }` (no parent recorded here, or its parent is not hosted
+   * here) both end its retries, while a thrown RPC — or `{ ok: false, retry: true }`, a commit that
+   * failed — leaves the notice queued for the child's alarm.
+   */
+  async childRunFailed(input: {
+    childPublicId: string;
+    runKey: string;
+    error: string;
+  }): Promise<RunFailedAnswer> {
+    this.ownerOnly();
+
+    const child = input.childPublicId.trim();
+    const runKey = input.runKey.trim();
+
+    if (!child || !runKey)
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: "A failed run needs the child's public id and its run key.",
+      };
+
+    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(child));
+
+    if (parentPublicId === undefined)
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: `This session has no parent recorded in \`owner\`: \`${child}\` was not spawned here.`,
+      };
+
+    const parent = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(parentPublicId)),
+    );
+
+    if (parent === undefined)
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: `The parent session \`${parentPublicId}\` is not hosted here.`,
+      };
+
+    // The same facts block a local child's notice carries, computed by the object that hosts the
+    // child. One that cannot answer still notifies: the failure matters more than the block.
+    const hosted = await this.homeStub(child);
+
+    const evidence = hosted
+      ? await hosted
+          .status(0)
+          .then((view) => ("evidence" in view ? (view.evidence ?? "") : ""))
+          .catch(() => "")
+      : "";
+
+    const notice = await this.coordination.notifyRemoteParentOfFailedRun({
+      parent: parent.id,
+      child,
+      runKey,
+      error: input.error,
+      evidence,
+      now: Date.now(),
+    });
+
+    if (notice === "failed")
+      return {
+        ok: false as const,
+        retry: true as const,
+        error: "The notice could not be written; retry it.",
+      };
+
+    // The parent is usually idle: arm it so the notice runs its turn, as a report does.
+    if (notice === "sent") await Effect.runPromise(this.arm({ active: true }));
+
+    return { ok: true as const, notice };
   }
 
   /**
@@ -2173,6 +2352,10 @@ export class Agent extends DurableObject<Env> {
     // builds the facts now and only a newer `seq` is stored at the other end.
     this.remoteFactsChanged();
 
+    // A run that failed before an eviction still owes `owner` its notice: the record is read back
+    // and resent once per instance, with the run key it was queued under.
+    void this.recoverRunFailures().catch(() => undefined);
+
     if (this.factsGraph !== undefined) return;
 
     const adopted = this.adopted;
@@ -2309,6 +2492,151 @@ export class Agent extends DurableObject<Env> {
    */
   private sendRemoteFacts(facts: SessionFacts): Promise<{ stored: boolean }> {
     return this.env.AGENT.getByName("owner").sessionFacts(facts);
+  }
+
+  // ── A run that ended in error, told to the parent in `owner` ──
+
+  /**
+   * Tell a session's parent its run ended in error without reporting back. `owner` writes the
+   * notice into its own conversation (`Coordination.notifyParentOfFailedRun`, exactly as before);
+   * a session object has no parent document here to read, so it asks `owner` over RPC
+   * (`childRunFailed`), which resolves the parent from its `child-parent:` record. The run's id is
+   * the generation task's, so one run is one notice however many erroring responses it had.
+   */
+  private notifyParentOfFailedRun(child: ConversationId, error: string, runKey: string) {
+    return this.role === "owner"
+      ? this.coordination.notifyParentOfFailedRun(child, error)
+      : this.reportRunFailed(runKey, error);
+  }
+
+  /**
+   * Queue a failed run's notice in this object's own storage before sending it: a restart between
+   * the failure and `owner`'s answer reads the record back (`recoverRunFailures`) and resends the
+   * same run key, which is what makes the notice at least once across an eviction.
+   */
+  private async reportRunFailed(runKey: string, error: string) {
+    if (this.role !== "session" || this.adopted === undefined || !runKey) return;
+
+    const record: RunFailedRecord = { error, at: Date.now() };
+
+    this.failedRuns.set(runKey, record);
+
+    try {
+      await this.ctx.storage.put(runFailedKey(runKey), record);
+    } catch {
+      // A storage failure still lets this instance send it; only a restart loses it.
+    }
+
+    await this.flushRunFailures();
+  }
+
+  /**
+   * Send the queued notices, one at a time, and mark each one `owner` answered for. A failed RPC
+   * keeps the notice queued and arms the alarm for a retry, and so does `owner` saying its write
+   * failed (`"failed"`), up to RUN_FAILED_ATTEMPTS; everything else is an answer (`"sent"`,
+   * `"already-notified"`, `"already-reported"`, `"throttled"` — the parent has heard from this
+   * worker already, as a local child's notice is dropped there), or a refusal with nothing to
+   * converge on, and is marked answered rather than retried. No record is ever deleted, and none
+   * retries forever.
+   */
+  private async flushRunFailures() {
+    if (this.failedSending || this.failedRuns.size === 0) return;
+
+    const adopted = this.adopted;
+
+    if (this.role !== "session" || adopted === undefined) return;
+
+    this.failedSending = true;
+
+    let retry = false;
+
+    try {
+      for (const [runKey, record] of Array.from(this.failedRuns)) {
+        const attempts = (record.attempts ?? 0) + 1;
+
+        const answer = await this.sendRunFailed({
+          childPublicId: adopted.publicId,
+          runKey,
+          error: record.error,
+        });
+
+        if (!answer.ok && answer.retry && attempts < RUN_FAILED_ATTEMPTS) {
+          this.failedRuns.set(runKey, { ...record, attempts });
+          // Counted in storage too, so an eviction between attempts does not start the count over.
+          await this.ctx.storage
+            .put(runFailedKey(runKey), { ...record, attempts } satisfies RunFailedRecord)
+            .catch(() => undefined);
+
+          retry = true;
+
+          continue;
+        }
+
+        // Answered, or given up on: this instance and a restart both stop asking.
+        this.failedRuns.delete(runKey);
+        await this.ctx.storage
+          .put(runFailedKey(runKey), {
+            ...record,
+            answeredAt: Date.now(),
+          } satisfies RunFailedRecord)
+          .catch(() => undefined);
+      }
+    } finally {
+      this.failedSending = false;
+
+      if (retry) {
+        this.failedRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+      } else if (this.failedRuns.size > 0) {
+        // A failure detected while this flush was sending: take the trailing edge, as a facts push
+        // does, rather than leaving it for the next change.
+        void this.flushRunFailures();
+      }
+    }
+  }
+
+  /** The one RPC a failed run sends. Its own method so the retry path is exercised without one. */
+  private async sendRunFailed(input: {
+    childPublicId: string;
+    runKey: string;
+    error: string;
+  }): Promise<{ ok: boolean; retry: boolean }> {
+    try {
+      const answer = await this.env.AGENT.getByName("owner").childRunFailed(input);
+
+      return { ok: answer.ok, retry: answer.ok ? false : answer.retry };
+    } catch {
+      // A rejected RPC is not a refusal: `owner` may have stored the notice already or not, and its
+      // commit's request id makes a second attempt a no-op.
+      return { ok: false, retry: true };
+    }
+  }
+
+  /**
+   * Read back the notices a previous instance wrote but did not get an answer for. Once per
+   * instance, at start (or adoption): a session object's own prefix, which is empty for a session
+   * that never failed a run.
+   */
+  private async recoverRunFailures() {
+    if (this.role !== "session" || this.adopted === undefined || this.failedRecovered) return;
+
+    this.failedRecovered = true;
+
+    try {
+      const page = await this.ctx.storage.list<RunFailedRecord>({
+        prefix: RUN_FAILED_PREFIX,
+        limit: RUN_FAILED_PAGE,
+      });
+
+      for (const [key, record] of page)
+        if (record.answeredAt === undefined)
+          this.failedRuns.set(key.slice(RUN_FAILED_PREFIX.length), record);
+    } catch {
+      // Nothing to recover: the next failure writes a fresh record.
+      return;
+    }
+
+    await this.flushRunFailures();
   }
 
   /** This session's own row, built by the same builder as a local one, with its public id. */
@@ -3555,11 +3883,13 @@ export class Agent extends DurableObject<Env> {
 
             // Outside the generation: it reconfigures and later continues this conversation. A
             // worker whose run ends without a fallback can't report back, so its parent is told.
+            // The run is the generation task: one notice per run, however many erroring responses.
+            const run = String(api.taskId);
+
             const settle = (continued: Promise<boolean>) =>
               this.ctx.waitUntil(
                 continued.then(async (moved) => {
-                  if (!moved)
-                    await this.coordination.notifyParentOfFailedRun(api.conversationId, error);
+                  if (!moved) await this.notifyParentOfFailedRun(api.conversationId, error, run);
                 }),
               );
 
@@ -3596,9 +3926,7 @@ export class Agent extends DurableObject<Env> {
 
             // Credentials, a bad request or a refusal: no fallback fixes it, so the run fails.
             if (!piRetries)
-              this.ctx.waitUntil(
-                this.coordination.notifyParentOfFailedRun(api.conversationId, error),
-              );
+              this.ctx.waitUntil(this.notifyParentOfFailedRun(api.conversationId, error, run));
           },
         }),
         hook(ToolTask, {
@@ -4795,6 +5123,8 @@ export class Agent extends DurableObject<Env> {
 
         // A session object's failed facts push retries here: one coalesced RPC, never a spin.
         const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
+        // A failed run's notice retries in the same slot, for the same reason.
+        const failedAt = this.role === "session" ? (this.failedRetryAt ?? Infinity) : Infinity;
 
         const at = Math.min(
           harnessAt ?? Infinity,
@@ -4802,6 +5132,7 @@ export class Agent extends DurableObject<Env> {
           sessionListAt,
           fallbackAt,
           factsAt,
+          failedAt,
           this.draftWatchAt,
         );
 
@@ -4839,6 +5170,18 @@ export class Agent extends DurableObject<Env> {
             this.factsRetryAt = undefined;
             yield* Effect.promise(() =>
               this.rows.scope("alarm:remote_facts", () => this.flushRemoteFacts()),
+            );
+          }
+
+          // A failed run's notice retries here too: at least once, never in a tight loop.
+          if (
+            this.role === "session" &&
+            this.failedRetryAt !== undefined &&
+            this.failedRetryAt <= now
+          ) {
+            this.failedRetryAt = undefined;
+            yield* Effect.promise(() =>
+              this.rows.scope("alarm:run_failed", () => this.flushRunFailures()),
             );
           }
 
