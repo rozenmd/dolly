@@ -242,18 +242,25 @@ const keyCache = keyListCache<VerificationKeys, Env>(fetchKeySet, KEY_REFRESH_FL
 export const resetAuthKeyCache = () => keyCache.reset();
 
 /**
- * The signed-in identity an access cookie proves, or undefined. No object call once this isolate
- * holds the key list. The cookie's owner id must be the write-once owner's, so a cookie minted for
- * a different owner — even with a valid signature — is invalid.
+ * What an access cookie proves.
+ *
+ * `unavailable` is the key list this isolate could not read at all: the cookie was never checked,
+ * so the caller must not call that a sign-out.
  */
-export async function verifyAccess(
-  value: string,
-  env: Env,
-  now: number,
-): Promise<Identity | undefined> {
+export type Verification =
+  | { readonly state: "ok"; readonly identity: Identity }
+  | { readonly state: "none" }
+  | { readonly state: "unavailable" };
+
+/**
+ * The signed-in identity an access cookie proves. No object call once this isolate holds the key
+ * list. The cookie's owner id must be the write-once owner's, so a cookie minted for a different
+ * owner — even with a valid signature — is invalid.
+ */
+export async function verifyAccess(value: string, env: Env, now: number): Promise<Verification> {
   const parsed = parseAccess(value);
 
-  if (!parsed) return undefined;
+  if (!parsed) return { state: "none" };
 
   let keys = await keyCache.read(env, now);
   let key = keys?.keys.get(parsed.claim.kid);
@@ -263,19 +270,24 @@ export async function verifyAccess(
     key = keys?.keys.get(parsed.claim.kid);
   }
 
-  if (!key || key.verifyUntil <= now) return undefined;
+  if (!keys) return { state: "unavailable" };
+
+  if (!key || key.verifyUntil <= now) return { state: "none" };
 
   const valid = await crypto.subtle
     .verify("HMAC", key.cryptoKey, parsed.signature, encoder.encode(parsed.payload))
     .catch(() => false);
 
-  if (!valid || parsed.claim.exp <= now) return undefined;
+  if (!valid || parsed.claim.exp <= now) return { state: "none" };
 
-  const owner = keys?.owner;
+  const owner = keys.owner;
 
-  if (!owner || owner.id !== parsed.claim.ownerId) return undefined;
+  if (!owner || owner.id !== parsed.claim.ownerId) return { state: "none" };
 
-  return { login: parsed.claim.login, ownerId: parsed.claim.ownerId, sid: parsed.claim.sid };
+  return {
+    state: "ok",
+    identity: { login: parsed.claim.login, ownerId: parsed.claim.ownerId, sid: parsed.claim.sid },
+  };
 }
 
 /** One cookie from a raw request, without decoding: every name dolly sets is a `__Host-` cookie. */

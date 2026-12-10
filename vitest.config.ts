@@ -11,7 +11,7 @@ import { TimingSequencer } from "./scripts/ci-sequencer";
 // `console.error("<event>", …)` from Worker code that has no Effect logger (git-transport.ts,
 // sandbox.ts), so they carry no `event:` field.
 const EXPECTED_FAILURE_LOG =
-  /event: \S*'(?:github_failed|git_transport_failed|auth_renewal_failed)'|\bgit_(?:grant_failed|grant_unavailable|facts_failed|policy_failed|guard_host_unavailable|transport_failed)\b/;
+  /event: \S*'(?:github_failed|git_transport_failed)'|"event":"auth_(?:renewal|register|signout|key_list)_failed"|\bgit_(?:grant_failed|grant_unavailable|facts_failed|policy_failed|guard_host_unavailable|transport_failed)\b/;
 
 export default defineConfig({
   plugins: [

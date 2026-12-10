@@ -59,20 +59,26 @@ export async function resolveSignIn(request: Request, env: Env): Promise<Resolut
   const now = Date.now();
   const access = cookieValue(request, ACCESS_COOKIE);
 
-  if (access) {
-    const identity = await verifyAccess(access, env, now);
+  // A key list this isolate could not read leaves the access cookie unchecked. That is an outage,
+  // not a sign-out — unless a renewal still proves who is asking.
+  let unchecked = false;
 
-    if (identity) return { state: "signed-in", identity };
+  if (access) {
+    const verified = await verifyAccess(access, env, now);
+
+    if (verified.state === "ok") return { state: "signed-in", identity: verified.identity };
+
+    unchecked = verified.state === "unavailable";
   }
 
   const renewal = cookieValue(request, RENEWAL_COOKIE);
 
-  if (!renewal) return { state: "signed-out" };
+  if (!renewal) return { state: unchecked ? "failed" : "signed-out" };
 
   try {
     const renewed = await env.AUTH.getByName("auth").renew(now, renewal);
 
-    if (renewed.state !== "ok") return { state: "signed-out" };
+    if (renewed.state !== "ok") return { state: unchecked ? "failed" : "signed-out" };
 
     return {
       state: "renewed",

@@ -66,6 +66,7 @@ export default {
 
     const headers = new Headers(response.headers);
     headers.append("Set-Cookie", accessCookieHeader(signedIn.access));
+    headers.set("Cache-Control", "no-store");
 
     return new Response(response.body, {
       status: response.status,

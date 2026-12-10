@@ -49,6 +49,11 @@ const Owner = Schema.Struct({
   login: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/)),
 });
 
+const Tombstone = Schema.Struct({
+  at: Instant,
+  expires: Instant,
+});
+
 const Renewal = Schema.Struct({
   signInId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{22}$/)),
   ownerId: Owner.fields.id,
@@ -65,6 +70,8 @@ const Registration = Schema.Struct({
 type Owner = typeof Owner.Type;
 
 type Renewal = typeof Renewal.Type;
+
+type Tombstone = typeof Tombstone.Type;
 
 export type Renewed =
   | {
@@ -102,9 +109,22 @@ function instant(now: number) {
 }
 
 export class Auth extends DurableObject<Env> {
-  /** The key list at `now`, rotating on its schedule and pruning spent keys (signing-keys.ts). */
-  private ring(now: number) {
-    return signingKeyRing(this.ctx.storage, AUTH_KEYS, now);
+  /**
+   * The key ring at `now` (signing-keys.ts), plus the sign-out tombstones that expire on the same
+   * schedule: a tombstone only has to outlive the 30-day record it revoked.
+   */
+  private async ring(now: number) {
+    const ring = await signingKeyRing(this.ctx.storage, AUTH_KEYS, now);
+
+    if (ring.rotated)
+      for (const [key] of await this.ctx.storage.list({ prefix: REVOKED_PREFIX })) {
+        const tombstone = Schema.decodeUnknownOption(Tombstone)(await this.ctx.storage.get(key));
+
+        if (Option.isSome(tombstone) && tombstone.value.expires <= now)
+          await this.ctx.storage.delete(key);
+      }
+
+    return ring;
   }
 
   /**
@@ -114,12 +134,11 @@ export class Auth extends DurableObject<Env> {
   async keyList(now: number): Promise<SigningKeyList> {
     const at = instant(now);
     const ring = await this.ring(at);
-    const owner = await this.ctx.storage.get(OWNER_KEY);
-    const decoded = Schema.decodeUnknownOption(Owner)(owner);
+    const owner = await this.ownerCopy();
 
     return {
       current: ring.current.kid,
-      owner: Option.isSome(decoded) ? decoded.value : null,
+      owner,
       keys: ring.keys.map((key) => ({
         kid: key.kid,
         secret: key.secret,
@@ -128,17 +147,49 @@ export class Auth extends DurableObject<Env> {
     };
   }
 
+  /**
+   * This object's copy of the write-once owner record. A copy that is missing is re-read from
+   * `owner` once (this object's storage can be lost on its own), and a copy that cannot be read as
+   * an owner record is a failure: a corrupt record must never look like a sign-out.
+   */
+  private async ownerCopy(): Promise<Owner | null> {
+    const raw = await this.ctx.storage.get(OWNER_KEY);
+
+    if (raw !== undefined) {
+      const decoded = Schema.decodeUnknownOption(Owner)(raw);
+
+      if (Option.isNone(decoded)) throw new Error("Invalid owner record");
+
+      return decoded.value;
+    }
+
+    const decoded = Schema.decodeUnknownOption(Owner)(
+      await this.env.AGENT.getByName("owner").authOwner(),
+    );
+
+    // Nobody has claimed dolly yet: there is no owner record to copy, and no cookie can exist.
+    if (Option.isNone(decoded)) return null;
+
+    await this.ctx.storage.put(OWNER_KEY, decoded.value);
+
+    return decoded.value;
+  }
+
   /** Copy the owner record in, once. It is write-once in `owner` and never changes here either. */
   private async rememberOwner(owner: Owner) {
-    const existing = Schema.decodeUnknownOption(Owner)(await this.ctx.storage.get(OWNER_KEY));
+    const existing = await this.ctx.storage.get(OWNER_KEY);
 
-    if (Option.isNone(existing)) {
+    if (existing === undefined) {
       await this.ctx.storage.put(OWNER_KEY, owner);
 
       return { state: "ok" as const };
     }
 
-    return existing.value.id === owner.id
+    const decoded = Schema.decodeUnknownOption(Owner)(existing);
+
+    if (Option.isNone(decoded)) throw new Error("Invalid owner record");
+
+    return decoded.value.id === owner.id
       ? { state: "ok" as const }
       : { state: "owner-mismatch" as const };
   }
@@ -211,7 +262,15 @@ export class Auth extends DurableObject<Env> {
 
     const hash = await tokenHash(token.value);
 
-    if (await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`)) return { state: "none" };
+    const tombstone = await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`);
+
+    if (tombstone !== undefined) {
+      const revoked = Schema.decodeUnknownOption(Tombstone)(tombstone);
+
+      if (Option.isSome(revoked) && revoked.value.expires <= at)
+        await this.ctx.storage.delete(`${REVOKED_PREFIX}${hash}`);
+      else return { state: "none" };
+    }
 
     const stored = Schema.decodeUnknownOption(Renewal)(
       await this.ctx.storage.get(`${RENEWAL_PREFIX}${hash}`),
@@ -224,11 +283,14 @@ export class Auth extends DurableObject<Env> {
         return { state: "none" };
       }
 
-      const owner = Schema.decodeUnknownOption(Owner)(await this.ctx.storage.get(OWNER_KEY));
+      const owner = await this.ownerCopy();
 
-      if (Option.isNone(owner) || owner.value.id !== stored.value.ownerId) return { state: "none" };
+      // A live record with no owner to check it against is an inconsistency, not a sign-out.
+      if (!owner) throw new Error("The owner object has no owner record");
 
-      return this.issue(at, stored.value, owner.value.login);
+      if (owner.id !== stored.value.ownerId) return { state: "none" };
+
+      return this.issue(at, stored.value, owner.login);
     }
 
     return this.adopt(at, token.value, hash);
@@ -281,7 +343,10 @@ export class Auth extends DurableObject<Env> {
     if (Option.isSome(token)) {
       const hash = await tokenHash(token.value);
 
-      await this.ctx.storage.put(`${REVOKED_PREFIX}${hash}`, { at });
+      await this.ctx.storage.put(`${REVOKED_PREFIX}${hash}`, {
+        at,
+        expires: at + RENEWAL_TTL_MS,
+      } satisfies Tombstone);
       await this.ctx.storage.delete(`${RENEWAL_PREFIX}${hash}`);
       await this.env.AGENT.getByName("owner").authSignOut(token.value);
     }

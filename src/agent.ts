@@ -9532,6 +9532,15 @@ export class Agent extends DurableObject<Env> {
       ),
     );
   }
+  /** The write-once owner record itself, for the `auth` object's copy. Never a per-request read. */
+  authOwner() {
+    return Effect.runPromise(
+      Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
+        Effect.map(Option.getOrNull),
+        Effect.provide(this.services),
+      ),
+    );
+  }
   authStart() {
     return this.githubRun(
       Effect.flatMap(GitHub, (github) => github.clientId).pipe(

@@ -30,6 +30,8 @@ export type SigningKey = {
 export type SigningKeyRing = {
   readonly current: SigningKey;
   readonly keys: readonly SigningKey[];
+  /** A new key was minted for this ring, so whatever else expires on rotation may be swept. */
+  readonly rotated: boolean;
 };
 
 type Rotation = { readonly kid: string; readonly createdAt: number; readonly signUntil: number };
@@ -59,7 +61,7 @@ export async function signingKeyRing(
       ? await storage.get<SigningKey>(stored(policy, rotation.kid))
       : undefined;
 
-  if (current) return { current, keys: await verifyingKeys(storage, policy, now) };
+  if (current) return { current, keys: await verifyingKeys(storage, policy, now), rotated: false };
 
   const minted: SigningKey = {
     kid: base64url(crypto.getRandomValues(new Uint8Array(12))),
@@ -81,7 +83,7 @@ export async function signingKeyRing(
   for (const [key, value] of await storage.list<SigningKey>({ prefix: `${policy.prefix}key:` }))
     if (value.verifyUntil <= now) await storage.delete(key);
 
-  return { current: minted, keys };
+  return { current: minted, keys, rotated: true };
 }
 
 async function verifyingKeys(storage: DurableObjectStorage, policy: SigningKeyPolicy, now: number) {
@@ -101,9 +103,11 @@ export type KeyListCache<T, C> = {
 };
 
 /**
- * One cached list per isolate. A loader failure is not cached as an answer: the caller stays
- * unauthenticated, and the floor stops a failing or forged input from calling the object per
- * request. Concurrent readers share one in-flight read.
+ * One cached list per isolate, read at most once per floor window whatever the last attempt did.
+ * A loader failure is not cached as an answer — the caller stays unauthenticated — but it still
+ * counts as the window's attempt, so a failing object is asked once per window rather than once
+ * per request, and a request inside the window is answered from whatever the cache holds.
+ * Concurrent readers share one in-flight read.
  */
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
@@ -115,9 +119,14 @@ export function keyListCache<T, C>(
 
   return {
     async read(context, now, refresh = false) {
-      if (cached !== undefined && !(refresh && now - attemptedAt >= floorMs)) return cached;
-
       if (loading === undefined) {
+        // Too soon after the last attempt — successful or not — answer from the cache, which may
+        // be nothing at all. Fail closed either way, and never call the object per request.
+        if (now - attemptedAt < floorMs) return cached;
+
+        // The floor has passed: reuse what is cached unless a reader asked for a re-read.
+        if (cached !== undefined && !refresh) return cached;
+
         attemptedAt = now;
         loading = load(context, now).finally(() => {
           loading = undefined;

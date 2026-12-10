@@ -236,6 +236,31 @@ describe("the signed access cookie", () => {
   });
 });
 
+describe("an unreadable key list", () => {
+  it("answers 502 rather than signing out, asks once per window, and lets a live renewal through", async () => {
+    await signIn();
+    await warm();
+
+    const access = await mint();
+
+    const keyList = vi.spyOn(Auth.prototype, "keyList").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    resetAuthKeyCache();
+
+    // Every request while the object cannot be read: an outage, never a sign-out.
+    for (let index = 0; index < 8; index++)
+      expect((await request(accessCookie(access))).status).toBe(502);
+
+    // A cold cache and a failing load: one attempt for the window, not one per request.
+    expect(keyList.mock.calls.length).toBeLessThanOrEqual(2);
+
+    // A live renewal still proves who is asking, so an outage does not lock the browser out.
+    expect((await request(`${accessCookie(access)}; ${renewalCookie()}`)).status).toBe(404);
+  });
+});
+
 describe("renewal", () => {
   it("renews an expired access cookie with one auth call and sets a fresh one", async () => {
     await signIn();
@@ -307,7 +332,10 @@ describe("sign-out", () => {
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
       expect(await state.storage.get(`auth:renewal:${hash}`)).toBeUndefined();
-      expect(await state.storage.get(`auth:revoked:${hash}`)).toEqual({ at: expect.any(Number) });
+      expect(await state.storage.get(`auth:revoked:${hash}`)).toEqual({
+        at: expect.any(Number),
+        expires: expect.any(Number),
+      });
     });
 
     // Signed out at once, and not adoptable from `owner`'s legacy record either.
@@ -434,6 +462,119 @@ describe("cross-site requests", () => {
         })
       ).status,
     ).toBe(403);
+  });
+});
+
+describe("sign-out failures", () => {
+  it("clears both cookies and answers the error even when the object cannot record it", async () => {
+    await signIn();
+
+    vi.spyOn(Auth.prototype, "signOut").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    const signedOut = await SELF.fetch(`${worker}/api/auth/session`, {
+      method: "DELETE",
+      headers: signedIn,
+    });
+
+    expect(signedOut.status).toBe(502);
+    expect(await signedOut.json()).toEqual({ error: "Request failed; check Worker logs" });
+    expect(signedOut.headers.getSetCookie()).toEqual([
+      `${ACCESS_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict`,
+      `${RENEWAL_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`,
+    ]);
+  });
+});
+
+describe("the owner copy", () => {
+  it("is re-read from owner when the auth object lost it", async () => {
+    await signIn();
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.delete("auth:owner");
+    });
+
+    const owner = vi.spyOn(Agent.prototype, "authOwner");
+
+    expect((await request(renewalCookie())).status).toBe(404);
+    expect(owner).toHaveBeenCalledTimes(1);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect(await state.storage.get("auth:owner")).toEqual({ id: 1, login: "octocat" });
+    });
+  });
+
+  it("is a failure when it cannot be read, and a refusal when it names another owner", async () => {
+    await signIn();
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put("auth:owner", { id: "invalid" });
+    });
+
+    expect((await request(renewalCookie())).status).toBe(502);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put("auth:owner", { id: 2, login: "intruder" });
+    });
+
+    expect((await request(renewalCookie())).status).toBe(401);
+  });
+
+  it("keeps a sign-out tombstone only as long as the record it revoked", async () => {
+    await signIn();
+
+    const start = Date.now();
+
+    await SELF.fetch(`${worker}/api/auth/session`, { method: "DELETE", headers: signedIn });
+
+    const hash = await sha256(token);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect(await state.storage.get(`auth:revoked:${hash}`)).toBeDefined();
+    });
+
+    // Past the record's 30 days and past the key's signing period, the next touch rotates the keys
+    // and sweeps the tombstone with them.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(start + 31 * 24 * 60 * 60 * 1000));
+
+    await request(renewalCookie());
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect(await state.storage.get(`auth:revoked:${hash}`)).toBeUndefined();
+    });
+  });
+});
+
+describe("GET /api/auth", () => {
+  it("answers 502 when the auth object failed, and null only when the answer is no", async () => {
+    await signIn();
+
+    expect(
+      await (
+        await SELF.fetch(`${worker}/api/auth`, { headers: { Cookie: renewalCookie() } })
+      ).json(),
+    ).toMatchObject({ user: { login: "octocat" } });
+
+    const renew = vi.spyOn(Auth.prototype, "renew").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    const failed = await SELF.fetch(`${worker}/api/auth`, {
+      headers: { Cookie: renewalCookie() },
+    });
+
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
+    renew.mockRestore();
+
+    const signedOut = await SELF.fetch(`${worker}/api/auth`, {
+      headers: { Cookie: renewalCookie("nothing-has-ever-been-issued") },
+    });
+
+    expect(signedOut.status).toBe(200);
+    expect(await signedOut.json()).toMatchObject({ user: null });
   });
 });
 
