@@ -1466,7 +1466,10 @@ describe("Worker routes through a real Agent object", () => {
       at: Date.now(),
     });
 
-    expect(stored).toEqual({ stored: true });
+    // A stopped push also answers whether the wake step ran; a running one owes no wake.
+    expect(stored).toEqual(
+      options.running === true ? { stored: true } : { stored: true, woke: true },
+    );
   };
 
   it("serves a session from owner until owner records a home, then from that object", async () => {

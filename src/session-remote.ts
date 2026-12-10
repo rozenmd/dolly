@@ -224,6 +224,13 @@ export interface RemoteSessions {
    */
   status(publicId: string, lines: number, options?: { stateOnly?: boolean }): Promise<RemoteStatus>;
   stop(publicId: string): Promise<{ ok: boolean }>;
+  /**
+   * The parent's children registry now holds `publicId` (`create` returns before that commit, so
+   * this is the separate second half): the session may publish its sidebar row. Called right after
+   * the commit, and again by a retried spawn whose registry entry already exists, so a child that
+   * began but was never recorded never appears and a recorded one converges. Idempotent.
+   */
+  publish(publicId: string): Promise<void>;
 }
 
 /**
