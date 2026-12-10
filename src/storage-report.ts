@@ -1,12 +1,13 @@
 /**
- * One object's SQLite storage, for the owner-only `GET /api/debug/storage` route: the size of its
- * database (one property read), the tables it holds (one schema read), and — only when the owner
+ * One object's SQLite storage, for the owner-only `GET /api/debug/storage` route: the used bytes of
+ * its database (one property read), the tables it holds (one schema read), and — only when the owner
  * asks for it, one table or one key prefix per request — what one of them stores.
  *
  * Why it is shaped this way:
  *
- * - The file's size is O(1) (`ctx.storage.sql.databaseSize`, see rows-meter.ts). Nothing here is
- *   computed automatically, stored, or run from a timer: a request asks for one thing and gets it.
+ * - The used size is O(1) (`ctx.storage.sql.databaseSize`, see rows-meter.ts): used pages, not the
+ *   file's size on disk, so freed pages do not count. Nothing here is computed automatically,
+ *   stored, or run from a timer: a request asks for one thing and gets it.
  * - Per-table bytes are not available on this platform. Measured by test in the local runtime (the
  *   same workerd SQLite this runs on): `dbstat` is not compiled in (`no such table: dbstat`),
  *   `PRAGMA page_count` and `PRAGMA freelist_count` are refused (`SQLITE_AUTH`), and the key-value
@@ -70,7 +71,10 @@ export type StorageKvMeasure = {
 /** What `GET /api/debug/storage` answers. */
 export type StorageReport = {
   now: string;
-  /** The whole database in bytes, from `sql.databaseSize`: one property read, no statement. */
+  /**
+   * The used bytes of the database, from `sql.databaseSize` (used pages, so freed pages do not
+   * count): one property read, no statement.
+   */
   databaseSize: number;
   /** Every table this object's schema holds, the key-value and internal ones left out. */
   tables: StorageTable[];

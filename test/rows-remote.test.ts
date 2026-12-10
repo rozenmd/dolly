@@ -86,7 +86,7 @@ function sessionTotals(report: RowsAllReport, id: string): RowsTotals {
   return entry.totals;
 }
 
-/** Store ~200 KiB of text in an object's own storage: enough to move its file's size. */
+/** Store ~200 KiB of text in an object's own storage: enough to move its used bytes. */
 async function writeBigRows(stub: ReturnType<typeof owner>) {
   await runInDurableObject(stub, async (agent) => {
     const meter = agent["rows"];
@@ -187,7 +187,7 @@ it("reports each object's SQLite database size, growing with what the object sto
     databaseSize: sessionBefore.databaseSize,
   });
 
-  // Rows an object stores make its file bigger: the route follows the size, it does not cache it.
+  // Rows an object stores take more pages: the route follows the size, it does not cache it.
   await writeBigRows(owner());
   await writeBigRows(sessionObject(publicId));
 

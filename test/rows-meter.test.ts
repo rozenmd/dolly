@@ -273,7 +273,8 @@ it("carries the object's database size from one property read, not a statement",
     try {
       const empty = await meter.report(1);
 
-      // The platform's own number for this object's file, exactly as `sql.databaseSize` answers it.
+      // The platform's own number for this object's used pages, exactly as `sql.databaseSize`
+      // answers it.
       expect(Number.isInteger(empty.databaseSize)).toBe(true);
       expect(empty.databaseSize).toBeGreaterThan(0);
       expect(empty.databaseSize).toBe(storage.sql.databaseSize);
@@ -284,7 +285,7 @@ it("carries the object's database size from one property read, not a statement",
       expect(exec).not.toHaveBeenCalled();
       expect(meter.snapshot().keys).toHaveLength(0);
 
-      // Text the object stores moves the file: the same one-read figure follows it.
+      // Text the object stores moves the number: the same one-read figure follows it.
       meter.sql.exec("CREATE TABLE meter_size (x TEXT)");
       meter.sql.exec("INSERT INTO meter_size (x) VALUES (?)", "x".repeat(200_000));
 
@@ -293,15 +294,24 @@ it("carries the object's database size from one property read, not a statement",
       expect(grown.databaseSize).toBe(storage.sql.databaseSize);
       expect(grown.databaseSize).toBeGreaterThan(empty.databaseSize);
 
+      // Deleting it again drops the number even though the file still holds the freed pages: what
+      // the platform reports is the used pages (page_count − freelist_count) × page_size, so a fall
+      // here is not disk space returned.
+      meter.sql.exec("DELETE FROM meter_size");
+
+      const freed = await meter.report(1);
+
+      expect(freed.databaseSize).toBeLessThan(grown.databaseSize);
+
       // The spy does see statements through this handle, so the negative above is not vacuous.
-      expect(exec).toHaveBeenCalledTimes(2);
-      // And the meter counted only those two: reading a report ran none.
+      expect(exec).toHaveBeenCalledTimes(3);
+      // And the meter counted only those three: reading a report ran none.
       expect(
         meter
           .snapshot()
           .keys.map((key) => key.statement)
           .sort(),
-      ).toEqual(["create table meter_size", "insert meter_size"]);
+      ).toEqual(["create table meter_size", "delete meter_size", "insert meter_size"]);
     } finally {
       exec.mockRestore();
     }

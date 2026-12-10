@@ -6,12 +6,13 @@ import { headers, signIn } from "./session";
 
 /**
  * The owner-only `GET /api/debug/storage` route, against real Durable Objects and real storage: the
- * size of `owner`'s SQLite file (one property read), the tables it holds, and — one per request —
+ * used SQLite page bytes of `owner` (one property read), the tables it holds, and — one per request —
  * what one table or one key prefix stores.
  *
  * The route exists because per-table bytes are not available on this platform: `dbstat` is not
- * compiled in, `PRAGMA page_count` is refused and `_cf_KV` refused its columns (each checked in this
- * suite's sibling probes and by the route's own tests below, which assert that only reads run).
+ * compiled in, `PRAGMA page_count` is refused and `_cf_KV` refuses its columns — each checked by
+ * test in the local runtime while this route was designed. The tests below pin what is left: reads
+ * only, and the figures a direct aggregate gives.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -67,7 +68,7 @@ it("answers owner's own storage with its size and every table, owner-only", asyn
 
   const report = await read("/api/debug/storage");
 
-  // The platform's own number for this object's file: bytes, a positive integer, not an estimate.
+  // The platform's own number for this object's used pages: bytes, an integer, not an estimate.
   expect(Number.isInteger(report.databaseSize)).toBe(true);
   expect(report.databaseSize).toBeGreaterThan(0);
   expect(report.databaseSize).toBe(

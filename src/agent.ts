@@ -16224,8 +16224,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * One object's SQLite storage for the owner-only `GET /api/debug/storage` route: the size of its
-   * database, the tables it holds, and — when the request names one — what that one table or key
+   * One object's SQLite storage for the owner-only `GET /api/debug/storage` route: the used bytes of
+   * its database, the tables it holds, and — when the request names one — what that one table or key
    * prefix stores (storage-report.ts). `undefined` means the object holds no such table, which the
    * route answers with a 404 rather than an empty measure.
    *

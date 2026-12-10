@@ -770,10 +770,11 @@ function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { erro
  * of the 10 GB an object may use is in which table (storage-report.ts).
  *
  * Read-only and never automatic: it runs only when it is called, and it measures one table (its row
- * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The file's own
- * size is a property read, so asking without a `table` or `kv` costs one schema read. Per-table bytes
- * are not available on this platform (no `dbstat`, `PRAGMA page_count` refused), so a table's answer
- * is its rows and, when asked, the bytes of its values — never the pages it occupies.
+ * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The database's
+ * used bytes are a property read (`sql.databaseSize`: used pages, so freed pages do not count), so
+ * asking without a `table` or `kv` costs one schema read. Per-table bytes are not available on this
+ * platform (no `dbstat`, `PRAGMA page_count` refused), so a table's answer is its rows and, when
+ * asked, the bytes of its values — never the pages it occupies.
  */
 app.get("/api/debug/storage", (c) =>
   handle(
