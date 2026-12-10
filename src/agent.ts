@@ -11671,11 +11671,14 @@ export class Agent extends DurableObject<Env> {
    * `GET /api/debug/rows/:id` route: the same meter as `owner` (rows-meter.ts), answering about the
    * storage of this object alone. The report never leaves the object that produced it, and nothing
    * asks unless the route is called for a session whose home is recorded.
+   *
+   * `at` is when the window ends, passed by `rows/all` so every object it sums reads the same UTC
+   * hour; the route asks for this object's own report and lets it default to now.
    */
-  sessionRowsReport(hours: number) {
+  sessionRowsReport(hours: number, at = Date.now()) {
     this.sessionOnly();
 
-    return this.rows.report(hours);
+    return this.rows.report(hours, at);
   }
 
   /**
@@ -11689,7 +11692,10 @@ export class Agent extends DurableObject<Env> {
   async allRowsReport(hours: number): Promise<RowsAllReport> {
     this.ownerOnly();
 
-    const owner = await this.rows.report(hours);
+    // One window for the whole fan-out: every object computes its hours from this moment, so an
+    // hour boundary crossed mid-read cannot drop one object's bucket while another's is summed.
+    const window = Date.now();
+    const owner = await this.rows.report(hours, window);
     const homes = await this.remoteSessionIds();
     const chosen = homes.slice(0, ROWS_ALL_CAP);
     const sessions: RowsAllSession[] = [];
@@ -11697,7 +11703,7 @@ export class Agent extends DurableObject<Env> {
     for (let at = 0; at < chosen.length; at += ROWS_ALL_PARALLEL)
       sessions.push(
         ...(await Promise.all(
-          chosen.slice(at, at + ROWS_ALL_PARALLEL).map((id) => this.sessionRows(id, hours)),
+          chosen.slice(at, at + ROWS_ALL_PARALLEL).map((id) => this.sessionRows(id, hours, window)),
         )),
       );
 
@@ -11743,9 +11749,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** One session object's totals for `rows/all`, or the error it answered with. */
-  private async sessionRows(id: string, hours: number): Promise<RowsAllSession> {
+  private async sessionRows(id: string, hours: number, at: number): Promise<RowsAllSession> {
     try {
-      const report = await this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsReport(hours);
+      const report = await this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsReport(
+        hours,
+        at,
+      );
 
       return { id, totals: reportTotals(report) };
     } catch (error) {

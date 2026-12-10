@@ -372,14 +372,17 @@ export class RowsMeter {
 
   /**
    * Count one call that the SQL cursor cannot see: one key-value entry read or written, or one RPC
-   * `owner` serves for a session object. One Map write, no storage, no log line of its own: it is
-   * flushed with the window's statements, from the next one or from the alarm's one-a-minute check.
+   * `owner` serves for a session object. One Map write, no storage, no log line of its own, and the
+   * same one-a-minute flush a statement gets: without it, a stream of calls on an otherwise idle
+   * object — a remote child pushing facts while `owner` has no harness work to arm its alarm —
+   * would sit unflushed in memory for the rest of the UTC hour, invisible to every report.
    */
   count(name: string): void {
     try {
       this.closeHour();
 
       this.calls.set(name, (this.calls.get(name) ?? 0) + 1);
+      this.maybeFlush();
     } catch {
       // Counting never changes what a call does.
     }
@@ -445,16 +448,24 @@ export class RowsMeter {
     return this.flush();
   }
 
-  /** The retained hours' aggregates, oldest first, for the owner-only debug route. */
-  async report(hours: number): Promise<RowsReport> {
-    const now = Date.now();
+  /**
+   * The retained hours' aggregates, oldest first, for the owner-only debug routes: the `hours`
+   * ending with the one `at` falls in.
+   *
+   * `at` is when the window ends. It defaults to now; a caller that adds several objects together
+   * (`GET /api/debug/rows/all`) captures it once and passes the same moment to every object it sums,
+   * so an hour boundary crossed mid-read cannot drop one object's bucket while another's is kept.
+   * Both bounds come from `at`, so an hour another object stored after it is not part of this window.
+   */
+  async report(hours: number, at = Date.now()): Promise<RowsReport> {
     const keep = Math.min(Math.max(Math.trunc(hours), 1), KEEP_HOURS);
-    const from = hourStart(now) - (keep - 1) * HOUR_MS;
+    const to = hourStart(at);
+    const from = to - (keep - 1) * HOUR_MS;
     const listed = await this.target.list<StoredHour>({ prefix: HOUR_KEY_PREFIX });
     const found: RowsHour[] = [];
 
     for (const entry of listed.values()) {
-      if (entry.hour < from) continue;
+      if (entry.hour < from || entry.hour > to) continue;
 
       found.push({
         hour: new Date(entry.hour).toISOString(),
@@ -468,7 +479,7 @@ export class RowsMeter {
 
     found.sort((a, b) => a.hour.localeCompare(b.hour));
 
-    return { since: found[0]?.since ?? null, now: new Date(now).toISOString(), hours: found };
+    return { since: found[0]?.since ?? null, now: new Date(at).toISOString(), hours: found };
   }
 
   /** One statement: count it, then hand back a cursor whose every step settles its rows. */

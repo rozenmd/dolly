@@ -3,6 +3,7 @@ import { abortAllDurableObjects, reset, runInDurableObject, SELF } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import {
   HOUR_KEY_PREFIX,
+  RowsMeter,
   reportTotals,
   type RowsAllReport,
   type RowsReport,
@@ -181,8 +182,8 @@ it("totals owner and its session objects, newest first, with each failure listed
   await runInDurableObject(owner(), async (agent) => {
     const answer = agent["sessionRows"].bind(agent);
 
-    agent["sessionRows"] = async (id: string, hours: number) =>
-      id === failed ? { id, error: "the object did not answer" } : answer(id, hours);
+    agent["sessionRows"] = async (id: string, hours: number, at: number) =>
+      id === failed ? { id, error: "the object did not answer" } : answer(id, hours, at);
   });
 
   await signIn();
@@ -336,4 +337,104 @@ it("flushes calls alone into the hour entry, from the alarm's one-a-minute check
   });
 
   expect(stored).toEqual([{ sessionFacts: 2, remoteStatus: 1 }]);
+});
+
+it("flushes calls alone from the next counted call, on the statement path's minute cadence", async () => {
+  // A remote child pushing facts keeps `owner` busy without any SQL of its own, and with no harness
+  // work to arm the alarm: the counted call itself must close the window, or the hour stays empty.
+  const stored = await runInDurableObject(
+    env.AGENT.getByName(`rows-calls-${crypto.randomUUID()}`),
+    async (_agent, state) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+
+      try {
+        vi.setSystemTime(new Date("2026-01-09T10:00:00.000Z"));
+
+        const meter = new RowsMeter(state.storage);
+
+        meter.count("sessionFacts");
+        meter.count("remoteStatus");
+
+        // Not due yet: nothing is written, exactly as a statement's window is not.
+        expect((await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(0);
+
+        // A minute later the next counted call closes the window; no alarm, no statement.
+        vi.setSystemTime(new Date("2026-01-09T10:01:00.000Z"));
+        meter.count("sessionFacts");
+        // Waits for the queued write (the flush itself is fire-and-forget, as a statement's is).
+        await meter.flush();
+
+        return [
+          ...(
+            await state.storage.list<{ calls: Record<string, number> }>({ prefix: HOUR_KEY_PREFIX })
+          ).values(),
+        ].map((hour) => hour.calls);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  // The call that closed the window is in it, exactly as the statement that closes a window is.
+  expect(stored).toEqual([{ sessionFacts: 2, remoteStatus: 1 }]);
+});
+
+it("reads one UTC hour across every object in the aggregate", async () => {
+  const publicId = crypto.randomUUID();
+
+  await recordHome(publicId);
+
+  // The session object counts its rows in the 2026-01-09 10:00 UTC hour.
+  await runInDurableObject(sessionObject(publicId), async (agent) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-01-09T10:30:00.000Z"));
+
+    try {
+      const meter = agent["rows"];
+
+      meter.sql.exec("CREATE TABLE meter_window (x INTEGER)");
+      meter.sql.exec("INSERT INTO meter_window (x) VALUES (1), (2)");
+      meter.sql.exec("SELECT x FROM meter_window").toArray();
+      await meter.flush();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  // The hour a report is asked for comes from the moment it is given, not from the object's clock:
+  // the same object keeps its 10:00 bucket for one moment and drops it for the next hour's.
+  const window = Date.parse("2026-01-09T10:59:59.000Z");
+  const later = Date.parse("2026-01-09T11:00:01.000Z");
+  const sameHour = await sessionObject(publicId).sessionRowsReport(1, window);
+
+  expect(sameHour.hours.map((hour) => hour.hour)).toEqual(["2026-01-09T10:00:00.000Z"]);
+  expect((await sessionObject(publicId).sessionRowsReport(1, later)).hours).toEqual([]);
+
+  // The aggregate captures one moment and asks every object it sums with it, so a boundary crossed
+  // mid-fan-out cannot drop a session's bucket while `owner` keeps the same hour.
+  const result = await runInDurableObject(owner(), async (agent) => {
+    const seen: number[] = [];
+    const answer = agent["sessionRows"].bind(agent);
+
+    agent["sessionRows"] = async (id: string, hours: number, at: number) => {
+      seen.push(at);
+
+      return answer(id, hours, at);
+    };
+
+    const clock = vi.spyOn(Date, "now").mockReturnValue(window);
+
+    try {
+      return { captured: window, seen, report: await agent.allRowsReport(1) };
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  // One moment for the whole report, and it is the one `owner`'s own hours were read with.
+  expect(result.seen).toEqual([result.captured]);
+  expect(Date.parse(result.report.owner.now)).toBe(result.captured);
+
+  // With that moment the session's 10:00 bucket is in the total; with its own clock it would not be.
+  expect(result.report.sessions).toHaveLength(1);
+  expect(sessionTotals(result.report, publicId).rowsRead).toBeGreaterThanOrEqual(2);
 });
