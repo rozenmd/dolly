@@ -8,7 +8,14 @@ import { env } from "cloudflare:workers";
 beforeEach(signIn);
 
 /** The session-objects setting's body: deliberately loose, so the test can send a bad shape. */
-type SessionObjectsBody = { enabled: boolean | string; parents?: unknown };
+type SessionObjectsBody = {
+  enabled: boolean | string;
+  parents?: unknown;
+  /** A misspelt `parents`: refused, not stripped into an unrestricted setting. */
+  parent?: unknown;
+  /** Any other unknown field: refused for the same reason. */
+  extra?: unknown;
+};
 
 describe("Hono Worker in workerd", () => {
   it("serves health without credentials and never caches responses", async () => {
@@ -151,6 +158,10 @@ describe("Hono Worker in workerd", () => {
         })
       ).status,
     ).toBe(400);
+    // A misspelt key is a typo, not an absent list: it must not be stripped into `{enabled:true}`,
+    // which would send every new spawn to its own object.
+    expect((await put({ enabled: true, parent: ["session-a"] })).status).toBe(400);
+    expect((await put({ enabled: true, extra: true })).status).toBe(400);
     // Refused bodies change nothing: the list stored above is still there.
     expect(await (await get()).json()).toEqual({ enabled: true, parents: [] });
 

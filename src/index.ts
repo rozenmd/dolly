@@ -613,7 +613,11 @@ app.put("/api/settings/session-objects", (c) =>
     c,
     Effect.gen(function* () {
       const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(SessionObjectsSetting)),
+        // Reject an unknown key instead of stripping it: a misspelt `parents` must be a 400, not
+        // an unrestricted `{ enabled: true }` that sends every new spawn to its own object.
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(SessionObjectsSetting, { onExcessProperty: "error" }),
+        ),
         Effect.mapError(
           () =>
             new InvalidInput({
