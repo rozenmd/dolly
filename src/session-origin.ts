@@ -42,8 +42,8 @@ export const SESSION_ORIGIN_PREFIX = "session-origin:";
 
 /**
  * The key that record is stored under (`session-origin:<public id>`). Written by the creation put,
- * read by `owner`'s own checks above; no reader of the session directory record ever reserialises
- * it, and a session it exists for is one no parent's registry holds.
+ * read by `owner`'s own checks above; it is not a session directory record and nothing builds one
+ * from it.
  */
 export function sessionOriginKey(publicId: PublicSessionId): string {
   return `${SESSION_ORIGIN_PREFIX}${publicId}`;

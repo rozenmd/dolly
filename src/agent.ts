@@ -1178,9 +1178,8 @@ function firstFactsDirectory(
   recorded: { parent: string } | { origin: SessionOriginRecord },
   kind: SessionObjectKind | undefined,
 ) {
-  const createdAt = Date.now();
-
-  // The web session `owner` created itself, with no parent: its kind and its flag are that record's.
+  // The web session `owner` created itself, with no parent: its kind, its flag and its creation
+  // instant are that record's.
   const origin = "origin" in recorded ? recorded.origin : undefined;
 
   // The parent a spawn recorded, when it is one `owner` can name outside itself.
@@ -1195,13 +1194,16 @@ function firstFactsDirectory(
           kind: spawned,
           publicId,
           ...(parentPublicId !== undefined && { parent: parentPublicId }),
-          createdAt,
+          // When the object first reported, not when the spawn was claimed.
+          createdAt: Date.now(),
         }
       : {
           kind: origin.kind,
           publicId,
           inObject: true,
-          createdAt,
+          // When `owner` created the session, from its own record: an object reporting later does
+          // not move it.
+          createdAt: origin.at,
           ...(origin.orchestrator === true && { orchestrator: true }),
         };
 

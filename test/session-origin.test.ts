@@ -111,19 +111,24 @@ async function spawnChild(parent: string, content: string) {
 /**
  * What the creation path writes for a session `owner` created itself, in one put as it will: the
  * home the routing gate and every `owner` check read, the origin record, and the gate's own flag.
+ * Answers the record it wrote, so a test can compare what `owner` builds from it.
  */
-function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
-  return runInDurableObject(owner(), (_, state) =>
+async function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
+  const record = sessionOriginRecord({
+    kind: "web",
+    at: Date.now(),
+    ...(orchestrator !== undefined && { orchestrator }),
+  });
+
+  await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
       [homeKey(publicId)]: sessionObjectNameOf(publicId),
-      [sessionOriginKey(publicId)]: sessionOriginRecord({
-        kind: "web",
-        at: Date.now(),
-        ...(orchestrator !== undefined && { orchestrator }),
-      }),
+      [sessionOriginKey(publicId)]: record,
       "homes:any": true,
     }),
   );
+
+  return record;
 }
 
 /** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
@@ -200,7 +205,7 @@ it("accepts a parentless session's first push on owner's own origin record", asy
 
   // What the creation path writes, and nothing else: no `child-parent:` — this session was not
   // spawned — and the origin record that says `owner` created it itself.
-  await recordOrigin(id, true);
+  const origin = await recordOrigin(id, true);
 
   const spies = await countStorage();
 
@@ -212,6 +217,7 @@ it("accepts a parentless session's first push on owner's own origin record", asy
   // (their reads are counted by the same spy).
   const gets = spies.get.mock.calls.map(getKeys);
   const writes = spies.put.mock.calls.map(putKeys);
+
   const counted = {
     get: spies.get.mock.calls.length,
     put: spies.put.mock.calls.length,
@@ -226,7 +232,9 @@ it("accepts a parentless session's first push on owner's own origin record", asy
     home: sessionObjectNameOf(id),
     kind: "web",
     orchestrator: true,
-    createdAt: expect.any(Number),
+    // When `owner` created the session, from its own record: the push reporting later does not move
+    // it, as it would for a worker's record.
+    createdAt: origin.at,
   });
   expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "orchestrator"]);
 
@@ -343,7 +351,8 @@ it("publishes a parentless session on its origin record, and still refuses one w
 
   expect(await refusal(owner().publishRemote(orphan))).toContain(
     `The parent's registry does not hold ${orphan}, so it cannot be published`,
-  );});
+  );
+});
 
 it("answers a parentless session where it came from, as a web-started session in owner", async () => {
   mockFetch(async () => answer("Done"));
@@ -409,11 +418,12 @@ it("answers a parentless session where it came from, as a web-started session in
   expect((await owner().ownerMcp(unknown)).scope).toBe(false);
 }, 60_000);
 
-it("writes no directory record for an origin record alone", async () => {
+it("keeps the directory record out of the creation put: only the first push writes it", async () => {
   const id = mintObjectSessionId();
 
-  // The record exists before the session: that is exactly what the creation path must not do, so
-  // prove `owner` still writes nothing for it — no facts have been stored, so no record either.
+  // The creation path's put records the home and the origin, and no directory record: a record must
+  // never precede the session it describes, and this is the rule the creation PR inherits. Nothing
+  // has reported, so there is none — and the home, which is what `owner` recorded, is there.
   await recordOrigin(id);
 
   const records = await runInDurableObject(owner(), (_, state) =>
@@ -423,4 +433,14 @@ it("writes no directory record for an origin record alone", async () => {
   expect([...records.keys()]).toEqual([]);
   expect(await recordOf(id)).toBeUndefined();
   expect(await stored("owner", homeKey(id))).toBe(sessionObjectNameOf(id));
+
+  // The session speaks, and the record appears with it: the one write, and only after the session
+  // exists.
+  await push(id, 1);
+
+  expect(await recordOf(id)).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "web",
+    createdAt: expect.any(Number),
+  });
 });

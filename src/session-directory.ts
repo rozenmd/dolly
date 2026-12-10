@@ -24,7 +24,7 @@
  *   `child-parent:` value that push already reads, written only when that value is a public id.
  *   The exception is a session `owner` created there itself, with no parent (`session-origin:`,
  *   session-origin.ts): its `kind` and `orchestrator` come from that record of `owner`'s own, never
- *   from the push, and it names no parent.
+ *   from the push, its `createdAt` is when `owner` created it, and it names no parent.
  *
  * `kind` is the creation path that made the session, not a role it can take on later: an
  * orchestrator and the chief of staff are `web` sessions in `owner` like any other, and the
