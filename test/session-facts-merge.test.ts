@@ -368,13 +368,82 @@ describe("RemoteFacts", () => {
       expect(await remote.one("c", true)).toEqual(third);
       expect(await remote.one("c", false)).toBeUndefined();
 
-      expect(await remote.save({ ...second, seq: 5, running: true })).toBe(true);
-      expect(await remote.save({ ...second, seq: 4 })).toBe(false);
+      // A kept push answers what moved: the running dot is not a count, so the badges stand.
+      expect(await remote.save({ ...second, seq: 5, running: true })).toEqual({
+        stored: true,
+        counted: false,
+      });
+      expect(await remote.save({ ...second, seq: 4 })).toEqual({ stored: false, counted: false });
 
       const after = await remote.view(true);
 
       expect(after?.facts.find(({ publicId }) => publicId === "b")?.seq).toBe(5);
       expect(after?.facts.find(({ publicId }) => publicId === "b")?.running).toBe(true);
+    });
+  });
+
+  it("counts the remote rows each scope holds, and moves a count with the push that moves a row", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put({
+        // One active worker, one archived one, and one pinned automatic review: the three scopes
+        // `counts` has, plus the `all` total the badges also show.
+        [remoteFactsKey("active")]: facts("active", 1, { updatedAt: 10 }),
+        [remoteFactsKey("archived")]: facts("archived", 1, {
+          updatedAt: 20,
+          row: { archived: true },
+        }),
+        [remoteFactsKey("review")]: facts("review", 1, {
+          updatedAt: 30,
+          row: { automation: "review", pinnedAt: 5 },
+        }),
+      });
+
+      const remote = new RemoteFacts(state.storage);
+      const listed = await remote.view(true);
+
+      expect(listed?.counts).toEqual({
+        active: 1,
+        archived: 1,
+        reviews: 1,
+        all: 3,
+        pinned: 1,
+      });
+      // The roll-up is the cache's own: nothing is scanned again for a second read.
+      expect(remote.counts()).toEqual(listed?.counts);
+
+      // Archiving the active worker moves a badge: the push says so, which is what makes `owner`
+      // publish it as a membership change rather than patch rows under a stale count.
+      const moved = await remote.save(
+        facts("active", 2, { updatedAt: 40, row: { archived: true } }),
+      );
+
+      expect(moved).toEqual({ stored: true, counted: true });
+      expect(remote.counts()).toEqual({ active: 0, archived: 2, reviews: 1, all: 3, pinned: 1 });
+      expect((await remote.view(true))?.counts).toEqual(remote.counts());
+
+      // A running dot is not a count: the badges stand and the push stays a row delta.
+      const working = await remote.save(
+        facts("review", 2, {
+          running: true,
+          activity: "Reading",
+          row: { automation: "review", pinnedAt: 5 },
+        }),
+      );
+
+      expect(working).toEqual({ stored: true, counted: false });
+      expect(remote.counts()).toEqual({ active: 0, archived: 2, reviews: 1, all: 3, pinned: 1 });
+    });
+  });
+
+  it("counts nothing while nothing is homed", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(remoteFactsKey("a"), facts("a", 1));
+
+      const remote = new RemoteFacts(state.storage);
+
+      // The gate's answer is what every caller passes: false reads nothing, and adds nothing.
+      expect(await remote.view(false)).toBeUndefined();
+      expect(remote.counts()).toBeUndefined();
     });
   });
 });

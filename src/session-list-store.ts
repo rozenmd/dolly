@@ -8,7 +8,7 @@ import {
   type SessionListCounts,
 } from "./session-list";
 import type { SavedSession, SessionScope } from "./session-contracts";
-import { byUpdatedAt, remoteRows, type RemoteSessionsView } from "./session-facts";
+import { addCounts, byUpdatedAt, remoteRows, type RemoteSessionsView } from "./session-facts";
 
 /**
  * The owner's session list, stored: one row per session in the Agent's SQLite, so serving a
@@ -619,8 +619,20 @@ export class SessionListStore {
     return lineage;
   }
 
-  /** How many sessions each scope holds, over every stored row (not just the served slice). */
-  counts(): SessionListCounts {
+  /**
+   * How many sessions each scope holds, over every stored row (not just the served slice), plus
+   * the remote rows' own roll-up when the caller has one: a remote session is a listed row but no
+   * stored one, so the table's aggregate cannot see it and the badges must not drift below it.
+   * In memory on the remote side (`RemoteFacts.counts`), never a scan of the stored table.
+   */
+  counts(remote?: SessionListCounts): SessionListCounts {
+    const counted = this.storedCounts();
+
+    return remote === undefined ? counted : addCounts(counted, remote);
+  }
+
+  /** The stored table's own roll-up, before any remote rows are counted in. */
+  private storedCounts(): SessionListCounts {
     const row = this.sql
       // `all` is a reserved word in SQLite, so the count is aliased `total`.
       .exec<{
@@ -694,7 +706,7 @@ export class SessionListStore {
     const served = {
       entries,
       lineage: this.lineage(),
-      counts: this.counts(),
+      counts: this.counts(remote?.counts),
       expiry: this.expiry(),
     };
 

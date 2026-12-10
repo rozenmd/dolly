@@ -1,6 +1,6 @@
 import type { SavedSession, SessionScope } from "./session-contracts";
 import type { SessionLineage, SessionListCounts } from "./session-list";
-import type { RowProjection } from "./session-list-updates";
+import { sameCounts, type RowProjection } from "./session-list-updates";
 import type { ActivityChange } from "./sessions-feed";
 
 /**
@@ -105,8 +105,10 @@ export function remoteActivity(facts: SessionFacts): ActivityChange {
  * The row projection `owner` publishes when a session object's facts move its list row: the
  * running dot, the activity line and the parent at once, keyed by the public id.
  *
- * `counts` is the list's own count roll-up as `owner` computes it; a remote row is not a stored
- * row, so it never changes the counts (`advanceScopes` compares them for equality).
+ * `counts` is the list's own count roll-up as `owner` computes it, and it must be what the cached
+ * scopes still hold: a push that moves a remote row between scopes (`archived`, a review's pin)
+ * changes a badge too, and `owner` publishes that one as a membership change instead of a row
+ * delta rather than patch rows under a stale count (`Agent.sessionFacts`).
  */
 export function remoteProjection(
   facts: SessionFacts,
@@ -130,13 +132,29 @@ export function remoteProjection(
  * conversation id), which is not the id its row is listed by when it has a `session:` alias. The
  * caller resolves each recorded value to the alias (`Agent.sidebarParentOf`) before merging, so
  * every row id this contract sees is one a sidebar can nest under.
+ *
+ * `counts` is what those rows add to each scope's count: a remote row is not a stored row, so the
+ * table's roll-up cannot see it, and the sidebar's badges count what the list shows.
  */
 export type RemoteSessionsView = {
   /** The newest facts per remote session. */
   facts: readonly SessionFacts[];
   /** Public id → the sidebar row id of the session that spawned it. */
   parents: ReadonlyMap<string, string>;
+  /** The remote rows' contribution to each scope's count, folded in as facts are remembered. */
+  counts?: SessionListCounts | undefined;
 };
+
+/** The counts of every held row plus the remote rows': the badges count the list it serves. */
+export function addCounts(base: SessionListCounts, extra: SessionListCounts): SessionListCounts {
+  return {
+    active: base.active + extra.active,
+    archived: base.archived + extra.archived,
+    reviews: base.reviews + extra.reviews,
+    all: base.all + extra.all,
+    pinned: base.pinned + extra.pinned,
+  };
+}
 
 /** The scope predicates `session-list.ts` and the stored table apply, for a remote row. */
 function inScope(row: SavedSession, scope: SessionScope | undefined) {
@@ -158,6 +176,18 @@ function inScope(row: SavedSession, scope: SessionScope | undefined) {
     case "pinned":
       return review && !archived && pinned;
   }
+}
+
+/**
+ * One row's contribution to the five counts, by the same scope predicates the list applies: a
+ * remote row is counted exactly as a stored row with the same fields would be. `sign` is +1 for a
+ * fact `owner` is now holding and -1 for the one it replaced.
+ */
+function countInto(counts: SessionListCounts, row: SavedSession, sign: 1 | -1) {
+  counts.all += sign;
+
+  for (const scope of ["active", "archived", "reviews", "pinned"] as const)
+    if (inScope(row, scope)) counts[scope] += sign;
 }
 
 export type RemoteRowOptions = {
@@ -186,6 +216,15 @@ export type MergedRemoteRows = {
 
 const NO_REMOTE_LINEAGE: SessionLineage = new Map();
 const NO_ROWS: readonly SavedSession[] = [];
+
+/** No remote rows: the count roll-up a cold cache starts from and a reset returns to. */
+const NO_REMOTE_COUNTS: SessionListCounts = {
+  active: 0,
+  archived: 0,
+  reviews: 0,
+  all: 0,
+  pinned: 0,
+};
 
 /** Sidebar order: newest first, canonical tie-break by id (as `listSessions` sorts). */
 export const byUpdatedAt = (a: SavedSession, b: SavedSession) =>
@@ -271,6 +310,10 @@ export function mergeRemoteRows(
  * have yet in batched gets; every later list build and every push after it is served from memory.
  * While nothing is homed every caller passes `homes: false` and this class reads nothing at all.
  *
+ * The pushed rows are also counted: `counts` is the roll-up of the scopes they fall in, moved by
+ * each push and read in memory by the list path, so the sidebar's badges count what it shows
+ * without aggregating the stored table or walking the facts.
+ *
  * The parents it hands back are RAW `child-parent:` values, exactly as `owner` recorded them when it
  * minted a home: `publicIdFor`'s name for the parent (in `owner`, its conversation id), which is not
  * the id that parent's row is listed by when it has a `session:` alias. Resolving them is the
@@ -288,6 +331,11 @@ export class RemoteFacts {
   private loading: Promise<void> | undefined;
   /** The facts as a list, rebuilt on a push rather than on every list build. */
   private listed: readonly SessionFacts[] | undefined;
+  /**
+   * What the held facts add to each scope's count, folded in as they are remembered: a push costs
+   * five additions, never a walk of the facts or a read of the table.
+   */
+  private counted: SessionListCounts = { ...NO_REMOTE_COUNTS };
 
   constructor(
     private readonly storage: DurableObjectStorage,
@@ -311,7 +359,16 @@ export class RemoteFacts {
 
     this.listed ??= [...this.facts.values()];
 
-    return { facts: this.listed, parents: this.parents };
+    return { facts: this.listed, parents: this.parents, counts: { ...this.counted } };
+  }
+
+  /**
+   * The counts the held facts add to the sidebar's badges, or undefined before they have been
+   * read: nothing is added to (and nothing is read for) a caller with no roll-up yet, which is
+   * every caller while nothing is homed. In memory only, so a projection can ask it.
+   */
+  counts(): SessionListCounts | undefined {
+    return this.loaded ? { ...this.counted } : undefined;
   }
 
   /** One session's facts for a deep link, from the cache `view` filled. */
@@ -325,19 +382,24 @@ export class RemoteFacts {
 
   /**
    * Store one push under its one key, unless what `owner` holds is already newer. Answers whether
-   * the push was kept, so a duplicated or late RPC costs one small read and no write.
+   * the push was kept and whether it moved a scope count, so a duplicated or late RPC costs one
+   * small read and no write, and a push that moved a badge is published as the membership change it
+   * is rather than as a row delta.
    */
-  async save(facts: SessionFacts): Promise<boolean> {
+  async save(facts: SessionFacts): Promise<{ stored: boolean; counted: boolean }> {
     const stored =
       this.facts.get(facts.publicId) ??
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
-    if (!newer(facts, stored)) return false;
+    if (!newer(facts, stored)) return { stored: false, counted: false };
 
     await this.storage.put(remoteFactsKey(facts.publicId), facts);
+
+    const counted = { ...this.counted };
+
     this.remember(facts);
 
-    return true;
+    return { stored: true, counted: !sameCounts(counted, this.counted) };
   }
 
   /**
@@ -345,14 +407,28 @@ export class RemoteFacts {
    * nothing: a repeated push must not move a sidebar row backwards.
    */
   remember(facts: SessionFacts) {
-    if (!newer(facts, this.facts.get(facts.publicId))) return false;
+    const stored = this.facts.get(facts.publicId);
+
+    if (!newer(facts, stored)) return false;
 
     this.facts.set(facts.publicId, facts);
     this.listed = undefined;
+    this.recount(stored, facts);
 
     if (!this.checked.has(facts.publicId)) this.parentsPending = true;
 
     return true;
+  }
+
+  /**
+   * Move one kept push's counts: the fact it replaces leaves its scopes and the new row joins its
+   * own, by the same predicates the list filters with (`inScope`). Constant work per push: the
+   * badges are current from the pushes themselves, never from a scan of the facts or the table.
+   */
+  private recount(stored: SessionFacts | undefined, facts: SessionFacts) {
+    if (stored !== undefined) countInto(this.counted, stored.row, -1);
+
+    countInto(this.counted, facts.row, 1);
   }
 
   /** Tests only: start from a cold cache, as a fresh isolate does. */
@@ -364,6 +440,7 @@ export class RemoteFacts {
     this.loaded = false;
     this.loading = undefined;
     this.listed = undefined;
+    this.counted = { ...NO_REMOTE_COUNTS };
   }
 
   /**

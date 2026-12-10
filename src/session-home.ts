@@ -297,29 +297,61 @@ async function reaskForHome(env: Env, sessionId: string) {
 }
 
 /**
- * Run one read through the object that serves the session, retrying once when a cached "no homes"
+ * Run one call through the object that serves the session, retrying once when a cached "no homes"
  * made `owner` answer not-found for a session whose home was recorded since.
  *
  * A freshly spawned worker's page can arrive on an isolate that asked the gate shortly before the
  * spawn: the cached false sends the request to `owner`, which answers not-found, and nothing would
- * retry. For a public id this drops the cached false, asks the gate once, and retries the read on
- * the home when it turns true (see `retryable`/`reaskForHome`). Writes keep the five-second window
- * in `agentFor` instead: a retried write would need the same idempotency argument, and `owner`
+ * retry. For a public id this drops the cached false, asks the gate once, and retries the call on
+ * the home when it turns true (see `retryable`/`reaskForHome`). A message or an abort keeps the
+ * five-second window in `agentFor` instead: those are not safe to replay blind, and `owner`
  * answering not-found is an error the sender can see.
+ *
+ * It is the gate TTL the caller's wrapper implies that decides the window, not this function:
+ * `routedRead` and `routedWrite` differ only in what they promise about replaying.
  */
-export async function routedRead<T>(
+async function routed<Call>(
   env: Env,
   sessionId: string,
-  read: (agent: DurableObjectStub<Agent>) => Promise<T | undefined>,
-): Promise<T | undefined> {
+  call: (agent: DurableObjectStub<Agent>) => Call,
+): Promise<Awaited<Call> | undefined> {
   const first = await destination(env, sessionId, {});
-  const result = await read(first.stub);
+  const result = await call(first.stub);
 
   if (result !== undefined || !retryable(first, sessionId)) return result;
 
   const home = await reaskForHome(env, sessionId);
 
-  return home === undefined ? result : await read(home);
+  return home === undefined ? result : await call(home);
+}
+
+/**
+ * Run one read through the object that serves the session, retrying once when a cached "no homes"
+ * made `owner` answer not-found for a session whose home was recorded since (see `routed`).
+ */
+export function routedRead<Call>(
+  env: Env,
+  sessionId: string,
+  read: (agent: DurableObjectStub<Agent>) => Call,
+): Promise<Awaited<Call> | undefined> {
+  return routed(env, sessionId, read);
+}
+
+/**
+ * Run one sidebar choice through the object that serves the session: an archive, "keep in sidebar",
+ * a pin, a seen mark, a title or a model setting. Each is a setter, so applying it twice is the
+ * same state, and not-found means the object that was asked wrote nothing — which is what makes the
+ * one retry `routed` makes safe here. It costs what the read gate costs (at most one tiny
+ * `hasHomes` request a minute per isolate while nothing is homed), not the write gate a message
+ * pays: nothing is lost by the answer being not-found, so there is no reason to trust "no homes"
+ * for less time.
+ */
+export function routedWrite<Call>(
+  env: Env,
+  sessionId: string,
+  write: (agent: DurableObjectStub<Agent>) => Call,
+): Promise<Awaited<Call> | undefined> {
+  return routed(env, sessionId, write);
 }
 
 /**
@@ -351,8 +383,8 @@ export async function routedStream(
 /**
  * Whether this session is served by its own object.
  *
- * The per-session routes that still live on `owner` (rename, archive, settings, children, queue,
- * scheduler, CI wait, workspace) ask this first: answering one for a homed session would describe a
+ * The per-session routes that still live on `owner` (children, queue, scheduler, CI wait,
+ * workspace) ask this first: answering one for a homed session would describe a
  * different, colliding local conversation or 404. So does the one row route `owner` serves for a
  * homed session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to
  * choose between its own row and those facts. It costs no request while nothing is homed (the gate

@@ -1485,14 +1485,22 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
-      return { stored: false };
+    const saved = await this.remoteFacts.save({
+      ...facts,
+      publicId,
+      row: { ...facts.row, id: publicId },
+    });
+
+    if (!saved.stored) return { stored: false };
 
     // The push itself proves a home exists: the list merge may trust the in-memory answer now,
     // even on an instance that had not asked the routing gate yet.
     this.homesRecorded = true;
 
-    if (known === undefined) {
+    // A first push, or one that moved a badge (an archive, a pin): a warm sidebar has no row to
+    // replace, or its cached counts are no longer what a rebuild would give, so it is told to
+    // rebuild. Every other push is a row delta it can apply without refetching.
+    if (known === undefined || saved.counted) {
       this.sessionsVersionBump("writer:remote_facts", [publicId]);
     } else {
       this.sessionsVersionBump(
@@ -1539,8 +1547,9 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The count roll-up a remote row projection compares against: the one the last cached scope was
-   * built with. A remote row cannot change a count, so a push (about every two seconds while a
-   * session runs) must not aggregate the stored table again just to prove that.
+   * built with. A push that moves a badge (an archive, a pin) is published as a membership change
+   * instead of a row delta, which drops the cached scopes, so a projection only ever carries counts
+   * a cached scope still holds, and a session pushing every two seconds never aggregates the table.
    */
   private cachedListCounts(): SessionListCounts {
     for (const baseline of this.sessionsCache.values()) return baseline.counts;
@@ -2724,8 +2733,12 @@ export class Agent extends DurableObject<Env> {
     };
 
     // The owner edge is absent in this object (an adopted conversation is ownerless): `owner`
-    // adds the parent from its own `child-parent:` record when it merges the row.
-    const built = await buildSessionRow(context, adopted.conversation, { parent: undefined });
+    // adds the parent from its own `child-parent:` record when it merges the row. `spawned` says so
+    // for the one field the row decides from it: this worker's "keep in sidebar" choice (`kept`).
+    const built = await buildSessionRow(context, adopted.conversation, {
+      parent: undefined,
+      spawned: true,
+    });
 
     if (built === undefined) return undefined;
 
@@ -9631,6 +9644,9 @@ export class Agent extends DurableObject<Env> {
       sessions: built
         ? withWorkspaces([built.row], globals.chief?.session, this.sessionList.lineage())
         : [],
+      // A deep link's snapshot: its counts are not served (`/row` answers one row) and nothing
+      // compares them, so the remote roll-up is left out rather than making a single-row read load
+      // the `remote-facts:` prefix on a cold isolate (`RemoteFacts.counts`).
       counts: this.sessionList.counts(),
       expiresAt: this.sessionList.expiry(),
       mutated: pass.state.mutated,
@@ -9644,9 +9660,15 @@ export class Agent extends DurableObject<Env> {
   private async projectSessions(_scope: SessionScope, id: string) {
     const globals = await this.listGlobals();
 
+    // The counts a projection carries are compared with the cached scopes' (`advanceScopes`), and
+    // those count the remote rows too (session-facts.ts): without them every local row write would
+    // read as a count change and invalidate every scope while one remote session exists. In memory,
+    // and undefined — so local-only, exactly as before — while nothing is homed.
+    const counts = this.sessionList.counts(this.remoteFacts.counts());
+
     const empty = {
       sessions: [],
-      counts: this.sessionList.counts(),
+      counts,
       mutated: false,
       expiresAt: Infinity,
       review: undefined,
@@ -9666,7 +9688,7 @@ export class Agent extends DurableObject<Env> {
 
     return {
       sessions: withWorkspaces([built.row], globals.chief?.session, lineage),
-      counts: this.sessionList.counts(),
+      counts,
       expiresAt: built.readyExpires ?? Infinity,
       mutated: pass.state.mutated,
       review: built.review,
@@ -9742,7 +9764,13 @@ export class Agent extends DurableObject<Env> {
     for (const [publicId, parent] of view.parents)
       parents.set(publicId, await this.sidebarParentOf(parent));
 
-    return { facts: view.facts, parents };
+    // The counts travel with the rows: the badges are the list's own, so they count a remote
+    // session the same way (`session-facts.ts` keeps the roll-up, `listSessions`/`serve` add it).
+    return {
+      facts: view.facts,
+      parents,
+      ...(view.counts !== undefined && { counts: view.counts }),
+    };
   }
 
   /**

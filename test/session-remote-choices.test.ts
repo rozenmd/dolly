@@ -1,0 +1,330 @@
+import { env } from "cloudflare:workers";
+import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
+import { resetSessionHomesForTests } from "../src/session-home";
+import type { SessionFacts } from "../src/session-facts";
+import type { SessionListCounts } from "../src/session-list";
+import type { SavedSession } from "../src/session-contracts";
+
+/**
+ * Sidebar housekeeping for a session that runs in its own Durable Object: archive, "keep in
+ * sidebar", pin, seen, a rename and its model settings are the session's own metadata, so they are
+ * applied by the object that hosts it (which pushes the fresh row) and never by `owner`. The rows,
+ * scopes and count badges `owner` serves are asserted from what that object pushed.
+ *
+ * Real Durable Objects, real storage and the real Worker routes throughout: only the model's HTTP
+ * responses are faked. No container runs here, so no shell command or git operation is exercised.
+ */
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** A Codex Responses SSE stream answering `text`. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_choices",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_choices", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_choices",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A model error, as a provider refusing the request answers: the run fails (`attention.ts`). */
+const failure = () =>
+  new Response(JSON.stringify({ error: { message: "Invalid request: bad tool" } }), {
+    status: 400,
+    headers: { "Content-Type": "application/json" },
+  });
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** The public id of a session `owner` created, as the composer would. */
+async function createSession() {
+  const created = await owner().createSession({});
+
+  if (!("id" in created)) throw new Error("owner could not create a session");
+
+  return created.id;
+}
+
+/** A worker spawned through `owner`'s own spawn boundary, with the setting on. */
+async function remoteChild(content = "Do the thing") {
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const spawned = await owner().spawnChild(parent, { content, requestId: crypto.randomUUID() });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return { parent, publicId: spawned.id };
+}
+
+/** The facts `owner` holds for a remote session, once its object has pushed them. */
+async function factsOf(publicId: string): Promise<SessionFacts> {
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  const facts = await owner().remoteFact(publicId);
+
+  if (facts === undefined) throw new Error(`owner holds no facts for ${publicId}`);
+
+  return facts;
+}
+
+/** One list page as the sidebar reads it: the rows it shows and the badges it announces. */
+async function page(scope: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions?scope=${scope}`, { headers });
+
+  expect(response.status).toBe(200);
+
+  const announced = response.headers.get("X-Dolly-Counts") ?? "{}";
+
+  // SAFETY: the header is the list route's own JSON of the five counts it just built.
+  const counts = JSON.parse(announced) as SessionListCounts;
+
+  return { rows: await response.json<SavedSession[]>(), counts };
+}
+
+/** The badges alone, for a scope nobody asserts rows of. */
+async function badges(): Promise<SessionListCounts> {
+  return (await page("all")).counts;
+}
+
+/** The body each sidebar choice sends: one of the three the routes decode (session-contracts.ts). */
+type ChoiceBody =
+  | { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number }
+  | { title: string }
+  | { speed: string };
+
+const select = (id: string, body: ChoiceBody, suffix = "") =>
+  SELF.fetch(`https://worker/api/sessions/${id}${suffix}`, {
+    method: "PUT",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+beforeEach(async () => {
+  await reset();
+  await signIn();
+
+  // The owner is the only object with a credential: a session object reaches it over RPC.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+
+  // The Worker's routing gate caches per isolate, and these tests share one.
+  resetSessionHomesForTests();
+});
+
+afterEach(async () => {
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+});
+
+it("archives a remote session: its row moves scope and the badges follow it", async () => {
+  mockFetch(async () => answer("Done"));
+
+  const { parent, publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  // A first list read creates the chief of staff and fills the stored table, so the badges below
+  // move only because of the archive.
+  expect((await page("active")).rows.map(({ id }) => id)).toEqual(
+    expect.arrayContaining([parent, publicId]),
+  );
+
+  const before = await badges();
+
+  const archived = await select(publicId, { archived: true });
+
+  expect(archived.status).toBe(200);
+  expect(await archived.json()).toEqual({ archived: true });
+
+  // The choice is its own object's metadata, and the row it pushed carries it to `owner`.
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.archived, { timeout: 15_000 })
+    .toBe(true);
+
+  const after = await badges();
+
+  expect(after.archived).toBe(before.archived + 1);
+  expect(after.active).toBe(before.active - 1);
+  expect(after.all).toBe(before.all);
+
+  expect((await page("active")).rows.map(({ id }) => id)).not.toContain(publicId);
+  expect((await page("archived")).rows.map(({ id }) => id)).toContain(publicId);
+
+  // Unarchiving puts it back, and the badges return to what they were.
+  const restored = await select(publicId, { archived: false });
+
+  expect(restored.status).toBe(200);
+  expect(await restored.json()).toEqual({ archived: false });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.archived, { timeout: 15_000 })
+    .toBe(false);
+
+  expect(await badges()).toEqual(before);
+  expect((await page("archived")).rows.map(({ id }) => id)).not.toContain(publicId);
+}, 60_000);
+
+it("renames a remote session, and the row a deep link reads is the renamed one", async () => {
+  mockFetch(async () => answer("Done"));
+
+  const { parent, publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const renamed = await select(publicId, { title: "Renamed by the owner" }, "/title");
+
+  expect(renamed.status).toBe(200);
+  expect(await renamed.json()).toMatchObject({ title: "Renamed by the owner" });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.title, { timeout: 15_000 })
+    .toBe("Renamed by the owner");
+
+  // `owner` serves the deep link row from the pushed facts, nested under the parent it recorded.
+  const row = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(row.status).toBe(200);
+  expect(await row.json()).toMatchObject({
+    id: publicId,
+    title: "Renamed by the owner",
+    parentId: parent,
+  });
+
+  expect((await page("active")).rows.find(({ id }) => id === publicId)?.title).toBe(
+    "Renamed by the owner",
+  );
+}, 60_000);
+
+it("keeps, pins and re-models a remote session, and the row it pushes carries each", async () => {
+  mockFetch(async () => answer("Done"));
+
+  const { publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const kept = await select(publicId, { kept: true, pinned: true });
+
+  expect(kept.status).toBe(200);
+  expect(await kept.json()).toMatchObject({ kept: true, pinned: true });
+
+  await expect.poll(async () => (await factsOf(publicId)).row.kept, { timeout: 15_000 }).toBe(true);
+  expect((await factsOf(publicId)).row.pinnedAt).toBeGreaterThan(0);
+
+  const settings = await select(publicId, { speed: "fast" }, "/settings");
+
+  expect(settings.status).toBe(200);
+  expect(await settings.json()).toEqual({ speed: "fast" });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.speed, { timeout: 15_000 })
+    .toBe("fast");
+
+  // Each one is in the row the sidebar reads, not in a copy `owner` keeps beside it.
+  const listed = (await page("active")).rows.find(({ id }) => id === publicId);
+
+  expect(listed).toMatchObject({ kept: true, speed: "fast" });
+  expect(listed?.pinnedAt).toBeGreaterThan(0);
+}, 60_000);
+
+it("clears a remote session's attention when the owner sees it", async () => {
+  mockFetch(async () => failure());
+
+  const { publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  // The run failed in the child's own object, so its own row carries the attention it built.
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.attention?.reason, { timeout: 20_000 })
+    .toBe("failed");
+
+  const at = (await factsOf(publicId)).row.attention?.at;
+
+  expect(at).toBeGreaterThan(0);
+  expect((await page("active")).rows.find(({ id }) => id === publicId)?.attention).toMatchObject({
+    reason: "failed",
+  });
+
+  // Opening the session shows it seen up to the time of the attention the owner was shown.
+  const seen = await select(publicId, { seen: at });
+
+  expect(seen.status).toBe(200);
+  expect(await seen.json()).toEqual({ seen: at });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.attention, { timeout: 15_000 })
+    .toBeUndefined();
+
+  expect((await page("active")).rows.find(({ id }) => id === publicId)?.attention).toBeUndefined();
+}, 60_000);
+
+it("serves the same choices for a local session from owner while a home exists", async () => {
+  mockFetch(async () => answer("Done"));
+
+  // A remote worker first, so the deployment has homes and the gate routes: this is the case a
+  // local session must not be confused with.
+  const { publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const local = await createSession();
+  const before = await badges();
+
+  expect((await page("active")).rows.map(({ id }) => id)).toEqual(
+    expect.arrayContaining([local, publicId]),
+  );
+
+  const archived = await select(local, { archived: true });
+
+  expect(archived.status).toBe(200);
+  expect(await archived.json()).toEqual({ archived: true });
+  expect((await page("archived")).rows.map(({ id }) => id)).toContain(local);
+  expect((await page("active")).rows.map(({ id }) => id)).not.toContain(local);
+
+  const renamed = await select(local, { title: "Renamed locally" }, "/title");
+
+  expect(renamed.status).toBe(200);
+  expect(await renamed.json()).toEqual({ title: "Renamed locally" });
+  expect((await page("archived")).rows.find(({ id }) => id === local)?.title).toBe(
+    "Renamed locally",
+  );
+
+  // The remote worker was never involved: `owner` answered for its own conversation.
+  expect((await factsOf(publicId)).row.title).not.toBe("Renamed locally");
+  expect(await badges()).toEqual({
+    ...before,
+    active: before.active - 1,
+    archived: before.archived + 1,
+  });
+}, 60_000);
