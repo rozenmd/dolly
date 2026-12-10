@@ -386,6 +386,43 @@ it("gives repeats of one failure the same signature and different failures diffe
   );
 });
 
+it("groups a public session id of either minted length, and keeps numbers numbers", () => {
+  const shell = (stderr: string) => JSON.stringify({ exitCode: 1, stderr });
+  const line = (token: string) =>
+    papercutSignature("tool:shell", shell(`Error: no session object hosts ${token}`));
+
+  // 12 characters name a session in `owner`, 16 one in its own object (session-id.ts). Either way
+  // the id is one `<id>`, so two ids of one failure are one group, and so is one id with another.
+  expect(line("abc123def456")).toBe("tool:shell|1|error: no session object hosts <id>");
+  expect(line("abc123def789")).toBe(line("abc123def456"));
+  expect(line("abcdefghij123456")).toBe("tool:shell|1|error: no session object hosts <id>");
+  expect(line("abcdefghij654321")).toBe(line("abcdefghij123456"));
+
+  // An all-letter id is an id too, at either length: the shape is what says so, not a digit.
+  expect(line("abcdefghijkl")).toBe("tool:shell|1|error: no session object hosts <id>");
+  expect(line("qxvbnmrtwplz")).toBe(line("abcdefghijkl"));
+  expect(line("abcdefghijklmnop")).toBe(line("abcdefghij123456"));
+
+  // A digit-only token of a minted length is a conversation id, so it stays a number.
+  expect(line("123456789012")).toBe("tool:shell|1|error: no session object hosts <n>");
+  expect(line("1234567890123456")).toBe("tool:shell|1|error: no session object hosts <n>");
+
+  // Only the two minted lengths are touched: a word of any other length is left alone, even one
+  // that mixes in a digit. A word of exactly 12 or 16 letters does read `<id>` (the trade-off the
+  // rule in normalizeSignatureLine records), and the entry keeps its message either way.
+  for (const word of ["configuration", "postinstall", "modulenotfounderror"])
+    expect(line(word)).toBe(`tool:shell|1|error: no session object hosts ${word}`);
+
+  // The same failure forwarded from two session objects is one group whatever their ids are: the
+  // attribution prefix is not part of the key.
+  expect(
+    papercutSignature(
+      "worker:abcdefghij123456:tool:shell",
+      shell("Error: no session object hosts abc123def456"),
+    ),
+  ).toBe(line("abc123def456"));
+});
+
 it("groups clipped legacy entries by what survived the clip, never by their stdout", () => {
   // The old logger stored the whole reply clipped at 4,000 characters.
   const legacy = (stdout: string) =>

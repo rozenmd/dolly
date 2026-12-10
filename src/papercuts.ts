@@ -177,8 +177,10 @@ const reportWords = (message: string) => new Set(message.toLowerCase().match(/\p
 /**
  * The version of {@link papercutSignature}. Raising it recomputes the signatures of open entries
  * once, at the next start, so groups made by an older algorithm merge or split as the new one says.
+ * 5: a token of a minted public-id length (12 or 16 characters, session-id.ts) is `<id>` whether or
+ * not it carries a digit.
  */
-export const SIGNATURE_VERSION = 4;
+export const SIGNATURE_VERSION = 5;
 
 /**
  * A page's serialized budget. Tool results past 50 KiB are cut, which would drop `more` and
@@ -1784,24 +1786,45 @@ function program(command: string) {
   return word === undefined ? "" : (word.replace(/["'`]/g, "").split("/").at(-1) ?? "");
 }
 
+/**
+ * A token of exactly one of the lengths a public session id is minted at (session-id.ts): 12
+ * characters for a session hosted in `owner`, 16 for one hosted in its own object, over `0-9a-z`.
+ * All digits is not a public id (an all-digit string is a conversation id everywhere), so a
+ * digit-only token of a minted length is left to the `<n>` rule below.
+ */
+const MINTED_ID_TOKEN = /\b(?=[0-9a-z]*[a-z])[0-9a-z]{12}\b|\b(?=[0-9a-z]*[a-z])[0-9a-z]{16}\b/g;
+
 /** Strip what varies between repeats of the same failure: times, ids, hashes, paths, numbers. */
 export function normalizeSignatureLine(line: string) {
-  return line
-    .toLowerCase()
-    .replace(
-      /\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?/g,
-      "<time>",
-    )
-    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g, "<time>")
-    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/g, "<url>")
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<id>")
-    .replace(/(?:~|\.{1,2})?(?:\/[\w@.+-]+){2,}\/?|\b[\w@.+-]+(?:\/[\w@.+-]+)+\/?/g, "<path>")
-    .replace(/\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, "<hash>")
-    .replace(/\b(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}\b/g, "<id>")
-    .replace(/\d+(?:\.\d+)*/g, "<n>")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 160);
+  return (
+    line
+      .toLowerCase()
+      .replace(
+        /\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?/g,
+        "<time>",
+      )
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g, "<time>")
+      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/g, "<url>")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<id>")
+      .replace(/(?:~|\.{1,2})?(?:\/[\w@.+-]+){2,}\/?|\b[\w@.+-]+(?:\/[\w@.+-]+)+\/?/g, "<path>")
+      // A public session id of either minted length is `<id>`, digit or not: an all-letter NanoID is a
+      // valid id, so a digit cannot be what decides. Two limits keep this from emptying ordinary words
+      // out of the line: a token has to be exactly 12 or 16 characters (the two lengths a session id
+      // is minted at, rather than "eight or more mixed characters"), and numbers stay numbers. A word
+      // that happens to be exactly one of those lengths (`successfully`, `dependencies`) reads `<id>`
+      // like an id does — an exact minted length is a stronger signal than "some characters are hex",
+      // so a 12-character abbreviated commit also reads `<id>` rather than `<hash>`. Only the signature
+      // loses those words: the entry keeps its message. A guessed vowel/consonant test at whether a
+      // token is a word was rejected: `abcdefghijkl` is a valid id that reads like a word, so it would
+      // leave real ids un-normalised and split one failure's repeats into a group per id.
+      .replace(MINTED_ID_TOKEN, "<id>")
+      .replace(/\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, "<hash>")
+      .replace(/\b(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}\b/g, "<id>")
+      .replace(/\d+(?:\.\d+)*/g, "<n>")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 160)
+  );
 }
 
 /**
