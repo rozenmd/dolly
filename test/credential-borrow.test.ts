@@ -617,6 +617,214 @@ it("drops the borrowed credential when the background title request is rejected"
   expect(credential).toHaveBeenCalledTimes(2);
 }, 30_000);
 
+it("drops an expired entry instead of keeping it in memory", async () => {
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  // A real borrow, so the entry is there with its serving window.
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+    await store.read("openai");
+  });
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+  const prototype = Agent.prototype;
+
+  expect(Object.hasOwn(prototype, "ownerCredential")).toBe(true);
+
+  // The fresh borrow fails: the expired entry must be gone, not left in memory past its window.
+  vi.spyOn(prototype, "ownerCredential").mockRejectedValueOnce(new Error("owner is down"));
+
+  try {
+    const state = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+      const store = agent["borrowedCredentials"];
+
+      if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+      const outcome = await store.read("openai").then(
+        () => "resolved",
+        () => "rejected",
+      );
+
+      return { outcome, kept: store["borrowed"].size };
+    });
+
+    expect(state).toEqual({ outcome: "rejected", kept: 0 });
+  } finally {
+    clock.mockRestore();
+  }
+}, 30_000);
+
+it("borrows again after a borrow that failed", async () => {
+  const second = accessToken("second");
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  const prototype = Agent.prototype;
+
+  expect(Object.hasOwn(prototype, "ownerCredential")).toBe(true);
+
+  const credential = vi
+    .spyOn(prototype, "ownerCredential")
+    .mockRejectedValueOnce(new Error("owner is down"))
+    .mockResolvedValueOnce({
+      type: "oauth",
+      access: second,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+
+  const reads = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+    // The read fails with `owner`'s error, and nothing is kept.
+    const failed = await store.read("openai").then(
+      () => "resolved",
+      () => "rejected",
+    );
+
+    return { failed, after: tokenOf(await store.read("openai")), kept: store["borrowed"].size };
+  });
+
+  expect(reads.failed).toBe("rejected");
+  // The next read borrows again — a failed borrow is not a value to reuse — and gets `owner`'s.
+  expect(reads.after).toBe(second);
+  expect(reads.kept).toBe(1);
+  expect(credential).toHaveBeenCalledTimes(2);
+}, 30_000);
+
+it("shares one borrow between reads that arrive together", async () => {
+  const first = accessToken("first");
+  const credential = countCredentialRpcs();
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  const reads = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+    return (
+      await Promise.all([store.read("openai"), store.read("openai"), store.read("openai")])
+    ).map(tokenOf);
+  });
+
+  // Three callers in one window, one `ownerCredential` RPC, one credential for all of them.
+  expect(reads).toEqual([first, first, first]);
+  expect(credential).toHaveBeenCalledTimes(1);
+}, 30_000);
+
+it("drops the borrowed credential when a tool-less one-shot outside a task is rejected", async () => {
+  const first = accessToken("first");
+  const second = accessToken("second");
+  const oneShots: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    oneShots.push(authorization(input, init) ?? "");
+
+    return unauthorized();
+  });
+
+  const credential = countCredentialRpcs();
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  // The shape pi-durable's compaction summary uses: `models.completeSimple` outside any task,
+  // whose error no `GenerationTask` hook sees.
+  const stopReason = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const models = agent["models"];
+    const model = models.getModel("openai", MODEL);
+
+    if (model === undefined) throw new Error(`${MODEL} is not in the catalogue`);
+
+    const answer = await models.completeSimple(
+      model,
+      {
+        messages: [{ role: "user", content: "Summarise this conversation", timestamp: Date.now() }],
+      },
+      { transport: "sse", timeoutMs: 10_000, cacheRetention: "none", disableContinuation: true },
+    );
+
+    return answer.stopReason;
+  });
+
+  expect(stopReason).toBe("error");
+  expect(oneShots[0]).toContain(first);
+
+  // The rejection dropped the copy: a prompt now borrows and carries the replacement.
+  await putCredential(second);
+
+  const prompts: { authorization: string | null; body: string }[] = [];
+
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const body = init?.body === undefined ? "" : await new Response(init.body).text();
+
+    prompts.push({ authorization: authorization(input, init), body });
+
+    return answer("Done");
+  });
+
+  await stub.prompt(publicId, "Try again", crypto.randomUUID());
+
+  // The session's first turn also asks for a title, whose prompt quotes this message; only the
+  // turn's own request carries it without asking for a "short title".
+  const turnRequests = () =>
+    prompts.filter(
+      (request) => request.body.includes("Try again") && !request.body.includes("short title"),
+    );
+
+  await expect.poll(() => turnRequests().length, { timeout: 10_000 }).toBe(1);
+
+  const retried = turnRequests()[0];
+
+  expect(retried?.authorization).toContain(second);
+  expect(retried?.authorization).not.toContain(first);
+  expect(credential).toHaveBeenCalledTimes(2);
+}, 30_000);
+
+it("fails cleanly once a credential removed in owner is past the borrowed minute", async () => {
+  const sent: (string | null)[] = [];
+
+  mockFetch(async (input, init) => {
+    sent.push(authorization(input, init));
+
+    return answer("Done");
+  });
+
+  const { publicId, stub } = spawned();
+
+  await adopt(stub, publicId);
+  await stub.prompt(publicId, "One", crypto.randomUUID());
+  await expect.poll(async () => sent.length, { timeout: 10_000 }).toBe(1);
+
+  // `owner` logs the credential out. The session object's copy cannot know for up to its minute.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+
+  let refused: Awaited<ReturnType<DurableObjectStub<Agent>["prompt"]>>;
+
+  try {
+    refused = await stub.prompt(publicId, "Two", crypto.randomUUID());
+  } finally {
+    clock.mockRestore();
+  }
+
+  // Past the minute the copy is gone, so the next request borrows, finds nothing and refuses the
+  // start — the same clean refusal as on main — instead of sending the removed credential.
+  expect(refused).toMatchObject({ error: expect.stringContaining("can't run") });
+  expect(sent).toHaveLength(1);
+}, 30_000);
+
 it("keeps no borrowed credential in the session object's storage", async () => {
   mockFetch(async () => answer("Done"));
 

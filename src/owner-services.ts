@@ -103,10 +103,12 @@ export interface OwnerServices {
  * into the window Pi refreshes it in ({@link OAUTH_MINIMUM_VALIDITY_MS}), so that margin caps the
  * minute; an API key has no expiry, so the minute alone caps it.
  *
- * A credential `owner` replaces or removes is used here for up to this long — the accepted
- * trade-off for removing the call — and is dropped at once when the provider rejects it (a 401,
- * `BorrowedCredentials.forget`) or a refresh replaces it. Nothing is written to a session object's
- * storage: it is a plain field, so an eviction drops it.
+ * This is a serving bound: a credential is returned from memory for at most this long, and an
+ * entry past it is dropped when it is next read. A credential `owner` replaces or removes is
+ * served here for up to this long — the accepted trade-off for removing the call — and is dropped
+ * at once when the provider rejects it (a 401, `BorrowedCredentials.forget`) or a refresh replaces
+ * it. Nothing is written to a session object's storage: it is a plain field, so an eviction drops
+ * it.
  */
 const BORROWED_CREDENTIAL_MS = 60_000;
 
@@ -152,9 +154,15 @@ export class BorrowedCredentials implements CredentialStore {
    * but not kept, so it can never be served again.
    */
   read = async (providerId: string): Promise<Credential | undefined> => {
+    const now = Date.now();
     const cached = this.borrowed.get(providerId);
 
-    if (cached !== undefined && Date.now() < cached.until) return cached.value;
+    if (cached !== undefined) {
+      if (now < cached.until) return cached.value;
+
+      // Past its serving window: it is not served again, and not kept in memory either.
+      this.borrowed.delete(providerId);
+    }
 
     const running = this.borrowing.get(providerId);
 
