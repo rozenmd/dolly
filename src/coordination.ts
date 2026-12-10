@@ -103,7 +103,7 @@ const REMOTE_STATUS_LOOKUPS = 10;
  * How many remote children one cancel_task stops at a time: each is a round trip to another
  * object, so they go in batches of this many, and the cancel still reaches every one of them.
  */
-const REMOTE_STOP_LOOKUPS = 10;
+export const REMOTE_STOP_LOOKUPS = 10;
 
 /**
  * A session's Children document keeps at most this many children, and at most CHILDREN_BYTES of
@@ -733,14 +733,43 @@ export type WorkerSettings = {
   error?: string;
 };
 
+/**
+ * Where a session reports to the parent that spawned it, when that parent does not live in this
+ * object: `owner` decides the destination from its own record and writes the report into the
+ * parent's conversation (`childReport`), so a session object only relays the words.
+ */
+export type ParentReport = {
+  /** The id of the parent this session reports to: the session that spawned it. */
+  to: string;
+  /** Hand the report to the object that writes it. Idempotent on `deliveryId`. */
+  send(input: {
+    message: string;
+    deliveryId: string;
+  }): Promise<{ ok: true; deliveryId: string; message: string } | { ok: false; error: string }>;
+};
+
 export type CoordinationDeps = {
   /**
-   * Why this object cannot spawn a child at all, or undefined when it can (Agent: `owner` only). A
-   * session object hosts exactly one conversation and the child registry lives in `owner`, so a
-   * spawn there would create a second local conversation and link it by an ID that names another
-   * object's session of the same number.
+   * The spawn depth this object records for a session, or undefined when it keeps none and the
+   * conversation walk (`depthOf`) is the record — `owner`, where a session's depth is its chain of
+   * parent conversations. A session object records the depth its adoption wrote, because the one
+   * conversation it hosts has no parent conversation here to walk.
    */
-  spawnRefusal?: () => string | undefined;
+  depth?: (id: ConversationId) => Promise<number | undefined>;
+  /**
+   * Whether a session is itself a spawned worker, whose own effort, speed and auto-fallback its
+   * children start with — or undefined when this object cannot say and the conversation's own parent
+   * is the record (`owner`). A session object was spawned by definition: its adoption record names
+   * the parent, so its conversations have no owner here.
+   */
+  worker?: (id: ConversationId) => Promise<boolean | undefined>;
+  /**
+   * Where this object's session reports to its parent, when the parent lives in another object: a
+   * session object's parent is the session that spawned it, and `owner` writes the report into that
+   * parent's conversation. Undefined in `owner`, where a worker's parent is a conversation here and
+   * `send` submits the report itself.
+   */
+  report?: () => ParentReport | undefined;
   /** Resolve a repository name the GitHub App can reach to its canonical owner/name, or throw. */
   repository?: (name: string, context: Context) => Promise<string>;
   /** Whether a session may reach sessions outside its own family: those started from the web app. */
@@ -1160,10 +1189,6 @@ export class Coordination {
     context = BACKGROUND_CONTEXT,
     owner: OwnerSpawn = {},
   ) {
-    const refusal = this.deps.spawnRefusal?.();
-
-    if (refusal) return { ok: false, error: refusal } satisfies SpawnResult;
-
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
@@ -1205,15 +1230,22 @@ export class Coordination {
     // session, an orchestrator or the chief keeps today's resolution instead.
     const readOwn = this.deps.ownSettings;
 
+    // Where the parent itself is a spawned worker, this object can say so without a walk: a session
+    // object's adoption record names the parent that spawned it, and its conversation has no owner.
+    const recordsWorker = this.deps.worker;
+
     const spawner =
       readOwn === undefined
-        ? undefined
-        : yield* attempt("parent.owner", () =>
+        ? false
+        : ((recordsWorker
+            ? yield* attempt("parent.worker", () => recordsWorker(parent))
+            : undefined) ??
+          (yield* attempt("parent.owner", () =>
             this.harness.commit((tx) => parentOf(tx, parent), context),
-          );
+          )) !== undefined);
 
     const own =
-      spawner !== undefined && readOwn !== undefined
+      spawner && readOwn !== undefined
         ? {
             thinkingLevel: agent.thinkingLevel,
             ...(yield* attempt("parent.own_settings", () => readOwn(parent))),
@@ -1550,6 +1582,13 @@ export class Coordination {
       this.deps.publicId ? this.deps.publicId(parent) : Promise.resolve(String(parent)),
     );
 
+    // The parent's own depth, read before the plan's commit: a session object records it (its
+    // adopted conversation has no parent conversation to walk), and `owner` walks its own
+    // conversations inside the commit below.
+    const recordedDepth = yield* attempt("parent.depth", async () =>
+      this.deps.depth ? await this.deps.depth(parent) : undefined,
+    );
+
     const planned = yield* attempt("child.plan", () =>
       conversation.commit(async (tx): Promise<RemotePlan> => {
         const state = await tx.doc(Children, parent);
@@ -1562,7 +1601,7 @@ export class Coordination {
             ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
 
-        const depth = await depthOf(tx, parent);
+        const depth = recordedDepth ?? (await depthOf(tx, parent));
 
         return depth >= MAX_SPAWN_DEPTH
           ? { state: "refused", error: depthRefusal(depth) }
@@ -1724,6 +1763,26 @@ export class Coordination {
   ) {
     if (!input.message.trim())
       return { ok: false as const, error: "Nothing to send (empty message)." };
+
+    // A session object's report to the parent that spawned it: that parent does not live here, so
+    // `owner` decides the destination from its own record and writes the report into its
+    // conversation, evidence and all — the same report a local child's parent receives.
+    const report = this.deps.report?.();
+
+    if (report !== undefined && input.id.trim() === report.to) {
+      const sent = yield* attempt("parent.report", () =>
+        report.send({ message: input.message, deliveryId: input.deliveryId }),
+      );
+
+      return sent.ok
+        ? {
+            ok: true as const,
+            deliveryId: sent.deliveryId,
+            status: "sent" as const,
+            message: sent.message,
+          }
+        : { ok: false as const, error: sent.error };
+    }
 
     const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
 

@@ -233,7 +233,7 @@ async function digest(data: Uint8Array) {
     .join("");
 }
 
-/** The child-session tools an adopted conversation must not be offered (agent.ts CHILD_TOOLS). */
+/** The child tools a session uses to be a parent (coordination.ts): every one is offered here. */
 const CHILD_TOOLS: ReadonlySet<string> = new Set([
   "spawn_task",
   "send_to_session",
@@ -575,14 +575,16 @@ it("runs a prompt to a final answer on the owner's credential, keeping no secret
   ).toBe(0);
 }, 20_000);
 
-it("offers an adopted session only the report tool, and refuses the child registry", async () => {
+it("offers an adopted session its own children, and records no second conversation here", async () => {
   const { publicId, name, stub } = spawned();
+
+  // The feature is on, so the refusal below is the directory's and not the off switch's.
+  await owner().setSessionObjects(true);
 
   await adopt(stub, publicId);
 
-  // The conversation still has the tools a session works with. Of the child tools it keeps exactly
-  // one: send_to_session, which reports to the parent that spawned it. Spawning or addressing any
-  // other session would create a second conversation here and link it by a local ID.
+  // A session that lives in its own object is a parent like any other: the conversation has the
+  // tools a session works with, including all five child tools, with their existing descriptions.
   const tools = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
 
@@ -594,35 +596,24 @@ it("offers an adopted session only the report tool, and refuses the child regist
   const offered: readonly string[] = Array.isArray(tools) ? tools : (tools?.remove ?? []);
 
   expect(offered).toEqual(expect.arrayContaining(["shell", "read_file", "send_to_session"]));
-  expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual(["send_to_session"]);
+  expect(offered.filter((tool) => CHILD_TOOLS.has(tool)).sort()).toEqual([...CHILD_TOOLS].sort());
 
   // The MCP tool works here on the state the object borrows from `owner`; the connections tool
   // writes `owner`'s servers and signs in, so it is still offered none of it.
   expect(offered).toContain("mcp");
   expect(offered).not.toContain("connections");
 
-  // The RPC boundary refuses too, so no route or retry can open the child registry here.
+  // Its registry is its own: an adopted session lists no children, and answers here rather than
+  // refusing (the registry lives in the object that hosts the parent).
+  expect(await stub.children(publicId)).toMatchObject({ children: [], total: 0 });
+
+  // A spawn still needs `owner` to have minted the session: this object was adopted by hand, so its
+  // directory has no parent record and the create is refused rather than trusted. No conversation
+  // is created here either way.
   expect(
-    await refusal(stub.spawnChild(publicId, { content: "Do it", requestId: crypto.randomUUID() })),
-  ).toContain("owner only");
-  expect(await refusal(stub.children(publicId))).toContain("owner only");
+    await stub.spawnChild(publicId, { content: "Do it", requestId: crypto.randomUUID() }),
+  ).toMatchObject({ error: expect.stringContaining("does not live in an object of its own") });
 
-  // And the shared spawn boundary itself refuses, so a replayed or checkpointed tool call cannot
-  // create a second conversation in this object either.
-  const refused = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
-    const adopted = agent["adopted"];
-
-    if (adopted === undefined) throw new Error("the session object adopted no conversation");
-
-    return Effect.runPromise(
-      agent["coordination"].spawn(adopted.conversation, {
-        prompt: "Do it",
-        requestId: crypto.randomUUID(),
-      }),
-    );
-  });
-
-  expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("cannot spawn") });
   expect(await conversations(name)).toHaveLength(1);
 });
 
@@ -3336,3 +3327,193 @@ it("keeps a revoked account's private names in the session object's guard", asyn
   expect(refused).toMatchObject({ ok: false, code: "names_private_repository" });
   expect(posted).toEqual([]);
 });
+
+it("gives a grandchild its root's MCP scope through the walk, and nothing from a GitHub root", async () => {
+  await saveOwnerServer();
+
+  const { handler } = model([
+    () => answer("Noted"),
+    () => answer("Noted too"),
+    () => answer("Third"),
+  ]);
+
+  network({
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  await owner().setSessionObjects(true);
+
+  // web root → hosted worker → grandchild: `owner` walks two `child-parent:` records, and the root
+  // whose origin and automation run decide the scope is the web session, so every server is in.
+  const parent = await webParent();
+
+  const worker = await owner().spawnChild(parent, {
+    content: "Say hello",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!worker || "error" in worker) throw new Error(`spawn refused`);
+
+  const workerHome = env.AGENT.getByName(sessionObjectNameOf(worker.id));
+
+  const grandchild = await workerHome.spawnChild(worker.id, {
+    content: "Say hello twice",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!grandchild || "error" in grandchild) throw new Error(`second spawn refused`);
+
+  const borrowed = await owner().ownerMcp(grandchild.id);
+
+  expect(borrowed.scope).toEqual({});
+  expect(Object.keys(borrowed.servers)).toContain("linear");
+
+  // GitHub root → hosted worker → grandchild: the same walk reaches a parent that was not started
+  // from the web, so nothing is handed over. A grandchild cannot borrow what its root may not.
+  const external = await owner().createSession({});
+
+  if (!("id" in external)) throw new Error("owner could not create the parent session");
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      (await tx.doc(GitHubThreads)).threads = {
+        "owner/repo#1@sha": { id: await ownerConversationOf(external.id), events: {} },
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const externalWorker = await owner().spawnChild(external.id, {
+    content: "Say hello",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!externalWorker || "error" in externalWorker) throw new Error(`spawn refused`);
+
+  const externalGrandchild = await env.AGENT.getByName(
+    sessionObjectNameOf(externalWorker.id),
+  ).spawnChild(externalWorker.id, {
+    content: "Say hello twice",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!externalGrandchild || "error" in externalGrandchild) throw new Error(`second spawn refused`);
+
+  const refused = await owner().ownerMcp(externalGrandchild.id);
+
+  expect(refused.scope).toBe(false);
+  expect(refused.servers).toEqual({});
+}, 60_000);
+
+/** `child-parent:` for an id nothing spawned, as a hand-written or stale record would be. */
+function recordParent(publicId: string, parent: string) {
+  return runInDurableObject(owner(), (_, state) =>
+    state.storage.put(remoteParentKey(publicId), parent),
+  );
+}
+
+it("resolves a parent by its record, not its shape: a decimal naming no conversation refuses", async () => {
+  // A canonical decimal that names no conversation in `owner`: the old shape test would have taken
+  // it for a local parent, and the walk must not.
+  const ghost = spawned();
+
+  await recordParent(ghost.publicId, "424242");
+
+  // Both predicates that read `hostedFrom` refuse it: no MCP, and no `dolly` read.
+  expect(await owner().ownerMcp(ghost.publicId)).toMatchObject({ scope: false, servers: {} });
+  expect(
+    await owner().selfQueryFor({ caller: ghost.publicId, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+});
+
+it("refuses the scope for a cycle, an over-long chain and a dangling hop, without hanging", async () => {
+  // A two-cycle: the walk is bounded, so it answers rather than following it forever.
+  const [first, second] = [spawned(), spawned()];
+
+  await recordParent(first.publicId, second.publicId);
+  await recordParent(second.publicId, first.publicId);
+
+  expect(await owner().ownerMcp(first.publicId)).toMatchObject({ scope: false, servers: {} });
+
+  // Six hosted hops, then nothing: longer than the walk allows.
+  const chain = Array.from({ length: 6 }, () => spawned());
+
+  for (const [index, hop] of chain.entries())
+    await recordParent(hop.publicId, chain[index + 1]?.publicId ?? mintPublicId());
+
+  expect(await owner().ownerMcp(chain[0]!.publicId)).toMatchObject({ scope: false, servers: {} });
+
+  // One hop that names an id `owner` never recorded: the chain is broken, so the scope is refused.
+  const dangling = spawned();
+
+  await recordParent(dangling.publicId, mintPublicId());
+
+  expect(await owner().ownerMcp(dangling.publicId)).toMatchObject({ scope: false, servers: {} });
+});
+
+it("narrows a grandchild's scope to its root's run, and refuses a refresh outside it", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: {
+        type: "http",
+        id: "linear-1",
+        url: MCP_URL,
+        headers: { Authorization: MCP_HEADER },
+      },
+      posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+    }),
+  );
+
+  const { handler } = model([() => answer("Noted"), () => answer("Noted too")]);
+
+  network({
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  await owner().setSessionObjects(true);
+
+  // The root's run allows one server; two hops away, the grandchild inherits exactly that.
+  const root = await webParent();
+  const rootConversation = await ownerConversationOf(root);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      (await tx.doc(AutomationRunDoc, rootConversation)).run = {
+        automationId: "nightly",
+        name: "Nightly",
+        trigger: "manual",
+        mcpServers: ["linear"],
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const worker = await owner().spawnChild(root, {
+    content: "Say hello",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!worker || "error" in worker) throw new Error(`spawn refused`);
+
+  const grandchild = await env.AGENT.getByName(sessionObjectNameOf(worker.id)).spawnChild(
+    worker.id,
+    { content: "Say hello twice", requestId: crypto.randomUUID() },
+  );
+
+  if (!grandchild || "error" in grandchild) throw new Error(`second spawn refused`);
+
+  const borrowed = await owner().ownerMcp(grandchild.id);
+
+  expect(borrowed.scope).toEqual({ allow: ["linear"] });
+  expect(Object.keys(borrowed.servers)).toEqual(["linear"]);
+
+  // A refresh for a server the root's run does not allow is refused in `owner` for a grandchild
+  // too — the same refusal a worker one hop out gets.
+  expect(
+    await owner().ownerMcpRefresh(grandchild.id, "posthog", {
+      serverId: "posthog-1",
+      epoch: 0,
+      serverUrl: "https://mcp.posthog.example/mcp",
+    }),
+  ).toBeUndefined();
+}, 60_000);

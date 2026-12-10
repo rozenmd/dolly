@@ -18,16 +18,15 @@ function makeAgentApi(env: Env) {
   // Only what a session object can serve from its own storage is routed to the object that serves
   // that session (session-home.ts): its transcript, history, prompts, a new message and abort; the
   // sidebar choices it owns (archive, "keep in sidebar", pin, seen, a title, its model settings),
-  // which it writes to its own metadata and pushes back as fresh facts; and the queue and its order,
-  // the scheduler, the CI wait and the workspace. The reads retry once on the home when a stale
-  // cached "no homes" made `owner` answer not-found. A message, an abort, those setters and every
-  // queue, schedule, wait and workspace change are writes: they must reach the object that hosts
-  // the session, so they never trust the per-session "no home". `sessionRow` is the exception that
-  // stays on `owner`: a homed session's row is the one its own object pushed there, so `owner`
-  // answers it from those facts instead of its own records (see `sessionRow` below). Everything
-  // else below stays on `owner`, which owes the session-side state it needs first: the child
-  // registry. Those routes refuse a session that has a home rather than answer about `owner`'s own
-  // copy (index.ts).
+  // which it writes to its own metadata and pushes back as fresh facts; its child registry, which is
+  // the parent's own document; and the queue and its order, the scheduler, the CI wait and the
+  // workspace. The reads retry once on the home when a stale cached "no homes" made `owner` answer
+  // not-found. A message, an abort, those setters and every queue, schedule, wait, workspace and
+  // child change are writes: they must reach the object that hosts the session, so they never trust
+  // the per-session "no home". `sessionRow` is the exception that stays on `owner`: a homed
+  // session's row is the one its own object pushed there, so `owner` answers it from those facts
+  // instead of its own records (see `sessionRow` below). Nothing per-session is left on `owner` for
+  // a homed session to be refused from: `index.ts`'s `refusedRoutes` is empty.
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -62,18 +61,32 @@ function makeAgentApi(env: Env) {
           async () => await routedWrite(env, id, (agent) => agent.configureSession(id, settings)),
         ),
     ),
+    // The child registry is the parent's own document: it lives in the object that hosts the
+    // parent, so a session with a home answers these from its own object instead of `owner` (which
+    // would describe a different, colliding local conversation). A spawn and a follow-up are
+    // writes: they must reach the object that hosts the parent, never a cached "no homes".
     children: Effect.fn("AgentApi.children")((id: string) =>
-      rpc("agent.children", async () => await agent.children(id)),
+      rpc("agent.children", async () => await routedRead(env, id, (agent) => agent.children(id))),
     ),
     spawnChild: Effect.fn("AgentApi.spawnChild")((id: string, input: typeof ChildRequest.Type) =>
-      rpc("agent.child.spawn", async () => await agent.spawnChild(id, input)),
+      rpc(
+        "agent.child.spawn",
+        async () => await (await agentFor(env, id, { write: true })).spawnChild(id, input),
+      ),
     ),
     sendChild: Effect.fn("AgentApi.sendChild")(
       (id: string, childId: string, input: typeof ChildMessage.Type) =>
-        rpc("agent.child.send", async () => await agent.sendChild(id, childId, input)),
+        rpc(
+          "agent.child.send",
+          async () =>
+            await (await agentFor(env, id, { write: true })).sendChild(id, childId, input),
+        ),
     ),
     childStatus: Effect.fn("AgentApi.childStatus")((id: string, childId: string) =>
-      rpc("agent.child.status", async () => await agent.childStatus(id, childId)),
+      rpc(
+        "agent.child.status",
+        async () => await routedRead(env, id, (agent) => agent.childStatus(id, childId)),
+      ),
     ),
     transcript: Effect.fn("AgentApi.transcript")((id: string) =>
       rpc(

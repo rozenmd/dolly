@@ -464,7 +464,9 @@ it("pushes no row from a session that adopted and never began, until a retried s
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const input = await remoteInput(parent, "Do it once");
+  // One request id both halves: `Coordination` keys the spawn by the first prompt's id, so the
+  // retried spawn below names the child the failed one already adopted.
+  const requestId = crypto.randomUUID();
 
   // `begin` dies after its start: the metadata write that comes before the first prompt has
   // already told the object's own list the row moved, and the RPC then fails. That is the window
@@ -480,7 +482,7 @@ it("pushes no row from a session that adopted and never began, until a retried s
     });
   });
 
-  await expect(create(input)).rejects.toThrow();
+  await expect(spawnChild(parent, "Do it once", requestId)).rejects.toThrow();
 
   begin.mockRestore();
 
@@ -521,13 +523,12 @@ it("pushes no row from a session that adopted and never began, until a retried s
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
 
   // The retried spawn converges on the child adoption recorded and runs its one first prompt.
-  // `create` is only half the spawn: the parent's registry commit and the publication that
-  // follows it are `Coordination`'s, so the test calls the same publish boundary `spawnChild`
-  // reaches, and only then does the session push the one row the sidebar should show.
-  expect(await create(input)).toEqual({ publicId });
+  // `begin` is only half the spawn: the parent's registry commit and the publication that follows
+  // it are `Coordination`'s, and the first attempt died before them — so only the retry publishes,
+  // and only then does the session push the one row the sidebar should show. A publish with no
+  // registry commit behind it is refused at the boundary.
+  expect(await spawnChild(parent, "Do it once", requestId)).toMatchObject({ id: publicId });
   expect(await conversations(home)).toHaveLength(1);
-
-  await owner().publishRemote(publicId);
 
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
@@ -537,7 +538,11 @@ it("pushes no row from a session that adopted and never began, until a retried s
     .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
     .toContain("Done after the retry");
 
-  expect(await userTurns(home)).toEqual(["Do it once"]);
+  // One first turn, and it is the spawn's briefing for this task — the retry ran it once.
+  const turns = await userTurns(home);
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toContain("Do it once");
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([
     `remote-facts:${publicId}`,
   ]);
@@ -1186,10 +1191,11 @@ it("delivers a worker's report to its parent once, and refuses any other session
     .poll(() => transcriptOf(owner(), other), { timeout: 10_000 })
     .not.toContain("Wrong target");
 
-  // The child was told plainly which session it may reach.
+  // The child was told plainly that it cannot reach that session: the one `send_to_session` a
+  // session object is offered addresses its own children and its parent, and `other` is neither.
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 10_000 })
-    .toContain("can only report to its parent session");
+    .toContain(`No task/session with id \`${other}\``);
 
   // The report arrived in the parent's transcript exactly once, with the server's evidence.
   const reports = async () =>
