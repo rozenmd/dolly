@@ -43,8 +43,8 @@ export type SessionFacts = {
   /**
    * What kind of session this is, in its own words: the kind its creation path decided, recorded
    * with its adoption and stated in every push. Read once, when `owner` writes the session's
-   * directory record from its first push (session-directory.ts's `statedSessionKind` narrows it to a
-   * kind that record can hold, and a push that states none is a worker).
+   * directory record from its first push (`statedSessionKind` in agent.ts narrows it to a kind that
+   * record can hold, and a push that states none is a worker).
    *
    * A `string` rather than this build's union: an object built for a kind this build predates must
    * still have its row stored, and it is the record — not the row — that may only carry a kind this

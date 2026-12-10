@@ -631,7 +631,7 @@ const SessionFactsInput = Schema.Struct({
   /**
    * The kind the session states for itself, as a plain string: a kind this build does not know must
    * not lose the push its row, and `owner` narrows it where it writes the directory record
-   * (session-directory.ts's `statedSessionKind`). Absent from an object that predates the field.
+   * (`statedSessionKind` below). Absent from an object that predates the field.
    */
   kind: Schema.optional(Schema.String),
 });
@@ -688,15 +688,15 @@ type SessionClaim = { publicId: string; contentDigest?: string };
  *
  * A new kind of session is a new value here, and the differences that matter are exactly these
  * fields: what it is (`kind`), how its creation is claimed (`claimKey`, `claim`), whether it has a
- * parent (`parent`), and what it is told and given (`prompt`, `config`). Its own PR adds the kind to
- * session-directory.ts's `SessionObjectKind` and the creation path that builds the value; the
- * creator, `owner`'s writes and the publication step do not learn about it.
+ * parent (`parent`), and what it is told and given (`prompt`, `config`). Its own PR widens
+ * `SessionObjectKind` (with the record's own union) and adds the creation path that builds the value;
+ * the creator, `owner`'s writes and the publication step do not learn about it.
  */
 type SessionCreation = {
   /**
-   * What kind of session this is, as session-directory.ts names it: recorded with its adoption, and
-   * stated by the object in its facts pushes, which is where its directory record takes the kind
-   * from. `owner` never assumes one.
+   * What kind of session this is, as session-directory.ts's record names it: recorded with its
+   * adoption, and stated by the object in its facts pushes, which is where its directory record
+   * takes the kind from. `owner` never assumes one.
    */
   kind: SessionObjectKind;
   /** The idempotency key `adopt` and `begin` are deduplicated on: one key, one conversation. */
@@ -3174,7 +3174,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The one creator for a session that lives in an object of its own, whatever was created it: mint
+   * The one creator for a session that lives in an object of its own, whatever created it: mint
    * its public id (or find the one its claim already minted), write the claim with the home, the
    * parent and the branches in one put, adopt the conversation in its object, and give it its first
    * prompt. What differs between kinds is the `SessionCreation` handed in, and nothing else.
