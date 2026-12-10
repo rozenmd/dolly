@@ -380,32 +380,25 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
 
 it("cancels the whole subtree from the top parent: the worker and its grandchild stop", async () => {
   let calls = 0;
-  let releaseChild!: () => void;
-  let releaseWorker!: () => void;
 
-  const childTurn = new Promise<void>((resolve) => {
-    releaseChild = resolve;
-  });
-
-  const workerTurn = new Promise<void>((resolve) => {
-    releaseWorker = resolve;
-  });
-
-  mockFetch(async () => {
+  mockFetch(async (_input, init) => {
     calls += 1;
 
     // The worker's first turn answers; the grandchild's first turn and the worker's follow-up are
-    // both held, so both objects are running when the tree is cancelled.
-    if (calls === 2) {
-      await childTurn;
+    // held, so both objects are running when the tree is cancelled. The hold ends when the run is
+    // stopped — the harness aborts the request, as it would abort a real one — and on its own after
+    // a while, so a regression fails an assertion rather than the clock.
+    if (calls === 2 || calls === 3) {
+      await new Promise<void>((resolve) => {
+        const signal = init?.signal;
 
-      return answer("Never finishes");
-    }
+        if (signal?.aborted) return resolve();
 
-    if (calls === 3) {
-      await workerTurn;
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+        setTimeout(resolve, 20_000);
+      });
 
-      return answer("Never finishes either");
+      return answer(calls === 2 ? "Answered late" : "Answered late too");
     }
 
     return answer("Noted");
@@ -433,16 +426,13 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
 
   expect(cancelled).toContain("Cancelled task");
 
-  // Both runs stop while their model requests are still held: the worker's own work first, then the
-  // session under it, which runs in an object of its own.
+  // Both runs stop: the worker's own work first, then the session under it, which runs in an
+  // object of its own and stops the sessions under it in turn.
   await expect
     .poll(() => working(sessionObjectName(worker.publicId)), { timeout: 20_000 })
     .toBe(false);
 
   await expect.poll(() => working(sessionObjectName(grand.id)), { timeout: 20_000 }).toBe(false);
-
-  releaseChild();
-  releaseWorker();
 }, 90_000);
 
 it("refuses a spawn past the depth limit, in the parent's own words", async () => {
@@ -554,9 +544,9 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
     )
     .toBe(1);
 
-  expect(
-    JSON.stringify(await home(worker.publicId).transcript(worker.publicId)),
-  ).toContain(grand.id);
+  expect(JSON.stringify(await home(worker.publicId).transcript(worker.publicId))).toContain(
+    grand.id,
+  );
 }, 90_000);
 
 it("leaves a local parent's spawn, report and wait exactly as they were", async () => {
@@ -569,16 +559,15 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   expect(child.id).toMatch(/^\d+$/);
   expect(await owner().sessionObjects()).toBe(false);
 
-  // A local child's report reaches its parent through the same in-process commit as ever (it is a
-  // conversation in the same object, so `owner.childReport`, the RPC a session object uses, is not
-  // its path).
+  // A local child's report reaches its parent through the same in-process commit as ever: it is a
+  // conversation in the same object, so `owner.childReport` — the RPC a session object uses — is
+  // not its path, and the report is submitted as `Coordination.send` always did.
   const reported = await runInDurableObject(owner(), async (agent) => {
-    const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
-
-    // SAFETY: the alias `owner` wrote for the session it created is a Pi conversation id.
+    // SAFETY: a local child's id is its conversation id in this object, decimal-encoded.
     return Effect.runPromise(
-      agent["coordination"].send(conversation as never, {
-        id: child.id,
+      agent["coordination"].send(Number(child.id) as never, {
+        // `reach` resolves the parent by the alias `owner` wrote for it, as the tool's call does.
+        id: parent,
         message: "Local report",
         deliveryId: "report-local",
       }),
@@ -592,6 +581,7 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   const registry = await runInDurableObject(owner(), async (agent) => {
     const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
 
+    // SAFETY: the alias `owner` wrote for the session it created is a Pi conversation id.
     return agent["harness"].snapshot(Children, conversation as never, BACKGROUND_CONTEXT);
   });
 
