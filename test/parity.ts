@@ -62,6 +62,12 @@ export const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.
 /** The refresh token every scenario's seeded credential carries. */
 export const REFRESH = "test-refresh";
 
+/**
+ * The model a web creation starts on: an OpenAI catalogue model, the only subscription the parity
+ * harness seeds (`session-web-creation.test.ts` uses the same one).
+ */
+const WEB_SESSION_MODEL = "gpt-6-luna";
+
 /** What one model request tells a scenario: the tool results it saw. */
 type ModelRequest = { readonly outputs: readonly string[] };
 
@@ -173,6 +179,48 @@ export class Home {
           );
 
     await this.settled(options.answer);
+  }
+
+  /**
+   * Start a session the way the web app does — `owner` mints it, either in `owner` itself (the
+   * session `POST /api/sessions` creates today) or, with the `web` switch on, in an object of its
+   * own (`createWebSession`) — then send a first message and wait for the run to end.
+   *
+   * `start` above spawns a worker, which the automations tool refuses by design; this is the other
+   * kind of session, the only one the owner types in, which the tool may act for.
+   */
+  async startWeb(content: string, options: { answer?: string } = {}): Promise<void> {
+    if (this.home === "owner") {
+      const created = await this.owner.createSession({});
+
+      if (!("id" in created))
+        throw new Error(`owner refused to create a session: ${created.error}`);
+
+      this.publicId = created.id;
+      // In `owner` the public id is also the conversation id `prompt` resolves.
+      this.localId = created.id;
+      this.hosting = this.owner;
+    } else {
+      const created = await this.owner.createWebSession({
+        requestId: crypto.randomUUID(),
+        model: WEB_SESSION_MODEL,
+      });
+
+      if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
+
+      this.publicId = created.publicId;
+      this.hosting = env.AGENT.getByName(sessionObjectNameOf(created.publicId));
+      this.localId = String(
+        await runInDurableObject(
+          this.hosting,
+          // SAFETY: as in `start`: a session object's adoption record is its own `AdoptedSession`,
+          // and the conversation it names is a Pi conversation id.
+          (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
+        ),
+      );
+    }
+
+    await this.prompt(content, options);
   }
 
   /** Send one more message to the session, through the object that hosts it. */
@@ -605,7 +653,14 @@ export async function prepare(home: ParityHome): Promise<void> {
     }),
   );
 
-  await ownerStub().setSessionObjects(home === "session-object");
+  // The session-object home gets both creation paths this harness knows: worker spawns (`start`)
+  // and the web creation `startWeb` runs. A worker spawn needs no `web` switch, and the owner home
+  // keeps the setting off, as `POST /api/sessions` does today.
+  await ownerStub().setSessionObjects(
+    home === "session-object",
+    undefined,
+    home === "session-object" ? { web: true } : {},
+  );
 }
 
 /** The URL of a model request, or undefined for any other fetch (GitHub, MCP, an OAuth refresh). */
