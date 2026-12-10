@@ -191,8 +191,10 @@ export class Home {
     content: string,
     options: { body?: { readonly [key: string]: Schema.Json }; answer?: string } = {},
   ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
+    // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
+    // one, which `prepare` left off — a scenario cannot choose a home any other way.
     if (this.home === "session-object")
-      await this.owner.setSessionObjects(false, undefined, { web: true });
+      await this.owner.setSessionObjects(true, undefined, { web: true });
 
     const created = await this.route("POST", "/api/sessions", {
       requestId: crypto.randomUUID(),
