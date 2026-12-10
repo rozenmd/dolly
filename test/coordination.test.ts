@@ -3,6 +3,7 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
+import * as Effect from "effect/Effect";
 import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -23,6 +24,7 @@ import {
   refuseWorkerChoices,
 } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
+import { selfQuery } from "../src/self-query";
 
 let roots: string[] = [];
 
@@ -385,6 +387,112 @@ it("creates children atomically, deduplicates requests, briefs them as workers a
   await idle(parent, child.id);
   expect(await sessionMessages(child.id)).toHaveLength(1);
 });
+
+/** A secret with no recognisable shape: only the owner's credentials know it is one. */
+const opaqueSecret = () => `Zq${crypto.randomUUID().replace(/-/g, "")}`;
+
+/** A task whose first line carries `secret` across the 80 characters a title is cut to. */
+const straddling = (secret: string) => `${"a".repeat(70)}${secret} and the rest of the task`;
+
+it("redacts a child's title before it cuts it, so no fragment of a secret is stored or served", async () => {
+  mockFetch(async () => answer());
+
+  // A secret only the credentials list knows: the generic patterns cannot recognise a piece of
+  // it, so a title cut through it would be stored — and served — as a secret no one redacts.
+  const secret = opaqueSecret();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+  });
+
+  const prompt = straddling(secret);
+  const fragment = secret.slice(0, 10);
+  const parent = await root();
+  const child = await spawn(parent, prompt);
+
+  // The stored record, which the child list and the child's status are built from: redacted
+  // before it is cut, so it holds the marker, not the first ten characters of the secret.
+  const stored = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+    const state = await harness.snapshot(Children, conversation, BACKGROUND_CONTEXT);
+
+    return Object.values(state?.children ?? {}).find((record) => String(record.id) === child.id)
+      ?.title;
+  });
+
+  expect(stored).toContain("[redacted]");
+  expect(stored).not.toContain(fragment);
+
+  // What the parent is served: its child list, and the one child's status.
+  const listed = await (
+    await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
+  ).json<{ children: { id: string; title: string }[] }>();
+
+  expect(listed.children.find((entry) => entry.id === child.id)?.title).toContain("[redacted]");
+  expect(listed.children.find((entry) => entry.id === child.id)?.title).not.toContain(fragment);
+  expect((await status(parent, child.id)).title).not.toContain(fragment);
+
+  // The sidebar row, and the two `dolly` reads that serve it: list_sessions and read_session.
+  const served = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { conversation } = await conversationIn(agent, parent);
+    const deps = agent["selfQueryDeps"](conversation);
+
+    return {
+      sidebar: (await agent.sessions()).find((session) => session.id === child.id)?.title,
+      list: await selfQuery({ action: "list_sessions", kind: "all", limit: 50 }, deps),
+      read: await selfQuery({ action: "read_session", session: child.id }, deps),
+    };
+  });
+
+  expect(served.sidebar).toBeDefined();
+  expect(JSON.stringify(served)).not.toContain(fragment);
+}, 30_000);
+
+it("stores no task line when the secrets to redact it against cannot be read", async () => {
+  mockFetch(async () => answer());
+
+  const secret = opaqueSecret();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+  });
+
+  const fragment = secret.slice(0, 10);
+  const parent = await root();
+
+  // The one read a title is redacted against fails, as a rejected MCP auth-record read does: the
+  // credentials loaded before it fail with the whole list, so a first-line title here would keep
+  // a fragment of one. The spawn itself still runs, under a title naming nothing of the task.
+  const spawned = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { harness, conversation } = await conversationIn(agent, parent);
+
+    const coordination = new Coordination(() => harness, {
+      titleSecrets: () => Promise.reject(new Error("MCP secrets unreadable")),
+    });
+
+    const result = await Effect.runPromise(
+      coordination.spawn(conversation, {
+        prompt: straddling(secret),
+        requestId: crypto.randomUUID(),
+      }),
+    );
+
+    if (!result.ok) throw new Error(result.error);
+
+    const state = await harness.snapshot(Children, conversation, BACKGROUND_CONTEXT);
+
+    return {
+      id: result.taskId,
+      title: Object.values(state?.children ?? {}).find(
+        (record) => String(record.id) === result.taskId,
+      )?.title,
+    };
+  });
+
+  expect(spawned.id).toBeTruthy();
+  expect(spawned.title).toBe("Spawned task");
+  expect(spawned.title).not.toContain(fragment);
+}, 30_000);
 
 it("lets the model spawn, wait with session_turn, and get the worker's report with evidence", async () => {
   let waiting = false;

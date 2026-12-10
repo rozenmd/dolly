@@ -7,8 +7,11 @@ import { TimingSequencer } from "./scripts/ci-sequencer";
  * full stack traces each. Tests that expect them would otherwise flood the output past the 32 KiB
  * an agent's shell captures; any other log, and any failing assertion, still prints.
  */
-// \S* skips the colour code the logger may print before the value.
-const EXPECTED_FAILURE_LOG = /event: \S*'(?:github_failed|git_transport_failed)'/;
+// \S* skips the colour code the logger may print before the value. The git events are logged as
+// `console.error("<event>", …)` from Worker code that has no Effect logger (git-transport.ts,
+// sandbox.ts), so they carry no `event:` field.
+const EXPECTED_FAILURE_LOG =
+  /event: \S*'(?:github_failed|git_transport_failed)'|\bgit_(?:grant_failed|grant_unavailable|facts_failed|policy_failed|guard_host_unavailable|transport_failed)\b/;
 
 export default defineConfig({
   plugins: [

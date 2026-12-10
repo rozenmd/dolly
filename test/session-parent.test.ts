@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 import { Children, isWorking } from "../src/coordination";
 import type { Agent } from "../src/agent";
 
@@ -70,7 +70,7 @@ function refused() {
 const owner = () => env.AGENT.getByName("owner");
 
 /** The object that hosts a session: its home, named by the public id `owner` minted. */
-const home = (publicId: string) => env.AGENT.getByName(sessionObjectName(publicId));
+const home = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
 
 function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
@@ -215,13 +215,13 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   expect(grand.id).not.toMatch(/^\d+$/);
 
   // The grandchild has an object of its own, which adopted it.
-  expect(await stored(sessionObjectName(grand.id), "session-home:adopted")).toMatchObject({
+  expect(await stored(sessionObjectNameOf(grand.id), "session-home:adopted")).toMatchObject({
     publicId: grand.id,
   });
 
   // `owner` keeps the directory: where the grandchild lives, and that its parent is the worker —
   // named by the worker's public id, because the worker is not a conversation `owner` hosts.
-  expect(await stored("owner", `home:${grand.id}`)).toBe(sessionObjectName(grand.id));
+  expect(await stored("owner", `home:${grand.id}`)).toBe(sessionObjectNameOf(grand.id));
   expect(await stored("owner", `child-parent:${grand.id}`)).toBe(worker.publicId);
 
   const claims = await runInDurableObject(owner(), async (_, state) => [
@@ -236,11 +236,11 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   expect(listed?.children.map((child) => child.id)).toEqual([grand.id]);
 
   // The parent keeps the edge `reach` reads, so it names its child in one key read.
-  expect(await stored(sessionObjectName(worker.publicId), `child-parent:${grand.id}`)).toBe(
+  expect(await stored(sessionObjectNameOf(worker.publicId), `child-parent:${grand.id}`)).toBe(
     worker.publicId,
   );
 
-  expect(await owner().homeOf(grand.id)).toBe(sessionObjectName(grand.id));
+  expect(await owner().homeOf(grand.id)).toBe(sessionObjectNameOf(grand.id));
 }, 60_000);
 
 it("carries a grandchild's report to a parent that is itself remote", async () => {
@@ -250,7 +250,7 @@ it("carries a grandchild's report to a parent that is itself remote", async () =
   const grand = await grandchild(worker, "Report back");
 
   const replied = await reportFrom(
-    sessionObjectName(grand.id),
+    sessionObjectNameOf(grand.id),
     worker.publicId,
     "The thing is done",
     "report-1",
@@ -262,7 +262,7 @@ it("carries a grandchild's report to a parent that is itself remote", async () =
     .poll(
       () =>
         occurrences(
-          sessionObjectName(worker.publicId),
+          sessionObjectNameOf(worker.publicId),
           worker.publicId,
           `[Worker report ${grand.id}]`,
         ),
@@ -277,7 +277,7 @@ it("carries a grandchild's report to a parent that is itself remote", async () =
   expect(transcript).toContain("reported back with send_to_session");
 
   // The parent recorded when it last heard from the child, in its own registry.
-  const children = await registryOf(sessionObjectName(worker.publicId));
+  const children = await registryOf(sessionObjectNameOf(worker.publicId));
 
   expect(Object.values(children?.children ?? {})[0]?.lastReportAt).toBeGreaterThan(0);
 }, 60_000);
@@ -311,13 +311,13 @@ it("wakes a session_turn wait a remote parent holds on its own child", async () 
     .poll(async () => (await owner().remoteFact(grand.id))?.running, { timeout: 15_000 })
     .toBe(true);
 
-  const waited = await waitForTurn(sessionObjectName(worker.publicId), grand.id);
+  const waited = await waitForTurn(sessionObjectNameOf(worker.publicId), grand.id);
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
   expect(waited.waiting_on).toContain(grand.id);
   expect(
-    await occurrences(sessionObjectName(worker.publicId), worker.publicId, "[Session wait "),
+    await occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
   ).toBe(0);
 
   // Its turn ends in its own object; the push that says so reaches `owner`, which relays it to the
@@ -326,7 +326,7 @@ it("wakes a session_turn wait a remote parent holds on its own child", async () 
 
   await expect
     .poll(
-      () => occurrences(sessionObjectName(worker.publicId), worker.publicId, "[Session wait "),
+      () => occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
       { timeout: 20_000 },
     )
     .toBe(1);
@@ -354,7 +354,7 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
     .poll(
       () =>
         occurrences(
-          sessionObjectName(worker.publicId),
+          sessionObjectNameOf(worker.publicId),
           worker.publicId,
           `[Worker report ${grand.id}: failed]`,
         ),
@@ -381,7 +381,7 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
   expect(again.ok).toBe(true);
   expect(
     await occurrences(
-      sessionObjectName(worker.publicId),
+      sessionObjectNameOf(worker.publicId),
       worker.publicId,
       `[Worker report ${grand.id}: failed]`,
     ),
@@ -408,7 +408,7 @@ it("redacts a report and a failed run where the parent writes them, with owner's
   const reporter = await grandchild(reports, "Report the secret");
 
   const reported = await reportFrom(
-    sessionObjectName(reporter.id),
+    sessionObjectNameOf(reporter.id),
     reports.publicId,
     `The key is ${SECRET}`,
     "report-secret",
@@ -420,7 +420,7 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     .poll(
       () =>
         occurrences(
-          sessionObjectName(reports.publicId),
+          sessionObjectNameOf(reports.publicId),
           reports.publicId,
           `[Worker report ${reporter.id}]`,
         ),
@@ -445,7 +445,7 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     .poll(
       () =>
         occurrences(
-          sessionObjectName(failures.publicId),
+          sessionObjectNameOf(failures.publicId),
           failures.publicId,
           `[Worker report ${failing.id}: failed]`,
         ),
@@ -503,7 +503,7 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
   await worker.stub.deliver({ requestId: crypto.randomUUID(), content: "Keep working" });
 
   await expect
-    .poll(() => working(sessionObjectName(worker.publicId)), { timeout: 15_000 })
+    .poll(() => working(sessionObjectNameOf(worker.publicId)), { timeout: 15_000 })
     .toBe(true);
 
   const cancelled = await runInDurableObject(owner(), async (agent) => {
@@ -518,10 +518,10 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
   // Both runs stop: the worker's own work first, then the session under it, which runs in an
   // object of its own and stops the sessions under it in turn.
   await expect
-    .poll(() => working(sessionObjectName(worker.publicId)), { timeout: 20_000 })
+    .poll(() => working(sessionObjectNameOf(worker.publicId)), { timeout: 20_000 })
     .toBe(false);
 
-  await expect.poll(() => working(sessionObjectName(grand.id)), { timeout: 20_000 }).toBe(false);
+  await expect.poll(() => working(sessionObjectNameOf(grand.id)), { timeout: 20_000 }).toBe(false);
 }, 90_000);
 
 it("cancels a worker that had ended its turn and was waiting on its own child", async () => {
@@ -555,7 +555,7 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
     .poll(async () => (await owner().remoteFact(grand.id))?.running, { timeout: 15_000 })
     .toBe(true);
 
-  const waited = await waitForTurn(sessionObjectName(worker.publicId), grand.id, 1);
+  const waited = await waitForTurn(sessionObjectNameOf(worker.publicId), grand.id, 1);
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
@@ -580,9 +580,9 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
   // The wait is gone, so the turn end this cancel handed down cannot wake it back up.
   expect(current).toBeUndefined();
   expect(
-    await occurrences(sessionObjectName(worker.publicId), worker.publicId, "[Session wait "),
+    await occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
   ).toBe(0);
-  expect(await working(sessionObjectName(worker.publicId))).toBe(false);
+  expect(await working(sessionObjectNameOf(worker.publicId))).toBe(false);
 }, 60_000);
 
 it("refuses a cross-repository spawn it cannot resolve, and registers nothing", async () => {
@@ -625,7 +625,7 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
   });
 
   const reported = await reportFrom(
-    sessionObjectName(grand.id),
+    sessionObjectNameOf(grand.id),
     worker.publicId,
     "The edge was lost",
     "report-repair",
@@ -637,7 +637,7 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
     .poll(
       () =>
         occurrences(
-          sessionObjectName(worker.publicId),
+          sessionObjectNameOf(worker.publicId),
           worker.publicId,
           `[Worker report ${grand.id}]`,
         ),
@@ -646,14 +646,14 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
     .toBe(1);
 
   // The edge is back, written by the object that accepted the report.
-  expect(await stored(sessionObjectName(worker.publicId), `child-parent:${grand.id}`)).toBe(
+  expect(await stored(sessionObjectNameOf(worker.publicId), `child-parent:${grand.id}`)).toBe(
     worker.publicId,
   );
 
   // And the retry of the same report is still one report, now on the normal path.
   expect(
     await reportFrom(
-      sessionObjectName(grand.id),
+      sessionObjectNameOf(grand.id),
       worker.publicId,
       "The edge was lost",
       "report-repair",
@@ -662,7 +662,7 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
 
   expect(
     await occurrences(
-      sessionObjectName(worker.publicId),
+      sessionObjectNameOf(worker.publicId),
       worker.publicId,
       `[Worker report ${grand.id}]`,
     ),
@@ -903,7 +903,7 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
     .poll(async () => (await owner().remoteFact(grand.id))?.running, { timeout: 15_000 })
     .toBe(true);
 
-  const waited = await waitForTurn(sessionObjectName(worker.publicId), grand.id);
+  const waited = await waitForTurn(sessionObjectNameOf(worker.publicId), grand.id);
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
@@ -920,7 +920,7 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
 
   await expect
     .poll(
-      () => occurrences(sessionObjectName(worker.publicId), worker.publicId, "[Session wait "),
+      () => occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
       { timeout: 30_000 },
     )
     .toBe(1);

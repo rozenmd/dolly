@@ -1,5 +1,11 @@
 import type { Agent } from "./agent";
 import type { Env } from "./env";
+import {
+  canonicalSessionId,
+  isLocalConversationId,
+  parsePublicId,
+  sessionObjectName,
+} from "./session-id";
 
 /**
  * The Worker's half of one Durable Object per session (agent.ts): `owner` stays the control plane
@@ -15,8 +21,6 @@ import type { Env } from "./env";
 
 const OWNER = "owner";
 
-const SESSION_PREFIX = "session-";
-
 /** The reply for a per-session route that still lives on `owner` (see `sessionHasHome`). */
 export const SESSION_NOT_HOME = "Not available for this session yet";
 
@@ -25,18 +29,6 @@ export const HOME_KEY_PREFIX = "home:";
 
 /** Where `owner` records a session's home object name (`homeOf` in agent.ts reads this key). */
 export const homeKey = (publicId: string) => `${HOME_KEY_PREFIX}${publicId}`;
-
-/** The object name a session's own Durable Object answers to. */
-export const sessionObjectName = (publicId: string) => `${SESSION_PREFIX}${publicId}`;
-
-/** The public session id an object name carries, or undefined when it names no session object. */
-export function publicIdOf(objectName: string) {
-  if (!objectName.startsWith(SESSION_PREFIX)) return undefined;
-
-  const publicId = objectName.slice(SESSION_PREFIX.length);
-
-  return publicId.length > 0 ? publicId : undefined;
-}
 
 /**
  * How long "no session has a home" is trusted, so an isolate serves a page polling sessions with at
@@ -162,14 +154,18 @@ type Destination = {
  * needs the stub) and `sessionHasHome` (which needs the classification), so both read one gate and
  * one per-session cache.
  *
- * `sessionId` is whatever the URL carries: a public id or its UUID alias. Resolving an alias stays
- * in `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart.
+ * `sessionId` is whatever the URL carries: a public id (either form) or a conversation id alias, in
+ * any case (a public id is normalised first). Resolving an alias stays in `owner` (`homeOf` in agent.ts), so this module
+ * never needs to tell the two apart.
  */
 async function destination(
   env: Env,
   sessionId: string,
   options: { write?: boolean },
 ): Promise<Destination> {
+  // A public id may arrive in any case (a hand-typed URL): every stored key and object name carries
+  // the canonical form (session-id.ts), so normalise before it is used as one.
+  const id = canonicalSessionId(sessionId);
   const owner = env.AGENT.getByName(OWNER);
   const gate = await homesExist(owner, options.write === true);
 
@@ -177,12 +173,12 @@ async function destination(
 
   boundCaches();
 
-  const home = homes.get(sessionId);
+  const home = homes.get(id);
 
   if (home !== undefined)
     return { stub: env.AGENT.getByName(home), homed: true, cachedNoHomes: false };
 
-  const trustedUntil = noHome.get(sessionId);
+  const trustedUntil = noHome.get(id);
 
   if (!options.write && trustedUntil !== undefined && trustedUntil > Date.now())
     return { stub: owner, homed: false, cachedNoHomes: false };
@@ -190,7 +186,7 @@ async function destination(
   let recorded: string | undefined;
 
   try {
-    recorded = await owner.homeOf(sessionId);
+    recorded = await owner.homeOf(id);
   } catch (error) {
     // Fail closed to today's behaviour, like the gate: a broken lookup serves `owner`, never a 502.
     if (!homeLookupFailureLogged) {
@@ -202,7 +198,7 @@ async function destination(
   }
 
   if (recorded === undefined) {
-    if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
+    if (!options.write) noHome.set(id, Date.now() + NO_HOME_TTL_MS);
 
     return { stub: owner, homed: false, cachedNoHomes: false };
   }
@@ -212,16 +208,18 @@ async function destination(
   // never route one session's request to an object that hosts a different one. (A request naming a
   // conversation-id alias is not a public id, so it never matches a home: a spawned session's only
   // unique name is its public id, and `owner`'s alias table only names `owner`'s own sessions.)
-  if (recorded !== sessionObjectName(sessionId)) {
-    warnMisrecorded(sessionId, recorded);
+  const publicId = parsePublicId(id);
 
-    if (!options.write) noHome.set(sessionId, Date.now() + NO_HOME_TTL_MS);
+  if (publicId === undefined || recorded !== sessionObjectName(publicId)) {
+    warnMisrecorded(id, recorded);
+
+    if (!options.write) noHome.set(id, Date.now() + NO_HOME_TTL_MS);
 
     return { stub: owner, homed: false, cachedNoHomes: false };
   }
 
-  homes.set(sessionId, recorded);
-  noHome.delete(sessionId);
+  homes.set(id, recorded);
+  noHome.delete(id);
 
   return { stub: env.AGENT.getByName(recorded), homed: true, cachedNoHomes: false };
 }
@@ -281,7 +279,7 @@ export async function agentFor(
  * so its not-found is final and must cost no request.
  */
 const retryable = (first: Destination, sessionId: string) =>
-  first.cachedNoHomes && !/^\d+$/.test(sessionId);
+  first.cachedNoHomes && !isLocalConversationId(sessionId);
 
 /**
  * Re-ask the gate once after a not-found and answer the session's home when the freshness check
