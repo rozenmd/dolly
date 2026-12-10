@@ -10516,6 +10516,7 @@ export class Agent extends DurableObject<Env> {
     if (Option.isNone(request)) return { ok: false, error: "Unsupported dolly request." };
 
     const caller = input.caller.trim();
+
     const parentPublicId = caller
       ? await this.ctx.storage.get<string>(remoteParentKey(caller))
       : undefined;
@@ -10665,9 +10666,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** What started a session's root conversation; undefined for a conversation that no longer exists. */
-  private async sessionOrigin(
-    conversationId: ConversationId,
-  ): Promise<SessionOrigin | undefined> {
+  private async sessionOrigin(conversationId: ConversationId): Promise<SessionOrigin | undefined> {
     const root = await this.harness.commit(async (tx) => {
       let record = await tx.conversation(conversationId);
 
