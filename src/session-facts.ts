@@ -263,12 +263,14 @@ export function addCounts(base: SessionListCounts, extra: SessionListCounts): Se
 /**
  * The scope predicates `session-list.ts` and the stored table apply, for a remote row.
  *
- * A remote session is always spawned (`spawn_task` is the only thing that records a home), so it is
- * never an automatic pull request review: a review is a GitHub thread `owner` holds, and a remote
- * id never has one. Its row can carry `automation: "review"` all the same — that marker is what its
- * own object puts on any read-only workspace (`buildSessionRow`), and the web reads it to decide
- * what is automated — so classification must not take it as provenance, or the worker would be
- * listed and counted under Reviews.
+ * A remote session is never an automatic pull request review: a review is a GitHub thread `owner`
+ * holds, and a remote id never has one. That was true when every remote session was a spawned worker
+ * (`spawn_task` was the only thing that recorded a home) and it stays true now that `owner` can also
+ * start a web session in an object of its own (agent.ts's `createWebSession`): neither kind can be a
+ * review. Its row can carry `automation: "review"` all the same — that marker is what its own object
+ * puts on any read-only workspace (`buildSessionRow`), and the web reads it to decide what is
+ * automated — so classification must not take it as provenance, or such a session would be listed and
+ * counted under Reviews.
  */
 function inScope(row: SavedSession, scope: SessionScope | undefined) {
   if (scope === undefined || scope === "all") return true;

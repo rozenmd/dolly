@@ -13,10 +13,10 @@
  * session it describes, and nothing rewrites it: a creation that dies before that put leaves no
  * session and no record, and a retried create finds its claim and writes nothing twice.
  *
- * Nothing in this change writes it yet: attaching it to a put means creating a session in an object
- * of its own with no parent, which is the change after this one. This change is the reading half
- * only, so `owner` can accept such a session's facts push, publish it and answer where it came
- * from. Tests write it directly.
+ * It is written by the one creation path that makes such a session: `owner.createWebSession` →
+ * `createSessionObjectNow` (agent.ts), in the same put as the home. Nothing calls that path yet —
+ * the web app's `POST /api/sessions` still goes through `startSession`, which hosts its session in
+ * `owner` — so a value here is written by that path or by a test, and by nothing else.
  *
  * It is read by three `owner` checks, and by nothing else:
  *
