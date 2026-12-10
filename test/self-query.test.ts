@@ -635,6 +635,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     dolly(() => ({ action: "read_session", session: ids.hostedNothing })),
     dolly(() => ({ action: "read_session", session: ids.missing })),
     dolly(() => ({ action: "search_sessions", query: "hosted", session: ids.hostedPublic })),
+    dolly(() => ({ action: "search_sessions", query: "hosted", session: ids.missing })),
     dolly(() => ({ action: "list_sessions", kind: "all", limit: 50 })),
     () => answer("Read them"),
   ]);
@@ -704,8 +705,16 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
 
   await run(reader, "What did the hosted sessions do?");
 
-  const [localRead, aliasRead, hostedRead, hostedEmptyRead, missing, searched, listed] =
-    await dollyResults(reader);
+  const [
+    localRead,
+    aliasRead,
+    hostedRead,
+    hostedEmptyRead,
+    missing,
+    searched,
+    searchedMissing,
+    listed,
+  ] = await dollyResults(reader);
 
   // A numeric conversation id and a UUID alias of a local session read as before.
   expect(localRead).toMatchObject({
@@ -756,6 +765,15 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     ok: false,
     error: expect.stringContaining("runs in its own object"),
   });
+  // A UUID that names nothing is searched as before: no session, not a hosted one.
+  expect(searchedMissing).toMatchObject({
+    ok: false,
+    error: expect.stringContaining(ids.missing),
+  });
+  expect(searchedMissing).toMatchObject({
+    error: expect.stringContaining("matches those filters"),
+  });
+  expect(JSON.stringify(searchedMissing)).not.toContain("runs in its own object");
 
   // The list already shows both hosted sessions from the rows they pushed, under their parent.
   expect(listed).toMatchObject({
