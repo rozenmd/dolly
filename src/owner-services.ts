@@ -1,6 +1,8 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
 import type { ClaudeTransport } from "./claude-code";
+import type { GitIdentity } from "./git-identity";
+import type { GitHubAppState } from "./github-borrowed";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
@@ -19,10 +21,11 @@ export type OwnerDefaults = {
 };
 
 /**
- * The little a session object borrows from `owner` to run a model: the credentials, the model
- * settings and the redaction secrets. Implemented in role `owner` by the calls today's code already
- * makes, and in role `session` by RPC to `env.AGENT.getByName("owner")`. Secrets are read through
- * this seam at the moment of use and never copied into a session object's own storage.
+ * The little a session object borrows from `owner` to run a model and reach GitHub: the
+ * credentials, the model settings, the redaction secrets and the GitHub App state. Implemented in
+ * role `owner` by the calls today's code already makes, and in role `session` by RPC to
+ * `env.AGENT.getByName("owner")`. Secrets and App state are read through this seam at the moment of
+ * use and never copied into a session object's own storage.
  */
 export interface OwnerServices {
   /** The credential Pi sends with a model request for `providerId`, as its store keeps it. */
@@ -44,6 +47,16 @@ export interface OwnerServices {
   claudeTransport(): Promise<ClaudeTransport>;
   /** Secrets to keep out of transcripts and session tails (credentials.ts `Credentials.secrets`). */
   secrets(): Promise<readonly string[]>;
+  /**
+   * The GitHub App state `owner` holds (github-borrowed.ts `GitHubAppState`), for a session object
+   * to read the App with and never write a copy of.
+   */
+  github(): Promise<GitHubAppState>;
+  /**
+   * The signed-in owner's public commit identity (git-identity.ts `githubNoreplyIdentity`), so a
+   * session object credits the same person on its commits. Null before anyone has signed in.
+   */
+  coauthor(): Promise<GitIdentity | null>;
 }
 
 /**
