@@ -198,14 +198,14 @@ export class Home {
       requestId: crypto.randomUUID(),
       ...options.body,
     });
+
     const text = await created.text();
     const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(text));
 
     if (decoded === undefined)
       throw new Error(`the start answered no JSON object: ${created.status} ${text}`);
 
-    if (created.status !== 201)
-      throw new Error(`the start was refused: ${created.status} ${text}`);
+    if (created.status !== 201) throw new Error(`the start was refused: ${created.status} ${text}`);
 
     const id = decoded["id"];
 

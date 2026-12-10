@@ -211,6 +211,7 @@ import {
   MODEL_PROVIDERS,
   type Connected,
   Speed,
+  ThinkingLevel,
 } from "./models";
 import {
   RETITLE_TOOL_NAME,
@@ -1519,10 +1520,10 @@ const StoredWebClaim = Schema.Struct({
   // Its new workers' settings, when the start named any: written into its own meta with the rest,
   // exactly what `startSession` records for a session `owner` hosts (see `WebSessionMeta`).
   workerModel: Schema.optional(Schema.String),
-  workerThinkingLevel: Schema.optional(Schema.String),
+  workerThinkingLevel: Schema.optional(ThinkingLevel),
   workerSpeed: Schema.optional(Speed),
   workerFallbackModel: Schema.optional(Schema.String),
-  workerFallbackThinkingLevel: Schema.optional(Schema.String),
+  workerFallbackThinkingLevel: Schema.optional(ThinkingLevel),
   workerFallbackSpeed: Schema.optional(Speed),
   workerAutoFallback: Schema.optional(Schema.Boolean),
   startedOn: Schema.optional(
@@ -1630,7 +1631,7 @@ function webCreation(input: CreateWebSession): SessionCreation {
       speed: input.speed ?? DEFAULT_SPEED,
       autoFallback: input.autoFallback ?? DEFAULT_AUTO_FALLBACK,
       ...(input.orchestrator === true && { orchestrator: true }),
-      ...(input.worker ?? {}),
+      ...(input.worker !== undefined && input.worker),
     },
   });
 }
@@ -1667,19 +1668,20 @@ function claimedWebCreation(
       speed: decoded.speed,
       autoFallback: decoded.autoFallback,
       ...(decoded.orchestrator === true && { orchestrator: true }),
-      // SAFETY: `startSession` normalised these against the session's model before the claim (an
-      // `Effort`/`Speed`), and the stored schema keeps them strings for the same reason the
-      // workspace document is `Unknown`: only the object that writes them reads them as that union.
+      // Its new workers' settings, exactly as the claim stored them: the model, the effort and the
+      // speed `startSession` normalised for it, and the worker fallback. A claim whose effort is
+      // not one this build knows does not decode at all, so a repeat is refused rather than run
+      // with a value nothing normalised (see `StoredWebClaim`).
       ...(decoded.workerModel !== undefined && { workerModel: decoded.workerModel }),
       ...(decoded.workerThinkingLevel !== undefined && {
-        workerThinkingLevel: decoded.workerThinkingLevel as Effort,
+        workerThinkingLevel: decoded.workerThinkingLevel,
       }),
       ...(decoded.workerSpeed !== undefined && { workerSpeed: decoded.workerSpeed }),
       ...(decoded.workerFallbackModel !== undefined && {
         workerFallbackModel: decoded.workerFallbackModel,
       }),
       ...(decoded.workerFallbackThinkingLevel !== undefined && {
-        workerFallbackThinkingLevel: decoded.workerFallbackThinkingLevel as Effort,
+        workerFallbackThinkingLevel: decoded.workerFallbackThinkingLevel,
       }),
       ...(decoded.workerFallbackSpeed !== undefined && {
         workerFallbackSpeed: decoded.workerFallbackSpeed,
@@ -4155,7 +4157,11 @@ export class Agent extends DurableObject<Env> {
       const open = await this.ctx.storage.get<string>(webOpenKey(publicId));
 
       if (open === undefined)
-        return { publicId, finished: false, ...(recorded.workspaceId !== undefined && { workspaceId: recorded.workspaceId }) };
+        return {
+          publicId,
+          finished: false,
+          ...(recorded.workspaceId !== undefined && { workspaceId: recorded.workspaceId }),
+        };
     }
 
     // A create that finds its claim resumes from what that claim stores, when its kind can be
@@ -4409,7 +4415,9 @@ export class Agent extends DurableObject<Env> {
    */
   async createWebSession(
     input: CreateWebSession,
-  ): Promise<{ publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }> {
+  ): Promise<
+    { publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }
+  > {
     this.ownerOnly();
 
     // The claim key is `create:<requestId>`, so the id is held to the size the other creation paths

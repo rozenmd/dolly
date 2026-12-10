@@ -1,8 +1,11 @@
 import { env } from "cloudflare:workers";
 import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import type { NewSession } from "../src/models";
 import { mockFetch } from "./titles";
 import { headers, signIn } from "./session";
 import { sessionObjectNameOf } from "./session-id";
@@ -102,29 +105,70 @@ function writesOf(spies: { put: { mock: { calls: readonly unknown[][] } } }): st
   return spies.put.mock.calls.map((call) => putKeys(call).sort());
 }
 
+/** What `POST /api/sessions` answers a created session with: the one shape both homes produce. */
+const StartedSession = Schema.Struct({
+  id: Schema.String,
+  workspaceId: Schema.String,
+  model: Schema.String,
+  thinkingLevel: Schema.String,
+  speed: Schema.String,
+  autoFallback: Schema.Boolean,
+  workerModel: Schema.optional(Schema.String),
+  workerThinkingLevel: Schema.optional(Schema.String),
+  workerSpeed: Schema.optional(Schema.String),
+  workerFallbackModel: Schema.optional(Schema.String),
+  workerFallbackThinkingLevel: Schema.optional(Schema.String),
+  workerFallbackSpeed: Schema.optional(Schema.String),
+  workerAutoFallback: Schema.optional(Schema.Boolean),
+});
+
+/** A start's answer: the session it created, or the refusal it answered instead. */
+const StartAnswer = Schema.Union([StartedSession, Schema.Struct({ error: Schema.String })]);
+
+type StartAnswer = typeof StartAnswer.Type;
+
+/** The session a start created, or the refusal it answered instead. */
+function createdSession(answered: { status: number; body: StartAnswer }) {
+  if (answered.status !== 201 || !("id" in answered.body))
+    throw new Error(`the start was refused: ${JSON.stringify(answered.body)}`);
+
+  return answered.body;
+}
+
+/** The public id a started session answered with, or a failure that names what it said instead. */
+function started(answered: { status: number; body: StartAnswer }): PublicSessionId {
+  const { id } = createdSession(answered);
+
+  // SAFETY: `id` is the public id the start minted, which `PublicSessionId` is the branded form of.
+  return id as PublicSessionId;
+}
+
+/** A conversation id as the branded type `sessionMetadataKey` takes. */
+function conversationId(id: string | number): ConversationId {
+  // SAFETY: `session:<public id>` stores the Pi conversation id `owner` created for it, and a
+  // session object's adoption record names its own conversation: both are conversation ids.
+  return Number(id) as ConversationId;
+}
+
+/** The `session-meta:` key for a conversation id `owner` recorded. */
+const metaKey = (conversation: string | number) => sessionMetadataKey(conversationId(conversation));
+
 /** One start through the route the composer calls. */
-async function start(body: Record<string, unknown> = {}) {
+async function start(body: Partial<typeof NewSession.Type> = {}) {
   const response = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
     body: JSON.stringify({ model: MODEL, ...body }),
   });
 
-  return { status: response.status, body: await response.json<Record<string, unknown>>() };
+  const answer = Option.getOrUndefined(
+    Schema.decodeUnknownOption(Schema.fromJsonString(StartAnswer))(await response.text()),
+  );
+
+  if (answer === undefined) throw new Error(`the start answered no session: ${response.status}`);
+
+  return { status: response.status, body: answer };
 }
-
-/** The public id a started session answered with, or a failure that names what it said instead. */
-function started(answered: { status: number; body: Record<string, unknown> }): PublicSessionId {
-  if (answered.status !== 201)
-    throw new Error(`the start was refused: ${JSON.stringify(answered.body)}`);
-
-  // SAFETY: a created session's `id` is the public id the start minted or found.
-  return String(answered.body["id"]) as PublicSessionId;
-}
-
-/** The session object that hosts `publicId`. */
-const objectFor = (publicId: PublicSessionId) =>
-  env.AGENT.getByName(sessionObjectNameOf(publicId));
 
 /** The conversation a session object adopted. */
 function adoptedConversation(name: string): Promise<number> {
@@ -195,7 +239,7 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
   // `requestId` a client now sends is accepted and ignored.
   expect(id).toHaveLength(12);
   expect(Object.keys(answered.body).sort()).toEqual(START_FIELDS);
-  expect(answered.body["model"]).toBe(MODEL);
+  expect(createdSession(answered).model).toBe(MODEL);
 
   // In `owner` a session is named by its conversation id; the 12-character id is its public alias.
   const conversation = await conversationOf("owner", id);
@@ -204,7 +248,9 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
   // hook records (`recordCreation`) and the list generation it moves, then the put that names the
   // session with its directory record, the workspace it is the first member of, its own metadata,
   // and the list generation that put moves again. Nothing here is this change's.
-  expect(writesOf(spies)).toEqual(mainWrites(id, conversation, answered.body["workspaceId"]));
+  expect(writesOf(spies)).toEqual(
+    mainWrites(id, conversation, createdSession(answered).workspaceId),
+  );
 
   // And nothing of the object home: no claim, no marker, no origin record, no home.
   const keys = await keysOf("owner");
@@ -235,7 +281,7 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
     spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
   ).toEqual([]);
   expect(writesOf(spies)).toEqual(
-    mainWrites(again, againConversation, (await factsOf("owner", again)).workspaceId),
+    mainWrites(again, againConversation, await workspaceIdOf("owner", again)),
   );
 }, 60_000);
 
@@ -245,13 +291,14 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
  * generation: the harness's conversation hook moves it once, and the start's own `sessionsChanged`
  * moves it again.
  */
-function mainWrites(id: string, conversation: unknown, workspaceId: unknown): string[][] {
+function mainWrites(id: string, conversation: string, workspaceId: string): string[][] {
   return [
-    [sessionMetadataKey(conversation as never)],
+    [metaKey(conversation)],
     ["sessions-version", "sessions-version-bump"],
-    [`session-alias:${conversation}`, sessionDirKey(id as never), `session:${id}`],
-    [`workspace:${String(workspaceId)}`],
-    [sessionMetadataKey(conversation as never)],
+    // SAFETY: the id `mainWrites` is given is the public id a start answered with.
+    [`session-alias:${conversation}`, sessionDirKey(id as PublicSessionId), `session:${id}`],
+    [`workspace:${workspaceId}`],
+    [metaKey(conversation)],
     ["sessions-version", "sessions-version-bump"],
   ];
 }
@@ -265,14 +312,14 @@ async function conversationOf(name: string, id: PublicSessionId) {
   return conversation;
 }
 
-/** The metadata `owner` records for one of its sessions, keyed by its conversation id. */
-async function factsOf(name: string, id: PublicSessionId) {
+/** The workspace `owner` records for one of its sessions, keyed by its conversation id. */
+async function workspaceIdOf(name: string, id: PublicSessionId) {
   const conversation = await conversationOf(name, id);
-  const metadata = await stored<SessionMetadata>(name, sessionMetadataKey(conversation as never));
+  const metadata = await stored<SessionMetadata>(name, metaKey(conversation));
 
   if (metadata?.workspaceId === undefined) throw new Error(`no workspace recorded for ${id}`);
 
-  return metadata;
+  return metadata.workspaceId;
 }
 
 it("accepts a requestId on a session owner hosts and ignores it", async () => {
@@ -301,12 +348,12 @@ it("with the web switch on, the start creates a 16-character session in its own 
   // The same answer main's start gives, with a 16-character id: its shape alone says where it lives.
   expect(id).toHaveLength(16);
   expect(Object.keys(answered.body).sort()).toEqual(START_FIELDS);
-  expect(answered.body["model"]).toBe(MODEL);
-  expect(answered.body["workspaceId"]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(createdSession(answered).model).toBe(MODEL);
+  expect(createdSession(answered).workspaceId).toMatch(/^[0-9a-f-]{36}$/);
 
   const home = sessionObjectNameOf(id);
   const conversation = await adoptedConversation(home);
-  const workspaceId = String(answered.body["workspaceId"]);
+  const workspaceId = createdSession(answered).workspaceId;
 
   // Its own object hosts it: the adoption record carries the kind, and its meta is that object's,
   // keyed by its own conversation — the same fields main writes for the workspace it belongs to.
@@ -314,7 +361,7 @@ it("with the web switch on, the start creates a 16-character session in its own 
     await stored<{ kind?: string; publicId: string }>(home, "session-home:adopted"),
   ).toMatchObject({ publicId: id, kind: "web" });
 
-  expect(await stored<SessionMetadata>(home, sessionMetadataKey(conversation as never))).toEqual({
+  expect(await stored<SessionMetadata>(home, metaKey(conversation))).toEqual({
     createdAt: expect.any(Number),
     workspaceId,
     speed: "standard",
@@ -328,7 +375,10 @@ it("with the web switch on, the start creates a 16-character session in its own 
     workspaceId,
   });
   expect(await stored("owner", homeKey(id))).toBe(home);
-  expect(await stored("owner", sessionOriginKey(id))).toEqual({ kind: "web", at: expect.any(Number) });
+  expect(await stored("owner", sessionOriginKey(id))).toEqual({
+    kind: "web",
+    at: expect.any(Number),
+  });
 
   const keys = await keysOf("owner");
 
@@ -349,9 +399,7 @@ it("with the web switch on, the start creates a 16-character session in its own 
   });
 
   // Its row is the object's own first push, and it reaches the sidebar as a local start's does.
-  await expect
-    .poll(() => owner().remoteFact(id), { timeout: 20_000, interval: 100 })
-    .toBeDefined();
+  await expect.poll(() => owner().remoteFact(id), { timeout: 20_000, interval: 100 }).toBeDefined();
 
   const listed = (await owner().sessions()).find((row) => row.id === id);
 
@@ -369,7 +417,7 @@ it("keeps the owner's worker settings on the session in either home", async () =
     workerThinkingLevel: "high",
     workerSpeed: "fast",
     workerAutoFallback: false,
-  };
+  } satisfies Partial<typeof NewSession.Type>;
 
   // `owner`-hosted first: the fields are the session's own metadata, and the answer echoes them.
   const local = await start(worker);
@@ -390,9 +438,9 @@ it("keeps the owner's worker settings on the session in either home", async () =
   const home = sessionObjectNameOf(id);
   const conversation = await adoptedConversation(home);
 
-  expect(await stored<SessionMetadata>(home, sessionMetadataKey(conversation as never))).toEqual({
+  expect(await stored<SessionMetadata>(home, metaKey(conversation))).toEqual({
     createdAt: expect.any(Number),
-    workspaceId: String(web.body["workspaceId"]),
+    workspaceId: createdSession(web).workspaceId,
     speed: "standard",
     autoFallback: true,
     ...worker,
@@ -550,20 +598,15 @@ it("starts an orchestrator in owner whatever the orchestrator switch says", asyn
     orchestrator: true,
   });
   expect(
-    await stored<SessionMetadata>(
-      "owner",
-      sessionMetadataKey((await conversationOf("owner", id)) as never),
-    ),
-  ).toMatchObject({ orchestrator: true, workspaceId: answered.body["workspaceId"] });
+    await stored<SessionMetadata>("owner", metaKey(await conversationOf("owner", id))),
+  ).toMatchObject({ orchestrator: true, workspaceId: createdSession(answered).workspaceId });
 }, 60_000);
 
 it("creates the chief of staff in owner with the web switch on", async () => {
   await switchWeb(true);
 
-  const chief = await runInDurableObject(owner(), (agent) =>
-    // SAFETY: the chief is created lazily from the list path, and this is its one creator.
-    (agent as unknown as { ensureChief(): Promise<ChiefRecord | undefined> }).ensureChief(),
-  );
+  // Its one creator, from the list path: called directly here so the test owns when it runs.
+  const chief = await runInDurableObject(owner(), (agent) => agent["ensureChief"]());
 
   expect(chief).toBeDefined();
 
@@ -584,18 +627,21 @@ it("joins the workspace a web session created, and one an owner-hosted session c
   const first = await start({
     workspace: { repository: "octo/app", ref: "main", networkHosts: ["example.com"] },
   });
-  const workspaceId = String(first.body["workspaceId"]);
+
+  const firstId = started(first);
+
+  const workspaceId = createdSession(first).workspaceId;
 
   const spies = await countStorage();
   const joined = started(await start({ workspaceId }));
 
   // The same workspace, inherited from the record the first start wrote: no `workspace:` record is
   // created, and no source record is rewritten.
-  expect(joined).not.toBe(String(first.body["id"]));
+  expect(joined).not.toBe(firstId);
   expect(
     await stored<SessionMetadata>(
       sessionObjectNameOf(joined),
-      sessionMetadataKey((await adoptedConversation(sessionObjectNameOf(joined))) as never),
+      metaKey(await adoptedConversation(sessionObjectNameOf(joined))),
     ),
   ).toMatchObject({ workspaceId });
   expect(await workspaceOf(sessionObjectNameOf(joined))).toMatchObject({
@@ -613,7 +659,7 @@ it("joins the workspace a web session created, and one an owner-hosted session c
   await switchWeb(false);
 
   const local = await start({ workspace: { repository: "octo/local" } });
-  const localWorkspace = String(local.body["workspaceId"]);
+  const localWorkspace = createdSession(local).workspaceId;
 
   await switchWeb(true);
 
@@ -636,7 +682,9 @@ it("refuses an unknown workspace before it claims anything", async () => {
   expect(spies.put.mock.calls).toEqual([]);
   expect(spies.delete.mock.calls).toEqual([]);
   expect(
-    spies.get.mock.calls.map(getKeys).filter((read) => read.some((key) => key.startsWith("create:"))),
+    spies.get.mock.calls
+      .map(getKeys)
+      .filter((read) => read.some((key) => key.startsWith("create:"))),
   ).toEqual([]);
 }, 60_000);
 
@@ -680,7 +728,10 @@ function fakeProvider(input: RequestInfo | URL) {
   };
 
   const events = [
-    { type: "response.created", response: { id: "resp_web_start", status: "in_progress", output: [] } },
+    {
+      type: "response.created",
+      response: { id: "resp_web_start", status: "in_progress", output: [] },
+    },
     { type: "response.output_item.done", output_index: 0, item },
     {
       type: "response.completed",

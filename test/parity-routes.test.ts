@@ -224,7 +224,9 @@ forEachHome(
     const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
       title: "Parity rename",
     });
+
     const archived = await read(home, `/api/sessions/${home.publicId}`, "PUT", { archived: true });
+
     const settings = await read(home, `/api/sessions/${home.publicId}/settings`, "PUT", {
       thinkingLevel: "high",
     });
