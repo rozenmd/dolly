@@ -694,7 +694,10 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     ok: true,
     session: { id: local },
     messages: expect.arrayContaining([
-      expect.objectContaining({ role: "user", text: expect.stringContaining("Do the local thing") }),
+      expect.objectContaining({
+        role: "user",
+        text: expect.stringContaining("Do the local thing"),
+      }),
       expect.objectContaining({ role: "assistant", text: "Local child done" }),
     ]),
   });
