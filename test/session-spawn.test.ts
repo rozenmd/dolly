@@ -425,7 +425,7 @@ it("begins a worker's title redacted before it is cut, so its row holds no fragm
   const fragment = secret.slice(0, 10);
   const parent = await createSession();
   const spawned = await spawnChild(parent, prompt);
-  const home = sessionObjectName(spawned.id);
+  const home = sessionObjectNameOf(spawned.id);
   const conversation = await adoptedConversationOf(home);
 
   // The title its own object began it with: the one its sidebar row is built from, redacted

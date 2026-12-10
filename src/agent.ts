@@ -11359,10 +11359,15 @@ export class Agent extends DurableObject<Env> {
       // that failed or ran past the deadline — none of which is an empty transcript.
       remoteTail: async (session: string, window: TranscriptWindow) => {
         // The home must be the object the id names, as `sessionFacts` checks on a push: a home
-        // recorded for something else must not read another session's transcript here.
-        const home = await this.ctx.storage.get<string>(homeKey(session));
+        // recorded for something else must not read another session's transcript here. Only a
+        // public id names an object, so an id of any other form has no home to check.
+        const publicId = parsePublicId(session);
 
-        if (home !== sessionObjectName(session)) return undefined;
+        if (publicId === undefined) return undefined;
+
+        const home = await this.ctx.storage.get<string>(homeKey(publicId));
+
+        if (home !== sessionObjectName(publicId)) return undefined;
 
         const stub = this.env.AGENT.getByName(home);
 
