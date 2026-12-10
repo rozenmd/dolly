@@ -2038,6 +2038,12 @@ export class Agent extends DurableObject<Env> {
   private readonly webOpen = new Set<string>();
   /** Where the last repair pass stopped in the marker list, so a page that never drains is still walked. */
   private webRepairAfter: string | undefined;
+  /**
+   * A marker this instance found at its start and no pass has looked at yet. `webOpen` is only what
+   * this instance wrote, so a create that finishes must not clear the deadline such a marker set: the
+   * pass itself is what decides, once it has listed the page and knows what is left.
+   */
+  private webRepairFromStartup = false;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
 
@@ -3690,7 +3696,9 @@ export class Agent extends DurableObject<Env> {
    *   past it, and the pass says its page was full so the alarm keeps it armed for the next one;
    * - the deadline is set by a create (before its claim is written) and by an instance start that finds
    *   a marker, and it is part of `arm`'s own deadline list, so the end of an alarm pass cannot drop it.
-   *   A pass that finds nothing open clears it;
+   *   A marker a start probe found is due at once and only a pass may clear it — a create that finishes
+   *   first must not, because that marker is not in the set the create wrote. A pass that leaves nothing
+   *   open clears it;
    * - a marker whose claim is missing, or whose claim this build cannot decode, is skipped and logged
    *   once per instance, never rewritten or deleted, and counted for nobody: it cannot keep the alarm
    *   armed for ever, and a later build can still read it.
@@ -3699,6 +3707,10 @@ export class Agent extends DurableObject<Env> {
    * alarm knows whether there is anything left to try again.
    */
   private async repairWebCreations(): Promise<WebRepairPass> {
+    // This pass is the one that looked: from here on, what is open is what its page found and what this
+    // instance wrote, not a marker it only knew about from a start probe.
+    this.webRepairFromStartup = false;
+
     const open = await this.ctx.storage.list<string>({
       prefix: WEB_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
@@ -3778,7 +3790,9 @@ export class Agent extends DurableObject<Env> {
    * it while it is set — including the one at the end of the alarm pass that ran the repair.
    */
   private async armWebCreationRepair() {
-    this.webRepairAt = Date.now() + WEB_CREATION_REPAIR_MS;
+    // Never later than it already is: a marker a start probe found is due now, and a create must not push
+    // that repair a window out from under it.
+    this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
 
     await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
   }
@@ -4159,7 +4173,9 @@ export class Agent extends DurableObject<Env> {
     // this instance wrote is still open: drop it here, and the next alarm pass costs nothing at all.
     this.webOpen.delete(webOpenKey(publicId));
 
-    if (this.webOpen.size === 0) this.webRepairAt = undefined;
+    // A marker found at startup is not in that set, and only a pass may decide it is finished: clearing
+    // the deadline here would strand a creation this instance never looked at.
+    if (this.webOpen.size === 0 && !this.webRepairFromStartup) this.webRepairAt = undefined;
 
     return { publicId };
   }
@@ -6799,7 +6815,10 @@ export class Agent extends DurableObject<Env> {
         this.ctx.storage.list({ prefix: WEB_OPEN_PREFIX, limit: 1 }),
       );
 
-      if (open.size > 0) this.webRepairAt = Date.now();
+      if (open.size > 0) {
+        this.webRepairAt = Date.now();
+        this.webRepairFromStartup = true;
+      }
     }
 
     yield* this.arm({ active: true });
@@ -9358,10 +9377,11 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
-              // Something was still open, or the page was full and may hide more: the next window
-              // continues it. A pass that finished everything stands down until a create schedules its
-              // own deadline.
-              if (pass.unfinished > 0 || pass.more) this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
+              // Something is still open — this page left it so, an earlier page in the same sweep did,
+              // or the page was full and may hide more: the next window continues from the cursor. A pass
+              // that finished everything stands down until a create schedules its own deadline.
+              if (pass.unfinished > 0 || pass.more || this.webOpen.size > 0)
+                this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
             }
           }
 

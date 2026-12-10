@@ -889,7 +889,7 @@ it("walks past a page of open markers that cannot drain, so a later one still fi
 
   const realAdopt = Agent.prototype.adopt;
 
-  vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+  const stuckAdopt = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
     this: Agent,
     input: Parameters<Agent["adopt"]>[0],
   ) {
@@ -898,21 +898,134 @@ it("walks past a page of open markers that cannot drain, so a later one still fi
       : realAdopt.call(this, input);
   });
 
-  // One pass reads its page (eight) and stops; the page was full and one creation stayed open, so the
-  // next pass continues after it and finds the ninth.
-  const first = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+  /** One alarm pass, as production runs it, answering the repair deadline the pass left behind. */
+  const alarm = () =>
+    runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = Date.now() - 1;
 
-  expect(first).toEqual({ unfinished: 1, more: true });
+      await agent.alarm();
 
-  const second = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+      return agent["webRepairAt"];
+    });
 
-  expect(second).toEqual({ unfinished: 0, more: false });
+  const open = async () =>
+    (await keysOf("owner")).filter((key) => key.startsWith("create-open:")).sort();
 
-  // The ninth is published and its marker gone; the stuck one is still exactly where it was.
-  expect(await removed("owner", markers[0] ?? "")).toBe(false);
-  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([
-    markers[0],
-  ]);
+  // The first pass reads its page (eight), finishes seven and leaves the stuck one; the ninth is past the
+  // page, so it is still open too.
+  expect(await alarm()).toEqual(expect.any(Number));
+  expect(await open()).toEqual([markers[0], markers[8] ?? ""]);
+
+  // The second pass continues after that page and finds the ninth, whose creation finishes and whose
+  // marker goes. The stuck one is still open, so the deadline stays: a pass that ended on a short page
+  // must not strand a marker an earlier page left.
+  expect(await alarm()).toEqual(expect.any(Number));
+  expect(await open()).toEqual([markers[0]]);
+
+  // The object answers again: the third pass, from the top of the prefix, finishes it and stands down.
+  stuckAdopt.mockRestore();
+
+  expect(await alarm()).toBeUndefined();
+  expect(await open()).toEqual([]);
+}, 60_000);
+
+it("keeps a repair deadline a start probe set, though a create finishes first", async () => {
+  await switchWebOn();
+
+  // One creation dies at its adoption and leaves its marker open.
+  const notReady = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
+    error: "the session object is not ready",
+  });
+
+  notReady.mockRestore();
+
+  const markers = (await keysOf("owner")).filter((key) => key.startsWith("create-open:"));
+
+  expect(markers).toHaveLength(1);
+
+  const stranded = (markers[0] ?? "").slice("create-open:".length);
+
+  // An eviction: the instance that knew that marker is gone, and only the start probe can find it again.
+  await abortAllDurableObjects();
+
+  // A second creation wakes the new instance (whose probe finds the stranded marker and makes the repair
+  // due now) and finishes before any repair pass. Finishing it empties the set of markers *this* instance
+  // wrote — which must not take the deadline the probe set with it.
+  const settled = created(await createWebSession({ requestId: crypto.randomUUID() }));
+
+  await expect
+    .poll(async () => (await owner().remoteFact(settled)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // The deadline the probe set survives that create and fires on its own: the stranded creation is
+  // finished and published without another restart and without a caller asking for it again.
+  await expect
+    .poll(async () => (await owner().remoteFact(stranded ?? "")) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  expect(await removed("owner", markers[0] ?? "")).toBe(true);
+}, 60_000);
+
+it("keeps the repair armed when an earlier page of the same sweep left a marker open", async () => {
+  await switchWebOn();
+
+  // Eight creations that die at their adoption: exactly one full page of open markers.
+  const notReady = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  for (let attempt = 0; attempt < 8; attempt += 1)
+    expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
+      error: "the session object is not ready",
+    });
+
+  notReady.mockRestore();
+
+  const markers = (await keysOf("owner")).filter((key) => key.startsWith("create-open:")).sort();
+
+  expect(markers).toHaveLength(8);
+
+  const stuck = markers[0]?.slice("create-open:".length);
+
+  if (stuck === undefined) throw new Error("no open marker was written");
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const stuckAdopt = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: Parameters<Agent["adopt"]>[0],
+  ) {
+    return input.publicId === stuck
+      ? Promise.resolve({ error: "the session object is not ready" })
+      : realAdopt.call(this, input);
+  });
+
+  const alarm = () =>
+    runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = Date.now() - 1;
+
+      await agent.alarm();
+
+      return agent["webRepairAt"];
+    });
+
+  // The first pass finishes seven of its page and leaves the stuck one: another pass is due.
+  expect(await alarm()).toEqual(expect.any(Number));
+
+  // The second pass finds nothing past that page at all. Its own answer is "nothing unfinished", but the
+  // marker the earlier page left is still open, so the deadline it would clear is the one thing that
+  // would strand it: it stays armed.
+  expect(await alarm()).toEqual(expect.any(Number));
+
+  // The object answers again, and the pass from the top of the prefix finishes it.
+  stuckAdopt.mockRestore();
+
+  expect(await alarm()).toBeUndefined();
+  expect(await removed("owner", markers[0] ?? "")).toBe(true);
 }, 60_000);
 
 it("answers the row route for a web session as a root row, the same on both paths", async () => {
