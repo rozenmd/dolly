@@ -134,6 +134,8 @@ class FakeRemote implements RemoteSessions {
   failure?: string;
   /** When set, `status` throws: a child whose object cannot be reached. */
   statusFailure?: string;
+  /** When set, `publish` throws: the child restarted before it could mark itself begun. */
+  publishFailure?: string;
   /** When set, `status` waits for it: a remote object slow to answer. */
   statusHeld?: Promise<void>;
   /** Called at the start of every `status`: a test's chance to land a facts push mid-read. */
@@ -152,6 +154,7 @@ class FakeRemote implements RemoteSessions {
   readonly deliveries: { publicId: string; requestId: string; content: string }[] = [];
   readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
   readonly stopped: string[] = [];
+  readonly published: string[] = [];
 
   async enabled(parentPublicId: () => Promise<string>) {
     this.calls.push("enabled");
@@ -218,6 +221,14 @@ class FakeRemote implements RemoteSessions {
     this.stopped.push(publicId);
 
     return { ok: this.stopFor ? this.stopFor(publicId) : this.stopAnswer };
+  }
+
+  async publish(publicId: string) {
+    this.calls.push("publish");
+
+    if (this.publishFailure) throw new Error(this.publishFailure);
+
+    this.published.push(publicId);
   }
 }
 
@@ -439,8 +450,10 @@ it("creates the child in its own session object when the setting is on, and reco
     remote: true,
   });
 
-  // Everything the local path resolves is computed here too, and handed to the child's object.
-  expect(remote.calls).toEqual(["enabled", "create"]);
+  // Everything the local path resolves is computed here too, and handed to the child's object;
+  // publication is the separate step after the parent's registry commit, never before it.
+  expect(remote.calls).toEqual(["enabled", "create", "publish"]);
+  expect(remote.published).toEqual([result.taskId]);
 
   const [input] = remote.creates;
 
@@ -485,6 +498,44 @@ it("creates the child in its own session object when the setting is on, and reco
 
   // Nothing was created here: the child's conversation, workspace and prompt are its own object's.
   expect(await conversationCount()).toEqual(before);
+});
+
+it("reports a failed publication, and the retry publishes the recorded child", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  remote.publishFailure = "the child object restarted before it marked itself begun";
+
+  // The registry commit already happened, so this cannot answer success: the child would stay
+  // unlisted for good. The failure is the caller's to retry, with the same request id.
+  await expect(
+    withCoordination(
+      remote,
+      (coordination) => spawnFrom(coordination, conversation, "tool:publish-fail"),
+      depsFor(conversation),
+    ),
+  ).rejects.toThrow("the child object restarted before it marked itself begun");
+
+  expect(remote.creates).toHaveLength(1);
+  expect(await childrenOfParent(conversation)).toMatchObject({
+    "tool:publish-fail": { id: "remote-1", remote: true },
+  });
+
+  // The retry finds the recorded entry, publishes it, and starts no second child or first turn.
+  remote.publishFailure = undefined;
+
+  const retried = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:publish-fail"),
+    depsFor(conversation),
+  );
+
+  expect(retried).toMatchObject({ ok: true, taskId: "remote-1", remote: true });
+  expect(remote.creates).toHaveLength(1);
+  expect(remote.published).toEqual(["remote-1"]);
 });
 
 it("spawns remotely only from listed parents when the setting names an allowlist", async () => {
@@ -1908,12 +1959,22 @@ it("keeps a completion that lands while a wait is being registered, and wakes on
     let buffered: Promise<boolean> | undefined;
 
     // The registration's own read still says running (it was taken before the end) and the
-    // completion push lands while it is in flight: the window a wait must not lose.
+    // completion push lands while it is in flight: the window a wait must not lose. The push
+    // records the conversation, not a task id (a registration has none yet), so the wake must
+    // still be buffered for this registration and delivered when it installs.
     remote.onStatus = () => {
-      buffered ??= waiter.remoteTurnEnded({
-        child: child.taskId,
-        read: async () => ({ state: "idle", lastAssistant: "Ended mid-read", tail: [] }),
-      });
+      buffered ??= (async () => {
+        const only = await waiter.remoteWaitConversations(child.taskId);
+
+        expect(only).toEqual([String(conversation)]);
+
+        return waiter.remoteTurnEnded({
+          child: child.taskId,
+          cutoff: Date.now(),
+          only,
+          read: async () => ({ state: "idle", lastAssistant: "Ended mid-read", tail: [] }),
+        });
+      })();
     };
 
     const result = await waiter.waitFor(

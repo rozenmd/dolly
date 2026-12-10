@@ -265,7 +265,10 @@ const REMOTE_IDLE_LOOKUPS = 10;
  * for that registration — and only for it — so it is neither lost nor handed to a later wait, and
  * a delayed read can never wake a replacement: the commit requires the exact task id named here.
  */
-type RemoteWaiter = { task: string } | { provisional: string };
+type RemoteWaiter =
+  | { task: string }
+  /** `since` is when the registration began reading: a stop stored before it is a later turn's. */
+  | { provisional: string; since: number };
 
 type RemoteWaiters = Map<string, Map<ConversationId, RemoteWaiter>>;
 
@@ -1935,6 +1938,24 @@ export class CiWaiter {
   }
 
   /**
+   * The conversations with a `session_turn` wait naming `child` right now: the eligible set
+   * `owner` records with a stopped push, so a replay of it cannot wake a wait registered later.
+   * A registration still reading its children is included (it has no task yet, but it is the same
+   * wait, and its completion is buffered for it); the conversation, not the task, is what a
+   * registration keeps across provisional and installed. The lookup is in memory once this
+   * instance has built its index (one snapshot read when it is cold), the same read
+   * `remoteTurnEnded` makes when a wait exists.
+   */
+  async remoteWaitConversations(child: string): Promise<readonly string[]> {
+    const watched = await this.remotesWatched();
+    const waiters = watched.get(child);
+
+    if (waiters === undefined) return [];
+
+    return [...waiters.keys()].map(String);
+  }
+
+  /**
    * A remote child stopped running (its own object pushed facts saying so): wake every wait that
    * named it, and answer whether one was woken. The lookup is in memory once this instance has
    * built its index, so a push for an id nobody watches costs no read, write or RPC — and `read`
@@ -1944,82 +1965,113 @@ export class CiWaiter {
    * and consumed when it installs the wait (`waitForSession`), so a push in that window is never
    * lost. The task id captured here is required by the commit, so a read that finishes after the
    * parent replaced its wait wakes nothing.
+   *
+   * `cutoff` and `only` are what the stopped push was stored with (`owner`'s clock and the
+   * conversations whose waits named the child then): a wait registered after it, or a
+   * conversation that was not among them, is waiting for a later turn, and replaying the stop
+   * (to finish a wake the first attempt could not confirm) must leave it alone. Its own status
+   * read already handles an idle child. A registration that was still reading its children when
+   * the push was stored is among them — it is the same wait, which is why the conversation is
+   * recorded rather than the task id it may not have had yet — and its `since` keeps a later
+   * registration in the same conversation out. Absent (a push stored before they existed) wakes
+   * whoever waits now, as it always did.
+   *
+   * A step that fails throws rather than answering "nothing was woken": the caller reports it to
+   * the session object, which resends the push, and the task id makes that resend a no-op for a
+   * wait this call already woke.
    */
   async remoteTurnEnded(input: {
     child: string;
     read: () => Promise<RemoteStatus>;
+    cutoff?: number;
+    only?: readonly string[];
   }): Promise<boolean> {
+    const watched = await this.remotesWatched();
+    const waiters = watched.get(input.child);
+
+    if (waiters === undefined || waiters.size === 0) return false;
+
+    // The waits this push names, captured BEFORE the read: a wait the parent replaces while the
+    // read is in flight must not be woken for the turn that wait no longer watches.
+    const named = Array.from(waiters.entries());
+
+    if (named.length === 0) return false;
+
+    let status: RemoteStatus | undefined;
+    let readError: string | undefined;
+
     try {
-      const watched = await this.remotesWatched();
-      const waiters = watched.get(input.child);
-
-      if (waiters === undefined || waiters.size === 0) return false;
-
-      // The waits this push names, captured BEFORE the read: a wait the parent replaces while the
-      // read is in flight must not be woken for the turn that wait no longer watches.
-      const named = Array.from(waiters.entries());
-
-      if (named.length === 0) return false;
-
-      let status: RemoteStatus | undefined;
-      let readError: string | undefined;
-
-      try {
-        status = await input.read();
-      } catch (error) {
-        readError = error instanceof Error ? error.message : String(error);
-      }
-
-      const at = this.now();
-
-      const wake: Omit<RemoteWake, "child"> = {
-        ...(status !== undefined && { status }),
-        ...(readError !== undefined && { readError }),
-        at,
-      };
-
-      let woke = false;
-
-      for (const [conversationId, namedWaiter] of named) {
-        if ("provisional" in namedWaiter) {
-          // A registration was reading its children when this push arrived: keep the completion
-          // for that registration only. If it has installed a task meanwhile, wake that now;
-          // whichever happens first, the commit requires the task id, so one wake is delivered.
-          this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
-
-          const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
-
-          if (
-            installed !== undefined &&
-            "task" in installed &&
-            (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
-              undefined
-          ) {
-            this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
-            woke = true;
-          }
-
-          continue;
-        }
-
-        if (
-          (await this.replaceWithWake(conversationId, input.child, namedWaiter.task, wake)) !==
-          undefined
-        ) {
-          woke = true;
-
-          continue;
-        }
-
-        // No wait of that conversation watches the child any more (finished, cancelled or
-        // replaced): drop it, so the next push for that id is one lookup again.
-        this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
-      }
-
-      return woke;
-    } catch {
-      return false;
+      status = await input.read();
+    } catch (error) {
+      readError = error instanceof Error ? error.message : String(error);
     }
+
+    const at = this.now();
+
+    const wake: Omit<RemoteWake, "child"> = {
+      ...(status !== undefined && { status }),
+      ...(readError !== undefined && { readError }),
+      at,
+    };
+
+    let woke = false;
+
+    for (const [conversationId, namedWaiter] of named) {
+      if ("provisional" in namedWaiter) {
+        // A conversation this push did not name is a later turn's wait, and one that began after
+        // the stop was stored is too: leave it (and its buffered-wake slot) alone. A registration
+        // this push did name is owed the completion, whether it installed its task yet or not.
+        if (input.only !== undefined && !input.only.includes(String(conversationId))) continue;
+
+        if (input.cutoff !== undefined && namedWaiter.since > input.cutoff) continue;
+
+        // A registration was reading its children when this push arrived: keep the completion
+        // for that registration only. If it has installed a task meanwhile, wake that now;
+        // whichever happens first, the commit requires the task id, so one wake is delivered.
+        this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
+
+        const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
+
+        // No cutoff here: this registration began before it, and only installed its task after
+        // the reads, so the buffered wake is the one it is owed.
+        if (
+          installed !== undefined &&
+          "task" in installed &&
+          (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
+            undefined
+        ) {
+          this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
+          woke = true;
+        }
+
+        continue;
+      }
+
+      // A conversation the stopped push did not name is a later turn's wait: leave it watching.
+      if (input.only !== undefined && !input.only.includes(String(conversationId))) continue;
+
+      const replaced = await this.replaceWithWake(
+        conversationId,
+        input.child,
+        namedWaiter.task,
+        wake,
+        input.cutoff,
+      );
+
+      if (replaced === "later") continue;
+
+      if (replaced !== undefined) {
+        woke = true;
+
+        continue;
+      }
+
+      // No wait of that conversation watches the child any more (finished, cancelled or
+      // replaced): drop it, so the next push for that id is one lookup again.
+      this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
+    }
+
+    return woke;
   }
 
   /**
@@ -2067,13 +2119,16 @@ export class CiWaiter {
   /**
    * Replace the wait that `expected` names with a wake carrying `wake`, in one commit against the
    * waiter's conversation. Returns undefined when that exact wait is no longer current (finished,
-   * cancelled or replaced meanwhile), so a stale entry or a delayed read never delivers a wake.
+   * cancelled or replaced meanwhile), so a stale entry or a delayed read never delivers a wake;
+   * `"later"` when it is current but was registered after `cutoff`, a later turn's wait that a
+   * replayed stop must leave watching; and the replaced task otherwise.
    */
   private async replaceWithWake(
     conversationId: ConversationId,
     child: string,
     expected: string,
     wake: Omit<RemoteWake, "child">,
+    cutoff?: number,
   ) {
     const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
 
@@ -2090,6 +2145,10 @@ export class CiWaiter {
         !(current.target.remote ?? []).includes(child)
       )
         return undefined;
+
+      // A wait registered after this stop was stored belongs to a later turn. Its own status
+      // read already handled an idle child; a running one is waiting for the turn that matters.
+      if (cutoff !== undefined && current.createdAt > cutoff) return "later";
 
       // The ids this wake leaves for whatever waits next: the woken one is never watched again by
       // this wait, so a second push for it can't replace the wake before it is delivered.
@@ -2131,7 +2190,7 @@ export class CiWaiter {
       return { previous, next: String(next) };
     }, BACKGROUND_CONTEXT);
 
-    if (replaced === undefined) return undefined;
+    if (replaced === undefined || replaced === "later") return replaced;
 
     // The old task is a sleep or an in-memory watch: replaced, as a webhook nudges a CI wait.
     await this.harness.abortTask(replaced.previous, BACKGROUND_CONTEXT).catch(() => {});
@@ -2287,7 +2346,7 @@ export class CiWaiter {
     if (watching)
       for (const id of remotes)
         if (!watching.get(id)?.has(conversationId)) {
-          rememberRemoteWaiter(watching, id, conversationId, { provisional: token });
+          rememberRemoteWaiter(watching, id, conversationId, { provisional: token, since: now });
           provisional.push(id);
         }
 
