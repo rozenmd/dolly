@@ -92,6 +92,7 @@ import {
   READ_ONLY_REFUSAL,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
+  GITHUB_WORKSPACE_ACTIONS,
   selectRepository,
   workspaceSandboxes,
   workspacePrompt,
@@ -5297,8 +5298,15 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** Bot author and committer plus the owner co-author, for sandbox commands that may commit. */
-  private async agentGitEnv() {
+  /**
+   * Bot author and committer plus the owner co-author, for sandbox commands that may commit. The
+   * App record and the owner this read are `owner`'s, so a session object — which holds neither —
+   * asks the control plane for the environment rather than committing as the checkout's default
+   * identity.
+   */
+  private async agentGitEnv(): Promise<Record<string, string>> {
+    if (this.role === "session") return this.env.AGENT.getByName("owner").gitIdentityEnv();
+
     const bot = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.botIdentity).pipe(
         Effect.orElseSucceed(() => null),
@@ -5307,6 +5315,16 @@ export class Agent extends DurableObject<Env> {
     );
 
     return agentGitIdentityEnv(bot, await this.commitCoauthor());
+  }
+
+  /**
+   * The environment a sandbox command commits with (`agentGitEnv`), for a session object: it holds
+   * no App configuration, and copying it there is not what lending means. Owner-only.
+   */
+  gitIdentityEnv(): Promise<Record<string, string>> {
+    this.ownerOnly();
+
+    return this.agentGitEnv();
   }
 
   private githubRun<A>(program: Effect.Effect<A, OperationError, GitHub | GitHubAuth>) {
@@ -6667,9 +6685,31 @@ export class Agent extends DurableObject<Env> {
     if (!READ_ONLY_WORKSPACE_ACTIONS.has(input.action) && (await this.isReadOnly(id)))
       return { ok: false, code: "read_only", message: READ_ONLY_REFUSAL };
 
+    // What this object cannot do for itself yet: resolving a repository and opening a pull request
+    // read `owner`'s GitHub App record from the storage of the object that asks, and a session
+    // object holds none (lending it over RPC is another change). Refused before any sandbox work,
+    // because `open_pull_request` pushes first: a push that published the branch before the pull
+    // request could be opened would leave the two apart.
+    if (this.role === "session" && GITHUB_WORKSPACE_ACTIONS.has(input.action))
+      return {
+        error:
+          "Changing the repository or opening a pull request is not available for this session yet",
+      };
+
     if (input.action === "diagnostics" || input.action === "restart") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
       const active = activeWorkspace(state, this.publicIdFor(id));
+
+      // A worker that shares its parent's checkout works in the parent's sandbox
+      // (`workspace.ts`'s sandboxFor): restarting it would destroy a container, and discard the
+      // unsaved work, of a session that did not ask. A caller resetting the shared checkout can
+      // target the session that owns it.
+      if (input.action === "restart" && this.role === "session" && state?.sharedWith !== undefined)
+        return {
+          error:
+            "This session works in another session's checkout; restart that session's workspace instead",
+        };
+
       const sandbox = this.env.SANDBOX.getByName(active?.sandboxId ?? this.publicIdFor(id));
 
       if (input.action === "diagnostics") return sandbox.diagnostics();

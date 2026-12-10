@@ -220,17 +220,22 @@ function queueHere(name: string, content: string, ownerInput = false) {
   });
 }
 
-/** Record a checkout in the object's own conversation, as `begin` does for a spawn. */
-function checkout(name: string, publicId: string) {
+/**
+ * Record a checkout in the object's own conversation, as `begin` does for a spawn. `sharedWith` is
+ * the session whose sandbox it lives in: what a worker spawned without isolation gets.
+ */
+function checkout(name: string, publicId: string, sharedWith?: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
 
     if (adopted === undefined) throw new Error("the session object adopted no conversation");
 
     await agent["harness"].commit(async (tx) => {
-      Object.assign(await tx.doc(ConversationWorkspace, adopted.conversation), {
-        config: workspaceConfig({ repository: "octocat/project" }, publicId),
-      });
+      const state = await tx.doc(ConversationWorkspace, adopted.conversation);
+
+      state.config = workspaceConfig({ repository: "octocat/project" }, publicId);
+
+      if (sharedWith !== undefined) state.sharedWith = sharedWith;
     }, BACKGROUND_CONTEXT);
   });
 }
@@ -689,6 +694,82 @@ it("serves the queue, the scheduler, the wait and the workspace from its own con
   expect(await stub.ciWait(other)).toBeUndefined();
   expect(await stub.cancelCiWait(other)).toBeUndefined();
   expect(await stub.workspace(other, { action: "status" })).toEqual({ error: "Session not found" });
+}, 30_000);
+
+it("refuses the workspace actions a session object cannot do, before any sandbox work", async () => {
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await checkout(name, publicId);
+
+  // The GitHub App these read is `owner`'s and this object holds none of it: each answers plainly
+  // rather than failing inside a repository lookup, or after a push for a pull request that could
+  // not then be opened (so no branch is published here either).
+  for (const input of [
+    { action: "checkout", repository: "octocat/other" },
+    { action: "attach", repository: "octocat/other" },
+    { action: "open_pull_request", title: "Move the fixtures", body: "A body" },
+  ] as const)
+    expect(await stub.workspace(publicId, input), input.action).toEqual({
+      error:
+        "Changing the repository or opening a pull request is not available for this session yet",
+    });
+
+  // A checkout of its own is its sandbox to reset.
+  expect(
+    await stub.workspace(publicId, { action: "restart", discardUncheckpointed: true }),
+  ).toMatchObject({ restarted: true });
+
+  // A checkout it shares with another session lives in that session's sandbox (`sandboxFor`): a
+  // restart here would destroy a container, and discard unsaved work, of a session that did not
+  // ask. That session is the one to target.
+  const parent = crypto.randomUUID();
+
+  await checkout(name, publicId, parent);
+
+  expect(
+    await stub.workspace(publicId, { action: "restart", discardUncheckpointed: true }),
+  ).toEqual({
+    error:
+      "This session works in another session's checkout; restart that session's workspace instead",
+  });
+
+  // Reading the shared checkout stays available: only resetting another session's sandbox does not.
+  expect(await stub.workspace(publicId, { action: "diagnostics" })).toMatchObject({
+    running: false,
+  });
+}, 30_000);
+
+it("commits with the owner's git identity, not the checkout's default", async () => {
+  // The App's bot user is resolved through GitHub's API; answer it with an id.
+  mockFetch(async () => Response.json({ id: 7 }));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // The identity is `owner`'s to compute: a session object holds no App record, so it cannot answer
+  // for itself.
+  expect(await refusal(stub.gitIdentityEnv())).toContain("owner only");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("github:connected", {
+      app: { id: 1, slug: "dolly-test", pem: "pem", owner: { login: "octocat" } },
+    }),
+  );
+
+  // A commit made here is authored and committed by the installed App's bot, as one made in
+  // `owner` is, rather than falling back to the checkout's `Dolly <dolly@users.noreply.github.com>`.
+  // This is the environment a sandbox command in this object is handed.
+  expect(await runInDurableObject(stub, (agent) => agent["agentGitEnv"]())).toMatchObject({
+    GIT_AUTHOR_NAME: "dolly-test[bot]",
+    GIT_AUTHOR_EMAIL: "7+dolly-test[bot]@users.noreply.github.com",
+    GIT_COMMITTER_NAME: "dolly-test[bot]",
+    GIT_COMMITTER_EMAIL: "7+dolly-test[bot]@users.noreply.github.com",
+  });
+
+  // Lending, not copying: the App configuration stays in `owner`'s storage.
+  expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
 }, 30_000);
 
 it("stages and reads an attachment in the session's own sandbox, not one named by the local ID", async () => {
