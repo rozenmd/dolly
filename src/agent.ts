@@ -1328,11 +1328,8 @@ export class Agent extends DurableObject<Env> {
       conversations: (cursor, limit) => this.conversationIds(cursor, limit),
       now: Date.now,
     });
-    this.mcp = new McpConnections(
-      ctx.storage,
-      undefined,
-      undefined,
-      () => this.redaction?.invalidate(),
+    this.mcp = new McpConnections(ctx.storage, undefined, undefined, () =>
+      this.redaction?.invalidate(),
     );
     this.sessionsFeed = new SessionsFeed(
       ctx,

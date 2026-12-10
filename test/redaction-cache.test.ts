@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 import { sessionObjectName } from "../src/session-home";
@@ -31,26 +32,25 @@ const isRedactionKey = (key: string) =>
   key.startsWith("credential:") || key === "mcp:servers" || key.startsWith("mcp:auth:");
 
 /**
- * Count the storage reads that make up the redaction list on this object's instance. A batched
- * get of credential keys counts once, as storage counts it; the MCP server map and each server's
- * auth record are one each.
+ * Record every `storage.get` call this object makes, for {@link redactionReads}. The spy calls
+ * through, so the storage work is exactly `owner`'s own; only the read count is observed.
  */
-function instrumentRedactionReads(state: DurableObjectState) {
-  const storage = state.storage;
-  const original = storage.get.bind(storage);
-  const reads: string[] = [];
+function recordStorageGets(state: DurableObjectState) {
+  // SAFETY: the spy records each overload's arguments as the values the caller passed; the
+  // helper reads only the first, whatever its shape.
+  return vi.spyOn(state.storage, "get").mock.calls as unknown[][];
+}
 
-  storage.get = (async (...args: never[]) => {
-    const first: unknown = args[0];
-    const requested = Array.isArray(first) ? first : [first];
+/**
+ * How many recorded gets read the redaction list: the batched credential keys count once, as
+ * storage counts them; the MCP server map and each server's auth record are one each.
+ */
+function redactionReads(calls: readonly unknown[][]) {
+  return calls.filter(([first]) => {
+    const keys = Array.isArray(first) ? first : [first];
 
-    if (requested.some((key) => typeof key === "string" && isRedactionKey(key))) reads.push("list");
-
-    // SAFETY: the instrumented get forwards exactly the arguments the caller passed.
-    return (original as (...forwarded: never[]) => Promise<unknown>)(...args);
-  }) as typeof storage.get;
-
-  return reads;
+    return keys.some((key) => Schema.is(Schema.String)(key) && isRedactionKey(key));
+  }).length;
 }
 
 /** Record a home for `publicId`, as `owner`'s spawn does, so a facts push is accepted. */
@@ -64,7 +64,11 @@ async function recordHome(publicId: string, parent = "90001") {
   );
 }
 
-function factsFor(publicId: string, seq: number, title = "A worker in its own object"): SessionFacts {
+function factsFor(
+  publicId: string,
+  seq: number,
+  title = "A worker in its own object",
+): SessionFacts {
   return {
     publicId,
     seq,
@@ -101,21 +105,19 @@ it("redacts N accepted facts pushes with one load of the list, not one per push"
 
   await recordHome(publicId);
 
-  const reads = await runInDurableObject(owner(), (_, state) =>
-    instrumentRedactionReads(state),
-  );
+  const calls = await runInDurableObject(owner(), (_, state) => recordStorageGets(state));
 
   // The list's first read: the batched credential get and the server map. There are no MCP
   // servers yet, so no auth record is read.
   await push(publicId, 1);
-  expect(reads).toHaveLength(2);
+  expect(redactionReads(calls)).toBe(2);
 
   // Every later push is a cache hit: `owner` re-redacts each one, and reads nothing.
   for (let seq = 2; seq <= 6; seq++) await push(publicId, seq);
 
-  expect(reads).toHaveLength(2);
+  expect(redactionReads(calls)).toBe(2);
   expect((await push(publicId, 7))?.seq).toBe(7);
-  expect(reads).toHaveLength(2);
+  expect(redactionReads(calls)).toBe(2);
 }, 20_000);
 
 it("redacts with a credential saved after the list was loaded", async () => {
@@ -223,7 +225,7 @@ it("retries a failed load instead of keeping an empty list", async () => {
   );
 
   const result = await runInDurableObject(owner(), async (agent, state) => {
-    const reads = instrumentRedactionReads(state);
+    const calls = recordStorageGets(state);
     const mcp = agent["mcp"];
     const original = mcp.secrets.bind(mcp);
     let failures = 2;
@@ -251,13 +253,20 @@ it("retries a failed load instead of keeping an empty list", async () => {
     );
 
     // Neither failure was kept: this load reads the real list, with the stored secret.
-    const beforeRetry = reads.length;
+    const beforeRetry = redactionReads(calls);
     const list = await agent["ownerSecrets"]();
-    const afterRetry = reads.length - beforeRetry;
-    const cachedAt = reads.length;
+    const afterRetry = redactionReads(calls) - beforeRetry;
+    const cachedAt = redactionReads(calls);
     const again = await agent["ownerSecrets"]();
 
-    return { error, titleError, list, afterRetry, again, afterAgain: reads.length - cachedAt };
+    return {
+      error,
+      titleError,
+      list,
+      afterRetry,
+      again,
+      afterAgain: redactionReads(calls) - cachedAt,
+    };
   });
 
   expect(result.error).toContain("cache-probe-load-failed");
@@ -281,12 +290,12 @@ it("loads the list again after an eviction", async () => {
   await evictDurableObject(owner());
 
   const read = await runInDurableObject(owner(), async (agent, state) => {
-    const reads = instrumentRedactionReads(state);
+    const calls = recordStorageGets(state);
     const first = await agent["ownerSecrets"]();
-    const afterFirst = reads.length;
+    const afterFirst = redactionReads(calls);
     const second = await agent["ownerSecrets"]();
 
-    return { first, afterFirst, afterSecond: reads.length, second };
+    return { first, afterFirst, afterSecond: redactionReads(calls), second };
   });
 
   // The evicted object's memory is gone: the first read loads the list, and the second keeps it.

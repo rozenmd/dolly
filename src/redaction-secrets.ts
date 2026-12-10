@@ -41,6 +41,7 @@ export class RedactionSecrets {
     if (running !== undefined) return running;
 
     const version = this.version;
+
     const loading = this.read().then((value) => {
       // A write began while this load was in flight: its answer may predate the secret that
       // write stored, so it is returned but never kept; the next caller loads again.
