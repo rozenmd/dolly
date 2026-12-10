@@ -11,7 +11,7 @@
  * It is written once, by the creation path, in the same put that records the session's home
  * (`home:<public id>`) — the put that brings the session into being. A record never precedes the
  * session it describes, and nothing rewrites it: a creation that dies before that put leaves no
- * session and no record, and a retried create finds its claim and writes neither twice.
+ * session and no record, and a retried create finds its claim and writes nothing twice.
  *
  * Nothing in this change writes it yet: attaching it to a put means creating a session in an object
  * of its own with no parent, which is the change after this one. This change is the reading half
