@@ -24,9 +24,31 @@ import { headers, signIn } from "./session";
 
 const owner = () => env.AGENT.getByName("owner");
 
+/** A shape this build already reads as off: `parents` is not a list of session ids. */
+type MalformedStoredValue = { enabled: boolean; parents: string };
+
+/** A value a later build might write: a field this build does not know, which decoding ignores. */
+type LaterBuildValue = SessionObjectsSetting & { aFieldFromALaterBuild: string };
+
+/**
+ * A value `settings:session-objects` may hold, decoded or not: what a build older or newer than
+ * this one wrote, including the shapes this build must read as off.
+ */
+type StoredValue = boolean | SessionObjectsSetting | MalformedStoredValue | LaterBuildValue;
+
+/** A PUT body this test sends: deliberately loose, so it can send values the route must refuse. */
+type SessionObjectsBody = {
+  enabled: boolean | string;
+  parents?: unknown;
+  web?: unknown;
+  orchestrator?: unknown;
+  extra?: unknown;
+};
+
 const url = "https://worker/api/settings/session-objects";
 const get = () => SELF.fetch(url, { headers });
-const put = (body: unknown) =>
+
+const put = (body: SessionObjectsBody) =>
   SELF.fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
 
 /** The stored value, read straight out of `owner`'s key-value storage. */
@@ -35,7 +57,7 @@ function readRaw() {
 }
 
 /** Seed the key directly, as a build older or newer than this one would have written it. */
-function store(value: unknown) {
+function store(value: StoredValue) {
   return runInDurableObject(owner(), (_, state) => state.storage.put(SESSION_OBJECTS_KEY, value));
 }
 
@@ -44,14 +66,9 @@ function readSetting() {
   return runInDurableObject(owner(), (_, state) => storedSessionObjects(state.storage));
 }
 
-/** A stored value's key `get`/`put` calls name: the entries form hands one object of keys. */
-function keysOf(call: readonly unknown[]): string[] {
-  const [first] = call;
-
-  if (call.length > 1) return [String(first)];
-
-  // SAFETY: the entries form is one object whose own keys are the keys it reads or writes.
-  return typeof first === "object" && first !== null ? Object.keys(first) : [String(first)];
+/** The key one `get`/`put` call names: the spies below only see calls naming a single key. */
+function singleKey(call: readonly unknown[]): string {
+  return String(call[0]);
 }
 
 /**
@@ -64,7 +81,7 @@ const PreviousBuildStoredSetting = Schema.Struct({
   parents: Schema.optional(Schema.Array(Schema.String)),
 });
 
-async function previousBuildSetting(stored: unknown): Promise<SessionObjectsSetting> {
+async function previousBuildSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
   if (stored === undefined) return { enabled: false };
 
   if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
@@ -84,6 +101,7 @@ const URL_ID = "8c8f2f0a-3c1b-4a5e-9f0d-2d4a6b7c8e9f";
 const CONVERSATION_ID = "42";
 
 beforeEach(signIn);
+
 // A fresh instance per test, so the setting's per-instance cache always starts empty: the tests
 // that seed the key directly must not read an answer another test cached.
 beforeEach(abortAllDurableObjects);
@@ -167,7 +185,7 @@ describe("compatibility of the stored value", () => {
     // No stored value at all: the default is unchanged.
     expect(await readSetting()).toEqual({ enabled: false });
 
-    const legacy: { label: string; stored: unknown; expected: SessionObjectsSetting }[] = [
+    const legacy: { label: string; stored: StoredValue; expected: SessionObjectsSetting }[] = [
       { label: "a legacy boolean, on", stored: true, expected: { enabled: true } },
       { label: "a legacy boolean, off", stored: false, expected: { enabled: false } },
       { label: "today's shape", stored: { enabled: true }, expected: { enabled: true } },
@@ -239,14 +257,17 @@ describe("the setting's cost on owner", () => {
       get: vi.spyOn(state.storage, "get"),
       put: vi.spyOn(state.storage, "put"),
     }));
-    // The seed and the object's own construction are before the measurement.
+
+    // The seed and the object's own construction are before the measurement; clearing both spies
+    // keeps the counts to what the requests below do.
     spy.get.mockClear();
     spy.put.mockClear();
 
     const reads = () =>
-      spy.get.mock.calls.filter((call) => keysOf(call).includes(SESSION_OBJECTS_KEY)).length;
+      spy.get.mock.calls.filter((call) => singleKey(call) === SESSION_OBJECTS_KEY).length;
+
     const settingWrites = () =>
-      spy.put.mock.calls.filter((call) => keysOf(call).includes(SESSION_OBJECTS_KEY)).length;
+      spy.put.mock.calls.filter((call) => singleKey(call) === SESSION_OBJECTS_KEY).length;
 
     expect(await (await get()).json()).toEqual({ enabled: true, web: true });
     expect(reads()).toBe(1);
