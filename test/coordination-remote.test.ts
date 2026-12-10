@@ -1889,6 +1889,89 @@ it("does not wake a replacement wait with a delayed read from the turn it replac
   });
 });
 
+it("discards a completion buffered for a registration that skipped the child", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "idle", tail: [] });
+
+  await withRemoteWaiter(remote, conversation, async (waiter) => {
+    // Hold the registration's state read, then start a push against the same provisional entry.
+    let releaseRegistration: () => void = () => undefined;
+    const registrationHeld = new Promise<void>((resolve) => (releaseRegistration = resolve));
+
+    let reading: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => (reading = resolve));
+
+    remote.statusHeld = registrationHeld;
+    remote.onStatus = () => reading();
+
+    const registration = waiter.waitFor(conversation, { kind: "session_turn" }, BACKGROUND_CONTEXT);
+
+    await started;
+
+    let pushReading = false;
+    let releasePush: (status: RemoteStatus) => void = () => undefined;
+    const pushHeld = new Promise<RemoteStatus>((resolve) => (releasePush = resolve));
+
+    const push = waiter.remoteTurnEnded({
+      child: child.taskId,
+      read: () => {
+        pushReading = true;
+
+        return pushHeld;
+      },
+    });
+
+    await expect.poll(() => pushReading, { timeout: 4_000 }).toBe(true);
+
+    // The registration reads idle and installs nothing; the push's completion is bound to that
+    // ended attempt and must not be handed to the wait the parent registers for the next run.
+    releaseRegistration();
+
+    expect(await registration).toMatchObject({ waiting_on: "nothing" });
+
+    releasePush({ state: "idle", lastAssistant: "Stale completion", tail: [] });
+    expect(await push).toBe(false);
+
+    remote.statusHeld = undefined;
+    remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+    const again = await waiter.waitFor(
+      conversation,
+      { kind: "session_turn", session_id: child.taskId },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect("now" in again && again.now).toContain(`when session ${child.taskId}`);
+
+    // The new wait is still live: the next completion wakes it, once, with its own turn.
+    remote.statuses.set(child.taskId, {
+      state: "idle",
+      lastAssistant: "Second turn ended",
+      tail: [],
+    });
+
+    expect(
+      await waiter.remoteTurnEnded({
+        child: child.taskId,
+        read: () => remote.status(child.taskId, 1),
+      }),
+    ).toBe(true);
+
+    await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+    const [wake] = await sessionWakes(parent);
+
+    expect(wake?.trigger).toContain("Second turn ended");
+    expect(wake?.trigger).not.toContain("Stale completion");
+  });
+});
+
 it("sees a settled set of eleven remote children as nothing to wait for", async () => {
   mockFetch(async () => answer("Ack"));
 

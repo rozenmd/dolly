@@ -260,24 +260,26 @@ const REMOTE_IDLE_LOOKUPS = 10;
 
 /**
  * Public id → the wait each conversation has watching it: the in-memory mirror of the shared
- * index. The value is the wait's task id, or `undefined` while a registration is still reading
- * its children (its task is minted by the commit that follows), so a completion that lands in
- * that window is buffered for the registration instead of lost, and a delayed read can never wake
- * a later wait: the commit requires the exact task id this push named.
+ * index. A wait is its task id, or the token of the registration still reading its children (its
+ * task is minted by the commit that follows): a completion that lands in that window is buffered
+ * for that registration — and only for it — so it is neither lost nor handed to a later wait, and
+ * a delayed read can never wake a replacement: the commit requires the exact task id named here.
  */
-type RemoteWaiters = Map<string, Map<ConversationId, string | undefined>>;
+type RemoteWaiter = { task: string } | { provisional: string };
+
+type RemoteWaiters = Map<string, Map<ConversationId, RemoteWaiter>>;
 
 const rememberRemoteWaiter = (
   map: RemoteWaiters,
   publicId: string,
   conversationId: ConversationId,
-  taskId: string | undefined,
+  waiter: RemoteWaiter,
 ) => {
   let waiters = map.get(publicId);
 
   if (waiters === undefined) map.set(publicId, (waiters = new Map()));
 
-  waiters.set(conversationId, taskId);
+  waiters.set(conversationId, waiter);
 };
 
 /** A session's wait as the agent's tools and the owner's composer see it. */
@@ -1860,7 +1862,7 @@ export class CiWaiter {
    * A completion that landed while its wait was still being registered, by `conversation:child`:
    * consumed by the registration that installs the wait, so the wake is never lost.
    */
-  private pendingRemoteWakes?: Map<string, Omit<RemoteWake, "child">>;
+  private pendingRemoteWakes?: Map<string, { token: string; wake: Omit<RemoteWake, "child"> }>;
 
   constructor(
     private readonly getHarness: () => Harness,
@@ -1898,7 +1900,7 @@ export class CiWaiter {
 
         for (const [taskId, entry] of Object.entries(index?.waits ?? {}))
           for (const publicId of entry.remote ?? [])
-            rememberRemoteWaiter(map, publicId, entry.conversationId, taskId);
+            rememberRemoteWaiter(map, publicId, entry.conversationId, { task: taskId });
 
         this.watchedRemotes = map;
 
@@ -1921,10 +1923,11 @@ export class CiWaiter {
     expected?: string | undefined,
   ) {
     const waiters = this.watchedRemotes?.get(publicId);
+    const waiter = waiters?.get(conversationId);
 
-    if (waiters === undefined || !waiters.has(conversationId)) return;
+    if (waiters === undefined || waiter === undefined) return;
 
-    if (expected !== undefined && waiters.get(conversationId) !== expected) return;
+    if (expected !== undefined && !("task" in waiter && waiter.task === expected)) return;
 
     waiters.delete(conversationId);
 
@@ -1977,20 +1980,22 @@ export class CiWaiter {
 
       let woke = false;
 
-      for (const [conversationId, namedTask] of named) {
-        if (namedTask === undefined) {
+      for (const [conversationId, namedWaiter] of named) {
+        if ("provisional" in namedWaiter) {
           // A registration was reading its children when this push arrived: keep the completion
-          // for the task it installs. If it has installed one meanwhile, wake that now; whichever
-          // runs first, the commit requires the task id, so exactly one wake is delivered.
-          this.bufferRemoteWake(conversationId, input.child, wake);
+          // for that registration only. If it has installed a task meanwhile, wake that now;
+          // whichever happens first, the commit requires the task id, so one wake is delivered.
+          this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
 
           const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
 
           if (
             installed !== undefined &&
-            (await this.replaceWithWake(conversationId, input.child, installed, wake)) !== undefined
+            "task" in installed &&
+            (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
+              undefined
           ) {
-            this.dropBufferedRemoteWake(conversationId, input.child);
+            this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
             woke = true;
           }
 
@@ -1998,7 +2003,8 @@ export class CiWaiter {
         }
 
         if (
-          (await this.replaceWithWake(conversationId, input.child, namedTask, wake)) !== undefined
+          (await this.replaceWithWake(conversationId, input.child, namedWaiter.task, wake)) !==
+          undefined
         ) {
           woke = true;
 
@@ -2007,7 +2013,7 @@ export class CiWaiter {
 
         // No wait of that conversation watches the child any more (finished, cancelled or
         // replaced): drop it, so the next push for that id is one lookup again.
-        this.forgetRemoteWaiter(input.child, conversationId, namedTask);
+        this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
       }
 
       return woke;
@@ -2016,30 +2022,46 @@ export class CiWaiter {
     }
   }
 
-  /** A completion that arrived while its wait was being registered, by conversation and child. */
+  /**
+   * A completion that arrived while its wait was being registered, by conversation and child,
+   * bound to the provisional token of the registration it was read for: a registration that
+   * skipped the child (answered "nothing") never hands it to a later wait on a new run.
+   */
   private bufferRemoteWake(
     conversationId: ConversationId,
     child: string,
+    token: string,
     wake: Omit<RemoteWake, "child">,
   ) {
     this.pendingRemoteWakes ??= new Map();
-    this.pendingRemoteWakes.set(`${String(conversationId)}:${child}`, wake);
+    this.pendingRemoteWakes.set(`${String(conversationId)}:${child}`, { token, wake });
   }
 
   private takeBufferedRemoteWake(
     conversationId: ConversationId,
     child: string,
+    token: string,
   ): Omit<RemoteWake, "child"> | undefined {
     const key = `${String(conversationId)}:${child}`;
-    const wake = this.pendingRemoteWakes?.get(key);
+    const buffered = this.pendingRemoteWakes?.get(key);
+
+    if (buffered === undefined) return undefined;
 
     this.pendingRemoteWakes?.delete(key);
 
-    return wake;
+    // A completion for an earlier registration of this child: its turn is not this wait's.
+    return buffered.token === token ? buffered.wake : undefined;
   }
 
-  private dropBufferedRemoteWake(conversationId: ConversationId, child: string) {
-    this.pendingRemoteWakes?.delete(`${String(conversationId)}:${child}`);
+  private dropBufferedRemoteWake(conversationId: ConversationId, child: string, token?: string) {
+    const key = `${String(conversationId)}:${child}`;
+    const buffered = this.pendingRemoteWakes?.get(key);
+
+    if (buffered === undefined) return;
+
+    if (token !== undefined && buffered.token !== token) return;
+
+    this.pendingRemoteWakes?.delete(key);
   }
 
   /**
@@ -2259,11 +2281,13 @@ export class CiWaiter {
     // buffered for this registration, and consumed when the wait is installed below.
     const watching = remotes.length ? await this.remotesWatched() : undefined;
     const provisional: string[] = [];
+    // This attempt's own token: a completion buffered against it is never another attempt's.
+    const token = crypto.randomUUID();
 
     if (watching)
       for (const id of remotes)
         if (!watching.get(id)?.has(conversationId)) {
-          rememberRemoteWaiter(watching, id, conversationId, undefined);
+          rememberRemoteWaiter(watching, id, conversationId, { provisional: token });
           provisional.push(id);
         }
 
@@ -2304,7 +2328,7 @@ export class CiWaiter {
       for (const id of watchedIds)
         if (provisional.includes(id)) {
           this.forgetRemoteWaiter(id, conversationId);
-          this.dropBufferedRemoteWake(conversationId, id);
+          this.dropBufferedRemoteWake(conversationId, id, token);
         }
 
     const idleTargets: string[] = [];
@@ -2398,7 +2422,7 @@ export class CiWaiter {
       if (watching)
         for (const id of provisional) {
           this.forgetRemoteWaiter(id, conversationId);
-          this.dropBufferedRemoteWake(conversationId, id);
+          this.dropBufferedRemoteWake(conversationId, id, token);
         }
 
       throw error;
@@ -2415,9 +2439,11 @@ export class CiWaiter {
 
     if (watching)
       for (const id of remoteBusy) {
-        rememberRemoteWaiter(watching, id, conversationId, String(registered.taskId));
+        rememberRemoteWaiter(watching, id, conversationId, {
+          task: String(registered.taskId),
+        });
 
-        const buffered = this.takeBufferedRemoteWake(conversationId, id);
+        const buffered = this.takeBufferedRemoteWake(conversationId, id, token);
 
         if (buffered === undefined) continue;
 
