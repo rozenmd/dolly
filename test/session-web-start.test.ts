@@ -13,6 +13,7 @@ import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
+import { SESSION_OBJECTS_KEY } from "../src/session-remote";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { ConversationWorkspace, type WorkspaceState } from "../src/workspace";
 import { Snapshot } from "../src/transcript";
@@ -342,11 +343,13 @@ it("starts in owner when the session-objects setting cannot be read", async () =
   await runInDurableObject(owner(), (_, state) => {
     const read = state.storage.get.bind(state.storage);
 
-    vi.spyOn(state.storage, "get").mockImplementation((async (key: unknown) => {
-      if (key === "settings:session-objects") throw new Error("storage unavailable");
-
-      return read(key as never);
-    }) as never);
+    // `get` is overloaded; the spy sees one key at a time here (a string at runtime), and the
+    // bound original answers every read that is not the setting.
+    vi.spyOn(state.storage, "get").mockImplementation((keys: string[]) =>
+      keys.includes(SESSION_OBJECTS_KEY)
+        ? Promise.reject(new Error("storage unavailable"))
+        : read(keys),
+    );
   });
 
   const answered = await start();
