@@ -7901,10 +7901,10 @@ export class Agent extends DurableObject<Env> {
             // The provider rejected the credential this request was signed with: drop this session
             // object's borrowed copy so the next request asks `owner` for its current one instead of
             // reusing a credential that is no longer good (owner-services.ts `BorrowedCredentials`).
+            // `message.provider` is the credential's own provider id, whatever model id came back.
             // No model or provider switch needs this: the cache is per provider, and a switch uses
             // another provider's own entry.
-            if (provider !== undefined && credentialRejected(error))
-              this.borrowedCredentials?.forget(provider);
+            if (credentialRejected(error)) this.borrowedCredentials?.forget(message.provider);
 
             const verdict = provider ? modelError(provider, error) : ({ kind: "other" } as const);
             const piRetries = retriedByPi(message);

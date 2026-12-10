@@ -228,8 +228,9 @@ export class BorrowedCredentials implements CredentialStore {
       value.type === "oauth" ? value.expires - OAUTH_MINIMUM_VALIDITY_MS : Number.POSITIVE_INFINITY,
     );
 
-    // Already due Pi's refresh: this answer is used, but it is not kept for the next request.
-    if (until <= now) return;
+    // Never kept past its own bound: already due Pi's refresh, or an unreadable expiry (`NaN`).
+    // This answer is used for the request that asked; the next one asks `owner` again.
+    if (!(until > now)) return;
 
     this.borrowed.set(providerId, { until, value });
   }
