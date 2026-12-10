@@ -217,6 +217,22 @@ export type MergedRemoteRows = {
 const NO_REMOTE_LINEAGE: SessionLineage = new Map();
 const NO_ROWS: readonly SavedSession[] = [];
 
+/**
+ * A remote session is always spawned — `spawn_task` is the only thing that records a home — so it is
+ * never an automatic pull request review. `automation: "review"` in its row is only what its own
+ * object puts on any read-only workspace (`buildSessionRow`), and taking it as provenance would list
+ * the worker in Reviews and count it there, while a local row is classified by the GitHub thread
+ * `owner` holds and a remote id never has one. Dropping the marker normalises facts stored before
+ * this change as they are read, without rewriting them.
+ */
+function spawnedFacts(facts: SessionFacts): SessionFacts {
+  if (facts.row.automation === undefined) return facts;
+
+  const { automation: _automation, ...row } = facts.row;
+
+  return { ...facts, row };
+}
+
 /** No remote rows: the count roll-up a cold cache starts from and a reset returns to. */
 const NO_REMOTE_COUNTS: SessionListCounts = {
   active: 0,
@@ -387,17 +403,19 @@ export class RemoteFacts {
    * is rather than as a row delta.
    */
   async save(facts: SessionFacts): Promise<{ stored: boolean; counted: boolean }> {
+    const normalised = spawnedFacts(facts);
+
     const stored =
-      this.facts.get(facts.publicId) ??
-      (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
+      this.facts.get(normalised.publicId) ??
+      (await this.storage.get<SessionFacts>(remoteFactsKey(normalised.publicId)));
 
-    if (!newer(facts, stored)) return { stored: false, counted: false };
+    if (!newer(normalised, stored)) return { stored: false, counted: false };
 
-    await this.storage.put(remoteFactsKey(facts.publicId), facts);
+    await this.storage.put(remoteFactsKey(normalised.publicId), normalised);
 
     const counted = { ...this.counted };
 
-    this.remember(facts);
+    this.remember(normalised);
 
     return { stored: true, counted: !sameCounts(counted, this.counted) };
   }
@@ -407,15 +425,16 @@ export class RemoteFacts {
    * nothing: a repeated push must not move a sidebar row backwards.
    */
   remember(facts: SessionFacts) {
-    const stored = this.facts.get(facts.publicId);
+    const normalised = spawnedFacts(facts);
+    const stored = this.facts.get(normalised.publicId);
 
-    if (!newer(facts, stored)) return false;
+    if (!newer(normalised, stored)) return false;
 
-    this.facts.set(facts.publicId, facts);
+    this.facts.set(normalised.publicId, normalised);
     this.listed = undefined;
-    this.recount(stored, facts);
+    this.recount(stored, normalised);
 
-    if (!this.checked.has(facts.publicId)) this.parentsPending = true;
+    if (!this.checked.has(normalised.publicId)) this.parentsPending = true;
 
     return true;
   }

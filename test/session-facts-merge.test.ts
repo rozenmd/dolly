@@ -385,14 +385,15 @@ describe("RemoteFacts", () => {
   it("counts the remote rows each scope holds, and moves a count with the push that moves a row", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put({
-        // One active worker, one archived one, and one pinned automatic review: the three scopes
-        // `counts` has, plus the `all` total the badges also show.
+        // Two active workers and one archived one, plus the `all` total the badges also show. A
+        // third row claims `automation: "review"` and a pin, which a remote row is never: Reviews
+        // and Pinned stay at zero and it counts as the work session it is (see `spawnedFacts`).
         [remoteFactsKey("active")]: facts("active", 1, { updatedAt: 10 }),
         [remoteFactsKey("archived")]: facts("archived", 1, {
           updatedAt: 20,
           row: { archived: true },
         }),
-        [remoteFactsKey("review")]: facts("review", 1, {
+        [remoteFactsKey("read-only")]: facts("read-only", 1, {
           updatedAt: 30,
           row: { automation: "review", pinnedAt: 5 },
         }),
@@ -402,11 +403,11 @@ describe("RemoteFacts", () => {
       const listed = await remote.view(true);
 
       expect(listed?.counts).toEqual({
-        active: 1,
+        active: 2,
         archived: 1,
-        reviews: 1,
+        reviews: 0,
         all: 3,
-        pinned: 1,
+        pinned: 0,
       });
       // The roll-up is the cache's own: nothing is scanned again for a second read.
       expect(remote.counts()).toEqual(listed?.counts);
@@ -418,20 +419,16 @@ describe("RemoteFacts", () => {
       );
 
       expect(moved).toEqual({ stored: true, counted: true });
-      expect(remote.counts()).toEqual({ active: 0, archived: 2, reviews: 1, all: 3, pinned: 1 });
+      expect(remote.counts()).toEqual({ active: 1, archived: 2, reviews: 0, all: 3, pinned: 0 });
       expect((await remote.view(true))?.counts).toEqual(remote.counts());
 
       // A running dot is not a count: the badges stand and the push stays a row delta.
       const working = await remote.save(
-        facts("review", 2, {
-          running: true,
-          activity: "Reading",
-          row: { automation: "review", pinnedAt: 5 },
-        }),
+        facts("read-only", 2, { running: true, activity: "Reading" }),
       );
 
       expect(working).toEqual({ stored: true, counted: false });
-      expect(remote.counts()).toEqual({ active: 0, archived: 2, reviews: 1, all: 3, pinned: 1 });
+      expect(remote.counts()).toEqual({ active: 1, archived: 2, reviews: 0, all: 3, pinned: 0 });
     });
   });
 
@@ -444,6 +441,34 @@ describe("RemoteFacts", () => {
       // The gate's answer is what every caller passes: false reads nothing, and adds nothing.
       expect(await remote.view(false)).toBeUndefined();
       expect(remote.counts()).toBeUndefined();
+    });
+  });
+
+  it("reads a spawned worker's facts as work, never as an automatic review", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      // A read-only `ask` worker's own row carries `automation: "review"` (it is how the sidebar
+      // hides an automated session), but a review is a GitHub thread in `owner`: facts already
+      // stored with that marker are read — not rewritten — as the work session they are.
+      await state.storage.put(
+        remoteFactsKey("ask"),
+        facts("ask", 1, { updatedAt: 10, row: { automation: "review" } }),
+      );
+
+      const remote = new RemoteFacts(state.storage);
+      const listed = await remote.view(true);
+
+      expect(listed?.facts[0]?.row.automation).toBeUndefined();
+      expect(remoteRows(listed, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["ask"]);
+      expect(remoteRows(listed, { scope: "reviews" }).rows).toEqual([]);
+      expect(listed?.counts).toEqual({ active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 });
+
+      // Archiving it moves it to Archived, as it does for a local worker.
+      const archived = await remote.save(
+        facts("ask", 2, { updatedAt: 20, row: { automation: "review", archived: true } }),
+      );
+
+      expect(archived).toEqual({ stored: true, counted: true });
+      expect(remote.counts()).toEqual({ active: 0, archived: 1, reviews: 0, all: 1, pinned: 0 });
     });
   });
 });

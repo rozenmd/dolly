@@ -10,6 +10,11 @@ export const NOT_IN_A_SESSION = "Not available in a session object yet";
  * settings and the redaction secrets. Implemented in role `owner` by the calls today's code already
  * makes, and in role `session` by RPC to `env.AGENT.getByName("owner")`. Secrets are read through
  * this seam at the moment of use and never copied into a session object's own storage.
+ *
+ * Everything a session object cannot read for itself belongs here: `owner` is the only object that
+ * holds the credentials, the account-wide OpenCode Go allowlist and the connections' static headers
+ * and OAuth tokens, so a title, a row or a model choice made in a session object is checked against
+ * `owner`'s answer rather than against storage the session object never writes.
  */
 export interface OwnerServices {
   /** The credential Pi sends with a model request for `providerId`, as its store keeps it. */
@@ -20,6 +25,14 @@ export interface OwnerServices {
   defaults(): Promise<StoredDefaults>;
   /** Secrets to keep out of transcripts and session tails (credentials.ts `Credentials.secrets`). */
   secrets(): Promise<readonly string[]>;
+  /**
+   * What every session title, row and activity line is redacted against: the credential secrets
+   * plus the MCP connections' header values and OAuth tokens (mcp.ts `secrets`). A session object
+   * holds no MCP connection of its own, so it all comes from `owner`.
+   */
+  titleSecrets(): Promise<readonly string[]>;
+  /** The OpenCode Go models the account allows (opencode-go.ts `goModelList`), as `owner` has them. */
+  goModels(): Promise<readonly string[]>;
 }
 
 /**

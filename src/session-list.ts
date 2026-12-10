@@ -605,9 +605,12 @@ export async function buildSessionRow(
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
     // Automatic reviews (github-inbox.ts admitGitHub) are the read-only sessions that no
     // automation run started; read-only automation runs stay in the sidebar, and so do
-    // the chief's read-only (ask) delegations, which start workspaces of their own.
+    // the chief's read-only (ask) delegations, which start workspaces of their own. A spawned
+    // session in its own object (`spawned`) is never one: a review is a GitHub thread `owner`
+    // holds, and its row is classified by that thread, not by a read-only workspace.
     ...(isReadOnly(workspace) &&
       !run &&
+      !preload.spawned &&
       !(parentId && parentId === ctx.chief) && { automation: "review" as const }),
     running: live,
     ...(activity && { activity }),

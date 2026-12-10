@@ -1,12 +1,14 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { resetSessionHomesForTests } from "../src/session-home";
 import type { SessionFacts } from "../src/session-facts";
-import type { SessionListCounts } from "../src/session-list";
+import { buildSessionRow, type SessionListCounts, type RowPreload } from "../src/session-list";
 import type { SavedSession } from "../src/session-contracts";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 
 /**
  * Sidebar housekeeping for a session that runs in its own Durable Object: archive, "keep in
@@ -119,7 +121,7 @@ async function badges(): Promise<SessionListCounts> {
 type ChoiceBody =
   | { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number }
   | { title: string }
-  | { speed: string };
+  | { model?: string; speed?: string };
 
 const select = (id: string, body: ChoiceBody, suffix = "") =>
   SELF.fetch(`https://worker/api/sessions/${id}${suffix}`, {
@@ -327,4 +329,102 @@ it("serves the same choices for a local session from owner while a home exists",
     active: before.active - 1,
     archived: before.archived + 1,
   });
+}, 60_000);
+
+it("redacts the owner's MCP credentials from a remote title", async () => {
+  mockFetch(async () => answer("Done"));
+
+  // A static header value, as `/api/connections/mcp` stores it in `owner` (mcp.ts's `secrets()`).
+  // No generic redaction pattern matches it, so only the owner's MCP list can remove it.
+  const header = "bento-static-header-value-123";
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      bento: {
+        type: "http",
+        id: "bento-1",
+        url: "http://bento.example/mcp",
+        headers: { "X-Api-Key": header },
+      },
+    }),
+  );
+
+  const { publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const renamed = await select(publicId, { title: `Uses ${header}` }, "/title");
+
+  expect(renamed.status).toBe(200);
+  // The title the object saved is the redacted one, in the answer and in the row it pushed.
+  expect(await renamed.json()).toMatchObject({ title: "Uses [redacted]" });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.title, { timeout: 15_000 })
+    .toBe("Uses [redacted]");
+  expect(JSON.stringify(await factsOf(publicId))).not.toContain(header);
+}, 60_000);
+
+it("validates a remote session's model against the owner's OpenCode Go list", async () => {
+  mockFetch(async () => answer("Done"));
+
+  // The account's Go allowlist is `owner`'s: only it refreshes and stores the list.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:opencode-go", { type: "api_key", key: "go-test-key" });
+    await state.storage.put("opencode-go:models", { ids: ["glm-5.3"], fetchedAt: Date.now() });
+  });
+
+  const { publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const chosen = await select(publicId, { model: "opencode-go/glm-5.3" }, "/settings");
+
+  // A model the account allows must be accepted where the session runs, not only in `owner`.
+  expect(chosen.status).toBe(200);
+  expect(await chosen.json()).toMatchObject({ model: "opencode-go/glm-5.3" });
+
+  await expect
+    .poll(async () => (await factsOf(publicId)).row.model, { timeout: 15_000 })
+    .toBe("opencode-go/glm-5.3");
+}, 60_000);
+
+it("builds a read-only spawned worker's row as work, not as an automatic review", async () => {
+  const parent = await createSession();
+
+  // A repository-backed ask-mode worker: its workspace is read-only, which is what used to put
+  // `automation: "review"` on its row (`buildSessionRow`) — a review is a GitHub thread in `owner`.
+  const cid = await runInDurableObject(owner(), async (agent) => {
+    const created = await agent["harness"].commit(async (tx) => {
+      const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+      await tx.appendEntry(made.id, {
+        kind: "pi.input",
+        model: [{ role: "user", content: "Ask job", timestamp: 1 }],
+      });
+
+      const state = await tx.doc(ConversationWorkspace, made.id);
+
+      state.config = {
+        ...workspaceConfig({ repository: "octo/app", ref: "HEAD" }, String(made.id)),
+        readOnly: true,
+      };
+
+      return made;
+    }, BACKGROUND_CONTEXT);
+
+    return created.id;
+  });
+
+  const built = (preload: RowPreload) =>
+    runInDurableObject(owner(), async (agent) => {
+      const pass = await agent["beginPass"](await agent["listGlobals"](), true);
+
+      return (await buildSessionRow(pass, cid, preload))?.row;
+    });
+
+  // The session object's row: its owner edge is `owner`'s record, so it says `spawned`.
+  expect((await built({ parent: undefined, spawned: true }))?.automation).toBeUndefined();
+
+  // A local child keeps today's row, which the sidebar hides as automated: this change is about
+  // what a remote row is, not about re-classifying `owner`'s own children.
+  expect((await built({ parent: parent as never }))?.automation).toBe("review");
 }, 60_000);

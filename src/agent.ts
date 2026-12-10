@@ -1199,10 +1199,9 @@ export class Agent extends DurableObject<Env> {
     this.transcripts = new TranscriptIndex(this.rows.sql, {
       harness: () => this.harness,
       storage: ctx.storage,
-      secrets: async () => [
-        ...(await Effect.runPromise(this.secrets())),
-        ...(await this.mcp.secrets()),
-      ],
+      // The full list `owner` redacts with: a session object's transcript index borrows its MCP
+      // headers and OAuth tokens too, or a search snippet could show one.
+      secrets: () => this.titleSecrets(),
     });
     this.remoteFacts = new RemoteFacts(ctx.storage);
     this.sessionList = new SessionListStore(this.rows.sql, {
@@ -1331,12 +1330,20 @@ export class Agent extends DurableObject<Env> {
       connected: () => Effect.runPromise(this.credentials.connected),
       defaults: () => Effect.runPromise(this.storedDefaults()),
       secrets: () => Effect.runPromise(this.credentials.secrets),
+      // The full redaction list, including the MCP connections' headers and OAuth tokens: the
+      // `owner`-side answer `titleSecrets` reads, so a session object redacts as `owner` does.
+      titleSecrets: async () => [
+        ...(await Effect.runPromise(this.credentials.secrets)),
+        ...(await this.mcp.secrets()),
+      ],
+      goModels: async () =>
+        goModelList(await Effect.runPromise(readGoModels(this.ctx.storage))).models,
     };
   }
 
   /**
    * `OwnerServices` in role `session`: RPC to the control plane, the only object that holds the
-   * credentials, the model settings and the redaction secrets.
+   * credentials, the model settings, the redaction secrets and the account's Go allowlist.
    */
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
@@ -1346,6 +1353,8 @@ export class Agent extends DurableObject<Env> {
       connected: () => owner().ownerConnected(),
       defaults: () => owner().ownerDefaults(),
       secrets: () => owner().ownerSecrets(),
+      titleSecrets: () => owner().ownerTitleSecrets(),
+      goModels: () => owner().ownerGoModels(),
     };
   }
 
@@ -2907,6 +2916,26 @@ export class Agent extends DurableObject<Env> {
     this.ownerOnly();
 
     return this.localOwnerServices().secrets();
+  }
+
+  /**
+   * `OwnerServices.titleSecrets` for a session object: the full list `owner` redacts titles, rows
+   * and activity lines with, MCP header values and OAuth tokens included.
+   */
+  ownerTitleSecrets() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().titleSecrets();
+  }
+
+  /**
+   * `OwnerServices.goModels` for a session object: the account's OpenCode Go allowlist as `owner`
+   * has it, which is the only object that refreshes and stores it.
+   */
+  ownerGoModels() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().goModels();
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
@@ -4802,9 +4831,14 @@ export class Agent extends DurableObject<Env> {
     return { title, ...(previous && { previous }) };
   }
 
-  /** What every session title is redacted against: model credentials and stored MCP secrets. */
-  private async titleSecrets() {
-    return [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
+  /**
+   * What every session title, row and activity line is redacted against: model credentials and the
+   * MCP connections' headers and OAuth tokens. Both live in `owner`, so a session object borrows the
+   * whole list over the seam: its own storage holds no MCP connection, and borrowing only the
+   * credentials would save and push a title that `owner`'s own paths would have redacted.
+   */
+  private async titleSecrets(): Promise<string[]> {
+    return [...(await this.ownerServices.titleSecrets())];
   }
 
   /**
@@ -5127,7 +5161,7 @@ export class Agent extends DurableObject<Env> {
 
   /** The redactor for this owner's secrets, and the repository `conversationId` works in. */
   private async papercutContext(conversationId?: ConversationId) {
-    const secrets = [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
+    const secrets = await this.titleSecrets();
 
     const state =
       conversationId && this.harness
@@ -7104,10 +7138,19 @@ export class Agent extends DurableObject<Env> {
       this.ownerServices.connected(),
     );
 
-    const stored = yield* readGoModels(this.ctx.storage);
+    // The account's Go allowlist is `owner`'s: it is the only object that refreshes it (the saved
+    // credential the read needs lives there) and stores it. A session object asks for the effective
+    // list over the seam instead of reading a key it never writes, which would refuse a model the
+    // account allows.
+    const borrowed =
+      this.role === "owner"
+        ? undefined
+        : yield* attempt("opencode-go.models.borrow", () => this.ownerServices.goModels());
+
+    const stored = borrowed === undefined ? yield* readGoModels(this.ctx.storage) : undefined;
 
     // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,
-    // and the list is account-wide. A session object reads the list `owner` stored.
+    // and the list is account-wide.
     if (
       this.role === "owner" &&
       connected[OPENCODE_GO] &&
@@ -7125,7 +7168,7 @@ export class Agent extends DurableObject<Env> {
       );
     }
 
-    return { connected, goModels: goModelList(stored).models };
+    return { connected, goModels: borrowed ?? goModelList(stored).models };
   });
 
   /**
