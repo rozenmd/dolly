@@ -65,9 +65,19 @@ export class Credentials implements CredentialStore {
   secrets = Effect.gen({ self: this }, function* () {
     const secrets: string[] = [];
 
-    for (const providerId of [...MODEL_PROVIDERS, RETIRED_CODEX_CREDENTIAL]) {
-      const credential = Option.getOrUndefined(yield* this.get(providerId));
+    // One batched read: `owner` runs this on every facts push it redacts on receipt and for every
+    // session object's borrow, and the four keys were four separate storage gets.
+    const ids = [...MODEL_PROVIDERS, RETIRED_CODEX_CREDENTIAL];
 
+    const stored = yield* attempt("credential.read", () =>
+      this.storage.get<Credential>(ids.map((providerId) => `credential:${providerId}`)),
+    );
+
+    for (const providerId of ids) {
+      const credential = stored.get(`credential:${providerId}`);
+
+      // Rows are validated where they are read for use (Credentials.get); the redaction list only
+      // needs the token fields, never a decoded credential.
       if (credential?.type === "oauth") secrets.push(credential.access, credential.refresh);
       else if (credential?.type === "api_key" && credential.key) secrets.push(credential.key);
     }

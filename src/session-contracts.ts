@@ -148,6 +148,52 @@ export type PullRequestSummary = {
 export type SavedSession = typeof SavedSession.Type;
 
 /**
+ * The free-text fields of a saved session: every field whose type is `string`, so adding one to
+ * the struct adds it here. `Agent.redactFacts` must mask each one before `owner` stores a worker's
+ * row; the coverage check below refuses to compile until a new field is classified as text or as
+ * an identifier (`id`, a model name, a parent id), which is how the list stays in step.
+ */
+type SavedSessionTextKey = {
+  [K in keyof SavedSession]-?: string extends NonNullable<SavedSession[K]> ? K : never;
+}[keyof SavedSession];
+
+/** Free text a worker's session row can carry; `redactFacts` masks these top-level fields. */
+export const SESSION_TEXT_FIELDS = [
+  "title",
+  "repository",
+  "area",
+  "ref",
+  "activity",
+] as const satisfies readonly SavedSessionTextKey[];
+
+/** Names and classifications, never prose a credential can hide in: not redacted, by design. */
+const SESSION_IDENTIFIER_FIELDS = [
+  "id",
+  "model",
+  "thinkingLevel",
+  "workerModel",
+  "workerThinkingLevel",
+  "workerFallbackModel",
+  "workerFallbackThinkingLevel",
+  "workspaceId",
+  "parentId",
+  "sidebarParentId",
+] as const satisfies readonly SavedSessionTextKey[];
+
+/**
+ * Compile-time coverage: every string field of `SavedSession` is either masked or classified as an
+ * identifier. A new string field that is neither makes the assignment below a type error.
+ */
+export type UnclassifiedSessionTextField = Exclude<
+  SavedSessionTextKey,
+  (typeof SESSION_TEXT_FIELDS)[number] | (typeof SESSION_IDENTIFIER_FIELDS)[number]
+>;
+
+export const SESSION_TEXT_FIELDS_CLASSIFIED: UnclassifiedSessionTextField extends never
+  ? true
+  : false = true;
+
+/**
  * Owner sidebar choices for one session; at least one must be given. One struct, so a
  * malformed field fails the whole update rather than being dropped by another branch.
  */
