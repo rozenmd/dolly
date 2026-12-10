@@ -2,8 +2,11 @@ import { env } from "cloudflare:workers";
 import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { isLocalConversationId, parsePublicId } from "../src/session-id";
 import {
+  SESSION_OBJECT_PARENTS_MAX,
   SESSION_OBJECTS_KEY,
   sessionObjectKindEnabled,
   storedSessionObjects,
@@ -27,6 +30,14 @@ const owner = () => env.AGENT.getByName("owner");
 /** A shape this build already reads as off: `parents` is not a list of session ids. */
 type MalformedStoredValue = { enabled: boolean; parents: string };
 
+/** A value a later build might write with a switch of the wrong type: this build reads it as off. */
+type MalformedSwitchValue = {
+  enabled: boolean;
+  parents?: readonly string[];
+  web: string;
+  orchestrator: number;
+};
+
 /** A value a later build might write: a field this build does not know, which decoding ignores. */
 type LaterBuildValue = SessionObjectsSetting & { aFieldFromALaterBuild: string };
 
@@ -34,7 +45,12 @@ type LaterBuildValue = SessionObjectsSetting & { aFieldFromALaterBuild: string }
  * A value `settings:session-objects` may hold, decoded or not: what a build older or newer than
  * this one wrote, including the shapes this build must read as off.
  */
-type StoredValue = boolean | SessionObjectsSetting | MalformedStoredValue | LaterBuildValue;
+type StoredValue =
+  | boolean
+  | SessionObjectsSetting
+  | MalformedStoredValue
+  | MalformedSwitchValue
+  | LaterBuildValue;
 
 /** A PUT body this test sends: deliberately loose, so it can send values the route must refuse. */
 type SessionObjectsBody = {
@@ -73,12 +89,25 @@ function singleKey(call: readonly unknown[]): string {
 
 /**
  * `storedSessionObjects` exactly as main (1a4012b) had it: the decoder a build without the per-kind
- * switches runs. `ParentId` is left out because it only canonicalises what today's PUT already
- * stored canonically; the values below are all canonical, as every stored allowlist is.
+ * switches runs. `ParentId` is copied too, with its real validation, because it is what makes main
+ * read an allowlist with an entry that is not a session id as off; a plain-string copy would accept
+ * a list main refuses and overstate the compatibility.
  */
+const PreviousBuildParentId = Schema.Trim.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter((id) => parsePublicId(id) !== undefined || isLocalConversationId(id)),
+).pipe(
+  Schema.decodeTo(Schema.String, {
+    decode: SchemaGetter.transform((id: string) => id.toLowerCase()),
+    encode: SchemaGetter.transform((id: string) => id),
+  }),
+);
+
 const PreviousBuildStoredSetting = Schema.Struct({
   enabled: Schema.Boolean,
-  parents: Schema.optional(Schema.Array(Schema.String)),
+  parents: Schema.optional(
+    Schema.Array(PreviousBuildParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+  ),
 });
 
 async function previousBuildSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
@@ -205,6 +234,11 @@ describe("compatibility of the stored value", () => {
         stored: { enabled: true, parents: URL_ID },
         expected: { enabled: false },
       },
+      {
+        label: "an allowlist entry that is not a session id",
+        stored: { enabled: true, parents: ["not-a-session"] },
+        expected: { enabled: false },
+      },
     ];
 
     for (const { label, stored: value, expected } of legacy) {
@@ -246,6 +280,33 @@ describe("compatibility of the stored value", () => {
     // this build reads a later one's field), so an extra property never falls back to off.
     await store({ enabled: true, web: true, aFieldFromALaterBuild: "x" });
     expect(await readSetting()).toEqual({ enabled: true, web: true });
+  });
+
+  it("reads a kind switch of the wrong type as off, never turning workers off", async () => {
+    const malformed: MalformedSwitchValue = {
+      enabled: true,
+      parents: [URL_ID],
+      web: "yes",
+      orchestrator: 1,
+    };
+
+    await store(malformed);
+
+    // A field this build knows but cannot trust is off; `enabled` and `parents` are still read, so
+    // workers behave as on main, which ignores the field and keeps the same setting.
+    expect(await readSetting()).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
+    });
+    expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
+
+    // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
+    expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
+    // The refused bodies changed nothing.
+    expect(await readRaw()).toEqual(malformed);
   });
 });
 
