@@ -25,6 +25,7 @@ import {
   handoffKey,
   unavailableComment,
   UNAVAILABLE_MARKER,
+  type HandoffPlan,
   type HandoffState,
   type LastReview,
   handoffMessage,
@@ -77,16 +78,28 @@ const commentPrompt = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
 type PullHead = { open: boolean; sha: string; ref: string; repository: string | null };
 
 /** Whether `head` is still the open pull request head `review` was made for, on the same repository. */
+/**
+ * Attempts one remote hand-off makes when the session object cannot take it (an RPC that rejects,
+ * or an object that answers it hosts no session): the review is already posted and nothing else
+ * will deliver this head's findings, so it is retried on the same request id before it is given up.
+ */
+const REMOTE_HANDOFF_ATTEMPTS = 4;
+
 const isCurrent = (review: Review, head: PullHead) =>
   head.open && head.sha === review.sha && head.repository === review.repository;
 
 type Checkpoint =
   | { phase: "deliver" }
   | { phase: "reply"; text: string; attempts: number; verdict?: ReviewVerdict }
-  | { phase: "handoff"; text: string; verdict: ReviewVerdict };
+  | { phase: "handoff"; text: string; verdict: ReviewVerdict; attempts?: number };
 
-/** Where review findings go: a session, and the Slack thread it answers in when Slack owns it. */
-export type HandoffOwner = { id: ConversationId; slack?: SlackThread };
+/**
+ * Where review findings go: a session of this object's, and the Slack thread it answers in when
+ * Slack owns it — or a session hosted in its own object, reached by its public ID.
+ */
+export type HandoffOwner =
+  | { kind: "conversation"; id: ConversationId; slack?: SlackThread }
+  | { kind: "remote"; publicId: string };
 
 export type HandoffDeps = {
   /**
@@ -103,6 +116,14 @@ export type HandoffDeps = {
    * opened it but can't (archived, read-only or gone); undefined when no session opened it.
    */
   owner: (review: Review) => Promise<HandoffOwner | "unavailable" | undefined>;
+  /**
+   * Delivers to a session hosted in its own object: this object holds no conversation for it, so
+   * the message goes over `RemoteSessions.deliver`, which admits one input per request id.
+   */
+  remote: (
+    publicId: string,
+    message: { requestId: string; content: string },
+  ) => Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
   /** Runs a handoff turn in a Slack-owned session and posts its answer in the thread. */
   slackNotice: ReturnType<typeof slackNotice>;
   /** Posts a comment on the PR. */
@@ -416,8 +437,10 @@ export function githubDelivery({
             const pull = owner ? yield* handoff.pull(review) : undefined;
             const findings = pull ? openFeedback(pull, review.sha) : undefined;
 
+            // A session here is delivered to in this object's transaction below; one in its own
+            // object has no conversation here, and is reached after the commit.
             const target =
-              owner && findings
+              owner?.kind === "conversation" && findings
                 ? yield* attempt("github.handoff.target", () =>
                     runtime.conversation(owner.id, context),
                   )
@@ -472,12 +495,21 @@ export function githubDelivery({
 
             let announce = false;
 
+            /**
+             * A remote owner's message, sent after the commit and recorded by a second one: a
+             * crash between the two resends the same request id, which its object admits once.
+             */
+            let remote:
+              | { publicId: string; requestId: string; content: string; plan: HandoffPlan }
+              | undefined;
+
             yield* attempt("github.handoff.commit", () =>
               runtime.commit(async (tx) => {
                 const state = await tx.doc(ReviewHandoffs);
                 const prior = state.pulls[key];
 
-                if (!owner || !target || !findings || !head || !pull) return done;
+                if (!owner || !findings || !head || !pull) return done;
+
                 const plan = planHandoff(prior, review.sha, verdict);
 
                 const content = handoffMessage(
@@ -489,6 +521,18 @@ export function githubDelivery({
                 );
 
                 const requestId = `review-handoff:${key}:${review.sha}`;
+
+                if (owner.kind === "remote") {
+                  if (!content) return done;
+
+                  remote = { publicId: owner.publicId, requestId, content, plan };
+
+                  // Not `done`: the task stays open until the message is sent and recorded, in the
+                  // second commit below (a terminal commit here would refuse the next one).
+                  return undefined;
+                }
+
+                if (!target) return done;
 
                 // Queued behind whatever the person is doing in that session, never steering it. A
                 // Slack thread's session answers in the thread, where the person will see it.
@@ -523,12 +567,93 @@ export function githubDelivery({
               }, context),
             );
 
+            const message = remote;
+
+            if (message) {
+              // A rejection (the object reset before it admitted the message) is retried like a
+              // refusal: `deliver` dedupes on the request id, so a reply lost after admission
+              // starts no second turn, and a worker whose object bounced still gets its findings.
+              const sent = yield* attempt("github.handoff.remote", () =>
+                handoff.remote(message.publicId, {
+                  requestId: message.requestId,
+                  content: message.content,
+                }),
+              ).pipe(
+                Effect.catchTag("OperationError", (error) =>
+                  Effect.succeed({
+                    ok: false as const,
+                    error: error.message,
+                    permanent: undefined,
+                  }),
+                ),
+              );
+
+              if (!sent.ok) {
+                const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
+                // A refusal no retry can change (a read-only session and automation): give the task
+                // up now rather than five times, and without recording a round for it.
+                if (sent.permanent === true)
+                  return yield* attempt("github.handoff.remote.unavailable", () =>
+                    runtime.commit(() => done, context),
+                  );
+
+                yield* Effect.logWarning({
+                  event: "github_review_handoff_remote_failed",
+                  pull: key,
+                  sha: review.sha,
+                  owner: message.publicId,
+                  attempts,
+                  error: sent.error,
+                });
+
+                // The review is already posted and nothing else delivers this head's findings, so
+                // a transient failure is retried here on the same request id: a reply lost after
+                // admission starts no second turn, and a worker whose object was reset still gets
+                // them. Past the bound it costs a fix round.
+                if (attempts < REMOTE_HANDOFF_ATTEMPTS)
+                  yield* attempt("github.handoff.remote.retry", () =>
+                    runtime.sleepUntil(
+                      Date.now() + 2 ** attempts * 5_000,
+                      { ...task.state.checkpoint, attempts },
+                      context,
+                    ),
+                  );
+                else
+                  yield* attempt("github.handoff.remote.failed", () =>
+                    runtime.commit(() => done, context),
+                  );
+              } else
+                yield* attempt("github.handoff.remote.record", () =>
+                  runtime.commit(async (tx) => {
+                    const state = await tx.doc(ReviewHandoffs);
+                    const plan = message.plan;
+
+                    announce = plan.kind === "capped" && plan.announce;
+                    state.pulls[key] = nextHandoffState(
+                      state.pulls[key],
+                      plan,
+                      review.sha,
+                      message.publicId,
+                      runtime.now(),
+                    );
+
+                    return done;
+                  }, context),
+                );
+            }
+
             yield* Effect.logInfo({
               event: "github_review_handoff",
               pull: key,
               sha: review.sha,
-              owner: owner ? String(owner.id) : (found ?? null),
-              slack: owner?.slack !== undefined,
+              owner:
+                owner === undefined
+                  ? (found ?? null)
+                  : owner.kind === "remote"
+                    ? owner.publicId
+                    : String(owner.id),
+              slack: owner?.kind === "conversation" && owner.slack !== undefined,
               enabled,
               current,
               findings: findings?.items.length ?? null,
