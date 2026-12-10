@@ -15,13 +15,13 @@
  *   record rides the put that writes `session:<public id>` and its `session-alias:`. That put is
  *   where the session begins: the conversation exists, and from it `owner` can answer a request.
  *   One more key in that batch, no storage operation added;
- * - a session in its own object (`createRemoteChild`, behind `settings:session-objects`): nothing is
- *   written when `owner` claims the spawn. The record rides the put that stores the session's
+ * - a session in its own object (`createSessionObject`, behind `settings:session-objects`): nothing
+ *   is written when `owner` claims the spawn. The record rides the put that stores the session's
  *   **first facts push** (`Agent.sessionFacts` → `RemoteFacts.save`), so it exists only once the
  *   object exists and has spoken for itself. One more key in that put, no storage operation added,
  *   and later pushes write nothing for it. Its `createdAt` is when the object first reported, not
- *   when the spawn was claimed, and its `parent` is the `child-parent:` value that push already
- *   reads, written only when that value is a public id.
+ *   when the spawn was claimed, its `kind` is the one that push states, and its `parent` is the
+ *   `child-parent:` value that push already reads, written only when that value is a public id.
  *
  * `kind` is the creation path that made the session, not a role it can take on later: an
  * orchestrator and the chief of staff are `web` sessions in `owner` like any other, and the
@@ -35,10 +35,16 @@
  *   the record and the `home:` key `owner` recorded beside it cannot disagree.
  *
  * A new creation path adds a kind; it never changes the meaning of one that exists, so a reader can
- * branch on `kind` without learning about the paths added after it. A kind whose session lives in
- * its own object would also need to say what it is in its first push (`SessionFacts` in
- * session-facts.ts is where that field would go); today there is one such kind, and the push carries
- * no kind because nothing else could be true.
+ * branch on `kind` without learning about the paths added after it.
+ *
+ * A kind whose session lives in its own object travels with the session: the creation path that
+ * makes it decides it (agent.ts's `SessionCreation`), the object records it with its adoption and
+ * states it in every facts push (`SessionFacts.kind`), and the record written from the first push is
+ * built from that (`statedSessionKind`). `owner` never guesses it, and it costs the push nothing: it
+ * is one field of the value that push already stores. A push that states no kind — an object built
+ * before the field existed — is a worker, which is the only such kind there has ever been. Because
+ * Durable Object RPC carries no caller identity, `owner` trusts whatever kind a push states: what
+ * that can do today is write a kind into a record nothing reads, so a wrong one is inert.
  *
  * Kinds with no public id get no record, because this mints none: a locally spawned child
  * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
@@ -74,11 +80,40 @@ export function sessionDirKey(publicId: PublicSessionId): string {
 export type SessionObjectHome = `session-${PublicSessionId}`;
 
 /**
+ * The kinds of session that live in an object of their own, as the session itself states them.
+ *
+ * `web` is not one: a session `owner` hosts lives in `owner`, so it has no object of its own to
+ * state anything. One kind today; the change that adds a creation path adds its kind here (and to
+ * `SESSION_OBJECT_KINDS` below), so a record's `kind` and a push's cannot drift apart.
+ */
+export type SessionObjectKind = "worker";
+
+/**
+ * The kinds this build can write into a record for a session in its own object: the union above, so
+ * a widened `SessionObjectKind` is a widened list rather than a second place to edit.
+ */
+const SESSION_OBJECT_KINDS: readonly SessionObjectKind[] = ["worker"];
+
+/**
+ * The kind a session object's push states, as this build records it.
+ *
+ * A push that states none is an object built before the kind travelled, and every session object
+ * that could send one was a worker. A kind this build does not know (an object built for a kind this
+ * build predates) is that same worker rather than a refusal: a push names a session `owner` already
+ * minted a home for, it is stored for its row whatever it says here, and the record is written once
+ * and read by nothing — so the only answer a reader of this build can be given is one its own record
+ * type holds.
+ */
+export function statedSessionKind(kind: string | undefined): SessionObjectKind {
+  return SESSION_OBJECT_KINDS.find((known) => known === kind) ?? "worker";
+}
+
+/**
  * A session's directory record, as stored.
  *
  * `home` and `kind` are a closed pair: a session `owner` started lives in `owner` and is `web`; one
- * created in its own object lives in that object and is a `worker`. Nothing writes any other
- * combination.
+ * created in its own object lives in that object, and is the kind its own object stated in its first
+ * facts push (`SessionObjectKind`). Nothing writes any other combination.
  */
 export type SessionDirRecord =
   | {
@@ -93,7 +128,7 @@ export type SessionDirRecord =
   | {
       /** Its own object, named after the public id it was minted with. */
       home: SessionObjectHome;
-      kind: "worker";
+      kind: SessionObjectKind;
       /**
        * The parent's public id, when `owner` recorded one: a parent that lives in its own object is
        * addressed by its public id. Absent when the parent has no public id — `owner` addresses a
@@ -118,7 +153,8 @@ export type SessionDirEntry =
       orchestrator?: boolean;
     }
   | {
-      kind: "worker";
+      /** The kind the session stated for itself, narrowed to what this build can record. */
+      kind: SessionObjectKind;
       publicId: PublicSessionId;
       /** The parent's public id, when `owner` recorded one (see `SessionDirRecord`). */
       parent?: PublicSessionId;
@@ -127,15 +163,15 @@ export type SessionDirEntry =
 
 /**
  * The record for one session, encoded for storage: `home` follows from the kind and the public id
- * (`owner` for a web-app session, the session object's name for a worker), and an optional field is
- * written only when it is known, so the stored value is the same handful of keys whatever created
- * it.
+ * (`owner` for a web-app session, the session object's name for every kind that lives in one), and
+ * an optional field is written only when it is known, so the stored value is the same handful of
+ * keys whatever created it.
  */
 export function sessionDirRecord(entry: SessionDirEntry): SessionDirRecord {
-  if (entry.kind === "worker") {
+  if (entry.kind !== "web") {
     return {
       home: objectHome(entry.publicId),
-      kind: "worker",
+      kind: entry.kind,
       ...(entry.parent !== undefined && { parent: entry.parent }),
       createdAt: entry.createdAt,
     };

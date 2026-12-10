@@ -13,10 +13,10 @@ import type { ActivityChange } from "./sessions-feed";
  * object pushes. One push is ONE stored key, `remote-facts:<public id>`, read back as a bounded,
  * cached prefix list (RemoteFacts below) and merged into the list and the feed in memory; the first
  * push a session stores also carries its directory record (session-directory.ts) in that same put,
- * so a record exists only once the object has reported. A
- * later kind of session would say so in the push itself (a field on `SessionFacts`); today there is
- * one kind of session with a public id and no such field. Nothing is moved, rewritten or deleted: a
- * remote session's facts are additive beside the local rows.
+ * so a record exists only once the object has reported. What kind of session it is travels in that
+ * value (`kind`), decided by the creation path that made it, so `owner` writes the record from the
+ * session's own answer rather than assuming the one kind it used to be able to see. Nothing is
+ * moved, rewritten or deleted: a remote session's facts are additive beside the local rows.
  *
  * `owner` drops a push that is not newer than the last one it stored (`newer`), so a retry, a
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
@@ -40,6 +40,17 @@ export type SessionFacts = {
   activity?: string;
   /** When its object observed this (ms). Not used for ordering: the row's `updatedAt` orders it. */
   at: number;
+  /**
+   * What kind of session this is, in its own words: the kind its creation path decided, recorded
+   * with its adoption and stated in every push. Read once, when `owner` writes the session's
+   * directory record from its first push (session-directory.ts's `statedSessionKind` narrows it to a
+   * kind that record can hold, and a push that states none is a worker).
+   *
+   * A `string` rather than this build's union: an object built for a kind this build predates must
+   * still have its row stored, and it is the record — not the row — that may only carry a kind this
+   * build knows. Costs the push no storage operation: it is one field of the value `save` writes.
+   */
+  kind?: string;
   /**
    * Recorded by `owner` on a push that says the session stopped running, never sent by the
    * session object: the `owner`-clock instant that push was stored, and the conversations whose
