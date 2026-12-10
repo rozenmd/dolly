@@ -230,13 +230,18 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
   const requestId = crypto.randomUUID();
 
   // The registry commit lands, then the publication fails: the spawn must fail rather than answer
-  // success for a child that will never send facts.
+  // success for a child that will never send facts. The mock captures the public id, so the test
+  // never asks `owner().children`, whose live state read would publish the child through `status`.
+  let publicId = "";
+
   restore = await runInDurableObject(owner(), (agent) => {
     const method = agent["publishRemote"];
     const original = method.bind(agent);
     let failing = true;
 
     agent["publishRemote"] = async (childPublicId: string) => {
+      publicId = childPublicId;
+
       if (failing) {
         failing = false;
 
@@ -259,9 +264,6 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
 
   restore();
   restore = undefined;
-
-  const listed = await owner().children(parent);
-  const publicId = listed?.children[0]?.id ?? "";
 
   expect(publicId).not.toBe("");
 
@@ -313,12 +315,18 @@ it("publishes a recorded child without a spawn retry when its first turn ends", 
   const parent = await createSession();
   const requestId = crypto.randomUUID();
 
+  // Capture the public id in the mock: a `children` read would repair the child through its
+  // status, and this test means to isolate the turn-end repair path.
+  let publicId = "";
+
   restore = await runInDurableObject(owner(), (agent) => {
     const method = agent["publishRemote"];
     const original = method.bind(agent);
     let failing = true;
 
     agent["publishRemote"] = async (childPublicId: string) => {
+      publicId = childPublicId;
+
       if (failing) {
         failing = false;
 
@@ -341,9 +349,6 @@ it("publishes a recorded child without a spawn retry when its first turn ends", 
 
   restore();
   restore = undefined;
-
-  const listed = await owner().children(parent);
-  const publicId = listed?.children[0]?.id ?? "";
 
   expect(publicId).not.toBe("");
   expect(await owner().remoteFact(publicId)).toBeUndefined();
