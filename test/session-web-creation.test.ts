@@ -105,6 +105,13 @@ function countStorage() {
   }));
 }
 
+/** The keys one `get` call read: the batched array of keys, or the single key. */
+function getKeys(call: readonly unknown[]): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
+}
+
 /** The keys one `put` call wrote: the entries object it was handed, or the single key. */
 function putKeys(call: readonly unknown[]): string[] {
   const [first, ...rest] = call;
@@ -192,7 +199,27 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
   // What `owner` did for one web creation: the claim read, the one put, and the three reads its own
   // publication makes (no parent's registry to check, its origin record, its home). Nothing else: no
   // conversation, no alias, no meta and no workspace record here.
-  expect(counted(puts)).toEqual({ get: 4, put: 1, list: 0 });
+  // The create's own four reads are the claim, the parent it has none of, its origin record and its
+  // home; the fifth is the batched settings read any new session object borrows from `owner` when it
+  // starts (`remoteDefaults`), which is the object's cost and not the creation's. One put, no list.
+  expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
+    `create:${requestId}`,
+    [
+      "settings:default-model",
+      "settings:default-effort",
+      "settings:default-speed",
+      "settings:auto-fallback",
+      "settings:fallback-model",
+      "settings:fallback-effort",
+      "settings:fallback-speed",
+      "opencode-go:models",
+      "settings:claude-transport",
+    ],
+    `child-parent:${publicId}`,
+    sessionOriginKey(publicId),
+    homeKey(publicId),
+  ]);
+  expect(counted(puts)).toEqual({ get: 5, put: 1, list: 0 });
 
   /** Every recorded call, in the order the runtime made them: vitest numbers all spies together. */
   const sequence = () =>
@@ -350,10 +377,18 @@ it("returns the same session for a repeated request id, and writes nothing new",
     `create:${requestId}`,
   ]);
 
-  // Nothing written: no claim put, no second claim, no rewrite of the one it found. The three reads
-  // are the publication's own, asked again and converging on the same session, and the adoption is
-  // asked again only to answer the record it already holds.
-  expect(counted(puts)).toEqual({ get: 4, put: 0, list: 0 });
+  // Nothing written: no claim put, no second claim, no rewrite of the one it found, whatever else
+  // `owner` does in this window (its own list maintenance runs on the same instance). The repeat
+  // reads the claim once — to resume from it — and the publication's own reads converge on the same
+  // session, and the adoption is asked again only to answer the record it already holds.
+  const ours = [`create:${requestId}`, homeKey(first), sessionOriginKey(first)];
+
+  expect(
+    puts.put.mock.calls.map(putKeys).filter((keys) => keys.some((key) => ours.includes(key))),
+  ).toEqual([]);
+  expect(
+    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(`create:${requestId}`)),
+  ).toEqual([[`create:${requestId}`]]);
   expect(adopt).toHaveBeenCalledTimes(1);
 }, 40_000);
 
@@ -414,8 +449,21 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
 
   await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
-  // One bounded read of the prefix, one batched read of the facts a finished creation leaves.
-  expect(counted(puts)).toEqual({ get: 1, put: 0, list: 1 });
+  // One bounded read of the prefix, one batched read of the facts a finished creation leaves, and
+  // nothing written: whatever else `owner` does in this window, the repair adds no create.
+  expect(
+    puts.list.mock.calls.filter(
+      (call) => (call[0] as { prefix?: string } | undefined)?.prefix === "create:",
+    ),
+  ).toHaveLength(1);
+  expect(
+    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
+  ).toEqual([[remoteFactsKey(publicId)]]);
+  expect(
+    puts.put.mock.calls
+      .map(putKeys)
+      .filter((keys) => keys.some((key) => key.startsWith("create:"))),
+  ).toEqual([]);
   expect(await conversationsOf(home)).toHaveLength(1);
   expect(await keysOf(home)).toEqual(before);
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
@@ -532,8 +580,28 @@ it("costs owner nothing per alarm pass once it has found there is no web creatio
   const repair = vi.spyOn(Agent.prototype, "adopt");
   const after = await countStorage();
 
+  // These are the spies installed above (a second `vi.spyOn` of one method returns the same spy), so
+  // clear what the first half of the test recorded: this window starts here.
+  after.get.mockClear();
+  after.put.mockClear();
+  after.list.mockClear();
+
   await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
-  expect(counted(after)).toEqual({ get: 1, put: 0, list: 1 });
+  // One bounded read of the prefix and one batched read of the facts it already has; no write, and no
+  // creation run: the row is there, so there is nothing to repair.
+  expect(
+    after.list.mock.calls.filter(
+      (call) => (call[0] as { prefix?: string } | undefined)?.prefix === "create:",
+    ),
+  ).toHaveLength(1);
+  expect(
+    after.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
+  ).toEqual([[remoteFactsKey(publicId)]]);
+  expect(
+    after.put.mock.calls
+      .map(putKeys)
+      .filter((keys) => keys.some((key) => key.startsWith("create:"))),
+  ).toEqual([]);
   expect(repair).not.toHaveBeenCalled();
 }, 60_000);
