@@ -845,7 +845,7 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
 }, 20_000);
 
-it("reuses the owner's redaction secrets in memory, and reads them again after the minute", async () => {
+it("reuses the owner's secrets for the facts loop, and borrows fresh ones for text it persists", async () => {
   mockFetch(async () => answer("The token is test-refresh, as stored."));
 
   const { publicId, name, stub } = spawned();
@@ -871,24 +871,65 @@ it("reuses the owner's redaction secrets in memory, and reads them again after t
     )) ?? 0;
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // Two polling redactions in the window share one borrow; a persisted title's redaction does not.
+  const polled = await runInDurableObject(env.AGENT.getByName(name), async (agent, state) => {
+    await agent["pollingTitleSecrets"]();
+    const first = (await state.storage.get<number>("test:secret-reads")) ?? 0;
+
+    await agent["pollingTitleSecrets"]();
+    const second = (await state.storage.get<number>("test:secret-reads")) ?? 0;
+
+    return { first, second };
+  });
+
+  expect(polled.second).toBe(polled.first);
+
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["titleSecrets"]());
+  expect(await reads()).toBe(polled.second + 1);
+
+  // A whole run's facts pushes and activity checks stay on the cached borrow.
   await stub.prompt(publicId, "What is the token?", crypto.randomUUID());
 
   await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("as stored");
 
-  // One borrow covers the whole run: the facts push and the activity check reuse it.
-  expect(await reads()).toBe(1);
+  const afterRun = await reads();
 
-  // Still cached: redacting again does not ask `owner`.
-  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["titleSecrets"]());
-  expect(await reads()).toBe(1);
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["pollingTitleSecrets"]());
+  expect(await reads()).toBe(afterRun);
 
-  // Past the minute the next read borrows once more: up to a minute of staleness, then fresh.
+  // Past the minute the polling path borrows once more: up to a minute of staleness, then fresh.
   await runInDurableObject(env.AGENT.getByName(name), (agent) => {
     agent["borrowedSecrets"] = {
       at: Date.now() - 61_000,
       value: agent["borrowedSecrets"]!.value,
     };
   });
-  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["titleSecrets"]());
-  expect(await reads()).toBe(2);
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["pollingTitleSecrets"]());
+  expect(await reads()).toBe(afterRun + 1);
+}, 20_000);
+
+it("picks up the owner's Claude transport change before its next model request", async () => {
+  mockFetch(async () => answer("Routed with the new transport"));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["claudeTransport"]),
+  ).toBe("direct");
+
+  // The owner flips the setting while the worker is warm: its startup copy is now stale.
+  expect(await owner().anthropicTransport("claude-code")).toEqual({ transport: "claude-code" });
+
+  // The request hook resolves the owner's current transport before pi selects the route.
+  await stub.prompt(publicId, "Say hello", crypto.randomUUID());
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Routed with the new transport");
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["claudeTransport"]),
+  ).toBe("claude-code");
 }, 20_000);

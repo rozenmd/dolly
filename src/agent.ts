@@ -1332,10 +1332,22 @@ export class Agent extends DurableObject<Env> {
   /**
    * Secrets to keep out of anything served or logged: `owner`'s, whichever object asks, so a
    * session object redacts exactly as `owner` does. A failed lookup fails the read rather than
-   * serving text that was never redacted. A session object reuses one borrowed answer for
-   * {@link BORROWED_SECRETS_MS}; `owner` reads its own on every call, as it always has.
+   * serving text that was never redacted. Every read is fresh: this is the list for text that is
+   * persisted or served (a title, a papercut, a transcript, a status), where a secret saved or
+   * rotated a moment ago must already be masked.
    */
   private secrets = (): Effect.Effect<readonly string[], OperationError> =>
+    attempt("secrets.read", () => this.ownerServices.secrets());
+
+  /**
+   * The redaction list for the two-second facts push and activity check. A session object reuses
+   * one borrow for {@link BORROWED_SECRETS_MS} instead of asking `owner` every 2 s; `owner` reads
+   * its own on every call, as it always has. Only the sidebar's live row and activity line are
+   * redacted with this list — everything persisted as a message, title, papercut or transcript
+   * uses {@link secrets}, so a rotation can only be missed for a minute in text that is re-derived
+   * on the next push.
+   */
+  private pollingSecrets = (): Effect.Effect<readonly string[], OperationError> =>
     this.role === "owner"
       ? attempt("secrets.read", () => this.ownerServices.secrets())
       : attempt("secrets.read", () => this.borrowSecrets());
@@ -1372,6 +1384,7 @@ export class Agent extends DurableObject<Env> {
       refresh: (providerId) => refreshStoredCredential(this.credentials, providerId),
       connected: () => Effect.runPromise(this.credentials.connected),
       defaults: () => this.borrowedDefaults(),
+      claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
     };
   }
@@ -1409,6 +1422,7 @@ export class Agent extends DurableObject<Env> {
       refresh: (providerId) => owner().ownerRefreshCredential(providerId),
       connected: () => owner().ownerConnected(),
       defaults: () => owner().ownerDefaults(),
+      claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
     };
   }
@@ -2770,7 +2784,8 @@ export class Agent extends DurableObject<Env> {
       this.factsRunning ??
       (await this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT));
 
-    const secrets = await this.titleSecrets();
+    // The sidebar's live row: redacted from the once-a-minute borrow, not a fresh RPC per push.
+    const secrets = await this.pollingTitleSecrets();
 
     const context: SessionRowContext = {
       harness: this.harness,
@@ -2893,7 +2908,7 @@ export class Agent extends DurableObject<Env> {
     this.factsActivityDirty = false;
 
     try {
-      const text = await sessionActivity(this.harness, id, await this.titleSecrets());
+      const text = await sessionActivity(this.harness, id, await this.pollingTitleSecrets());
 
       if (text === this.factsActivityText) return;
 
@@ -2962,6 +2977,17 @@ export class Agent extends DurableObject<Env> {
     this.ownerOnly();
 
     return this.localOwnerServices().defaults();
+  }
+
+  /**
+   * `OwnerServices.claudeTransport` for a session object: the owner's current choice, in memory,
+   * so a warm worker picks up a change on its next model request. `owner` itself reads the field
+   * its settings route updates.
+   */
+  ownerClaudeTransport(): ClaudeTransport {
+    this.ownerOnly();
+
+    return this.claudeTransport;
   }
 
   /** `OwnerServices.secrets` for a session object: the redaction list, and nothing else. */
@@ -3985,6 +4011,15 @@ export class Agent extends DurableObject<Env> {
             return tasks.length ? { tasks } : undefined;
           },
           beforeRequest: async ({ messages }, api, context) => {
+            // A session object resolves the owner's Claude transport before each request attempt:
+            // the setting promises to apply to every session's next request, and a worker's copy
+            // from startup would otherwise route it through the choice made at its start. A failed
+            // read keeps the last known value rather than failing the request.
+            if (this.role === "session")
+              this.claudeTransport = await this.ownerServices
+                .claudeTransport()
+                .catch(() => this.claudeTransport);
+
             // A turn can work for minutes without touching a checkout (model calls, MCP, a long
             // command in another checkout): keep its live containers from idling out and losing
             // unsaved changes until the turn ends.
@@ -4917,10 +4952,26 @@ export class Agent extends DurableObject<Env> {
     return { title, ...(previous && { previous }) };
   }
 
-  /** What every session title is redacted against: model credentials and stored MCP secrets. */
+  /**
+   * What every session title is redacted against: model credentials, read fresh, and the stored
+   * MCP secrets `owner` has.
+   */
   private async titleSecrets() {
+    return this.withMcpSecrets(await Effect.runPromise(this.secrets()));
+  }
+
+  /**
+   * The same list for the facts push and the activity check, which run every two seconds: a
+   * session object reuses one borrow for {@link BORROWED_SECRETS_MS} (pollingSecrets). Only the
+   * sidebar's live row and activity line are redacted from it.
+   */
+  private async pollingTitleSecrets() {
+    return this.withMcpSecrets(await Effect.runPromise(this.pollingSecrets()));
+  }
+
+  private async withMcpSecrets(secrets: readonly string[]) {
     return [
-      ...(await Effect.runPromise(this.secrets())),
+      ...secrets,
       // MCP servers are `owner`'s: a session object has none, and reads none of its own storage.
       ...(this.role === "owner" ? await this.mcp.secrets() : []),
     ];
@@ -5197,7 +5248,7 @@ export class Agent extends DurableObject<Env> {
       const system = systemToolFailure(message);
 
       if (system)
-        this.logPapercut({
+        await this.logPapercut({
           source: system,
           kind: "error",
           conversationId: conversationId === undefined ? undefined : String(conversationId),
@@ -5205,7 +5256,7 @@ export class Agent extends DurableObject<Env> {
           message,
         });
       else
-        this.logPapercutFailure({
+        await this.logPapercutFailure({
           source: `tool:${call.name}`,
           conversationId: conversationId === undefined ? undefined : String(conversationId),
           repository,
@@ -5232,13 +5283,16 @@ export class Agent extends DurableObject<Env> {
       if (!setup) return;
       const conversation = conversationId === undefined ? undefined : String(conversationId);
 
-      this.logPapercutOnce(`setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`, {
-        source: "system:workspace-setup",
-        kind: "error",
-        conversationId: conversation,
-        repository,
-        message: setup.message,
-      });
+      await this.logPapercutOnce(
+        `setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`,
+        {
+          source: "system:workspace-setup",
+          kind: "error",
+          conversationId: conversation,
+          repository,
+          message: setup.message,
+        },
+      );
     } catch {
       console.error("Setup failure capture failed");
     }
@@ -5272,7 +5326,7 @@ export class Agent extends DurableObject<Env> {
     try {
       const { safe, repository } = await this.papercutContext(conversationId);
 
-      this.logPapercut({
+      await this.logPapercut({
         source,
         kind: "error",
         conversationId: conversationId === undefined ? undefined : String(conversationId),

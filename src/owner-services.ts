@@ -35,6 +35,12 @@ export interface OwnerServices {
   connected(): Promise<Connected>;
   /** The owner's model defaults, its Go model list and its Claude transport. */
   defaults(): Promise<OwnerDefaults>;
+  /**
+   * The owner's current Claude transport, read before each model request a session object makes:
+   * the setting promises to apply to every session's next request, and a warm worker would
+   * otherwise keep the value it started with.
+   */
+  claudeTransport(): Promise<ClaudeTransport>;
   /** Secrets to keep out of transcripts and session tails (credentials.ts `Credentials.secrets`). */
   secrets(): Promise<readonly string[]>;
 }
