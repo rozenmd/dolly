@@ -9,6 +9,7 @@ import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
+import { SESSION_OBJECT_PARENTS_MAX } from "../src/session-remote";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -422,6 +423,37 @@ it("with an allowlist, only the parent sessions it names spawn remotely", async 
     .toContain("Answered");
 }, 30_000);
 
+it("matches an allowlisted parent by the id in its URL and by its conversation id", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  // A session created in the web app is linked by a UUID alias, while its conversation id is the
+  // internal name (also the only id a locally spawned session has). Either one selects it.
+  const byUrl = await createSession();
+
+  await owner().setSessionObjects(true, [byUrl]);
+
+  const fromUrl = await spawnChild(byUrl, "Matched by URL id");
+
+  expect(await owner().homeOf(fromUrl.id)).toBe(sessionObjectName(fromUrl.id));
+
+  const byConversation = await createSession();
+
+  await owner().setSessionObjects(true, [await conversationOf(byConversation)]);
+
+  const fromConversation = await spawnChild(byConversation, "Matched by conversation id");
+
+  expect(await owner().homeOf(fromConversation.id)).toBe(sessionObjectName(fromConversation.id));
+
+  // An entry that names neither id leaves the spawn local.
+  const unmatched = await createSession();
+
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+
+  const fromUnmatched = await spawnChild(unmatched, "Matches nothing");
+
+  expect(await owner().homeOf(fromUnmatched.id)).toBeUndefined();
+}, 30_000);
+
 it("with an empty allowlist, no spawn goes remote", async () => {
   mockFetch(async () => answer("Answered in owner"));
 
@@ -462,7 +494,7 @@ it("resolves the parent's public id only when the setting names an allowlist", a
   const parent = async () => {
     asked += 1;
 
-    return "parent-session";
+    return "42";
   };
 
   // Off: one in-memory answer, what a spawn costs on main, and no resolution.
@@ -475,9 +507,63 @@ it("resolves the parent's public id only when the setting names an allowlist", a
   expect(asked).toBe(0);
 
   // A non-empty list is the only state that resolves it, once per check.
-  await owner().setSessionObjects(true, ["parent-session"]);
+  await owner().setSessionObjects(true, ["42"]);
   expect(await remote((sessions) => sessions.enabled(parent))).toBe(true);
   expect(asked).toBe(1);
+
+  // A list naming the URL alias of a web app session matches after that one resolution: the direct
+  // id misses, one alias read names the URL id, and the parent is selected.
+  const urlListed = await createSession();
+  const urlConversation = await conversationOf(urlListed);
+
+  await owner().setSessionObjects(true, [urlListed]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(true);
+
+  // The conversation id in the list matches directly.
+  await owner().setSessionObjects(true, [urlConversation]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(true);
+
+  // An entry naming neither id of the parent does not match it.
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(false);
+});
+
+it("reads a stored setting that is not the expected value as off", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  // Storage is not a boundary: a string in `parents` would spread into characters, and a null
+  // would throw when spread. Both read as off, never as a malformed allowlist.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", { enabled: true, parents: "123" }),
+  );
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", { enabled: true, parents: null }),
+  );
+  await abortAllDurableObjects();
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Stays local");
+
+  expect(await owner().homeOf(spawned.id)).toBeUndefined();
+  expect(await conversations("owner")).toHaveLength(2);
+}, 30_000);
+
+it("refuses an allowlist longer than the cap in setSessionObjects", async () => {
+  // Called inside the object: a thrown RPC error is also reported as an unhandled rejection by
+  // the runtime, which would muddy the run even though the test asserts it.
+  await runInDurableObject(owner(), async (agent) => {
+    await expect(
+      agent["setSessionObjects"](
+        true,
+        Array.from({ length: SESSION_OBJECT_PARENTS_MAX + 1 }, (_, index) => String(index + 1)),
+      ),
+    ).rejects.toThrow(`at most ${SESSION_OBJECT_PARENTS_MAX} parents`);
+  });
 });
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {

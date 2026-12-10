@@ -1,3 +1,4 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
@@ -65,8 +66,8 @@ export type SessionObjectsSetting = {
 
 /**
  * Read `settings:session-objects`: a boolean written before the allowlist existed is a setting
- * with no list, and a stored value that is not the expected value at all (a string in `parents`,
- * a null) reads as off rather than being spread into a malformed list.
+ * with no list, and a stored value that does not decode as the expected value (a string in
+ * `parents`, a null) reads as off rather than being spread into a malformed list.
  */
 export async function storedSessionObjects(
   storage: Pick<DurableObjectStorage, "get">,
@@ -77,11 +78,13 @@ export async function storedSessionObjects(
 
   if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
 
-  if (!Schema.is(StoredSessionObjectsSetting)(stored)) return { enabled: false };
+  const decoded = Schema.decodeUnknownOption(StoredSessionObjectsSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
 
   return {
-    enabled: stored.enabled,
-    ...(stored.parents !== undefined && { parents: [...stored.parents] }),
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
   };
 }
 

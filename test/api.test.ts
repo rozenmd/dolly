@@ -132,11 +132,14 @@ describe("Hono Worker in workerd", () => {
     expect(await (await get()).json()).toEqual({ enabled: true });
 
     // An allowlist round-trips as stored, and omitting it again lifts the limit.
-    expect(await (await put({ enabled: true, parents: ["session-a"] })).json()).toEqual({
+    const urlId = "8c8f2f0a-3c1b-4a5e-9f0d-2d4a6b7c8e9f";
+    const conversationId = "42";
+
+    expect((await put({ enabled: true, parents: [urlId, conversationId] })).status).toBe(200);
+    expect(await (await get()).json()).toEqual({
       enabled: true,
-      parents: ["session-a"],
+      parents: [urlId, conversationId],
     });
-    expect(await (await get()).json()).toEqual({ enabled: true, parents: ["session-a"] });
     expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
     expect(await (await get()).json()).toEqual({ enabled: true });
 
@@ -146,24 +149,32 @@ describe("Hono Worker in workerd", () => {
       parents: [],
     });
 
-    // Only a boolean, and only an array of at most 20 strings, is a setting.
+    // Entries are trimmed on the way in; this list is the one later refusals must leave alone.
+    expect((await put({ enabled: true, parents: [`  ${urlId}  `] })).status).toBe(200);
+    expect(await (await get()).json()).toEqual({ enabled: true, parents: [urlId] });
+
+    // Only a boolean and an array of at most 20 session ids (a URL id or a decimal id) is a
+    // setting: no empty, blank or non-id entry, and no unknown key.
     expect((await put({ enabled: "yes" })).status).toBe(400);
-    expect((await put({ enabled: true, parents: "session-a" })).status).toBe(400);
-    expect((await put({ enabled: true, parents: ["session-a", 3] })).status).toBe(400);
+    expect((await put({ enabled: true, parents: urlId })).status).toBe(400);
+    expect((await put({ enabled: true, parents: [urlId, 3] })).status).toBe(400);
+    expect((await put({ enabled: true, parents: [""] })).status).toBe(400);
+    expect((await put({ enabled: true, parents: ["   "] })).status).toBe(400);
+    expect((await put({ enabled: true, parents: ["not-a-session"] })).status).toBe(400);
     expect(
       (
         await put({
           enabled: true,
-          parents: Array.from({ length: 21 }, (_, index) => `session-${index}`),
+          parents: Array.from({ length: 21 }, (_, index) => String(index + 1)),
         })
       ).status,
     ).toBe(400);
     // A misspelt key is a typo, not an absent list: it must not be stripped into `{enabled:true}`,
     // which would send every new spawn to its own object.
-    expect((await put({ enabled: true, parent: ["session-a"] })).status).toBe(400);
+    expect((await put({ enabled: true, parent: [urlId] })).status).toBe(400);
     expect((await put({ enabled: true, extra: true })).status).toBe(400);
     // Refused bodies change nothing: the list stored above is still there.
-    expect(await (await get()).json()).toEqual({ enabled: true, parents: [] });
+    expect(await (await get()).json()).toEqual({ enabled: true, parents: [urlId] });
 
     // ... and it can be turned off again; recorded homes stay routed (session-home.test.ts).
     expect(await (await put({ enabled: false })).json()).toEqual({ enabled: false });
