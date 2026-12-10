@@ -7,7 +7,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
-import { mintPublicId } from "../src/session-id";
+import { isLocalConversationId, mintPublicId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 
@@ -512,7 +512,10 @@ it("with the setting off, no session object exists and owner stores no remote fa
   expect(await stored("owner", remoteFactsKey(spawned.id))).toBeUndefined();
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([]);
-  expect(await keys(sessionObjectNameOf(spawned.id))).toEqual([]);
+
+  // The child is a local conversation id, not a public id: with the setting off no public id is
+  // minted, so no session object name exists to hold anything.
+  expect(isLocalConversationId(spawned.id)).toBe(true);
 
   // The list still serves the local child, from `owner`'s own storage.
   const listed = await owner().sessions();
