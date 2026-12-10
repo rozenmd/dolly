@@ -6,13 +6,16 @@ import type { SavedSession, SessionScope } from "../src/session-contracts";
 import {
   RemoteFacts,
   REMOTE_FACTS_PREFIX,
+  byUpdatedAt,
   remoteFactsKey,
   remoteParentKey,
+  remoteRow,
   remoteRows,
+  type RemoteSessionsView,
   type SessionFacts,
 } from "../src/session-facts";
-import { assembleServed } from "../src/session-list-store";
-import type { BuiltSessionRow } from "../src/session-list";
+import { assembleServed, type ServedList } from "../src/session-list-store";
+import { resolveWorkspaces, type BuiltSessionRow } from "../src/session-list";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { signIn } from "./session";
 
@@ -462,6 +465,54 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
       assembleMs: assemblePaused.ms / BUILD_REPEATS,
     });
 
+    // The push path at a size where the clock has a signal (1,000 sits on the 1 ms floor): 20,000
+    // remote sessions, every scope warm, activity-only pushes that keep their sort key.
+    await clearRemote(state.storage);
+
+    const many = remoteFacts(20_000);
+
+    await seedRemote(state.storage, many);
+
+    const pushing = new RemoteFacts(state.storage);
+    const pushingView = await pushing.view(true);
+    const pushingParents = new Map<string, string>();
+
+    for (const [publicId, parent] of pushingView?.parents ?? [])
+      pushingParents.set(publicId, await Promise.resolve(parent));
+
+    for (const scope of ["all", "active"] as const)
+      agent["sessionList"].serve(scope, {
+        facts: pushingView?.facts ?? [],
+        parents: pushingParents,
+      });
+
+    const manyPushes: number[] = [];
+
+    for (let run = 0; run < 3; run++) {
+      manyPushes.push(
+        (
+          await measure(async () => {
+            for (let index = 0; index < PUSH_RUNS; index++) {
+              const base = many[index % many.length]!;
+
+              pushing.remember({
+                ...base,
+                seq: 2 + run * PUSH_RUNS + index,
+                running: true,
+                activity: "Working",
+              });
+              await pushing.view(true);
+            }
+          })
+        ).ms,
+      );
+    }
+
+    console.log(
+      `20,000 remote sessions, all + active warm: pushTotalMs(${PUSH_RUNS})=` +
+        median(manyPushes).toFixed(2),
+    );
+
     // The local table is what the scope reads: a remote session adds no SQL read of its own.
     for (const scope of ["all", "active"] as const) {
       const totals = lines.flatMap((line) => (line.scope === scope ? [line.rowsRead] : []));
@@ -510,7 +561,7 @@ async function seedSession(prompt: string, at: number) {
 }
 
 it("builds only the rows the scope shows and folds a push in place", async () => {
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const paused = facts("paused", 1, { updatedAt: 40, row: { archived: true } });
 
     const review = {
@@ -519,6 +570,25 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     };
 
     const active = facts("active", 1, { updatedAt: 20 });
+
+    // A stored local row to be the parent: the child joins its workspace and nests under it.
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt(globals.redaction);
+    agent["sessionList"].putAll(
+      [
+        {
+          conversationId: "1",
+          row: { ...row("local-parent"), updatedAt: 1 },
+          review: false,
+          pinned: false,
+          workspaceId: "ws-parent",
+        },
+      ],
+      agent["sessionsVersion"],
+      globals.redaction,
+    );
+    agent["sessionList"].setFilled();
 
     await state.storage.put({
       [remoteFactsKey(paused.publicId)]: paused,
@@ -558,13 +628,19 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
       "active",
     ]);
 
-    // A session's first push waits for the next build: this view already copied the parents it
-    // resolves, so it must not list a row whose edge that copy cannot hold. The next view folds it
-    // in, in a new generation, and every build after it sees the row where its time orders it.
+    // A session's first push waits for the next build: a build that already took its view has
+    // copied the parents it resolves, so it must not list the child as a root of its own
+    // workspace. The next view folds it in, in a new generation, nested under its parent.
+    await state.storage.put(remoteParentKey("late"), "local-parent");
+
+    const served = agent["sessionList"].serve("all", view);
     const late = facts("late", 1, { updatedAt: 50 });
 
     remote.remember(late);
 
+    // The in-flight build keeps its snapshot: no late row at all, rather than one without its
+    // parent (which would show it as a root in workspace "late").
+    expect(assembleServed(served).map(({ id }) => id)).not.toContain("late");
     expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
       "paused",
       "active",
@@ -572,8 +648,14 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     expect(view?.facts).toBe(factsArray);
 
     const next = await remote.view(true);
+    const nextRows = assembleServed(agent["sessionList"].serve("all", next));
 
     expect(next?.facts).not.toBe(factsArray);
+
+    const child = nextRows.find(({ id }) => id === "late");
+
+    expect(child?.parentId).toBe("local-parent");
+    expect(child?.workspaceId).toBe("ws-parent");
     expect(remoteRows(next, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
       "late",
       "paused",
@@ -638,5 +720,216 @@ it("serves the stored list with remote rows exactly as a live build does", async
     expect(child?.workspaceId).toBe(parent.id);
     expect(child?.running).toBe(true);
     expect(child?.activity).toBe("Reading");
+  });
+});
+
+/** The scope predicate main's `remoteRows` applied, kept as the oracle's own copy. */
+function legacyScope(row: SavedSession, scope: SessionScope | undefined) {
+  if (scope === undefined || scope === "all") return true;
+
+  const archived = row.archived === true;
+  const review = row.automation === "review";
+  const pinned = row.pinnedAt !== undefined;
+
+  switch (scope) {
+    case "active":
+      return !archived && !review;
+    case "archived":
+      return archived && !review;
+    case "reviews":
+      return review;
+    case "pinned":
+      return review && !archived && pinned;
+  }
+}
+
+/** Main's `assembleStored`: the stored path, for the comparison with no remote row. */
+function legacyStored(served: ServedList, chief?: string): SavedSession[] {
+  const resolved = resolveWorkspaces(
+    served.entries.map((entry) => ({
+      id: entry.id,
+      parentId: entry.parentId,
+      workspaceId: entry.workspaceId,
+    })),
+    chief,
+    served.lineage,
+  );
+
+  return served.entries
+    .map((entry) => {
+      const workspace = resolved.get(entry.id);
+
+      if (!workspace) {
+        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+        return JSON.parse(entry.text) as SavedSession;
+      }
+
+      const sidebar =
+        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== entry.parentId
+          ? workspace.sidebarParentId
+          : undefined;
+
+      if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) {
+        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+        return JSON.parse(entry.text) as SavedSession;
+      }
+
+      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+      const row = JSON.parse(entry.text) as SavedSession;
+
+      return {
+        ...row,
+        workspaceId: workspace.workspaceId,
+        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+      };
+    })
+    .sort(byUpdatedAt);
+}
+
+/**
+ * The merge this PR replaced, kept as an oracle: an edge for every remote fact (a shadow `{}` for
+ * one with no recorded parent), every local row parsed, the whole list copied and re-sorted.
+ * `localServed` is `serve(scope)` with no remote rows: the stored path's own entries and lineage.
+ */
+function legacyAssemble(
+  localServed: ServedList,
+  remote: RemoteSessionsView | undefined,
+  scope: SessionScope | undefined,
+  chief?: string,
+  only?: string,
+): SavedSession[] {
+  if (remote === undefined || remote.facts.length === 0) return legacyStored(localServed, chief);
+
+  const lineage = new Map(localServed.lineage);
+
+  const local = localServed.entries.map(
+    // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+    (entry) => JSON.parse(entry.text) as SavedSession,
+  );
+
+  const localIds = new Set(localServed.entries.map(({ id }) => id));
+  const added: SavedSession[] = [];
+
+  for (const facts of remote.facts) {
+    const parentId = remote.parents.get(facts.publicId);
+
+    lineage.set(facts.publicId, parentId === undefined ? {} : { parentId });
+
+    if (only !== undefined && facts.publicId !== only) continue;
+
+    if (localIds.has(facts.publicId)) continue;
+
+    const row = remoteRow(facts, parentId);
+
+    if (!legacyScope(row, scope)) continue;
+    added.push(row);
+  }
+
+  const resolved = resolveWorkspaces([...local, ...added], chief, lineage);
+
+  return [...local, ...added]
+    .map((row) => {
+      const workspace = resolved.get(row.id);
+
+      if (!workspace) return row;
+
+      const sidebar =
+        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== row.parentId
+          ? workspace.sidebarParentId
+          : undefined;
+
+      return {
+        ...row,
+        workspaceId: workspace.workspaceId,
+        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+      };
+    })
+    .sort(byUpdatedAt);
+}
+
+it("matches the merge it replaced across scopes, deep links and push rounds", async () => {
+  const parent = await seedSession("Parent prompt", 10);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const child = facts("child", 1, { updatedAt: 20, running: true, activity: "Reading" });
+    const older = facts("older", 1, { updatedAt: 5, row: { archived: true } });
+
+    const review: SessionFacts = {
+      ...facts("review", 1, { updatedAt: 7 }),
+      row: { ...row("review"), automation: "review" },
+    };
+
+    const orphan = facts("orphan", 1, { updatedAt: 9 });
+
+    await state.storage.put({
+      [remoteFactsKey(child.publicId)]: child,
+      [remoteFactsKey(older.publicId)]: older,
+      [remoteFactsKey(review.publicId)]: review,
+      [remoteFactsKey(orphan.publicId)]: orphan,
+      [remoteParentKey(child.publicId)]: parent.id,
+    });
+
+    agent["homesRecorded"] = true;
+    agent["remoteFacts"].resetForTests();
+
+    const globals = await agent["listGlobals"]();
+    const chief = globals.chief?.session;
+
+    // A live build fills the stored table the way the first request after a deploy does.
+    await agent["liveSessions"]("all", undefined, globals);
+
+    const remote = new RemoteFacts(state.storage);
+    let view = await remote.view(true);
+
+    const check = (round: string) => {
+      for (const scope of ["all", "active", "archived", "reviews", "pinned"] as const) {
+        const localServed = agent["sessionList"].serve(scope);
+        const served = agent["sessionList"].serve(scope, view);
+
+        expect(assembleServed(served, chief), `${round} ${scope}`).toEqual(
+          legacyAssemble(localServed, view, scope, chief),
+        );
+
+        for (const only of ["child", "older", "missing"]) {
+          expect(assembleServed(served, chief, only), `${round} ${scope} only=${only}`).toEqual(
+            legacyAssemble(localServed, view, scope, chief, only),
+          );
+        }
+      }
+    };
+
+    check("initial");
+
+    // 1. Activity only: the row keeps its place and its parent.
+    remote.remember({ ...child, seq: 2, activity: "Editing checkout.tsx" });
+    check("activity");
+
+    // 2. A row changes scope and moves in the order.
+    remote.remember({ ...child, seq: 3, row: { ...child.row, archived: true, updatedAt: 30 } });
+    check("archived child");
+
+    // 3. A remote row without a recorded parent stays a workspace of its own.
+    remote.remember({ ...orphan, seq: 2, row: { ...orphan.row, archived: true } });
+    check("archived orphan");
+
+    // 4. A first push: the next view holds a new generation and the child's edge.
+    const late = facts("late", 1, { updatedAt: 50 });
+
+    await state.storage.put(remoteParentKey("late"), parent.id);
+    remote.remember(late);
+    view = await remote.view(true);
+    check("first push");
+
+    // 5. A second push for the new session updates it in place.
+    remote.remember({ ...late, seq: 2, running: true, activity: "Running tests" });
+    check("second push");
+
+    // 6. A stale push changes nothing.
+    remote.remember({ ...late, seq: 1 });
+    check("stale push");
+
+    // 7. A review row's pin moves it between scopes.
+    remote.remember({ ...review, seq: 2, row: { ...review.row, archived: true } });
+    check("archived review");
   });
 });
