@@ -220,6 +220,7 @@ it("serves a homed session's row from its own object, field for field what owner
 
     expect(report.status).toBe(200);
 
+    // SAFETY: the body is the debug route's own `RowsReport` (rows-meter.ts).
     const calls = reportTotals((await report.json()) as RowsReport).calls;
 
     expect(calls["remoteSessionRow"]).toBeUndefined();

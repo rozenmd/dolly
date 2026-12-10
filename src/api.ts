@@ -97,8 +97,9 @@ function makeAgentApi(env: Env) {
       // (`sessionRow` in agent.ts builds it as `owner` builds a pushed one), and `owner` keeps
       // answering for every session it hosts, exactly as before. The read retries once on the home
       // when a stale cached "no homes" made `owner` answer not-found (`routedRead`).
-      rpc("agent.session.row", async () =>
-        await routedRead(env, id, (agent) => agent.sessionRow(id)),
+      rpc(
+        "agent.session.row",
+        async () => await routedRead(env, id, (agent) => agent.sessionRow(id)),
       ),
     ),
     history: Effect.fn("AgentApi.history")((id: string, through: number, limit: number) =>
