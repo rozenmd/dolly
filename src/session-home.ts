@@ -19,8 +19,11 @@ const SESSION_PREFIX = "session-";
 /** The reply for a per-session route that still lives on `owner` (see `sessionHasHome`). */
 export const SESSION_NOT_HOME = "Not available for this session yet";
 
+/** `owner`'s prefix for the home it recorded: every session object `owner` spawned has one. */
+export const HOME_KEY_PREFIX = "home:";
+
 /** Where `owner` records a session's home object name (`homeOf` in agent.ts reads this key). */
-export const homeKey = (publicId: string) => `home:${publicId}`;
+export const homeKey = (publicId: string) => `${HOME_KEY_PREFIX}${publicId}`;
 
 /** The object name a session's own Durable Object answers to. */
 export const sessionObjectName = (publicId: string) => `${SESSION_PREFIX}${publicId}`;
