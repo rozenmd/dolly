@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { Agent, type SessionCreation } from "../src/agent";
@@ -11,26 +11,25 @@ import { sessionOriginKey } from "../src/session-origin";
 import { homeKey } from "../src/session-home";
 import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { PublicSessionId } from "../src/session-id";
-import type { SessionMetadata } from "../src/model-defaults";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { ConversationWorkspace } from "../src/workspace";
 
 /**
- * A web-app session `owner` starts itself, in an object of its own, through the one creator the
- * worker path already uses (`Agent.createWebSession` → `createSessionObject`). Nothing calls it yet:
- * `POST /api/sessions` still goes through `startSession`, and these tests are its only callers.
+ * A web-app session `owner` starts itself, in an object of its own, through the one creator the worker
+ * path already uses (`Agent.createWebSession` → `createSessionObject`). Nothing calls it yet: `POST
+ * /api/sessions` still goes through `startSession`, and these tests are its only callers.
  *
  * What they prove, through the production paths and real Durable Objects: a web creation's writes are
- * one claim put (`create:<requestId>`, the home, the `session-origin:` record and the gate's flag)
- * and nothing else in `owner`; a session with no parent cannot write a `child-parent:`; the session
- * object begins with its own checkout and its own meta and no first prompt; `owner` publishes it
- * itself, and nothing is listed until its object's first push lands; a repeat with the same request
- * id is the same session and writes nothing; a create that dies after its claim is finished by
- * `owner`'s own alarm; and the switch is read and enforced by the creator, so a create with it off
- * writes nothing at all.
+ * one claim put (`create:<requestId>`, the home, the `session-origin:` record, the open marker and the
+ * gate's flag), the session object's own setup, and its own publication — which removes the marker;
+ * nothing is listed before the object's first push; a repeat of a finished creation answers the same
+ * session and does nothing at all; a create that dies after its claim is finished by `owner`'s own alarm,
+ * even across a restart, and the wake it needs is scheduled before the claim is written; the input is
+ * validated before anything is claimed; the switch is enforced by the creator; a fallback start is
+ * recorded in the session object; and nothing secret reaches the object's storage.
  *
- * Real Durable Objects and real storage throughout. No test here prompts a session, runs a shell
- * command, touches a git repository or starts a container: nothing calls a model either, so the only
- * thing faked is the fetch the harness installs and never uses.
+ * Real Durable Objects and real storage throughout. No test prompts a session, so no model is called;
+ * the fake provider is installed and unused, and no test runs a shell command or a git operation.
  */
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -46,22 +45,33 @@ type WorkerCreation = Extract<SessionCreation, { kind: "worker" }>;
 /** `true` when `T` has no field `K`, so a shape that gains one fails to compile. */
 type HasNoField<T, K extends PropertyKey> = K extends keyof T ? { unexpected: K } : true;
 
-/**
- * The two records a claim put can write are exclusive **by type**, not by a comment: a web creation
- * has no `parent` to write a `child-parent:` from, and a worker creation has no `meta` (a worker's
- * claim put writes its parent and its branches). These two lines are the test — `pnpm typecheck`
- * compiles this file, so either shape gaining the other's field is a compile error — and the tests
- * below check the same thing at runtime, in the keys `owner` really stores.
- */
-export type WebCreationHasNoParent = HasNoField<WebCreation, "parent">;
+/** A type that must be `true`: an overlap above is this constraint's failure, not a silent alias. */
+type Assert<T extends true> = T;
 
-export type WorkerCreationHasNoMeta = HasNoField<WorkerCreation, "meta">;
+/**
+ * The two records a claim put can write are exclusive **by type**, not by a comment: a web creation has
+ * no `parent` to write a `child-parent:` from, and a worker creation has no `meta` (a worker's claim put
+ * writes its parent and its branches). These two lines are the test — `pnpm typecheck` compiles this
+ * file, so either shape gaining the other's field is a compile error — and the tests below check the
+ * same thing at runtime, in the keys `owner` really stores.
+ */
+export type WebCreationHasNoParent = Assert<HasNoField<WebCreation, "parent">>;
+
+export type WorkerCreationHasNoMeta = Assert<HasNoField<WorkerCreation, "meta">>;
 
 const owner = () => env.AGENT.getByName("owner");
 
 /** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** One key removed from one object's key-value storage. */
+function removed(name: string, key: string) {
+  return runInDurableObject(
+    env.AGENT.getByName(name),
+    async (_, state) => !(await state.storage.list({ prefix: key, limit: 1 })).has(key),
+  );
 }
 
 /** Every key one object's own key-value storage holds. */
@@ -110,17 +120,40 @@ function toolsOf(name: string) {
   });
 }
 
+/** One session object's own conversation id, which its storage keys are written under. */
+async function conversationOf(name: string): Promise<ConversationId> {
+  const conversation = await runInDurableObject(
+    env.AGENT.getByName(name),
+    (agent) => agent["adopted"]?.conversation,
+  );
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  return conversation;
+}
+
 /**
- * `owner`'s key-value calls, from here until the spies are restored, and **only** those: the spies
- * are installed on `owner`'s own storage instance (the runtime hands the same object to
- * `ctx.storage`), so a session object's writes — which share the runtime's prototype implementation —
- * are not recorded here.
+ * `owner`'s key-value calls, from here until the spies are restored, and **only** those: the spies are
+ * installed on `owner`'s own storage instance (the runtime hands the same object to `ctx.storage`), so a
+ * session object's writes — which share the runtime's prototype implementation — are not recorded here.
  */
 function countStorage() {
   return runInDurableObject(owner(), (_, state) => ({
     get: vi.spyOn(state.storage, "get"),
     put: vi.spyOn(state.storage, "put"),
     list: vi.spyOn(state.storage, "list"),
+    delete: vi.spyOn(state.storage, "delete"),
+  }));
+}
+
+/**
+ * Every object's `list` calls, which is what the one measurement that has to span an eviction needs: a
+ * started instance probes the open markers from its own storage, so an instance spy would miss it. The
+ * `create-open:` prefix is only ever asked for here, so the filter is exact.
+ */
+function countEveryList() {
+  return runInDurableObject(owner(), (_, state) => ({
+    list: vi.spyOn(Object.getPrototypeOf(state.storage), "list"),
   }));
 }
 
@@ -140,13 +173,6 @@ function probesOf(spies: { list: { mock: { calls: readonly unknown[][] } } }, pr
   return listPrefixes(spies).filter((listed) => listed === prefix).length;
 }
 
-/** The keys one `get` call read: the batched array of keys, or the single key. */
-function getKeys(call: readonly unknown[]): string[] {
-  const [first] = call;
-
-  return Array.isArray(first) ? first.map(String) : [String(first)];
-}
-
 /** The keys one `put` call wrote: the entries object it was handed, or the single key. */
 function putKeys(call: readonly unknown[]): string[] {
   const [first, ...rest] = call;
@@ -162,16 +188,27 @@ function counted(spies: {
   get: { mock: { calls: readonly unknown[][] } };
   put: { mock: { calls: readonly unknown[][] } };
   list: { mock: { calls: readonly unknown[][] } };
+  delete: { mock: { calls: readonly unknown[][] } };
 }) {
   return {
     get: spies.get.mock.calls.length,
     put: spies.put.mock.calls.length,
     list: spies.list.mock.calls.length,
+    delete: spies.delete.mock.calls.length,
   };
 }
 
 /** A web creation, through the owner-only method the later route will call. */
-function createWebSession(input: { requestId?: string; workspace?: { repository: string } }) {
+function createWebSession(input: {
+  requestId?: string;
+  workspace?: { repository: string };
+  startedOn?: {
+    from: string;
+    to: string;
+    returnThinkingLevel: "high";
+    speed?: "standard" | "fast";
+  };
+}) {
   return owner().createWebSession({ model: MODEL, ...input });
 }
 
@@ -188,11 +225,8 @@ async function switchWebOn() {
   await owner().setSessionObjects(false, undefined, { web: true });
 }
 
-beforeEach(async () => {
-  await reset();
-
-  // The owner is the only object with a credential: a session object reaches it through
-  // OwnerServices, never by keeping a copy.
+/** The credential the fake provider's model needs, in `owner` (its only holder). */
+async function connectOpenAI() {
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
@@ -202,6 +236,24 @@ beforeEach(async () => {
       expires: Date.now() + 30 * 86_400_000,
     });
   });
+}
+
+/** Take the object's facts coalescing timer out of the window, so "not listed yet" is a fact. */
+async function holdFacts(name: string) {
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    clearTimeout(agent["factsTimer"]);
+    agent["factsTimer"] = undefined;
+  });
+}
+
+/** Send the push the hold above held back, as the object's own coalesced timer would. */
+async function pushFacts(name: string) {
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["flushRemoteFacts"]());
+}
+
+beforeEach(async () => {
+  await reset();
+  await connectOpenAI();
 
   // No test here prompts a session, so nothing calls the provider; the fake is in place so an object
   // that decides to (a title, a cheap one-shot) answers the same way in every run.
@@ -213,7 +265,7 @@ afterEach(async () => {
   await abortAllDurableObjects();
 });
 
-it("writes one claim put for a web creation, and owner publishes it", async () => {
+it("writes one claim put for a web creation, publishes it, and removes its marker", async () => {
   await switchWebOn();
 
   const requestId = crypto.randomUUID();
@@ -231,12 +283,10 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
 
   const home = sessionObjectNameOf(publicId);
 
-  // What `owner` did for one web creation: the claim read, the one put, and the three reads its own
-  // publication makes (no parent's registry to check, its origin record, its home). Nothing else: no
-  // conversation, no alias, no meta and no workspace record here.
-  // The create's own four reads are the claim, the parent it has none of, its origin record and its
-  // home; the fifth is the batched settings read any new session object borrows from `owner` when it
-  // starts (`remoteDefaults`), which is the object's cost and not the creation's. One put, no list.
+  // What `owner` did for one web creation: the claim read, the one put, the delete that says it is
+  // published, and the three reads its own publication makes (no parent's registry to check, its origin
+  // record, its home). The fifth get is the batched settings read the new session object borrows from
+  // `owner` when it starts (`remoteDefaults`), which is that object's own cost, not the creation's.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
     `create:${requestId}`,
     [
@@ -254,7 +304,7 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
     sessionOriginKey(publicId),
     homeKey(publicId),
   ]);
-  expect(counted(puts)).toEqual({ get: 5, put: 1, list: 0 });
+  expect(counted(puts)).toEqual({ get: 5, put: 1, list: 0, delete: 1 });
 
   /** Every recorded call, in the order the runtime made them: vitest numbers all spies together. */
   const sequence = () =>
@@ -262,6 +312,10 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
       ...puts.put.mock.calls.map((call, index) => ({
         order: puts.put.mock.invocationCallOrder[index],
         text: `put ${putKeys(call).join(",")}`,
+      })),
+      ...puts.delete.mock.calls.map((call, index) => ({
+        order: puts.delete.mock.invocationCallOrder[index],
+        text: `delete ${String(call[0])}`,
       })),
       ...adopt.mock.calls.map((call, index) => ({
         order: adopt.mock.invocationCallOrder[index],
@@ -279,15 +333,17 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
       .sort((left, right) => left.order - right.order)
       .map((event) => event.text);
 
-  // One put of four keys — the claim, the home, the origin record and the routing gate's flag —
-  // then the adoption, the session's own setup, and the publication its creator owes it. No
-  // `child-parent:` and no `child-branch:`, because a web session has no parent and no spawn.
+  // One put of five keys — the claim, the home, the origin record, the open marker and the routing
+  // gate's flag — then the adoption, the session's own setup, the publication its creator owes it, and
+  // the marker's removal. No `child-parent:` and no `child-branch:`, because a web session has no parent
+  // and no spawn.
   expect(sequence()).toEqual([
-    `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},homes:any`,
+    `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
     `adopt ${publicId}`,
     // The claim key is the spawn key: the one durable name a create of this kind has.
     `begin create:${requestId}`,
     "published",
+    `delete create-open:${publicId}`,
   ]);
 
   // What that put stored: the claim a repeat and the repair finish the creation from, the home the
@@ -295,6 +351,7 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
   expect(await stored("owner", `create:${requestId}`)).toEqual({
     publicId,
     model: MODEL,
+    thinkingLevel: "medium",
     workspace: {
       config: {
         repository: "octo/app",
@@ -316,8 +373,12 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
   });
   expect(await stored("owner", "homes:any")).toBe(true);
 
-  // Nothing of the parented kind, and nothing a session `owner` hosts would leave here: no parent,
-  // no branch list, no `session:`/`session-alias:`/`session-meta:` and no `workspace:` record — the
+  // Published, so the marker it wrote is gone: it is the one state this path keeps beside the claim, and
+  // a finished creation leaves none.
+  expect(await removed("owner", `create-open:${publicId}`)).toBe(true);
+
+  // Nothing of the parented kind, and nothing a session `owner` hosts would leave here: no parent, no
+  // branch list, no `session:`/`session-alias:`/`session-meta:` and no `workspace:` record — the
   // session's meta is its own object's, and it holds no decimal conversation id of `owner`'s.
   const keys = await keysOf("owner");
 
@@ -328,12 +389,6 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
   expect(keys.filter((key) => key.startsWith("session-meta:"))).toEqual([]);
   expect(keys.filter((key) => key.startsWith("workspace:"))).toEqual([]);
 
-  // A record never precedes the session it describes: the claim put writes no directory record, and
-  // nothing is listed before the object has reported for itself.
-  expect(keys.filter((key) => key.startsWith("session-dir:"))).toEqual([]);
-  expect(await owner().remoteFact(publicId)).toBeUndefined();
-  expect((await owner().sessions()).find((row) => row.id === publicId)).toBeUndefined();
-
   // The session's own object: the kind travelled with the adoption (so a restart still knows what it
   // is), and its meta is here, not in `owner`.
   expect(
@@ -343,11 +398,9 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
     ),
   ).toMatchObject({ publicId, kind: "web", begun: true });
 
-  const conversation = (await conversationsOf(home))[0];
+  const conversation = await conversationOf(home);
 
-  if (conversation === undefined) throw new Error("the session object holds no conversation");
-
-  expect(await stored<SessionMetadata>(home, `session-meta:${conversation}`)).toEqual({
+  expect(await stored<SessionMetadata>(home, sessionMetadataKey(conversation))).toEqual({
     createdAt: expect.any(Number),
     workspaceId: expect.any(String),
     speed: "standard",
@@ -359,12 +412,23 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
     config: { repository: "octo/app", ref: "HEAD", branch: `dolly/session-${publicId}` },
   });
 
-  // Then its first push: the one write that makes it a sidebar row, and the one that carries its
-  // directory record — a web session in an object of its own, with the instant `owner` created it.
+  // Nothing is listed before its object reports: the row and the directory record are that push's. The
+  // push is held here so the assertion is a fact, not a race with its 250 ms coalescing timer.
+  await holdFacts(home);
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect(await recordOf(publicId)).toBeUndefined();
+  expect((await owner().sessions()).find((row) => row.id === publicId)).toBeUndefined();
+  expect((await keysOf("owner")).filter((key) => key.startsWith("session-dir:"))).toEqual([]);
+
+  await pushFacts(home);
+
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
     .toBe(true);
 
+  // Then its first push: the one write that makes it a sidebar row, and the one that carries its
+  // directory record — a web session in an object of its own, with the instant `owner` created it.
   expect(await recordOf(publicId)).toEqual({
     home,
     kind: "web",
@@ -383,27 +447,34 @@ it("writes one claim put for a web creation, and owner publishes it", async () =
   ).toEqual([[`remote-facts:${publicId}`, sessionDirKey(publicId)]]);
 }, 40_000);
 
-it("returns the same session for a repeated request id, and writes nothing new", async () => {
+it("answers a finished repeat with the same session, writes nothing, and republishes nothing", async () => {
   await switchWebOn();
 
   const requestId = crypto.randomUUID();
   const first = created(await createWebSession({ requestId }));
 
-  // Let its first push land, so the repeat's window holds nothing of the first create's.
+  // Let its first push land, then read the row and the facts it stored: a repeat must not move either.
   await expect
     .poll(async () => (await owner().remoteFact(first)) !== undefined, { timeout: 20_000 })
     .toBe(true);
   await new Promise((resolve) => setTimeout(resolve, 1_000));
 
+  const facts = await stored<SessionFacts>("owner", remoteFactsKey(first));
+  const record = await recordOf(first);
+
   const puts = await countStorage();
   const adopt = vi.spyOn(Agent.prototype, "adopt");
+  const begin = vi.spyOn(Agent.prototype, "begin");
+  const published = vi.spyOn(Agent.prototype, "published");
 
   const again = created(await createWebSession({ requestId }));
 
+  // The same session, and no second object: one conversation, one home, one claim, and no marker (it
+  // was removed when the first create published).
+  expect(again).toBe(first);
+
   const home = sessionObjectNameOf(first);
 
-  // The same session, and no second object: one conversation, one home, one claim.
-  expect(again).toBe(first);
   expect(await conversationsOf(home)).toHaveLength(1);
   expect((await keysOf("owner")).filter((key) => key.startsWith("home:"))).toEqual([
     homeKey(first),
@@ -411,23 +482,21 @@ it("returns the same session for a repeated request id, and writes nothing new",
   expect((await keysOf("owner")).filter((key) => key.startsWith("create:"))).toEqual([
     `create:${requestId}`,
   ]);
+  expect(await removed("owner", `create-open:${first}`)).toBe(true);
 
-  // Nothing written: no claim put, no second claim, no rewrite of the one it found, whatever else
-  // `owner` does in this window (its own list maintenance runs on the same instance). The repeat
-  // reads the claim once — to resume from it — and the publication's own reads converge on the same
-  // session, and the adoption is asked again only to answer the record it already holds.
-  const ours = [`create:${requestId}`, homeKey(first), sessionOriginKey(first)];
+  // A finished repeat is two reads — its claim, and the marker that is not there — and nothing else: no
+  // claim written, no second session minted, no adoption, no begin and no publication, so not one write
+  // and no second facts push.
+  expect(counted(puts)).toEqual({ get: 2, put: 0, list: 0, delete: 0 });
+  expect(adopt).not.toHaveBeenCalled();
+  expect(begin).not.toHaveBeenCalled();
+  expect(published).not.toHaveBeenCalled();
 
-  expect(
-    puts.put.mock.calls.map(putKeys).filter((keys) => keys.some((key) => ours.includes(key))),
-  ).toEqual([]);
-  expect(
-    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(`create:${requestId}`)),
-  ).toEqual([[`create:${requestId}`]]);
-  expect(adopt).toHaveBeenCalledTimes(1);
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(first))).toEqual(facts);
+  expect(await recordOf(first)).toEqual(record);
 }, 40_000);
 
-it("leaves nothing visible when a create dies after its claim, and the alarm finishes it", async () => {
+it("finishes a create that died after its claim, from its alarm, across a restart", async () => {
   await switchWebOn();
 
   const requestId = crypto.randomUUID();
@@ -450,13 +519,14 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
 
   if (key === undefined) throw new Error("the claim put wrote no home");
 
-  // SAFETY: `home:` is only ever written for a public id (`homeKey`), so the suffix of a recorded
-  // home key is one: a 16-character id, which `sessionObjectNameOf` takes.
+  // SAFETY: `home:` is only ever written for a public id (`homeKey`), so the suffix of a recorded home
+  // key is one: a 16-character id, which `sessionObjectNameOf` takes.
   const publicId = key.slice("home:".length) as PublicSessionId;
   const home = sessionObjectNameOf(publicId);
 
-  // Claimed, and nothing else: no row, no directory record, no conversation in its object.
+  // Claimed, open, and nothing else: no row, no directory record, no conversation in its object.
   expect(await stored("owner", `create:${requestId}`)).toMatchObject({ publicId });
+  expect(await stored("owner", `create-open:${publicId}`)).toBe(`create:${requestId}`);
   expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
     kind: "web",
     at: expect.any(Number),
@@ -466,8 +536,14 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
   expect((await owner().sessions()).find((row) => row.id === publicId)).toBeUndefined();
   expect(await conversationsOf(home)).toEqual([]);
 
-  // `owner`'s own alarm finishes it: the creator armed it, and the repair runs the same creation
-  // again from the claim — adopt, its setup, and the publication it owes it.
+  // The wake it needs was scheduled before the claim was written, so nothing in memory has to survive
+  // the restart: a fresh instance finds the open marker at its start and finishes the creation.
+  const alarmAt = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  expect(alarmAt).toEqual(expect.any(Number));
+
+  await abortAllDurableObjects();
+
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
@@ -479,47 +555,81 @@ it("leaves nothing visible when a create dies after its claim, and the alarm fin
   expect(await conversationsOf(home)).toHaveLength(1);
   expect(await recordOf(publicId)).toMatchObject({ home, kind: "web" });
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
+  // Published, so the marker went with it: the repair has nothing left to look at.
+  expect(await removed("owner", `create-open:${publicId}`)).toBe(true);
 
-  // Idempotent: a second pass writes nothing, starts no second conversation and adds no second row.
-  const before = await keysOf(home);
+  // Idempotent: a pass with nothing open reads its marker prefix once, writes nothing, and starts no
+  // second conversation or row.
   const puts = await countStorage();
 
-  await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+  const repaired = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
-  // One bounded read of the prefix, one batched read of the facts a finished creation leaves, and
-  // nothing written: whatever else `owner` does in this window, the repair adds no create.
-  expect(probesOf(puts, "create:")).toBe(1);
-  expect(
-    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
-  ).toEqual([[remoteFactsKey(publicId)]]);
-  expect(
-    puts.put.mock.calls
-      .map(putKeys)
-      .filter((keys) => keys.some((key) => key.startsWith("create:"))),
-  ).toEqual([]);
+  expect(repaired).toBe(0);
+  expect(probesOf(puts, "create-open:")).toBe(1);
+  expect(counted(puts)).toEqual({ get: 0, put: 0, list: 1, delete: 0 });
   expect(await conversationsOf(home)).toHaveLength(1);
-  expect(await keysOf(home)).toEqual(before);
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
-  expect(await stored<SessionFacts>("owner", remoteFactsKey(publicId))).toMatchObject({ publicId });
 }, 60_000);
 
-it("refuses a web creation with the switch off, and an orchestrator always, writing nothing", async () => {
-  const refused = await createWebSession({ requestId: crypto.randomUUID() });
+it("keeps the repair armed when a pass cannot finish the creation", async () => {
+  await switchWebOn();
 
-  expect(refused).toEqual({
+  const requestId = crypto.randomUUID();
+
+  // The claim lands; the session's own object then refuses its setup, which is the shape of an object
+  // that is wedged or restarting.
+  const stuck = vi
+    .spyOn(Agent.prototype, "begin")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  expect(await createWebSession({ requestId })).toEqual({
+    error: "the session object is not ready",
+  });
+
+  stuck.mockRestore();
+
+  const key = (await keysOf("owner")).find((key) => key.startsWith("home:"));
+
+  if (key === undefined) throw new Error("the claim put wrote no home");
+
+  // SAFETY: `home:` names a public id, as above.
+  const publicId = key.slice("home:".length) as PublicSessionId;
+
+  expect(await stored("owner", `create-open:${publicId}`)).toBe(`create:${requestId}`);
+
+  // A pass that cannot finish it keeps its deadline, so the alarm the pass ends with still holds it.
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+
+  expect(await stored("owner", `create-open:${publicId}`)).toBeDefined();
+
+  const alarmAt = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  expect(alarmAt).toEqual(expect.any(Number));
+
+  // The object answers again: the next window finishes the creation and removes the marker.
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  expect(await removed("owner", `create-open:${publicId}`)).toBe(true);
+}, 60_000);
+
+it("refuses what a web start in owner refuses, before anything is claimed", async () => {
+  // The switch first, and the same refusal for the worker switch: neither kind's switch gates the other.
+  expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
     error: "A web session cannot be started in its own object: that switch is off.",
   });
 
-  // An idempotency key names a storage key, so it is held to the size the other creation paths hold
-  // theirs to — refused before anything is read, switched on or off.
-  expect(await createWebSession({ requestId: "x".repeat(257) })).toEqual({
-    error: "A web session's request id is 1 to 256 characters.",
-  });
-  expect(await createWebSession({ requestId: "" })).toEqual({
-    error: "A web session's request id is 1 to 256 characters.",
-  });
-
-  // The worker switch does not gate it, and neither kind's switch gates the other.
   await owner().setSessionObjects(true);
 
   expect(await createWebSession({})).toEqual({
@@ -527,8 +637,8 @@ it("refuses a web creation with the switch off, and an orchestrator always, writ
   });
 
   // An orchestrator is chosen by its own switch, and is not built yet: with the web switch on and the
-  // orchestrator's off it is refused by the switch, and with its own switch on it is refused as a
-  // change this one does not make. Neither writes anything.
+  // orchestrator's off it is refused by the switch, and with its own switch on it is refused as a change
+  // this one does not make.
   await switchWebOn();
 
   expect(await owner().createWebSession({ model: MODEL, orchestrator: true })).toEqual({
@@ -542,10 +652,32 @@ it("refuses a web creation with the switch off, and an orchestrator always, writ
       "An orchestrator in its own session object is not built yet, so this start made nothing.",
   });
 
-  // Nothing was claimed, recorded or created for any of those four attempts.
+  await switchWebOn();
+
+  // An idempotency key names a storage key, so it is held to the size the other creation paths hold
+  // theirs to — refused before anything is claimed.
+  expect(await createWebSession({ requestId: "x".repeat(257) })).toEqual({
+    error: "A web session's request id is 1 to 256 characters.",
+  });
+  expect(await createWebSession({ requestId: "" })).toEqual({
+    error: "A web session's request id is 1 to 256 characters.",
+  });
+
+  // The model and its subscription are settled first, as `startSession` settles them: a creation that
+  // could never run is not claimable.
+  expect(await owner().createWebSession({ model: "not-a-model" })).toEqual({
+    error: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog",
+  });
+
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+
+  expect(await createWebSession({})).toEqual({ error: "Connect ChatGPT first" });
+
+  // Nothing was claimed, recorded or created for any of those attempts.
   const keys = await keysOf("owner");
 
   expect(keys.filter((key) => key.startsWith("create:"))).toEqual([]);
+  expect(keys.filter((key) => key.startsWith("create-open:"))).toEqual([]);
   expect(keys.filter((key) => key.startsWith("home:"))).toEqual([]);
   expect(keys.filter((key) => key.startsWith("session-origin:"))).toEqual([]);
   expect(keys).not.toContain("homes:any");
@@ -556,13 +688,11 @@ it("begins a web session with no prompt, keeps ask_owner, and stores no secret",
 
   const publicId = created(await createWebSession({ requestId: crypto.randomUUID() }));
   const home = sessionObjectNameOf(publicId);
-  const conversation = (await conversationsOf(home))[0];
-
-  if (conversation === undefined) throw new Error("the session object holds no conversation");
+  const conversation = await conversationOf(home);
 
   // Not a spawned worker: its meta carries no `spawned`, so the list never treats it as one, and its
   // speed and auto-fallback are the creation's own.
-  expect(await stored<SessionMetadata>(home, `session-meta:${conversation}`)).toEqual({
+  expect(await stored<SessionMetadata>(home, sessionMetadataKey(conversation))).toEqual({
     createdAt: expect.any(Number),
     workspaceId: expect.any(String),
     speed: "standard",
@@ -587,28 +717,73 @@ it("begins a web session with no prompt, keeps ask_owner, and stores no secret",
   expect(JSON.stringify(values)).not.toContain("test-refresh");
 }, 40_000);
 
-it("costs owner nothing per alarm pass once it has found there is no web creation to repair", async () => {
-  const probes = (spies: { list: { mock: { calls: readonly unknown[][] } } }) =>
-    probesOf(spies, "create:");
+it("records a fallback start in the session object, so the return happens there", async () => {
+  await switchWebOn();
 
-  // An owner that never created a web session: the first pass reads the prefix once, and every pass
-  // after it costs no storage operation at all.
-  const spies = await countStorage();
+  const publicId = created(
+    await createWebSession({
+      requestId: crypto.randomUUID(),
+      startedOn: {
+        from: "claude-sonnet-5-5",
+        to: MODEL,
+        returnThinkingLevel: "high",
+        speed: "fast",
+      },
+    }),
+  );
+
+  const home = sessionObjectNameOf(publicId);
+  const conversation = await conversationOf(home);
+
+  // The meta a session `owner` hosts keeps: the fallback it started on, and when it returns.
+  const meta = await stored<SessionMetadata>(home, sessionMetadataKey(conversation));
+
+  expect(meta).toMatchObject({
+    speed: "standard",
+    autoFallback: true,
+    fallback: {
+      from: "claude-sonnet-5-5",
+      to: MODEL,
+      reason: "unavailable",
+      returnThinkingLevel: "high",
+      speed: "fast",
+      returnAt: expect.any(Number),
+    },
+  });
+
+  // Its return index lives in this object, not in `owner`: the alarm that returns it is this object's.
+  expect(await stored<number>(home, `fallback-return:${conversation}`)).toBe(
+    meta?.fallback?.returnAt,
+  );
+
+  // And nothing about the fallback was written in `owner`: no meta there, and no return index.
+  const keys = await keysOf("owner");
+
+  expect(keys.filter((key) => key.startsWith("session-meta:"))).toEqual([]);
+  expect(keys.filter((key) => key.startsWith("fallback-return:"))).toEqual([]);
+}, 40_000);
+
+it("costs owner one bounded list per instance start and nothing per alarm pass", async () => {
+  // The probe that spans an eviction: a started instance asks for the open markers once. Two alarm
+  // passes with nothing open cost nothing at all, because only a create sets the repair's deadline.
+  const every = await countEveryList();
+
+  await abortAllDurableObjects();
 
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
 
-  expect(probes(spies)).toBe(1);
+  expect(probesOf(every, "create-open:")).toBe(1);
 
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
 
-  expect(probes(spies)).toBe(1);
+  expect(probesOf(every, "create-open:")).toBe(1);
 
-  // And with a web session created and published, a pass is one list and one batched read: no
-  // creation runs, because its facts push already stored its row.
+  // And a web creation (which publishes itself) leaves no marker, so the next instance start finds
+  // nothing and the steady state costs nothing either.
   await switchWebOn();
 
   const publicId = created(await createWebSession({ requestId: crypto.randomUUID() }));
@@ -620,24 +795,10 @@ it("costs owner nothing per alarm pass once it has found there is no web creatio
   const repair = vi.spyOn(Agent.prototype, "adopt");
   const after = await countStorage();
 
-  // These are the spies installed above (a second `vi.spyOn` of one method returns the same spy), so
-  // clear what the first half of the test recorded: this window starts here.
-  after.get.mockClear();
-  after.put.mockClear();
-  after.list.mockClear();
-
   await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
-  // One bounded read of the prefix and one batched read of the facts it already has; no write, and no
-  // creation run: the row is there, so there is nothing to repair.
-  expect(probesOf(after, "create:")).toBe(1);
-  expect(
-    after.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(publicId))),
-  ).toEqual([[remoteFactsKey(publicId)]]);
-  expect(
-    after.put.mock.calls
-      .map(putKeys)
-      .filter((keys) => keys.some((key) => key.startsWith("create:"))),
-  ).toEqual([]);
+  // One bounded read of the marker prefix and nothing else: no claim read, no facts read, no write.
+  expect(counted(after)).toEqual({ get: 0, put: 0, list: 1, delete: 0 });
+  expect(probesOf(after, "create-open:")).toBe(1);
   expect(repair).not.toHaveBeenCalled();
 }, 60_000);
