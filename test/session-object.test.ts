@@ -3347,6 +3347,7 @@ it("gives a grandchild its root's MCP scope through the walk, and nothing from a
   // web root → hosted worker → grandchild: `owner` walks two `child-parent:` records, and the root
   // whose origin and automation run decide the scope is the web session, so every server is in.
   const parent = await webParent();
+
   const worker = await owner().spawnChild(parent, {
     content: "Say hello",
     requestId: crypto.randomUUID(),
