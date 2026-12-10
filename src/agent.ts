@@ -2642,8 +2642,8 @@ export class Agent extends DurableObject<Env> {
             }),
           );
 
-          // Nothing is pushed from here: `begin` is what says the session has begun, so an object
-          // that adopts and is never begun cannot show a sidebar row `owner` cannot cancel.
+          // Nothing is pushed from here: `owner` publishes the session after its parent's
+          // children registry holds it, so an object that only adopts cannot show a row.
           this.adopted = record;
 
           return { publicId: record.publicId, conversationId: String(conversation.id) };
@@ -2918,18 +2918,17 @@ export class Agent extends DurableObject<Env> {
   // ── A session object's facts for `owner`'s sidebar ──
 
   /**
-   * Start telling `owner` this session's facts: once, when the object starts (or adopts), and
-   * again from `remoteFactsChanged` at every point `owner` would bump its own list. Role `session`
-   * only: `owner` never pushes to itself, and a session object exists only once the setting has
-   * been used, so nothing here runs on an ordinary deployment.
+   * Start telling `owner` this session's facts: once, when it is published (or when a published
+   * object starts), and again from `remoteFactsChanged` at every point `owner` would bump its own
+   * list. Role `session` only: `owner` never pushes to itself, and a session object exists only
+   * once the setting has been used, so nothing here runs on an ordinary deployment.
    */
   private startRemoteFacts() {
     if (this.role !== "session" || this.adopted === undefined) return;
 
-    // A session that only adopted has no first prompt and no row: the spawn died before `begin`,
-    // so the control plane has no child to cancel or archive, and a row here would be a ghost.
-    // `begin` starts the push at its own end; a begun session's restart reads the mark and starts
-    // it here.
+    // Until `owner` publishes it, this session has no row: the spawn died before the parent's
+    // children registry held it, so there is no child to cancel or archive, and a row here would
+    // be a ghost. `published` and a published object's restart are what start the push.
     if (this.adopted.begun !== true) return;
 
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
@@ -3003,8 +3002,8 @@ export class Agent extends DurableObject<Env> {
   /** A change to the row, running state or activity: fold it into the next push. */
   private remoteFactsChanged() {
     // Every row change in a session object comes through here, including the session metadata
-    // `begin` writes before its first prompt: none of it may publish a row before the session
-    // has begun. `begin` starts the push itself once its last step has run.
+    // `begin` writes before its first prompt: none of it may publish a row before `owner` has
+    // recorded the session as a child. `published` starts the push once it has.
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
@@ -5478,8 +5477,8 @@ export class Agent extends DurableObject<Env> {
     this.rows.scope("run", () => this.harness.resume());
 
     // A session object's one job beyond its own conversation: tell `owner` the row, running state
-    // and activity it cannot see. A no-op in `owner`, before an adoption and before the session
-    // has begun (a begun session's restart reads its record and starts the push here).
+    // and activity it cannot see. A no-op in `owner`, before an adoption and before `owner`
+    // publishes the session (a published session's restart reads its record and starts it here).
     this.startRemoteFacts();
   });
 
