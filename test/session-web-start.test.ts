@@ -363,6 +363,43 @@ it("with the web switch on, the start creates a 16-character session in its own 
   expect((await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers })).status).toBe(200);
 }, 60_000);
 
+it("keeps the owner's worker settings on the session in either home", async () => {
+  const worker = {
+    workerModel: MODEL,
+    workerThinkingLevel: "high",
+    workerSpeed: "fast",
+    workerAutoFallback: false,
+  };
+
+  // `owner`-hosted first: the fields are the session's own metadata, and the answer echoes them.
+  const local = await start(worker);
+  const localId = started(local);
+
+  expect(local.body).toMatchObject(worker);
+
+  await switchWeb(true);
+
+  const web = await start({ ...worker, workspace: { repository: "octo/app" } });
+  const id = started(web);
+
+  // The same body, field for field: the object home records the settings with the rest of its meta,
+  // so nothing the composer asked for is dropped by where the session lives.
+  expect(Object.keys(web.body).sort()).toEqual(Object.keys(local.body).sort());
+  expect(web.body).toMatchObject(worker);
+
+  const home = sessionObjectNameOf(id);
+  const conversation = await adoptedConversation(home);
+
+  expect(await stored<SessionMetadata>(home, sessionMetadataKey(conversation as never))).toEqual({
+    createdAt: expect.any(Number),
+    workspaceId: String(web.body["workspaceId"]),
+    speed: "standard",
+    autoFallback: true,
+    ...worker,
+  });
+  expect(localId).toHaveLength(12);
+}, 60_000);
+
 it("routes a web-started session's page work through its own object", async () => {
   await switchWeb(true);
 

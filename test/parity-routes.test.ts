@@ -193,6 +193,165 @@ forEachHome(
   },
 );
 
+forEachHome(
+  "a session started from the web app answers the same from either home",
+  async (home) => {
+    home.script(scripted([{ say: "Hello from the web session" }, { say: "Second answer" }]));
+
+    // The composer's own start: `POST /api/sessions` with the checkout it asks for, in whichever
+    // home this scenario runs (`startWeb`). Then the first prompt, then a second turn the way the
+    // web app sends one.
+    const created = await home.startWeb("Say hello", {
+      answer: "Hello from the web session",
+      body: { workspace: { repository: "octocat/project" } },
+    });
+
+    const sent = await home.route("POST", `/api/sessions/${home.publicId}/messages`, {
+      content: "Say it again",
+      requestId: crypto.randomUUID(),
+    });
+
+    await home.settled("Second answer");
+
+    // The page's reads: the transcript, its history, the prompt index.
+    const through = "?through=999999";
+    const transcript = await read(home, `/api/sessions/${home.publicId}`);
+    const history = await read(home, `/api/sessions/${home.publicId}/history${through}`);
+    const prompts = await read(home, `/api/sessions/${home.publicId}/prompts${through}`);
+
+    // The sidebar's own choices, then the row they move — read through the route the web app reads,
+    // once the push that carries them has landed.
+    const renamed = await read(home, `/api/sessions/${home.publicId}/title`, "PUT", {
+      title: "Parity rename",
+    });
+    const archived = await read(home, `/api/sessions/${home.publicId}`, "PUT", { archived: true });
+    const settings = await read(home, `/api/sessions/${home.publicId}/settings`, "PUT", {
+      thinkingLevel: "high",
+    });
+
+    // The route's own answer, not the harness's `row()`: the sidebar shape drops `workspaceId`,
+    // which is one of the fields this scenario is about.
+    let row: SavedSession | undefined;
+
+    await expect
+      .poll(
+        async () => {
+          row = await rowOf(home);
+
+          return row !== undefined && row.title === "Parity rename" && row.archived === true;
+        },
+        { timeout: 20_000, interval: 100 },
+      )
+      .toBe(true);
+
+    if (row === undefined) throw new Error(`no sidebar row for ${home.publicId}`);
+
+    return {
+      // The start's own answer: both homes must produce the same body, and the id is the only field
+      // that may differ (it is normalised like every other id).
+      created: {
+        status: created.status,
+        fields: Object.keys(created.body).sort(),
+        model: created.body["model"] ?? null,
+        thinkingLevel: created.body["thinkingLevel"] ?? null,
+        speed: created.body["speed"] ?? null,
+        autoFallback: created.body["autoFallback"] ?? null,
+      },
+      sent: { status: sent.status, accepted: accepted(await sent.text()) },
+      transcript: { status: transcript.status, answers: answers(transcript.body) },
+      history: summary(history.status, historyPrompts(history.body)),
+      prompts: summary(prompts.status, promptIndex(prompts.body)),
+      renamed: { status: renamed.status, title: json(renamed.body)["title"] ?? null },
+      settings: {
+        status: settings.status,
+        thinkingLevel: json(settings.body)["thinkingLevel"] ?? null,
+      },
+      archived: { status: archived.status, archived: row.archived === true },
+      row: {
+        id: row.id === home.publicId ? "the session" : "another session",
+        parentId: row.parentId === undefined ? null : "a parent",
+        // The workspace the row reports. A session `owner` hosts follows its own metadata; one in an
+        // object of its own is grouped under its own id until the row's workspace scoping lands.
+        workspaceId: row.workspaceId === undefined ? null : "a workspace",
+        repository: row.repository,
+        automation: row.automation ?? null,
+        kept: row.kept ?? null,
+        running: row.running ?? null,
+      },
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation.created).toEqual({
+        status: 201,
+        fields: ["autoFallback", "id", "model", "speed", "thinkingLevel", "workspaceId"],
+        model: "gpt-6-luna",
+        thinkingLevel: "medium",
+        speed: "standard",
+        autoFallback: true,
+      });
+      expect(observation.sent).toEqual({ status: 202, accepted: true });
+      expect(observation.transcript).toEqual({
+        status: 200,
+        answers: ["Hello from the web session", "Second answer"],
+      });
+      expect(observation.history).toEqual({ status: 200, count: 2, latest: "Say it again" });
+      expect(observation.prompts).toEqual({ status: 200, count: 2, latest: "Say it again" });
+      expect(observation.renamed).toEqual({ status: 200, title: "Parity rename" });
+      expect(observation.settings).toEqual({ status: 200, thinkingLevel: "high" });
+      expect(observation.archived).toEqual({ status: 200, archived: true });
+      expect(observation.row).toEqual({
+        id: "the session",
+        parentId: null,
+        workspaceId: "a workspace",
+        repository: "octocat/project",
+        automation: null,
+        kept: null,
+        running: false,
+      });
+    },
+    // The one difference main has today, and it is the sidebar's, not the start's: a session
+    // started in its own object is grouped under its own id (`workspaceId` absent) instead of under
+    // the workspace it belongs to, because the row's workspace id and pinned scope for a parentless
+    // session is the next change's (src/session-facts.ts and the row builders in src/agent.ts). Every
+    // other field, the start's own answer included, is equal — this pins the hosted answer field for
+    // field, so closing the gap fails here and its author deletes this block.
+    expectedGap: () => ({
+      reason:
+        "a web session in its own object is grouped under its own id until the row's workspace scoping lands",
+      expect: {
+        created: {
+          status: 201,
+          fields: ["autoFallback", "id", "model", "speed", "thinkingLevel", "workspaceId"],
+          model: "gpt-6-luna",
+          thinkingLevel: "medium",
+          speed: "standard",
+          autoFallback: true,
+        },
+        sent: { status: 202, accepted: true },
+        transcript: {
+          status: 200,
+          answers: ["Hello from the web session", "Second answer"],
+        },
+        history: { status: 200, count: 2, latest: "Say it again" },
+        prompts: { status: 200, count: 2, latest: "Say it again" },
+        renamed: { status: 200, title: "Parity rename" },
+        settings: { status: 200, thinkingLevel: "high" },
+        archived: { status: 200, archived: true },
+        row: {
+          id: "the session",
+          parentId: null,
+          workspaceId: null,
+          repository: "octocat/project",
+          automation: null,
+          kept: null,
+          running: false,
+        },
+      },
+    }),
+  },
+);
+
 /**
  * The row route for a session that lives in its own object: the one place this change could have
  * made the route answer something `owner` never did.
@@ -694,6 +853,19 @@ forEachHome(
     },
   },
 );
+
+/** The sidebar row `owner` serves for the scenario's session, or undefined while it serves none. */
+async function rowOf(home: Home): Promise<SavedSession | undefined> {
+  const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+  if (response.status !== 200) return undefined;
+
+  const parsed = Schema.decodeUnknownOption(Schema.fromJsonString(SavedSession))(
+    await response.text(),
+  );
+
+  return Option.isNone(parsed) ? undefined : parsed.value;
+}
 
 /** One route call, with its body read as text so the comparison can pick fields out of it. */
 async function read(

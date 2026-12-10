@@ -284,6 +284,43 @@ forEachHome(
 );
 
 forEachHome(
+  "the github tool lists the App's repositories from a web-started session too",
+  async (home) => {
+    await connectApp(app);
+
+    home.script(
+      script(
+        scripted([
+          {
+            call: { name: "github", arguments: () => ({ operation: { action: "repositories" } }) },
+          },
+          { say: "Listed" },
+        ]),
+        true,
+        false,
+      ),
+    );
+
+    // Started the way the composer starts one: no parent, no briefing, the owner's own first word.
+    await home.startWeb("List the repositories", { answer: "Listed" });
+
+    return { results: await home.toolResults() };
+  },
+  {
+    // No gap: the App state and its tokens are `owner`'s whichever object the session runs in, so a
+    // web-started session's read answers the same list a spawned worker's does.
+    baseline: (observation) =>
+      expect(observation.results).toEqual([
+        {
+          tool: "github",
+          isError: false,
+          text: '{"ok":true,"result":{"kind":"repositories","repositories":["example/project"]}}',
+        },
+      ]),
+  },
+);
+
+forEachHome(
   "open_pull_request records the session as the pull request's owner",
   async (home) => {
     await connectApp(app);

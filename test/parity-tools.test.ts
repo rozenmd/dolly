@@ -255,6 +255,38 @@ forEachHome(
   },
 );
 
+forEachHome(
+  "a web-started session's tools work the same in either home",
+  async (home) => {
+    home.script(
+      scripted([
+        {
+          call: { name: "retitle_session", arguments: () => ({ title: "Parity web title" }) },
+        },
+        { say: "Renamed" },
+      ]),
+    );
+
+    // The composer's own start, then the owner's first message: no spawn, no briefing, no parent.
+    await home.startWeb("Name this session", { answer: "Renamed" });
+
+    const row = await home.row((settled) => settled.title === "Parity web title");
+
+    return {
+      results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
+      title: row.title,
+    };
+  },
+  {
+    // No gap: a web-started session in an object of its own is the same adopted session a spawned
+    // worker is, so `retitle_session` moves the row `owner` serves for it either way.
+    baseline: (observation) => {
+      expect(observation.results).toEqual([{ tool: "retitle_session", isError: false }]);
+      expect(observation.title).toBe("Parity web title");
+    },
+  },
+);
+
 /** The tool results the model was handed, reduced to the facts a comparison is about. */
 async function toolFacts(home: Home) {
   return (await home.toolResults()).map(({ tool, isError, text }) => ({
