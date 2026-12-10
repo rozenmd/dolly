@@ -405,13 +405,20 @@ it("pushes no row from a session that adopted and never began, until a retried s
   const parent = await createSession();
   const input = await remoteInput(parent, "Do it once");
 
-  // The spawn dies between `adopt` and `begin`, as an eviction there would leave it: the object
-  // hosts a conversation, but `owner` never got as far as handing it its first prompt.
-  const begin = vi
-    .spyOn(Agent.prototype, "begin")
-    .mockResolvedValueOnce({ error: "evicted before begin" });
+  // `begin` dies after its start: the metadata write that comes before the first prompt has
+  // already told the object's own list the row moved, and the RPC then fails. That is the window
+  // a gate on `startRemoteFacts` alone does not close.
+  const real = Agent.prototype["recordChildStart"];
 
-  expect(await create(input)).toEqual({ error: "evicted before begin" });
+  const begin = vi
+    .spyOn(Agent.prototype, "recordChildStart")
+    .mockImplementationOnce(function (this: Agent, ...args: Parameters<typeof real>) {
+      return real.call(this, ...args).then(() => {
+        throw new Error("begin died after its start");
+      });
+    });
+
+  await expect(create(input)).rejects.toThrow();
 
   begin.mockRestore();
 
@@ -431,6 +438,16 @@ it("pushes no row from a session that adopted and never began, until a retried s
   expect(await owner().remoteFact(publicId)).toBeUndefined();
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect(await userTurns(home)).toEqual([]);
+
+  // A row change on the never-begun session (a rename, like the start metadata write above) must
+  // not arm a push either: every change notification is gated, not just the start-up one.
+  expect(await env.AGENT.getByName(home).renameSession(publicId, "Ghost")).toMatchObject({
+    title: "Ghost",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
 
   // A restart of the never-begun object reads the same record and still pushes nothing: the
   // start-up path must not undo what only `begin` turns on.
