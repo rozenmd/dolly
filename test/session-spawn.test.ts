@@ -5,6 +5,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
 import { childPromptDigest, Children } from "../src/coordination";
+import { selfQuery } from "../src/self-query";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
@@ -395,6 +396,70 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
 
   // The parent's own transcript never received the child's prompt or answer.
   expect(await transcriptOf(owner(), parent)).not.toContain("Hello from the remote worker");
+}, 30_000);
+
+it("begins a worker's title redacted before it is cut, so its row holds no fragment of a secret", async () => {
+  mockFetch(async () => answer("Hello from the remote worker"));
+
+  // A secret with no recognisable shape: only the owner's credentials know it is one, so a title
+  // cut through it could never be recognised — and redacted — again.
+  const secret = `Zq${crypto.randomUUID().replace(/-/g, "")}`;
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+  });
+
+  await owner().setSessionObjects(true);
+
+  // Its first line carries the secret across the 80 characters a title is cut to.
+  const prompt = `${"a".repeat(70)}${secret} and the rest of the task`;
+  const fragment = secret.slice(0, 10);
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, prompt);
+  const home = sessionObjectName(spawned.id);
+  const conversation = await adoptedConversationOf(home);
+
+  // The title its own object began it with: the one its sidebar row is built from, redacted
+  // before it was cut.
+  const metadata = await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
+    state.storage.get<SessionMetadata>(`session-meta:${conversation}`),
+  );
+
+  expect(metadata?.title).toContain("[redacted]");
+  expect(metadata?.title).not.toContain(fragment);
+
+  // What the parent is served, from its own registry of the child.
+  const listed = await owner().children(parent);
+
+  expect(listed?.children.find((child) => child.id === spawned.id)?.title).toContain("[redacted]");
+  expect(listed?.children.find((child) => child.id === spawned.id)?.title).not.toContain(fragment);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), spawned.id), { timeout: 10_000 })
+    .toContain("Hello from the remote worker");
+
+  // Its own object pushes the row `owner` lists it by, and the sidebar serves that row's title.
+  const sidebar = async () =>
+    (await owner().sessions()).find((session) => session.id === spawned.id)?.title ?? "";
+
+  await expect.poll(sidebar, { timeout: 10_000 }).toContain("[redacted]");
+  expect(await sidebar()).not.toContain(fragment);
+
+  // The two `dolly` reads that serve the same row: list_sessions and read_session.
+  const dolly = await runInDurableObject(owner(), async (agent) => {
+    const caller = await agent["ctx"].storage.get<number>(`session:${parent}`);
+
+    // SAFETY: the stored alias is a conversation id, the brand Pi's ids are.
+    const deps = agent["selfQueryDeps"](caller as never);
+
+    return {
+      list: await selfQuery({ action: "list_sessions", kind: "all", limit: 50 }, deps),
+      read: await selfQuery({ action: "read_session", session: spawned.id }, deps),
+    };
+  });
+
+  expect(JSON.stringify(dolly.list)).toContain("[redacted]");
+  expect(JSON.stringify(dolly)).not.toContain(fragment);
 }, 30_000);
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
