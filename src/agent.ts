@@ -3693,10 +3693,6 @@ export class Agent extends DurableObject<Env> {
     if (id === undefined) return false;
 
     const now = Date.now();
-    const cached = this.workerScopes.get(id);
-
-    if (cached !== undefined && cached.expiresAt > now) return cached.scope;
-
     const host = await this.hostedFrom(id);
     let scope: InheritedMcpScope = false;
 
@@ -3710,9 +3706,9 @@ export class Agent extends DurableObject<Env> {
       scope = !run ? {} : run.mcpServers.length ? { allow: run.mcpServers } : false;
     }
 
-    // Kept for the borrow window the answer is resolved for, not longer: a worker pays the walk
-    // once for its borrow and once more for any refresh inside the same window, and every window
-    // after it resolves afresh — which is exactly the 120 s the borrowed servers themselves live.
+    // Every borrow resolves afresh and only seeds the cache, which the refresh path reads: a
+    // narrowed automation run therefore reaches the very next borrow, and the cache saves the walk
+    // for a refresh inside the window that borrow opened (120 s, the life of the borrowed copy).
     if (this.workerScopes.size >= WORKER_SCOPES_MAX) {
       for (const [key, entry] of this.workerScopes) {
         if (entry.expiresAt <= now) this.workerScopes.delete(key);
@@ -3725,9 +3721,30 @@ export class Agent extends DurableObject<Env> {
       if (!oldest.done) this.workerScopes.delete(oldest.value);
     }
 
+    // Recency, not age of insertion: a re-resolved id moves to the end, so eviction takes the
+    // least recently resolved entry.
+    this.workerScopes.delete(id);
     this.workerScopes.set(id, { scope, expiresAt: now + BORROWED_MCP_TTL_MS });
 
     return scope;
+  }
+
+  /**
+   * The scope a refresh is checked against: the one the borrow it belongs to resolved, when it is
+   * still inside that window, and a fresh resolve otherwise. Only this path reads the cache —
+   * {@link workerScope} always resolves — so a scope that was narrowed in `owner` applies at the
+   * next borrow, while a refresh stays consistent with the copy the worker already holds.
+   */
+  private async refreshScope(publicId: string): Promise<InheritedMcpScope> {
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return false;
+
+    const cached = this.workerScopes.get(id);
+
+    return cached !== undefined && cached.expiresAt > Date.now()
+      ? cached.scope
+      : await this.workerScope(id);
   }
 
   /**
@@ -3773,7 +3790,7 @@ export class Agent extends DurableObject<Env> {
     name: string,
     binding: McpServerBinding,
   ): Promise<McpGrant | undefined> {
-    const scope = await this.workerScope(publicId);
+    const scope = await this.refreshScope(publicId);
 
     if (scope === false) return undefined;
 

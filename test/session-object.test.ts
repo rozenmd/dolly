@@ -1675,8 +1675,98 @@ it("adds mcp to a worker adopted before it was offered, and leaves a read-only o
   ).toEqual(["shell", "read_file"]);
 }, 40_000);
 
+it("reaches the very next borrow when the run is narrowed, and keeps a refresh on its window", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: {
+        type: "http",
+        id: "linear-1",
+        url: MCP_URL,
+        headers: { Authorization: MCP_HEADER },
+      },
+      posthog: {
+        type: "http",
+        id: "posthog-1",
+        url: "https://mcp.posthog.example/mcp",
+        headers: { Authorization: "Bearer posthog-key" },
+      },
+    }),
+  );
+
+  // Both servers carry a usable grant, so a refresh answers from storage without a token request.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:auth:posthog", {
+      serverId: "posthog-1",
+      epoch: 0,
+      serverUrl: "https://mcp.posthog.example/mcp",
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${MCP_ORIGIN}/authorize`, token: `${MCP_ORIGIN}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: { accessToken: "posthog-access", expiresAt: Date.now() + 3_600_000 },
+        updatedAt: new Date().toISOString(),
+      },
+    }),
+  );
+
+  await owner().setSessionObjects(true);
+
+  const created = await owner().createSession({});
+
+  if (!("id" in created)) throw new Error("owner could not create the parent session");
+
+  const parent = created.id;
+  const parentConversation = await ownerConversationOf(parent);
+
+  /** Rewrite the run's allowlist, as an automation save would. */
+  const allow = (servers: string[]) =>
+    runInDurableObject(owner(), (agent) =>
+      agent["harness"].commit(async (tx) => {
+        (await tx.doc(AutomationRunDoc, parentConversation)).run = {
+          automationId: "nightly",
+          name: "Nightly",
+          trigger: "manual",
+          mcpServers: servers,
+        };
+      }, BACKGROUND_CONTEXT),
+    );
+
+  await allow(["linear", "posthog"]);
+
+  const spawnedChild = await owner().spawnChild(parent, {
+    content: "Use both servers",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawnedChild || "error" in spawnedChild)
+    throw new Error(`spawn refused: ${JSON.stringify(spawnedChild)}`);
+
+  // The first borrow sees both servers and seeds the window's scope.
+  expect(Object.keys((await owner().ownerMcp(spawnedChild.id)).servers).sort()).toEqual([
+    "linear",
+    "posthog",
+  ]);
+
+  await allow(["linear"]);
+
+  // A refresh inside that window still answers for the server the worker borrowed: the cache is
+  // read here, not a second walk, so no grant is withdrawn from under a copy that already has it.
+  expect(
+    await owner().ownerMcpRefresh(spawnedChild.id, "posthog", {
+      serverId: "posthog-1",
+      epoch: 0,
+      serverUrl: "https://mcp.posthog.example/mcp",
+    }),
+  ).toMatchObject({ tokens: { accessToken: "posthog-access" } });
+
+  // The very next borrow resolves afresh, so a narrowing costs at most one window, not two.
+  expect(Object.keys((await owner().ownerMcp(spawnedChild.id)).servers)).toEqual(["linear"]);
+}, 40_000);
+
 it("answers no grant for a binding that is not one, instead of throwing in owner", async () => {
-  await saveOwnerServer();
+  // A grant for the server exists, so without the boundary decode a malformed binding would reach
+  // `sameServer`, read `.serverUrl` off it and throw inside `owner`.
+  await saveOwnerServer({ accessToken: "owner-access", expiresAt: Date.now() + 3_600_000 });
 
   const { publicId, stub } = spawned();
 
@@ -1685,11 +1775,9 @@ it("answers no grant for a binding that is not one, instead of throwing in owner
   // Nothing about an RPC's arguments is typed at runtime: a binding with the wrong shapes is
   // refused at `owner`'s boundary rather than reaching `sameServer` and throwing inside `owner`
   // (which a worker would see as a failed refresh, not as "no grant").
-  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; the fields the types
-  // require are the wrong shapes on purpose, which is the boundary this test is about.
-  const malformed = JSON.parse(
-    '{"serverId":42,"epoch":"soon","serverUrl":null}',
-  ) as McpServerBinding;
+  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; `serverUrl` is absent
+  // on purpose, which is the boundary this test is about.
+  const malformed = JSON.parse('{"serverId":"linear-1","epoch":0}') as McpServerBinding;
 
   expect(await owner().ownerMcpRefresh(publicId, "linear", malformed)).toBeUndefined();
 
