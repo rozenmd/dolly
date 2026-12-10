@@ -12,6 +12,7 @@ import { SlackThreads } from "../src/slack-inbox";
 import { GitHubThreads } from "../src/github-inbox";
 import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
 const claudeToken = `sk-ant-oat01-${"a".repeat(40)}`;
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -91,10 +92,34 @@ function model(responses: Array<() => Response>, title = "") {
   return { usageFetches };
 }
 
-async function session() {
-  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+async function session(repository?: string) {
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    ...(repository && { body: JSON.stringify({ workspace: { repository, ref: "main" } }) }),
+  });
 
   return (await created.json<{ id: string }>()).id;
+}
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** A `dolly` call whose arguments are read when the model asks, so they can use earlier results. */
+const dolly = (args: () => Record<string, string | number | boolean>) => () =>
+  sse({
+    type: "function_call",
+    id: `fc_${crypto.randomUUID()}`,
+    call_id: `call_${crypto.randomUUID()}`,
+    name: "dolly",
+    arguments: JSON.stringify(args()),
+  });
+
+/** GitHub's visibility of each repository, as `repositoryVisibilities` would answer: no live call. */
+async function visibilities(known: Record<string, "public" | "private" | "internal">) {
+  await runInDurableObject(owner(), (agent) => {
+    agent["repositoryVisibilities"] = async (names: readonly string[]) =>
+      Object.fromEntries(names.map((name) => [name, known[name] ?? "unknown"]));
+  });
 }
 
 const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot));
@@ -582,3 +607,190 @@ it("lists where each session's latest run left it, redacted, and what it waits o
   });
   expect(JSON.stringify(listed)).not.toContain(access.slice(0, 20));
 });
+
+it("reads a session hosted in its own object from its pushed facts, never as a number", async () => {
+  // GitHub is not contacted: the reader is in a public repository and `repositoryVisibilities`
+  // answers for it, so the privacy note is decided from what `owner` actually holds.
+  const publicRepo = "example-org/open-site";
+  const privateRepo = "example-org/secret-app";
+
+  const ids = {
+    local: "",
+    alias: "",
+    hostedPublic: "",
+    hostedNothing: "",
+    missing: crypto.randomUUID(),
+  };
+
+  model([
+    () => answer("Local child done"),
+    // The hosted worker's own `dolly` call: a session object lists no sessions, so a read of an
+    // unknown id must answer "No session" rather than turn the list call into an error.
+    dolly(() => ({ action: "read_session", session: ids.missing })),
+    () => answer("Hosted child in the public repository done"),
+    () => answer("Hosted child with no repository done"),
+    dolly(() => ({ action: "read_session", session: ids.local })),
+    dolly(() => ({ action: "read_session", session: ids.alias })),
+    dolly(() => ({ action: "read_session", session: ids.hostedPublic })),
+    dolly(() => ({ action: "read_session", session: ids.hostedNothing })),
+    dolly(() => ({ action: "read_session", session: ids.missing })),
+    dolly(() => ({ action: "search_sessions", query: "hosted", session: ids.hostedPublic })),
+    dolly(() => ({ action: "search_sessions", query: "hosted", session: ids.missing })),
+    dolly(() => ({ action: "list_sessions", kind: "all", limit: 50 })),
+    () => answer("Read them"),
+  ]);
+
+  await visibilities({ [publicRepo]: "public" });
+
+  // A local child first, while the setting is off: its id is a conversation id, as always.
+  const parent = await session(publicRepo);
+  const local = await spawn(parent, "Do the local thing");
+
+  await settled(local);
+
+  // The hosted worker shares its parent's checkout, so it inherits a private attachment while its
+  // primary repository stays public: the row it pushes carries only that primary repository.
+  await runInDurableObject(owner(), async (agent, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${parent}`))!;
+
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, conversationId);
+
+      workspace.attached = [
+        workspaceConfig({ repository: privateRepo, ref: "main" }, String(conversationId)),
+      ];
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // From here every spawn lands in its own session object: one in the public repository, one
+  // with no repository at all, whose pushed row cannot say its text is public.
+  const parentWithoutRepository = await session();
+
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  const hostedPublic = await spawn(parent, "Do the hosted thing");
+
+  await settled(hostedPublic);
+  await expect
+    .poll(
+      async () => {
+        const facts = await owner().remoteFact(hostedPublic);
+
+        return { repository: facts?.row.repository, running: facts?.running };
+      },
+      { timeout: 15_000 },
+    )
+    .toEqual({ repository: publicRepo, running: false });
+
+  const hostedNothing = await spawn(parentWithoutRepository, "Do the other hosted thing");
+
+  await settled(hostedNothing);
+  await expect
+    .poll(
+      async () => {
+        const facts = await owner().remoteFact(hostedNothing);
+
+        return { repository: facts?.row.repository, running: facts?.running };
+      },
+      { timeout: 15_000 },
+    )
+    .toEqual({ repository: "", running: false });
+
+  ids.local = local;
+  ids.alias = parent;
+  ids.hostedPublic = hostedPublic;
+  ids.hostedNothing = hostedNothing;
+
+  const reader = await session(publicRepo);
+
+  await run(reader, "What did the hosted sessions do?");
+
+  const [
+    localRead,
+    aliasRead,
+    hostedRead,
+    hostedEmptyRead,
+    missing,
+    searched,
+    searchedMissing,
+    listed,
+  ] = await dollyResults(reader);
+
+  // A numeric conversation id and a UUID alias of a local session read as before.
+  expect(localRead).toMatchObject({
+    ok: true,
+    session: { id: local },
+    messages: expect.arrayContaining([
+      expect.objectContaining({
+        role: "user",
+        text: expect.stringContaining("Do the local thing"),
+      }),
+      expect.objectContaining({ role: "assistant", text: "Local child done" }),
+    ]),
+  });
+  expect(aliasRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
+  expect(aliasRead).not.toHaveProperty("transcriptUnavailable");
+
+  // A session hosted in its own object: its pushed row, and plainly no transcript to read.
+  // Its primary repository is public, but a private attachment can reach it through its parent's
+  // checkout and the pushed row does not carry that attachment, so it reads as private here.
+  expect(hostedRead).toMatchObject({
+    ok: true,
+    session: { id: hostedPublic, repository: publicRepo },
+    messages: [],
+    transcriptUnavailable: expect.stringContaining("not available"),
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+  });
+  // A hosted session whose row names no repository is unknown too, so private.
+  expect(hostedEmptyRead).toMatchObject({
+    ok: true,
+    session: { id: hostedNothing, repository: null },
+    messages: [],
+    transcriptUnavailable: expect.stringContaining("not available"),
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+  });
+
+  // The hosted worker's own read of an unknown UUID stays "No session", as it was before this
+  // change: a session object lists nothing, so the fallback must not turn it into an error.
+  expect(await dollyResults(hostedPublic)).toMatchObject([
+    { ok: false, error: expect.stringContaining(ids.missing) },
+  ]);
+
+  // A UUID that names nothing is still "no session", not "hosted".
+  expect(missing).toMatchObject({ ok: false, error: expect.stringContaining(ids.missing) });
+
+  // Searching inside a hosted session says its transcript is not here, rather than reading its
+  // UUID as a number and answering that no session matched the filters.
+  expect(searched).toMatchObject({
+    ok: false,
+    error: expect.stringContaining("runs in its own object"),
+  });
+  // A UUID that names nothing is searched as before: no session, not a hosted one.
+  expect(searchedMissing).toMatchObject({
+    ok: false,
+    error: expect.stringContaining(ids.missing),
+  });
+  expect(searchedMissing).toMatchObject({
+    error: expect.stringContaining("matches those filters"),
+  });
+  expect(JSON.stringify(searchedMissing)).not.toContain("runs in its own object");
+
+  // The list already shows both hosted sessions from the rows they pushed, under their parent.
+  expect(listed).toMatchObject({
+    ok: true,
+    sessions: expect.arrayContaining([
+      expect.objectContaining({
+        id: hostedPublic,
+        repository: publicRepo,
+        parentId: parent,
+        kind: "work",
+        running: false,
+      }),
+      expect.objectContaining({
+        id: hostedNothing,
+        repository: null,
+        parentId: parentWithoutRepository,
+      }),
+    ]),
+  });
+}, 90_000);
