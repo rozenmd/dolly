@@ -1485,7 +1485,7 @@ export class Agent extends DurableObject<Env> {
 
     if (parents !== undefined && checked === undefined)
       throw new Error(
-        `A session-objects allowlist names at most ${SESSION_OBJECT_PARENTS_MAX} session ids, each a UUID or a decimal id without leading zeros`,
+        `A session-objects allowlist names at most ${SESSION_OBJECT_PARENTS_MAX} session ids, each a NanoID, a UUID or a decimal id without leading zeros`,
       );
 
     const value: SessionObjectsSetting = {
