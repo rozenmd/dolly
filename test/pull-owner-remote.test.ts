@@ -837,6 +837,17 @@ it("retries a claim GitHub does not report yet, and refuses it once the budget i
       branch: branchFor(publicId),
       attempts: 4,
     }),
+  ).toMatchObject({ ok: false, retry: true });
+
+  // The fifth send is the last: `flushPullOwned` gives up at the same point.
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 74,
+      branch: branchFor(publicId),
+      attempts: 5,
+    }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#74`)).toBeUndefined();
 }, 60_000);

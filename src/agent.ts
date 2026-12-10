@@ -797,8 +797,11 @@ const PullOwnedClaim = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
   /** The head branch the session opened the pull request from: what binds the claim to it. */
   branch: Schema.Trim.check(Schema.isMinLength(1)),
-  /** How many times this object has already asked (0 on the first send): the 404 budget. */
-  attempts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  /**
+   * Which send this is (1 on the first): the 404 budget. Optional so a claim queued by an object
+   * built before this deploy still decodes, and counts as its first.
+   */
+  attempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });
 
 /** A registration `owner` answered (recorded, or refused outright); a restart does not resend it. */
@@ -2629,7 +2632,7 @@ export class Agent extends DurableObject<Env> {
     repository: string;
     number: number;
     branch: string;
-    attempts: number;
+    attempts?: number;
   }): Promise<PullOwnedAnswer> {
     this.ownerOnly();
 
@@ -2714,7 +2717,7 @@ export class Agent extends DurableObject<Env> {
 
     // A just-created pull request GitHub does not show yet is a retry, not a refusal: the open call
     // answered with a number, so a moment later it is there. Terminal only once the budget is spent.
-    if (verified === "missing" && claim.attempts + 1 < PULL_OWNED_ATTEMPTS)
+    if (verified === "missing" && (claim.attempts ?? 0) < PULL_OWNED_ATTEMPTS)
       return {
         ok: false as const,
         retry: true as const,
@@ -11992,9 +11995,12 @@ export class Agent extends DurableObject<Env> {
         // The home must be the object the id names, as `sessionFacts` checks on a push: a home
         // recorded for something else must not read another session's transcript here.
         const publicId = parsePublicId(session);
-        const home = await this.ctx.storage.get<string>(homeKey(session));
 
-        if (publicId === undefined || home !== sessionObjectName(publicId)) return undefined;
+        if (publicId === undefined) return undefined;
+
+        const home = await this.ctx.storage.get<string>(homeKey(publicId));
+
+        if (home !== sessionObjectName(publicId)) return undefined;
 
         const stub = this.env.AGENT.getByName(home);
 
