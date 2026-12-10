@@ -387,10 +387,10 @@ export async function routedStream(
  * Whether this session is served by its own object.
  *
  * Every per-session route is served where the session lives (`agentFor`/`routedRead`/`routedWrite`),
- * so nothing needs a refusal any more — `refusedRoutes` in index.ts is empty and keeps this gate
- * only as the seam that test walks. What still asks is the one row route `owner` serves for a homed
- * session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to choose
- * between its own row and those facts. It costs no request while nothing is homed (the gate answers
+ * so nothing needs a refusal any more — `refusedRoutes` and `factsRoutes` in index.ts are both empty
+ * and keep this gate only as the seam that test walks. What still asks is the owner-only
+ * `GET /api/debug/rows/:id` route, which answers a homed session's counters from the object that
+ * hosts it and 404s every other id. It costs no request while nothing is homed (the gate answers
  * false), and otherwise reuses `agentFor`'s per-session cache.
  */
 export async function sessionHasHome(env: Env, sessionId: string) {

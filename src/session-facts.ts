@@ -85,6 +85,14 @@ export function newer(incoming: SessionFacts, stored: SessionFacts | undefined) 
 type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
 
 /**
+ * What building a remote session's row needs of its facts: the row it reports, its public id,
+ * whether it runs and what it is doing. The rest of `SessionFacts` (its seq, when `owner` stored
+ * it) decides ordering and replay, never the row, so the object that hosts the session can apply
+ * `owner`'s decisions to the row it just built (`RowFacts` is `Omit<SessionFacts, "seq">`).
+ */
+export type RowFacts = Pick<SessionFacts, "publicId" | "row" | "running" | "activity">;
+
+/**
  * One remote session's list row: what its object pushed, with the fields only `owner` may decide
  * applied on top.
  *
@@ -96,7 +104,7 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
  * scope-dependent (`withWorkspaces`): a pushed row must not decide which workspace a scope shows it
  * in.
  */
-export function remoteRow(facts: SessionFacts, parentId?: string): SavedSession {
+export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
   const row: Editable<SavedSession> = { ...facts.row, id: facts.publicId, running: facts.running };
 
   delete row.workspaceId;
@@ -109,6 +117,62 @@ export function remoteRow(facts: SessionFacts, parentId?: string): SavedSession 
   else row.parentId = parentId;
 
   return row;
+}
+
+/**
+ * The half of a remote session's sidebar row that only `owner` can decide: the parent it recorded
+ * when it minted the session's home, whether that parent is the chief of staff, and — for a parent
+ * that is not the chief — the workspace the row joins.
+ *
+ * `owner` reads it from its own storage and applies it to the facts a session object pushed
+ * (`Agent.remoteSessionRow`); the object asks for the same answer once per instance and applies it
+ * to the row it builds from its own conversation (`Agent.sessionRow`), so the two paths answer one
+ * row instead of two descriptions of it. None of the three is a secret, and none is a session
+ * object's to record: `owner` remains the only object that knows a spawned session's parent and who
+ * the chief is.
+ */
+export type RowOrigin = {
+  /** The sidebar row id of the parent `owner` recorded, or absent when it recorded none. */
+  parentId?: string;
+  /** True when that parent is the chief of staff: a chief's delegation is not an automatic review. */
+  chiefChild: boolean;
+  /** The workspace a row under a parent that is not the chief joins; absent inherits `parentId`. */
+  parentWorkspaceId?: string;
+};
+
+/** `owner`'s answer for a session it recorded no parent for: a root, with nothing to decide. */
+export const NO_ROW_ORIGIN: RowOrigin = { chiefChild: false };
+
+/**
+ * One remote session's row with everything `owner` decides applied: exactly what
+ * `GET /api/sessions/:id/row` answers for it, whether `owner` applies it to the facts the session
+ * pushed or the object that hosts the session applies it to the row it just built.
+ *
+ * A chief delegation keeps the workspace its own row records (it starts one of its own, as a local
+ * one does) and drops the automatic-review marker, which its own object cannot see the reason for;
+ * any other row under a parent joins that parent's workspace, and a row with no parent recorded is
+ * left for the scope to place, exactly as a local root is.
+ */
+export function remoteRowAtOrigin(facts: RowFacts, origin: RowOrigin): SavedSession {
+  const row = remoteRow(facts, origin.parentId);
+
+  // A chief's delegation is not an automatic review: the marker is the one its own object sets for
+  // a read-only worker, which cannot see that its parent is the chief (`chiefChildFacts` in
+  // agent.ts applies this to a push before it is stored, so this is the same edit on either path).
+  const { automation: _automation, ...parented } = row;
+  const decided = origin.chiefChild && row.automation !== undefined ? parented : row;
+
+  // No parent: the row is a root, and no workspace is recorded for it here (`remoteRow` dropped it
+  // because a scope decides a root's workspace, and it does so for a local one the same way).
+  if (origin.parentId === undefined) return decided;
+
+  if (origin.chiefChild)
+    return {
+      ...decided,
+      ...(facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
+    };
+
+  return { ...decided, workspaceId: origin.parentWorkspaceId ?? origin.parentId };
 }
 
 /** The activity line the feed publishes for a remote session: keyed by its public id. */

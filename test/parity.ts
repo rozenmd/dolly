@@ -650,11 +650,9 @@ function sidebarRow(row: SavedSession): SavedSession {
   return remoteRow(
     {
       publicId: row.id,
-      seq: 0,
       row,
       running: row.running === true,
       ...(row.activity !== undefined && { activity: row.activity }),
-      at: 0,
     },
     row.parentId,
   );
