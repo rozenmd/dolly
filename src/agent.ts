@@ -2135,11 +2135,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * A session object reporting to its parent (`send_to_session`, its one child tool). `owner` is
-   * the only writer of the parent's documents: it verifies the reporting session has a parent
-   * recorded here (so a report can only ever reach the session it was spawned from), reads the
-   * child's evidence through `status`, and submits the report and the parent's last-report time in
-   * one commit, exactly as a local child's report does (Coordination.send).
+   * A session object reporting to its parent (`send_to_session`). `owner` is the only writer of the
+   * parent's documents: it verifies the reporting session has a parent recorded here (so a report
+   * can only ever reach the session it was spawned from), reads the child's evidence through
+   * `status`, and submits the report and the parent's last-report time in one commit, exactly as a
+   * local child's report does (Coordination.send) — in the object that hosts the parent, which is
+   * this one when the parent is a session of its own.
    */
   async childReport(input: {
     childPublicId: string;
