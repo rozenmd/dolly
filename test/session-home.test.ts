@@ -1,5 +1,6 @@
 import { env as bindings } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app, {
   factsRoutes as ownerFactsRoutes,
@@ -43,7 +44,8 @@ const headers = { Cookie: `__Host-dolly-session=${TOKEN}` };
  * the decimal ids left on `owner` below stay decimal conversation ids, which is the rule under test.
  */
 const pub = (n: number) => {
-  // Hex letters, so the id really has a case: `toUpperCase()` must name the same session.
+  // A legacy UUID, the public id form a session created before NanoIDs still carries: these
+  // fixtures are old links, and they keep working. Hex letters, so the id really has a case.
   const id = parsePublicId(`aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`);
 
   if (id === undefined) throw new Error(`not a public id: ${n}`);
@@ -752,6 +754,19 @@ describe("Worker routes through a session's home", () => {
     expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "transcript" }]);
   });
 
+  it("routes a minted NanoID, whose object is session-<id>", async () => {
+    const id = mintPublicId();
+    const homes = new Homes().record(id);
+    const { env, served } = fakeAgent(homes);
+
+    const transcript = await call(env, `/api/sessions/${id}`);
+
+    expect(transcript.status).toBe(200);
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.lookups).toEqual([id]);
+    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
+  });
+
   it("opens the session's events WebSocket on its own object", async () => {
     const { env, served } = fakeAgent(homes());
 
@@ -1173,7 +1188,42 @@ describe("Worker routes through a real Agent object", () => {
     expect((await transcript()).status).toBe(404);
   });
 
-  it("serves an upper-case public id from the same session", async () => {
+  it("serves a legacy UUID session, in either case the link was typed", async () => {
+    await signIn();
+
+    // The storage a session created before NanoIDs has: a UUID alias under `session:` and its
+    // reverse. Fixture setup only; production still never rewrites an id, and nothing is migrated.
+    const legacy = crypto.randomUUID();
+
+    await runInDurableObject(owner(), async (agent) => {
+      const conversation = await agent["harness"].createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: { model: { provider: "openai", modelId: "gpt-6-sol" } },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      await agent["ctx"].storage.put({
+        [`session:${legacy}`]: conversation.id,
+        [`session-alias:${conversation.id}`]: legacy,
+      });
+    });
+
+    const lower = await SELF.fetch(`https://worker/api/sessions/${legacy}`, { headers });
+    expect(lower.status).toBe(200);
+
+    // Every stored alias key is canonical, so the same UUID in another case must name the same
+    // session: not a second one, and not nothing.
+    const upper = await SELF.fetch(`https://worker/api/sessions/${legacy.toUpperCase()}`, {
+      headers,
+    });
+
+    expect(upper.status).toBe(200);
+    expect(await upper.text()).toBe(await lower.text());
+  });
+
+  it("mints a NanoID for a new session", async () => {
     await signIn();
     await connectOpenAI();
 
@@ -1181,17 +1231,9 @@ describe("Worker routes through a real Agent object", () => {
     expect(created.status).toBe(201);
 
     const { id } = await created.json<{ id: string }>();
-    const upper = id.toUpperCase();
 
-    const lower = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
-    expect(lower.status).toBe(200);
-
-    // Every stored alias key is canonical, so an id in another case must name the same session:
-    // not a second one, and not nothing.
-    const capitalised = await SELF.fetch(`https://worker/api/sessions/${upper}`, { headers });
-
-    expect(capitalised.status).toBe(200);
-    expect(await capitalised.text()).toBe(await lower.text());
+    expect(id).toMatch(/^[0-9a-z]{12}$/);
+    expect(id).not.toMatch(/^[0-9]+$/);
   });
 
   it("answers a homed session's row from the facts the session pushed, not owner's own row", async () => {

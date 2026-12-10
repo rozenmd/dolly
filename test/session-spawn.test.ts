@@ -345,6 +345,10 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   const parent = await createSession();
   const spawned = await spawnChild(parent, "Do the thing");
 
+  // A new child gets a NanoID public id: 12 lower-case characters, never all digits.
+  expect(spawned.id).toMatch(/^[0-9a-z]{12}$/);
+  expect(spawned.id).not.toMatch(/^[0-9]+$/);
+
   // The home and the flag `owner` records, and the answer the routing gate reads.
   expect(await owner().sessionObjects()).toBe(true);
   expect(await owner().homeOf(spawned.id)).toBe(sessionObjectNameOf(spawned.id));

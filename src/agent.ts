@@ -1218,8 +1218,8 @@ export class Agent extends DurableObject<Env> {
     // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
     // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
     // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
-    // because that object's conversation ID collides with `owner`'s. The UUID alias a session the
-    // owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    // because that object's conversation ID collides with `owner`'s. The public id alias a session
+    // the owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
     publicId: (id) => Promise.resolve(this.publicIdFor(id)),
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
@@ -1524,11 +1524,15 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return { stored: false };
 
-    // Only a public id can name a session object: a spawn records `session-<canonical uuid>`, so
+    // Only a public id can name a session object: a spawn records `session-<public id>`, so
     // anything else was never hosted here and is refused before any storage read.
     const publicId = parsePublicId(facts.publicId);
 
     if (publicId === undefined) return { stored: false };
+
+    // One facts value, in the canonical form: the stored push and the deltas published from it must
+    // name the same row, or a warm list would advance its version without replacing the row.
+    const canonical = { ...facts, publicId, row: { ...facts.row, id: publicId } };
 
     // One batched read: the parent is the authorization (a home with no recorded parent was never
     // spawned here), and the home proves the id names this exact object rather than another one.
@@ -1547,8 +1551,7 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
-      return { stored: false };
+    if (!(await this.remoteFacts.save(canonical))) return { stored: false };
 
     // The push itself proves a home exists: the list merge may trust the in-memory answer now,
     // even on an instance that had not asked the routing gate yet.
@@ -1560,8 +1563,8 @@ export class Agent extends DurableObject<Env> {
       this.sessionsVersionBump(
         "writer:remote_facts",
         [publicId],
-        [remoteActivity(facts)],
-        [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+        [remoteActivity(canonical)],
+        [remoteProjection(canonical, await this.sidebarParentOf(parent), this.cachedListCounts())],
       );
     }
 
@@ -1572,7 +1575,7 @@ export class Agent extends DurableObject<Env> {
     // wake. The check is in memory: with no wait registered on the id nothing is read, written or
     // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
     // not fail the push: the facts are already stored.
-    if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
+    if (!canonical.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
   }
@@ -9327,9 +9330,12 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
   }
 
-  private async buildSessionRow(id: string) {
+  private async buildSessionRow(raw: string) {
     this.ownerOnly();
 
+    // A deep link may carry a public id in another case: the list is keyed by the canonical form on
+    // both its live and its stored path, so normalise before either runs.
+    const id = canonicalSessionId(raw);
     const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
@@ -9934,8 +9940,8 @@ export class Agent extends DurableObject<Env> {
 
     if (cached !== undefined) return cached;
 
-    // A live list can race createSession and store the numeric conversation ID before the UUID
-    // alias key appears. The reverse key is durable and authoritative; never let that provisional
+    // A live list can race createSession and store the numeric conversation ID before the public
+    // id alias key appears. The reverse key is durable and authoritative; never let that provisional
     // stored ID win and clear the dirty mark.
     const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
 
@@ -10688,7 +10694,7 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Translate canonical conversation IDs to the public session IDs listSessions serves. Web
-   * sessions have a UUID alias under `session:`; other origins use their conversation ID.
+   * sessions have a public id alias under `session:`; other origins use their conversation ID.
    */
   private async publicSessionIds(ids: readonly string[]) {
     const wanted = new Set(ids);
@@ -12021,10 +12027,14 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried before the registry
+        // compares it, so an upper-case link names the same child.
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const target = yield* this.conversation(childId);
+        const target = yield* this.conversation(child);
 
         // A model the child can't run now is not refused outright: its saved worker fallback takes
         // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
@@ -12049,7 +12059,7 @@ export class Agent extends DurableObject<Env> {
           )) !== undefined;
 
         const sent = yield* this.coordination.send(parent.value.id, {
-          id: childId,
+          id: child,
           message: parsed.content,
           deliveryId: parsed.requestId,
         });
@@ -12057,7 +12067,7 @@ export class Agent extends DurableObject<Env> {
         // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
         if (sent.ok && !retry && Option.isSome(target)) yield* this.ownerPrompted(target.value.id);
 
-        return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
+        return sent.ok ? { id: child, status: sent.status } : { error: sent.error };
       }),
     );
   }
@@ -12072,16 +12082,19 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried (see `sendChild`).
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const status = yield* this.coordination.status(parent.value.id, childId);
+        const status = yield* this.coordination.status(parent.value.id, child);
 
         if (!status.ok) return { error: status.error };
         const secrets = yield* this.secrets();
 
         return {
-          id: childId,
+          id: child,
           state: status.state,
           title: redact(status.title, secrets),
           text: redact(status.text, secrets),

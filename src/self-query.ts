@@ -551,7 +551,7 @@ function leastPublic(
 
 /**
  * The conversation a session id names in this object, or undefined when it names none here. Only a
- * canonical decimal id is a conversation id (session-id.ts): a web session's UUID names its
+ * canonical decimal id is a conversation id (session-id.ts): a web session's public id names its
  * conversation through its `session:` alias, and a session hosted in its own object has no
  * conversation here at all. Coercing one would turn a real id into NaN and hide what its
  * repositories actually are. An alias key is canonical, so a public id in another case is
@@ -573,7 +573,7 @@ function localConversation(id: string, conversations: ReadonlyMap<string, number
  * repositories it attached live in the other object.
  */
 async function hostedSession(deps: SelfQueryDeps, id: string): Promise<SavedSession | undefined> {
-  // Every such session is named by a public id (`owner` mints it with crypto.randomUUID), and one
+  // Every such session is named by a public id (session-id.ts), and one
   // that names a local session resolved before this is asked. Anything else names nothing here, so
   // it answers without asking: while nothing is homed the lookup below reads nothing anyway. The
   // id is canonicalised first: its facts are keyed by that one form.
@@ -673,7 +673,7 @@ async function searchSessions(
     const target = wanted === undefined ? undefined : localConversation(wanted, conversations);
 
     // A session `owner` lists but has no conversation for runs in its own object: its transcript
-    // is there, not here. Reading its UUID as a number would report that nothing matched, which
+    // is there, not here. Reading its public id as a number would report that nothing matched, which
     // reads as "no such session"; say plainly that its text is not searchable here yet.
     if (wanted !== undefined && target === undefined)
       return bySession.has(canonicalSessionId(wanted))
