@@ -8,6 +8,7 @@ import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults"
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
+import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { headers, signIn } from "./session";
 
@@ -100,7 +101,7 @@ async function routeRow(publicId: string) {
 
   expect(response.status).toBe(200);
 
-  return await response.json<Record<string, unknown>>();
+  return await response.json<{ id: string; workspaceId?: string; parentId?: string }>();
 }
 
 /** One scope's rows and its count headers, as the sidebar's own request reads them. */
@@ -109,9 +110,13 @@ async function page(scope: string) {
 
   expect(response.status).toBe(200);
 
+  // SAFETY: the route writes its own counts as JSON in that header (`X-Dolly-Counts`), and its own
+  // roll-up is exactly `SessionListCounts`.
+  const counts = JSON.parse(response.headers.get("X-Dolly-Counts") ?? "{}") as SessionListCounts;
+
   return {
     rows: await response.json<{ id: string; pinnedAt?: number; workspaceId?: string }[]>(),
-    counts: JSON.parse(response.headers.get("X-Dolly-Counts") ?? "{}") as Record<string, number>,
+    counts,
     pinned: Number(response.headers.get("X-Dolly-Pinned") ?? "0"),
   };
 }
@@ -206,6 +211,7 @@ it("keeps a parentless web session's own workspace on every row it serves", asyn
   // row `owner` answers for it — one row, workspace included.
   const route = await routeRow(publicId);
   const fromOwner = await owner().remoteSessionRow(publicId);
+
   const fromObject = await runInDurableObject(env.AGENT.getByName(home), (agent) =>
     agent.sessionRow(publicId),
   );
