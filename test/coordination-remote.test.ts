@@ -22,6 +22,8 @@ import {
   type RemoteSessions,
   type RemoteStatus,
 } from "../src/session-remote";
+import { CiWaiter, type CiReads } from "../src/ci-wait";
+import { parseCiWaitMessage } from "../src/ci-wait-message";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -130,6 +132,8 @@ class FakeRemote implements RemoteSessions {
   statusFailure?: string;
   /** When set, `status` waits for it: a remote object slow to answer. */
   statusHeld?: Promise<void>;
+  /** Called at the start of every `status`: a test's chance to land a facts push mid-read. */
+  onStatus?: (publicId: string) => void;
   /** What `stop` answers when `stopFor` says nothing. */
   stopAnswer = true;
   /** Whether one child's run was still there to stop, by public id. */
@@ -187,6 +191,8 @@ class FakeRemote implements RemoteSessions {
   ): Promise<RemoteStatus> {
     this.calls.push("status");
     this.statusReads.push({ publicId, lines, stateOnly: options.stateOnly === true });
+
+    this.onStatus?.(publicId);
 
     if (this.statusFailure) throw new Error(this.statusFailure);
 
@@ -751,7 +757,7 @@ it("lists remote children by public id with a bounded number of status reads", a
   expect(unreachable.children.filter((child) => child.state === "unknown")).toHaveLength(11);
 });
 
-it("keeps local scans off a remote child, and refuses a session_turn wait on it plainly", async () => {
+it("keeps local scans off a remote child, and hands a session_turn wait its public id", async () => {
   mockFetch(async () => answer());
 
   const remote = new FakeRemote();
@@ -787,16 +793,15 @@ it("keeps local scans off a remote child, and refuses a session_turn wait on it 
   expect(read.working).toEqual([]);
   expect(read.localExists).toBe(true);
 
-  // wait_for session_turn goes through this: a plain error, not a wait that never ends.
+  // wait_for session_turn goes through this: a remote child is answered by its public id, which
+  // the facts its own object pushes wake.
   const watched = await withCoordination(
     remote,
     (coordination) => coordination.watchable(conversation, hosted.taskId, BACKGROUND_CONTEXT),
     depsFor(conversation),
   );
 
-  expect(watched).toEqual({
-    error: `\`${hosted.taskId}\` runs in its own session object, so wait_for session_turn isn't supported for it yet. Read it with task_status instead.`,
-  });
+  expect(watched).toEqual({ remote: hosted.taskId });
 
   // The local child is watched as today.
   expect(
@@ -928,7 +933,7 @@ it("sends a read-only parent's tool allowlist and keeps ask_owner only for the c
   expect(input?.workspace.workspace?.config?.branch).toBe(REMOTE_CHILD_TOKEN);
 });
 
-it("tells the model that a remote child cannot be watched with session_turn, and a local one can", async () => {
+it("tells the model to wait on a spawned child with session_turn, whichever object hosts it", async () => {
   mockFetch(async () => answer());
 
   const parent = await root();
@@ -959,9 +964,8 @@ it("tells the model that a remote child cannot be watched with session_turn, and
   const remoteText = (await spawnText(hosted)).join("\n");
 
   expect(remoteText).toContain("Spawned task `remote-1` — /session/remote-1");
-  expect(remoteText).toContain("It runs in its own session object");
-  expect(remoteText).toContain("wait_for kind=session_turn on it is not supported yet");
-  expect(remoteText).not.toContain("register wait_for kind=session_turn");
+  expect(remoteText).toContain("register wait_for kind=session_turn with session_id=remote-1");
+  expect(remoteText).not.toContain("not supported yet");
 
   const local = new FakeRemote();
 
@@ -1135,21 +1139,47 @@ it("visits every remote child of a cancelled task's subtree, not only the first 
   expect(remote.stopped).toEqual([]);
 });
 
-it("tells a session with only remote children that a no-id session_turn wait cannot watch them", async () => {
+it("watches a session's remote children in a no-id session_turn wait, and skips the idle ones", async () => {
   const remote = new FakeRemote();
   const parent = await root();
   const conversation = await conversationOf(parent);
 
   const hosted = await remoteChild(remote, conversation, "tool:remote");
 
-  const waited = await runInDurableObject(owner(), async (agent) =>
-    agent["ciWaiter"].waitFor(conversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
-  );
+  remote.statuses.set(hosted.taskId, { state: "running", tail: [] });
 
-  expect(waited).toEqual({
-    error: `session_turn can't watch the 1 child(ren) that run in their own session objects yet. Read them with task_status, or send_to_session and carry on without waiting.`,
+  const waited = await registerWait(remote, conversation, { kind: "session_turn" });
+
+  expect(waited).toMatchObject({
+    waiting_on: `session ${hosted.taskId}'s turn`,
   });
   expect(hosted.taskId).toBe("remote-1");
+
+  // Once it is idle, a wait registered again watches nothing and says so, naming it as idle.
+  remote.statuses.set(hosted.taskId, { state: "idle", tail: [] });
+
+  const nothing = await registerWait(remote, conversation, { kind: "session_turn" });
+
+  expect(nothing).toMatchObject({
+    waiting_on: "nothing",
+    idle: [hosted.taskId],
+  });
+
+  // Exactly the answer a session whose only child is local and idle gets: same words, its own id.
+  const localParent = await root();
+  const localConversation = await conversationOf(localParent);
+  const local = await localChild(localParent);
+
+  await idle(localParent, local.id);
+
+  const localNothing = await runInDurableObject(owner(), (agent) =>
+    agent["ciWaiter"].waitFor(localConversation, { kind: "session_turn" }, BACKGROUND_CONTEXT),
+  );
+
+  expect("waiting_on" in nothing && nothing.waiting_on).toBe("nothing");
+  expect("waiting_on" in localNothing && localNothing.waiting_on).toBe("nothing");
+  expect("now" in nothing && nothing.now).toBe("now" in localNothing && localNothing.now);
+  expect("note" in nothing && nothing.note).toBe("note" in localNothing && localNothing.note);
 
   // A session with no children at all keeps today's answer.
   const empty = await root();
@@ -1372,4 +1402,716 @@ it("records nothing when the spawn claim refuses a retried key with different co
   expect(await childrenOfParent(conversation)).toEqual({});
   // The child the claim kept is not touched, and the refusal names no new one.
   expect(remote.minted.get("tool:retry")).toBe("remote-1");
+});
+
+/** The session_turn wakes that arrived in a session, oldest first. */
+async function sessionWakes(id: string) {
+  return (await userMessages(id)).flatMap((text) => {
+    const wake = parseCiWaitMessage(text);
+
+    return wake?.kind === "session_turn" ? [wake] : [];
+  });
+}
+
+/**
+ * A waiter wired the way agent.ts wires owner's: the shipped one reaches remote children through
+ * `child-parent:` records, which the fake spawner does not write, so a wait on a fake child is
+ * registered through this one. Its task records are run by the definitions the agent installed
+ * (same kind and version), so registering here proves the durable path, not a test-only one.
+ */
+async function withRemoteWaiter<T>(
+  remote: FakeRemote,
+  parent: ConversationId,
+  fn: (waiter: CiWaiter) => Promise<T>,
+) {
+  return runInDurableObject(owner(), async (agent) => {
+    const harness = agent["harness"];
+    const coordination = new Coordination(() => harness, { ...depsFor(parent), remote });
+
+    return fn(
+      new CiWaiter(
+        () => harness,
+        () => unusedReads,
+        async () => false,
+        Date.now,
+        () => ({
+          reach: (caller, id, context) => coordination.watchable(caller, id, context),
+          title: async () => undefined,
+          remote: {
+            status: (publicId, lines, options) => remote.status(publicId, lines, options),
+          },
+        }),
+      ),
+    );
+  });
+}
+
+/** Register a wait, as wait_for does. */
+function registerWait(
+  remote: FakeRemote,
+  parent: ConversationId,
+  input: { kind: "session_turn"; session_id?: string; timeout_minutes?: number },
+) {
+  return withRemoteWaiter(remote, parent, (waiter) =>
+    waiter.waitFor(parent, input, BACKGROUND_CONTEXT),
+  );
+}
+
+/** A facts push saying `child` stopped running, as `sessionFacts` forwards it. */
+function remoteEnded(remote: FakeRemote, parent: ConversationId, child: string) {
+  return withRemoteWaiter(remote, parent, (waiter) =>
+    waiter.remoteTurnEnded({ child, read: () => remote.status(child, 1) }),
+  );
+}
+
+it("registers a session_turn wait on a running remote child, and wakes it once when its run ends", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+  const registered = await registerWait(remote, conversation, {
+    kind: "session_turn",
+    session_id: child.taskId,
+  });
+
+  expect(registered).toMatchObject({ waiting_on: `session ${child.taskId}'s turn` });
+  expect("now" in registered && registered.now).toContain(`when session ${child.taskId} finishes`);
+
+  // Registered on a running run: nothing wakes it yet.
+  expect(await sessionWakes(parent)).toEqual([]);
+
+  // Its run ends in its own object, which pushes the facts owner forwards here.
+  remote.statuses.set(child.taskId, {
+    state: "idle",
+    lastAssistant: "Child finished the job",
+    evidence: `— evidence for \`${child.taskId}\` (computed by the server, not written by the worker) —\nstate: done · no repository checkout · 1 turn(s)`,
+    tail: ["• assistant: Child finished the job"],
+  });
+
+  expect(await remoteEnded(remote, conversation, child.taskId)).toBe(true);
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  const [wake] = await sessionWakes(parent);
+
+  expect(wake?.outcome).toBe("finished");
+  expect(wake?.headline).toBe(`Session \`${child.taskId}\` is idle (turn finished).`);
+  expect(wake?.trigger).toContain("Last assistant message (tail):\nChild finished the job");
+  expect(wake?.trigger).toContain("— evidence for");
+  expect(wake?.trigger).toContain(`Use task_status with id \`${child.taskId}\``);
+
+  // At least once: a second push for the same ended run wakes nothing, because the wait is gone.
+  expect(await remoteEnded(remote, conversation, child.taskId)).toBe(false);
+  expect(await sessionWakes(parent)).toHaveLength(1);
+});
+
+it("wakes a session_turn wait on a remote child at once when it is already idle", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, {
+    state: "idle",
+    lastAssistant: "Done before anyone waited",
+    tail: ["• assistant: Done before anyone waited"],
+  });
+
+  const registered = await registerWait(remote, conversation, {
+    kind: "session_turn",
+    session_id: child.taskId,
+  });
+
+  expect("now" in registered && registered.now).toContain(
+    `right away: session ${child.taskId} is not running`,
+  );
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  const [wake] = await sessionWakes(parent);
+
+  expect(wake?.headline).toBe(`Session \`${child.taskId}\` is idle (turn finished).`);
+  expect(wake?.trigger).toContain("Done before anyone waited");
+});
+
+it("finds a session_turn wait on a remote child after an eviction, rebuilding its in-memory index", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "running", tail: [] });
+  await registerWait(remote, conversation, { kind: "session_turn", session_id: child.taskId });
+
+  // A fresh instance over the same storage: its mirror starts empty and is rebuilt from the
+  // shared index, exactly as owner comes back after an eviction.
+  const woke = await runInDurableObject(owner(), async (agent) => {
+    const instance = new CiWaiter(
+      () => agent["harness"],
+      () => unusedReads,
+      async () => false,
+    );
+
+    expect(instance["watchedRemotes"]).toBeUndefined();
+
+    const result = await instance.remoteTurnEnded({
+      child: child.taskId,
+      read: async () => ({ state: "idle", lastAssistant: "Finished after the restart", tail: [] }),
+    });
+
+    // The mirror was rebuilt from the shared index (and then the woken id dropped).
+    expect(instance["watchedRemotes"]).toBeInstanceOf(Map);
+
+    return result;
+  });
+
+  expect(woke).toBe(true);
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  const [wake] = await sessionWakes(parent);
+
+  expect(wake?.trigger).toContain("Finished after the restart");
+});
+
+/** GitHub reads none of these tests reach. */
+const unusedReads: CiReads = {
+  pullChecks: async () => {
+    throw new Error("no GitHub reads in a session_turn wait");
+  },
+  pullCheckCounts: async () => {
+    throw new Error("no GitHub reads in a session_turn wait");
+  },
+  workflowRun: async () => {
+    throw new Error("no GitHub reads in a session_turn wait");
+  },
+};
+
+it("times a wait on a remote child out, and wakes it saying it was still running", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+  // Ten hundredths of a minute: the same stored sleep, just short enough for a test.
+  const registered = await registerWait(remote, conversation, {
+    kind: "session_turn",
+    session_id: child.taskId,
+    timeout_minutes: 0.01,
+  });
+
+  expect("id" in registered).toBe(true);
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  const [wake] = await sessionWakes(parent);
+
+  expect(wake?.outcome).toBe("timed_out");
+  expect(wake?.headline).toBe(
+    `Session \`${child.taskId}\` is still running when the wait timed out.`,
+  );
+});
+
+it("watches local and remote children in one no-id wait, and wakes on whichever ends first", async () => {
+  // The local child runs until the test lets it answer.
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+
+  mockFetch(async (_, init) => {
+    const body = Schema.is(Schema.String)(init?.body) ? init.body : "";
+
+    if (body.includes("Hold job")) await held;
+
+    return answer("Held answer");
+  });
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  const local = await localChild(parent, "Hold job");
+
+  await expect.poll(async () => sessionWakes(parent), { timeout: 8_000 }).toEqual([]);
+
+  const hosted = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(hosted.taskId, { state: "running", tail: [] });
+  // Wait for the local child to actually be running (its model call is held).
+  await expect.poll(async () => childState(parent, local.id), { timeout: 8_000 }).toBe("running");
+
+  const registered = await registerWait(remote, conversation, { kind: "session_turn" });
+
+  expect("now" in registered && registered.now).toContain("the first of 2 sessions");
+
+  // The remote one ends first: the wake names it.
+  remote.statuses.set(hosted.taskId, {
+    state: "idle",
+    lastAssistant: "Remote finished first",
+    tail: [],
+  });
+
+  expect(await remoteEnded(remote, conversation, hosted.taskId)).toBe(true);
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  expect((await sessionWakes(parent))[0]?.headline).toBe(
+    `Session \`${hosted.taskId}\` is idle (turn finished).`,
+  );
+
+  // Registered again: the remote child is idle now, so the wait skips it and watches the local one.
+  const again = await registerWait(remote, conversation, { kind: "session_turn" });
+
+  expect("now" in again && again.now).toContain(`when session ${local.id} finishes`);
+
+  release();
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(2);
+
+  const second = (await sessionWakes(parent))[1];
+
+  expect(second?.headline).toContain(`Session \`${local.id}\``);
+  expect(second?.trigger).toContain("Held answer");
+});
+
+it("checks a facts push for an unwatched id in memory, with one rebuild on the first use", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const parent = await root();
+  await conversationOf(parent);
+
+  const reads = await runInDurableObject(owner(), async (agent) => {
+    const waiter = agent["ciWaiter"];
+
+    // The instance's mirror is cold: the first push builds it from the shared index, one read.
+    const first = vi.spyOn(agent["harness"], "snapshot");
+
+    const cold = await waiter.remoteTurnEnded({
+      child: "nobody-watches-this",
+      read: async () => ({ state: "idle", tail: [] }),
+    });
+
+    const coldReads = first.mock.calls.filter(
+      // SAFETY: every snapshot call takes a document token, whose definition carries its kind.
+      ([doc]) =>
+        (doc as { definition?: { kind?: string } }).definition?.kind === "app.ci-wait-index",
+    ).length;
+
+    first.mockRestore();
+
+    // Warm: an id nobody watches is answered in memory, with no document read at all.
+    const again = vi.spyOn(agent["harness"], "snapshot");
+
+    const warm = await waiter.remoteTurnEnded({
+      child: "nobody-watches-this",
+      read: async () => ({ state: "idle", tail: [] }),
+    });
+
+    again.mockRestore();
+
+    return { cold, coldReads, warm, warmReads: again.mock.calls.length };
+  });
+
+  expect(reads).toEqual({ cold: false, coldReads: 1, warm: false, warmReads: 0 });
+});
+
+it("notifies a remote child's parent of a failed run exactly once, and not after a report", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  const notify = (runKey: string, now: number) =>
+    withCoordination(
+      remote,
+      (coordination) =>
+        coordination.notifyRemoteParentOfFailedRun({
+          parent: conversation,
+          child: child.taskId,
+          runKey,
+          error: "the model request failed",
+          evidence: `— evidence for \`${child.taskId}\` —\nstate: error · 1 turn(s)`,
+          now,
+        }),
+      depsFor(conversation),
+    );
+
+  const now = Date.now();
+
+  // At least once: three calls for one run, one notice.
+  expect(await notify("run-1", now)).toBe("sent");
+  expect(await notify("run-1", now + 1_000)).toBe("already-notified");
+  expect(await notify("run-1", now + 2_000)).toBe("already-notified");
+
+  const failures = async () =>
+    (await userMessages(parent)).filter((text) =>
+      text.startsWith(`[Worker report ${child.taskId}: failed]`),
+    );
+
+  await expect.poll(failures, { timeout: 8_000 }).toHaveLength(1);
+
+  const [notice] = await failures();
+
+  expect(notice).toContain(
+    `Worker task \`${child.taskId}\` ended in error without reporting back.`,
+  );
+  expect(notice).toContain("error: the model request failed");
+  expect(notice).toContain("— evidence for");
+
+  // A report already arrived for the next run: the parent's grace period suppresses the notice,
+  // as it does for a local child's failed run.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+      const record = state.children["tool:remote"];
+
+      if (record) record.lastReportAt = Date.now();
+    }, BACKGROUND_CONTEXT);
+  });
+
+  expect(await notify("run-2", Date.now() + 3_000)).toBe("already-reported");
+  expect(await failures()).toHaveLength(1);
+});
+
+it("keeps a completion that lands while a wait is being registered, and wakes once installed", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+  const registered = await withRemoteWaiter(remote, conversation, async (waiter) => {
+    let buffered: Promise<boolean> | undefined;
+
+    // The registration's own read still says running (it was taken before the end) and the
+    // completion push lands while it is in flight: the window a wait must not lose.
+    remote.onStatus = () => {
+      buffered ??= waiter.remoteTurnEnded({
+        child: child.taskId,
+        read: async () => ({ state: "idle", lastAssistant: "Ended mid-read", tail: [] }),
+      });
+    };
+
+    const result = await waiter.waitFor(
+      conversation,
+      { kind: "session_turn", session_id: child.taskId },
+      BACKGROUND_CONTEXT,
+    );
+
+    // Buffered for the registration (false), not woken and not dropped.
+    expect(await buffered).toBe(false);
+
+    return result;
+  });
+
+  expect("id" in registered).toBe(true);
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  expect((await sessionWakes(parent))[0]?.trigger).toContain("Ended mid-read");
+});
+
+it("does not wake a replacement wait with a delayed read from the turn it replaced", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+  await withRemoteWaiter(remote, conversation, async (waiter) => {
+    const first = await waiter.waitFor(
+      conversation,
+      { kind: "session_turn", session_id: child.taskId },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect("id" in first).toBe(true);
+
+    // The push starts its read; the read is held while the parent re-registers its wait.
+    let release: (status: RemoteStatus) => void = () => undefined;
+    const held = new Promise<RemoteStatus>((resolve) => (release = resolve));
+    const delayed = waiter.remoteTurnEnded({ child: child.taskId, read: () => held });
+
+    // Let the push capture the wait it names before the replacement registers.
+    await Promise.resolve();
+
+    const second = await waiter.waitFor(
+      conversation,
+      { kind: "session_turn", session_id: child.taskId },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect("id" in second).toBe(true);
+
+    release({ state: "idle", lastAssistant: "First turn ended", tail: [] });
+
+    // The read belongs to a turn the new wait does not watch: nothing is delivered.
+    expect(await delayed).toBe(false);
+    expect(await sessionWakes(parent)).toEqual([]);
+
+    // The replacement is still a live wait: the next completion wakes it, once.
+    remote.statuses.set(child.taskId, {
+      state: "idle",
+      lastAssistant: "Second turn ended",
+      tail: [],
+    });
+
+    expect(
+      await waiter.remoteTurnEnded({
+        child: child.taskId,
+        read: () => remote.status(child.taskId, 1),
+      }),
+    ).toBe(true);
+
+    await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+    expect((await sessionWakes(parent))[0]?.trigger).toContain("Second turn ended");
+  });
+});
+
+it("discards a completion buffered for a registration that skipped the child", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  remote.statuses.set(child.taskId, { state: "idle", tail: [] });
+
+  await withRemoteWaiter(remote, conversation, async (waiter) => {
+    // Hold the registration's state read, then start a push against the same provisional entry.
+    let releaseRegistration: () => void = () => undefined;
+    const registrationHeld = new Promise<void>((resolve) => (releaseRegistration = resolve));
+
+    let reading: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => (reading = resolve));
+
+    remote.statusHeld = registrationHeld;
+    remote.onStatus = () => reading();
+
+    const registration = waiter.waitFor(conversation, { kind: "session_turn" }, BACKGROUND_CONTEXT);
+
+    await started;
+
+    let pushReading = false;
+    let releasePush: (status: RemoteStatus) => void = () => undefined;
+    const pushHeld = new Promise<RemoteStatus>((resolve) => (releasePush = resolve));
+
+    const push = waiter.remoteTurnEnded({
+      child: child.taskId,
+      read: () => {
+        pushReading = true;
+
+        return pushHeld;
+      },
+    });
+
+    await expect.poll(() => pushReading, { timeout: 4_000 }).toBe(true);
+
+    // The registration reads idle and installs nothing; the push's completion is bound to that
+    // ended attempt and must not be handed to the wait the parent registers for the next run.
+    releaseRegistration();
+
+    expect(await registration).toMatchObject({ waiting_on: "nothing" });
+
+    releasePush({ state: "idle", lastAssistant: "Stale completion", tail: [] });
+    expect(await push).toBe(false);
+
+    remote.statusHeld = undefined;
+    remote.statuses.set(child.taskId, { state: "running", tail: [] });
+
+    const again = await waiter.waitFor(
+      conversation,
+      { kind: "session_turn", session_id: child.taskId },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect("now" in again && again.now).toContain(`when session ${child.taskId}`);
+
+    // The new wait is still live: the next completion wakes it, once, with its own turn.
+    remote.statuses.set(child.taskId, {
+      state: "idle",
+      lastAssistant: "Second turn ended",
+      tail: [],
+    });
+
+    expect(
+      await waiter.remoteTurnEnded({
+        child: child.taskId,
+        read: () => remote.status(child.taskId, 1),
+      }),
+    ).toBe(true);
+
+    await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+    const [wake] = await sessionWakes(parent);
+
+    expect(wake?.trigger).toContain("Second turn ended");
+    expect(wake?.trigger).not.toContain("Stale completion");
+  });
+});
+
+it("sees a settled set of eleven remote children as nothing to wait for", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  for (let index = 0; index < 11; index++) {
+    const child = await remoteChild(remote, conversation, `tool:remote-${index}`);
+
+    remote.statuses.set(child.taskId, { state: "idle", tail: [] });
+  }
+
+  remote.statusReads.length = 0;
+
+  const waited = await registerWait(remote, conversation, { kind: "session_turn" });
+
+  expect(waited).toMatchObject({ waiting_on: "nothing" });
+  expect("idle" in waited && waited.idle).toHaveLength(11);
+  // Every child was checked, in batches of ten: none is treated as running unchecked.
+  expect(remote.statusReads.filter((read) => read.stateOnly)).toHaveLength(11);
+});
+
+it("answers a failed-run notice for a permanent reason terminally, and still notices a pruned child", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const child = await remoteChild(remote, conversation, "tool:remote");
+
+  const notify = (input: { parent: ConversationId; child: string; runKey: string }) =>
+    withCoordination(
+      remote,
+      (coordination) =>
+        coordination.notifyRemoteParentOfFailedRun({
+          ...input,
+          error: "the model request failed",
+          now: Date.now(),
+        }),
+      depsFor(conversation),
+    );
+
+  // A local child's id is not this object's to notice: terminal, never retried.
+  const local = await localChild(parent);
+
+  await idle(parent, local.id);
+
+  expect(await notify({ parent: conversation, child: local.id, runKey: "run-local" })).toBe(
+    "no-parent",
+  );
+
+  // A parent session this object does not host: terminal too.
+  expect(
+    await notify({
+      // SAFETY: no conversation is ever minted with this id in these tests: it names a parent
+      // session this object does not host, which is what the case is about.
+      parent: 999_999 as ConversationId,
+      child: child.taskId,
+      runKey: "run-missing",
+    }),
+  ).toBe("no-parent");
+
+  // The child's registry entry was pruned while it was idle: the notice is still sent (the
+  // submission's request id dedupes retries), so the parent hears about the failure.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(Children, conversation);
+
+      delete state.children["tool:remote"];
+    }, BACKGROUND_CONTEXT);
+  });
+
+  expect(await notify({ parent: conversation, child: child.taskId, runKey: "run-pruned" })).toBe(
+    "sent",
+  );
+  expect(await notify({ parent: conversation, child: child.taskId, runKey: "run-pruned" })).toBe(
+    "sent",
+  );
+
+  const failures = async () =>
+    (await userMessages(parent)).filter((text) =>
+      text.startsWith(`[Worker report ${child.taskId}: failed]`),
+    );
+
+  await expect.poll(failures, { timeout: 8_000 }).toHaveLength(1);
+});
+
+it("registers and wakes a local session_turn wait without touching the remote index", async () => {
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+
+  mockFetch(async (_, init) => {
+    const body = Schema.is(Schema.String)(init?.body) ? init.body : "";
+
+    if (body.includes("Local hold")) await held;
+
+    return answer("Local answer");
+  });
+
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const local = await localChild(parent, "Local hold");
+
+  await expect.poll(async () => childState(parent, local.id), { timeout: 8_000 }).toBe("running");
+
+  const registered = await runInDurableObject(owner(), async (agent) => {
+    const reads = vi.spyOn(agent["harness"], "snapshot");
+
+    const result = await agent["ciWaiter"].waitFor(
+      conversation,
+      { kind: "session_turn", session_id: local.id },
+      BACKGROUND_CONTEXT,
+    );
+
+    const docs = reads.mock.calls.map(
+      // SAFETY: every snapshot call takes a document token, whose definition carries its kind.
+      ([doc]) => (doc as { definition?: { kind?: string } }).definition?.kind,
+    );
+
+    reads.mockRestore();
+
+    // The same registry read a local wait always makes, and never the shared remote index.
+    return { result, indexReads: docs.filter((kind) => kind === "app.ci-wait-index") };
+  });
+
+  expect("id" in registered.result).toBe(true);
+  expect(registered.indexReads).toEqual([]);
+
+  // Nothing about a local wait is in the remote mirror.
+  expect(
+    await runInDurableObject(owner(), (agent) => agent["ciWaiter"]["watchedRemotes"]),
+  ).toBeUndefined();
+
+  release();
+
+  await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8_000 }).toBe(1);
+
+  const [wake] = await sessionWakes(parent);
+
+  expect(wake?.headline).toContain(`Session \`${local.id}\``);
+  expect(wake?.trigger).toContain("Local answer");
 });
