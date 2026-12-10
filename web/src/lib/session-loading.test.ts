@@ -92,6 +92,19 @@ describe("selection after a successful list", () => {
     expect(nextSelection(saved, "picked", "remembered", true)).toBe("picked");
   });
 
+  it("opens the same session for a public id typed in another case", () => {
+    // A legacy UUID link, and a remembered choice from before the case rule: both are the same
+    // session as the lower-case row the list carries.
+    expect(nextSelection(saved, "3F0C9A52-6B1E-4D7A-9C2F-8A1B2C3D4E5F", "", false)).toBe(
+      "3f0c9a52-6b1e-4d7a-9c2f-8a1b2c3d4e5f",
+    );
+    const withMinted = [...saved, { ...row, id: "abcdef123456", promptedAt: 1 }];
+
+    expect(nextSelection(withMinted, undefined, "ABCDEF123456", true)).toBe("abcdef123456");
+    // A decimal conversation id has no case to normalise.
+    expect(nextSelection(saved, "12", "", false)).toBe("12");
+  });
+
   it("revalidates only a provisional cache choice", () => {
     expect(nextSelection(saved, undefined, "remembered", true)).toBe("remembered");
     expect(nextSelection(saved, undefined, "missing", true)).toBe("last");
