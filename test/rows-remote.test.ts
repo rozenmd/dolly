@@ -333,6 +333,9 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
   await owner().sessionFacts(pushed);
   await owner().sessionFacts(pushed);
   await owner().ownerSecrets();
+  await owner().ownerRefreshCredential("openai");
+  await owner().ownerClaudeTransport();
+  await owner().ownerPapercut({ action: "toolFailures", options: {} });
 
   await runInDurableObject(owner(), (agent) => agent["rows"].flush());
 
@@ -342,9 +345,12 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
 
   const calls = callsOf(await response.json<RowsReport>());
 
-  // The two refused pushes and the secrets read, in the same report as the rows.
+  // The two refused pushes and every owner-services RPC, in the same report as the rows.
   expect(calls["sessionFacts"]).toBe(2);
   expect(calls["ownerServices.secrets"]).toBe(1);
+  expect(calls["ownerServices.refresh"]).toBe(1);
+  expect(calls["ownerServices.claudeTransport"]).toBe(1);
+  expect(calls["ownerServices.papercut"]).toBe(1);
 });
 
 it("flushes calls alone into the hour entry, from the alarm's one-a-minute check", async () => {

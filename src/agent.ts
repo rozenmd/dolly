@@ -255,6 +255,7 @@ import {
   refreshOpenCodeGoModels,
   saveOpenCodeGo,
   testOpenCodeGo,
+  StoredGoModels,
 } from "./opencode-go";
 import {
   ChatGPTProtocol,
@@ -283,6 +284,10 @@ import {
   setupFailure,
   systemToolFailure,
   harnessInterruption,
+  PapercutCall,
+  workerSource,
+  type PapercutResult,
+  type PapercutWrite,
 } from "./papercuts";
 import { dropUnknownFields, repairToolDeclarations, toolParameters } from "./tool-schema";
 import {
@@ -396,7 +401,7 @@ import {
   type RowsAllSession,
   type RowsTotals,
 } from "./rows-meter";
-import { SavedSession, type SessionScope } from "./session-contracts";
+import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -441,6 +446,8 @@ import {
   withServiceTier,
   chatgptPlan,
   readDefaults,
+  defaultsFrom,
+  DEFAULTS_KEYS,
   RequestBody,
   retriedByPi,
   SESSION_METADATA_PREFIX,
@@ -451,7 +458,13 @@ import {
   type SessionMetadata,
   FALLBACK_ENTRY,
 } from "./model-defaults";
-import { BorrowedCredentials, type OwnerServices } from "./owner-services";
+import {
+  BorrowedCredentials,
+  NOT_IN_A_SESSION,
+  type OwnerDefaults,
+  type OwnerServices,
+} from "./owner-services";
+import { refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
 import {
@@ -546,6 +559,55 @@ const REMOTE_FACTS_RETRY_MS = 5_000;
 
 /** Activity is read at most this often while the session runs (as owner's feed does). */
 const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
+
+/**
+ * How long a session object reuses the owner's redaction secrets. The facts push and the activity
+ * check redact every two seconds, and each borrow reads several credential keys on `owner`; one
+ * read a minute keeps a newly saved credential out of everything served from the minute after.
+ */
+const BORROWED_SECRETS_MS = 60_000;
+
+/**
+ * How long a session object reuses one borrow of the owner's defaults (the model settings, the Go
+ * list and the Claude transport). Model access and title generation both read them within a turn,
+ * and `owner` is CPU-bound, so a few seconds keeps a Settings change effectively immediate without
+ * an RPC per use.
+ */
+const BORROWED_DEFAULTS_MS = 5_000;
+
+/**
+ * How long a session object reuses the owner's current Claude transport. The `beforeRequest` hook
+ * runs on every model request attempt, so asking `owner` each time put an unbounded RPC on that
+ * path; one answer every few seconds keeps a Settings change within that window.
+ */
+const BORROWED_TRANSPORT_MS = 5_000;
+
+/**
+ * The longest a model request waits for `owner` to report its Claude transport. A slow or wedged
+ * `owner` must not hold a worker's request: past this the last known value is used.
+ */
+const BORROWED_TRANSPORT_TIMEOUT_MS = 1_500;
+
+/**
+ * `call`, or a rejection after `ms` — whichever settles first. A later settlement of `call` is
+ * handled (not an unhandled rejection) and ignored.
+ */
+function bounded<A>(call: Promise<A>, ms: number): Promise<A> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("owner did not answer in time")), ms);
+
+    call.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (reason: Error) => {
+        clearTimeout(timer);
+        reject(reason);
+      },
+    );
+  });
+}
 
 /**
  * A session object's record of a run that ended in error without reporting back:
@@ -1255,10 +1317,9 @@ export class Agent extends DurableObject<Env> {
     this.transcripts = new TranscriptIndex(this.rows.sql, {
       harness: () => this.harness,
       storage: ctx.storage,
-      secrets: async () => [
-        ...(await Effect.runPromise(this.secrets())),
-        ...(await this.mcp.secrets()),
-      ],
+      // `owner`'s credential secrets (a session object borrows them, cached) and its stored MCP
+      // secrets, which only `owner` has (titleSecrets).
+      secrets: () => this.titleSecrets(),
     });
     this.remoteFacts = new RemoteFacts(ctx.storage);
     this.sessionList = new SessionListStore(this.rows.sql, {
@@ -1356,11 +1417,19 @@ export class Agent extends DurableObject<Env> {
 
     // One adopted conversation still reports to the parent that spawned it; the rest of the child
     // tools (CHILD_TOOLS) would link a second local conversation by an ID that names `owner`'s
-    // session of the same number, so it is offered none of them.
+    // session of the same number, so it is offered none of them. The MCP and connections tools
+    // act on `owner`'s storage and credentials: a worker is offered neither rather than a tool
+    // that always refuses.
     const report = this.sessionReportTool;
 
     return [
-      ...tools.filter((tool) => tool !== report && !CHILD_TOOLS.has(tool.name)),
+      ...tools.filter(
+        (tool) =>
+          tool !== report &&
+          !CHILD_TOOLS.has(tool.name) &&
+          tool.name !== MCP_TOOL_NAME &&
+          tool.name !== CONNECTIONS_TOOL_NAME,
+      ),
       ...(report === undefined ? [] : [report]),
     ];
   }
@@ -1375,17 +1444,122 @@ export class Agent extends DurableObject<Env> {
   /**
    * Secrets to keep out of anything served or logged: `owner`'s, whichever object asks, so a
    * session object redacts exactly as `owner` does. A failed lookup fails the read rather than
-   * serving text that was never redacted.
+   * serving text that was never redacted. Every read is fresh: this is the list for text that is
+   * persisted or served (a title, a papercut, a transcript, a status), where a secret saved or
+   * rotated a moment ago must already be masked.
    */
-  private secrets = () => attempt("secrets.read", () => this.ownerServices.secrets());
+  private secrets = (): Effect.Effect<readonly string[], OperationError> =>
+    attempt("secrets.read", () => this.ownerServices.secrets());
+
+  /**
+   * The redaction list for the two-second facts push and activity check. A session object reuses
+   * one borrow for {@link BORROWED_SECRETS_MS} instead of asking `owner` every 2 s; `owner` reads
+   * its own on every call, as it always has. Only the sidebar's live row and activity line are
+   * redacted with this list — everything persisted as a message, title, papercut or transcript
+   * uses {@link secrets}, so a rotation can only be missed for a minute in text that is re-derived
+   * on the next push.
+   */
+  private pollingSecrets = (): Effect.Effect<readonly string[], OperationError> =>
+    this.role === "owner"
+      ? attempt("secrets.read", () => this.ownerServices.secrets())
+      : attempt("secrets.read", () => this.borrowSecrets());
+
+  /** A session object's in-memory copy of the owner's secrets, and when it was read. Never stored. */
+  private borrowedSecrets?: { at: number; value: readonly string[] };
+
+  /** The borrow in flight, so callers in one window share an RPC rather than each starting one. */
+  private borrowingSecrets?: Promise<readonly string[]>;
+
+  private async borrowSecrets(): Promise<readonly string[]> {
+    const cached = this.borrowedSecrets;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_SECRETS_MS) return cached.value;
+
+    this.borrowingSecrets ??= this.ownerServices.secrets().then((value) => {
+      this.borrowedSecrets = { at: Date.now(), value };
+
+      return value;
+    });
+
+    try {
+      return await this.borrowingSecrets;
+    } finally {
+      this.borrowingSecrets = undefined;
+    }
+  }
+
+  /** A session object's in-memory copy of the owner's defaults, and when they were borrowed. */
+  private borrowedOwnerDefaults?: { at: number; value: OwnerDefaults };
+
+  /** The defaults borrow in flight, so a turn's model access and title share one RPC. */
+  private borrowingOwnerDefaults?: Promise<OwnerDefaults>;
+
+  /**
+   * The owner's defaults, borrowed at most once per {@link BORROWED_DEFAULTS_MS} in a session
+   * object and shared by everything that reads them (model access, titles, the start-up
+   * transport). `owner` never calls this: its own paths read their storage directly, as on main.
+   */
+  private async remoteDefaults(): Promise<OwnerDefaults> {
+    const cached = this.borrowedOwnerDefaults;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_DEFAULTS_MS) return cached.value;
+
+    this.borrowingOwnerDefaults ??= this.ownerServices.defaults().then((value) => {
+      this.borrowedOwnerDefaults = { at: Date.now(), value };
+
+      return value;
+    });
+
+    try {
+      return await this.borrowingOwnerDefaults;
+    } finally {
+      this.borrowingOwnerDefaults = undefined;
+    }
+  }
+
+  /** A session object's in-memory copy of the owner's transport, and when it was read. */
+  private borrowedTransport?: { at: number; value: ClaudeTransport };
+
+  /** The transport borrow in flight, so request attempts in one window share an RPC. */
+  private borrowingTransport?: Promise<ClaudeTransport>;
+
+  /**
+   * The owner's current Claude transport for a model request attempt. Cached for
+   * {@link BORROWED_TRANSPORT_MS} and bounded by {@link BORROWED_TRANSPORT_TIMEOUT_MS}: `owner`
+   * being slow or wedged keeps the last known value rather than delaying the request. A failed or
+   * timed-out attempt is not cached, so the next attempt asks again.
+   */
+  private async borrowClaudeTransport(): Promise<ClaudeTransport> {
+    const cached = this.borrowedTransport;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_TRANSPORT_MS) return cached.value;
+
+    this.borrowingTransport ??= bounded(
+      this.ownerServices.claudeTransport(),
+      BORROWED_TRANSPORT_TIMEOUT_MS,
+    )
+      .then((value) => {
+        this.borrowedTransport = { at: Date.now(), value };
+
+        return value;
+      })
+      .catch(() => this.claudeTransport)
+      .finally(() => {
+        this.borrowingTransport = undefined;
+      });
+
+    return this.borrowingTransport;
+  }
 
   /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
   private localOwnerServices(): OwnerServices {
     return {
       credential: (providerId) =>
         Effect.runPromise(this.credentials.get(providerId).pipe(Effect.map(Option.getOrUndefined))),
+      refresh: (providerId) => refreshStoredCredential(this.credentials, providerId),
       connected: () => Effect.runPromise(this.credentials.connected),
-      defaults: () => Effect.runPromise(this.storedDefaults()),
+      defaults: () => this.borrowedDefaults(),
+      claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
       coauthor: () =>
@@ -1400,6 +1574,39 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Everything `ownerDefaults` hands a session object: the stored defaults, the account's Go model
+   * list and the Claude transport — in **one** batched `storage.get`, where main's defaults read
+   * alone was one and the Go list and transport two more. Only an RPC from a session object
+   * reaches this today.
+   */
+  private async borrowedDefaults(): Promise<OwnerDefaults> {
+    const values = await this.ctx.storage.get([
+      ...DEFAULTS_KEYS,
+      OPENCODE_GO_MODELS_KEY,
+      CLAUDE_TRANSPORT_KEY,
+    ]);
+
+    const goModels = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredGoModels)(values.get(OPENCODE_GO_MODELS_KEY)),
+    );
+
+    const transport = values.get(CLAUDE_TRANSPORT_KEY);
+
+    return {
+      defaults: defaultsFrom(values),
+      goModels,
+      claudeTransport: Schema.is(ClaudeTransport)(transport) ? transport : DEFAULT_CLAUDE_TRANSPORT,
+    };
+  }
+
+  /** How Claude requests go out, as stored: read once at start (initialize). */
+  private async storedClaudeTransport(): Promise<ClaudeTransport> {
+    const transport = await this.ctx.storage.get(CLAUDE_TRANSPORT_KEY);
+
+    return Schema.is(ClaudeTransport)(transport) ? transport : DEFAULT_CLAUDE_TRANSPORT;
+  }
+
+  /**
    * `OwnerServices` in role `session`: RPC to the control plane, the only object that holds the
    * credentials, the model settings, the redaction secrets and the GitHub App.
    */
@@ -1408,8 +1615,10 @@ export class Agent extends DurableObject<Env> {
 
     return {
       credential: (providerId) => owner().ownerCredential(providerId),
+      refresh: (providerId) => owner().ownerRefreshCredential(providerId),
       connected: () => owner().ownerConnected(),
       defaults: () => owner().ownerDefaults(),
+      claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
       coauthor: () => owner().ownerCoauthor(),
@@ -1597,19 +1806,15 @@ export class Agent extends DurableObject<Env> {
     this.rows.count("sessionFacts");
 
     // The RPC boundary: a push that does not decode as facts stores nothing.
-    const facts = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
+    const pushed = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
 
-    if (facts === undefined) return { stored: false };
+    if (pushed === undefined) return { stored: false };
 
     // Only a public id can name a session object: a spawn records `session-<public id>`, so
     // anything else was never hosted here and is refused before any storage read.
-    const publicId = parsePublicId(facts.publicId);
+    const publicId = parsePublicId(pushed.publicId);
 
     if (publicId === undefined) return { stored: false };
-
-    // One facts value, in the canonical form: the stored push and the deltas published from it must
-    // name the same row, or a warm list would advance its version without replacing the row.
-    const canonical = { ...facts, publicId, row: { ...facts.row, id: publicId } };
 
     // One batched read: the parent is the authorization (a home with no recorded parent was never
     // spawned here), and the home proves the id names this exact object rather than another one.
@@ -1622,6 +1827,18 @@ export class Agent extends DurableObject<Env> {
     const home = recorded.get(homeKey(publicId));
 
     if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
+
+    // The session object redacted what it sent with its own borrow: the facts/activity loop's copy
+    // can be a minute old, so a credential saved or rotated since could slip through. `owner` is
+    // the object that persists the row, so it re-redacts every string with its current secrets
+    // here rather than trusting the sender's list. Only a push that passed the home check costs it.
+    const secrets = await this.titleSecrets();
+    const facts = this.redactFacts(pushed, secrets);
+
+    // One facts value, in the canonical form, from the redacted push: the stored row and the deltas
+    // published from it must name the same row, or a warm list would advance its version without
+    // replacing the row.
+    const canonical = { ...facts, publicId, row: { ...facts.row, id: publicId } };
 
     // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
     // the publication is a membership change (a version-only invalidation) rather than a row delta
@@ -1655,6 +1872,66 @@ export class Agent extends DurableObject<Env> {
     if (!canonical.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
+  }
+
+  /**
+   * The push `owner` stores, with every string a session object put in it redacted against
+   * `secrets`: the title, status, activity, attention detail and the rest. The sender's own copy
+   * can be a minute old (the facts/activity loop caches it), and `owner` is the object that keeps
+   * the row, so it redacts at receipt rather than trusting the worker's list.
+   */
+  private redactFacts(facts: SessionFacts, secrets: readonly string[]): SessionFacts {
+    const text = (value: string) => redact(value, secrets);
+    const row = facts.row;
+
+    // Keyed by session-contracts.ts's `SESSION_TEXT_FIELDS`, which a compile-time check keeps in
+    // step with `SavedSession`'s string fields: a new field fails to compile here until it is
+    // masked. Nested text (status, attention detail, the automation name, the pull request) is
+    // handled below, where the struct nests it.
+    const masked = {
+      title: text(row.title),
+      repository: text(row.repository),
+      area: row.area === undefined ? undefined : text(row.area),
+      ref: row.ref === undefined ? undefined : text(row.ref),
+      activity: row.activity === undefined ? undefined : text(row.activity),
+    } satisfies Record<(typeof SESSION_TEXT_FIELDS)[number], string | undefined>;
+
+    return {
+      ...facts,
+      ...(facts.activity !== undefined && { activity: text(facts.activity) }),
+      row: {
+        ...row,
+        title: masked.title,
+        repository: masked.repository,
+        ...(masked.area !== undefined && { area: masked.area }),
+        ...(masked.ref !== undefined && { ref: masked.ref }),
+        ...(masked.activity !== undefined && { activity: masked.activity }),
+        ...(row.status !== undefined && {
+          status: { ...row.status, text: text(row.status.text) },
+        }),
+        ...(row.attention !== undefined && {
+          attention: {
+            ...row.attention,
+            ...(row.attention.detail !== undefined && {
+              detail: text(row.attention.detail),
+            }),
+          },
+        }),
+        ...(row.automationRun !== undefined && {
+          automationRun: { ...row.automationRun, name: text(row.automationRun.name) },
+        }),
+        ...(row.pullRequest !== undefined && {
+          pullRequest: {
+            ...row.pullRequest,
+            repository: text(row.pullRequest.repository),
+            url: text(row.pullRequest.url),
+            ...(row.pullRequest.title !== undefined && {
+              title: text(row.pullRequest.title),
+            }),
+          },
+        }),
+      },
+    };
   }
 
   /**
@@ -2025,6 +2302,9 @@ export class Agent extends DurableObject<Env> {
           .catch(() => "")
       : "";
 
+    // `owner` writes the report into the parent's conversation, so it redacts the worker's words
+    // and its evidence with the secrets it holds now: the child's own list can be a minute old.
+    const secrets = await this.titleSecrets();
     const now = Date.now();
 
     await parent.commit(async (tx) => {
@@ -2032,8 +2312,8 @@ export class Agent extends DurableObject<Env> {
         type: "input",
         content: workerReportMessage({
           child: input.childPublicId,
-          message: input.message,
-          evidence,
+          message: redact(input.message, secrets),
+          evidence: redact(evidence, secrets),
         }),
         // The key names the reporting child: task ids are per object's own SQLite, and a delivery id
         // is the caller's, so two siblings could otherwise present the same one and Pi would drop
@@ -2125,12 +2405,16 @@ export class Agent extends DurableObject<Env> {
           .catch(() => "")
       : "";
 
+    // The notice is persisted in the parent's conversation: redact the worker's error and its
+    // evidence with `owner`'s current secrets, not the possibly stale list the child sent with.
+    const secrets = await this.titleSecrets();
+
     const notice = await this.coordination.notifyRemoteParentOfFailedRun({
       parent: parent.id,
       child,
       runKey,
-      error: input.error,
-      evidence,
+      error: redact(input.error, secrets),
+      evidence: redact(evidence, secrets),
       now: Date.now(),
     });
 
@@ -2864,7 +3148,8 @@ export class Agent extends DurableObject<Env> {
       this.factsRunning ??
       (await this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT));
 
-    const secrets = await this.titleSecrets();
+    // The sidebar's live row: redacted from the once-a-minute borrow, not a fresh RPC per push.
+    const secrets = await this.pollingTitleSecrets();
 
     const context: SessionRowContext = {
       harness: this.harness,
@@ -2987,7 +3272,7 @@ export class Agent extends DurableObject<Env> {
     this.factsActivityDirty = false;
 
     try {
-      const text = await sessionActivity(this.harness, id, await this.titleSecrets());
+      const text = await sessionActivity(this.harness, id, await this.pollingTitleSecrets());
 
       if (text === this.factsActivityText) return;
 
@@ -3034,6 +3319,18 @@ export class Agent extends DurableObject<Env> {
     return this.localOwnerServices().credential(providerId);
   }
 
+  /**
+   * `OwnerServices.refresh` for a session object: Pi's OAuth refresh runs here, where the only
+   * credential lives, and the session object receives the fresh credential to use — it writes
+   * nothing (credential-refresh.ts).
+   */
+  ownerRefreshCredential(providerId: string) {
+    this.ownerOnly();
+    this.rows.count("ownerServices.refresh");
+
+    return refreshStoredCredential(this.credentials, providerId);
+  }
+
   /** `OwnerServices.connected` for a session object. */
   ownerConnected() {
     this.ownerOnly();
@@ -3043,19 +3340,83 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** `OwnerServices.defaults` for a session object. */
-  ownerDefaults() {
+  ownerDefaults(): Promise<OwnerDefaults> {
     this.ownerOnly();
     this.rows.count("ownerServices.defaults");
 
     return this.localOwnerServices().defaults();
   }
 
-  /** `OwnerServices.secrets` for a session object: the redaction list, and nothing else. */
+  /**
+   * `OwnerServices.claudeTransport` for a session object: the owner's current choice, in memory,
+   * so a warm worker picks up a change on its next model request. `owner` itself reads the field
+   * its settings route updates.
+   */
+  ownerClaudeTransport(): ClaudeTransport {
+    this.ownerOnly();
+    this.rows.count("ownerServices.claudeTransport");
+
+    return this.claudeTransport;
+  }
+
+  /**
+   * `OwnerServices.secrets` for a session object: the list `owner` itself redacts titles with,
+   * MCP header values and tokens included. A session object's own MCP table is empty, so without
+   * this a worker-written title could carry one past redaction. Only `owner` holds those secrets;
+   * the answer is a list, never stored.
+   */
   ownerSecrets() {
     this.ownerOnly();
     this.rows.count("ownerServices.secrets");
 
-    return this.localOwnerServices().secrets();
+    return this.titleSecrets();
+  }
+
+  /**
+   * The papercut log as a session object uses it: the writes it must not keep locally, and the
+   * reads it would otherwise serve from its own empty table. The payload is validated here — it
+   * crosses an RPC boundary — and a forwarded entry is attributed to its worker in `source`.
+   * `resolve` and `resolve_stale` are not accepted from a session object: resolving another
+   * session's entries is the owner's decision, so those actions refuse on the sender's side.
+   */
+  async ownerPapercut(call: PapercutCall): Promise<PapercutResult> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.papercut");
+
+    const parsed = Schema.decodeUnknownSync(PapercutCall)(call);
+
+    if (parsed.action === "list") {
+      const { group, by, options } = parsed;
+
+      return group
+        ? this.papercuts.groups({ ...options, ...(by !== undefined && { by }) })
+        : this.papercuts.list(options);
+    }
+
+    if (parsed.action === "read") return this.papercuts.read(parsed.id);
+
+    if (parsed.action === "toolFailures") return this.papercuts.toolFailures(parsed.options);
+
+    // A write: redact the message with the secrets `owner` holds now (the sender's list can be a
+    // minute old), and mark the source as coming from that worker and its public id.
+    const secrets = await this.titleSecrets();
+
+    if (parsed.action === "recordToolFailure")
+      return this.papercuts.recordToolFailure({
+        ...parsed.input,
+        source: workerSource(parsed.worker, parsed.input.source),
+        message: redact(parsed.input.message, secrets),
+      });
+
+    const input = {
+      ...parsed.input,
+      source: workerSource(parsed.worker, parsed.input.source),
+      message: redact(parsed.input.message, secrets),
+    };
+
+    if (parsed.action === "log") return this.papercuts.log(input);
+
+    return this.papercuts.logOnce(parsed.key, input);
   }
 
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
@@ -3125,13 +3486,19 @@ export class Agent extends DurableObject<Env> {
         ? savedExpiry
         : Infinity;
 
+    // The Claude transport is `owner`'s setting: a session object borrows it with the defaults, in
+    // the same RPC, so a worker sends Claude requests the way the owner chose (owner-services.ts).
+    // A session object's start must not fail because `owner` is restarting: the transport is a
+    // setting, not a secret, so a failed borrow falls back to the built-in default.
     const transport = yield* attempt("settings.claude-transport.read", () =>
-      this.ctx.storage.get(CLAUDE_TRANSPORT_KEY),
+      this.role === "owner"
+        ? this.storedClaudeTransport()
+        : this.remoteDefaults()
+            .then((borrowed) => borrowed.claudeTransport)
+            .catch(() => DEFAULT_CLAUDE_TRANSPORT),
     );
 
-    this.claudeTransport = Schema.is(ClaudeTransport)(transport)
-      ? transport
-      : DEFAULT_CLAUDE_TRANSPORT;
+    this.claudeTransport = transport;
 
     // Pi reads the credential for each model request from this store: `owner`'s own, or — in a
     // session object, which holds no secrets — the same credentials lent over RPC (owner-services.ts).
@@ -3571,6 +3938,61 @@ export class Agent extends DurableObject<Env> {
       executionMode: "sequential",
       execute: async (input: typeof PapercutRequest.Type, api) => {
         const parsed = Schema.decodeUnknownSync(PapercutRequest)(input);
+
+        // The log is one table in `owner`: a session object forwards its entries and its reads
+        // there rather than writing or serving an empty local copy. Resolving is the owner's
+        // decision (the entry may belong to another session), so it stays refused here.
+        if (this.role === "session" && parsed.action !== "log") {
+          if (parsed.action === "resolve" || parsed.action === "resolve_stale")
+            throw new OperationError({
+              operation: "papercuts.refused",
+              message: NOT_IN_A_SESSION,
+              details: null,
+            });
+
+          const owner = this.env.AGENT.getByName("owner");
+
+          if (parsed.action === "list") {
+            const { action: _, group, by, ...options } = parsed;
+
+            return {
+              output: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify(
+                    await owner.ownerPapercut({ action: "list", group, by, options }),
+                  ),
+                },
+              ],
+            };
+          }
+
+          if (parsed.action === "read")
+            return {
+              output: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify(
+                    await owner.ownerPapercut({ action: "read", id: parsed.id }),
+                  ),
+                },
+              ],
+            };
+
+          const { action: _, ...options } = parsed;
+
+          return {
+            output: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  await owner.ownerPapercut({ action: "toolFailures", options }),
+                ),
+              },
+            ],
+          };
+        }
+
         let result;
 
         if (parsed.action === "list") {
@@ -3607,7 +4029,7 @@ export class Agent extends DurableObject<Env> {
           );
 
           const secrets = await Effect.runPromise(this.secrets());
-          result = this.papercuts.log({
+          result = await this.logPapercut({
             conversationId: String(api.conversationId),
             repository: activeWorkspace(state, String(api.conversationId))?.config.repository,
             kind: "improvement",
@@ -3727,6 +4149,15 @@ export class Agent extends DurableObject<Env> {
       execute: async (input: typeof McpToolInput.Type, api) => {
         const { code } = Schema.decodeUnknownSync(McpToolInput)(input);
 
+        // MCP servers and their tokens are `owner`'s storage; whether a worker may borrow them is
+        // the owner's decision, so a session object neither uses nor copies them.
+        if (this.role === "session")
+          throw new OperationError({
+            operation: "mcp.refused",
+            message: NOT_IN_A_SESSION,
+            details: null,
+          });
+
         // The owner's credentials, so only sessions only the owner can steer and read may use them.
         const scope = await this.mcpScope(api.conversationId);
 
@@ -3781,6 +4212,15 @@ export class Agent extends DurableObject<Env> {
       executionMode: "sequential",
       execute: async (input: ConnectionsToolInput, api) => {
         const parsed = Schema.decodeUnknownSync(ConnectionsToolInput)(input);
+
+        // A saved server lives in `owner`'s storage, and its sign-in tokens with it: a session
+        // object would write its own copy, unseen by Settings.
+        if (this.role === "session")
+          throw new OperationError({
+            operation: "connections.refused",
+            message: NOT_IN_A_SESSION,
+            details: null,
+          });
 
         if (!(await this.automationsAllowed(api.conversationId)))
           throw new OperationError({
@@ -4041,6 +4481,13 @@ export class Agent extends DurableObject<Env> {
             return tasks.length ? { tasks } : undefined;
           },
           beforeRequest: async ({ messages }, api, context) => {
+            // A session object resolves the owner's Claude transport before each request attempt:
+            // the setting promises to apply to every session's next request, and a worker's copy
+            // from startup would otherwise route it through the choice made at its start. The
+            // answer is cached briefly and bounded, so a slow `owner` keeps the last value rather
+            // than delaying the request (BORROWED_TRANSPORT_MS / _TIMEOUT_MS).
+            if (this.role === "session") this.claudeTransport = await this.borrowClaudeTransport();
+
             // A turn can work for minutes without touching a checkout (model calls, MCP, a long
             // command in another checkout): keep its live containers from idling out and losing
             // unsaved changes until the turn ends.
@@ -4221,6 +4668,10 @@ export class Agent extends DurableObject<Env> {
             : JSON.stringify({ repository: active.config.repository, ...skills });
         }),
         section("chief", async ({ conversationId }) => {
+          // The chief of staff is `owner`'s record: a session object has no chief, and reads no
+          // owner-only key on every prompt to find out.
+          if (this.role === "session") return undefined;
+
           const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
           if (chief?.conversation !== conversationId) return undefined;
@@ -4239,6 +4690,10 @@ export class Agent extends DurableObject<Env> {
         ),
         section("papercuts", () => papercutsPrompt),
         section("mcp-servers", async ({ read, conversationId }, context) => {
+          // MCP servers and their tokens are `owner`'s. A worker is offered neither the `mcp` tool
+          // nor the `connections` tool (toolsHere), so its prompt says nothing about them.
+          if (this.role === "session") return undefined;
+
           // Snapshots only: a section cannot commit. The tool itself runs the full check.
           const [workspace, github, slack, automation] = await Promise.all([
             read.snapshot(ConversationWorkspace, conversationId, context),
@@ -4965,9 +5420,29 @@ export class Agent extends DurableObject<Env> {
     return { title, ...(previous && { previous }) };
   }
 
-  /** What every session title is redacted against: model credentials and stored MCP secrets. */
+  /**
+   * What every session title is redacted against: model credentials, read fresh, and the stored
+   * MCP secrets `owner` has.
+   */
   private async titleSecrets() {
-    return [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
+    return this.withMcpSecrets(await Effect.runPromise(this.secrets()));
+  }
+
+  /**
+   * The same list for the facts push and the activity check, which run every two seconds: a
+   * session object reuses one borrow for {@link BORROWED_SECRETS_MS} (pollingSecrets). Only the
+   * sidebar's live row and activity line are redacted from it.
+   */
+  private async pollingTitleSecrets() {
+    return this.withMcpSecrets(await Effect.runPromise(this.pollingSecrets()));
+  }
+
+  private async withMcpSecrets(secrets: readonly string[]) {
+    return [
+      ...secrets,
+      // MCP servers are `owner`'s: a session object has none, and reads none of its own storage.
+      ...(this.role === "owner" ? await this.mcp.secrets() : []),
+    ];
   }
 
   /**
@@ -5241,7 +5716,7 @@ export class Agent extends DurableObject<Env> {
       const system = systemToolFailure(message);
 
       if (system)
-        this.papercuts.log({
+        await this.logPapercut({
           source: system,
           kind: "error",
           conversationId: conversationId === undefined ? undefined : String(conversationId),
@@ -5249,7 +5724,7 @@ export class Agent extends DurableObject<Env> {
           message,
         });
       else
-        this.papercuts.recordToolFailure({
+        await this.logPapercutFailure({
           source: `tool:${call.name}`,
           conversationId: conversationId === undefined ? undefined : String(conversationId),
           repository,
@@ -5276,13 +5751,16 @@ export class Agent extends DurableObject<Env> {
       if (!setup) return;
       const conversation = conversationId === undefined ? undefined : String(conversationId);
 
-      this.papercuts.logOnce(`setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`, {
-        source: "system:workspace-setup",
-        kind: "error",
-        conversationId: conversation,
-        repository,
-        message: setup.message,
-      });
+      await this.logPapercutOnce(
+        `setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`,
+        {
+          source: "system:workspace-setup",
+          kind: "error",
+          conversationId: conversation,
+          repository,
+          message: setup.message,
+        },
+      );
     } catch {
       console.error("Setup failure capture failed");
     }
@@ -5290,7 +5768,7 @@ export class Agent extends DurableObject<Env> {
 
   /** The redactor for this owner's secrets, and the repository `conversationId` works in. */
   private async papercutContext(conversationId?: ConversationId) {
-    const secrets = [...(await Effect.runPromise(this.secrets())), ...(await this.mcp.secrets())];
+    const secrets = await this.titleSecrets();
 
     const state =
       conversationId && this.harness
@@ -5316,7 +5794,7 @@ export class Agent extends DurableObject<Env> {
     try {
       const { safe, repository } = await this.papercutContext(conversationId);
 
-      this.papercuts.log({
+      await this.logPapercut({
         source,
         kind: "error",
         conversationId: conversationId === undefined ? undefined : String(conversationId),
@@ -5327,6 +5805,77 @@ export class Agent extends DurableObject<Env> {
       // Best effort: the harness/storage itself may be unavailable.
       console.error("Papercut capture failed");
     }
+  }
+
+  /**
+   * The papercut log is `owner`'s one shared table: a session object forwards every write there
+   * rather than filling its own, which nothing lists. A failed forward is handled by the caller's
+   * best-effort guard (the automatic captures) and never replaces the work that reported it.
+   *
+   * A session object's conversation ID is a small integer per object and collides with `owner`'s,
+   * so a forwarded entry names the session by its public ID — the only name it has outside its own
+   * object — and a once-per-event key is prefixed with it so two workers cannot share one.
+   */
+  private writePapercut(write: PapercutWrite): Promise<PapercutResult> {
+    if (this.role === "owner") {
+      switch (write.action) {
+        case "log":
+          return Promise.resolve(this.papercuts.log(write.input));
+        case "logOnce":
+          return Promise.resolve(this.papercuts.logOnce(write.key, write.input));
+        case "recordToolFailure":
+          return Promise.resolve(this.papercuts.recordToolFailure(write.input));
+        default:
+          return Promise.reject(new Error("Unknown papercut write"));
+      }
+    }
+
+    // Before it has adopted, a session object has no public ID to attribute an entry to, and its
+    // local conversation ID would collide with `owner`'s: the write is dropped, not mislabelled.
+    const publicId = this.adopted?.publicId;
+
+    if (publicId === undefined) return Promise.resolve(undefined);
+
+    const owner = this.env.AGENT.getByName("owner");
+
+    const attributed = <Input extends { conversationId?: string }>(input: Input): Input =>
+      input.conversationId === undefined ? input : { ...input, conversationId: publicId };
+
+    switch (write.action) {
+      case "log":
+        return owner.ownerPapercut({
+          action: "log",
+          worker: publicId,
+          input: attributed(write.input),
+        });
+      case "recordToolFailure":
+        return owner.ownerPapercut({
+          action: "recordToolFailure",
+          worker: publicId,
+          input: attributed(write.input),
+        });
+      case "logOnce":
+        return owner.ownerPapercut({
+          action: "logOnce",
+          worker: publicId,
+          key: `session:${publicId}:${write.key}`,
+          input: attributed(write.input),
+        });
+      default:
+        return Promise.reject(new Error("Unknown papercut write"));
+    }
+  }
+
+  private logPapercut(input: Parameters<Papercuts["log"]>[0]) {
+    return this.writePapercut({ action: "log", input });
+  }
+
+  private logPapercutOnce(key: string, input: Parameters<Papercuts["log"]>[0]) {
+    return this.writePapercut({ action: "logOnce", key, input });
+  }
+
+  private logPapercutFailure(input: Parameters<Papercuts["recordToolFailure"]>[0]) {
+    return this.writePapercut({ action: "recordToolFailure", input });
   }
 
   private arm = Effect.fn("Agent.arm")(function* (this: Agent, wake: Wake) {
@@ -7159,6 +7708,8 @@ export class Agent extends DurableObject<Env> {
 
   /** Choose how Claude requests go out; applies to the next request of every session. */
   async anthropicTransport(transport: ClaudeTransport) {
+    this.ownerOnly();
+
     await this.ctx.storage.put(CLAUDE_TRANSPORT_KEY, transport);
     this.claudeTransport = transport;
 
@@ -7262,7 +7813,9 @@ export class Agent extends DurableObject<Env> {
    */
   private storedDefaults = () =>
     attempt("settings.model.read", () =>
-      this.role === "owner" ? readDefaults(this.ctx.storage) : this.ownerServices.defaults(),
+      this.role === "owner"
+        ? readDefaults(this.ctx.storage)
+        : this.remoteDefaults().then((borrowed) => borrowed.defaults),
     );
 
   /** Set while a background read of the Go model list runs, so uses don't start another. */
@@ -7280,7 +7833,14 @@ export class Agent extends DurableObject<Env> {
       this.ownerServices.connected(),
     );
 
-    const stored = yield* readGoModels(this.ctx.storage);
+    // The account's Go model list is `owner`'s: it needs the saved key there, and it is
+    // account-wide. A session object borrows it with the owner's defaults, in one RPC, so a
+    // worker offers the same Go models the owner does (owner-services.ts).
+    const stored = yield* this.role === "owner"
+      ? readGoModels(this.ctx.storage)
+      : attempt("opencode-go.models.read", () =>
+          this.remoteDefaults().then((borrowed) => borrowed.goModels),
+        );
 
     // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,
     // and the list is account-wide. A session object reads the list `owner` stored.
