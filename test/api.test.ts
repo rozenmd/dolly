@@ -7,8 +7,8 @@ import { env } from "cloudflare:workers";
 
 beforeEach(signIn);
 
-/** The session-objects setting's body: deliberately loose, so the test can send a non-boolean. */
-type SessionObjectsBody = { enabled: boolean | string };
+/** The session-objects setting's body: deliberately loose, so the test can send a bad shape. */
+type SessionObjectsBody = { enabled: boolean | string; parents?: unknown };
 
 describe("Hono Worker in workerd", () => {
   it("serves health without credentials and never caches responses", async () => {
@@ -124,9 +124,35 @@ describe("Hono Worker in workerd", () => {
     expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
     expect(await (await get()).json()).toEqual({ enabled: true });
 
-    // Only a boolean is a setting.
-    expect((await put({ enabled: "yes" })).status).toBe(400);
+    // An allowlist round-trips as stored, and omitting it again lifts the limit.
+    expect(await (await put({ enabled: true, parents: ["session-a"] })).json()).toEqual({
+      enabled: true,
+      parents: ["session-a"],
+    });
+    expect(await (await get()).json()).toEqual({ enabled: true, parents: ["session-a"] });
+    expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
     expect(await (await get()).json()).toEqual({ enabled: true });
+
+    // An empty list is stored as one: it means no spawn goes remote, not "every spawn".
+    expect(await (await put({ enabled: true, parents: [] })).json()).toEqual({
+      enabled: true,
+      parents: [],
+    });
+
+    // Only a boolean, and only an array of at most 20 strings, is a setting.
+    expect((await put({ enabled: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, parents: "session-a" })).status).toBe(400);
+    expect((await put({ enabled: true, parents: ["session-a", 3] })).status).toBe(400);
+    expect(
+      (
+        await put({
+          enabled: true,
+          parents: Array.from({ length: 21 }, (_, index) => `session-${index}`),
+        })
+      ).status,
+    ).toBe(400);
+    // Refused bodies change nothing: the list stored above is still there.
+    expect(await (await get()).json()).toEqual({ enabled: true, parents: [] });
 
     // ... and it can be turned off again; recorded homes stay routed (session-home.test.ts).
     expect(await (await put({ enabled: false })).json()).toEqual({ enabled: false });

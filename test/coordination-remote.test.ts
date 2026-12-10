@@ -126,6 +126,10 @@ class FakeRemote implements RemoteSessions {
   readonly calls: (keyof RemoteSessions)[] = [];
   /** The stored setting. Off by default in production; a test turns it on or off explicitly. */
   on = true;
+  /** The stored setting's allowlist: absent means every parent may spawn remotely. */
+  parents?: string[];
+  /** The parent public ids the setting resolved, in order: only a setting with a list asks. */
+  readonly parentLookups: string[] = [];
   /** What `create` answers instead of minting an id, when it is set. */
   failure?: string;
   /** When set, `status` throws: a child whose object cannot be reached. */
@@ -149,10 +153,18 @@ class FakeRemote implements RemoteSessions {
   readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
   readonly stopped: string[] = [];
 
-  async enabled() {
+  async enabled(parentPublicId: () => Promise<string>) {
     this.calls.push("enabled");
 
-    return this.on;
+    if (!this.on) return false;
+
+    if (this.parents === undefined) return true;
+
+    const id = await parentPublicId();
+
+    this.parentLookups.push(id);
+
+    return this.parents.includes(id);
   }
 
   async create(input: Parameters<RemoteSessions["create"]>[0]) {
@@ -473,6 +485,86 @@ it("creates the child in its own session object when the setting is on, and reco
 
   // Nothing was created here: the child's conversation, workspace and prompt are its own object's.
   expect(await conversationCount()).toEqual(before);
+});
+
+it("spawns remotely only from listed parents when the setting names an allowlist", async () => {
+  // Two parents in one run: one the stored setting names, one it does not.
+  const remote = new FakeRemote();
+  const listed = await root();
+  const unlisted = await root();
+  const listedConversation = await conversationOf(listed);
+  const unlistedConversation = await conversationOf(unlisted);
+  const before = await conversationCount();
+
+  // The list names the parent the way `deps.publicId` answers it.
+  remote.parents = [String(listedConversation)];
+
+  let parentLookups = 0;
+  const deps: CoordinationDeps = {
+    publicId: async (id) => {
+      parentLookups += 1;
+      return String(id);
+    },
+    link: async (id) => `/session/${id}`,
+  };
+
+  const fromListed = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, listedConversation, "tool:listed"),
+    deps,
+  );
+  const fromUnlisted = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, unlistedConversation, "tool:unlisted"),
+    deps,
+  );
+
+  expect(fromListed).toMatchObject({ ok: true, remote: true });
+  expect(fromUnlisted).toMatchObject({ ok: true });
+  expect(fromUnlisted).not.toHaveProperty("remote");
+
+  if (!fromListed.ok || !fromUnlisted.ok) return;
+
+  // Only the listed parent's child went to its own object, and is recorded by public id.
+  expect(fromListed.taskId).toBe("remote-1");
+  expect((await childrenOfParent(listedConversation))["tool:listed"]).toMatchObject({
+    id: "remote-1",
+    remote: true,
+  });
+
+  // The other took today's path: a conversation in `owner`, recorded by its conversation id.
+  expect((await conversationCount()).n).toBe(before.n + 1);
+  expect(await conversationOf(fromUnlisted.taskId)).toBe(Number(fromUnlisted.taskId));
+
+  const local = (await childrenOfParent(unlistedConversation))["tool:unlisted"];
+
+  expect(local).toBeDefined();
+  expect(local).not.toHaveProperty("remote");
+
+  // The gate resolved each parent's public id once, because the setting names a list; the one
+  // remote spawn resolves its parent's once more when it builds the child's config.
+  expect(parentLookups).toBe(3);
+});
+
+it("spawns no child remotely when the allowlist is empty", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const before = await conversationCount();
+
+  remote.parents = [];
+
+  const result = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:empty"),
+    depsFor(conversation),
+  );
+
+  expect(result.ok).toBe(true);
+  expect(result).not.toHaveProperty("remote");
+  expect(remote.calls).toEqual(["enabled"]);
+  expect((await conversationCount()).n).toBe(before.n + 1);
+  expect((await childrenOfParent(conversation))["tool:empty"]).not.toHaveProperty("remote");
 });
 
 it("names a remote child's own checkout by the token its object resolves, and shares the parent's by public id", async () => {
@@ -1329,9 +1421,16 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
 
       const plainReads = childrenReads();
 
+      // The gate's own cost: with the setting off it must not resolve the parent's public id.
+      let parentLookups = 0;
+
       const withRemote = await Effect.runPromise(
         new Coordination(() => harness, {
           link: async (id) => `/session/${id}`,
+          publicId: async (id) => {
+            parentLookups += 1;
+            return String(id);
+          },
           remote,
         }).spawn(
           conversation,
@@ -1346,6 +1445,7 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
         plainModel: without.ok ? without.model : undefined,
         remoteModel: withRemote.ok ? withRemote.model : undefined,
         remoteReads: childrenReads() - plainReads,
+        parentLookups,
       };
     } finally {
       snapshots.mockRestore();
@@ -1359,6 +1459,9 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
   expect(counted.remoteReads).toBe(counted.plainReads);
   // The setting is the only thing it asks: no state read, no stop, no create.
   expect(remote.calls).toEqual(["enabled"]);
+  // And the off-path answer is in memory: the parent's public id was never resolved.
+  expect(counted.parentLookups).toBe(0);
+  expect(remote.parentLookups).toEqual([]);
 });
 
 it("records nothing when the spawn claim refuses a retried key with different content", async () => {

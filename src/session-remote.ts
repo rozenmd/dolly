@@ -21,6 +21,36 @@ import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspac
 /** A child that runs in its own session object: the only name it has outside that object. */
 export type RemoteChild = { publicId: string };
 
+/** The most parent public ids a stored allowlist may name. */
+export const SESSION_OBJECT_PARENTS_MAX = 20;
+
+/**
+ * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
+ * `parents` is present it limits them to the parent sessions it names, and an empty list allows
+ * none. A setting stored before the list existed is a plain boolean, which reads as `{ enabled }`:
+ * no list, so every spawn.
+ */
+export type SessionObjectsSetting = {
+  enabled: boolean;
+  parents?: readonly string[];
+};
+
+/**
+ * What `settings:session-objects` holds, as this contract reads it: a boolean written before the
+ * allowlist existed is a setting with no list, and nothing stored is a setting that is off.
+ */
+export function storedSessionObjects(
+  stored: boolean | SessionObjectsSetting | undefined,
+): SessionObjectsSetting {
+  if (typeof stored === "boolean") return { enabled: stored };
+  if (stored === undefined) return { enabled: false };
+
+  return {
+    enabled: stored.enabled === true,
+    ...(stored.parents !== undefined && { parents: [...stored.parents] }),
+  };
+}
+
 /** What `task_status` shows for a child that runs in its own session object. */
 export type RemoteStatus = {
   state: "running" | "idle" | "error";
@@ -82,8 +112,14 @@ export type RemoteChildConfig = {
 };
 
 export interface RemoteSessions {
-  /** The stored setting. Off by default. Only gates NEW spawns. */
-  enabled(): Promise<boolean>;
+  /**
+   * Whether a spawn from the session whose public id is `parentPublicId` runs in its own object.
+   * The stored setting is answered from memory after its first read. `parentPublicId` is a thunk
+   * because only a setting that names an allowlist needs it: off, or on for every spawn, never
+   * resolves it, so a spawn there costs exactly the one in-memory answer it did before the list
+   * existed. Only a setting that names a list pays for one resolution.
+   */
+  enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
   /**
    * Idempotent on spawnKey: mint the public id, record the home, adopt, write the child's
    * workspace/config, deliver the first prompt. `requestId` is the first prompt's idempotency

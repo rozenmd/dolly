@@ -64,9 +64,11 @@ import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./chil
 import { workerReportMessage } from "./child-report-message";
 import {
   resolveRemoteIds,
+  storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
+  type SessionObjectsSetting,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -957,7 +959,7 @@ export class Agent extends DurableObject<Env> {
   /** `hasHomes()`'s answer for this instance: the flag is only ever set, so a miss is re-read. */
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
-  private sessionObjectsOn: boolean | undefined;
+  private sessionObjectsCache: SessionObjectsSetting | undefined;
   /** `owner`'s stored remote facts, cached in memory (session-facts.ts). Unused in a session object. */
   private readonly remoteFacts: RemoteFacts;
   /**
@@ -1386,10 +1388,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether `spawn_task` creates a worker in its own session object: the stored setting, off unless
-   * the owner turned it on. It gates NEW spawns only. A session object whose home is recorded stays
-   * reachable through `homeOf` (and through the session object's own tools) whatever it says, so
-   * turning it off later strands nothing and moves no stored data.
+   * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
+   * creates a worker in its own session object, and the parent sessions it is limited to when it
+   * carries an allowlist. Off unless the owner turned it on. It gates NEW spawns only. A session
+   * object whose home is recorded stays reachable through `homeOf` (and through the session
+   * object's own tools) whatever it says, so turning it off later strands nothing and moves no
+   * stored data.
    */
   sessionObjects() {
     this.ownerOnly();
@@ -1398,24 +1402,48 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Turn session-object spawns on or off. Recorded, so it survives an eviction; no session, home or
-   * conversation is written, moved or deleted by flipping it either way.
+   * Store the session-objects setting. `parents` limits new remote spawns to those parent public
+   * ids; omitting it lifts the limit, and an empty list allows none. Recorded, so it survives an
+   * eviction; no session, home or conversation is written, moved or deleted by changing it either
+   * way, and a value stored before the list existed is only replaced by the next call.
    */
-  async setSessionObjects(on: boolean) {
+  async setSessionObjects(enabled: boolean, parents?: readonly string[]) {
     this.ownerOnly();
 
-    const value = on === true;
+    const value: SessionObjectsSetting = {
+      enabled: enabled === true,
+      ...(parents !== undefined && { parents: [...parents] }),
+    };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
-    this.sessionObjectsOn = value;
+    this.sessionObjectsCache = value;
 
-    return { sessionObjects: value };
+    return value;
   }
 
-  private async sessionObjectsSetting() {
-    this.sessionObjectsOn ??= (await this.ctx.storage.get<boolean>(SESSION_OBJECTS_KEY)) === true;
+  private async sessionObjectsSetting(): Promise<SessionObjectsSetting> {
+    this.sessionObjectsCache ??= storedSessionObjects(
+      await this.ctx.storage.get<boolean | SessionObjectsSetting>(SESSION_OBJECTS_KEY),
+    );
 
-    return this.sessionObjectsOn;
+    return this.sessionObjectsCache;
+  }
+
+  /**
+   * Whether a spawn from `parentPublicId` runs in its own session object: the stored setting, and
+   * its allowlist when it has one. The parent's public id is only resolved (the thunk is only
+   * called) when the setting is on AND names a list, so off, or on for every spawn, costs the one
+   * in-memory answer it did before the allowlist existed.
+   */
+  private async sessionObjectsEnabled(parentPublicId: () => Promise<string>) {
+    const setting = await this.sessionObjectsSetting();
+
+    if (!setting.enabled) return false;
+
+    // No allowlist (including every setting stored before it existed): every spawn is remote.
+    if (setting.parents === undefined) return true;
+
+    return setting.parents.includes(await parentPublicId());
   }
 
   /**
@@ -1621,7 +1649,7 @@ export class Agent extends DurableObject<Env> {
     ): Promise<RemoteStatus>;
   } {
     return {
-      enabled: () => this.sessionObjectsSetting(),
+      enabled: (parentPublicId) => this.sessionObjectsEnabled(parentPublicId),
       create: (input) => this.createRemoteSession(input),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
       // `{ stateOnly: true }` is the children list's cheap read: state and nothing else.

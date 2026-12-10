@@ -304,7 +304,7 @@ it("with the setting off, a spawn is today's spawn: no home, no flag, no session
   const spawned = await spawnChild(parent, "Child prompt");
 
   // The setting is off with nothing saved, and the spawn took exactly today's path.
-  expect(await owner().sessionObjects()).toBe(false);
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
   expect(await owner().homeOf(spawned.id)).toBeUndefined();
   expect(await owner().hasHomes()).toBe(false);
 
@@ -348,7 +348,7 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   const spawned = await spawnChild(parent, "Do the thing");
 
   // The home and the flag `owner` records, and the answer the routing gate reads.
-  expect(await owner().sessionObjects()).toBe(true);
+  expect(await owner().sessionObjects()).toEqual({ enabled: true });
   expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
   expect(await owner().hasHomes()).toBe(true);
   expect(await keys("owner")).toEqual(expect.arrayContaining([`home:${spawned.id}`, "homes:any"]));
@@ -396,6 +396,87 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   // The parent's own transcript never received the child's prompt or answer.
   expect(await transcriptOf(owner(), parent)).not.toContain("Hello from the remote worker");
 }, 30_000);
+
+it("with an allowlist, only the parent sessions it names spawn remotely", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const listed = await createSession();
+  const unlisted = await createSession();
+
+  // The list names a parent the way the gate resolves it: its public id.
+  await owner().setSessionObjects(true, [await conversationOf(listed)]);
+
+  const remote = await spawnChild(listed, "A listed parent's worker");
+  const local = await spawnChild(unlisted, "An unlisted parent's worker");
+
+  // Only the listed parent's child has a home and an object of its own.
+  expect(await owner().homeOf(remote.id)).toBe(sessionObjectName(remote.id));
+  expect(await owner().homeOf(local.id)).toBeUndefined();
+  expect(await conversations(sessionObjectName(remote.id))).toHaveLength(1);
+
+  // The other is a conversation in `owner`, exactly as with the setting off: two parents and it.
+  expect(await conversations("owner")).toHaveLength(3);
+
+  await expect
+    .poll(() => transcriptOf(owner(), local.id), { timeout: 10_000 })
+    .toContain("Answered");
+}, 30_000);
+
+it("with an empty allowlist, no spawn goes remote", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  const parent = await createSession();
+
+  await owner().setSessionObjects(true, []);
+
+  const spawned = await spawnChild(parent, "Stays local");
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: true, parents: [] });
+  expect(await owner().homeOf(spawned.id)).toBeUndefined();
+  // Nothing recorded a home or the flag: every object that would host one is untouched.
+  expect(await owner().hasHomes()).toBe(false);
+  expect(await conversations("owner")).toHaveLength(2);
+}, 30_000);
+
+it("reads a stored boolean from before the allowlist existed as on for every spawn", async () => {
+  mockFetch(async () => answer("Answered remotely"));
+
+  // The previous shape: a bare boolean, read as a setting with no list and left exactly as stored.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", true),
+  );
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: true });
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Goes remote");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+  // A read migrates nothing: the next PUT is what replaces it.
+  expect(await stored("owner", "settings:session-objects")).toBe(true);
+}, 30_000);
+
+it("resolves the parent's public id only when the setting names an allowlist", async () => {
+  let asked = 0;
+  const parent = async () => {
+    asked += 1;
+    return "parent-session";
+  };
+
+  // Off: one in-memory answer, what a spawn costs on main, and no resolution.
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(false);
+  expect(asked).toBe(0);
+
+  // On for every spawn: still no resolution.
+  await owner().setSessionObjects(true);
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(true);
+  expect(asked).toBe(0);
+
+  // A non-empty list is the only state that resolves it, once per check.
+  await owner().setSessionObjects(true, ["parent-session"]);
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(true);
+  expect(asked).toBe(1);
+});
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
   mockFetch(async () => answer("Only once"));

@@ -16,6 +16,7 @@ import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import { SESSION_NOT_HOME, routedStream, sessionHasHome } from "./session-home";
+import { SESSION_OBJECT_PARENTS_MAX } from "./session-remote";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
 import { exceptionDetails } from "./diagnostics";
@@ -589,16 +590,21 @@ app.put("/api/settings/preferences", (c) =>
 /**
  * The stored switch that lets `spawn_task` create workers in their own session objects. Off until
  * the owner turns it on; it governs new spawns only, so turning it off again leaves every recorded
- * home routing (session-home.ts).
+ * home routing (session-home.ts). An optional `parents` list limits it to the parent sessions it
+ * names (absent: every spawn, empty: none); every parent id is a string, and there are at most
+ * SESSION_OBJECT_PARENTS_MAX of them.
  */
-const SessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean });
+const SessionObjectsSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: Schema.optional(
+    Schema.Array(Schema.String).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+  ),
+});
 
 app.get("/api/settings/session-objects", (c) =>
   handle(
     c,
-    rpc("settings.session-objects.read", async () =>
-      c.json({ enabled: await owner(c).sessionObjects() }),
-    ),
+    rpc("settings.session-objects.read", async () => c.json(await owner(c).sessionObjects())),
   ),
 );
 
@@ -608,15 +614,20 @@ app.put("/api/settings/session-objects", (c) =>
     Effect.gen(function* () {
       const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(SessionObjectsSetting)),
-        Effect.mapError(() => new InvalidInput({ message: "Expected enabled: true or false" })),
+        Effect.mapError(
+          () =>
+            new InvalidInput({
+              message: `Expected { enabled: boolean, parents?: string[] }, with at most ${SESSION_OBJECT_PARENTS_MAX} parents`,
+            }),
+        ),
       );
 
       const stored = yield* rpc(
         "settings.session-objects.write",
-        async () => await owner(c).setSessionObjects(input.enabled),
+        async () => await owner(c).setSessionObjects(input.enabled, input.parents),
       );
 
-      return c.json({ enabled: stored.sessionObjects });
+      return c.json(stored);
     }),
   ),
 );
