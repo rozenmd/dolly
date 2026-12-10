@@ -610,9 +610,9 @@ it("lists where each session's latest run left it, redacted, and what it waits o
 
 it("reads a session hosted in its own object from its pushed facts, never as a number", async () => {
   // GitHub is not contacted: the reader is in a public repository and `repositoryVisibilities`
-  // answers for the one repository worth knowing, so the privacy note is decided from what
-  // `owner` actually holds.
+  // answers for it, so the privacy note is decided from what `owner` actually holds.
   const publicRepo = "example-org/open-site";
+  const privateRepo = "example-org/secret-app";
 
   const ids = {
     local: "",
@@ -624,6 +624,9 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
 
   model([
     () => answer("Local child done"),
+    // The hosted worker's own `dolly` call: a session object lists no sessions, so a read of an
+    // unknown id must answer "No session" rather than turn the list call into an error.
+    dolly(() => ({ action: "read_session", session: ids.missing })),
     () => answer("Hosted child in the public repository done"),
     () => answer("Hosted child with no repository done"),
     dolly(() => ({ action: "read_session", session: ids.local })),
@@ -643,6 +646,20 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   const local = await spawn(parent, "Do the local thing");
 
   await settled(local);
+
+  // The hosted worker shares its parent's checkout, so it inherits a private attachment while its
+  // primary repository stays public: the row it pushes carries only that primary repository.
+  await runInDurableObject(owner(), async (agent, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${parent}`))!;
+
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, conversationId);
+
+      workspace.attached = [
+        workspaceConfig({ repository: privateRepo, ref: "main" }, String(conversationId)),
+      ];
+    }, BACKGROUND_CONTEXT);
+  });
 
   // From here every spawn lands in its own session object: one in the public repository, one
   // with no repository at all, whose pushed row cannot say its text is public.
@@ -706,15 +723,16 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   expect(aliasRead).not.toHaveProperty("transcriptUnavailable");
 
   // A session hosted in its own object: its pushed row, and plainly no transcript to read.
+  // Its primary repository is public, but a private attachment can reach it through its parent's
+  // checkout and the pushed row does not carry that attachment, so it reads as private here.
   expect(hostedRead).toMatchObject({
     ok: true,
     session: { id: hostedPublic, repository: publicRepo },
     messages: [],
     transcriptUnavailable: expect.stringContaining("not available"),
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
-  // Its pushed row names a public repository, so reading it carries no privacy note...
-  expect(hostedRead).not.toHaveProperty("privateSession");
-  // ...while a hosted session whose row names no repository is unknown, so private.
+  // A hosted session whose row names no repository is unknown too, so private.
   expect(hostedEmptyRead).toMatchObject({
     ok: true,
     session: { id: hostedNothing, repository: null },
@@ -722,6 +740,12 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     transcriptUnavailable: expect.stringContaining("not available"),
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
+
+  // The hosted worker's own read of an unknown UUID stays "No session", as it was before this
+  // change: a session object lists nothing, so the fallback must not turn it into an error.
+  expect(await dollyResults(hostedPublic)).toMatchObject([
+    { ok: false, error: expect.stringContaining(ids.missing) },
+  ]);
 
   // A UUID that names nothing is still "no session", not "hosted".
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining(ids.missing) });

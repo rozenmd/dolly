@@ -567,21 +567,24 @@ async function hostedSession(deps: SelfQueryDeps, id: string): Promise<SavedSess
   // so it answers without building the list.
   if (!UUID.test(id)) return undefined;
 
-  return (await deps.sessions()).find((session) => session.id === id);
+  // A session object hosts one conversation and lists nothing: `sessions()` is owner-only and
+  // throws there, so a hosted worker asking about an unknown id keeps the "No session" answer it
+  // gave before instead of the fallback turning into an error.
+  const sessions = await deps.sessions().catch(() => undefined);
+
+  return sessions?.find((session) => session.id === id);
 }
 
 /**
  * read_session for a session that runs in its own object: say plainly that its transcript is not
  * available through this tool yet, and answer the little `owner` does know from the row it pushed.
- * Its visibility comes from that row's repository — the one fact about its text held here — and an
- * unset or unknown repository is private, never public.
  */
 async function hostedReadSession(deps: SelfQueryDeps, session: SavedSession) {
-  const privateSession = await privateNote(deps, async () => {
-    const repositories = session.repository ? [session.repository] : [];
-
-    return leastPublic(repositories, await deps.visibilities(repositories)) !== "public";
-  });
+  // Its pushed row carries its primary repository only, not the repositories it attached: a
+  // worker shares its parent's checkout, so a private attachment can reach it without changing
+  // that primary. `owner` therefore cannot verify that what it reads here is public, and unknown
+  // is private: the note is added whenever the reader works in a public repository.
+  const privateSession = await privateNote(deps, async () => true);
 
   return {
     ok: true,
