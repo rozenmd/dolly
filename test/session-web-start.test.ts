@@ -336,6 +336,27 @@ it("accepts a requestId on a session owner hosts and ignores it", async () => {
   expect(await stored("owner", `session:${second}`)).toBeDefined();
 }, 60_000);
 
+it("starts in owner when the session-objects setting cannot be read", async () => {
+  // The switch is `owner`'s own setting, and a read of it that fails must not fail a start: the
+  // session is hosted here, exactly as main hosted it before the switch existed.
+  await runInDurableObject(owner(), (_, state) => {
+    const read = state.storage.get.bind(state.storage);
+
+    vi.spyOn(state.storage, "get").mockImplementation((async (key: unknown) => {
+      if (key === "settings:session-objects") throw new Error("storage unavailable");
+
+      return read(key as never);
+    }) as never);
+  });
+
+  const answered = await start();
+
+  expect(answered.status).toBe(201);
+  expect(started(answered)).toHaveLength(12);
+  expect(await stored(`owner`, `session:${started(answered)}`)).toBeDefined();
+  expect(await stored("owner", homeKey(started(answered)))).toBeUndefined();
+}, 60_000);
+
 it("refuses a requestId outside the creation paths' own bounds", async () => {
   for (const requestId of ["", "x".repeat(257)])
     expect((await start({ requestId })).status).toBe(400);
@@ -451,7 +472,7 @@ it("keeps the owner's worker settings on the session in either home", async () =
   expect(localId).toHaveLength(12);
 }, 60_000);
 
-it("writes the claim before it answers, then the workspace record, and nothing conversation-keyed", async () => {
+it("writes one claim put before it answers, with the workspace record in it, and nothing conversation-keyed", async () => {
   await switchWeb(true);
 
   const requestId = crypto.randomUUID();
@@ -465,9 +486,10 @@ it("writes the claim before it answers, then the workspace record, and nothing c
   const id = started(answered);
   const workspaceId = createdSession(answered).workspaceId;
 
-  // One claim put before the answer — the creation's own, five keys — and then the workspace record
-  // this start wrote for a workspace it created. No `session:`, `session-alias:`, `session-meta:`,
-  // directory record or `workspace:` names the session or its conversation.
+  // One put before the answer, and nothing else: the claim's own five keys, and — in the same put —
+  // the record a later session joining this workspace reads, under the workspace the claim stores.
+  // No `session:`, `session-alias:`, `session-meta:`, directory record or `workspace:` names the
+  // session or its conversation, and no later put exists.
   expect(writesOf(spies)).toEqual([
     [
       `create:${requestId}`,
@@ -475,8 +497,11 @@ it("writes the claim before it answers, then the workspace record, and nothing c
       homeKey(id),
       "homes:any",
       sessionOriginKey(id),
+      `workspace-source:${workspaceId}`,
     ].sort(),
-    [`workspace-source:${workspaceId}`],
+  ]);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${workspaceId}`,
   ]);
 
   // Nothing is visible yet: no facts, no directory record, no row.
@@ -495,6 +520,11 @@ it("writes the claim before it answers, then the workspace record, and nothing c
     kind: "web",
     home: objectFor(id).name,
   });
+  // One workspace record, under the workspace the claim stores — read after the spies' own
+  // assertions, because reading the key list is a storage call itself.
+  expect((await keysOf("owner")).filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${workspaceId}`,
+  ]);
 }, 60_000);
 
 it("routes a web-started session's page work through its own object", async () => {
@@ -603,10 +633,14 @@ it("answers a repeated requestId with the same session and writes nothing", asyn
     .toBeDefined();
   await new Promise((resolve) => setTimeout(resolve, 1_000));
 
+  const prewarm = vi.spyOn(Agent.prototype, "prewarmWorkspace");
   const spies = await countStorage();
   const repeated = await start(body);
 
   expect(started(repeated)).toBe(first);
+  // A repeat wrote nothing and started nothing: no sandbox is warmed for a session this call did
+  // not create.
+  expect(prewarm).not.toHaveBeenCalled();
   // The same answer as the first start, its workspace included: a repeat reports the workspace its
   // session really belongs to, never a fresh one.
   expect(repeated.body).toEqual(answered.body);
@@ -626,9 +660,106 @@ it("answers a repeated requestId with the same session and writes nothing", asyn
   ).toEqual([`create:${requestId}`, `create-open:${first}`]);
   expect(spies.get.mock.calls.map(getKeys).flat()).not.toContain("settings:session-objects");
 
+  // The workspace record the first call wrote is the only one, and the repeat added none.
+  expect((await keysOf("owner")).filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${createdSession(answered).workspaceId}`,
+  ]);
+
   const listed = (await owner().sessions()).filter((row) => row.id === first);
 
   expect(listed).toHaveLength(1);
+}, 90_000);
+
+it("answers a start retried after its first call died at the claim with one session and one workspace record", async () => {
+  await switchWeb(true);
+
+  const requestId = crypto.randomUUID();
+  const body = { requestId, workspace: { repository: "octo/app" } };
+
+  // The first call dies at the adoption, after its claim put: the session exists for `owner` but
+  // was never published, and its marker is still open.
+  vi.spyOn(Agent.prototype, "adopt").mockRejectedValueOnce(new Error("the object never answered"));
+
+  const died = await start(body);
+
+  expect(died.status).toBeGreaterThanOrEqual(500);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("home:"))).toHaveLength(1);
+
+  const retried = await start(body);
+  const id = started(retried);
+  const workspaceId = createdSession(retried).workspaceId;
+
+  // The retry resumed the claim: the same session, published, and exactly one workspace record —
+  // under the workspace the claim stores, never under an id this call minted for itself.
+  const keys = await keysOf("owner");
+
+  expect(keys.filter((key) => key.startsWith("home:"))).toEqual([homeKey(id)]);
+  expect(keys.filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${workspaceId}`,
+  ]);
+  expect(await stored("owner", `workspace-source:${workspaceId}`)).toEqual({
+    repository: "octo/app",
+    ref: "HEAD",
+    networkHosts: [],
+  });
+
+  await expect.poll(() => owner().remoteFact(id), { timeout: 20_000, interval: 100 }).toBeDefined();
+  expect((await owner().sessions()).filter((row) => row.id === id)).toHaveLength(1);
+
+  // And the workspace it made is one a later session joins, from the record the claim wrote.
+  const joined = started(await start({ workspaceId }));
+
+  expect(await workspaceOf(sessionObjectNameOf(joined))).toMatchObject({
+    config: { repository: "octo/app" },
+  });
+}, 90_000);
+
+it("a creation finished by owner's own repair leaves a workspace a later session joins", async () => {
+  await switchWeb(true);
+
+  const requestId = crypto.randomUUID();
+  const body = { requestId, workspace: { repository: "octo/app" } };
+
+  // The create dies at its adoption and nothing retries it: `owner`'s alarm is the only thing left
+  // that can finish it (`repairWebCreations`), and it runs the same creation from the claim.
+  vi.spyOn(Agent.prototype, "adopt").mockRejectedValueOnce(new Error("the object never answered"));
+
+  expect((await start(body)).status).toBeGreaterThanOrEqual(500);
+
+  const claim = await stored<{ publicId: string; workspaceId: string }>(
+    "owner",
+    `create:${requestId}`,
+  );
+
+  if (claim === undefined) throw new Error("the claim put wrote no claim");
+
+  // Nothing is published yet, and the workspace record is the claim's own — written before the
+  // failure, never afterwards.
+  expect(await owner().remoteFact(claim.publicId)).toBeUndefined();
+  expect((await keysOf("owner")).filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${claim.workspaceId}`,
+  ]);
+
+  await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+
+  // The repair published it, removed its marker and wrote nothing else: the record was already
+  // there, under the one workspace the session belongs to.
+  await expect
+    .poll(() => owner().remoteFact(claim.publicId), { timeout: 20_000, interval: 100 })
+    .toBeDefined();
+
+  const keys = await keysOf("owner");
+
+  expect(keys).not.toContain(`create-open:${claim.publicId}`);
+  expect(keys.filter((key) => key.startsWith("workspace-source:"))).toEqual([
+    `workspace-source:${claim.workspaceId}`,
+  ]);
+
+  const joined = started(await start({ workspaceId: claim.workspaceId }));
+
+  expect(await workspaceOf(sessionObjectNameOf(joined))).toMatchObject({
+    config: { repository: "octo/app" },
+  });
 }, 90_000);
 
 it("starts an orchestrator in owner whatever the orchestrator switch says", async () => {

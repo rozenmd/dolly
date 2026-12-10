@@ -15,6 +15,7 @@ import { RepositoryPicker } from "./repositories";
 import type { WorkerSettings } from "../lib/worker-settings";
 import { AttachButton, AttachmentTray, useAttachmentInput } from "./attachments";
 import { attachmentsBody, attachmentsFull, type Attachment } from "../lib/images";
+import { SessionStartKey } from "../lib/create-key";
 import { useDropTarget } from "../lib/drop-target";
 import { ImagePreview } from "./image-preview";
 import type { PreviewImage } from "../lib/image-preview";
@@ -72,6 +73,8 @@ export function NewSessionComposer({
   const [error, setError] = useState("");
   const [created, setCreated] = useState<SavedSession | null>(null);
   const requestId = useRef<string | null>(null);
+  /** The create's own idempotency key: one per composed request (create-key.ts). */
+  const startKey = useRef<SessionStartKey | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const field = useRef<HTMLTextAreaElement>(null);
   const form = useRef<HTMLFormElement>(null);
@@ -117,11 +120,7 @@ export function NewSessionComposer({
       let session = created;
 
       if (!session) {
-        // One key per submit: a POST that has to be sent again is the same session, never a second
-        // one. A session the Worker hosts itself mints its own id and ignores it; one started in an
-        // object of its own claims on it (`create:<requestId>`), so a resubmit lands on the session
-        // the first attempt made.
-        const body: ApiBody = { requestId: crypto.randomUUID() };
+        const body: ApiBody = {};
 
         if (workspace) body.workspaceId = workspace.id;
         else if (orchestrator) {
@@ -146,9 +145,17 @@ export function NewSessionComposer({
             body.workspace.networkHosts = initial.workspace.networkHosts;
         }
 
+        // One key per composed request, kept across a retry: a POST that has to be sent again (the
+        // browser lost the response) is the same session, never a second one, and a changed request
+        // mints a new key. A session the Worker hosts itself mints its own id and ignores it; one
+        // started in an object of its own claims on it (`create:<requestId>`).
+        const keys = (startKey.current ??= new SessionStartKey());
+
         const result = Schema.decodeUnknownSync(Schema.fromJsonString(Session))(
-          await request("/sessions", body),
+          await request("/sessions", { ...body, requestId: keys.for(JSON.stringify(body)) }),
         );
+
+        keys.succeeded();
 
         session = {
           ...result,

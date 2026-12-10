@@ -825,6 +825,12 @@ export type SessionCreation = SessionCreationJob &
          * conversation-keyed record here.
          */
         meta: WebSessionMeta;
+        /**
+         * The record a later session joining the workspace this creation made reads
+         * (`workspaceSourceKey`): one more key in the claim's own put, under the workspace the claim
+         * stores. Absent when this creation joins a workspace instead of making one.
+         */
+        workspaceSource?: WorkspaceSourceRecord;
       }
   );
 
@@ -1569,6 +1575,14 @@ type CreateWebSession = {
    */
   workspaceId?: string;
   /**
+   * What a later session joining this workspace reads (`workspaceSourceKey`), when this start
+   * creates that workspace rather than joining one. Written in the claim's own put, under the
+   * workspace the claim stores, so a create that is retried or finished by `owner`'s alarm records it
+   * too — and never under any other id. Absent for a join, whose workspace was recorded when it was
+   * created.
+   */
+  workspaceSource?: WorkspaceSourceRecord;
+  /**
    * The settings this session's new children start with, as `NewSession` carries them: they are the
    * session's own metadata, so they are written with the rest of its meta in its object (`begin`).
    */
@@ -1592,6 +1606,8 @@ type WebCreationParts = {
   model: string;
   thinkingLevel?: string;
   workspace?: WorkspaceState;
+  /** What a session joining this workspace reads, when this creation made it (not a join). */
+  workspaceSource?: WorkspaceSourceRecord;
   startedOn?: WebCreationStart;
   meta: WebSessionMeta;
 };
@@ -1621,6 +1637,7 @@ function webCreation(input: CreateWebSession): SessionCreation {
     model: input.model,
     ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
     ...(workspace !== undefined && { workspace }),
+    ...(input.workspaceSource !== undefined && { workspaceSource: input.workspaceSource }),
     ...(input.startedOn !== undefined && { startedOn: input.startedOn }),
     meta: {
       // One instant for the session: its origin record and its own meta carry the same one.
@@ -1701,7 +1718,7 @@ function claimedWebCreation(
  * `adopt` and `begin` deduplicate a repeat on the same session whatever the caller says now.
  */
 function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
-  const { claimKey, model, thinkingLevel, workspace, startedOn, meta } = parts;
+  const { claimKey, model, thinkingLevel, workspace, workspaceSource, startedOn, meta } = parts;
 
   return {
     kind: "web",
@@ -1730,6 +1747,7 @@ function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
     model,
     ...(thinkingLevel !== undefined && { thinkingLevel }),
     ...(workspace !== undefined && { workspace }),
+    ...(workspaceSource !== undefined && { workspaceSource }),
     ...(startedOn !== undefined && { startedOn }),
     meta,
   };
@@ -2985,6 +3003,23 @@ export class Agent extends DurableObject<Env> {
     return value;
   }
 
+  /**
+   * The switch `startSession` chooses a home by, and never a reason for a start to fail: a read that
+   * throws (a wedged storage, an eviction) answers the setting off, which is `main`'s behaviour —
+   * the session is hosted here, exactly as it was before the switch existed. Logged once per start
+   * that meets it, and the cache is left unprimed so the next start asks again.
+   */
+  private startSwitch() {
+    return attempt("session.home.switch", () => this.sessionObjectsSetting()).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning({
+          event: "session_objects_setting_failed",
+          error: exceptionDetails(error),
+        }).pipe(Effect.as({ enabled: false } satisfies SessionObjectsSetting)),
+      ),
+    );
+  }
+
   private async sessionObjectsSetting(): Promise<SessionObjectsSetting> {
     this.sessionObjectsCache ??= await storedSessionObjects(this.ctx.storage);
 
@@ -4217,6 +4252,9 @@ export class Agent extends DurableObject<Env> {
           model: modelId,
           thinkingLevel: normalizeEffort(modelId, plan.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
           ...(plan.workspace !== undefined && { workspace: plan.workspace }),
+          // The record of the workspace this creation made, if the caller said it made one: it is
+          // written in the claim's own put below, so it has to survive this rebuild.
+          ...(plan.workspaceSource !== undefined && { workspaceSource: plan.workspaceSource }),
           ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
           meta: plan.meta,
         });
@@ -4235,6 +4273,13 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put({
           [plan.claimKey]: plan.claim(publicId),
           [homeKey(publicId)]: sessionObjectName(publicId),
+          // A workspace this creation made, remembered for the sessions that join it later: the
+          // same put as the claim, so the record exists exactly when the session does — a create
+          // that leaves its claim behind leaves this with it, and a retry or `owner`'s repair
+          // writes nothing more. Nothing is moved or rewritten: it is a new key beside the claim.
+          ...(plan.workspaceSource !== undefined && {
+            [workspaceSourceKey(plan.meta.workspaceId)]: plan.workspaceSource,
+          }),
           // `owner`'s own record that it created this session itself, in the put that brings the
           // session into being: what its push, its publication and its origin are checked on
           // (session-origin.ts). Never beside a `child-parent:`, which its shape cannot carry.
@@ -12817,10 +12862,7 @@ export class Agent extends DurableObject<Env> {
         if (
           home === "switch" &&
           input.orchestrator !== true &&
-          sessionObjectKindEnabled(
-            yield* attempt("session.home.switch", () => this.sessionObjectsSetting()),
-            "web",
-          )
+          sessionObjectKindEnabled(yield* this.startSwitch(), "web")
         ) {
           const created = yield* attempt("session.create.web", () =>
             this.createWebSession({
@@ -12833,6 +12875,12 @@ export class Agent extends DurableObject<Env> {
               // checkout, and `owner` keeps no conversation-keyed record of it.
               workspaceId,
               ...(workspace !== undefined && { workspace }),
+              // A workspace this start created remembers the checkout it was started on, in the
+              // claim's own put (`workspaceSourceKey`): `owner` hosts no conversation for the
+              // session, so nothing else could name it, and a create finished by a retry or by
+              // `owner`'s alarm writes it with the claim rather than afterwards. A join writes
+              // nothing: the workspace was recorded when it was created.
+              ...(!joined && { workspaceSource: workspaceSourceRecord(workspace) }),
               worker,
               ...(startedOn !== undefined && { startedOn }),
             }),
@@ -12840,23 +12888,14 @@ export class Agent extends DurableObject<Env> {
 
           if ("error" in created) return created;
 
-          // This start created the workspace, so later sessions join it through a record that names
-          // no conversation (`workspaceSourceKey`): `owner` hosts none for this session. Written
-          // only by the call that finished the creation, so a repeat start — the same `requestId`
-          // again — writes nothing at all, exactly as a repeat of a local start does.
-          if (!joined && created.finished)
-            yield* attempt("workspace.source.write", () =>
-              this.ctx.storage.put(
-                workspaceSourceKey(workspaceId),
-                workspaceSourceRecord(workspace),
-              ),
-            );
-
           // Warm the checkout its first prompt will use, now that the session is published — never
           // before, and never in `begin`: a create must not start a sandbox it may never need. The
           // object asks its own sandbox, exactly as the local start's prewarm does below; a failure
           // is logged there and never fails the start.
-          if (workspace)
+          //
+          // Only the call that published the session warms it: a repeat that found the creation
+          // finished wrote nothing and started nothing, so it must not start a sandbox either.
+          if (workspace && created.finished)
             this.ctx.waitUntil(
               rpc("session.prewarm", () =>
                 this.env.AGENT.getByName(sessionObjectName(created.publicId)).prewarmWorkspace(),
@@ -13418,9 +13457,17 @@ export class Agent extends DurableObject<Env> {
     );
 
     if (!member) {
-      const source = yield* attempt("workspace.source", () =>
-        this.ctx.storage.get<WorkspaceSourceRecord>(workspaceSourceKey(id)),
-      );
+      // Only a session object's creation writes a source record, and that creation also records a
+      // home in the same put: an `owner` that has never recorded one cannot hold a record, so a
+      // join there costs no read at all (the flag is restored by `initialize`, one key in the
+      // start-up read it already makes). With the switch off and nothing homed — production until
+      // the programme is finished — this branch is exactly main's one read.
+      const source =
+        this.homesRecorded === true
+          ? yield* attempt("workspace.source", () =>
+              this.ctx.storage.get<WorkspaceSourceRecord>(workspaceSourceKey(id)),
+            )
+          : undefined;
 
       if (source)
         return {
