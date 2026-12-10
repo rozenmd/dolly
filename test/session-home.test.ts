@@ -2038,29 +2038,32 @@ describe("Worker routes through a real Agent object", () => {
     // Starting the object is not free, and only `storage.list` makes it look so: it applies the
     // harness's SQLite migrations (schema and seed rows, which key-value storage cannot list) and
     // borrows `owner`'s defaults once. Neither is a session record; both outlive the request.
-    expect(
-      await runInDurableObject(home, async (agent, state) => ({
-        schema: [
-          ...state.storage.sql.exec<{ name: string }>(
-            "select name from sqlite_master where type = 'table'",
-          ),
-        ].map((row) => row.name),
-        seeds: state.storage.sql
-          .exec<{ n: number }>("select count(*) as n from durable_schema")
-          .one().n,
-        alarm: await state.storage.getAlarm(),
-        transport: agent["claudeTransport"],
-      })),
-    ).toMatchObject({
+    const started = await runInDurableObject(home, async (agent, state) => ({
+      schema: [
+        ...state.storage.sql.exec<{ name: string }>(
+          "select name from sqlite_master where type = 'table'",
+        ),
+      ].map((row) => row.name),
+      seeds: state.storage.sql.exec<{ n: number }>("select count(*) as n from durable_schema").one()
+        .n,
+      alarm: await state.storage.getAlarm(),
+      transport: agent["claudeTransport"],
+    }));
+
+    expect(started).toMatchObject({
       // Dolly's own table, the harness's table and the harness's migration record.
       schema: expect.arrayContaining(["session_list", "conversations", "durable_schema"]),
-      seeds: expect.any(Number),
       // The start arms an alarm and clears it again on a session object that has nothing to wake
       // for; the id's shape is not what decides that (a guessed id is not a session).
       alarm: null,
       // `owner`'s stored default, borrowed over RPC during that start.
       transport: "claude-code",
     });
+
+    // The migrations seed the harness's own rows, not just its tables: a start that wrote the schema
+    // and nothing else would leave `durable_schema` empty, and the comment above would claim more
+    // than the object does.
+    expect(started.seeds).toBeGreaterThan(0);
 
     // And `owner` recorded nothing for it: routing a guessed id mints no home and no alias, and the
     // object never reported facts.
