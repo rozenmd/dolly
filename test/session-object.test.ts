@@ -2133,25 +2133,31 @@ it("reaches the very next borrow when the run is narrowed, and keeps a refresh o
 }, 40_000);
 
 it("answers no grant for a binding that is not one, instead of throwing in owner", async () => {
-  // A grant for the server exists, so without the boundary decode a malformed binding would reach
-  // `sameServer`, read `.serverUrl` off it and throw inside `owner`.
+  // A grant for the server exists, so a binding that is not one would reach `sameServer` without
+  // the boundary decode.
   await saveOwnerServer({ accessToken: "owner-access", expiresAt: Date.now() + 3_600_000 });
 
   const { publicId, stub } = spawned();
 
   await adopt(stub, publicId);
 
-  // Nothing about an RPC's arguments is typed at runtime: a binding with the wrong shapes is
-  // refused at `owner`'s boundary rather than reaching `sameServer` and throwing inside `owner`
-  // (which a worker would see as a failed refresh, not as "no grant").
-  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; `serverUrl` is absent
-  // on purpose, which is the boundary this test is about.
-  const malformed = JSON.parse('{"serverId":"linear-1","epoch":0}') as McpServerBinding;
+  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; this is `null`
+  // instead of a binding on purpose — the case that reaches `sameServer` and throws on
+  // `.serverId` without the decode, which a worker would see as a failed refresh rather than as
+  // "no grant".
+  const notAnObject = JSON.parse("null") as McpServerBinding;
 
-  expect(await owner().ownerMcpRefresh(publicId, "linear", malformed)).toBeUndefined();
+  expect(await owner().ownerMcpRefresh(publicId, "linear", notAnObject)).toBeUndefined();
 
-  // Refused before anything is read or refreshed: no refresh was counted, and the server's token
-  // endpoint was never reached.
+  // SAFETY: as above — an object the schema rejects, with `serverUrl` absent. Without the decode
+  // this answers "no grant" by comparing `undefined` (no throw), so it is the decode under test
+  // only in the sense that it must stay a refusal rather than a crash.
+  const missingField = JSON.parse('{"serverId":"linear-1","epoch":0}') as McpServerBinding;
+
+  expect(await owner().ownerMcpRefresh(publicId, "linear", missingField)).toBeUndefined();
+
+  // Both refused before anything is read or refreshed: no refresh was counted, and the server's
+  // token endpoint was never reached.
   expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(0);
 }, 20_000);
 
