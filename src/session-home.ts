@@ -21,7 +21,7 @@ import {
  *
  * The gate and `homeOf` are paid by the id shapes that cannot say where they live: a 12-character
  * NanoID, a legacy UUID, a conversation id and its alias. A 16-character id is minted only for a
- * session `owner` spawned into its own object (`mintObjectSessionId`, `createRemoteChild`), so its
+ * session `owner` spawned into its own object (`mintObjectSessionId`, `createSessionObject`), so its
  * length alone names its object and `destination` answers it without asking `owner` anything.
  */
 
@@ -178,7 +178,7 @@ async function destination(
 
   // An id minted for a session in its own object names that object directly: `sessionObjectName` is
   // `session-<id>`, which is exactly what `owner` records under `home:<id>` when it mints one, and
-  // it mints this length nowhere else (agent.ts `createRemoteChild`). The length is the whole
+  // it mints this length nowhere else (agent.ts `createSessionObjectNow`). The length is the whole
   // record (`isObjectSessionId`), so this is the answer `hasHomes` plus `homeOf` would give, given
   // without either call: the control plane is not on the request path of a session it does not
   // host. Every other id shape — a 12-character NanoID, a legacy UUID, a conversation id and its

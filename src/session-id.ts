@@ -111,8 +111,8 @@ export function isLegacyUuid(id: PublicSessionId): boolean {
  *
  * `destination` (session-home.ts) is the one caller that routes on this: for this shape it answers
  * `session-<id>` without asking `owner`'s `hasHomes` gate or its `homeOf` record, because `owner`
- * mints this length only in `createRemoteChild`, which records `home:<id>` as `session-<id>` in the
- * same write that creates the object, so the shape and the record cannot disagree. Authorisation
+ * mints this length only in `createSessionObjectNow`, which records `home:<id>` as `session-<id>` in
+ * the same write that creates the object, so the shape and the record cannot disagree. Authorisation
  * never reads it: Cloudflare Access and the signed-in owner are checked before any route asks where
  * a session lives. `homeOf` and the `home:` key stay the record for every other shape.
  */
