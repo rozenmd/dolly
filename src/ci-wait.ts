@@ -6,15 +6,15 @@ import {
   type ConversationId,
   type Harness,
   type TaskId,
+  type TaskRuntime,
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { ciWaitMessage, sessionWaitMessage, type CiWaitOutcome } from "./ci-wait-message";
 import {
-  childrenOf,
+  childrenByHome,
   pendingDelivery,
-  remoteChildrenOf,
   subtreeOf,
   workingChildren,
   workingIn,
@@ -22,6 +22,7 @@ import {
 import { lastReply, tail } from "./child-report";
 import { AUTOMATIC_REVIEW_MARKER, isAutomaticReview } from "./github-review";
 import type { PullReviewContext } from "./review-prompt";
+import type { RemoteStatus } from "./session-remote";
 import type {
   CiCheck,
   CiWorkflowRun,
@@ -51,7 +52,7 @@ const MINUTE = 60_000;
 const IDLE_NAMED = 20;
 
 /** Session ids for a message: at most IDLE_NAMED of them, then how many more. */
-const sessionList = (ids: readonly ConversationId[]) =>
+const sessionList = (ids: readonly string[]) =>
   ids.length > IDLE_NAMED
     ? `${ids.slice(0, IDLE_NAMED).join(", ")} and ${ids.length - IDLE_NAMED} more`
     : ids.join(", ");
@@ -169,22 +170,54 @@ type WaitResult = { outcome: CiWaitOutcome };
 /**
  * The sessions whose turn end a session_turn wait watches: `sessionId`, plus `others` when it
  * watches several and wakes on whichever ends first. `children`: they are the waiting session's
- * own working children (a wait with no session named), watched through the live tasks.
+ * own working children (a wait with no session named), watched through the live tasks. `remote`
+ * names the watched children that run in their own session objects, by public id: a local session
+ * is watched here, and one of those is woken by its own object's facts push
+ * (`CiWaiter.remoteTurnEnded`).
+ *
+ * Every field added for remote children is additive: a wait stored before them has `sessionId`
+ * (and maybe `others`) and no `remote`, so it reads as the local wait it always was.
  */
 type SessionTarget = {
   kind: "session_turn";
-  sessionId: ConversationId;
+  /** The first watched session here; absent when the wait watches only remote children. */
+  sessionId?: ConversationId;
   others?: ConversationId[];
   children?: true;
+  /** Watched remote children's public ids. */
+  remote?: string[];
 };
 
-const watchedIds = (target: SessionTarget) => [target.sessionId, ...(target.others ?? [])];
+/** The watched sessions whose turns are read in this object. */
+const localIds = (target: SessionTarget) => [
+  ...(target.sessionId === undefined ? [] : [target.sessionId]),
+  ...(target.others ?? []),
+];
+
+/** Every watched id, in the order the wait names them: the local ones, then the remote ones. */
+const watchedIds = (target: SessionTarget) => [
+  ...localIds(target).map(String),
+  ...(target.remote ?? []),
+];
 
 type SessionWaitInput = {
   target: SessionTarget;
   prompt: string;
   createdAt: number;
   deadlineAt: number;
+  /** A watched remote child stopped running before the deadline (written by the facts push). */
+  woke?: RemoteWake;
+};
+
+/**
+ * A watched remote child as the wake carries it: its state when it stopped running, or why its
+ * object could not be read. The waiter is woken either way.
+ */
+type RemoteWake = {
+  child: string;
+  status?: RemoteStatus;
+  readError?: string;
+  at: number;
 };
 
 /** How a watched session's turn ended. */
@@ -192,21 +225,62 @@ type TurnOutcome = "idle" | "failed" | "cancelled" | "missing" | "timed_out";
 
 /** What a session_turn wait needs from the sessions it may watch. */
 export type SessionWatch = {
-  /** The session `caller` may watch by `id`, or why not. */
+  /**
+   * The session `caller` may watch by `id`, or why not: a `target` for a session here, `remote`
+   * for a child that runs in its own session object (its public id), which its own object wakes.
+   */
   reach(
     caller: ConversationId,
     id: string,
     context: Context,
-  ): Promise<{ target: ConversationId } | { error: string }>;
+  ): Promise<{ target: ConversationId } | { remote: string } | { error: string }>;
   title(id: ConversationId): Promise<string | undefined>;
   /** The facts of its work the server computes from its transcript, as a worker's report carries. */
   evidence?(id: ConversationId, context: Context): Promise<string>;
+  /**
+   * A remote child's state, read from its own object: `stateOnly` is a registration's cheap
+   * check, and the full read is what a wake carries. Absent, a remote child cannot be watched.
+   */
+  remote?: {
+    status(
+      publicId: string,
+      lines: number,
+      options?: { stateOnly?: boolean },
+    ): Promise<RemoteStatus>;
+  };
 };
 
 const SESSION_TURN_SCAN_ENTRIES = 60;
 
 /** Tail of the target's last assistant message carried in the wake-up. */
 const LAST_MESSAGE_TAIL_CHARS = 4_000;
+
+/** At most this many remote children of a no-id wait are read to tell the idle ones apart. */
+const REMOTE_IDLE_LOOKUPS = 10;
+
+/**
+ * Public id → the wait each conversation has watching it: the in-memory mirror of the shared
+ * index. A wait is its task id, or the token of the registration still reading its children (its
+ * task is minted by the commit that follows): a completion that lands in that window is buffered
+ * for that registration — and only for it — so it is neither lost nor handed to a later wait, and
+ * a delayed read can never wake a replacement: the commit requires the exact task id named here.
+ */
+type RemoteWaiter = { task: string } | { provisional: string };
+
+type RemoteWaiters = Map<string, Map<ConversationId, RemoteWaiter>>;
+
+const rememberRemoteWaiter = (
+  map: RemoteWaiters,
+  publicId: string,
+  conversationId: ConversationId,
+  waiter: RemoteWaiter,
+) => {
+  let waiters = map.get(publicId);
+
+  if (waiters === undefined) map.set(publicId, (waiters = new Map()));
+
+  waiters.set(conversationId, waiter);
+};
 
 /** A session's wait as the agent's tools and the owner's composer see it. */
 export type CiWaitView = {
@@ -272,9 +346,22 @@ const CiWaits = defineDoc<{
   checkpointWhen: () => false,
 });
 
-/** Every live wait by repository, so a webhook finds the waits it concerns without a scan. */
+/**
+ * Every live wait by repository, so a webhook finds the waits it concerns without a scan, and
+ * every session_turn wait watching a remote child, by public id, so a facts push finds the waits
+ * to wake without a read per push (`CiWaiter.remoteTurnEnded`).
+ */
 const CiWaitIndex = defineDoc<{
-  waits: Record<string, { conversationId: ConversationId; repository: string }>;
+  waits: Record<
+    string,
+    {
+      conversationId: ConversationId;
+      /** Absent on a session_turn wait: only a CI wait belongs to a repository. */
+      repository?: string;
+      /** Public ids a session_turn wait watches in their own session objects, when it watches any. */
+      remote?: string[];
+    }
+  >;
 }>({
   kind: "app.ci-wait-index",
   version: 1,
@@ -288,10 +375,13 @@ const iso = (at: number) => new Date(at).toISOString();
 const short = (sha: string) => sha.slice(0, 7);
 
 export function describeTarget(target: CiTarget | SessionTarget) {
-  if (target.kind === "session_turn")
-    return target.others?.length
-      ? `the first turn to end among sessions ${target.children ? sessionList(watchedIds(target)) : watchedIds(target).join(", ")}`
-      : `session ${target.sessionId}'s turn`;
+  if (target.kind === "session_turn") {
+    const ids = watchedIds(target);
+
+    return ids.length > 1
+      ? `the first turn to end among sessions ${target.children ? sessionList(ids) : ids.join(", ")}`
+      : `session ${ids[0]}'s turn`;
+  }
 
   if (target.kind === "pr_checks") return `${target.repository}#${target.number} checks`;
 
@@ -1333,6 +1423,67 @@ export async function awaitChildTurnEnd(
   }
 }
 
+/**
+ * A remote child's state for a wake: its own object's answer, or why it could not be read. The
+ * waiter is woken either way, and the wake says the state is unknown.
+ */
+async function readRemote(
+  sessions: SessionWatch | undefined,
+  publicId: string,
+): Promise<{ status?: RemoteStatus; readError?: string }> {
+  if (sessions?.remote === undefined)
+    return { readError: "this object cannot read a session that runs in its own object" };
+
+  try {
+    return { status: await sessions.remote.status(publicId, 1) };
+  } catch (error) {
+    return { readError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * A registration's cheap read: whether a remote child is running now. `unknown` is a read that
+ * failed, which a wait treats as working (and a wake reports as unreadable).
+ */
+async function remoteState(
+  sessions: SessionWatch | undefined,
+  publicId: string,
+): Promise<RemoteStatus["state"] | "unknown"> {
+  if (sessions?.remote === undefined) return "unknown";
+
+  try {
+    return (await sessions.remote.status(publicId, 1, { stateOnly: true })).state;
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The remote children that are working now, split from the idle ones: one state-only read per
+ * child, in batches of REMOTE_IDLE_LOOKUPS, so a session with many remote children asks each one
+ * once and never treats an unread one as running.
+ */
+async function remoteStates(sessions: SessionWatch | undefined, ids: readonly string[]) {
+  const busy: string[] = [];
+  const idle: string[] = [];
+
+  for (let index = 0; index < ids.length; index += REMOTE_IDLE_LOOKUPS) {
+    const batch = ids.slice(index, index + REMOTE_IDLE_LOOKUPS);
+    const states = await Promise.all(batch.map((id) => remoteState(sessions, id)));
+
+    for (const [position, state] of states.entries()) {
+      const id = batch[position];
+
+      if (id === undefined) continue;
+
+      if (state === "idle") idle.push(id);
+      else busy.push(id);
+    }
+  }
+
+  return { busy, idle };
+}
+
 const TURN_OUTCOME: Record<TurnOutcome, { wake: CiWaitOutcome; describe: string }> = {
   idle: { wake: "finished", describe: "idle (turn finished)" },
   failed: { wake: "failed", describe: "failed (the run ended on an error)" },
@@ -1469,7 +1620,74 @@ async function sessionTurnWake(
   return { outcome: TURN_OUTCOME[outcome].wake, headline, detail: lines.join("\n\n") };
 }
 
-function sessionTurnTask(getHarness: () => Harness, sessions: () => SessionWatch | undefined) {
+/**
+ * The wake for a watched remote child, in the shape a local child's wake takes: the same outcome
+ * words, the last assistant message, the evidence its own object computed, and the pointer to
+ * task_status. `watched` is how its turn ended; an unreadable state still wakes the waiter and
+ * says so.
+ */
+function remoteTurnWake(wake: RemoteWake, watched: "idle" | "timed_out" | "missing") {
+  const status = wake.status;
+  const title = status?.title?.trim();
+  const label = title ? `Session \`${wake.child}\` ("${title}")` : `Session \`${wake.child}\``;
+  const lines: string[] = [];
+
+  // How its turn ended, from the stop reason its object reports with the state (both are read
+  // from the transcript it already scans): a failed run, a cancelled one, or a plain finish. A
+  // state that says running again means the turn that ended was followed by another run, which is
+  // still the end of the turn this wait watched.
+  const outcome: TurnOutcome =
+    watched !== "idle"
+      ? watched
+      : wake.readError !== undefined
+        ? "missing"
+        : status?.stopped === "error" || status?.state === "error"
+          ? "failed"
+          : status?.stopped === "aborted"
+            ? "cancelled"
+            : "idle";
+
+  const headline = `${label} is ${TURN_OUTCOME[outcome].describe}.`;
+
+  if (wake.readError !== undefined) {
+    // Nothing about its final state is known, so nothing about its last message is claimed.
+    lines.push(
+      `Its own session object could not be read, so its final state is unknown: ${wake.readError.slice(0, 300)}`,
+    );
+
+    lines.push(`Use task_status with id \`${wake.child}\` for more of the transcript.`);
+
+    return { outcome: TURN_OUTCOME[outcome].wake, headline, detail: lines.join("\n\n") };
+  }
+
+  // The same line a local child's failed run carries.
+  if (outcome === "failed" && status?.errorMessage)
+    lines.push(`Error: ${status.errorMessage.slice(0, 500)}`);
+
+  const last = status?.lastAssistant?.trim();
+
+  lines.push(
+    last
+      ? `Last assistant message (tail):\n${tail(last, LAST_MESSAGE_TAIL_CHARS)}`
+      : "It has not written an assistant message yet.",
+  );
+
+  // The same facts a report carries, read by the object that hosts it.
+  if (status?.evidence) lines.push(status.evidence);
+
+  lines.push(`Use task_status with id \`${wake.child}\` for more of the transcript.`);
+
+  return { outcome: TURN_OUTCOME[outcome].wake, headline, detail: lines.join("\n\n") };
+}
+
+function sessionTurnTask(
+  getHarness: () => Harness,
+  sessions: () => SessionWatch | undefined,
+  watched: {
+    /** The wait `taskId` ended: forget its remote ids, except any a newer wait now names. */
+    finished(conversationId: ConversationId, target: SessionTarget, taskId: string): void;
+  },
+) {
   return defineTask<SessionWaitInput, { phase: "watch" }, WaitResult>({
     name: "app.session-turn-wait",
     version: 1,
@@ -1477,87 +1695,144 @@ function sessionTurnTask(getHarness: () => Harness, sessions: () => SessionWatch
     phases: {
       watch: async (task, runtime, context) => {
         const harness = getHarness();
-        const target = task.input.target.sessionId;
+        const input = task.input;
+        const target = input.target;
+        const local = localIds(target);
+        const remote = target.remote ?? [];
+        const children = target.children === true;
 
-        const ids = watchedIds(task.input.target);
+        // A remote child's turn ended while this wait held no invocation: its own object's facts
+        // push replaced this task with one carrying what it read, so that is the wake.
+        const pushed = input.woke;
 
-        // Whichever watched session's turn ends first wakes the wait; a timeout is reported on the
-        // first one only when none of them ended.
-        const watch = (id: ConversationId) =>
-          awaitTurnEnd(
-            harness,
-            id,
-            runtime.conversationId,
-            task.input.deadlineAt,
-            runtime.now(),
-            context,
-          ).then((watched) => ({ id, watched }));
+        let wake: { outcome: CiWaitOutcome; headline: string; detail: string };
 
-        const children = task.input.target.children === true;
+        if (pushed !== undefined) {
+          wake = remoteTurnWake(pushed, "idle");
+        } else if (local.length === 0 && remote.length > 0) {
+          // Only remote children: no turn in this object to await, so hold no invocation at all.
+          // The facts push replaces this task when one ends; otherwise it resumes at the deadline.
+          if (runtime.now() < input.deadlineAt) {
+            await runtime.sleepUntil(input.deadlineAt, { phase: "watch" }, context);
 
-        const first: { id: ConversationId; watched: "idle" | "missing" | "timed_out" } = children
-          ? await awaitChildTurnEnd(
+            return;
+          }
+
+          const [child] = remote;
+
+          const read =
+            child === undefined
+              ? { readError: "no child named" }
+              : await readRemote(sessions(), child);
+
+          wake = remoteTurnWake({ child: child ?? "", ...read, at: runtime.now() }, "timed_out");
+        } else {
+          // Whichever watched local session's turn ends first wakes the wait; a timeout is
+          // reported on the first one only when none of them ended. A remote child's end replaces
+          // this task from `remoteTurnEnded`, which aborts this wait's own watch.
+          const watch = (id: ConversationId) =>
+            awaitTurnEnd(
               harness,
-              ids,
+              id,
               runtime.conversationId,
-              task.input.deadlineAt,
+              input.deadlineAt,
               runtime.now(),
               context,
-            )
-          : await new Promise<Awaited<ReturnType<typeof watch>>>((resolve, reject) => {
-              let timedOut = 0;
+            ).then((watched) => ({ id, watched }));
 
-              for (const id of ids)
-                watch(id).then((result) => {
-                  if (result.watched !== "timed_out") resolve(result);
-                  else if (++timedOut === ids.length) resolve({ id: target, watched: "timed_out" });
-                }, reject);
-            });
+          const first: { id: ConversationId; watched: "idle" | "missing" | "timed_out" } = children
+            ? await awaitChildTurnEnd(
+                harness,
+                local,
+                runtime.conversationId,
+                input.deadlineAt,
+                runtime.now(),
+                context,
+              )
+            : await new Promise<Awaited<ReturnType<typeof watch>>>((resolve, reject) => {
+                let timedOut = 0;
 
-        const others = ids.filter((id) => String(id) !== String(first.id));
+                for (const id of local)
+                  watch(id).then((result) => {
+                    if (result.watched !== "timed_out") resolve(result);
+                    else if (++timedOut === local.length)
+                      resolve({ id: local[0] ?? runtime.conversationId, watched: "timed_out" });
+                  }, reject);
+              });
 
-        const wake = await sessionTurnWake(harness, sessions(), first.id, first.watched, context, {
-          others,
-          waiter: runtime.conversationId,
-          children,
-        });
+          const others = local.filter((id) => String(id) !== String(first.id));
 
-        const conversation = await runtime.conversation(runtime.conversationId, context);
-
-        if (!conversation) throw new Error("Session wait conversation missing");
-
-        await runtime.commit(async (tx) => {
-          const waits = await tx.doc(CiWaits, runtime.conversationId);
-
-          // Replaced or cancelled while it watched: never resurrect or deliver it.
-          if (String(waits.current?.taskId) !== String(task.id))
-            return { status: "terminal", outcome: { status: "aborted" } };
-
-          delete waits.current;
-
-          await conversation.submit(tx, {
-            type: "input",
-            content: sessionWaitMessage(String(task.id), { ...wake, prompt: task.input.prompt }),
-            requestId: `session-wait:${task.id}`,
-            whenBusy: "steer",
+          wake = await sessionTurnWake(harness, sessions(), first.id, first.watched, context, {
+            others,
+            waiter: runtime.conversationId,
+            children,
           });
+        }
 
-          return {
-            status: "terminal",
-            outcome: { status: "completed", result: { outcome: wake.outcome } },
-          };
-        }, context);
+        await deliver(harness, runtime, task.id, input, wake, context);
+        watched.finished(runtime.conversationId, input.target, String(task.id));
       },
     },
     abort: (task, runtime, context) =>
       runtime.commit(async (tx) => {
         const waits = await tx.doc(CiWaits, runtime.conversationId);
+        const current = waits.current;
 
-        if (String(waits.current?.taskId) === String(task.id)) delete waits.current;
+        if (String(current?.taskId) === String(task.id)) delete waits.current;
+
+        // Only a wait that watches remote children is listed in the shared index.
+        if (task.input.target.remote?.length)
+          delete (await tx.doc(CiWaitIndex)).waits[String(task.id)];
+
+        // A wait registered beside this one (the same conversation's next wait) keeps its own ids:
+        // the mirror forgets by task id, so the replacement's entries survive.
+        watched.finished(runtime.conversationId, task.input.target, String(task.id));
 
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context),
   });
+}
+
+/**
+ * One commit: take the current wait (if this task still holds it), deliver its wake as a new
+ * message, and end the task. A wait replaced or cancelled meanwhile never resurrects or delivers.
+ * The shared index entry goes in the same commit, but only for a wait watching remote children.
+ */
+async function deliver(
+  harness: Harness,
+  runtime: TaskRuntime<SessionWaitInput, { phase: "watch" }, WaitResult, object>,
+  taskId: TaskId<WaitResult>,
+  input: SessionWaitInput,
+  wake: { outcome: CiWaitOutcome; headline: string; detail: string },
+  context: Context,
+) {
+  const conversation = await harness.conversation(runtime.conversationId, context);
+
+  if (!conversation) throw new Error("Session wait conversation missing");
+
+  await runtime.commit(async (tx) => {
+    const waits = await tx.doc(CiWaits, runtime.conversationId);
+
+    // Replaced or cancelled while it watched: never resurrect or deliver it.
+    if (String(waits.current?.taskId) !== String(taskId))
+      return { status: "terminal", outcome: { status: "aborted" } };
+
+    delete waits.current;
+
+    if (input.target.remote?.length) delete (await tx.doc(CiWaitIndex)).waits[String(taskId)];
+
+    await conversation.submit(tx, {
+      type: "input",
+      content: sessionWaitMessage(String(taskId), { ...wake, prompt: input.prompt }),
+      requestId: `session-wait:${taskId}`,
+      whenBusy: "steer",
+    });
+
+    return {
+      status: "terminal",
+      outcome: { status: "completed", result: { outcome: wake.outcome } },
+    };
+  }, context);
 }
 
 type WaitForInput = {
@@ -1576,6 +1851,18 @@ type WaitForInput = {
 export class CiWaiter {
   readonly task: ReturnType<typeof ciWaitTask>;
   readonly sessionTask: ReturnType<typeof sessionTurnTask>;
+  /**
+   * The waits watching remote children, by public id, in memory: the mirror of the shared index
+   * (`CiWaitIndex.remote`), built from it once per instance and kept current on register, wake and
+   * finish. A facts push for an id nobody watches is one lookup here and nothing else.
+   */
+  private watchedRemotes?: RemoteWaiters;
+  private watchedRemotesLoading?: Promise<RemoteWaiters>;
+  /**
+   * A completion that landed while its wait was still being registered, by `conversation:child`:
+   * consumed by the registration that installs the wait, so the wake is never lost.
+   */
+  private pendingRemoteWakes?: Map<string, { token: string; wake: Omit<RemoteWake, "child"> }>;
 
   constructor(
     private readonly getHarness: () => Harness,
@@ -1589,11 +1876,270 @@ export class CiWaiter {
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {
     this.task = ciWaitTask(reads);
-    this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.());
+    this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
+      // The wait ended: it watches its remote children no more, except the ones the conversation's
+      // current wait (`keep`) still watches.
+      finished: (conversationId, target, taskId) => {
+        for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
+      },
+    });
   }
 
   private get harness() {
     return this.getHarness();
+  }
+
+  /** The in-memory mirror of the shared index, rebuilt from it once per instance on first use. */
+  private remotesWatched(): Promise<RemoteWaiters> {
+    if (this.watchedRemotes !== undefined) return Promise.resolve(this.watchedRemotes);
+
+    const loading = (this.watchedRemotesLoading ??= this.harness
+      .snapshot(CiWaitIndex, BACKGROUND_CONTEXT)
+      .then((index) => {
+        const map: RemoteWaiters = new Map();
+
+        for (const [taskId, entry] of Object.entries(index?.waits ?? {}))
+          for (const publicId of entry.remote ?? [])
+            rememberRemoteWaiter(map, publicId, entry.conversationId, { task: taskId });
+
+        this.watchedRemotes = map;
+
+        return map;
+      })
+      .finally(() => {
+        this.watchedRemotesLoading = undefined;
+      }));
+
+    return loading;
+  }
+
+  /**
+   * Drop one id's entry for a conversation, unless it now names another task: a replacement wait
+   * that registered while a read was in flight keeps its own entry.
+   */
+  private forgetRemoteWaiter(
+    publicId: string,
+    conversationId: ConversationId,
+    expected?: string | undefined,
+  ) {
+    const waiters = this.watchedRemotes?.get(publicId);
+    const waiter = waiters?.get(conversationId);
+
+    if (waiters === undefined || waiter === undefined) return;
+
+    if (expected !== undefined && !("task" in waiter && waiter.task === expected)) return;
+
+    waiters.delete(conversationId);
+
+    if (waiters.size === 0) this.watchedRemotes?.delete(publicId);
+  }
+
+  /**
+   * A remote child stopped running (its own object pushed facts saying so): wake every wait that
+   * named it, and answer whether one was woken. The lookup is in memory once this instance has
+   * built its index, so a push for an id nobody watches costs no read, write or RPC — and `read`
+   * is only called when a wait is actually found.
+   *
+   * A registration that is still reading its children has no task yet: its completion is buffered
+   * and consumed when it installs the wait (`waitForSession`), so a push in that window is never
+   * lost. The task id captured here is required by the commit, so a read that finishes after the
+   * parent replaced its wait wakes nothing.
+   */
+  async remoteTurnEnded(input: {
+    child: string;
+    read: () => Promise<RemoteStatus>;
+  }): Promise<boolean> {
+    try {
+      const watched = await this.remotesWatched();
+      const waiters = watched.get(input.child);
+
+      if (waiters === undefined || waiters.size === 0) return false;
+
+      // The waits this push names, captured BEFORE the read: a wait the parent replaces while the
+      // read is in flight must not be woken for the turn that wait no longer watches.
+      const named = Array.from(waiters.entries());
+
+      if (named.length === 0) return false;
+
+      let status: RemoteStatus | undefined;
+      let readError: string | undefined;
+
+      try {
+        status = await input.read();
+      } catch (error) {
+        readError = error instanceof Error ? error.message : String(error);
+      }
+
+      const at = this.now();
+
+      const wake: Omit<RemoteWake, "child"> = {
+        ...(status !== undefined && { status }),
+        ...(readError !== undefined && { readError }),
+        at,
+      };
+
+      let woke = false;
+
+      for (const [conversationId, namedWaiter] of named) {
+        if ("provisional" in namedWaiter) {
+          // A registration was reading its children when this push arrived: keep the completion
+          // for that registration only. If it has installed a task meanwhile, wake that now;
+          // whichever happens first, the commit requires the task id, so one wake is delivered.
+          this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
+
+          const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
+
+          if (
+            installed !== undefined &&
+            "task" in installed &&
+            (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
+              undefined
+          ) {
+            this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
+            woke = true;
+          }
+
+          continue;
+        }
+
+        if (
+          (await this.replaceWithWake(conversationId, input.child, namedWaiter.task, wake)) !==
+          undefined
+        ) {
+          woke = true;
+
+          continue;
+        }
+
+        // No wait of that conversation watches the child any more (finished, cancelled or
+        // replaced): drop it, so the next push for that id is one lookup again.
+        this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
+      }
+
+      return woke;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A completion that arrived while its wait was being registered, by conversation and child,
+   * bound to the provisional token of the registration it was read for: a registration that
+   * skipped the child (answered "nothing") never hands it to a later wait on a new run.
+   */
+  private bufferRemoteWake(
+    conversationId: ConversationId,
+    child: string,
+    token: string,
+    wake: Omit<RemoteWake, "child">,
+  ) {
+    this.pendingRemoteWakes ??= new Map();
+    this.pendingRemoteWakes.set(`${String(conversationId)}:${child}`, { token, wake });
+  }
+
+  private takeBufferedRemoteWake(
+    conversationId: ConversationId,
+    child: string,
+    token: string,
+  ): Omit<RemoteWake, "child"> | undefined {
+    const key = `${String(conversationId)}:${child}`;
+    const buffered = this.pendingRemoteWakes?.get(key);
+
+    if (buffered === undefined) return undefined;
+
+    this.pendingRemoteWakes?.delete(key);
+
+    // A completion for an earlier registration of this child: its turn is not this wait's.
+    return buffered.token === token ? buffered.wake : undefined;
+  }
+
+  private dropBufferedRemoteWake(conversationId: ConversationId, child: string, token?: string) {
+    const key = `${String(conversationId)}:${child}`;
+    const buffered = this.pendingRemoteWakes?.get(key);
+
+    if (buffered === undefined) return;
+
+    if (token !== undefined && buffered.token !== token) return;
+
+    this.pendingRemoteWakes?.delete(key);
+  }
+
+  /**
+   * Replace the wait that `expected` names with a wake carrying `wake`, in one commit against the
+   * waiter's conversation. Returns undefined when that exact wait is no longer current (finished,
+   * cancelled or replaced meanwhile), so a stale entry or a delayed read never delivers a wake.
+   */
+  private async replaceWithWake(
+    conversationId: ConversationId,
+    child: string,
+    expected: string,
+    wake: Omit<RemoteWake, "child">,
+  ) {
+    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+
+    if (!conversation) return undefined;
+
+    const replaced = await conversation.commit(async (tx) => {
+      const waits = await tx.doc(CiWaits, conversationId);
+      const current = waits.current;
+
+      if (
+        current === undefined ||
+        isCiWait(current) ||
+        String(current.taskId) !== expected ||
+        !(current.target.remote ?? []).includes(child)
+      )
+        return undefined;
+
+      // The ids this wake leaves for whatever waits next: the woken one is never watched again by
+      // this wait, so a second push for it can't replace the wake before it is delivered.
+      const remaining = (current.target.remote ?? []).filter((id) => id !== child);
+      const { remote: _watched, ...rest } = current.target;
+      const target: SessionTarget = remaining.length ? { ...rest, remote: remaining } : rest;
+
+      const input: SessionWaitInput = {
+        target,
+        prompt: current.prompt,
+        createdAt: current.createdAt,
+        deadlineAt: current.deadlineAt,
+        woke: { child, ...wake },
+      };
+
+      const previous = current.taskId;
+
+      const next = await tx.createTask(this.sessionTask, input, {
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      // The wake is the task's input, not part of the stored wait a tool reads back.
+      waits.current = {
+        taskId: next,
+        target,
+        prompt: input.prompt,
+        createdAt: input.createdAt,
+        deadlineAt: input.deadlineAt,
+        nextPollAt: input.deadlineAt,
+      };
+
+      const index = await tx.doc(CiWaitIndex);
+
+      delete index.waits[String(previous)];
+
+      if (remaining.length) index.waits[String(next)] = { conversationId, remote: remaining };
+
+      return { previous, next: String(next) };
+    }, BACKGROUND_CONTEXT);
+
+    if (replaced === undefined) return undefined;
+
+    // The old task is a sleep or an in-memory watch: replaced, as a webhook nudges a CI wait.
+    await this.harness.abortTask(replaced.previous, BACKGROUND_CONTEXT).catch(() => {});
+
+    // The woken child is no longer watched by this wait; a newer wait on it keeps its own entry.
+    this.forgetRemoteWaiter(child, conversationId, expected);
+
+    return replaced;
   }
 
   private target(input: WaitForInput): { target: CiTarget } | { error: string } {
@@ -1641,23 +2187,22 @@ export class CiWaiter {
 
     // No session named: watch this session's own children, the orchestrator's usual wait. Only
     // the working ones are visited, from the live tasks: a session may have hundreds of children.
-    const children = named.length ? [] : await childrenOf(this.harness, conversationId, context);
+    // The registry is read once, and says which children run here and which in their own objects.
+    const spawned = named.length
+      ? { local: [] satisfies ConversationId[], remote: [] satisfies string[] }
+      : await childrenByHome(this.harness, conversationId, context);
+
+    const children = spawned.local;
 
     const workingNow = named.length
       ? undefined
       : await this.harness.commit((tx) => workingChildren(tx, conversationId), context);
 
-    if (!named.length && !children.length) {
-      // Remote children are not conversations here, so they cannot be watched; say that rather
-      // than claiming there are no children at all.
-      const hosted = await remoteChildrenOf(this.harness, conversationId, context);
-
+    if (!named.length && !children.length && !spawned.remote.length)
       return {
-        error: hosted.length
-          ? `session_turn can't watch the ${hosted.length} child(ren) that run in their own session objects yet. Read them with task_status, or send_to_session and carry on without waiting.`
-          : "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
+        error:
+          "session_turn needs session_id or session_ids; with neither it watches your children, and this session has none",
       };
-    }
 
     const targets: ConversationId[] = workingNow
       ? children.filter((child) => workingNow.has(String(child)))
@@ -1667,10 +2212,29 @@ export class CiWaiter {
       ? children.filter((child) => !workingNow.has(String(child)))
       : [];
 
+    // The named sessions, split by where they run: a remote child is watched through the facts its
+    // own object pushes, so its id never becomes a conversation id here. A wait with no session
+    // named starts from the remote children the registry just listed.
+    const remotes: string[] = named.length ? [] : [...spawned.remote];
+
     for (const id of named) {
       const reached = await sessions.reach(conversationId, id, context);
 
       if ("error" in reached) return { error: reached.error };
+
+      if ("remote" in reached) {
+        if (sessions.remote === undefined)
+          return {
+            error: `\`${id}\` runs in its own session object, which this object cannot reach.`,
+          };
+
+        if (String(reached.remote) === String(conversationId))
+          return { error: "A session can't wait for its own turn to end" };
+
+        if (!remotes.includes(reached.remote)) remotes.push(reached.remote);
+
+        continue;
+      }
 
       if (String(reached.target) === String(conversationId))
         return { error: "A session can't wait for its own turn to end" };
@@ -1693,7 +2257,11 @@ export class CiWaiter {
     // With several (or the implicit children), watch only the ones working now: one that is
     // already idle would wake the wait straight away, every time it is registered again. Only an
     // explicit single session_id keeps the immediate wake for an idle session.
-    const several = targets.length > 1 || !input.session_id?.trim() || !!input.session_ids?.length;
+    const several =
+      targets.length + remotes.length > 1 ||
+      !input.session_id?.trim() ||
+      !!input.session_ids?.length;
+
     const busy: ConversationId[] = [];
 
     // Implicit children were just read as working from the live tasks: no walk per child.
@@ -1708,15 +2276,74 @@ export class CiWaiter {
           busy.push(target);
       }
 
+    // Every remote id this registration may watch is put in the in-memory index BEFORE it is
+    // read, provisionally (no task yet): a completion that lands while the reads are in flight is
+    // buffered for this registration, and consumed when the wait is installed below.
+    const watching = remotes.length ? await this.remotesWatched() : undefined;
+    const provisional: string[] = [];
+    // This attempt's own token: a completion buffered against it is never another attempt's.
+    const token = crypto.randomUUID();
+
+    if (watching)
+      for (const id of remotes)
+        if (!watching.get(id)?.has(conversationId)) {
+          rememberRemoteWaiter(watching, id, conversationId, { provisional: token });
+          provisional.push(id);
+        }
+
+    // A remote child's state is its own object's answer. With several (or the implicit children),
+    // a cheap state-only read skips the idle ones, in batches of ten; only an explicit single
+    // session_id keeps the full read an immediate wake needs.
+    let remoteBusy: string[];
+    let idleRemote: string[];
+    let immediate: RemoteWake | undefined;
+
+    if (implicit || several) {
+      const states = await remoteStates(sessions, remotes);
+
+      remoteBusy = states.busy;
+      idleRemote = states.idle;
+    } else {
+      remoteBusy = [];
+      idleRemote = [];
+
+      // One explicit remote child: one state read, and an idle one wakes straight away with what
+      // that read found, exactly as an idle local session does.
+      const [id] = remotes;
+
+      if (id !== undefined) {
+        const read = await readRemote(sessions, id);
+
+        if (read.status === undefined || read.status.state === "running") remoteBusy.push(id);
+        else immediate = { child: id, status: read.status, at: now };
+      }
+    }
+
+    // Not watched by this wait after all: nothing should find it through them. Only this
+    // registration's own provisional entries go: a wait it is replacing keeps its ids until the
+    // commit below, and if it keeps them for good (a "nothing" answer) nothing is lost.
+    const watchedIds = [...idleRemote, ...(immediate === undefined ? [] : [immediate.child])];
+
+    if (watching)
+      for (const id of watchedIds)
+        if (provisional.includes(id)) {
+          this.forgetRemoteWaiter(id, conversationId);
+          this.dropBufferedRemoteWake(conversationId, id, token);
+        }
+
+    const idleTargets: string[] = [];
+
+    if (several) for (const id of targets) if (!busy.includes(id)) idleTargets.push(String(id));
+
     // The idle ones by id, newest last, at most IDLE_NAMED of them, and how many there are.
-    const idle = [...idleChildren, ...(several ? targets.filter((id) => !busy.includes(id)) : [])];
+    const idle: string[] = [...idleChildren.map(String), ...idleTargets, ...idleRemote];
 
     const idleShown = {
-      idle: (implicit ? idle.slice(-IDLE_NAMED) : idle).map(String),
+      idle: implicit ? idle.slice(-IDLE_NAMED) : idle,
       ...(implicit && idle.length > IDLE_NAMED && { idleCount: idle.length }),
     };
 
-    if (several && !busy.length)
+    if (several && !busy.length && !remoteBusy.length)
       return {
         waiting_on: "nothing",
         now: "no wait registered: none of these sessions is running, so there is nothing to wake you for",
@@ -1725,56 +2352,123 @@ export class CiWaiter {
       };
 
     const watched = several ? busy : targets;
-    const target = watched[0];
 
-    if (!target) return { error: "No session to wait for" };
-    const others = watched.slice(1);
+    if (!watched.length && !remoteBusy.length && immediate === undefined)
+      return { error: "No session to wait for" };
+
+    const [target, ...others] = watched;
 
     const sessionTarget: SessionTarget = {
       kind: "session_turn",
-      sessionId: target,
+      ...(target !== undefined && { sessionId: target }),
       ...(others.length && { others }),
       ...(implicit && { children: true as const }),
+      ...(remoteBusy.length && { remote: remoteBusy }),
     };
 
     const subtree = implicit ? [] : (await Promise.all(watched.map(subtreeOfTarget))).flat();
 
-    const registered = await conversation.commit(async (tx) => {
-      // Task reads come before the commit's first table write.
-      const working = implicit || (await workingIn(tx, subtree)) !== undefined;
-      const waits = await tx.doc(CiWaits, conversationId);
-      const previous = waits.current?.taskId;
+    let registered;
 
-      const input_: SessionWaitInput = {
-        target: sessionTarget,
-        prompt:
-          input.prompt?.trim() ||
-          "Read what the session reported and decide the next step: follow up with send_to_session, start other work, or tell the owner what changed, linking the session rather than pasting its transcript.",
-        createdAt: now,
-        deadlineAt: now + minutes * MINUTE,
-      };
+    try {
+      registered = await conversation.commit(async (tx) => {
+        // Task reads come before the commit's first table write.
+        const working = implicit || (await workingIn(tx, subtree)) !== undefined;
+        const waits = await tx.doc(CiWaits, conversationId);
+        const previous = waits.current?.taskId;
 
-      const taskId = await tx.createTask(this.sessionTask, input_, {
-        ownership: { kind: "conversation" },
-        background: true,
-      });
+        const input_: SessionWaitInput = {
+          target: sessionTarget,
+          prompt:
+            input.prompt?.trim() ||
+            "Read what the session reported and decide the next step: follow up with send_to_session, start other work, or tell the owner what changed, linking the session rather than pasting its transcript.",
+          createdAt: now,
+          deadlineAt: now + minutes * MINUTE,
+          ...(immediate !== undefined && { woke: immediate }),
+        };
 
-      waits.current = { taskId, ...input_, nextPollAt: input_.deadlineAt };
+        const taskId = await tx.createTask(this.sessionTask, input_, {
+          ownership: { kind: "conversation" },
+          background: true,
+        });
 
-      if (previous) delete (await tx.doc(CiWaitIndex)).waits[String(previous)];
+        // The task's own input carries a buffered wake; the stored wait a tool reads back does not.
+        waits.current = {
+          taskId,
+          target: sessionTarget,
+          prompt: input_.prompt,
+          createdAt: input_.createdAt,
+          deadlineAt: input_.deadlineAt,
+          nextPollAt: input_.deadlineAt,
+        };
 
-      return { previous, taskId, working };
-    }, context);
+        if (previous) delete (await tx.doc(CiWaitIndex)).waits[String(previous)];
 
+        if (remoteBusy.length)
+          (await tx.doc(CiWaitIndex)).waits[String(taskId)] = {
+            conversationId,
+            remote: remoteBusy,
+          };
+
+        return {
+          previous,
+          taskId,
+          // A remote child still running (or one that could not be read) is something the wait is
+          // waiting on, even when no local session here is working.
+          working: working || (remoteBusy.length > 0 && immediate === undefined),
+        };
+      }, context);
+    } catch (error) {
+      if (watching)
+        for (const id of provisional) {
+          this.forgetRemoteWaiter(id, conversationId);
+          this.dropBufferedRemoteWake(conversationId, id, token);
+        }
+
+      throw error;
+    }
+
+    // The old task finds itself no longer current and ends without delivering; aborting it just
+    // stops its wait early, and its abort handler drops what the shared index said about it.
     if (registered.previous)
       await this.harness.abortTask(registered.previous, context).catch(() => {});
+
+    // The wait is durable now: the mirror names its task, and a completion buffered while the
+    // state reads were in flight wakes it at once instead of stranding it to the deadline.
+    let woken = false;
+
+    if (watching)
+      for (const id of remoteBusy) {
+        rememberRemoteWaiter(watching, id, conversationId, {
+          task: String(registered.taskId),
+        });
+
+        const buffered = this.takeBufferedRemoteWake(conversationId, id, token);
+
+        if (buffered === undefined) continue;
+
+        if (
+          (await this.replaceWithWake(conversationId, id, String(registered.taskId), buffered)) !==
+          undefined
+        )
+          woken = true;
+      }
+
+    const named_ = [
+      ...watched.map(String),
+      ...remoteBusy,
+      ...(immediate === undefined ? [] : [immediate.child]),
+    ];
+
+    const count = named_.length;
 
     return {
       id: String(registered.taskId),
       waiting_on: describeTarget(sessionTarget),
-      now: registered.working
-        ? `when ${others.length ? `the first of ${watched.length} sessions` : `session ${target}`} finishes its turn (timeout ${iso(now + minutes * MINUTE)})`
-        : `right away: ${watched.length > 1 ? "none of them is" : `session ${target} is not`} running`,
+      now:
+        registered.working && !woken
+          ? `when ${count > 1 ? `the first of ${count} sessions` : `session ${named_[0]}`} finishes its turn (timeout ${iso(now + minutes * MINUTE)})`
+          : `right away: ${count > 1 ? "none of them is" : `session ${named_[0]} is not`} running`,
       ...(idle.length > 0 && idleShown),
       timeout: iso(now + minutes * MINUTE),
       replaced: registered.previous !== undefined,

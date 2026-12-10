@@ -30,6 +30,19 @@ export type RemoteStatus = {
   tail: string[];
   /** The facts of its work, formatted (formatHandoffEvidence), when its object computes them. */
   evidence?: string;
+  /**
+   * Its title, so a wake's headline can name it as a local child's does. Optional: a wake without
+   * it names the public id alone, and an older session object does not send it.
+   */
+  title?: string;
+  /**
+   * How its last turn stopped: `error` failed, `aborted` was cancelled. Both are read from the
+   * transcript its object already scans for `status`, so a wake can say "failed"/"cancelled"
+   * rather than "finished". Absent leaves the state's idle/error answer.
+   */
+  stopped?: "error" | "aborted";
+  /** Its last run's error message, when it failed (the same text a local wake's `Error:` shows). */
+  errorMessage?: string;
 };
 
 /**
