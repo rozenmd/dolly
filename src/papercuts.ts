@@ -1830,6 +1830,10 @@ const HARNESS_LINE = /^Tool (?:call blocked: |\S+ (?:was|is|could|failed|ended) 
 const CONTEXT_LINE = /\n\[github [^\]\n]*\]$/;
 
 export function papercutSignature(source: string, logged: string) {
+  // `source` names the worker that forwarded an entry (`worker:<public id>:tool:shell`), but the
+  // signature says what failed: the same failure from two workers is one group, so the attribution
+  // prefix is not part of the key. The stored row keeps the attributed source.
+  const attributed = withoutWorker(source);
   const parsed = decodeReply(logged);
   // The context says where a failure happened, not what it was, so it never picks the key line.
   const message = Option.isSome(parsed) ? logged : logged.replace(CONTEXT_LINE, "");
@@ -1843,12 +1847,12 @@ export function papercutSignature(source: string, logged: string) {
     const missing = missingCommand(stderr);
 
     if (missing !== undefined)
-      return `${source}||${normalizeSignatureLine(`command not found: ${missing}`)}`;
+      return `${attributed}||${normalizeSignatureLine(`command not found: ${missing}`)}`;
 
     exit = reply.exitCode === undefined ? "" : String(reply.exitCode);
     line =
       keyLine(stderr) ||
-      keyLine(text(reply.error) ?? "", setupLike(source, reply) ? EXITED : undefined) ||
+      keyLine(text(reply.error) ?? "", setupLike(attributed, reply) ? EXITED : undefined) ||
       keyLine(text(reply.message) ?? "") ||
       thrownLine(stdout) ||
       reply.program ||
@@ -1872,14 +1876,14 @@ export function papercutSignature(source: string, logged: string) {
     const missing = missingCommand(field("stderr") ?? "");
 
     if (missing !== undefined)
-      return `${source}||${normalizeSignatureLine(`command not found: ${missing}`)}`;
+      return `${attributed}||${normalizeSignatureLine(`command not found: ${missing}`)}`;
 
     exit = /"exitCode":(-?\d+)/.exec(message)?.[1] ?? "";
     line =
       keyLine(field("stderr") ?? "") ||
       keyLine(
         field("error") ?? "",
-        own.includes('"state":"') || setupFooter(source, field("error")) ? EXITED : undefined,
+        own.includes('"state":"') || setupFooter(attributed, field("error")) ? EXITED : undefined,
       ) ||
       commandName(field("command")) ||
       "truncated tool result";
@@ -1888,7 +1892,7 @@ export function papercutSignature(source: string, logged: string) {
     line = HARNESS_LINE.test(first) ? first : keyLine(message);
   }
 
-  return `${source}|${exit}|${normalizeSignatureLine(line)}`;
+  return `${attributed}|${exit}|${normalizeSignatureLine(line)}`;
 }
 
 export const papercutsPrompt = `Log environment or tooling friction as it happens with papercuts action log. Do not use it for ordinary task difficulty or planned product work.
