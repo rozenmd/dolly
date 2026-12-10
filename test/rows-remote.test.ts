@@ -226,6 +226,42 @@ it("totals owner and its session objects, newest first, with each failure listed
   );
 });
 
+it("lists a session object that never answers, instead of waiting for it for ever", async () => {
+  const hung = crypto.randomUUID();
+  const answers = crypto.randomUUID();
+
+  await recordHome(hung);
+  await recordHome(answers);
+  await countStatements(answers, 2);
+
+  // A wedged object: its RPC never settles, as one stuck in a storage read would not. The route's
+  // per-object deadline must fail just that one and answer with everything else.
+  await runInDurableObject(owner(), async (agent) => {
+    const totals = agent["sessionTotals"].bind(agent);
+
+    agent["sessionTotals"] = (id: string, hours: number, at: number) =>
+      id === hung ? new Promise(() => {}) : totals(id, hours, at);
+  });
+
+  await signIn();
+
+  const started = Date.now();
+  const response = await SELF.fetch("https://worker/api/debug/rows/all?hours=1", { headers });
+  const elapsed = Date.now() - started;
+
+  expect(response.status).toBe(200);
+
+  const report = await response.json<RowsAllReport>();
+
+  // The hung object is one listed failure, not a hung route: the deadline is a few seconds.
+  expect(elapsed).toBeLessThan(10_000);
+  expect(report.sessions.filter((session) => "error" in session)).toEqual([
+    { id: hung, error: expect.stringContaining("did not answer within 3000 ms") },
+  ]);
+  // And the object that answered is still in the total.
+  expect(sessionTotals(report, answers).rowsRead).toBeGreaterThanOrEqual(2);
+}, 40_000);
+
 it("costs owner no session read while nothing is homed", async () => {
   await signIn();
 

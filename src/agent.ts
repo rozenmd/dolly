@@ -389,6 +389,7 @@ import {
   reportTotals,
   type RowsAllReport,
   type RowsAllSession,
+  type RowsTotals,
 } from "./rows-meter";
 import { SavedSession, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -598,6 +599,21 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
 }
 
 /**
+ * `work`, or a rejection after `ms` naming `label`: a route that sums several objects must answer
+ * even when one of them never does. The timer is cleared either way, and the race observes the
+ * work's own settlement, so a late rejection is nobody's unhandled rejection.
+ */
+function deadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not answer within ${ms} ms`)), ms);
+  });
+
+  return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
+}
+
+/**
  * The most session objects `GET /api/debug/rows/all` reads, newest first: enough to measure what a
  * deployment's session objects cost, bounded so one call cannot fan out over thousands of objects.
  * The response says `truncated` when more exist than were read.
@@ -606,6 +622,14 @@ const ROWS_ALL_CAP = 50;
 
 /** How many session objects that route asks at once: bounded, so one call is not a stampede. */
 const ROWS_ALL_PARALLEL = 5;
+
+/**
+ * How long `GET /api/debug/rows/all` waits for one session object before listing it as failed. The
+ * route must answer: an object that hangs (a wedged storage read, a slow start) would otherwise hold
+ * the whole response open for ever. Five objects are asked at a time, so a route that meets nothing
+ * but hung objects still answers in about ten times this.
+ */
+const ROWS_ALL_TIMEOUT_MS = 3_000;
 
 /** The most `home:` keys one `storage.list` returns; every page is read, so none is left out. */
 const HOME_PAGE = 1_000;
@@ -11689,6 +11713,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The same window's totals, summed in the object that counted them, for the owner-only
+   * `GET /api/debug/rows/all` route: fifty sessions' reports would be a lot of data to hand back
+   * only to add it up, so the aggregate asks for the sum instead and never moves a report.
+   */
+  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsTotals> {
+    this.sessionOnly();
+
+    return reportTotals(await this.rows.report(hours, at));
+  }
+
+  /**
    * Every object's rows for the owner-only `GET /api/debug/rows/all` route: this object's own
    * report, one entry per session object `owner` recorded a home for (newest first, at most
    * `ROWS_ALL_CAP` of them, so `truncated` says what was left out), and the grand total over all of
@@ -11755,18 +11790,29 @@ export class Agent extends DurableObject<Env> {
       .sort((a, b) => (updatedAt.get(b) ?? 0) - (updatedAt.get(a) ?? 0) || a.localeCompare(b));
   }
 
-  /** One session object's totals for `rows/all`, or the error it answered with. */
+  /**
+   * One session object's totals for `rows/all`, or the error it answered with: the object sums its
+   * own report, so only a few numbers cross the RPC boundary (never the report itself, whose keys
+   * list can be large), and a deadline means one object that never answers cannot hold the route
+   * open. Both a timeout and a rejection are listed, exactly as a failed read is.
+   */
   private async sessionRows(id: string, hours: number, at: number): Promise<RowsAllSession> {
     try {
-      const report = await this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsReport(
-        hours,
-        at,
+      const totals = await deadline(
+        this.sessionTotals(id, hours, at),
+        ROWS_ALL_TIMEOUT_MS,
+        `the session object for \`${id}\``,
       );
 
-      return { id, totals: reportTotals(report) };
+      return { id, totals };
     } catch (error) {
       return { id, error: exceptionDetails(error).message };
     }
+  }
+
+  /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
+  private sessionTotals(id: string, hours: number, at: number): Promise<RowsTotals> {
+    return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 
   transcript(id: string) {
