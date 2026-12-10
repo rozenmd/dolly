@@ -18,16 +18,15 @@ import { asPublicId, sessionObjectNameOf } from "./session-id";
  * The first test records what `owner` really does for one worker spawn — its own key-value puts and
  * the RPCs it makes into the child's object, in call order — and compares that with the sequence
  * measured on main (ddefc66) with the same probe: one put of five keys, `adopt`, `begin`,
- * `published`, and nothing else. The storage spies are installed on the runtime's storage prototype,
- * which every object shares, and compare the storage instance the call is made on, so only `owner`'s
- * own writes are recorded: the child object's writes are its own and are covered by
+ * `published`, and nothing else. The storage spies are installed on `owner`'s own storage instance,
+ * so only `owner`'s writes are recorded: the child object's writes are its own and are covered by
  * test/session-object.test.ts.
  *
- * The rest is the kind: a session object states what it is in its facts push, `owner` writes the
- * directory record's `kind` from that rather than assuming it, and doing so costs the push no
- * storage operation (the existing counts in test/session-directory.test.ts are asserted here again
- * for a push that states its kind). Real Durable Objects and real storage throughout; the model is
- * the fake provider.
+ * The rest is the kind: a session object states what it is in its facts push, and `owner` writes the
+ * directory record's `kind` from that rather than assuming it. What the push costs is asserted in
+ * one place only, `test/session-directory.test.ts`, which measures a push that states its kind
+ * against main's budget (a first push 5 gets / 2 puts / 1 list, a later one 1 / 2 / 0). Real Durable
+ * Objects and real storage throughout; the model is the fake provider.
  */
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -326,43 +325,6 @@ it("writes the kind its session states, and records one this build does not know
     kind: "some-future-kind",
   });
   expect(await recordOf(newer)).toMatchObject({ kind: "worker" });
-});
-
-it("adds no storage operation to a push that states its kind", async () => {
-  const publicId = mintObjectSessionId();
-
-  await recordSpawn(publicId, "2");
-
-  const spies = await runInDurableObject(owner(), (_, state) => ({
-    get: vi.spyOn(state.storage, "get"),
-    put: vi.spyOn(state.storage, "put"),
-    list: vi.spyOn(state.storage, "list"),
-  }));
-
-  await push(publicId, 1, "worker");
-
-  // Measured on main (ddefc66) with the same warm-up, and asserted unmodified in
-  // test/session-directory.test.ts: a first push makes 5 gets, 2 puts and 1 list. The kind adds none
-  // — it is one more field of the value that push already writes.
-  expect({
-    get: spies.get.mock.calls.length,
-    put: spies.put.mock.calls.length,
-    list: spies.list.mock.calls.length,
-  }).toEqual({ get: 5, put: 2, list: 1 });
-
-  spies.get.mockClear();
-  spies.put.mockClear();
-  spies.list.mockClear();
-
-  await push(publicId, 2, "worker");
-
-  // A later push is main's too: one read, the facts put and the version bump. Its kind is not read
-  // and nothing is written for it.
-  expect({
-    get: spies.get.mock.calls.length,
-    put: spies.put.mock.calls.length,
-    list: spies.list.mock.calls.length,
-  }).toEqual({ get: 1, put: 2, list: 0 });
 });
 
 it("carries the kind from the creation, through the adoption, to the record", async () => {

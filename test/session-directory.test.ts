@@ -135,8 +135,8 @@ function recordSpawn(publicId: PublicSessionId, parent: string) {
   );
 }
 
-/** One facts push, as a session object's own loop sends it. */
-function push(publicId: PublicSessionId, seq: number) {
+/** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
+function push(publicId: PublicSessionId, seq: number, kind?: string) {
   return owner().sessionFacts({
     publicId,
     seq,
@@ -149,6 +149,7 @@ function push(publicId: PublicSessionId, seq: number) {
     },
     running: false,
     at: Date.now(),
+    ...(kind !== undefined && { kind }),
   });
 }
 
@@ -512,7 +513,9 @@ it("adds no storage operation to a session object's first push", async () => {
 
   const spies = await countStorage();
 
-  await push(id, 1);
+  // The push states its kind, as a session object's own loop does: one field more in the value the
+  // push already writes, and no storage operation more for it (the one budget test for a push).
+  await push(id, 1, "worker");
 
   // Measured on main (b853204) with the same warm-up: a first push makes 5 gets, 2 puts and 1 list
   // (the prefix read, the facts put and the list version it bumps). The record adds none — it is one
@@ -527,7 +530,7 @@ it("adds no storage operation to a session object's first push", async () => {
   spies.put.mockClear();
   spies.list.mockClear();
 
-  await push(id, 2);
+  await push(id, 2, "worker");
 
   // A later push is main's too: one read, the facts put and the version bump, and nothing written
   // for the record.
