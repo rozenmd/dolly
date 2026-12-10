@@ -1432,6 +1432,7 @@ export class Agent extends DurableObject<Env> {
 
     // A public id in another case names the same session: every stored key is canonical.
     const sessionId = canonicalSessionId(id);
+
     const alias = isLocalConversationId(sessionId)
       ? await this.ctx.storage.get<string>(`session-alias:${sessionId}`)
       : undefined;
