@@ -266,6 +266,7 @@ import {
   agentGitIdentityEnv,
   commitAttributionPrompt,
   githubNoreplyIdentity,
+  type GitIdentity,
 } from "./git-identity";
 import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
@@ -447,7 +448,7 @@ import {
   FALLBACK_ENTRY,
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
-import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
+import { BORROWED_GITHUB_TTL_MS, BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
@@ -1400,13 +1401,32 @@ export class Agent extends DurableObject<Env> {
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
 
+    /**
+     * The signed-in owner's public identity cannot change once claimed (GitHubAuth refuses a
+     * second account), so one answer serves every shell command and prompt. A null answer — nobody
+     * has signed in yet — is retried after the borrowed App's window, so a later sign-in is seen.
+     */
+    let coauthor: { at: number; value: GitIdentity | null } | undefined;
+
     return {
       credential: (providerId) => owner().ownerCredential(providerId),
       connected: () => owner().ownerConnected(),
       defaults: () => owner().ownerDefaults(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
-      coauthor: () => owner().ownerCoauthor(),
+      coauthor: async () => {
+        if (
+          coauthor !== undefined &&
+          (coauthor.value !== null || Date.now() - coauthor.at < BORROWED_GITHUB_TTL_MS)
+        )
+          return coauthor.value;
+
+        const value = await owner().ownerCoauthor();
+
+        coauthor = { at: Date.now(), value };
+
+        return value;
+      },
     };
   }
 
@@ -2985,6 +3005,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
   ownerGitHub() {
     this.ownerOnly();
+    this.rows.count("ownerServices.github");
 
     return this.localOwnerServices().github();
   }
@@ -2992,6 +3013,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
   ownerCoauthor() {
     this.ownerOnly();
+    this.rows.count("ownerServices.coauthor");
 
     return this.localOwnerServices().coauthor();
   }

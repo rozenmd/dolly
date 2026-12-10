@@ -1434,6 +1434,7 @@ function makeGitHub(
           tokens.clear();
           commentSnapshots.clear();
           lastComments.clear();
+          known = undefined;
 
           return { accounts: allowed };
         }),

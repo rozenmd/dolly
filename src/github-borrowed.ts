@@ -61,18 +61,37 @@ function withoutSecrets(state: GitHubAppState): GitHubAppState {
   );
 
   const webhook = Schema.decodeUnknownOption(SessionWebhook)(state["github:webhook"]);
+  const reduced: Partial<Record<GitHubAppKey, Schema.Json>> = {};
 
-  return {
-    ...state,
-    ...(Option.isSome(connected) && {
-      // SAFETY: decoded from JSON storage, and every field of the reduced App is JSON.
-      "github:connected": connected.value as Schema.Json,
-    }),
-    ...(Option.isSome(webhook) && {
-      // SAFETY: decoded from JSON storage, and every field of the reduced profile is JSON.
-      "github:webhook": webhook.value as Schema.Json,
-    }),
-  };
+  for (const key of GITHUB_APP_KEYS) {
+    const value = state[key];
+
+    if (value === undefined) continue;
+
+    // A key that no longer decodes is dropped rather than passed through: a value this function
+    // cannot reduce is exactly the one that may still carry the secret it removes.
+    if (key === "github:connected") {
+      if (Option.isSome(connected)) {
+        // SAFETY: decoded from JSON storage, and every field of the reduced App is JSON.
+        reduced[key] = connected.value as Schema.Json;
+      }
+
+      continue;
+    }
+
+    if (key === "github:webhook") {
+      if (Option.isSome(webhook)) {
+        // SAFETY: decoded from JSON storage, and every field of the reduced profile is JSON.
+        reduced[key] = webhook.value as Schema.Json;
+      }
+
+      continue;
+    }
+
+    reduced[key] = value;
+  }
+
+  return reduced;
 }
 
 /** The App state `owner` holds, read in one batched storage call for the RPC that lends it. */

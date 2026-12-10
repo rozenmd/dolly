@@ -1076,3 +1076,58 @@ it("stops serving a private conversation's cursor pages once its account is revo
 
   if (!second.ok) expect(second.message).toContain("GitHub repository owner is not allowed");
 });
+
+it("borrows the commit identity once for repeated shell environments", async () => {
+  await connectOwnerApp();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("auth:owner", { id: 42, login: "example" }),
+  );
+
+  mockFetch(async (input) => {
+    if (new URL(String(input)).pathname.startsWith("/users/")) return Response.json({ id: 99 });
+
+    throw new Error("a shell environment needs no model request");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const first = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["agentGitEnv"](),
+  );
+
+  const second = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["agentGitEnv"](),
+  );
+
+  expect(second).toEqual(first);
+
+  const calls = await runInDurableObject(owner(), (agent) => agent["rows"].snapshot().calls);
+
+  // The App snapshot is cached and the identity is memoized: two shell environments, one of each
+  // RPC, not one per command.
+  expect(calls["ownerServices.github"]).toBe(1);
+  expect(calls["ownerServices.coauthor"]).toBe(1);
+});
+
+it("drops a borrowed App key it cannot reduce", async () => {
+  // A stored App that no longer decodes must not be lent with its secrets intact.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "github:connected": {
+        app: { id: "not-a-number", pem: "unreduced", webhook_secret: WEBHOOK_SECRET },
+      },
+      "github:webhook": { secret: WEBHOOK_SECRET },
+    }),
+  );
+
+  const { stub } = spawned();
+  const lent = await owner().ownerGitHub();
+
+  expect(lent).not.toHaveProperty("github:connected");
+  expect(lent).not.toHaveProperty("github:webhook");
+  expect(JSON.stringify(lent)).not.toContain(WEBHOOK_SECRET);
+  expect(await stub.githubStatus()).toEqual({ connected: false });
+});
