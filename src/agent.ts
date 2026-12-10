@@ -6785,17 +6785,6 @@ export class Agent extends DurableObject<Env> {
     if (!READ_ONLY_WORKSPACE_ACTIONS.has(input.action) && (await this.isReadOnly(id)))
       return { ok: false, code: "read_only", message: READ_ONLY_REFUSAL };
 
-    // One action stays refused in a session object: it publishes the branch in its first half and
-    // opens the pull request in its second, and no test in this change exercises both halves from a
-    // session object. Refusing before the push means a caller never publishes a branch for a pull
-    // request that then cannot be opened; `push` is a separate action and the `github` tool opens a
-    // pull request for a branch that is already there.
-    if (this.role === "session" && input.action === "open_pull_request")
-      return {
-        error:
-          "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
-      };
-
     if (input.action === "diagnostics" || input.action === "restart") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
       const active = activeWorkspace(state, this.publicIdFor(id));
@@ -6941,6 +6930,17 @@ export class Agent extends DurableObject<Env> {
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return { error: "Session not found" };
+
+    // A route-only refusal: opening a pull request publishes the branch in its first half and opens
+    // the pull request in its second, and nothing exercises both halves over this route from a
+    // session object. The `workspace` tool calls `runWorkspace` directly, and its open works in a
+    // session object with the App state `owner` lends it, so refusing here leaves that action as it
+    // is rather than taking it away. `push` and the `github` tool are the two halves separately.
+    if (this.role === "session" && input.action === "open_pull_request")
+      return {
+        error:
+          "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
+      };
 
     return this.runWorkspace(conversation.value.id, input);
   }

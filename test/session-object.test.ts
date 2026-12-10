@@ -750,16 +750,25 @@ it("serves the queue, the scheduler, the wait and the workspace from its own con
   expect(await stub.workspace(other, { action: "status" })).toEqual({ error: "Session not found" });
 }, 30_000);
 
-it("changes its own checkout with the App state owner lends it", async () => {
+it("checks out, attaches and opens a pull request with the App state owner lends it", async () => {
   await connectOwnerApp();
 
   // The GitHub half of these actions: the App signs its own JWTs from the borrowed snapshot and
   // takes an installation token for itself, as `owner` would.
-  mockFetch(async (input) => {
+  const creates: Array<{
+    head?: string;
+    base?: string;
+    title?: string;
+    body?: string;
+    draft?: boolean;
+  }> = [];
+
+  mockFetch(async (input, init) => {
     const url = new URL(String(input));
 
-    if (url.pathname === "/app/installations")
-      return Response.json([{ id: 7, account: { login: "example" } }]);
+    if (url.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
     if (url.pathname === "/app/installations/7/access_tokens")
       return Response.json({
@@ -767,10 +776,16 @@ it("changes its own checkout with the App state owner lends it", async () => {
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
 
-    // The installation that owns the repository, and the repository's default branch.
-    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+    if (url.pathname.endsWith("/pulls") && init?.method === "POST") {
+      creates.push(JSON.parse(String(init.body)));
 
-    if (url.pathname.startsWith("/repos/")) return Response.json({ default_branch: "main" });
+      return Response.json({ number: 428, html_url: "https://example.test/pull/428" });
+    }
+
+    // The repository's default branch, and a private one so the public-write gate stays out of the
+    // way of what this test is about.
+    if (url.pathname.startsWith("/repos/"))
+      return Response.json({ default_branch: "main", private: true });
 
     throw new Error(`unexpected GitHub request ${url.pathname}`);
   });
@@ -782,11 +797,10 @@ it("changes its own checkout with the App state owner lends it", async () => {
   // The container is the only simulated boundary: it records the sandbox each action prepared and
   // the commands it would have run, and nothing reaches a real container.
   const prepared: string[] = [];
-  const ran: string[] = [];
+  const ran: Array<{ sandbox: string; command: string }> = [];
 
   await runInDurableObject(stub, (agent) => {
-    // SAFETY: checkout and attach call only prepareSettled() on the sandbox stub, and the refusal
-    // for open_pull_request comes before any call at all.
+    // SAFETY: these actions call only prepareSettled() and run() on the sandbox stub.
     vi.spyOn(agent["env"].SANDBOX, "getByName").mockImplementation(
       (sandboxName: string) =>
         ({
@@ -796,7 +810,7 @@ it("changes its own checkout with the App state owner lends it", async () => {
             return { prepared: { setup: { state: "ready", updatedAt: 0 } } };
           },
           run: async (command: string) => {
-            ran.push(command);
+            ran.push({ sandbox: sandboxName, command });
 
             return { exitCode: 0, stdout: "", stderr: "" };
           },
@@ -812,17 +826,19 @@ it("changes its own checkout with the App state owner lends it", async () => {
     sandboxId: publicId,
   });
 
+  expect(prepared).toEqual([publicId]);
+
   expect(
     await stub.workspace(publicId, { action: "attach", repository: "example/unique" }),
-  ).toMatchObject({
-    repository: "example/unique",
-    sandboxId: `${publicId}:repo:example/unique`,
-  });
+  ).toMatchObject({ repository: "example/unique", sandboxId: `${publicId}:repo:example/unique` });
 
-  expect(prepared).toEqual([publicId, `${publicId}:repo:example/unique`]);
+  expect(prepared.at(-1)).toBe(`${publicId}:repo:example/unique`);
 
-  // Opening a pull request still refuses before its push, so a caller never publishes a branch for
-  // a pull request this route cannot open. Nothing ran in a sandbox.
+  await stub.workspace(publicId, { action: "checkout", repository });
+
+  // Opening a pull request from this route stays refused for a session object, before its push: no
+  // test exercises both halves over this route from one, and a caller is not left with a published
+  // branch and no pull request. Nothing ran in a container.
   expect(
     await stub.workspace(publicId, { action: "open_pull_request", title: "Fix", body: "Details" }),
   ).toEqual({
@@ -830,6 +846,42 @@ it("changes its own checkout with the App state owner lends it", async () => {
       "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
   });
   expect(ran).toEqual([]);
+
+  // The model's `workspace` tool calls `runWorkspace` directly rather than this route, and keeps
+  // the action it has: both halves run, the push from this session's own sandbox and the pull
+  // request from the borrowed App's installation token.
+  expect(
+    await runInDurableObject(stub, (agent) =>
+      agent["runWorkspace"](agent["adopted"]!.conversation, {
+        action: "open_pull_request",
+        title: "Fix",
+        body: "Details",
+      }),
+    ),
+  ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 428, draft: true } });
+
+  expect(ran).toEqual([
+    { sandbox: publicId, command: `git push origin HEAD:'refs/heads/dolly/session-${publicId}'` },
+  ]);
+  expect(creates).toEqual([
+    {
+      head: `dolly/session-${publicId}`,
+      base: "main",
+      title: "Fix",
+      body: "Details",
+      draft: true,
+    },
+  ]);
+
+  // What a session object records for itself once a pull request is open: the link that lets it,
+  // its parent and the chief change the draft state afterwards, and its own PR's checks watch.
+  const recorded = await runInDurableObject(stub, async (agent, state) => ({
+    owner: await state.storage.get<number>(`pr-owner:${repository}#428`),
+    created: await state.storage.get(`session-created-pr:${agent["adopted"]!.conversation}`),
+  }));
+
+  expect(recorded.owner).toBeDefined();
+  expect(recorded.created).toMatchObject({ repository, number: 428 });
 
   // Lending, not copying: the App configuration stays in `owner`'s storage.
   expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
