@@ -86,7 +86,11 @@ function factsFor(
 
 /** One accepted push, and the facts `owner` stored for it. */
 async function push(publicId: string, seq: number, title = "A worker in its own object") {
-  expect(await owner().sessionFacts(factsFor(publicId, seq, title))).toEqual({ stored: true });
+  // The stop's wake step ran and found nothing to wake, so the answer carries `woke` too.
+  expect(await owner().sessionFacts(factsFor(publicId, seq, title))).toEqual({
+    stored: true,
+    woke: true,
+  });
 
   return runInDurableObject(owner(), (_, state) =>
     state.storage.get<SessionFacts>(remoteFactsKey(publicId)),
