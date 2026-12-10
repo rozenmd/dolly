@@ -123,6 +123,8 @@ export class BorrowedMcpStore implements McpStore {
   readonly writable = false;
   private cached: { at: number; state: BorrowedMcpState } | undefined;
   private loading: Promise<BorrowedMcpState> | undefined;
+  /** Bumped by `invalidate`, so a load that started before it cannot cache an older copy. */
+  private generation = 0;
   /** Tool listings this object listed itself: memory only, expired by `TOOLS_TTL_MS` in mcp.ts. */
   private readonly catalog = new Map<string, ToolList>();
   /** Header values and tokens this object has held, for redaction: memory only, never cleared. */
@@ -197,6 +199,7 @@ export class BorrowedMcpStore implements McpStore {
 
   /** Drop the copy, so the next read asks `owner` again: nothing stale is served or re-sent. */
   invalidate(): void {
+    this.generation += 1;
     this.cached = undefined;
   }
 
@@ -232,10 +235,15 @@ export class BorrowedMcpStore implements McpStore {
   }
 
   private reload(): Promise<BorrowedMcpState> {
+    const generation = this.generation;
+
     const loading = this.load()
       .then((state) => {
-        this.cached = { at: this.now(), state };
         this.rememberState(state);
+
+        // A copy dropped while this load was in flight (a refused token, a failed refresh) is
+        // not cached again: the next read asks `owner` rather than trusting what came back.
+        if (generation === this.generation) this.cached = { at: this.now(), state };
 
         return state;
       })

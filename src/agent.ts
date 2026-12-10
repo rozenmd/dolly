@@ -328,6 +328,7 @@ import {
 import {
   AddMcpServer,
   McpConnections,
+  type McpGrant,
   McpToolInput,
   MCP_NAME,
   MCP_TOOL_NAME,
@@ -3425,11 +3426,11 @@ export class Agent extends DurableObject<Env> {
    * under the per-server lock `owner` already holds, answered with the fresh token and nothing
    * else. A name that could not be a server never reaches storage.
    */
-  ownerMcpRefresh(name: string) {
+  async ownerMcpRefresh(name: string): Promise<McpGrant | undefined> {
     this.ownerOnly();
     this.rows.count("ownerServices.mcpRefresh");
 
-    return MCP_NAME.test(name) ? this.localOwnerServices().mcpRefresh(name) : undefined;
+    return MCP_NAME.test(name) ? await this.localOwnerServices().mcpRefresh(name) : undefined;
   }
 
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
