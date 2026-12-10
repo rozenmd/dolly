@@ -223,15 +223,19 @@ it("keeps a parentless web session's own workspace on every row it serves", asyn
   expect(route).toEqual(JSON.parse(JSON.stringify(fromOwner)));
 }, 40_000);
 
-it("groups a spawned worker in its parentless parent's workspace, and ignores the worker's own push", async () => {
+it("groups a worker of a parentless session in its workspace, and ignores the worker's own push", async () => {
   const parent = await createWebSession();
   const parentFacts = await pushed(parent);
   const workspace = parentFacts?.row.workspaceId;
 
   expect(workspace).toEqual(expect.any(String));
 
-  // A worker spawned by it, recorded the way the spawn path records one: a home and a
-  // `child-parent:` naming the parent. Nothing writes a `session-origin:` for a worker.
+  // The edge a spawn from the parent would write: a home and a `child-parent:` naming it, and
+  // nothing else (a worker has no origin record). The records are written directly because a spawn
+  // *from* a session `owner` created itself does not work yet: its object adopts with no parent
+  // depth, so `createChildForSessionObject` refuses the `depth: 0` a spawn from it sends
+  // (agent.ts). The merge is what this test is about — the path that produces the edge once it can
+  // is a later change — and the push below goes through the real facts boundary.
   const worker = mintObjectSessionId();
 
   await runInDurableObject(owner(), (_, state) =>
