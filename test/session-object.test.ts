@@ -488,7 +488,7 @@ it("offers an adopted session its own children, and records no second conversati
   // is created here either way.
   expect(
     await stub.spawnChild(publicId, { content: "Do it", requestId: crypto.randomUUID() }),
-  ).toMatchObject({ error: expect.stringContaining("is not a session in its own object") });
+  ).toMatchObject({ error: expect.stringContaining("does not live in an object of its own") });
 
   expect(await conversations(name)).toHaveLength(1);
 });

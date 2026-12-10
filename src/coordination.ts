@@ -102,7 +102,7 @@ const REMOTE_STATUS_LOOKUPS = 10;
  * How many remote children one cancel_task stops at a time: each is a round trip to another
  * object, so they go in batches of this many, and the cancel still reaches every one of them.
  */
-const REMOTE_STOP_LOOKUPS = 10;
+export const REMOTE_STOP_LOOKUPS = 10;
 
 /**
  * A session's Children document keeps at most this many children, and at most CHILDREN_BYTES of

@@ -46,6 +46,7 @@ import {
   Coordination,
   indexSession,
   isWorking,
+  REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
   transcriptTail,
@@ -1231,6 +1232,9 @@ export class Agent extends DurableObject<Env> {
     worker: (id) => this.spawnedWorker(id),
     // A worker's report to its parent when the parent lives in another object: `owner` writes it.
     report: () => this.parentReport(),
+    // A repository other than the parent's must be one the GitHub App can reach. A session object
+    // borrows the owner's App state (github-borrowed.ts), so the same resolution runs in either
+    // role, against the one App the deployment has.
     repository: (name) =>
       Effect.runPromise(
         Effect.flatMap(GitHub, (github) =>
@@ -1419,6 +1423,31 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "session") return;
 
     throw new Error("session object only");
+  }
+
+  /**
+   * The name this object's session claims when it asks `owner` about a child: the public id it was
+   * spawned under, which `owner` compares with the child's recorded parent before forwarding.
+   */
+  private callerName() {
+    const own = this.adopted?.publicId;
+
+    if (own === undefined) throw new Error("This object hosts no session");
+
+    return own;
+  }
+
+  /**
+   * Whether `childPublicId` names a session this one spawned: the `child-parent:` edge this object
+   * wrote when it created it, in its own storage. The one check a relayed report or notice from a
+   * child can be given, since Durable Object RPC carries no caller identity.
+   */
+  private async spawnedByThis(childPublicId: string) {
+    const own = this.adopted?.publicId;
+
+    if (own === undefined) return false;
+
+    return (await this.ctx.storage.get<string>(remoteParentKey(childPublicId))) === own;
   }
 
   /** The conversation this object hosts, for the calls that write into it (role `session`). */
@@ -1898,16 +1927,27 @@ export class Agent extends DurableObject<Env> {
 
     if (decoded === undefined) return { error: "A spawn needs a task, a parent and a model" };
 
-    const spawned = await this.ctx.storage.get<string>(remoteParentKey(decoded.parentPublicId));
+    const claimed = decoded.parentPublicId;
+    const home = await this.ctx.storage.get<string>(homeKey(claimed));
 
-    if (spawned === undefined)
+    // The fact that matters: `owner` recorded an object of its own for the claimed parent. A session
+    // `owner` hosts itself has no home, so nothing can spawn under its name from a session object.
+    if (home !== sessionObjectName(claimed))
       return {
-        error: `\`${decoded.parentPublicId}\` is not a session in its own object, so it cannot spawn from there.`,
+        error: `\`${claimed}\` does not live in an object of its own, so it cannot spawn from there.`,
       };
+
+    // A session object is at least one hop from a human-created session, so its child's create says
+    // at least one. A smaller (or missing) depth is not a session object's, and must not read as 0.
+    if (!(decoded.depth >= 1))
+      return { error: "A session in its own object spawns from at least one hop out." };
 
     // SAFETY: the parent's own `Coordination` built the workspace document it sent; `Schema.Unknown`
     // keeps this boundary from re-deriving a shape it would then have to own.
-    return this.createRemoteChild({
+    //
+    // Through the same permit `owner`'s own spawns take: the spawn key is read before it is
+    // written, so two concurrent creates for one key mint one child, and the loser answers it.
+    return this.createRemoteSession({
       ...decoded,
       workspace: decoded.workspace as RemoteChildConfig,
     });
@@ -2095,7 +2135,11 @@ export class Agent extends DurableObject<Env> {
     message: { requestId: string; content: string },
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     if (this.role === "session")
-      return this.env.AGENT.getByName("owner").remoteChildDeliver(publicId, message);
+      return this.env.AGENT.getByName("owner").remoteChildDeliver(
+        this.callerName(),
+        publicId,
+        message,
+      );
 
     const stub = await this.homeStub(publicId);
 
@@ -2118,7 +2162,12 @@ export class Agent extends DurableObject<Env> {
     options: { stateOnly?: boolean } = {},
   ): Promise<RemoteStatus> {
     if (this.role === "session")
-      return this.env.AGENT.getByName("owner").remoteChildStatus(publicId, lines, options);
+      return this.env.AGENT.getByName("owner").remoteChildStatus(
+        this.callerName(),
+        publicId,
+        lines,
+        options,
+      );
 
     // A status read is two RPCs and some key-value reads, and no statement the meter's SQL sees.
     this.rows.count("remoteStatus");
@@ -2133,7 +2182,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async stopRemote(publicId: string): Promise<{ ok: boolean }> {
-    if (this.role === "session") return this.env.AGENT.getByName("owner").remoteChildStop(publicId);
+    if (this.role === "session")
+      return this.env.AGENT.getByName("owner").remoteChildStop(this.callerName(), publicId);
 
     const stub = await this.homeStub(publicId);
 
@@ -2143,32 +2193,53 @@ export class Agent extends DurableObject<Env> {
   /**
    * The three calls a session object makes about a child it spawned, relayed through `owner`: the
    * parent's own object holds the child's registry entry, but `owner` is the directory — the only
-   * object that knows which object hosts the child — so it looks the home up and forwards. Each is
-   * one key read and one RPC, with nothing written here.
+   * object that knows which object hosts the child — so it looks the home up and forwards.
+   *
+   * Durable Object RPC carries no caller identity, so the caller's claimed public id is checked
+   * against the parent `owner` recorded for the child (`child-parent:`, one key read) before
+   * anything is forwarded: a session object can only ever reach the children it spawned.
    */
   async remoteChildStatus(
+    parentPublicId: string,
     publicId: string,
     lines: number,
     options?: { stateOnly?: boolean },
   ): Promise<RemoteStatus> {
     this.ownerOnly();
 
+    if (!(await this.childOfParent(parentPublicId, publicId)))
+      throw new Error(`\`${publicId}\` was not spawned by \`${parentPublicId}\`.`);
+
     return this.remoteStatus(publicId, lines, options ?? {});
   }
 
   async remoteChildDeliver(
+    parentPublicId: string,
     publicId: string,
     message: { requestId: string; content: string },
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     this.ownerOnly();
 
+    if (!(await this.childOfParent(parentPublicId, publicId)))
+      return { ok: false, error: `\`${publicId}\` was not spawned by \`${parentPublicId}\`.` };
+
     return this.deliverToRemote(publicId, message);
   }
 
-  async remoteChildStop(publicId: string): Promise<{ ok: boolean }> {
+  async remoteChildStop(parentPublicId: string, publicId: string): Promise<{ ok: boolean }> {
     this.ownerOnly();
 
+    if (!(await this.childOfParent(parentPublicId, publicId))) return { ok: false };
+
     return this.stopRemote(publicId);
+  }
+
+  /**
+   * Whether `child` is a child of `parent` in `owner`'s own record. One key read, and the check
+   * every relayed call a session object makes about a child passes before anything moves.
+   */
+  private async childOfParent(parentPublicId: string, child: string) {
+    return (await this.ctx.storage.get<string>(remoteParentKey(child))) === parentPublicId;
   }
 
   /**
@@ -2310,6 +2381,11 @@ export class Agent extends DurableObject<Env> {
     if (decoded === undefined || conversation === undefined)
       return { ok: false as const, error: "This object hosts no session to report to" };
 
+    // The edge this object wrote when it spawned the child is the only sender check RPC can give:
+    // a report is accepted only from a session that names itself as one of this one's children.
+    if (!(await this.spawnedByThis(decoded.childPublicId)))
+      return { ok: false as const, error: "That session is not one this one spawned." };
+
     return this.writeChildReport(conversation, decoded);
   }
 
@@ -2328,6 +2404,10 @@ export class Agent extends DurableObject<Env> {
 
     if (decoded === undefined || conversation === undefined)
       return { ok: false, retry: false, error: "This object hosts no session to notify" };
+
+    // As for a report: only a session this one spawned can tell it a run of its failed.
+    if (!(await this.spawnedByThis(decoded.childPublicId)))
+      return { ok: false, retry: false, error: "That session is not one this one spawned." };
 
     const notice = await this.coordination.notifyRemoteParentOfFailedRun({
       parent: conversation.id,
@@ -2845,38 +2925,62 @@ export class Agent extends DurableObject<Env> {
           stopped = true;
         }
 
+        // A worker whose turn already ended is not working: it is WAITING on what it spawned, and
+        // that wait is what would resume it the moment a child ends. So it goes before the children
+        // are stopped — otherwise the stop they hand down wakes this session straight back up with
+        // the wake it was still holding.
+        const waited = yield* attempt("session.stop.wait", () =>
+          this.ciWaiter.cancel(adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        if (waited !== undefined && !("error" in waited)) stopped = true;
+
         // Then the sessions under this one, which run in objects of their own: only the ones that
         // are running are stopped, and each stops its own children in turn — the same rule a
-        // cancelled subtree follows in `owner` (Coordination.cancel). A session object has no other
-        // kind of child: nothing can be created in this object but the session it hosts.
+        // cancelled subtree follows in `owner` (Coordination.cancel), with the same bounded round
+        // trips. A session object has no other kind of child: nothing can be created in this object
+        // but the session it hosts.
         const descendants = yield* attempt("session.stop.children", () =>
           remoteChildrenOf(this.harness, adopted.conversation, BACKGROUND_CONTEXT),
         );
 
         const remote = this.remoteSessions();
 
-        for (const child of descendants) {
-          const running = yield* attempt("session.stop.child_state", async () => {
-            try {
-              return (await remote.status(child, 1, { stateOnly: true })).state === "running";
-            } catch {
-              // Unreachable is unknown: try to stop it rather than leave a run behind.
-              return true;
-            }
-          });
+        for (let index = 0; index < descendants.length; index += REMOTE_STOP_LOOKUPS) {
+          const batch = descendants.slice(index, index + REMOTE_STOP_LOOKUPS);
 
-          if (!running) continue;
+          const states = yield* attempt("session.stop.child_state", () =>
+            Promise.all(
+              batch.map(async (child) => {
+                try {
+                  return (await remote.status(child, 1, { stateOnly: true })).state === "running";
+                } catch {
+                  // Unreachable is unknown: try to stop it rather than leave a run behind.
+                  return true;
+                }
+              }),
+            ),
+          );
 
-          const stoppedChild = yield* attempt("session.stop.child", async () => {
-            try {
-              return (await remote.stop(child)).ok;
-            } catch {
-              // A child that will not answer cannot be stopped from here; its own deadline remains.
-              return false;
-            }
-          });
+          const running = batch.filter((_, index) => states[index] === true);
 
-          if (stoppedChild) stopped = true;
+          if (running.length === 0) continue;
+
+          const results = yield* attempt("session.stop.child", () =>
+            Promise.all(
+              running.map(async (child) => {
+                try {
+                  return (await remote.stop(child)).ok;
+                } catch {
+                  // A child that will not answer cannot be stopped from here; its own deadline
+                  // remains.
+                  return false;
+                }
+              }),
+            ),
+          );
+
+          if (results.some(Boolean)) stopped = true;
         }
 
         return { ok: stopped };

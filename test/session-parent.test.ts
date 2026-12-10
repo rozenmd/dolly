@@ -83,6 +83,17 @@ async function occurrences(object: string, id: string, needle: string) {
   return text.split(needle).length - 1;
 }
 
+/** The message a throwing call answered with, or undefined when it answered. */
+async function refusal(call: Promise<unknown>) {
+  try {
+    await call;
+
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 /** A session `owner` created, as the composer would. */
 async function createSession() {
   const created = await owner().createSession({});
@@ -197,7 +208,8 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Do the grandchild's thing");
 
-  expect(grand.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  // A public id, never a conversation id: it is the only name the child has outside its object.
+  expect(grand.id).not.toMatch(/^\d+$/);
 
   // The grandchild has an object of its own, which adopted it.
   expect(await stored(sessionObjectName(grand.id), "session-home:adopted")).toMatchObject({
@@ -434,6 +446,218 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
 
   await expect.poll(() => working(sessionObjectName(grand.id)), { timeout: 20_000 }).toBe(false);
 }, 90_000);
+
+it("cancels a worker that had ended its turn and was waiting on its own child", async () => {
+  let calls = 0;
+
+  mockFetch(async (_input, init) => {
+    calls += 1;
+
+    // The worker's own first turn answers; its grandchild's first turn is held, so the worker has
+    // ended its turn and is waiting on a child that is still running.
+    if (calls === 2) {
+      await new Promise<void>((resolve) => {
+        const signal = init?.signal;
+
+        if (signal?.aborted) return resolve();
+
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+        setTimeout(resolve, 20_000);
+      });
+
+      return answer("Answered late");
+    }
+
+    return answer("Noted");
+  });
+
+  const worker = await remoteWorker();
+  const grand = await grandchild(worker, "Wait for me");
+
+  await expect
+    .poll(async () => (await owner().remoteFact(grand.id))?.running, { timeout: 15_000 })
+    .toBe(true);
+
+  const waited = await waitForTurn(sessionObjectName(worker.publicId), grand.id, 1);
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  const cancelled = await runInDurableObject(owner(), async (agent) => {
+    const conversation = await agent["ctx"].storage.get<number>(`session:${worker.parent}`);
+
+    // SAFETY: the alias `owner` wrote for the session it created is a Pi conversation id.
+    return Effect.runPromise(agent["coordination"].cancel(conversation as never, worker.publicId));
+  });
+
+  // The wait was the only thing this worker had left to run, and it counts as something to cancel.
+  expect(cancelled).toContain("Cancelled task");
+
+  const current = await runInDurableObject(home(worker.publicId), async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("no adoption");
+
+    return agent["ciWaiter"].current(adopted.conversation);
+  });
+
+  // The wait is gone, so the turn end this cancel handed down cannot wake it back up.
+  expect(current).toBeUndefined();
+  expect(
+    await occurrences(sessionObjectName(worker.publicId), worker.publicId, "[Session wait "),
+  ).toBe(0);
+  expect(await working(sessionObjectName(worker.publicId))).toBe(false);
+}, 60_000);
+
+it("asks owner to resolve a cross-repository spawn", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+
+  // No GitHub App is installed in this test Worker, so the resolution fails — but it is `owner`'s
+  // resolution that fails, and the spawn names the repository it could not use. Resolving against
+  // the session object's own (empty) storage would answer "This session can't start children in
+  // another repository" instead, which is the branch a session without a resolver takes.
+  const refused = await worker.stub.spawnChild(worker.publicId, {
+    content: "Work in another repository",
+    requestId: crypto.randomUUID(),
+    repo: "someone/elsewhere",
+  });
+
+  expect(refused).toMatchObject({
+    error: expect.stringContaining("Could not use someone/elsewhere"),
+  });
+
+  // Nothing of the child exists: a spawn refused before it was created registers no claim and no
+  // child of the worker's own.
+  const claims = await runInDurableObject(owner(), async (_, state) => [
+    ...(await state.storage.list({ prefix: `spawn:${worker.publicId}:` })).keys(),
+  ]);
+
+  expect(claims).toEqual([]);
+  expect(await worker.stub.children(worker.publicId)).toMatchObject({ total: 0 });
+}, 60_000);
+
+it("creates one child when two session-object creates race on one spawn key", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+
+  const input = {
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: worker.publicId,
+    model: "openai/gpt-6-luna",
+    prompt: "Only once",
+    contentDigest: undefined,
+    requestId: crypto.randomUUID(),
+    workspace: {
+      checkout: { kind: "none" as const },
+      keepsAskOwner: false,
+      start: {},
+      title: "Only once",
+    },
+    mode: "code",
+    depth: 1,
+  };
+
+  const [first, second] = await Promise.all([
+    owner().createChildForSessionObject(input),
+    owner().createChildForSessionObject(input),
+  ]);
+
+  expect(first).toEqual(second);
+
+  const claims = await runInDurableObject(owner(), async (_, state) => [
+    ...(await state.storage.list({ prefix: `spawn:${worker.publicId}:` })).keys(),
+  ]);
+
+  expect(claims).toHaveLength(1);
+  expect(await home(worker.publicId).children(worker.publicId)).toMatchObject({ total: 0 });
+}, 60_000);
+
+it("refuses a relayed call about a child the caller did not spawn", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+  const stranger = await grandchild(worker, "A child of the worker");
+
+  // A second session object, which spawned nothing: `owner` refuses to forward its claim about the
+  // worker's child, and the parent's own inbox refuses a report that is not from its child.
+  const other = await remoteWorker("Another worker");
+
+  const delivered = await owner().remoteChildDeliver(other.publicId, stranger.id, {
+    requestId: crypto.randomUUID(),
+    content: "hi",
+  });
+
+  expect(delivered).toMatchObject({
+    ok: false,
+    error: expect.stringContaining("was not spawned by"),
+  });
+  expect(await owner().remoteChildStop(other.publicId, stranger.id)).toEqual({ ok: false });
+
+  // A status read has no refusal shape, so it throws the same sentence instead.
+  expect(await refusal(owner().remoteChildStatus(other.publicId, stranger.id, 1))).toContain(
+    "was not spawned by",
+  );
+
+  // The receiving session checks its own edge too, for a caller that skips that check.
+  const report = await runInDurableObject(home(worker.publicId), async (agent) =>
+    agent["submitChildReport"]({
+      childPublicId: other.publicId,
+      requestId: crypto.randomUUID(),
+      message: "Not from a child of mine",
+    }),
+  );
+
+  expect(report).toMatchObject({ ok: false, error: expect.stringContaining("not one this one") });
+
+  const failed = await runInDurableObject(home(worker.publicId), (agent) =>
+    agent["submitChildRunFailed"]({
+      childPublicId: other.publicId,
+      runKey: "run-1",
+      error: "boom",
+    }),
+  );
+
+  expect(failed).toMatchObject({ ok: false, error: expect.stringContaining("not one this one") });
+}, 90_000);
+
+it("refuses a claimed depth that is not a session object's, and a parent with no home", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+
+  const input = {
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: worker.publicId,
+    model: "openai/gpt-6-luna",
+    prompt: "Too shallow",
+    requestId: crypto.randomUUID(),
+    workspace: {
+      checkout: { kind: "none" as const },
+      keepsAskOwner: false,
+      start: {},
+      title: "Too shallow",
+    },
+    mode: "code",
+    depth: 0,
+  };
+
+  expect(await owner().createChildForSessionObject(input)).toMatchObject({
+    error: expect.stringContaining("at least one hop"),
+  });
+
+  // A session `owner` hosts itself has no home, so nothing can spawn under its name from a session
+  // object — even when a create carries a plausible depth.
+  expect(
+    await owner().createChildForSessionObject({
+      ...input,
+      depth: 1,
+      parentPublicId: await createSession(),
+      spawnKey: crypto.randomUUID(),
+    }),
+  ).toMatchObject({ error: expect.stringContaining("does not live in an object of its own") });
+}, 60_000);
 
 it("refuses a spawn past the depth limit, in the parent's own words", async () => {
   mockFetch(async () => answer("Noted"));
