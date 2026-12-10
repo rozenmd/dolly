@@ -311,6 +311,7 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
   const heldA = new Promise<void>((resolve) => {
     releaseA = resolve;
   });
+
   const heldB = new Promise<void>((resolve) => {
     releaseB = resolve;
   });
@@ -335,6 +336,7 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
 
   const { parent, publicId, home } = await remoteChild();
   const child = env.AGENT.getByName(home);
+
   const state = () =>
     runInDurableObject(owner(), (agent) =>
       agent["remoteSessions"]()
@@ -424,6 +426,7 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
   const heldA = new Promise<void>((resolve) => {
     releaseA = resolve;
   });
+
   const heldB = new Promise<void>((resolve) => {
     releaseB = resolve;
   });
@@ -448,6 +451,7 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
 
   const { parent, publicId, home } = await remoteChild();
   const child = env.AGENT.getByName(home);
+
   const state = () =>
     runInDurableObject(owner(), (agent) =>
       agent["remoteSessions"]()
@@ -544,6 +548,8 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
   await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
   expect(await transcriptOf(owner(), parent)).toContain("Turn A finished");
   expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
+
+  releaseB();
 }, 60_000);
 
 it("wakes a wait registered on a remote child that is already idle, at once", async () => {
