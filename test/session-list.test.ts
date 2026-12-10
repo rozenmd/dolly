@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Anchor, SessionIndex } from "../src/coordination";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
@@ -277,9 +278,11 @@ it("redacts cached titles again when credentials change", async () => {
   const titled = async () => (await list()).find((session) => !session.chief)?.title;
 
   expect(await titled()).toBe(`Check ${key}`);
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:anthropic", { type: "api_key", key });
-  });
+  // Through the credential writer, as connecting a subscription stores one: that is what drops
+  // owner's in-memory redaction list (redaction-secrets.ts).
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key })),
+  );
   expect(await titled()).toBe("Check [redacted]");
 });
 
