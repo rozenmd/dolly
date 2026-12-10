@@ -516,7 +516,9 @@ export function githubDelivery({
                 const requestId = `review-handoff:${key}:${review.sha}`;
 
                 if (owner.kind === "remote") {
-                  if (content) remote = { publicId: owner.publicId, requestId, content, plan };
+                  if (!content) return done;
+
+                  remote = { publicId: owner.publicId, requestId, content, plan };
 
                   // Not `done`: the task stays open until the message is sent and recorded, in the
                   // second commit below (a terminal commit here would refuse the next one).
