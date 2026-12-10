@@ -134,6 +134,8 @@ class FakeRemote implements RemoteSessions {
   failure?: string;
   /** When set, `status` throws: a child whose object cannot be reached. */
   statusFailure?: string;
+  /** When set, `publish` throws: the child restarted before it could mark itself begun. */
+  publishFailure?: string;
   /** When set, `status` waits for it: a remote object slow to answer. */
   statusHeld?: Promise<void>;
   /** Called at the start of every `status`: a test's chance to land a facts push mid-read. */
@@ -223,6 +225,9 @@ class FakeRemote implements RemoteSessions {
 
   async publish(publicId: string) {
     this.calls.push("publish");
+
+    if (this.publishFailure) throw new Error(this.publishFailure);
+
     this.published.push(publicId);
   }
 }
@@ -493,6 +498,44 @@ it("creates the child in its own session object when the setting is on, and reco
 
   // Nothing was created here: the child's conversation, workspace and prompt are its own object's.
   expect(await conversationCount()).toEqual(before);
+});
+
+it("reports a failed publication, and the retry publishes the recorded child", async () => {
+  mockFetch(async () => answer("Ack"));
+
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  remote.publishFailure = "the child object restarted before it marked itself begun";
+
+  // The registry commit already happened, so this cannot answer success: the child would stay
+  // unlisted for good. The failure is the caller's to retry, with the same request id.
+  await expect(
+    withCoordination(
+      remote,
+      (coordination) => spawnFrom(coordination, conversation, "tool:publish-fail"),
+      depsFor(conversation),
+    ),
+  ).rejects.toThrow("the child object restarted before it marked itself begun");
+
+  expect(remote.creates).toHaveLength(1);
+  expect(await childrenOfParent(conversation)).toMatchObject({
+    "tool:publish-fail": { id: "remote-1", remote: true },
+  });
+
+  // The retry finds the recorded entry, publishes it, and starts no second child or first turn.
+  remote.publishFailure = undefined;
+
+  const retried = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:publish-fail"),
+    depsFor(conversation),
+  );
+
+  expect(retried).toMatchObject({ ok: true, taskId: "remote-1", remote: true });
+  expect(remote.creates).toHaveLength(1);
+  expect(remote.published).toEqual(["remote-1"]);
 });
 
 it("spawns remotely only from listed parents when the setting names an allowlist", async () => {

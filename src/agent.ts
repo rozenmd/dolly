@@ -2142,8 +2142,13 @@ export class Agent extends DurableObject<Env> {
    * Tell a session object its parent's children registry now holds it, so it may publish its
    * sidebar row. `Coordination` calls this right after that commit (and a retried spawn whose
    * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
-   * the sidebar. Best effort: a child that never hears it shows no row until the spawn is retried,
-   * never one its parent cannot list or cancel. Idempotent at the other end.
+   * the sidebar.
+   *
+   * A rejection is the spawn's to report, never swallowed here: the child may have restarted
+   * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
+   * good. The retried spawn finds the recorded entry and publishes again, with the first prompt
+   * still admitted once under its request id. A missing home is the one case with nothing to tell:
+   * the recorded id names no object, so there is no row to publish.
    */
   async publishRemote(publicId: string) {
     this.ownerOnly();
@@ -2152,7 +2157,7 @@ export class Agent extends DurableObject<Env> {
 
     if (!stub) return;
 
-    await stub.published().catch(() => undefined);
+    await stub.published();
   }
 
   /**

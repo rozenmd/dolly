@@ -224,11 +224,8 @@ async function createSession() {
 }
 
 /** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
-async function spawnChild(parent: string, content: string) {
-  const spawned = await owner().spawnChild(parent, {
-    content,
-    requestId: crypto.randomUUID(),
-  });
+async function spawnChild(parent: string, content: string, requestId = crypto.randomUUID()) {
+  const spawned = await owner().spawnChild(parent, { content, requestId });
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
@@ -739,6 +736,54 @@ it("refuses an invalid or over-long allowlist in setSessionObjects", async () =>
     );
   });
 });
+
+it("reports a failed publication, and the retry publishes the recorded child", async () => {
+  mockFetch(async () => answer("Ran once"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const requestId = crypto.randomUUID();
+
+  // Publication is the last spawn step: the child restarts before writing its begun mark.
+  const published = vi
+    .spyOn(Agent.prototype, "published")
+    .mockRejectedValueOnce(new Error("the child restarted before its begun mark"));
+
+  await expect(spawnChild(parent, "Do it once", requestId)).rejects.toThrow();
+
+  published.mockRestore();
+
+  // The parent's registry holds the child now, but the child never marked itself begun: no row
+  // appears (and never will without a retry), so the sidebar cannot show an orphan.
+  const listed = await owner().children(parent);
+  const publicId = listed?.children[0]?.id ?? "";
+
+  expect(publicId).not.toBe("");
+
+  const home = sessionObjectName(publicId);
+
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+
+  // The retry finds the recorded child, publishes it, and its first prompt is still admitted once.
+  expect(await spawnChild(parent, "Do it once", requestId)).toMatchObject({ id: publicId });
+  expect(await conversations(home)).toHaveLength(1);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
+    .toContain("Ran once");
+
+  const turns = await userTurns(home);
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toContain("Do it once");
+}, 40_000);
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
   mockFetch(async () => answer("Only once"));

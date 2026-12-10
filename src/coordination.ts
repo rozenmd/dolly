@@ -1650,7 +1650,8 @@ export class Coordination {
     if (!recorded.ok) return recorded;
 
     // The parent's registry holds the child now: tell it, so its begun session may publish its
-    // one sidebar row. Best effort and idempotent: a retried spawn publishes again.
+    // one sidebar row. A failure fails the spawn (the child is recorded, and a retry with the same
+    // request id publishes it without a second first turn); it is never reported as success.
     if (recorded.remote === true)
       yield* attempt("child.remote_publish", () => remote.publish(recorded.taskId));
 
