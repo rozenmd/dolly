@@ -432,6 +432,15 @@ it("pushes no row from a session that adopted and never began, until a retried s
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect(await userTurns(home)).toEqual([]);
 
+  // A restart of the never-begun object reads the same record and still pushes nothing: the
+  // start-up path must not undo what only `begin` turns on.
+  await abortAllDurableObjects();
+  await runInDurableObject(env.AGENT.getByName(home), () => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
+
   // The retried spawn converges on the child adoption recorded, runs its one first prompt, and
   // only now does its begun session push the one row the sidebar should show.
   expect(await create(input)).toEqual({ publicId });
