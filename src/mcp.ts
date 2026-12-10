@@ -30,17 +30,34 @@ import {
 } from "./mcp-codemode";
 import {
   type ListedTool,
+  McpHttpError,
   type McpSession,
   openMcpSession,
   type PriorDiscovery,
   withUserAgent,
 } from "./mcp-client";
+import type { McpStore } from "./mcp-borrowed";
 import { discoverMcpOauth, OauthDiscoveryError } from "./mcp-oauth-discovery";
 
-const SERVERS_KEY = "mcp:servers";
-const authKey = (name: string) => `mcp:auth:${name}`;
+/**
+ * The keys this state lives under: `owner`'s own storage, or the copy a session object borrows
+ * (mcp-borrowed.ts), which serves the same keys from memory.
+ */
+export const MCP_SERVERS_KEY = "mcp:servers";
+export const mcpAuthKey = (name: string) => `mcp:auth:${name}`;
+export const mcpToolsKey = (name: string) => `mcp:tools:${name}`;
 const pendingKey = (state: string) => `mcp:pending:${state}`;
-const toolsKey = (name: string) => `mcp:tools:${name}`;
+
+/** The server a per-server key belongs to, for a store that serves the keys itself. */
+export function mcpKeyName(key: string): { kind: "auth" | "tools"; name: string } | undefined {
+  for (const kind of ["auth", "tools"] as const) {
+    const prefix = `mcp:${kind}:`;
+
+    if (key.startsWith(prefix)) return { kind, name: key.slice(prefix.length) };
+  }
+
+  return undefined;
+}
 
 export const MCP_NAME = /^[a-z0-9][a-z0-9_-]{0,40}$/i;
 
@@ -78,28 +95,42 @@ export interface McpOauthStatus {
   manualToken: boolean;
 }
 
-interface Grant {
+/** One server's grant as MCP calls use it. A session object's borrowed copy has no refresh token. */
+export interface McpGrant {
   tokens: { accessToken: string; refreshToken?: string; expiresAt?: number };
   updatedAt: string;
   connectedBy?: string;
+  /**
+   * On a borrowed copy only: `owner` holds this grant's refresh token, so it can refresh it for
+   * the session object that asks (`OwnerServices.mcpRefresh`). The token itself never leaves
+   * `owner`.
+   */
+  refreshable?: true;
 }
 
-interface ServerAuth {
+/**
+ * The part of a server's stored record that reading a server and its grant needs: `owner`'s full
+ * record, or the reduced copy a session object borrows (no client id, endpoints or refresh token).
+ */
+export interface McpServerAuth {
   /** The McpServerEntry id this registration and grant belong to. */
   serverId: string;
   /** The server entry's epoch this record was written under; any other epoch is stale. */
   epoch: number;
   serverUrl: string;
+  shared?: McpGrant;
+}
+
+interface ServerAuth extends McpServerAuth {
   redirectUri: string;
   resource?: string;
   scopes?: string[];
   endpoints: { authorize: string; token: string; register?: string };
   clientId: string;
-  shared?: Grant;
 }
 
 /** A server's tools as last listed, bound like a grant to the server, URL and epoch. */
-interface ToolList {
+export interface ToolList {
   serverId: string;
   url: string;
   epoch: number;
@@ -177,6 +208,40 @@ export const McpToolInput = Schema.Struct({
 
 export const MCP_REFUSAL =
   "MCP servers use the owner's credentials, so they are only available in writable sessions the owner starts from the web app. Slack and GitHub sessions can be steered by other people, automatic reviews are read-only, and automation runs may use only the servers their automation lists.";
+
+/**
+ * What a spawned worker may use from the owner's MCP servers, resolved in `owner` from the parent
+ * it came from: the parent's origin decides whether MCP is available at all, and its automation
+ * run's `mcpServers` decides which servers. `false` means none, and a worker with no recorded
+ * scope resolves to `false` too: a session object cannot see its parent's origin or run.
+ */
+export type InheritedMcpScope = false | { allow?: readonly string[] };
+
+/**
+ * Which server a grant belongs to: what a refresh may answer for, and nothing else. A worker
+ * borrows a server by id, URL and epoch, and a refresh for a server that was removed and re-added
+ * under the same name must never be attached to the record it borrowed.
+ */
+export type McpServerBinding = Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">;
+
+/**
+ * A binding as it arrives at an RPC boundary: the three fields {@link sameServer} compares, as a
+ * schema. A caller's arguments are not typed at runtime, so `owner` decodes a refresh request
+ * before comparing anything — a malformed binding must answer "no grant", never throw inside
+ * `owner`.
+ */
+export const McpServerBindingSchema = Schema.Struct({
+  serverId: Schema.String,
+  epoch: Schema.Number,
+  serverUrl: Schema.String,
+});
+
+/**
+ * What a session object is told when it tries to change MCP servers or a grant: Settings is the
+ * only writer, because only there does the owner see and confirm what is saved and signed in to.
+ */
+export const MCP_SETTINGS_READ_ONLY =
+  "MCP servers are read-only in a session object: add, remove and connect them in Settings > Connections (or in a session the owner starts), where the owner signs in";
 
 export const MCP_UNAVAILABLE_PROMPT =
   "MCP servers are not available in this session: they use the owner's credentials and work only in writable sessions started from the web app, and in automation runs only for the servers their automation lists. Don't call the mcp tool here.";
@@ -376,6 +441,52 @@ function longerDescriptions(full: string) {
 
 const epochOf = (entry: McpServerEntry) => entry.epoch ?? 0;
 
+/**
+ * A stored record, only for the very server it was written for: same entry id, URL and epoch. A
+ * record left by a removed server, one whose URL changed, or one written before a Disconnect is
+ * stale and ignored.
+ */
+export function currentMcpRecord<T extends McpServerAuth>(
+  record: T | undefined,
+  entry: McpServerEntry | undefined,
+): T | undefined {
+  return record &&
+    entry !== undefined &&
+    record.serverId === entry.id &&
+    record.serverUrl === entry.url &&
+    record.epoch === epochOf(entry)
+    ? record
+    : undefined;
+}
+
+/** Whether a record is the server a caller borrowed: same id, URL and epoch. */
+export function sameServer(
+  record: Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">,
+  binding: McpServerBinding,
+) {
+  return (
+    record.serverId === binding.serverId &&
+    record.serverUrl === binding.serverUrl &&
+    record.epoch === binding.epoch
+  );
+}
+
+/**
+ * A grant as a session object may hold it: the access token it needs for calls, and `refreshable`
+ * in place of the refresh token, which stays in `owner`. Nothing else about the grant leaves.
+ */
+export function borrowableGrant(grant: McpGrant): McpGrant {
+  return {
+    tokens: {
+      accessToken: grant.tokens.accessToken,
+      ...(grant.tokens.expiresAt !== undefined && { expiresAt: grant.tokens.expiresAt }),
+    },
+    updatedAt: grant.updatedAt,
+    ...(grant.connectedBy !== undefined && { connectedBy: grant.connectedBy }),
+    ...(grant.tokens.refreshToken !== undefined && { refreshable: true as const }),
+  };
+}
+
 /** Whether a server is still the one an operation started on: same add, URL and epoch. */
 function unchanged(before: McpServerEntry, after: McpServerEntry | undefined) {
   return (
@@ -404,7 +515,11 @@ export class McpConnections {
   private readonly eras = new Map<string, PriorDiscovery>();
 
   constructor(
-    private readonly storage: DurableObjectStorage,
+    /**
+     * `owner`'s own storage, or the borrowed, memory-only copy a session object works over
+     * (mcp-borrowed.ts `McpStore`): the state is the same, the writes are not.
+     */
+    private readonly store: McpStore,
     private readonly discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS,
     private readonly programTimeoutMs = CODE_LIMITS.timeoutMs,
     /**
@@ -414,6 +529,11 @@ export class McpConnections {
      */
     private readonly changed: () => void = () => {},
   ) {}
+
+  /** Whether this object may change MCP servers and grants: only where Settings writes. */
+  private writable() {
+    if (this.store.writable === false) throw new Error(MCP_SETTINGS_READ_ONLY);
+  }
 
   /**
    * Run a write of the server map or a server's auth record, dropping the redaction list on both
@@ -431,12 +551,13 @@ export class McpConnections {
   }
 
   async servers(): Promise<Record<string, McpServerEntry>> {
-    return (await this.storage.get<Record<string, McpServerEntry>>(SERVERS_KEY)) ?? {};
+    return (await this.store.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY)) ?? {};
   }
 
   private async writeServers(servers: Record<string, McpServerEntry>) {
+    this.writable();
     this.statusCache = null;
-    await this.write(() => this.storage.put(SERVERS_KEY, servers));
+    await this.write(() => this.store.put(MCP_SERVERS_KEY, servers));
   }
 
   /**
@@ -444,12 +565,12 @@ export class McpConnections {
    * grant, including a rotated one. The redaction list is dropped around it.
    */
   private async writeAuth(name: string, auth: ServerAuth) {
-    await this.write(() => this.storage.put(authKey(name), auth));
+    await this.write(() => this.store.put(mcpAuthKey(name), auth));
   }
 
   /** Delete a server's auth record and tool list: the grant (a secret) goes with it. */
   private async removeAuth(name: string) {
-    await this.write(() => this.storage.delete([authKey(name), toolsKey(name)]));
+    await this.write(() => this.store.delete([mcpAuthKey(name), mcpToolsKey(name)]));
   }
 
   /**
@@ -457,25 +578,19 @@ export class McpConnections {
    * entry id, URL and epoch. A record left by a removed server, one whose URL changed, or one
    * written before a Disconnect is ignored.
    */
-  private async current(name: string) {
+  private async current<T extends McpServerAuth = McpServerAuth>(
+    name: string,
+  ): Promise<{ entry: McpServerEntry | undefined; auth: T | undefined }> {
     const entry = (await this.servers())[name];
 
     if (!entry) return { entry: undefined, auth: undefined };
-    const auth = await this.storage.get<ServerAuth>(authKey(name));
 
-    return {
-      entry,
-      auth:
-        auth &&
-        auth.serverId === entry.id &&
-        auth.serverUrl === entry.url &&
-        auth.epoch === epochOf(entry)
-          ? auth
-          : undefined,
-    };
+    return { entry, auth: currentMcpRecord(await this.store.get<T>(mcpAuthKey(name)), entry) };
   }
 
   async add(input: typeof AddMcpServer.Type): Promise<{ ok: true } | { error: string }> {
+    this.writable();
+
     const name = (input.name || "").trim();
 
     if (!MCP_NAME.test(name))
@@ -521,6 +636,7 @@ export class McpConnections {
   }
 
   async remove(name: string): Promise<{ ok: true } | { error: string }> {
+    this.writable();
     const servers = await this.servers();
 
     if (!servers[name]) return { error: `Server "${name}" not found` };
@@ -658,7 +774,7 @@ export class McpConnections {
     entry: McpServerEntry,
     redirectUri: string,
   ): Promise<ServerAuth> {
-    const { auth: current } = await this.current(name);
+    const { auth: current } = await this.current<ServerAuth>(name);
 
     if (current?.clientId && current.endpoints.authorize && current.redirectUri === redirectUri)
       return current;
@@ -685,7 +801,7 @@ export class McpConnections {
 
     // Discovery and registration are network round trips: the server may have been removed,
     // replaced or disconnected meanwhile, and only a fresh read of its record may be kept.
-    const { entry: after, auth: fresh } = await this.current(name);
+    const { entry: after, auth: fresh } = await this.current<ServerAuth>(name);
 
     if (!unchanged(entry, after))
       throw new Error(
@@ -713,6 +829,7 @@ export class McpConnections {
 
   /** Mint the authorize URL for a server. The callback lands on `origin`. */
   async startOauth(name: string, origin: string, connectedBy?: string): Promise<{ url: string }> {
+    this.writable();
     const entry = (await this.servers())[name];
 
     if (!entry) throw new Error(`Server "${name}" not found`);
@@ -722,7 +839,7 @@ export class McpConnections {
     const challenge = b64url(await sha256(verifier));
     const state = randomToken(24);
 
-    await this.storage.put(pendingKey(state), {
+    await this.store.put(pendingKey(state), {
       name,
       serverId: entry.id,
       epoch: epochOf(entry),
@@ -751,15 +868,16 @@ export class McpConnections {
 
   /** Whether a flow still targets the same server, registration and grant epoch. */
   private async flowCurrent(flow: PendingFlow) {
-    const { entry, auth } = await this.current(flow.name);
+    const { entry, auth } = await this.current<ServerAuth>(flow.name);
 
     return entry?.id === flow.serverId && entry && epochOf(entry) === flow.epoch ? auth : undefined;
   }
 
   /** Complete a flow from the callback redirect. Returns the server that got connected. */
   async completeOauth(state: string, code: string): Promise<{ name: string }> {
-    const flow = await this.storage.get<PendingFlow>(pendingKey(state));
-    await this.storage.delete(pendingKey(state));
+    this.writable();
+    const flow = await this.store.get<PendingFlow>(pendingKey(state));
+    await this.store.delete(pendingKey(state));
 
     if (!flow || Date.now() - flow.createdAt > PENDING_TTL_MS)
       throw new Error("This connect link expired. Start again from Connections.");
@@ -812,11 +930,12 @@ export class McpConnections {
   }
 
   async disconnect(name: string): Promise<boolean> {
+    this.writable();
     const servers = await this.servers();
     const entry = servers[name];
 
     if (!entry) return false;
-    const { auth } = await this.current(name);
+    const { auth } = await this.current<ServerAuth>(name);
     const had = auth?.shared !== undefined;
 
     // Every sign-in, registration or token check already running belongs to the old epoch and
@@ -836,6 +955,7 @@ export class McpConnections {
 
   /** Validate a pasted API token live, then store it as the server's grant. */
   async saveToken(name: string, token: string, connectedBy?: string) {
+    this.writable();
     const entry = (await this.servers())[name];
 
     if (!entry) throw new Error(`Server "${name}" not found`);
@@ -849,7 +969,7 @@ export class McpConnections {
 
     if (!checked.ok) throw new Error(checked.error);
     // Validation yielded: the server must still be the one the token was checked for.
-    const { entry: after, auth } = await this.current(name);
+    const { entry: after, auth } = await this.current<ServerAuth>(name);
 
     if (!unchanged(entry, after))
       throw new Error(
@@ -879,7 +999,7 @@ export class McpConnections {
     if (!auth?.shared) return undefined;
 
     if (needsRefresh(auth.shared)) {
-      await this.refresh(name);
+      await this.refreshGrant(name, auth);
       ({ auth } = await this.current(name));
     }
 
@@ -893,12 +1013,14 @@ export class McpConnections {
   }
 
   private refresh(name: string): Promise<void> {
+    this.writable();
+
     const running = this.refreshing.get(name);
 
     if (running) return running;
 
     const run = (async () => {
-      const { auth } = await this.current(name);
+      const { auth } = await this.current<ServerAuth>(name);
       const stored = auth?.shared;
 
       if (!auth || !stored?.tokens.refreshToken || !needsRefresh(stored)) return;
@@ -928,7 +1050,7 @@ export class McpConnections {
       // Provider text could echo the refresh token back, so only the status is reported.
       if (!response.ok || !res.access_token)
         throw new Error(`Token refresh for ${name} failed (HTTP ${response.status})`);
-      const { auth: current } = await this.current(name);
+      const { auth: current } = await this.current<ServerAuth>(name);
 
       // Removed, replaced, disconnected or reconnected meanwhile: that newer state wins.
       if (
@@ -953,6 +1075,45 @@ export class McpConnections {
     return run;
   }
 
+  /**
+   * Refresh one server's grant close to expiry. `owner` runs it in-process, under the lock every
+   * refresh of this server shares; a session object asks `owner` with one RPC, which is the only
+   * place its refresh token lives, and is answered with the fresh token (never the refresh token).
+   * An answer with nothing usable leaves the borrowed copy dropped (mcp-borrowed.ts), so the next
+   * call re-borrows instead of re-sending the same token for the rest of the window.
+   */
+  private async refreshGrant(name: string, auth: McpServerAuth) {
+    if (this.store.refreshGrant === undefined) return await this.refresh(name);
+
+    await this.store.refreshGrant(name, {
+      serverId: auth.serverId,
+      epoch: auth.epoch,
+      serverUrl: auth.serverUrl,
+    });
+  }
+
+  /**
+   * `owner`'s half of a session object's refresh (`OwnerServices.mcpRefresh`): refresh here, where
+   * the only refresh token lives, and answer with the fresh grant minus that token. Nothing when
+   * there is no usable grant to answer with, so the caller drops its copy rather than keep a stale
+   * one.
+   */
+  async refreshBorrowed(name: string, binding: McpServerBinding): Promise<McpGrant | undefined> {
+    const { auth } = await this.current<ServerAuth>(name);
+
+    // The server the caller borrowed is gone, or another one took its name: nothing may be
+    // refreshed for it, and no grant for the server that replaced it may reach the caller.
+    if (auth === undefined || !sameServer(auth, binding)) return undefined;
+
+    await this.refresh(name);
+    const { auth: fresh } = await this.current<ServerAuth>(name);
+
+    if (fresh === undefined || !sameServer(fresh, binding)) return undefined;
+    const grant = fresh.shared;
+
+    return grant && !isExpired(grant) ? borrowableGrant(grant) : undefined;
+  }
+
   /** Static headers plus the stored grant, which overrides a static Authorization header. */
   private async requestHeaders(name: string, entry: McpServerEntry) {
     // Servers stored before HTTPS was required never receive credentials over plaintext.
@@ -970,14 +1131,26 @@ export class McpConnections {
     return headers;
   }
 
+  /**
+   * What this object may use of the owner's MCP servers: everything where it reads the servers
+   * itself (`owner`), and the scope `owner` resolved for it where it borrows them.
+   */
+  async scope(): Promise<InheritedMcpScope> {
+    return this.store.scope === undefined ? {} : await this.store.scope();
+  }
+
   /** Every stored token and header value, for redacting diagnostics. */
   async secrets(): Promise<string[]> {
+    // A session object answers from the copy it already holds and never loads one for this: the
+    // values are only secrets here once they are in this object's memory.
+    if (this.store.secrets !== undefined) return await this.store.secrets();
+
     const servers = await this.servers();
     const secrets: string[] = [];
 
     for (const [name, entry] of Object.entries(servers)) {
       secrets.push(...Object.values(entry.headers ?? {}).filter((value) => value.length >= 8));
-      const auth = await this.storage.get<ServerAuth>(authKey(name));
+      const auth = await this.store.get<ServerAuth>(mcpAuthKey(name));
 
       if (auth?.shared) {
         secrets.push(auth.shared.tokens.accessToken);
@@ -990,6 +1163,27 @@ export class McpConnections {
   }
 
   // ── Agent tool: code mode (src/mcp-codemode.ts) ──
+
+  /**
+   * A borrowed grant the server refused may already be revoked in Settings: drop the copy, so the
+   * next call asks `owner` again rather than re-sending the same token for the rest of the window.
+   * In `owner` the state is read fresh every time and there is nothing to drop.
+   */
+  private forget(error: Error) {
+    if (error instanceof McpHttpError && (error.status === 401 || error.status === 403))
+      this.store.invalidate?.();
+  }
+
+  /** `run`, dropping a borrowed copy if the server refuses what it sends. */
+  private async refusing<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof Error) this.forget(error);
+
+      throw error;
+    }
+  }
 
   /** An MCP session with a server, reusing (and then updating) its negotiated era. */
   private async open(name: string, entry: McpServerEntry, headers: Record<string, string>) {
@@ -1005,13 +1199,16 @@ export class McpConnections {
       return session;
     } catch (error) {
       this.eras.delete(key);
+
+      if (error instanceof Error) this.forget(error);
+
       throw error;
     }
   }
 
   /** A cached tool list, only while it still belongs to this server, URL and epoch. */
   private async cachedTools(name: string, entry: McpServerEntry) {
-    const cached = await this.storage.get<ToolList>(toolsKey(name));
+    const cached = await this.store.get<ToolList>(mcpToolsKey(name));
 
     return cached &&
       cached.serverId === entry.id &&
@@ -1056,7 +1253,7 @@ export class McpConnections {
         if (page > 0 && !unchanged(entry, (await this.servers())[name]))
           throw new Error(`${name} was disconnected, removed or changed while listing its tools`);
 
-        const result = await session.listTools(cursor);
+        const result = await this.refusing(() => session.listTools(cursor));
 
         for (const tool of result.tools ?? []) {
           const compact = compactTool(tool);
@@ -1110,7 +1307,7 @@ export class McpConnections {
     };
 
     if (unchanged(entry, (await this.servers())[name]))
-      await this.storage.put(toolsKey(name), list);
+      await this.store.put(mcpToolsKey(name), list);
 
     return list;
   }
@@ -1257,10 +1454,12 @@ export class McpConnections {
           await mayCall(name, entry);
           sent.push(`${name}.${tool}`);
 
-          return open.callTool(
-            tool,
-            args,
-            usable.get(name)?.find((listed) => listed.name === tool),
+          return this.refusing(() =>
+            open.callTool(
+              tool,
+              args,
+              usable.get(name)?.find((listed) => listed.name === tool),
+            ),
           );
         },
         this.programTimeoutMs,
@@ -1296,8 +1495,8 @@ async function tokenResponse(response: Response): Promise<typeof TokenResponse.T
   );
 }
 
-function grant(accessToken: string, refreshToken?: string, expiresIn?: number): Grant {
-  const tokens: Grant["tokens"] = { accessToken };
+function grant(accessToken: string, refreshToken?: string, expiresIn?: number): McpGrant {
+  const tokens: McpGrant["tokens"] = { accessToken };
 
   if (refreshToken) tokens.refreshToken = refreshToken;
 
@@ -1310,7 +1509,7 @@ function hasHeader(headers: Record<string, string> | undefined, name: string) {
   return Object.keys(headers ?? {}).some((key) => key.toLowerCase() === name);
 }
 
-function refreshAheadMs(grant: Grant) {
+function refreshAheadMs(grant: McpGrant) {
   const { expiresAt } = grant.tokens;
   const issuedAt = Date.parse(grant.updatedAt);
 
@@ -1320,13 +1519,16 @@ function refreshAheadMs(grant: Grant) {
   return lifetime > 0 ? Math.min(REFRESH_AHEAD_MS, lifetime / 2) : REFRESH_AHEAD_MS;
 }
 
-function needsRefresh(grant: Grant) {
+function needsRefresh(grant: McpGrant) {
   const { expiresAt, refreshToken } = grant.tokens;
 
-  return !!refreshToken && !!expiresAt && expiresAt - Date.now() < refreshAheadMs(grant);
+  // A session object's copy carries no refresh token; `refreshable` says `owner` holds one.
+  const renewable = !!refreshToken || grant.refreshable === true;
+
+  return renewable && !!expiresAt && expiresAt - Date.now() < refreshAheadMs(grant);
 }
 
-function isExpired(grant: Grant) {
+function isExpired(grant: McpGrant) {
   const { expiresAt } = grant.tokens;
 
   return !!expiresAt && expiresAt < Date.now();
