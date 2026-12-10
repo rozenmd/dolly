@@ -83,6 +83,9 @@ async function occurrences(object: string, id: string, needle: string) {
   return text.split(needle).length - 1;
 }
 
+/** A secret that reaches this Worker only through `owner`'s storage. */
+const SECRET = "s3cret-mcp-token-xyz";
+
 /** The message a throwing call answered with, or undefined when it answered. */
 async function refusal(call: Promise<unknown>) {
   try {
@@ -390,6 +393,74 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
   expect(transcript).toContain("Incorrect API key provided");
 }, 60_000);
 
+it("redacts a report and a failed run where the parent writes them, with owner's secrets", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  // A secret only `owner` holds, as an MCP header value is. The receiving parent borrows the list
+  // (#306) and redacts at its own write, so a worker's staler copy cannot put it in the transcript.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("mcp:servers", {
+      linear: { id: "linear", url: "https://mcp.example/mcp", headers: { "X-Api-Key": SECRET } },
+    });
+  });
+
+  const reports = await remoteWorker();
+  const reporter = await grandchild(reports, "Report the secret");
+
+  const reported = await reportFrom(
+    sessionObjectName(reporter.id),
+    reports.publicId,
+    `The key is ${SECRET}`,
+    "report-secret",
+  );
+
+  expect(reported).toMatchObject({ ok: true });
+
+  await expect
+    .poll(
+      () =>
+        occurrences(
+          sessionObjectName(reports.publicId),
+          reports.publicId,
+          `[Worker report ${reporter.id}]`,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(1);
+
+  // A second parent, for the run that fails before it reports: a report inside the grace window
+  // suppresses the failed-run notice, which is a different rule under test here.
+  const failures = await remoteWorker("Another worker");
+  const failing = await grandchild(failures, "Fail with the secret");
+
+  expect(
+    await owner().childRunFailed({
+      childPublicId: failing.id,
+      runKey: "run-with-secret",
+      error: `It used ${SECRET}`,
+    }),
+  ).toMatchObject({ ok: true });
+
+  await expect
+    .poll(
+      () =>
+        occurrences(
+          sessionObjectName(failures.publicId),
+          failures.publicId,
+          `[Worker report ${failing.id}: failed]`,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(1);
+
+  for (const worker of [reports, failures]) {
+    const transcript = JSON.stringify(await worker.stub.transcript(worker.publicId));
+
+    expect(transcript).toContain("[redacted]");
+    expect(transcript).not.toContain(SECRET);
+  }
+}, 90_000);
+
 it("cancels the whole subtree from the top parent: the worker and its grandchild stop", async () => {
   let calls = 0;
 
@@ -676,6 +747,31 @@ it("refuses a relayed call about a child the caller did not spawn", async () => 
 
   expect(failed).toMatchObject({ ok: false, error: expect.stringContaining("not one this one") });
 }, 90_000);
+
+it("refuses a spawn from a running session object once the setting is off", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+
+  // The gate is answered in `owner` on the spawn path — one in-memory answer after its first read —
+  // so switching it off stops a tree that is already running from minting new objects.
+  expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
+
+  const refused = await worker.stub.spawnChild(worker.publicId, {
+    content: "Not allowed any more",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused).toMatchObject({ error: expect.stringContaining("switched off") });
+
+  // Nothing was created, and the worker's own registry still lists nothing.
+  const claims = await runInDurableObject(owner(), async (_, state) => [
+    ...(await state.storage.list({ prefix: `spawn:${worker.publicId}:` })).keys(),
+  ]);
+
+  expect(claims).toEqual([]);
+  expect(await worker.stub.children(worker.publicId)).toMatchObject({ total: 0 });
+}, 60_000);
 
 it("refuses a claimed depth that is not a session object's, and a parent with no home", async () => {
   mockFetch(async () => answer("Noted"));
