@@ -386,7 +386,7 @@ it("gives repeats of one failure the same signature and different failures diffe
   );
 });
 
-it("groups a public session id of either minted length, and keeps numbers numbers", () => {
+it("groups a public session id of either minted length, and leaves ordinary words alone", () => {
   const shell = (stderr: string) => JSON.stringify({ exitCode: 1, stderr });
 
   const line = (token: string) =>
@@ -399,20 +399,21 @@ it("groups a public session id of either minted length, and keeps numbers number
   expect(line("abcdefghij123456")).toBe("tool:shell|1|error: no session object hosts <id>");
   expect(line("abcdefghij654321")).toBe(line("abcdefghij123456"));
 
-  // An all-letter id is an id too, at either length: the shape is what says so, not a digit.
-  expect(line("abcdefghijkl")).toBe("tool:shell|1|error: no session object hosts <id>");
-  expect(line("qxvbnmrtwplz")).toBe(line("abcdefghijkl"));
-  expect(line("abcdefghijklmnop")).toBe(line("abcdefghij123456"));
+  // An all-letter id is an id too: the shape says so, not a digit.
+  expect(line("qxvbnmrtwplz")).toBe("tool:shell|1|error: no session object hosts <id>");
+  expect(line("abcdefghijklmnop")).toBe("tool:shell|1|error: no session object hosts <id>");
+  expect(line("zzzzqxvbnmrtwplz")).toBe(line("qxvbnmrtwplz"));
 
   // A digit-only token of a minted length is a conversation id, so it stays a number.
   expect(line("123456789012")).toBe("tool:shell|1|error: no session object hosts <n>");
   expect(line("1234567890123456")).toBe("tool:shell|1|error: no session object hosts <n>");
 
-  // Only the two minted lengths are touched: a word of any other length is left alone, even one
-  // that mixes in a digit. A word of exactly 12 or 16 letters does read `<id>` (the trade-off the
-  // rule in normalizeSignatureLine records), and the entry keeps its message either way.
-  for (const word of ["configuration", "postinstall", "modulenotfounderror"])
+  // A token of any other length is left alone, even one that mixes in a digit, and so is a word of
+  // exactly a minted length: an all-letter id that reads like a word cannot be told from one, and
+  // merging two failures is worse than one entry per such id (see `wordlike` in papercuts.ts).
+  for (const word of ["configuration", "postinstall", "modulenotfounderror", "clientsecret"]) {
     expect(line(word)).toBe(`tool:shell|1|error: no session object hosts ${word}`);
+  }
 
   // The same failure forwarded from two session objects is one group whatever their ids are: the
   // attribution prefix is not part of the key.

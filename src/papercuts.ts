@@ -1794,6 +1794,24 @@ function program(command: string) {
  */
 const MINTED_ID_TOKEN = /\b(?=[0-9a-z]*[a-z])[0-9a-z]{12}\b|\b(?=[0-9a-z]*[a-z])[0-9a-z]{16}\b/g;
 
+/**
+ * Whether a token of a minted length reads as a word rather than as a random id: all letters, three
+ * vowels or more, and no four consonants in a row — the shape English words have and a NanoID almost
+ * never does. A failure line says what failed in words, and a real one already carries a 12-letter
+ * word in this repository's own fixture (`... missing clientid or clientsecret`), so a token that
+ * reads as a word is left alone while one with a digit in it is an id whatever else it looks like.
+ * The cost falls on the other side: an all-letter id that happens to read like a word stays literal,
+ * so its repeats count as separate entries — visible and recoverable — where swallowing a word
+ * would merge unrelated failures for good.
+ */
+function wordlike(token: string): boolean {
+  if (!/^[a-z]+$/.test(token)) return false;
+
+  const vowels = token.match(/[aeiou]/g)?.length ?? 0;
+
+  return vowels >= 3 && !/[bcdfghjklmnpqrstvwxz]{4}/.test(token);
+}
+
 /** Strip what varies between repeats of the same failure: times, ids, hashes, paths, numbers. */
 export function normalizeSignatureLine(line: string) {
   return (
@@ -1807,17 +1825,14 @@ export function normalizeSignatureLine(line: string) {
       .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/g, "<url>")
       .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<id>")
       .replace(/(?:~|\.{1,2})?(?:\/[\w@.+-]+){2,}\/?|\b[\w@.+-]+(?:\/[\w@.+-]+)+\/?/g, "<path>")
-      // A public session id of either minted length is `<id>`, digit or not: an all-letter NanoID is a
-      // valid id, so a digit cannot be what decides. Two limits keep this from emptying ordinary words
-      // out of the line: a token has to be exactly 12 or 16 characters (the two lengths a session id
-      // is minted at, rather than "eight or more mixed characters"), and numbers stay numbers. A word
-      // that happens to be exactly one of those lengths (`successfully`, `dependencies`) reads `<id>`
-      // like an id does — an exact minted length is a stronger signal than "some characters are hex",
-      // so a 12-character abbreviated commit also reads `<id>` rather than `<hash>`. Only the signature
-      // loses those words: the entry keeps its message. A guessed vowel/consonant test at whether a
-      // token is a word was rejected: `abcdefghijkl` is a valid id that reads like a word, so it would
-      // leave real ids un-normalised and split one failure's repeats into a group per id.
-      .replace(MINTED_ID_TOKEN, "<id>")
+      // A public session id of either minted length is `<id>`, digit or not, so an all-letter NanoID
+      // normalises too. Two limits keep this from emptying ordinary words out of the line: the token
+      // has to be exactly 12 or 16 characters (the lengths a session id is minted at, rather than
+      // "eight or more mixed characters"), and one that reads as a word is left to the words. An
+      // exact minted length is also a stronger signal than "some characters are hex", so a
+      // 12-character abbreviated commit reads `<id>` rather than `<hash>`; neither name is read back
+      // and both collapse the token, so that only decides which entries group.
+      .replace(MINTED_ID_TOKEN, (token) => (wordlike(token) ? token : "<id>"))
       .replace(/\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, "<hash>")
       .replace(/\b(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}\b/g, "<id>")
       .replace(/\d+(?:\.\d+)*/g, "<n>")

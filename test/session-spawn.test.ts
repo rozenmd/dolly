@@ -455,9 +455,10 @@ it("names a worker in its own object by its 16-character id: object, row, status
   expect((await status(spawned.id)).lastAssistant).toContain("Working in my own object");
   expect(await deliver(spawned.id, "A follow-up")).toEqual({ ok: true });
 
+  // The first turn is the briefing the spawn built around the prompt; the delivery is the second.
   await expect
     .poll(() => userTurns(home), { timeout: 10_000 })
-    .toEqual(["Own object, own id", "A follow-up"]);
+    .toEqual([expect.stringContaining("Own object, own id"), "A follow-up"]);
 }, 30_000);
 
 it("begins a worker's title redacted before it is cut, so its row holds no fragment of a secret", async () => {
