@@ -103,8 +103,6 @@ import {
   WorkspaceRequest,
   WorkspaceToolInput,
   shellQuote,
-  pushScanScript,
-  type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
 import {
@@ -112,9 +110,8 @@ import {
   type Visibility,
   privacyRefusal,
   privateMentions,
-  privateNames,
 } from "./repository-privacy";
-import { gitRoute, checkedPush, pushRefusal } from "./git-transport";
+import type { GitFactsResult, GitGrantResult, GitPolicyResult, GitRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import { pullRequestChanges, WebhookProfile, WebhookSetup } from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
@@ -270,6 +267,7 @@ import { GitHubAuth } from "./github-auth";
 import { DEV_OWNER, DEV_SESSION_TITLE, devTranscript } from "./dev-seed";
 import {
   agentGitIdentityEnv,
+  CoauthorIdentity,
   commitAttributionPrompt,
   githubNoreplyIdentity,
 } from "./git-identity";
@@ -407,11 +405,16 @@ import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
 import { workspaceCheckpoint } from "./workspace-checkpoint";
 import {
+  boundWindow,
+  MAX_MESSAGE_CHARS,
+  MAX_RESPONSE_CHARS,
   selfQuery,
   selfQueryDescription,
   SelfQueryRequest,
   SelfQueryToolInput,
+  type SelfQueryDeps,
   type SessionTail,
+  type TailWindow,
   type TranscriptMessage,
   type TranscriptWindow,
 } from "./self-query";
@@ -466,7 +469,16 @@ import {
 } from "./owner-services";
 import { refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
-import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
+import { HOME_KEY_PREFIX, homeKey } from "./session-home";
+import {
+  canonicalSessionId,
+  isLocalConversationId,
+  mintPublicId,
+  parsePublicId,
+  publicIdOf,
+  sessionObjectName,
+  type PublicSessionId,
+} from "./session-id";
 import {
   RemoteFacts,
   remoteActivity,
@@ -480,6 +492,21 @@ import {
 /** The model a new conversation starts with before its creator configures its own. */
 function placeholderModel(stored: string | null) {
   return stored && modelProvider(stored) === "openai" ? stored : DEFAULT_OPENAI_MODEL;
+}
+
+/** What started a session's root conversation (Agent.sessionOrigin). */
+type SessionOrigin =
+  | { kind: "web" }
+  | { kind: "github"; review: boolean }
+  | { kind: "slack"; thread: { channel: string; threadTs: string } };
+
+/**
+ * Whether a session started this way may read other sessions' history (the `dolly` tool's session
+ * actions): one started from the web app, or an automatic pull request review, which is read-only
+ * and whose thread no one else writes in. Everything else, and an unknown origin, refuses.
+ */
+function originMayReadSessions(origin: SessionOrigin | undefined) {
+  return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
 }
 
 /**
@@ -561,6 +588,14 @@ const SessionFactsInput = Schema.Struct({
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
 const REMOTE_FACTS_COALESCE_MS = 250;
+
+/**
+ * How long `owner` waits for a session object's transcript RPC. The read is bounded work in that
+ * object (one page scan and one secrets read), so a longer wait is an object that is wedged or
+ * cold beyond use: the answer then says the transcript could not be read, rather than hanging the
+ * tool call.
+ */
+const REMOTE_TAIL_DEADLINE_MS = 15_000;
 
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
@@ -1309,8 +1344,8 @@ export class Agent extends DurableObject<Env> {
     // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
     // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
     // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
-    // because that object's conversation ID collides with `owner`'s. The UUID alias a session the
-    // owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    // because that object's conversation ID collides with `owner`'s. The public id alias a session
+    // the owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
     publicId: (id) => Promise.resolve(this.publicIdFor(id)),
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
@@ -1642,6 +1677,8 @@ export class Agent extends DurableObject<Env> {
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
 
+    const coauthor = new CoauthorIdentity();
+
     return {
       credential: (providerId) => owner().ownerCredential(providerId),
       refresh: (providerId) => owner().ownerRefreshCredential(providerId),
@@ -1650,7 +1687,7 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
-      coauthor: () => owner().ownerCoauthor(),
+      coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
     };
   }
 
@@ -1696,11 +1733,14 @@ export class Agent extends DurableObject<Env> {
   async homeOf(id: string) {
     this.ownerOnly();
 
-    const alias = /^\d+$/.test(id)
-      ? await this.ctx.storage.get<string>(`session-alias:${id}`)
+    // A public id in another case names the same session: every stored key is canonical.
+    const sessionId = canonicalSessionId(id);
+
+    const alias = isLocalConversationId(sessionId)
+      ? await this.ctx.storage.get<string>(`session-alias:${sessionId}`)
       : undefined;
 
-    return this.ctx.storage.get<string>(homeKey(alias ?? id));
+    return this.ctx.storage.get<string>(homeKey(alias ?? sessionId));
   }
 
   /**
@@ -1870,7 +1910,12 @@ export class Agent extends DurableObject<Env> {
     const pushed = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
 
     if (pushed === undefined) return { stored: false };
-    const publicId = pushed.publicId;
+
+    // Only a public id can name a session object: a spawn records `session-<public id>`, so
+    // anything else was never hosted here and is refused before any storage read.
+    const publicId = parsePublicId(pushed.publicId);
+
+    if (publicId === undefined) return { stored: false };
 
     // One batched read: the parent is the authorization (a home with no recorded parent was never
     // spawned here), and the home proves the id names this exact object rather than another one.
@@ -1909,14 +1954,17 @@ export class Agent extends DurableObject<Env> {
       wake = { wakeAt: Date.now(), wakeConversations };
     }
 
-    const storedFacts: SessionFacts = {
+    // One facts value, in the canonical form, from the redacted push: the stored row and the deltas
+    // published from it must name the same row, or a warm list would advance its version without
+    // replacing the row. A stopped push also carries what a replay of it may wake.
+    const canonical: SessionFacts = {
       ...facts,
       publicId,
       row: { ...facts.row, id: publicId },
       ...(wake !== undefined && wake),
     };
 
-    const stored = await this.remoteFacts.save(storedFacts);
+    const stored = await this.remoteFacts.save(canonical);
 
     if (stored) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
@@ -1929,8 +1977,14 @@ export class Agent extends DurableObject<Env> {
         this.sessionsVersionBump(
           "writer:remote_facts",
           [publicId],
-          [remoteActivity(facts)],
-          [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+          [remoteActivity(canonical)],
+          [
+            remoteProjection(
+              canonical,
+              await this.sidebarParentOf(parent),
+              this.cachedListCounts(),
+            ),
+          ],
         );
       }
     }
@@ -1946,7 +2000,7 @@ export class Agent extends DurableObject<Env> {
     // facts are already stored, and the session object resends this exact push until it is done.
     // On a resend the cutoff and the eligible conversations are the ones stored with the push,
     // not fresh ones: a wait registered since is watching a later turn and must keep waiting.
-    const current = stored ? storedFacts : known;
+    const current = stored ? canonical : known;
 
     if (facts.running || current === undefined || current.seq !== facts.seq) return { stored };
 
@@ -2068,9 +2122,11 @@ export class Agent extends DurableObject<Env> {
    * object pushed (`/api/sessions/:id/row`). Undefined when nothing was pushed for it; the parent
    * and the fields `owner` decides come from the contract's `remoteRow`, exactly as in a list.
    */
-  async remoteSessionRow(publicId: string) {
+  async remoteSessionRow(id: string) {
     this.ownerOnly();
 
+    // The route passes what the URL carried; the facts are keyed by the canonical public id.
+    const publicId = canonicalSessionId(id);
     const facts = await this.remoteFacts.one(publicId, this.homesRecorded === true);
 
     if (facts === undefined) return undefined;
@@ -2096,7 +2152,7 @@ export class Agent extends DurableObject<Env> {
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id.
     // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
     const parentConversation =
-      recorded !== undefined && /^\d+$/.test(recorded)
+      recorded !== undefined && isLocalConversationId(recorded)
         ? (Number(recorded) as ConversationId)
         : undefined;
 
@@ -2159,14 +2215,19 @@ export class Agent extends DurableObject<Env> {
    * still admitted once under its request id. A missing home is the one case with nothing to tell:
    * the recorded id names no object, so there is no row to publish.
    *
-   * A child that is recorded but still unpublished also repairs itself: it asks `ownsChild` at
+   * A child that is recorded but still unpublished also repairs itself: it asks `recordsChild` at
    * its start and when its first run ends, so a parent that never retries is not left watching a
    * session whose facts never arrive.
    */
   async publishRemote(publicId: string) {
     this.ownerOnly();
 
-    const stub = await this.homeStub(publicId);
+    // The registry hands back the id it recorded; only its canonical form names a home key.
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return;
+
+    const stub = await this.homeStub(id);
 
     if (!stub) return;
 
@@ -2176,16 +2237,26 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether the parent's children registry holds `publicId`: the commit that makes a row a child
-   * `owner` can cancel or archive. A session object asks before publishing itself, so a
-   * publication that failed after that commit is repaired without a spawn retry, while a child
-   * that was never recorded stays hidden. One recorded-parent read and one parent-registry
-   * snapshot, paid only on that repair path.
+   * Whether `owner`'s record of the parent's children registry holds `publicId`: the commit that
+   * makes a row a child `owner` can cancel or archive. A session object asks before publishing
+   * itself, so a publication that failed after that commit is repaired without a spawn retry,
+   * while a child that was never recorded stays hidden.
+   *
+   * It takes no caller identity and answers a boolean only: it is not a permission check, grants
+   * nothing, and never says who is asking. Its cost is one `Children` snapshot on `owner`, paid
+   * only on the repair path (an unpublished session at its start, on a status read, or at the end
+   * of a run) — never per push, and never by a published session. One recorded-parent read too.
    */
-  async ownsChild(publicId: string) {
+  async recordsChild(publicId: string) {
     this.ownerOnly();
 
-    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+    // Compared in the canonical form, so the id a link or an older record carries names the same
+    // registry entry as the one the spawn minted.
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return false;
+
+    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(id));
 
     if (parentPublicId === undefined) return false;
 
@@ -2197,7 +2268,9 @@ export class Agent extends DurableObject<Env> {
 
     const state = await this.harness.snapshot(Children, parent.id, BACKGROUND_CONTEXT);
 
-    return Object.values(state?.children ?? {}).some((child) => String(child.id) === publicId);
+    return Object.values(state?.children ?? {}).some(
+      (child) => canonicalSessionId(String(child.id)) === id,
+    );
   }
 
   /**
@@ -2282,7 +2355,11 @@ export class Agent extends DurableObject<Env> {
     const recorded = await this.ctx.storage.get<{ publicId: string; contentDigest?: string }>(key);
 
     // A retried create keeps the id it minted: the home and the object's name are already that id.
-    const publicId = recorded?.publicId ?? crypto.randomUUID();
+    // The record is this object's own write of a minted id, so a value that is not a public id is
+    // not a stale id to replace: it is a record this spawn cannot be resumed from.
+    const publicId = recorded === undefined ? mintPublicId() : parsePublicId(recorded.publicId);
+
+    if (publicId === undefined) return { error: "The recorded spawn has no public session id" };
 
     // The child's own id is only known now: the config and the briefing carry a token where their
     // branch name goes (session-remote.ts), so both are resolved before the object reads them.
@@ -2593,9 +2670,13 @@ export class Agent extends DurableObject<Env> {
 
           if (objectName === undefined) return { error: "An unnamed object hosts no session" };
 
-          if (objectName !== sessionObjectName(input.publicId))
+          // The id `owner` minted, in the one form its keys and this object's name use: an id in
+          // another case names the same session, and anything that is not a public id names none.
+          const publicId = parsePublicId(input.publicId);
+
+          if (publicId === undefined || objectName !== sessionObjectName(publicId))
             return {
-              error: `This object is ${objectName}, not ${sessionObjectName(input.publicId)}`,
+              error: `This object is ${objectName}, not session-${input.publicId}`,
             };
 
           const recorded = yield* attempt("session.adopt.read", () =>
@@ -2633,7 +2714,7 @@ export class Agent extends DurableObject<Env> {
             existing[0] ??
             (yield* attempt("session.adopt.intent.write", () =>
               this.ctx.storage.put<Omit<AdoptedSession, "conversation">>(ADOPTING_KEY, {
-                publicId: input.publicId,
+                publicId,
                 spawnKey: input.spawnKey,
                 ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
               }),
@@ -2668,7 +2749,7 @@ export class Agent extends DurableObject<Env> {
           );
 
           const record: AdoptedSession = {
-            publicId: input.publicId,
+            publicId,
             spawnKey: input.spawnKey,
             conversation: conversation.id,
             ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
@@ -2966,6 +3047,48 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * A window of this session's transcript for `owner`'s `dolly` `read_session` (role `session`):
+   * the same whole entries, in the same order, as a session in `owner` answers, because `owner`
+   * has no conversation here to read. Redacted with `owner`'s secrets before it leaves this
+   * object, as `status` is, and **clipped to the window's own `maxChars`/`maxTotalChars`** so what
+   * crosses is what the answer will show: a megabyte message is cut here, not after it has crossed.
+   * The entry ids it answers are this object's own numbering, so they are cursors for this session
+   * only.
+   */
+  readTranscriptTail(window: TranscriptWindow) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (!adopted) throw new Error("This object hosts no session");
+
+        const conversation = yield* attempt("session.read.open", () =>
+          this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        if (!conversation) throw new Error("The adopted conversation is gone");
+
+        const secrets = yield* this.secrets();
+
+        const tail = yield* attempt("session.read.tail", () =>
+          this.tailWindow(conversation, window, secrets),
+        );
+
+        // Bounded whatever the caller sent: an absent limit means the answer's own default, so
+        // this object never hands an unbounded window to a caller.
+        return boundWindow(tail, {
+          maxChars: window.maxChars ?? MAX_MESSAGE_CHARS,
+          maxTotalChars: window.maxTotalChars ?? MAX_RESPONSE_CHARS,
+          around: window.around,
+          after: window.after,
+        });
+      }),
+    );
+  }
+
   // ── A session object's facts for `owner`'s sidebar ──
 
   /**
@@ -3032,7 +3155,7 @@ export class Agent extends DurableObject<Env> {
 
     this.healingPublication ??= (async () => {
       try {
-        if (!(await this.env.AGENT.getByName("owner").ownsChild(adopted.publicId))) return;
+        if (!(await this.env.AGENT.getByName("owner").recordsChild(adopted.publicId))) return;
 
         const current = this.adopted;
 
@@ -3724,6 +3847,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
   ownerGitHub() {
     this.ownerOnly();
+    this.rows.count("ownerServices.github");
 
     return this.localOwnerServices().github();
   }
@@ -3731,6 +3855,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
   ownerCoauthor() {
     this.ownerOnly();
+    this.rows.count("ownerServices.coauthor");
 
     return this.localOwnerServices().coauthor();
   }
@@ -4403,7 +4528,7 @@ export class Agent extends DurableObject<Env> {
       replay: "safe",
       execute: async (input: typeof SelfQueryRequest.Type, api) => {
         const parsed = Schema.decodeUnknownSync(SelfQueryRequest)(input);
-        const result = await selfQuery(parsed, this.selfQueryDeps(api.conversationId));
+        const result = await this.answerSelfQuery(parsed, api.conversationId);
 
         return { output: [{ type: "text", text: JSON.stringify(result) }] };
       },
@@ -6471,7 +6596,7 @@ export class Agent extends DurableObject<Env> {
         for (const entry of devTranscript(now)) await tx.appendEntry(conversation.id, entry);
       }, BACKGROUND_CONTEXT);
 
-      const id = crypto.randomUUID();
+      const id = mintPublicId();
       const workspaceId = crypto.randomUUID();
 
       await this.ctx.storage.put({
@@ -7575,6 +7700,7 @@ export class Agent extends DurableObject<Env> {
       rpc("workspace.prepare", async () => {
         const settled = await this.env.SANDBOX.getByName(active.sandboxId).prepareSettled(
           active.config,
+          this.objectName,
         );
 
         // Expected failures cross the RPC as values (see Sandbox.prepareSettled).
@@ -7659,47 +7785,6 @@ export class Agent extends DurableObject<Env> {
     const names = privateMentions(message, repository, context.repositories);
 
     return names.length ? privacyRefusal(repository, "commit message", names) : undefined;
-  }
-
-  /**
-   * Why a push to a public repository is refused (see repository-privacy.ts): the commits it
-   * points branches at name a repository the App can reach that isn't public, in their messages
-   * or the lines they add. The pushing sandbox scans its own repository, so every push is checked,
-   * from workspace push or git in the shell, in any worktree. It fails closed: a push that can't be
-   * scanned is refused.
-   */
-  private async publicPushRefusal(
-    repository: string,
-    sandbox: string | undefined,
-    updates: readonly string[],
-  ) {
-    if (!updates.length) return undefined;
-    const context = await this.publicWriteContext(repository);
-
-    if (!context.public) return undefined;
-    const names = privateNames(repository, context.repositories).flatMap((item) => item.names);
-
-    if (!names.length) return undefined;
-
-    const scan = sandbox
-      ? await this.env.SANDBOX.get(this.env.SANDBOX.idFromString(sandbox)).scanPush(
-          pushScanScript(names, updates),
-        )
-      : { exitCode: -1, stdout: "" };
-
-    if (scan.exitCode !== 0)
-      return `Nothing was pushed: ${repository} is public, and Dolly couldn't check this push's commits for names of repositories that aren't public. Push fewer commits at a time, or try again.`;
-
-    const found = privateMentions(scan.stdout, repository, context.repositories);
-
-    return found.length
-      ? privacyRefusal(
-          repository,
-          "push's commit messages or added lines",
-          found,
-          "then amend or rebase those commits (or remove the lines) and try again",
-        )
-      : undefined;
   }
 
   private async runWorkspace(id: ConversationId, input: typeof WorkspaceRequest.Type) {
@@ -7863,104 +7948,93 @@ export class Agent extends DurableObject<Env> {
     this.browserLeases.delete(lease);
   }
 
-  gitTransport(request: Request, workspace: WorkspaceConfig & { sandbox?: string }) {
-    return Effect.runPromise(
+  /**
+   * The name this object answers to: `owner` or `session-<public id>` when addressed by name, which
+   * is how Dolly addresses it. A sandbox records it (Sandbox.prepare) and asks this object for git
+   * grants; an object addressed by a raw id, which only tests do, keeps the control plane's name.
+   */
+  private get objectName() {
+    return this.ctx.id.name ?? "owner";
+  }
+
+  /**
+   * The installation token a sandbox's git request uses (git-transport.ts): one repository, and
+   * read or write ability. The sandbox holds it for the rest of the git operation, so no pack byte
+   * and no per-request work reaches this object: the request itself is handled by the outbound
+   * beside the container and goes straight to github.com with the token it was given.
+   */
+  gitGrant(input: { repository: string; write: boolean }): Promise<GitGrantResult> {
+    return this.gitAppAnswer("git_grant_failed", () =>
       Effect.gen({ self: this }, function* () {
-        const route = gitRoute(request, workspace.repository);
-
-        if (!route) return new Response("Git route denied", { status: 403 });
-
-        if (route.write && workspace.readOnly)
-          return new Response(READ_ONLY_REFUSAL, { status: 403 });
-
         const authorized = yield* Effect.flatMap(GitHub, (github) =>
-          github.authorize(workspace.repository, route.write),
+          github.authorize(input.repository, input.write),
         );
 
-        const checked =
-          request.method === "POST" && route.write
-            ? yield* attempt("git.push.validate", () =>
-                checkedPush(request.body, authorized.defaultBranch),
-              )
-            : { accepted: true as const, body: request.body, updates: [], sideband: false };
-
-        if (!checked.accepted)
-          return pushRefusal(
-            `Pushes may update any branch except the default branch (${authorized.defaultBranch}), and may not delete branches or push tags`,
-            checked.sideband,
-          );
-
-        const refusal = yield* attempt("git.push.privacy", () =>
-          this.publicPushRefusal(workspace.repository, workspace.sandbox, checked.updates),
-        );
-
-        if (refusal) return pushRefusal(refusal, checked.sideband);
-        const body = checked.body;
-        const headers = new Headers();
-
-        for (const name of ["Content-Type", "Accept", "Git-Protocol", "Content-Encoding"]) {
-          const value = request.headers.get(name);
-
-          if (value) headers.set(name, value);
-        }
-
-        headers.set("Authorization", `Basic ${btoa(`x-access-token:${authorized.token}`)}`);
-
-        const response = yield* Effect.tryPromise({
-          try: () =>
-            fetch(`https://github.com${route.path}`, {
-              method: request.method,
-              body,
-              headers,
-              redirect: "manual",
-              signal: AbortSignal.timeout(120_000),
-            }),
-          catch: (cause) =>
-            new OperationError({
-              operation: "git.transport",
-              message: "Git transport failed",
-              details: exceptionDetails(cause, [
-                authorized.token,
-                headers.get("Authorization") ?? "",
-              ]),
-            }),
-        }).pipe(
-          Effect.ensuring(
-            attempt("git.request.cancel", async () => {
-              if (body && !body.locked) await body.cancel();
-            }).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning({
-                  event: "git_request_cleanup_failed",
-                  error: exceptionDetails(error),
-                }),
-              ),
-            ),
-          ),
-        );
-
-        if (response.status >= 300 && response.status < 400) {
-          yield* attempt("git.redirect.cancel", async () => {
-            await response.body?.cancel();
-          });
-
-          return new Response("Git redirects are forbidden", { status: 502 });
-        }
-
-        return response;
-      }).pipe(
-        Effect.provide(this.services),
-        Effect.catchTag("OperationError", (error) =>
-          Effect.logError({
-            event: "git_transport_failed",
-            error: exceptionDetails(error),
-            details: error.details,
-          }).pipe(
-            Effect.as(new Response("Git transport failed; check Worker logs", { status: 502 })),
-          ),
-        ),
-      ),
+        return { ok: true as const, grant: { token: authorized.token } };
+      }),
     );
+  }
+
+  /**
+   * The default branch the ref rule refuses, read for every receive-pack POST: a branch that
+   * became the default after a token was cached must still be refused.
+   */
+  gitFacts(input: { repository: string }): Promise<GitFactsResult> {
+    return this.gitAppAnswer("git_facts_failed", () =>
+      Effect.gen({ self: this }, function* () {
+        const authorized = yield* Effect.flatMap(GitHub, (github) =>
+          github.authorize(input.repository, false),
+        );
+
+        return { ok: true as const, facts: { defaultBranch: authorized.defaultBranch } };
+      }),
+    );
+  }
+
+  /**
+   * The public-write policy: the destination's visibility as it is now and the repositories the App
+   * can reach. Read only for a POST that carries ref updates — nothing else is published.
+   */
+  gitPolicy(input: { repository: string }): Promise<GitPolicyResult> {
+    return this.gitAppAnswer("git_policy_failed", () =>
+      Effect.gen({ self: this }, function* () {
+        const policy = yield* Effect.flatMap(GitHub, (github) =>
+          github.publicWriteContext(input.repository),
+        );
+
+        return { ok: true as const, policy };
+      }),
+    );
+  }
+
+  /**
+   * One git guard answer, read under the App state as it is now: a session object borrows that
+   * state from `owner`, and the copy it holds can be minutes old, so a revoked account must not be
+   * re-authorized from a snapshot taken before the revocation (the cached-comment path refreshes
+   * the same way). A failure is answered as `not_connected` — this object holds no App, so the
+   * sandbox asks `owner` — or `failed`, rather than as a rejected RPC.
+   */
+  private async gitAppAnswer<A extends { ok: true }>(
+    event: string,
+    read: () => Effect.Effect<A, OperationError, GitHub>,
+  ): Promise<A | GitRefusal> {
+    try {
+      await this.borrowedGitHub?.refresh();
+
+      return await Effect.runPromise(read().pipe(Effect.provide(this.services)));
+    } catch (error) {
+      if (error instanceof OperationError)
+        console.error(event, { operation: error.operation, ...exceptionDetails(error) });
+      else console.error(event, exceptionDetails(error));
+
+      return {
+        ok: false,
+        code:
+          error instanceof OperationError && error.operation === "github.setup"
+            ? "not_connected"
+            : "failed",
+      };
+    }
   }
 
   startLogin() {
@@ -9407,7 +9481,7 @@ export class Agent extends DurableObject<Env> {
             }, BACKGROUND_CONTEXT),
           );
 
-        const id = crypto.randomUUID();
+        const id = mintPublicId();
         yield* attempt("session.write", () =>
           this.ctx.storage.put({
             [`session:${id}`]: conversation.id,
@@ -9455,6 +9529,7 @@ export class Agent extends DurableObject<Env> {
               rpc("workspace.prewarm", () =>
                 this.env.SANDBOX.getByName(this.publicIdFor(conversation.id)).warm(
                   workspaceConfig(workspace, this.publicIdFor(conversation.id)),
+                  this.objectName,
                 ),
               ).pipe(
                 Effect.asVoid,
@@ -10297,9 +10372,12 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
   }
 
-  private async buildSessionRow(id: string) {
+  private async buildSessionRow(raw: string) {
     this.ownerOnly();
 
+    // A deep link may carry a public id in another case: the list is keyed by the canonical form on
+    // both its live and its stored path, so normalise before either runs.
+    const id = canonicalSessionId(raw);
     const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
@@ -10807,7 +10885,7 @@ export class Agent extends DurableObject<Env> {
 
     if (remembered !== undefined) return remembered;
 
-    const alias = /^\d+$/.test(parent)
+    const alias = isLocalConversationId(parent)
       ? await this.ctx.storage.get<string>(`session-alias:${parent}`)
       : undefined;
 
@@ -10819,7 +10897,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** The conversation a public session ID names: a stored row, its alias, or a bare canonical ID. */
-  private async conversationOf(id: string) {
+  private async conversationOf(publicId: string) {
+    // A public id in another case names the same session: every stored key is canonical.
+    const id = canonicalSessionId(publicId);
+
     // A session object resolves the one conversation it hosts, by its public ID or its own ID.
     if (this.role === "session")
       return this.adopted !== undefined &&
@@ -10840,7 +10921,7 @@ export class Agent extends DurableObject<Env> {
 
     // A session with no public alias is listed (and linked) by its canonical ID.
     // SAFETY: the guard proves the string is a decimal conversation ID.
-    return /^\d+$/.test(id) ? (Number(id) as ConversationId) : undefined;
+    return isLocalConversationId(id) ? (Number(id) as ConversationId) : undefined;
   }
 
   /**
@@ -10901,8 +10982,8 @@ export class Agent extends DurableObject<Env> {
 
     if (cached !== undefined) return cached;
 
-    // A live list can race createSession and store the numeric conversation ID before the UUID
-    // alias key appears. The reverse key is durable and authoritative; never let that provisional
+    // A live list can race createSession and store the numeric conversation ID before the public
+    // id alias key appears. The reverse key is durable and authoritative; never let that provisional
     // stored ID win and clear the dirty mark.
     const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
 
@@ -11485,12 +11566,166 @@ export class Agent extends DurableObject<Env> {
     return this.nameSession(conversation.value.id, title);
   }
 
+  /**
+   * The `dolly` tool's answer for the session that asked it. In `owner` it is answered here, from
+   * what `owner` holds. In a session object the sessions, their index and the usage keys are all in
+   * `owner`, so the whole request goes there in one RPC (`selfQueryFor`) and comes back exactly as
+   * a local caller's would: the only thing a session object contributes is the one fact only it
+   * holds, the checkout it is working in, and only for the two actions whose private note uses it.
+   * (Before this, the same call ran in the session object, so `usage` answered from its own empty
+   * credential storage — every provider disconnected — and its sessions list and index were empty.)
+   */
+  private async answerSelfQuery(request: SelfQueryRequest, caller: ConversationId) {
+    if (this.role === "owner") return selfQuery(request, this.selfQueryDeps(caller));
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { ok: false, error: "This object hosts no session." };
+
+    // The private-session note is decided from the checkout the caller is working in, and this
+    // object is the only one holding it: `owner` is sent the repository its own workspace state
+    // names, never anything the model wrote, and only for the two actions that use it (a hosted
+    // caller's `usage` was answered here before this change, by a credential store that is empty).
+    const repository =
+      request.action === "read_session" || request.action === "search_sessions"
+        ? await this.activeRepository(adopted)
+        : undefined;
+
+    return this.env.AGENT.getByName("owner").selfQueryFor({
+      caller: adopted.publicId,
+      request,
+      repository,
+    });
+  }
+
+  /**
+   * The repository of the checkout this session is working in (role `session`): its active
+   * attachment when it switched to one, else its primary checkout. The row it pushes carries the
+   * primary only, so this is the one place that knows where its work actually lands.
+   */
+  private async activeRepository(adopted: AdoptedSession) {
+    const state = await this.harness
+      .snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    return state
+      ? (activeWorkspace(state, adopted.publicId)?.config.repository ?? undefined)
+      : undefined;
+  }
+
+  /**
+   * The `dolly` tool as a session that lives in its own object asks it, in `owner`: the sessions,
+   * their search index and the usage keys are all here, so a session object answers none of it
+   * itself. The answer is exactly what a local caller of the same origin gets.
+   *
+   * The caller's origin is `owner`'s own record: `child-parent:<public id>`, written when it minted
+   * the caller's home, names the session that spawned it, and a spawned session's origin is its
+   * root's — the rule `sessionOrigin` applies to a local child, while a hosted session has no
+   * conversation here to read it from. No record (an object `owner` did not spawn), a parent that
+   * is gone, or an intake origin leaves the answer refused, as an unknown origin always does. It is
+   * read only when the request needs it, and a failed read refuses.
+   *
+   * `caller` is claimed by the calling object: Durable Object RPC names no caller, so `owner`
+   * verifies the origin, not the identity (no per-session token exists yet). Every session object
+   * is this codebase's and hosts the one session it was spawned for.
+   */
+  async selfQueryFor(input: { caller: string; request: SelfQueryRequest; repository?: string }) {
+    this.ownerOnly();
+
+    const request = Schema.decodeUnknownOption(SelfQueryRequest)(input.request);
+
+    if (Option.isNone(request)) return { ok: false, error: "Unsupported dolly request." };
+
+    const caller = input.caller.trim();
+
+    // Lazy, as the local path's `mayReadSessions(...).catch(() => false)` is: `usage` never asks,
+    // and a failed lookup refuses rather than failing the tool call.
+    const mayRead = async () => {
+      const parentPublicId = caller
+        ? await this.ctx.storage.get<string>(remoteParentKey(caller))
+        : undefined;
+
+      const parent =
+        parentPublicId === undefined
+          ? undefined
+          : Option.getOrUndefined(await Effect.runPromise(this.conversation(parentPublicId)));
+
+      return originMayReadSessions(
+        parent === undefined ? undefined : await this.sessionOrigin(parent.id),
+      );
+    };
+
+    return selfQuery(request.value, this.remoteSelfQueryDeps(caller, mayRead, input.repository));
+  }
+
   /** The `dolly` tool's view of this instance, for one calling conversation (see self-query.ts). */
-  private selfQueryDeps(caller: ConversationId) {
+  private selfQueryDeps(caller: ConversationId): SelfQueryDeps {
+    return {
+      ...this.sharedSelfQueryDeps(),
+      callerRepository: async () => {
+        const state = await this.harness
+          .snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+
+        return state ? activeWorkspace(state, String(caller))?.config.repository : undefined;
+      },
+      // Web-started sessions, and automatic pull request reviews (read-only by design).
+      canReadSessions: () => this.mayReadSessions(caller).catch(() => false),
+    };
+  }
+
+  /**
+   * The same view for a caller hosted in its own object (`selfQueryFor`): `owner` holds no
+   * conversation of it, so what started it comes from `owner`'s own record — the parent it
+   * recorded — never from the caller. `mayRead` is asked only when the request needs it (never for
+   * `usage`) and a failed lookup refuses, as the local path does. `repository` is the checkout that
+   * object named as active.
+   */
+  private remoteSelfQueryDeps(
+    publicId: string,
+    mayRead: () => Promise<boolean>,
+    repository: string | undefined,
+  ): SelfQueryDeps {
+    return {
+      ...this.sharedSelfQueryDeps(),
+      // The active checkout when its object named one. The row it pushed carries its primary
+      // repository, which is not where work in an attached checkout lands, so it is only the
+      // answer for an object that sent nothing (one from before this change).
+      callerRepository: async () =>
+        repository ??
+        ((await this.remoteFacts.one(publicId, this.homesRecorded === true))?.row.repository ||
+          undefined),
+      canReadSessions: () => mayRead().catch(() => false),
+    };
+  }
+
+  /** Everything in the `dolly` view that does not depend on which session is asking. */
+  private sharedSelfQueryDeps(): Omit<SelfQueryDeps, "callerRepository" | "canReadSessions"> {
     return {
       usage: (refresh: boolean) => this.usage(refresh),
       sessions: () => this.sessions(),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
+      // A session hosted in its own object: one home lookup, then one RPC. The object answers the
+      // same window a local tail does, already bounded to it (`maxChars`/`maxTotalChars`), redacted
+      // with `owner`'s secrets (it borrows them by RPC, as `status` does). Nothing answers for an id
+      // with no home, a home that does not name the object that session is named after, or an object
+      // that failed or ran past the deadline — none of which is an empty transcript.
+      remoteTail: async (session: string, window: TranscriptWindow) => {
+        // The home must be the object the id names, as `sessionFacts` checks on a push: a home
+        // recorded for something else must not read another session's transcript here.
+        const id = parsePublicId(session);
+        const home = await this.ctx.storage.get<string>(homeKey(session));
+
+        if (id === undefined || home !== sessionObjectName(id)) return undefined;
+
+        const stub = this.env.AGENT.getByName(home);
+
+        return await deadline(
+          stub.readTranscriptTail(window),
+          REMOTE_TAIL_DEADLINE_MS,
+          `session ${session}`,
+        ).catch(() => undefined);
+      },
       remoteSession: async (session: string) => {
         // One cached lookup, or one small get when the cache is cold; while nothing is homed this
         // returns before touching storage, so a `dolly` miss adds no read.
@@ -11536,15 +11771,6 @@ export class Agent extends DurableObject<Env> {
         };
       },
       visibilities: (repositories: readonly string[]) => this.repositoryVisibilities(repositories),
-      callerRepository: async () => {
-        const state = await this.harness
-          .snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)
-          .catch(() => undefined);
-
-        return state ? activeWorkspace(state, String(caller))?.config.repository : undefined;
-      },
-      // Web-started sessions, and automatic pull request reviews (read-only by design).
-      canReadSessions: () => this.mayReadSessions(caller).catch(() => false),
       lastUsageRefresh: () => this.ctx.storage.get<number>("self-query:usage-refresh"),
       markUsageRefresh: (at: number) => this.ctx.storage.put("self-query:usage-refresh", at),
       now: () => Date.now(),
@@ -11584,14 +11810,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** What started a session's root conversation; undefined for a conversation that no longer exists. */
-  private async sessionOrigin(
-    conversationId: ConversationId,
-  ): Promise<
-    | { kind: "web" }
-    | { kind: "github"; review: boolean }
-    | { kind: "slack"; thread: { channel: string; threadTs: string } }
-    | undefined
-  > {
+  private async sessionOrigin(conversationId: ConversationId): Promise<SessionOrigin | undefined> {
     const root = await this.harness.commit(async (tx) => {
       let record = await tx.conversation(conversationId);
 
@@ -11635,9 +11854,7 @@ export class Agent extends DurableObject<Env> {
    * whose thread no one else writes in. Fails closed.
    */
   private async mayReadSessions(conversationId: ConversationId) {
-    const origin = await this.sessionOrigin(conversationId);
-
-    return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+    return originMayReadSessions(await this.sessionOrigin(conversationId));
   }
 
   /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */
@@ -11655,7 +11872,7 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Translate canonical conversation IDs to the public session IDs listSessions serves. Web
-   * sessions have a UUID alias under `session:`; other origins use their conversation ID.
+   * sessions have a public id alias under `session:`; other origins use their conversation ID.
    */
   private async publicSessionIds(ids: readonly string[]) {
     const wanted = new Set(ids);
@@ -11700,7 +11917,8 @@ export class Agent extends DurableObject<Env> {
     } while (start);
 
     for (const session of await this.sessions())
-      if (!ids.has(session.id) && /^\d+$/.test(session.id)) ids.set(session.id, Number(session.id));
+      if (!ids.has(session.id) && isLocalConversationId(session.id))
+        ids.set(session.id, Number(session.id));
 
     return ids;
   }
@@ -11737,6 +11955,20 @@ export class Agent extends DurableObject<Env> {
         updatedAt: 0,
       };
 
+    return { session, ...(await this.tailWindow(conversation, window, secrets)) };
+  }
+
+  /**
+   * One window of `conversation`'s transcript: whole entries, oldest first, with `more` and `newer`
+   * saying what lies beyond each edge, every message redacted with `secrets`. A session object
+   * answers `read_session` for its own session with this same code (`readTranscriptTail`), because
+   * it has no list row to add: an entry id is a cursor only inside the object that numbered it.
+   */
+  private async tailWindow(
+    conversation: StreamConversation,
+    window: TranscriptWindow,
+    secrets: readonly string[],
+  ): Promise<TailWindow> {
     /** Messages of whole entries from `bound` on in `order`, until `want` or a bounded scan. */
     const collect = async (
       order: "ascending" | "descending",
@@ -11811,7 +12043,7 @@ export class Agent extends DurableObject<Env> {
         window.limit,
       );
 
-      return { session, messages: flat(forward.entries), more: true, newer: forward.more };
+      return { messages: flat(forward.entries), more: true, newer: forward.more };
     }
 
     if (window.around !== undefined) {
@@ -11828,7 +12060,6 @@ export class Agent extends DurableObject<Env> {
       );
 
       return {
-        session,
         messages: [...flat(older.entries.reverse()), ...flat(newer.entries)],
         more: older.more,
         newer: newer.more,
@@ -11842,7 +12073,6 @@ export class Agent extends DurableObject<Env> {
     );
 
     return {
-      session,
       messages: flat(backward.entries.reverse()),
       more: backward.more,
       newer: window.before !== undefined,
@@ -11856,7 +12086,10 @@ export class Agent extends DurableObject<Env> {
         return candidate;
   }
 
-  private conversation = Effect.fn("Agent.conversation")(function* (this: Agent, id: string) {
+  private conversation = Effect.fn("Agent.conversation")(function* (this: Agent, raw: string) {
+    // A public id in another case names the same session: every stored key is canonical.
+    const id = canonicalSessionId(raw);
+
     // A session object hosts one conversation and knows it by its public ID or its own ID. There
     // is no alias, no list row and no coordination entry to consult, and `owner` keeps them.
     const conversationId =
@@ -12761,7 +12994,7 @@ export class Agent extends DurableObject<Env> {
    *
    * The gate's cached answer comes first, so while nothing is homed this reads no key.
    */
-  private async remoteSessionIds(): Promise<string[]> {
+  private async remoteSessionIds(): Promise<PublicSessionId[]> {
     if (!(await this.homesExist())) return [];
 
     const records = new Map<string, string>();
@@ -12783,7 +13016,13 @@ export class Agent extends DurableObject<Env> {
     const updatedAt = new Map(facts.map((one) => [one.publicId, one.row.updatedAt]));
 
     return [...records]
-      .flatMap(([publicId, home]) => (home === sessionObjectName(publicId) ? [publicId] : []))
+      .flatMap(([publicId, home]) => {
+        const id = parsePublicId(publicId);
+
+        // Only `session-<canonical public id>` is a session object (session-id.ts): a record
+        // this programme could not have written is skipped, exactly as the routing gate skips it.
+        return id !== undefined && home === sessionObjectName(id) ? [id] : [];
+      })
       .sort((a, b) => (updatedAt.get(b) ?? 0) - (updatedAt.get(a) ?? 0) || a.localeCompare(b));
   }
 
@@ -12793,7 +13032,11 @@ export class Agent extends DurableObject<Env> {
    * list can be large), and a deadline means one object that never answers cannot hold the route
    * open. Both a timeout and a rejection are listed, exactly as a failed read is.
    */
-  private async sessionRows(id: string, hours: number, at: number): Promise<RowsAllSession> {
+  private async sessionRows(
+    id: PublicSessionId,
+    hours: number,
+    at: number,
+  ): Promise<RowsAllSession> {
     try {
       const totals = await deadline(
         this.sessionTotals(id, hours, at),
@@ -12808,7 +13051,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
-  private sessionTotals(id: string, hours: number, at: number): Promise<RowsTotals> {
+  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsTotals> {
     return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 
@@ -12974,10 +13217,14 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried before the registry
+        // compares it, so an upper-case link names the same child.
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const target = yield* this.conversation(childId);
+        const target = yield* this.conversation(child);
 
         // A model the child can't run now is not refused outright: its saved worker fallback takes
         // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
@@ -13002,7 +13249,7 @@ export class Agent extends DurableObject<Env> {
           )) !== undefined;
 
         const sent = yield* this.coordination.send(parent.value.id, {
-          id: childId,
+          id: child,
           message: parsed.content,
           deliveryId: parsed.requestId,
         });
@@ -13010,7 +13257,7 @@ export class Agent extends DurableObject<Env> {
         // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
         if (sent.ok && !retry && Option.isSome(target)) yield* this.ownerPrompted(target.value.id);
 
-        return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
+        return sent.ok ? { id: child, status: sent.status } : { error: sent.error };
       }),
     );
   }
@@ -13025,16 +13272,19 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried (see `sendChild`).
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const status = yield* this.coordination.status(parent.value.id, childId);
+        const status = yield* this.coordination.status(parent.value.id, child);
 
         if (!status.ok) return { error: status.error };
         const secrets = yield* this.secrets();
 
         return {
-          id: childId,
+          id: child,
           state: status.state,
           title: redact(status.title, secrets),
           text: redact(status.text, secrets),

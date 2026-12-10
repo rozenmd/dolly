@@ -4,6 +4,7 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import type { ChildCheckout } from "./child-report";
 import type { ChildStart } from "./coordination";
 import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspace";
+import { isLocalConversationId, parsePublicId } from "./session-id";
 
 /**
  * Spawning a child into its own Durable Object (behind a stored setting that is off by default).
@@ -30,21 +31,16 @@ export const SESSION_OBJECT_PARENTS_MAX = 20;
 export const SESSION_OBJECTS_KEY = "settings:session-objects";
 
 /**
- * What one allowlist entry may be: a NanoID (12 lower-case alphanumerics, never all digits) as new
- * sessions are named, the UUID alias a session created in the web app is linked by, or the decimal
- * conversation id a locally spawned session is addressed by (no leading zeros, so it is the one
- * string the alias comparison can match). Anything else is a typo, not a session id.
- */
-const SESSION_OBJECT_PARENT_ID =
-  /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?![0-9]{12}$)[0-9a-z]{12})$/i;
-
-/**
  * One parent id as a PUT sends it: trimmed, non-empty, shaped like a session id, and stored in the
  * canonical form its alias has (a UUID's lower-case form; a decimal id has none to change).
+ *
+ * A parent may be named by a public session id (a NanoID or a legacy UUID) or by the decimal
+ * conversation id a locally spawned session is addressed by: `src/session-id.ts` is the one
+ * definition of those forms, so this is that test rather than a second copy of it.
  */
 const ParentId = Schema.Trim.check(
   Schema.isMinLength(1),
-  Schema.makeFilter((id) => SESSION_OBJECT_PARENT_ID.test(id)),
+  Schema.makeFilter((id) => parsePublicId(id) !== undefined || isLocalConversationId(id)),
 ).pipe(
   Schema.decodeTo(Schema.String, {
     decode: SchemaGetter.transform((id: string) => id.toLowerCase()),

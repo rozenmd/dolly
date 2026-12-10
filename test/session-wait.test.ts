@@ -8,7 +8,8 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { isLocalConversationId } from "../src/session-id";
+import { sessionObjectNameOf } from "./session-id";
 import type { Agent } from "../src/agent";
 
 /**
@@ -104,7 +105,7 @@ async function remoteChild(content = "Do the thing") {
   const parent = await createSession();
   const spawned = await spawnChild(parent, content);
 
-  return { parent, publicId: spawned.id, home: sessionObjectName(spawned.id) };
+  return { parent, publicId: spawned.id, home: sessionObjectNameOf(spawned.id) };
 }
 
 /** Register a `session_turn` wait the way the `wait_for` tool does, in `owner`. */
@@ -954,5 +955,7 @@ it("with the setting off, a local child's failed run still tells its parent, and
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("session-failed:"))).toEqual([]);
-  expect(await keys(sessionObjectName(spawned.id))).toEqual([]);
+  // The child is a local conversation id, not a public id: with the setting off no public id was
+  // minted, so there is no session object name that could hold anything.
+  expect(isLocalConversationId(spawned.id)).toBe(true);
 }, 40_000);

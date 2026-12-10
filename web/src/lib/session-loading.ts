@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import { RequestError, type SavedSession } from "./api";
+import { canonicalSessionId } from "./session-id";
 import { sessionList } from "./session-list";
 import { watchSessions, type SessionsAction, type SessionsMessage } from "./session-stream";
 import { sidebarSessions } from "./session-threads";
@@ -177,10 +178,16 @@ export function nextSelection(
   remembered: string,
   atRoot: boolean,
 ) {
-  if (chosen !== undefined) return chosen;
+  // A link typed in another case names the same session: every row and link is canonical.
+  const rememberedId = canonicalSessionId(remembered);
 
-  if (!sessions || (remembered && sessions.some((row) => row.id === remembered && !row.archived)))
-    return remembered;
+  if (chosen !== undefined) return canonicalSessionId(chosen);
+
+  if (
+    !sessions ||
+    (rememberedId && sessions.some((row) => row.id === rememberedId && !row.archived))
+  )
+    return rememberedId;
 
   return atRoot
     ? (lastPrompted(sessionList(sidebarSessions(sessions), "", Date.now()).active)?.id ?? "")
