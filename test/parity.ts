@@ -423,10 +423,6 @@ export class Home {
         ),
       );
 
-      const createdPr = (
-        await state.storage.list({ prefix: `session-created-pr:${this.publicId}` })
-      ).size;
-
       const draftWatch = await state.storage.get("draft-watch:next");
 
       return {
@@ -439,9 +435,7 @@ export class Home {
         ),
         mcpServers: Object.keys(servers ?? {}).sort(),
         pullOwners,
-        // The record that the session opened a pull request, and the draft sweep's deadline: both
-        // are `owner`'s, and both are lost when the session runs in its own object.
-        createdPr: createdPr > 0,
+        // The draft sweep's deadline, which is `owner`'s work whatever hosts the session.
         draftWatch: draftWatch !== undefined,
         home,
         facts:
@@ -488,7 +482,6 @@ export type OwnerView = {
   };
   readonly mcpServers: readonly string[];
   readonly pullOwners: { readonly [key: string]: string };
-  readonly createdPr: boolean;
   readonly draftWatch: boolean;
   readonly home: string | undefined;
   readonly facts: { title: string; running: boolean; id: string } | null;

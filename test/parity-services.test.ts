@@ -1,6 +1,8 @@
 import { createPrivateKey } from "node:crypto";
 import { expect } from "vite-plus/test";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { branchFor } from "../src/workspace";
 import { connectApp, forEachHome, scripted, whoIs } from "./parity";
 
 /**
@@ -51,6 +53,17 @@ const app = {
 /** The installation token every GitHub API call in these scenarios carries. */
 const installation = "installation-token";
 
+/** The pull request the fake has opened, so its read answers with the head it was asked for. */
+let openedPull: { number: number; branch: string } | undefined;
+
+/** An open call's body, of which the fake reads the head branch GitHub would open from. */
+const PullOpenBody = Schema.fromJsonString(Schema.Struct({ head: Schema.String }));
+
+/** The head branch an open call asked for, as GitHub's own request body names it. */
+function pullHead(init: RequestInit | undefined): string {
+  return Option.getOrUndefined(Schema.decodeUnknownOption(PullOpenBody)(init?.body))?.head ?? "";
+}
+
 /** The fake GitHub API: one installation on the repository, and a file and pull requests. */
 async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input));
@@ -86,11 +99,26 @@ async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       size: 16,
     });
 
-  if (method === "POST" && path === `/repos/${repository}/pulls`)
+  if (method === "POST" && path === `/repos/${repository}/pulls`) {
+    // Remember the head the open call asked for: the read below has to answer with it, because a
+    // claim is checked against the branch the open reported (#314, `pullOwned` in agent.ts).
+    openedPull = { number: 8, branch: pullHead(init) };
+
     return Response.json({
       number: 8,
       node_id: "PR_node_8",
       html_url: `https://github.com/${repository}/pull/8`,
+    });
+  }
+
+  // The read `owner` makes before it records a session object's claim (#314): the pull request has
+  // to be open, in this repository, on the head branch the open call asked for, and opened by this
+  // App's own bot. Anything else is refused rather than recorded.
+  if (method === "GET" && path === `/repos/${repository}/pulls/8` && openedPull !== undefined)
+    return Response.json({
+      state: "open",
+      head: { sha: "a".repeat(40), ref: openedPull.branch, repo: { full_name: repository } },
+      user: { login: `${app.slug}[bot]` },
     });
 
   throw new Error(`the fake GitHub API does not answer ${method} ${path}`);
@@ -273,7 +301,10 @@ forEachHome(
                   title: "A parity pull request",
                   body: "Opened by a parity scenario.",
                   base: "main",
-                  branch: "parity-branch",
+                  // The branch the spawn handed the session: a session object's claim is checked
+                  // against it (`pullOwned` in agent.ts), so a made-up name would be refused before
+                  // GitHub was ever asked.
+                  branch: branchFor(home.publicId),
                 },
               }),
             },
@@ -289,17 +320,25 @@ forEachHome(
 
     const view = await home.ownerView();
 
+    // The sidebar row the web app shows for the session, once it names the pull request: the row is
+    // what a person sees, and it is built from the session's transcript locally and from its pushed
+    // facts when it lives elsewhere.
+    const row = await home.row((settled) => settled.pullRequest !== undefined);
+
     const observation = {
       results: await home.toolResults(),
       // The record names a session by an id that is per-home: compare which session it names.
       owners: Object.fromEntries(
         Object.entries(view.pullOwners).map(([key, value]) => [key, whoIs(home, value)]),
       ),
-      // What `owner` was told about the pull request: the session-created record the next sweep
-      // walks, and the sweep's deadline. Both are `owner`'s, so a session object that writes them
-      // in its own storage leaves `owner` with neither.
-      createdPr: view.createdPr,
+      // Whether `owner` armed the draft sweep for it: the sweep is `owner`'s work whatever hosts the
+      // session (#314 records the claim there and sets the deadline).
       draftWatch: view.draftWatch,
+      // What the row says the session opened.
+      pulled:
+        row.pullRequest === undefined
+          ? null
+          : { repository: row.pullRequest.repository, number: row.pullRequest.number },
     };
 
     // Read the ownership facts first, then leave nothing running: the sweep is `owner`'s work.
@@ -308,26 +347,9 @@ forEachHome(
     return observation;
   },
   {
-    // The pull request itself is opened (307 lends the App state), but the record of who owns it is
-    // still written where the session runs: `owner` holds no `pr-owner:` entry, no
-    // `session-created-pr:` record and no draft sweep, so review findings have nowhere to be handed
-    // back to.
-    expectedGap: () => ({
-      reason:
-        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>`, `session-created-pr:<id>` and `draft-watch:next`, agent.ts), which is the session object's own storage — the records are written, they just never reach `owner`, so `owner` learns neither which session opened the pull request nor that a sweep is due. The record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
-      expect: {
-        results: [
-          {
-            tool: "github",
-            isError: false,
-            text: '{"ok":true,"result":{"kind":"pull_request","number":8,"url":"https://github.com/example/project/pull/8","draft":true}}',
-          },
-        ],
-        owners: {},
-        createdPr: false,
-        draftWatch: false,
-      },
-    }),
+    // No gap: since #314 a session object's pull request is recorded in `owner` (the claim is
+    // checked against GitHub first: open, this repository, the branch the spawn handed it, opened by
+    // this App's bot), so the ownership record, the sweep and the row agree in both homes.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -337,8 +359,8 @@ forEachHome(
         },
       ]);
       expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
-      expect(observation.createdPr).toBe(true);
       expect(observation.draftWatch).toBe(true);
+      expect(observation.pulled).toEqual({ repository, number: 8 });
     },
   },
 );
