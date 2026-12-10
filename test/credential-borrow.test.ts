@@ -488,6 +488,135 @@ it("borrows the rotated credential after a refresh, never the one it replaced", 
   expect(credential).toHaveBeenCalledTimes(2);
 }, 30_000);
 
+it("does not hand a read started after an invalidation the borrow it invalidated", async () => {
+  const first = accessToken("first");
+  const second = accessToken("second");
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  // Hold `owner`'s answer to the first borrow, so a read can arrive while it is in flight.
+  let release!: (credential: Credential) => void;
+
+  const held = new Promise<Credential>((resolve) => (release = resolve));
+
+  const prototype = Agent.prototype;
+
+  // The RPC dispatch looks the method up on the prototype; it has to be defined there to be seen.
+  expect(Object.hasOwn(prototype, "ownerCredential")).toBe(true);
+
+  const credential = vi
+    .spyOn(prototype, "ownerCredential")
+    .mockReturnValueOnce(held)
+    .mockResolvedValueOnce({
+      type: "oauth",
+      access: second,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+
+  const reads = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+    const inFlight = store.read("openai");
+
+    // The invalidation a 401 or a refresh performs while that borrow is still in the air.
+    store.forget("openai");
+
+    // A read that arrives now must borrow again, not join the invalidated RPC.
+    const after = store.read("openai");
+
+    release({
+      type: "oauth",
+      access: first,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+
+    return [tokenOf(await inFlight), tokenOf(await after)];
+  });
+
+  expect(reads).toEqual([first, second]);
+  expect(credential).toHaveBeenCalledTimes(2);
+
+  // The older RPC settling must not remove the newer borrow: this read is served from memory.
+  const third = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+
+    return tokenOf(await store.read("openai"));
+  });
+
+  expect(third).toBe(second);
+  expect(credential).toHaveBeenCalledTimes(2);
+}, 30_000);
+
+it("drops the borrowed credential when the background title request is rejected", async () => {
+  const first = accessToken("first");
+  const second = accessToken("second");
+  const prompts: string[] = [];
+  const titles: string[] = [];
+
+  let releaseTitle!: () => void;
+
+  const titleHeld = new Promise<void>((resolve) => (releaseTitle = resolve));
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const body = init?.body === undefined ? "" : await new Response(init.body).text();
+
+    if (body.includes("short title")) {
+      titles.push(authorization(input, init) ?? "");
+      await titleHeld;
+
+      return unauthorized();
+    }
+
+    prompts.push(authorization(input, init) ?? "");
+
+    return answer("Done");
+  });
+
+  const credential = countCredentialRpcs();
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+  await stub.prompt(publicId, "One", crypto.randomUUID());
+
+  // The run answered on the cached credential, and its title request is now waiting.
+  await expect.poll(async () => prompts.length, { timeout: 10_000 }).toBe(1);
+  await expect.poll(async () => titles.length, { timeout: 10_000 }).toBe(1);
+
+  // The title was signed with the copy the session cached, not with what `owner` has now.
+  expect(titles[0]).toContain(first);
+
+  await putCredential(second);
+  releaseTitle();
+
+  // The rejected title drops the copy. (Without the shared wrapper, the cache would survive.)
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName(name), (agent) => {
+          const store = agent["borrowedCredentials"];
+
+          return store === undefined ? 0 : store["borrowed"].size;
+        }),
+      { timeout: 10_000 },
+    )
+    .toBe(0);
+
+  await stub.prompt(publicId, "Try again", crypto.randomUUID());
+  await expect.poll(async () => prompts.length, { timeout: 10_000 }).toBe(2);
+
+  // The next request borrows `owner`'s current credential: the rejected one was dropped.
+  expect(prompts[1]).toContain(second);
+  expect(prompts[1]).not.toContain(first);
+  expect(credential).toHaveBeenCalledTimes(2);
+}, 30_000);
+
 it("keeps no borrowed credential in the session object's storage", async () => {
   mockFetch(async () => answer("Done"));
 

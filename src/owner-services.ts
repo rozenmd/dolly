@@ -127,8 +127,15 @@ export class BorrowedCredentials implements CredentialStore {
   /** Per provider, in memory only: never written to a session object's storage. */
   private readonly borrowed = new Map<string, BorrowedCredential>();
 
-  /** The borrow in flight per provider, so callers in one window share one RPC. */
-  private readonly borrowing = new Map<string, Promise<Credential | undefined>>();
+  /**
+   * The borrow in flight per provider, with the version it answers for: callers in one window
+   * share one RPC, but a read that arrives *after* an invalidation must not join the RPC the
+   * invalidation was about — it would be handed the credential that was just dropped.
+   */
+  private readonly borrowing = new Map<
+    string,
+    { readonly version: number; readonly promise: Promise<Credential | undefined> }
+  >();
 
   /**
    * Bumped by every invalidation. A borrow only fills this store when nothing invalidated it
@@ -151,22 +158,25 @@ export class BorrowedCredentials implements CredentialStore {
 
     const running = this.borrowing.get(providerId);
 
-    if (running !== undefined) return await running;
+    if (running !== undefined && running.version === this.version) return await running.promise;
 
     const version = this.version;
 
-    const borrowing = this.services.credential(providerId).then((value) => {
+    const promise = this.services.credential(providerId).then((value) => {
       if (this.version === version) this.remember(providerId, value);
 
       return value;
     });
 
+    const borrowing = { version, promise };
+
     this.borrowing.set(providerId, borrowing);
 
     try {
-      return await borrowing;
+      return await promise;
     } finally {
-      this.borrowing.delete(providerId);
+      // A later borrow may have replaced this one after an invalidation: only drop our own.
+      if (this.borrowing.get(providerId) === borrowing) this.borrowing.delete(providerId);
     }
   };
 
@@ -212,8 +222,13 @@ export class BorrowedCredentials implements CredentialStore {
   forget(providerId?: string) {
     this.version++;
 
-    if (providerId === undefined) this.borrowed.clear();
-    else this.borrowed.delete(providerId);
+    if (providerId === undefined) {
+      this.borrowed.clear();
+      this.borrowing.clear();
+    } else {
+      this.borrowed.delete(providerId);
+      this.borrowing.delete(providerId);
+    }
   }
 
   /** Keep a borrowed credential until the minute or its expiry margin runs out, whichever is first. */
