@@ -45,9 +45,10 @@ export type SessionFacts = {
   /**
    * What kind of session this is, in its own words: the kind its creation path decided, recorded
    * with its adoption and stated in every push. `owner` narrows it at the RPC boundary (agent.ts's
-   * `statedSessionKind`) and stores it as it came; it does not decide the session's directory record
-   * on its own, because a push is unauthenticated — that record's `kind` comes from what `owner`
-   * itself recorded (its `child-parent:` value, or its `session-origin:` record).
+   * `statedSessionKind`) and keeps it only when its own records agree — a spawned session is a
+   * worker, and one `owner` created itself is the kind its `session-origin:` record names — so a
+   * push never persists a kind that record denies. That record's `kind` itself comes from `owner`'s
+   * own storage, never from this field.
    *
    * A push is unauthenticated, so this is a `string` on the wire and nothing more: `owner` keeps
    * only a kind this build knows and drops anything else — a missing value, a kind from a build this

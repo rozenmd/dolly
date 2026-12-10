@@ -1185,7 +1185,9 @@ function firstFactsDirectory(
   // The parent a spawn recorded, when it is one `owner` can name outside itself.
   const parentPublicId = "parent" in recorded ? parsePublicId(recorded.parent) : undefined;
 
-  // A kind the push states and this build knows, except `web`: a spawned session is a worker.
+  // The kind the push states that `owner` agrees with — for a session with a recorded parent that is
+  // a worker, the only kind a spawn can be (`sessionFacts` keeps no other) — or a worker when it
+  // stated none.
   const spawned: "worker" = kind === undefined || kind === "web" ? "worker" : kind;
 
   const entry: SessionDirEntry =
@@ -2638,9 +2640,17 @@ export class Agent extends DurableObject<Env> {
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
     // a string here is that boundary's second half — a kind that is not a string is no kind at all —
     // and only a kind this build knows survives the narrowing after it.
-    const kind = statedSessionKind(
+    const statedKind = statedSessionKind(
       Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(stated)),
     );
+
+    // What `owner` keeps of it is what its own record agrees with: a session a parent spawned is a
+    // worker, and one `owner` created itself is the kind its origin record names. A kind the push
+    // states that contradicts that evidence is dropped from the value stored — as a kind this build
+    // does not know always was — so `owner` never persists a kind its own records deny, and the
+    // directory record and the stored facts cannot disagree.
+    const agreed: SessionObjectKind = "parent" in provenance ? "worker" : provenance.origin.kind;
+    const kind = statedKind === agreed ? statedKind : undefined;
 
     const facts = this.redactFacts(
       {

@@ -418,6 +418,48 @@ it("answers a parentless session where it came from, as a web-started session in
   expect((await owner().ownerMcp(unknown)).scope).toBe(false);
 }, 60_000);
 
+it("stores a push's kind only when owner's own records agree with it", async () => {
+  // A session a parent spawned is a worker, whatever its push says: a stated `web` is dropped from
+  // the value stored, exactly as a kind this build did not know always was, and the record says
+  // worker.
+  const worker = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(worker)]: sessionObjectNameOf(worker),
+      [remoteParentKey(worker)]: "2",
+      "homes:any": true,
+    }),
+  );
+
+  expect(await push(worker, 1, "web")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(worker))).not.toHaveProperty("kind");
+  expect(await recordOf(worker)).toMatchObject({ kind: "worker" });
+
+  // A session `owner` created itself is the kind its origin record names, so a stated `worker` is
+  // dropped the same way, and the record still says web.
+  const parentless = mintObjectSessionId();
+
+  await recordOrigin(parentless);
+
+  expect(await push(parentless, 1, "worker")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(parentless))).not.toHaveProperty(
+    "kind",
+  );
+  expect(await recordOf(parentless)).toMatchObject({ kind: "web" });
+
+  // The kind the push states is kept when it is the one `owner` recorded: an object that says what
+  // it is keeps saying it in the stored facts.
+  const agreeing = mintObjectSessionId();
+
+  await recordOrigin(agreeing);
+
+  expect(await push(agreeing, 1, "web")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(agreeing))).toMatchObject({
+    kind: "web",
+  });
+});
+
 it("walks a worker's ancestry through a parentless parent to the web origin", async () => {
   const parentless = mintObjectSessionId();
   const worker = mintObjectSessionId();
