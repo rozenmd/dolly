@@ -7,7 +7,8 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { isLocalConversationId, mintPublicId } from "../src/session-id";
+import { sessionObjectNameOf } from "./session-id";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 
 /**
@@ -138,14 +139,14 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
   const parentConversation = await conversationOf(parent);
 
   // Record the home, the parent and the gate's flag as a spawn does, but do not push the worker's
   // facts yet: the warm list below is built without it.
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
-      [`home:${publicId}`]: sessionObjectName(publicId),
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
       [remoteParentKey(publicId)]: parentConversation,
       "homes:any": true,
     }),
@@ -253,6 +254,71 @@ it("reports what may wake a worker, so a schedule moves the row owner serves", a
     .toBe("owner");
 }, 40_000);
 
+it("publishes a push in another case as the delta for the row the list holds", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const publicId = mintPublicId();
+  const parentConversation = await conversationOf(parent);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
+      [remoteParentKey(publicId)]: parentConversation,
+      "homes:any": true,
+    }),
+  );
+
+  const row = {
+    id: publicId,
+    model: "gpt-6-sol",
+    title: "First push",
+    repository: "",
+    updatedAt: Date.now(),
+  };
+
+  const result = await runInDurableObject(owner(), async (agent) => {
+    const previous = agent["env"].DOLLY_TEST;
+
+    agent["env"].DOLLY_TEST = "0";
+
+    try {
+      // The first push is a membership change; the warm scope below then holds the row.
+      await agent.sessionFacts({ publicId, seq: 1, row, running: true, at: Date.now() });
+      await agent.sessionsPage("active");
+      const warm = await agent.sessionsPage("active");
+      const version = agent["sessionsVersion"];
+
+      // A session object always pushes its own canonical id. This proves the boundary holds if a
+      // caller sends another case: the delta must name the row the list holds, or the cached scope
+      // advances its version without replacing it.
+      await agent.sessionFacts({
+        publicId: publicId.toUpperCase(),
+        seq: 2,
+        row: { ...row, title: "Second push", updatedAt: Date.now() },
+        running: true,
+        at: Date.now(),
+      });
+
+      const held = agent["sessionsCache"].get("active");
+      const next = await agent.sessionsPage("active", [version]);
+
+      return { warm, held, next };
+    } finally {
+      agent["env"].DOLLY_TEST = previous;
+    }
+  });
+
+  const shown = result.held?.rows.find((entry) => entry.id === publicId);
+
+  expect(shown?.title).toBe("Second push");
+  expect(result.next.notModified).toBe(false);
+  expect(idsOf(result.next.body)).toContain(publicId);
+  expect(idsOf(result.next.body)).not.toContain(publicId.toUpperCase());
+}, 40_000);
+
 it("restores the home flag at startup, so an idle worker is listed after owner restarts", async () => {
   mockFetch(async () => answer("Done"));
 
@@ -288,7 +354,7 @@ async function remoteChild() {
   const parent = await createSession();
   const spawned = await spawnChild(parent, "Do the thing");
 
-  return { parent, publicId: spawned.id, home: sessionObjectName(spawned.id) };
+  return { parent, publicId: spawned.id, home: sessionObjectNameOf(spawned.id) };
 }
 
 beforeEach(async () => {
@@ -558,7 +624,10 @@ it("with the setting off, no session object exists and owner stores no remote fa
   expect(await stored("owner", remoteFactsKey(spawned.id))).toBeUndefined();
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([]);
-  expect(await keys(sessionObjectName(spawned.id))).toEqual([]);
+
+  // The child is a local conversation id, not a public id: with the setting off no public id is
+  // minted, so no session object name exists to hold anything.
+  expect(isLocalConversationId(spawned.id)).toBe(true);
 
   // The list still serves the local child, from `owner`'s own storage.
   const listed = await owner().sessions();

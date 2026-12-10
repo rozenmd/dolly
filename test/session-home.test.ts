@@ -1,5 +1,6 @@
 import { env as bindings } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import app, {
   factsRoutes as ownerFactsRoutes,
@@ -9,13 +10,20 @@ import {
   SESSION_NOT_HOME,
   agentFor,
   homeKey,
-  publicIdOf,
   resetSessionHomesForTests,
   sessionHasHome,
-  sessionObjectName,
 } from "../src/session-home";
+import {
+  isLocalConversationId,
+  mintPublicId,
+  parsePublicId,
+  publicIdOf,
+  sessionObjectName,
+  type PublicSessionId,
+} from "../src/session-id";
 import type { Env } from "../src/env";
 import { remoteParentKey } from "../src/session-facts";
+import { asPublicId } from "./session-id";
 import { signIn } from "./session";
 
 /**
@@ -29,6 +37,28 @@ import { signIn } from "./session";
 const TOKEN = "test-session-token";
 
 const headers = { Cookie: `__Host-dolly-session=${TOKEN}` };
+
+/**
+ * A canonical public id for these tests, numbered so a failure still names the session it is about.
+ * Only a canonical UUID is a public id (session-id.ts), so the sessions that get a home use these;
+ * the decimal ids left on `owner` below stay decimal conversation ids, which is the rule under test.
+ */
+const pub = (n: number) => {
+  // A legacy UUID, the public id form a session created before NanoIDs still carries: these
+  // fixtures are old links, and they keep working. Hex letters, so the id really has a case.
+  const id = parsePublicId(`aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`);
+
+  if (id === undefined) throw new Error(`not a public id: ${n}`);
+
+  return id;
+};
+
+const S90001 = pub(90001);
+const S90002 = pub(90002);
+const S90003 = pub(90003);
+const S90004 = pub(90004);
+const S90005 = pub(90005);
+const S90007 = pub(90007);
 
 /** The control plane, as the Worker addresses it. */
 const owner = () => bindings.AGENT.getByName("owner");
@@ -67,21 +97,24 @@ class Homes {
   /** Conversation id → public alias, as `owner` records it when it mints a session's public id. */
   readonly aliases = new Map<string, string>();
 
-  record(publicId: string, objectName = sessionObjectName(publicId)) {
+  record(publicId: PublicSessionId, objectName = sessionObjectName(publicId)) {
     this.recorded.set(publicId, objectName);
 
     return this;
   }
 
   /** Record that `owner`'s conversation `id` is known outside by `publicId`. */
-  alias(id: string, publicId: string) {
+  alias(id: string, publicId: PublicSessionId) {
     this.aliases.set(id, publicId);
 
     return this;
   }
 
   /** Record a home and the one row its session pushed, as `sessionFacts` leaves them. */
-  push(publicId: string, row: { id: string; pushed: true } = { id: publicId, pushed: true }) {
+  push(
+    publicId: PublicSessionId,
+    row: { id: string; pushed: true } = { id: publicId, pushed: true },
+  ) {
     this.facts.set(publicId, row);
 
     return this;
@@ -275,6 +308,17 @@ function fakeAgent(homes: Homes) {
   return { env, served };
 }
 
+/** The message a refusal threw, or undefined when the call resolved. */
+async function refusal(call: Promise<unknown>) {
+  try {
+    await call;
+
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 const call = (env: Env, path: string, init: RequestInit = {}) => {
   // SAFETY: no route under test reads the execution context.
   const context = {} as ExecutionContext;
@@ -293,22 +337,58 @@ afterEach(() => {
 });
 
 describe("session object names", () => {
-  it("round-trips a public id through an object name", () => {
-    expect(sessionObjectName("90001")).toBe("session-90001");
-    expect(publicIdOf(sessionObjectName("90001"))).toBe("90001");
+  it("round-trips a minted public id through an object name", () => {
+    const id = mintPublicId();
 
-    const alias = crypto.randomUUID();
-    expect(publicIdOf(sessionObjectName(alias))).toBe(alias);
+    expect(sessionObjectName(id)).toBe(`session-${id}`);
+    expect(publicIdOf(sessionObjectName(id))).toBe(id);
+    expect(sessionObjectName(S90001)).toBe(`session-${S90001}`);
+    expect(publicIdOf(sessionObjectName(S90001))).toBe(S90001);
   });
 
-  it("names no session for the owner or an empty session id", () => {
+  it("names no session object for anything but session-<canonical uuid>", () => {
+    // `owner`, an unnamed object and every other name are the control plane.
     expect(publicIdOf("owner")).toBeUndefined();
+    expect(publicIdOf(`rows-meter-${S90001}`)).toBeUndefined();
+    expect(publicIdOf(`sessions-${S90001}`)).toBeUndefined();
+
+    // A decimal suffix is a conversation id, never a public id: `session-12` names no session.
+    expect(publicIdOf("session-12")).toBeUndefined();
+    expect(publicIdOf("session-90001")).toBeUndefined();
+    expect(publicIdOf(`session-${S90001.toUpperCase()}`)).toBeUndefined();
+
+    // No suffix at all is not a session either.
     expect(publicIdOf("session-")).toBeUndefined();
-    expect(publicIdOf("sessions-90001")).toBeUndefined();
   });
 
-  it("keys a home by the public id the URL carries", () => {
-    expect(homeKey("90001")).toBe("home:90001");
+  it("keys a home by the canonical public id", () => {
+    expect(homeKey(S90001)).toBe(`home:${S90001}`);
+  });
+
+  it("tells a local conversation id from a public id", () => {
+    expect(isLocalConversationId("7")).toBe(true);
+    expect(isLocalConversationId("0")).toBe(true);
+
+    // Not the canonical decimal form of any conversation id.
+    expect(isLocalConversationId("007")).toBe(false);
+    expect(isLocalConversationId("")).toBe(false);
+    expect(isLocalConversationId("-1")).toBe(false);
+    expect(isLocalConversationId("1.5")).toBe(false);
+    expect(isLocalConversationId(S90001)).toBe(false);
+  });
+});
+
+describe("an object is a session object only when its name says so", () => {
+  it("keeps session-, session-12 and an upper-case uuid on the control plane", async () => {
+    for (const name of ["session-", "session-12", `session-${S90001.toUpperCase()}`]) {
+      const object = bindings.AGENT.getByName(name);
+
+      // `adopt` is the one call only a session object serves: every other role refuses it with
+      // "session object only", before it reads or writes anything.
+      expect(
+        await refusal(object.adopt({ publicId: S90001, spawnKey: "spawn", model: "gpt-6-sol" })),
+      ).toContain("session object only");
+    }
   });
 });
 
@@ -322,7 +402,7 @@ describe("the gate", () => {
     const homes = new Homes();
     const { env } = fakeAgent(homes);
 
-    for (const id of ["90001", "90002", "90003"])
+    for (const id of [S90001, S90002, S90003])
       expect(await (await agentFor(env, id)).transcript(id)).toContain('"object":"owner"');
 
     // One tiny request for the whole isolate, and none of the per-session lookups.
@@ -331,12 +411,12 @@ describe("the gate", () => {
 
     // Still inside the minute: no second request.
     vi.setSystemTime(new Date("2026-01-01T00:00:30.000Z"));
-    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90004)).transcript(S90004)).toContain('"object":"owner"');
     expect(homes.gateAsked).toBe(1);
 
     // A minute on, the answer is asked again: a home may have been recorded since.
     vi.setSystemTime(new Date("2026-01-01T00:01:01.000Z"));
-    expect(await (await agentFor(env, "90005")).transcript("90005")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90005)).transcript(S90005)).toContain('"object":"owner"');
     expect(homes.gateAsked).toBe(2);
     expect(homes.lookups).toEqual([]);
   });
@@ -345,31 +425,31 @@ describe("the gate", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
-    const homes = new Homes().record("90001");
+    const homes = new Homes().record(S90001);
     const { env } = fakeAgent(homes);
 
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain(`session-${S90001}`);
     expect(homes.gateAsked).toBe(1);
 
     // An hour later, still no second gate request — turning the spawn setting off cannot remove a
     // recorded home, so the gate stays true for the isolate's life.
     vi.setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
 
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain(`session-${S90001}`);
+    expect(await (await agentFor(env, S90002)).transcript(S90002)).toContain('"object":"owner"');
 
     expect(homes.gateAsked).toBe(1);
   });
 
   it("fails closed to owner when the gate rejects, without failing the request", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const homes = new Homes().record("90001");
+    const homes = new Homes().record(S90001);
     homes.gateFails = true;
 
     const { env } = fakeAgent(homes);
 
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
-    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90001, { write: true })).transcript(S90001)).toContain(
       '"object":"owner"',
     );
 
@@ -380,17 +460,17 @@ describe("the gate", () => {
 
   it("serves from owner when homeOf rejects, logged once, instead of failing the request", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const homes = new Homes().record("90001");
+    const homes = new Homes().record(S90001);
     homes.homeOfFails = true;
 
     const { env } = fakeAgent(homes);
 
     // A read, a write and the route all fall back to owner rather than answering 502.
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain('"object":"owner"');
-    expect(await (await agentFor(env, "90001", { write: true })).transcript("90001")).toContain(
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90001, { write: true })).transcript(S90001)).toContain(
       '"object":"owner"',
     );
-    expect((await call(env, "/api/sessions/90001")).status).toBe(200);
+    expect((await call(env, `/api/sessions/${S90001}`)).status).toBe(200);
 
     expect(warn.mock.calls.filter(([event]) => event === "session_home.lookup")).toHaveLength(1);
   });
@@ -399,7 +479,7 @@ describe("the gate", () => {
     const homes = new Homes();
     const { env } = fakeAgent(homes);
 
-    expect(await sessionHasHome(env, "90001")).toBe(false);
+    expect(await sessionHasHome(env, S90001)).toBe(false);
     expect(homes.gateAsked).toBe(1);
     expect(homes.lookups).toEqual([]);
   });
@@ -409,68 +489,68 @@ describe("agentFor", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("returns the object owner recorded, or owner when it recorded none", async () => {
-    const { env } = fakeAgent(new Homes().record("90001"));
+    const { env } = fakeAgent(new Homes().record(S90001));
 
-    const hosted = await agentFor(env, "90001");
-    const ownerless = await agentFor(env, "90002");
+    const hosted = await agentFor(env, S90001);
+    const ownerless = await agentFor(env, S90002);
 
     // The stubs are the fake namespace's own objects: their transcript answer names the object.
-    expect(await hosted.transcript("90001")).toContain("session-90001");
-    expect(await ownerless.transcript("90002")).toContain('"object":"owner"');
+    expect(await hosted.transcript(S90001)).toContain(`session-${S90001}`);
+    expect(await ownerless.transcript(S90002)).toContain('"object":"owner"');
   });
 
   it("remembers a home for the isolate's life and a missing one only briefly", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
-    const homes = new Homes().record("90001");
+    const homes = new Homes().record(S90001);
     const { env } = fakeAgent(homes);
 
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(homes.lookups).toEqual(["90001"]);
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain(`session-${S90001}`);
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain(`session-${S90001}`);
+    expect(homes.lookups).toEqual([S90001]);
 
     // A home is permanent: it is still trusted an hour later.
     vi.setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
-    expect(await (await agentFor(env, "90001")).transcript("90001")).toContain("session-90001");
-    expect(homes.lookups).toEqual(["90001"]);
+    expect(await (await agentFor(env, S90001)).transcript(S90001)).toContain(`session-${S90001}`);
+    expect(homes.lookups).toEqual([S90001]);
 
     // "No home" is not: owner may record one at any moment, so it is retrusted after a few seconds.
-    expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
-    expect(await (await agentFor(env, "90002")).transcript("90002")).toContain('"object":"owner"');
-    expect(homes.lookups).toEqual(["90001", "90002"]);
+    expect(await (await agentFor(env, S90002)).transcript(S90002)).toContain('"object":"owner"');
+    expect(await (await agentFor(env, S90002)).transcript(S90002)).toContain('"object":"owner"');
+    expect(homes.lookups).toEqual([S90001, S90002]);
 
-    homes.record("90002");
+    homes.record(S90002);
 
     vi.setSystemTime(new Date("2026-01-01T01:00:06.000Z"));
-    expect(await (await agentFor(env, "90002")).transcript("90002")).toContain("session-90002");
-    expect(homes.lookups).toEqual(["90001", "90002", "90002"]);
+    expect(await (await agentFor(env, S90002)).transcript(S90002)).toContain(`session-${S90002}`);
+    expect(homes.lookups).toEqual([S90001, S90002, S90002]);
   });
 
   it("treats a mis-recorded home as no home, and warns about it once", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const homes = new Homes()
-      .record("90001", "owner")
-      .record("90002", sessionObjectName("90003"))
-      .record("90003", "session90003")
-      .record("90004", "session-90004");
+      .record(S90001, "owner")
+      .record(S90002, sessionObjectName(S90003))
+      .record(S90003, `session${S90003}`)
+      .record(S90004, `session-${S90004}`);
 
     const { env } = fakeAgent(homes);
 
-    for (const id of ["90001", "90002", "90003"])
+    for (const id of [S90001, S90002, S90003])
       expect(await (await agentFor(env, id)).transcript(id)).toContain('"object":"owner"');
 
     // The valid record still routes, and stays cached.
-    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain("session-90004");
-    expect(await (await agentFor(env, "90004")).transcript("90004")).toContain("session-90004");
-    expect(homes.lookups).toEqual(["90001", "90002", "90003", "90004"]);
+    expect(await (await agentFor(env, S90004)).transcript(S90004)).toContain(`session-${S90004}`);
+    expect(await (await agentFor(env, S90004)).transcript(S90004)).toContain(`session-${S90004}`);
+    expect(homes.lookups).toEqual([S90001, S90002, S90003, S90004]);
 
     const warnings = warn.mock.calls.filter(([event]) => event === "session_home.misrecorded");
     expect(warnings.map(([, details]) => details)).toEqual([
-      { session: "90001", home: "owner" },
-      { session: "90002", home: "session-90003" },
-      { session: "90003", home: "session90003" },
+      { session: S90001, home: "owner" },
+      { session: S90002, home: `session-${S90003}` },
+      { session: S90003, home: `session${S90003}` },
     ]);
   });
 
@@ -479,30 +559,30 @@ describe("agentFor", () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
     // Another session has a home, so the gate is already true; this one gains one later.
-    const homes = new Homes().record("90001");
+    const homes = new Homes().record(S90001);
     const { env, served } = fakeAgent(homes);
 
     // A read records "no home": a write cannot trust that for a session spawned a moment later.
-    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
-    expect(homes.lookups).toEqual(["90005"]);
+    expect((await call(env, `/api/sessions/${S90005}`)).status).toBe(200);
+    expect(homes.lookups).toEqual([S90005]);
 
-    homes.record("90005");
+    homes.record(S90005);
 
     // The per-session "no home" answer is still fresh: a write must not trust it either.
-    const message = await call(env, "/api/sessions/90005/messages", {
+    const message = await call(env, `/api/sessions/${S90005}/messages`, {
       method: "POST",
       body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
     });
 
     expect(message.status).toBe(202);
-    expect(served).toContainEqual({ object: "session-90005", operation: "prompt" });
+    expect(served).toContainEqual({ object: `session-${S90005}`, operation: "prompt" });
 
-    expect((await call(env, "/api/sessions/90005/abort", { method: "POST" })).status).toBe(200);
-    expect(served).toContainEqual({ object: "session-90005", operation: "abort" });
+    expect((await call(env, `/api/sessions/${S90005}/abort`, { method: "POST" })).status).toBe(200);
+    expect(served).toContainEqual({ object: `session-${S90005}`, operation: "abort" });
 
     // Reads are routed correctly from now on too: the write found and cached the home.
-    expect((await call(env, "/api/sessions/90005")).status).toBe(200);
-    expect(served.at(-1)).toEqual({ object: "session-90005", operation: "transcript" });
+    expect((await call(env, `/api/sessions/${S90005}`)).status).toBe(200);
+    expect(served.at(-1)).toEqual({ object: `session-${S90005}`, operation: "transcript" });
   });
 
   it("asks the gate at most once per five seconds while nothing is homed", async () => {
@@ -546,16 +626,16 @@ describe("agentFor", () => {
     const { env, served } = fakeAgent(homes);
 
     // The gate is asked false by a read, and the deployment's first home is recorded afterwards.
-    expect((await call(env, "/api/sessions/90007")).status).toBe(200);
+    expect((await call(env, `/api/sessions/${S90007}`)).status).toBe(200);
     expect(homes.gateAsked).toBe(1);
 
-    homes.record("90007");
+    homes.record(S90007);
 
     // Inside five seconds the write still reaches owner, which answers not-found: the sender sees an
     // error and no conversation accepts the message.
     vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
 
-    const early = await call(env, "/api/sessions/90007/messages", {
+    const early = await call(env, `/api/sessions/${S90007}/messages`, {
       method: "POST",
       body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
     });
@@ -568,13 +648,13 @@ describe("agentFor", () => {
     // Once the cached answer expires, the same write reaches the session's object instead.
     vi.setSystemTime(new Date("2026-01-01T00:00:05.001Z"));
 
-    const late = await call(env, "/api/sessions/90007/messages", {
+    const late = await call(env, `/api/sessions/${S90007}/messages`, {
       method: "POST",
       body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
     });
 
     expect(late.status).toBe(202);
-    expect(served.at(-1)).toEqual({ object: "session-90007", operation: "prompt" });
+    expect(served.at(-1)).toEqual({ object: `session-${S90007}`, operation: "prompt" });
     expect(homes.gateAsked).toBe(2);
   });
 
@@ -586,7 +666,7 @@ describe("agentFor", () => {
     const { env, served } = fakeAgent(homes);
 
     // A public id is a UUID; a decimal id would be an owner conversation id (see the next test).
-    const id = crypto.randomUUID();
+    const id = mintPublicId();
 
     // A read while nothing is homed caches "no homes" for a minute.
     expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
@@ -644,7 +724,7 @@ describe("agentFor", () => {
     expect((await call(env, "/api/sessions/90010")).status).toBe(200);
     expect(homes.gateAsked).toBe(1);
 
-    const [first, second] = [crypto.randomUUID(), crypto.randomUUID()];
+    const [first, second] = [mintPublicId(), mintPublicId()];
     homes.unknownAtOwner.add(first);
     homes.unknownAtOwner.add(second);
 
@@ -667,20 +747,21 @@ describe("agentFor", () => {
 describe("Worker routes through a session's home", () => {
   beforeEach(() => resetSessionHomesForTests());
 
-  const homes = () => new Homes().record("90001", "session-90001").record("90003", "session-90003");
+  const homes = () =>
+    new Homes().record(S90001, `session-${S90001}`).record(S90003, `session-${S90003}`);
 
   it("serves transcript, history, prompts, a message and abort from the session's object", async () => {
     const { env, served } = fakeAgent(homes());
 
-    const transcript = await call(env, "/api/sessions/90001");
+    const transcript = await call(env, `/api/sessions/${S90001}`);
     expect(transcript.status).toBe(200);
-    expect(await transcript.json()).toEqual({ object: "session-90001", id: "90001" });
+    expect(await transcript.json()).toEqual({ object: `session-${S90001}`, id: S90001 });
 
     for (const [path, init, operation, status] of [
-      ["/api/sessions/90001/history?through=0", {}, "history", 200],
-      ["/api/sessions/90001/prompts?through=0", {}, "prompts", 200],
+      [`/api/sessions/${S90001}/history?through=0`, {}, "history", 200],
+      [`/api/sessions/${S90001}/prompts?through=0`, {}, "prompts", 200],
       [
-        "/api/sessions/90001/messages",
+        `/api/sessions/${S90001}/messages`,
         {
           method: "POST",
           body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
@@ -688,27 +769,56 @@ describe("Worker routes through a session's home", () => {
         "prompt",
         202,
       ],
-      ["/api/sessions/90001/abort", { method: "POST" }, "abort", 200],
+      [`/api/sessions/${S90001}/abort`, { method: "POST" }, "abort", 200],
     ] as const) {
       const response = await call(env, path, init);
       expect(response.status).toBe(status);
-      expect(served).toContainEqual({ object: "session-90001", operation });
+      expect(served).toContainEqual({ object: `session-${S90001}`, operation });
     }
+  });
+
+  it("normalises a public id's case, so an upper-case URL reaches the same session", async () => {
+    const homes = new Homes().record(S90001);
+    const { env, served } = fakeAgent(homes);
+    const upper = S90001.toUpperCase();
+
+    expect(upper).not.toBe(S90001);
+
+    const transcript = await call(env, `/api/sessions/${upper}`);
+
+    expect(transcript.status).toBe(200);
+    // The object the canonical id names, and the id the URL carried through to its method.
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(S90001), id: upper });
+    expect(homes.lookups).toEqual([S90001]);
+    expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "transcript" }]);
+  });
+
+  it("routes a minted NanoID, whose object is session-<id>", async () => {
+    const id = mintPublicId();
+    const homes = new Homes().record(id);
+    const { env, served } = fakeAgent(homes);
+
+    const transcript = await call(env, `/api/sessions/${id}`);
+
+    expect(transcript.status).toBe(200);
+    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
+    expect(homes.lookups).toEqual([id]);
+    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
   });
 
   it("opens the session's events WebSocket on its own object", async () => {
     const { env, served } = fakeAgent(homes());
 
-    const response = await call(env, "/api/sessions/90001/events", {
+    const response = await call(env, `/api/sessions/${S90001}/events`, {
       headers: { Upgrade: "websocket" },
     });
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      object: "session-90001",
-      url: "https://agent/?session=90001",
+      object: `session-${S90001}`,
+      url: `https://agent/?session=${S90001}`,
     });
-    expect(served).toContainEqual({ object: "session-90001", operation: "fetch" });
+    expect(served).toContainEqual({ object: `session-${S90001}`, operation: "fetch" });
   });
 
   it("retries a stream upgrade after a cached 'no homes', and only the upgrade", async () => {
@@ -717,7 +827,7 @@ describe("Worker routes through a session's home", () => {
 
     const homes = new Homes();
     const { env, served } = fakeAgent(homes);
-    const id = crypto.randomUUID();
+    const id = mintPublicId();
 
     // A read while nothing is homed caches "no homes" for a minute.
     expect((await call(env, "/api/sessions/90011")).status).toBe(200);
@@ -745,7 +855,7 @@ describe("Worker routes through a session's home", () => {
     expect(homes.gateAsked).toBe(2);
 
     // A second unknown id seconds later is not asked again: the retry is one per write TTL.
-    const other = crypto.randomUUID();
+    const other = mintPublicId();
     homes.unknownAtOwner.add(other);
     vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
 
@@ -763,7 +873,7 @@ describe("Worker routes through a session's home", () => {
 
     const homes = new Homes();
     const { env, served } = fakeAgent(homes);
-    const id = crypto.randomUUID();
+    const id = mintPublicId();
 
     // A read while nothing is homed caches "no homes" for a minute.
     expect((await call(env, "/api/sessions/90012")).status).toBe(200);
@@ -788,15 +898,18 @@ describe("Worker routes through a session's home", () => {
   it("keeps a session without a home, and every control-plane route, on owner", async () => {
     const { env, served } = fakeAgent(homes());
 
-    const transcript = await call(env, "/api/sessions/90002");
+    const transcript = await call(env, `/api/sessions/${S90002}`);
     expect(transcript.status).toBe(200);
-    expect(await transcript.json()).toEqual({ object: "owner", id: "90002" });
+    expect(await transcript.json()).toEqual({ object: "owner", id: S90002 });
 
-    const events = await call(env, "/api/sessions/90002/events", {
+    const events = await call(env, `/api/sessions/${S90002}/events`, {
       headers: { Upgrade: "websocket" },
     });
 
-    expect(await events.json()).toEqual({ object: "owner", url: "https://agent/?session=90002" });
+    expect(await events.json()).toEqual({
+      object: "owner",
+      url: `https://agent/?session=${S90002}`,
+    });
 
     const feed = await call(env, "/api/events", { headers: { Upgrade: "websocket" } });
     expect(await feed.json()).toEqual({ object: "owner", url: "https://agent/sessions" });
@@ -812,12 +925,14 @@ describe("Worker routes through a session's home", () => {
     const owned = homes();
     const { env } = fakeAgent(owned);
 
-    for (let i = 0; i < 3; i++) expect((await call(env, "/api/sessions/90003")).status).toBe(200);
+    for (let i = 0; i < 3; i++)
+      expect((await call(env, `/api/sessions/${S90003}`)).status).toBe(200);
 
-    for (let i = 0; i < 3; i++) expect((await call(env, "/api/sessions/90004")).status).toBe(200);
+    for (let i = 0; i < 3; i++)
+      expect((await call(env, `/api/sessions/${S90004}`)).status).toBe(200);
 
     // One lookup per session, not one per request: the positive is permanent, the negative fresh.
-    expect(owned.lookups).toEqual(["90003", "90004"]);
+    expect(owned.lookups).toEqual([S90003, S90004]);
   });
 });
 
@@ -825,10 +940,10 @@ describe("the row a homed session reads", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("comes from the facts the session pushed, not owner's row for the same id", async () => {
-    const pushed = { id: "90001", pushed: true } as const;
-    const { env, served } = fakeAgent(new Homes().record("90001").push("90001", pushed));
+    const pushed = { id: S90001, pushed: true } as const;
+    const { env, served } = fakeAgent(new Homes().record(S90001).push(S90001, pushed));
 
-    const response = await call(env, "/api/sessions/90001/row");
+    const response = await call(env, `/api/sessions/${S90001}/row`);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(pushed);
@@ -837,9 +952,9 @@ describe("the row a homed session reads", () => {
   });
 
   it("is not-found until the session has pushed any facts", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    const { env, served } = fakeAgent(new Homes().record(S90001));
 
-    const response = await call(env, "/api/sessions/90001/row");
+    const response = await call(env, `/api/sessions/${S90001}/row`);
 
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: "Session not found" });
@@ -847,9 +962,9 @@ describe("the row a homed session reads", () => {
   });
 
   it("is owner's own row, unchanged, for a session without a home", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    const { env, served } = fakeAgent(new Homes().record(S90001));
 
-    const response = await call(env, "/api/sessions/90002/row");
+    const response = await call(env, `/api/sessions/${S90002}/row`);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ id: "owner-row", local: true });
@@ -861,7 +976,7 @@ describe("the row a homed session reads", () => {
     const { env } = fakeAgent(homes);
 
     for (let i = 0; i < 3; i++)
-      expect((await call(env, "/api/sessions/90002/row")).status).toBe(200);
+      expect((await call(env, `/api/sessions/${S90002}/row`)).status).toBe(200);
 
     // The same tiny gate ask the refusal middleware made, cached for the isolate's minute, and no
     // `homeOf` at all.
@@ -938,8 +1053,8 @@ const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
 /** A route pattern with concrete params, for the behaviour tests. */
 const ownerRoute = (path: string) =>
   path
-    .replace(":id", "90002")
-    .replace(":childId", "90003")
+    .replace(":id", S90002)
+    .replace(":childId", S90003)
     .replace(":submissionId", "1")
     .replace(":scheduleId", "future");
 
@@ -994,7 +1109,7 @@ describe("routes that still live on owner", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("refuses every one of them for a homed session, without reaching owner", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    const { env, served } = fakeAgent(new Homes().record(S90001));
 
     for (const [method, path, body] of refusedRoutes) {
       const request: RequestInit = { method };
@@ -1004,7 +1119,7 @@ describe("routes that still live on owner", () => {
         request.headers = { "Content-Type": "application/json" };
       }
 
-      const response = await call(env, ownerRoute(path).replace("90002", "90001"), request);
+      const response = await call(env, ownerRoute(path).replace(S90002, S90001), request);
 
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({ error: SESSION_NOT_HOME });
@@ -1015,7 +1130,7 @@ describe("routes that still live on owner", () => {
   });
 
   it("serves every one of them from owner, unchanged, for a session without a home", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    const { env, served } = fakeAgent(new Homes().record(S90001));
 
     for (const [method, path, body, status] of refusedRoutes) {
       const request: RequestInit = { method };
@@ -1041,7 +1156,7 @@ describe("routes the object that hosts the session serves itself", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("serves every one of them from the session's own object, for a homed session", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    const { env, served } = fakeAgent(new Homes().record(S90002));
 
     for (const [method, path, body, status] of homedRoutes) {
       const request: RequestInit = { method };
@@ -1051,20 +1166,22 @@ describe("routes the object that hosts the session serves itself", () => {
         request.headers = { "Content-Type": "application/json" };
       }
 
-      const concrete = ownerRoute(path).replace("90002", "90001");
+      const concrete = ownerRoute(path);
       const response = await call(env, concrete, request);
 
       expect(response.status, `${method} ${concrete}`).toBe(status);
       // The object that hosts the session answered, not `owner`'s conversation of the same number.
-      expect(served.at(-1)?.object).toBe("session-90001");
-      expect(await response.text()).toContain("session-90001");
+      expect(served.at(-1)?.object).toBe(sessionObjectName(S90002));
+      expect(await response.text()).toContain(sessionObjectName(S90002));
     }
 
     expect(served.map(({ object }) => object)).not.toContain("owner");
   });
 
   it("serves every one of them from owner, unchanged, for a session without a home", async () => {
-    const { env, served } = fakeAgent(new Homes().record("90001"));
+    // A home exists somewhere, so the gate is true and every route asks for a lookup: this session
+    // still has none of its own, and `owner` serves it exactly as it does today.
+    const { env, served } = fakeAgent(new Homes().record(S90001));
 
     for (const [method, path, body, status] of homedRoutes) {
       const request: RequestInit = { method };
@@ -1111,9 +1228,9 @@ describe("routes the object that hosts the session serves itself", () => {
   });
 
   it("never serves a numeric conversation id from a session object", async () => {
-    // `owner` has a conversation 90001 whose public alias is a homed worker's UUID: a home exists
-    // for the alias, so `homeOf("90001")` answers the worker's object name.
-    const publicId = crypto.randomUUID();
+    // `owner` has a conversation 90001 whose public alias is a homed worker's public id: a home
+    // exists for the alias, so `homeOf("90001")` answers that worker's object name.
+    const publicId = S90001;
     const homes = new Homes().record(publicId).alias("90001", publicId);
     const { env, served } = fakeAgent(homes);
 
@@ -1145,19 +1262,19 @@ describe("routes the object that hosts the session serves itself", () => {
     const { env, served } = fakeAgent(homes);
 
     // Nothing homed yet: a read caches "no homes" for a minute.
-    expect((await call(env, "/api/sessions/90001/scheduled")).status).toBe(200);
+    expect((await call(env, `/api/sessions/${S90001}/scheduled`)).status).toBe(200);
     expect(homes.gateAsked).toBe(1);
 
     // The session is spawned into its own object a moment later.
-    homes.record("90001");
+    homes.record(S90001);
 
     // Six seconds on, a write does not trust the read's minute: it finds the home and the queue
     // action reaches the object that hosts the session.
     vi.setSystemTime(new Date("2026-01-01T00:00:06.000Z"));
-    expect((await call(env, "/api/sessions/90001/queue/1/steer", { method: "POST" })).status).toBe(
-      202,
-    );
-    expect(served.at(-1)?.object).toBe("session-90001");
+    expect(
+      (await call(env, `/api/sessions/${S90001}/queue/1/steer`, { method: "POST" })).status,
+    ).toBe(202);
+    expect(served.at(-1)?.object).toBe(sessionObjectName(S90001));
   });
 });
 
@@ -1182,7 +1299,7 @@ describe("Worker routes through a real Agent object", () => {
    * reads what that push stored.
    */
   const recordHome = async (
-    publicId: string,
+    publicId: PublicSessionId,
     options: { title?: string; running?: boolean; activity?: string } = {},
   ) => {
     await runInDurableObject(owner(), (_, state) =>
@@ -1228,7 +1345,7 @@ describe("Worker routes through a real Agent object", () => {
     // the session. Writing both keys here is what that spawn writes.
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put({
-        [homeKey(id)]: sessionObjectName(id),
+        [homeKey(id)]: sessionObjectName(asPublicId(id)),
         "homes:any": true,
       }),
     );
@@ -1243,6 +1360,86 @@ describe("Worker routes through a real Agent object", () => {
     vi.setSystemTime(new Date(Date.now() + 61_000));
 
     expect((await transcript()).status).toBe(404);
+  });
+
+  it("serves a legacy UUID session, in either case the link was typed", async () => {
+    await signIn();
+
+    // The storage a session created before NanoIDs has: a UUID alias under `session:` and its
+    // reverse. Fixture setup only; production still never rewrites an id, and nothing is migrated.
+    const legacy = crypto.randomUUID();
+
+    await runInDurableObject(owner(), async (agent) => {
+      const conversation = await agent["harness"].createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: { model: { provider: "openai", modelId: "gpt-6-sol" } },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      await agent["ctx"].storage.put({
+        [`session:${legacy}`]: conversation.id,
+        [`session-alias:${conversation.id}`]: legacy,
+      });
+    });
+
+    const lower = await SELF.fetch(`https://worker/api/sessions/${legacy}`, { headers });
+    expect(lower.status).toBe(200);
+
+    // Every stored alias key is canonical, so the same UUID in another case must name the same
+    // session: not a second one, and not nothing.
+    const upper = await SELF.fetch(`https://worker/api/sessions/${legacy.toUpperCase()}`, {
+      headers,
+    });
+
+    expect(upper.status).toBe(200);
+    expect(await upper.text()).toBe(await lower.text());
+  });
+
+  it("mints a NanoID for a new session", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id } = await created.json<{ id: string }>();
+
+    expect(id).toMatch(/^[0-9a-z]{12}$/);
+    expect(id).not.toMatch(/^[0-9]+$/);
+  });
+
+  it("answers /row for an upper-case id the same cold and after a list build", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+    expect(created.status).toBe(201);
+
+    const { id } = await created.json<{ id: string }>();
+    const upper = id.toUpperCase();
+
+    expect(upper).not.toBe(id);
+
+    // Cold row store: the route answers from the live list.
+    const cold = await SELF.fetch(`https://worker/api/sessions/${upper}/row`, { headers });
+    expect(cold.status).toBe(200);
+
+    const coldBody = await cold.text();
+
+    // A list read builds and stores the rows; the same question now takes the stored path. Both
+    // paths must name the same session, not merely both answer something.
+    const list = await SELF.fetch("https://worker/api/sessions", { headers });
+    expect(list.status).toBe(200);
+
+    const warm = await SELF.fetch(`https://worker/api/sessions/${upper}/row`, { headers });
+    expect(warm.status).toBe(200);
+    expect(await warm.text()).toBe(coldBody);
+
+    // The canonical id is the same row too.
+    const canonical = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+    expect(await canonical.text()).toBe(coldBody);
   });
 
   it("answers a homed session's row from the facts the session pushed, not owner's own row", async () => {
@@ -1262,7 +1459,9 @@ describe("Worker routes through a real Agent object", () => {
     // The home is recorded for an id `owner` also has a conversation for, which is the collision
     // this route must not fall into: `owner`'s row belongs to a different session. The child's own
     // row is the one it pushed from its object.
-    await recordHome(id, {
+    const publicId = asPublicId(id);
+
+    await recordHome(publicId, {
       title: "Moved the fixtures",
       running: true,
       activity: "Editing test/session-home.test.ts",
@@ -1272,13 +1471,13 @@ describe("Worker routes through a real Agent object", () => {
     // push above already taught this `owner` instance that a home exists.
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put({
-        [homeKey(noFacts)]: sessionObjectName(noFacts),
+        [homeKey(noFacts)]: sessionObjectName(asPublicId(noFacts)),
         [remoteParentKey(noFacts)]: "parent-session",
         "homes:any": true,
       }),
     );
 
-    const shared = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+    const shared = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
 
     expect(shared.status).toBe(200);
     expect(await shared.json()).toMatchObject({
@@ -1317,7 +1516,7 @@ describe("Worker routes through a real Agent object", () => {
     const before = await (await transcript()).text();
 
     // The deployment's first home, as `createRemoteSession` records it: a spawned session's UUID.
-    const spawned = crypto.randomUUID();
+    const spawned = mintPublicId();
 
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put({
