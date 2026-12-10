@@ -622,15 +622,19 @@ it("lists where each session's latest run left it, redacted, and what it waits o
 
 it("reads a hosted worker's transcript through its own object, and answers its own dolly calls", async () => {
   const publicRepo = "example-org/open-site";
+  // A stored MCP header value: `owner`'s redaction list is its credentials *and* its MCP secrets
+  // (`titleSecrets`), and a session object borrows that list over RPC rather than reading any MCP
+  // storage of its own.
+  const mcpSecret = "mcp-header-secret-123456";
 
   const ids = { parent: "", hosted: "", other: "" };
   // The worker's own object numbers its entries; only its transcript can say which id is which.
   const at = { first: 0, second: 0, last: 0 };
 
   model([
-    // Its first run comes back with the credential, so a transcript served from its object has to
-    // be redacted on the way out as a local one is.
-    () => answer(`Hosted child finished with token ${access}`),
+    // Its first run comes back with the credential and the MCP header secret, so a transcript
+    // served from its object has to be redacted on the way out as a local one is.
+    () => answer(`Hosted child finished with token ${access} and ${mcpSecret}`),
     () => answer("Hosted child two done"),
     // Its second run asks the `dolly` tool, which is `owner`'s to answer: itself, the list, a
     // session that lives in `owner`, and another session hosted in its own object.
@@ -660,6 +664,17 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   // GitHub is not contacted: the reader works in a public repository and `repositoryVisibilities`
   // answers for it, so the private note is decided from what `owner` actually holds.
   await visibilities({ [publicRepo]: "public" });
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("mcp:servers", {
+      plain: {
+        type: "http",
+        id: "plain-1",
+        url: "http://plain.example/mcp",
+        headers: { Authorization: mcpSecret },
+      },
+    });
+  });
 
   const parent = await session(publicRepo);
 
@@ -741,7 +756,7 @@ it("reads a hosted worker's transcript through its own object, and answers its o
       }),
       expect.objectContaining({
         role: "assistant",
-        text: "Hosted child finished with token [redacted]",
+        text: "Hosted child finished with token [redacted] and [redacted]",
       }),
       expect.objectContaining({
         toolCalls: expect.arrayContaining([
@@ -755,6 +770,8 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   });
   expect(whole).not.toHaveProperty("transcriptUnavailable");
   expect(JSON.stringify(whole.messages)).not.toContain(access.slice(0, 20));
+  // `owner`'s stored MCP secret is in the list a session object borrows: it is redacted there too.
+  expect(JSON.stringify(whole.messages)).not.toContain(mcpSecret);
 
   // limit: the newest entry alone, and where the older ones pick up.
   expect(newest).toMatchObject({ ok: true, olderMessagesOmitted: true, nextBefore: at.last });
