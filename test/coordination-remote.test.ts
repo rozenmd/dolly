@@ -445,8 +445,10 @@ it("creates the child in its own session object when the setting is on, and reco
     remote: true,
   });
 
-  // Everything the local path resolves is computed here too, and handed to the child's object.
-  expect(remote.calls).toEqual(["enabled", "create"]);
+  // Everything the local path resolves is computed here too, and handed to the child's object;
+  // publication is the separate step after the parent's registry commit, never before it.
+  expect(remote.calls).toEqual(["enabled", "create", "publish"]);
+  expect(remote.published).toEqual([result.taskId]);
 
   const [input] = remote.creates;
 
