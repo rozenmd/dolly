@@ -879,6 +879,30 @@ export type WebSessionMeta = {
   autoFallback: boolean;
   /** Started as an orchestrator. Absent on every session this change can create (see `webCreation`). */
   orchestrator?: true;
+} & WebSessionWorker;
+
+/**
+ * How a start picks the session's home (`startSession`). `switch` asks `owner`'s own settings — the
+ * `web` kind switch, which is off in production until the programme is finished — and `local` hosts
+ * the session here whatever they say. Only the chief of staff asks for `local`: it is the one
+ * session `owner` creates for itself, and it has to exist.
+ */
+type StartHome = "switch" | "local";
+
+/**
+ * The new-worker settings a start gives a web session, written into its own meta as `startSession`
+ * writes them into the metadata of a session `owner` hosts: its children's model, the effort and
+ * speed normalised for it, and the worker fallback that applies when that model cannot run. Absent
+ * fields leave a child's settings exactly as they were before this session set any.
+ */
+type WebSessionWorker = {
+  workerModel?: string;
+  workerThinkingLevel?: Effort;
+  workerSpeed?: Speed;
+  workerFallbackModel?: string;
+  workerFallbackThinkingLevel?: Effort;
+  workerFallbackSpeed?: Speed;
+  workerAutoFallback?: boolean;
 };
 
 /** A report relayed from a child to the object that hosts its parent. */
@@ -1406,6 +1430,36 @@ const WEB_OPEN_PREFIX = "create-open:";
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
 
 /**
+ * `workspace-source:<workspace id>` → the checkout a workspace was created on, written by the web
+ * start that created it (`startSession`): `owner` hosts no conversation for a workspace a web
+ * session's own object made, so `workspace:<workspace id>` — a conversation id — cannot name it.
+ *
+ * The record carries no conversation id, which is the whole point: a later session joining the
+ * workspace reads the repository, the ref and the network hosts from here, and `owner` learns
+ * nothing about the session that created it. `repository` is absent for a workspace started with no
+ * checkout: such a workspace is still found by a later start, exactly as an `owner`-hosted one with
+ * an empty workspace document is, and it inherits nothing.
+ */
+type WorkspaceSourceRecord = {
+  repository?: string;
+  ref?: string;
+  networkHosts?: string[];
+};
+
+const workspaceSourceKey = (workspaceId: string) => `workspace-source:${workspaceId}`;
+
+/** What `workspace-source:` stores for a start's own workspace: the checkout it was started on. */
+function workspaceSourceRecord(
+  workspace: Parameters<typeof workspaceConfig>[0] | undefined,
+): WorkspaceSourceRecord {
+  if (workspace === undefined) return {};
+
+  const config = workspaceConfig(workspace, "");
+
+  return { repository: config.repository, ref: config.ref, networkHosts: config.networkHosts };
+}
+
+/**
  * What a web creation's claim stores, beside the id it minted: everything a repeated create, and
  * `owner`'s own repair after a crash, needs to run the rest of the creation — the model, its own
  * workspace (with its branch named after the id) and the meta its object writes. Nothing here is a
@@ -1442,6 +1496,15 @@ const StoredWebClaim = Schema.Struct({
   speed: Speed,
   autoFallback: Schema.Boolean,
   orchestrator: Schema.optional(Schema.Boolean),
+  // Its new workers' settings, when the start named any: written into its own meta with the rest,
+  // exactly what `startSession` records for a session `owner` hosts (see `WebSessionMeta`).
+  workerModel: Schema.optional(Schema.String),
+  workerThinkingLevel: Schema.optional(Schema.String),
+  workerSpeed: Schema.optional(Speed),
+  workerFallbackModel: Schema.optional(Schema.String),
+  workerFallbackThinkingLevel: Schema.optional(Schema.String),
+  workerFallbackSpeed: Schema.optional(Speed),
+  workerAutoFallback: Schema.optional(Schema.Boolean),
   startedOn: Schema.optional(
     Schema.Struct({
       from: Schema.String,
@@ -1460,9 +1523,9 @@ const StoredWebClaim = Schema.Struct({
  * Differences from the route's body, all deliberate: `model` is required and already resolved (the
  * caller applies the owner's defaults and fallback first, as `startSession` does), `requestId` is an
  * optional idempotency key (a repeat with the same one is the same session, see `webClaimKey`),
- * `startedOn` is the fallback the caller resolved for it, and there is no `workspaceId`: a session
- * started here gets a workspace of its own, because joining an existing one needs the row's workspace
- * and the lineage `owner` keeps for it, which this change does not build.
+ * `startedOn` is the fallback the caller resolved for it, `workspaceId` is the workspace the session
+ * gets (one the caller minted, or the one it joins), and `worker` is the new-worker settings the
+ * start named, stored in its own meta exactly as `startSession` stores them here.
  */
 type CreateWebSession = {
   /**
@@ -1478,6 +1541,17 @@ type CreateWebSession = {
   autoFallback?: boolean;
   /** The checkout it starts on, as `NewSession.workspace` carries it. */
   workspace?: typeof WorkspaceInput.Type;
+  /**
+   * The workspace this session belongs to: the fresh one the caller minted for a start that creates
+   * a workspace, or the existing one it joins (`workspaceSource`). Stored in the claim, so a repeat
+   * records the same membership and answers the same id; absent, the creation mints one.
+   */
+  workspaceId?: string;
+  /**
+   * The settings this session's new children start with, as `NewSession` carries them: they are the
+   * session's own metadata, so they are written with the rest of its meta in its object (`begin`).
+   */
+  worker?: WebSessionWorker;
   /**
    * The fallback it starts on, when the caller found its model could not run: `startSession` resolves
    * the same and records it, and here the session object writes it into its own meta with the return
@@ -1530,11 +1604,13 @@ function webCreation(input: CreateWebSession): SessionCreation {
     meta: {
       // One instant for the session: its origin record and its own meta carry the same one.
       createdAt: Date.now(),
-      // Always a workspace of its own: joining an existing one is a later change (see `CreateWebSession`).
-      workspaceId: crypto.randomUUID(),
+      // The workspace the caller named (a fresh one, or the one this start joins); absent, one of
+      // its own, exactly as a start that creates a workspace minted one here.
+      workspaceId: input.workspaceId ?? crypto.randomUUID(),
       speed: input.speed ?? DEFAULT_SPEED,
       autoFallback: input.autoFallback ?? DEFAULT_AUTO_FALLBACK,
       ...(input.orchestrator === true && { orchestrator: true }),
+      ...(input.worker ?? {}),
     },
   });
 }
@@ -1571,6 +1647,26 @@ function claimedWebCreation(
       speed: decoded.speed,
       autoFallback: decoded.autoFallback,
       ...(decoded.orchestrator === true && { orchestrator: true }),
+      // SAFETY: `startSession` normalised these against the session's model before the claim (an
+      // `Effort`/`Speed`), and the stored schema keeps them strings for the same reason the
+      // workspace document is `Unknown`: only the object that writes them reads them as that union.
+      ...(decoded.workerModel !== undefined && { workerModel: decoded.workerModel }),
+      ...(decoded.workerThinkingLevel !== undefined && {
+        workerThinkingLevel: decoded.workerThinkingLevel as Effort,
+      }),
+      ...(decoded.workerSpeed !== undefined && { workerSpeed: decoded.workerSpeed }),
+      ...(decoded.workerFallbackModel !== undefined && {
+        workerFallbackModel: decoded.workerFallbackModel,
+      }),
+      ...(decoded.workerFallbackThinkingLevel !== undefined && {
+        workerFallbackThinkingLevel: decoded.workerFallbackThinkingLevel as Effort,
+      }),
+      ...(decoded.workerFallbackSpeed !== undefined && {
+        workerFallbackSpeed: decoded.workerFallbackSpeed,
+      }),
+      ...(decoded.workerAutoFallback !== undefined && {
+        workerAutoFallback: decoded.workerAutoFallback,
+      }),
     },
   });
 }
@@ -2963,6 +3059,51 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Warm the checkout this session will work in, for the start that created it to ask once the
+   * session is published (`startSession`'s web start; a local start asks its own sandbox directly).
+   * Idempotent, and it does nothing for a session with no checkout.
+   *
+   * It runs here, and only after the publication: `begin` writes the workspace document and stops,
+   * because the warm RPC persists the checkout, sets a sandbox alarm and starts preparing a
+   * container — work a create that never becomes a visible session must not do. A failure is logged
+   * and never surfaces: the first prompt's own run prepares the sandbox anyway.
+   */
+  prewarmWorkspace() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (adopted === undefined) return;
+
+        const state = yield* attempt("session.prewarm.workspace", () =>
+          this.harness.snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT),
+        );
+
+        const config = state?.config;
+
+        if (!config) return;
+
+        yield* rpc("workspace.prewarm", () =>
+          this.env.SANDBOX.getByName(this.workspaceNameOf(adopted.conversation)).warm(
+            config,
+            this.objectName,
+          ),
+        ).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            Effect.logWarning({
+              event: "workspace_prewarm_failed",
+              error: exceptionDetails(error),
+            }),
+          ),
+        );
+      }),
+    );
+  }
+
+  /**
    * One session object's facts, pushed by the object that hosts it (a session object calls this
    * on its own coalesced schedule). `owner` is the only writer of the sidebar, but it has no
    * conversation for a remote session, so the object sends the row it built from its own
@@ -3954,7 +4095,7 @@ export class Agent extends DurableObject<Env> {
    */
   private createSessionObject(
     creation: SessionCreation,
-  ): Promise<{ publicId: string } | { error: string }> {
+  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
     this.ownerOnly();
 
     // Serialised per claim: the key is read before it is written, so concurrent creates for one key
@@ -3969,7 +4110,7 @@ export class Agent extends DurableObject<Env> {
 
   private async createSessionObjectNow(
     creation: SessionCreation,
-  ): Promise<{ publicId: string } | { error: string }> {
+  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
     const recorded = await this.ctx.storage.get<SessionClaim>(creation.claimKey);
 
     // A retried create keeps the id it minted, whatever its length: the home and the object's name
@@ -3987,11 +4128,13 @@ export class Agent extends DurableObject<Env> {
 
     // A web creation that finds its claim and no open marker is finished: its session was published and
     // its marker removed, so a repeat answers the id it made and does nothing else — no adoption, no
-    // begin, no publication, no write. One batched read, and nothing when this is a first create.
+    // begin, no publication, no write. One batched read, and nothing when this is a first create. It
+    // answers `finished: false`, which is what lets its caller skip a write a finished creation has
+    // already had (`startSession`'s `workspace-source:` record): a repeat writes nothing at all.
     if (recorded !== undefined && creation.kind === "web") {
       const open = await this.ctx.storage.get<string>(webOpenKey(publicId));
 
-      if (open === undefined) return { publicId };
+      if (open === undefined) return { publicId, finished: false };
     }
 
     // A create that finds its claim resumes from what that claim stores, when its kind can be
@@ -4136,7 +4279,7 @@ export class Agent extends DurableObject<Env> {
     if ("error" in begun)
       return { error: begun.error ?? "The session object refused its first prompt" };
 
-    return { publicId };
+    return { publicId, finished: true };
   }
 
   /**
@@ -4153,7 +4296,7 @@ export class Agent extends DurableObject<Env> {
   private async finishWebCreation(
     plan: WebSessionCreation,
     publicId: PublicSessionId,
-  ): Promise<{ publicId: string } | { error: string }> {
+  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
     const adopted = await stub.adopt({
@@ -4204,7 +4347,7 @@ export class Agent extends DurableObject<Env> {
     // clearing it here would strand that creation for good. The pass it costs is one list.
     await this.ctx.storage.delete(webOpenKey(publicId));
 
-    return { publicId };
+    return { publicId, finished: true };
   }
 
   /**
@@ -4221,25 +4364,31 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Start a web-app session in an object of its own, with no parent: the creation path this change
-   * adds, and nothing calls it yet. `POST /api/sessions` still goes through `createSession`
-   * (`startSession`), which hosts the session here in `owner` exactly as on main; the change that
-   * routes the web app's composer here calls this instead.
+   * Start a web-app session in an object of its own, with no parent. `POST /api/sessions` reaches it
+   * through `startSession`, which runs the whole local body — the workspace it joins, the owner's
+   * defaults, the fallback, the worker settings, its refusals — and hands the resolved start here
+   * only when `owner`'s own `web` switch is on and the start is not an orchestrator. The session it
+   * creates is the session `owner` hosts otherwise: the same body in the response, the same meta,
+   * the same first-prompt-free conversation, in an object of its own.
    *
    * The switch is `web` — or `orchestrator` for a start that asks to be one — and it is read and
-   * enforced here, from this creation's own flag, rather than by the caller: a caller can never
-   * create one with the switch off, exactly as `createChildForSessionObject` re-checks the worker
-   * switch for a spawn from a session object. One setting read, cached per instance, on the create
-   * path only, and a create that is refused writes nothing at all.
+   * enforced here too, from this creation's own flag, rather than trusted from the caller: a caller
+   * can never create one with the switch off, exactly as `createChildForSessionObject` re-checks the
+   * worker switch for a spawn from a session object. The setting is read through `owner`'s
+   * per-instance cache (`sessionObjectsSetting`), so only an instance's first create pays the one
+   * storage read, and a create that is refused writes nothing at all.
    *
    * An orchestrator is refused for now, whatever the switch says: one in an object of its own needs
    * owner decisions this change does not make (the chief it is listed under, the tree it starts).
    * The flag is still an input, because the switch above is chosen from it; the change that builds
-   * orchestrators turns this refusal into the create.
+   * orchestrators turns this refusal into the create. `startSession` never sends one here.
+   *
+   * The answer carries `finished`: false when the creation was already published and this call is a
+   * repeat that wrote nothing, so its caller knows not to repeat a write of its own.
    */
   async createWebSession(
     input: CreateWebSession,
-  ): Promise<{ publicId: string } | { error: string }> {
+  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
     this.ownerOnly();
 
     // The claim key is `create:<requestId>`, so the id is held to the size the other creation paths
@@ -5182,6 +5331,32 @@ export class Agent extends DurableObject<Env> {
                 }),
                 ...(existing?.orchestrator === undefined &&
                   meta.orchestrator === true && { orchestrator: true }),
+                // Its new workers' settings, as the start named them: written once, like the rest,
+                // so a repeat of `begin` writes nothing.
+                ...(existing?.workerModel === undefined &&
+                  meta.workerModel !== undefined && { workerModel: meta.workerModel }),
+                ...(existing?.workerThinkingLevel === undefined &&
+                  meta.workerThinkingLevel !== undefined && {
+                    workerThinkingLevel: meta.workerThinkingLevel,
+                  }),
+                ...(existing?.workerSpeed === undefined &&
+                  meta.workerSpeed !== undefined && { workerSpeed: meta.workerSpeed }),
+                ...(existing?.workerFallbackModel === undefined &&
+                  meta.workerFallbackModel !== undefined && {
+                    workerFallbackModel: meta.workerFallbackModel,
+                  }),
+                ...(existing?.workerFallbackThinkingLevel === undefined &&
+                  meta.workerFallbackThinkingLevel !== undefined && {
+                    workerFallbackThinkingLevel: meta.workerFallbackThinkingLevel,
+                  }),
+                ...(existing?.workerFallbackSpeed === undefined &&
+                  meta.workerFallbackSpeed !== undefined && {
+                    workerFallbackSpeed: meta.workerFallbackSpeed,
+                  }),
+                ...(existing?.workerAutoFallback === undefined &&
+                  meta.workerAutoFallback !== undefined && {
+                    workerAutoFallback: meta.workerAutoFallback,
+                  }),
               };
 
               if (!Object.keys(patch).length) return;
@@ -12457,11 +12632,28 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * Start a session for the web app's composer (`POST /api/sessions`): hosted here in `owner`, as it
+   * always was, unless `owner`'s own `web` switch is on and the start is a plain one — then the
+   * session lives in an object of its own (`createWebSession`). The home is chosen inside
+   * `startSession`, after the whole local validation, and the switch is read from this object's own
+   * setting, never from the request.
+   */
   createSession(input: typeof NewSession.Type) {
-    return this.rows.scopeOuter("route:other", () => this.startSession(input));
+    return this.rows.scopeOuter("route:other", () => this.startSession(input, "switch"));
   }
 
-  private startSession(input: typeof NewSession.Type) {
+  /**
+   * Start the session that must be hosted here, whatever the settings say: the chief of staff
+   * (`ensureChief`) is the one caller. It goes through `startSession` with the home pinned, so a
+   * `web` switch can never route the chief into an object of its own and leave the sidebar without
+   * one — and so nothing else about its start differs from any other local one.
+   */
+  private createLocalSession(input: typeof NewSession.Type) {
+    return this.rows.scopeOuter("route:other", () => this.startSession(input, "local"));
+  }
+
+  private startSession(input: typeof NewSession.Type, home: StartHome) {
     // Only `owner` mints a session: a session object hosts the one it was spawned for.
     this.ownerOnly();
 
@@ -12566,6 +12758,85 @@ export class Agent extends DurableObject<Env> {
             workerAutoFallback: input.workerAutoFallback,
           }),
         } satisfies SessionMetadata;
+
+        // A plain start from the web app, with `owner`'s own `web` switch on: the session lives in
+        // an object of its own, created by the one web creation path. Everything above this line is
+        // the local start's own validation — the workspace it joins, the owner's defaults and
+        // fallback, its refusals — so both homes refuse the same requests in the same words, and
+        // nothing below it runs at all. With the switch off (the steady state until the programme is
+        // finished) this is one in-memory answer and the body below is exactly what main runs. An
+        // orchestrator never takes this path: it stays local until its own change, whatever the
+        // `orchestrator` switch says, because it needs owner decisions this one does not take.
+        if (
+          home === "switch" &&
+          input.orchestrator !== true &&
+          sessionObjectKindEnabled(
+            yield* attempt("session.home.switch", () => this.sessionObjectsSetting()),
+            "web",
+          )
+        ) {
+          const created = yield* attempt("session.create.web", () =>
+            this.createWebSession({
+              ...(input.requestId !== undefined && { requestId: input.requestId }),
+              model: modelId,
+              thinkingLevel,
+              speed,
+              autoFallback,
+              // The workspace this start creates, or the one it joins: its object writes the
+              // checkout, and `owner` keeps no conversation-keyed record of it.
+              workspaceId,
+              ...(workspace !== undefined && { workspace }),
+              worker,
+              ...(startedOn !== undefined && { startedOn }),
+            }),
+          );
+
+          if ("error" in created) return created;
+
+          // This start created the workspace, so later sessions join it through a record that names
+          // no conversation (`workspaceSourceKey`): `owner` hosts none for this session. Written
+          // only by the call that finished the creation, so a repeat start — the same `requestId`
+          // again — writes nothing at all, exactly as a repeat of a local start does.
+          if (!joined && created.finished)
+            yield* attempt("workspace.source.write", () =>
+              this.ctx.storage.put(
+                workspaceSourceKey(workspaceId),
+                workspaceSourceRecord(workspace),
+              ),
+            );
+
+          // Warm the checkout its first prompt will use, now that the session is published — never
+          // before, and never in `begin`: a create must not start a sandbox it may never need. The
+          // object asks its own sandbox, exactly as the local start's prewarm does below; a failure
+          // is logged there and never fails the start.
+          if (workspace)
+            this.ctx.waitUntil(
+              rpc("session.prewarm", () =>
+                this.env.AGENT.getByName(sessionObjectName(created.publicId)).prewarmWorkspace(),
+              ).pipe(
+                Effect.asVoid,
+                Effect.catch((error) =>
+                  Effect.logWarning({
+                    event: "workspace_prewarm_failed",
+                    error: exceptionDetails(error),
+                  }),
+                ),
+                Effect.runPromise,
+              ),
+            );
+
+          // The same answer the local start gives: its id (16 characters, so its object answers its
+          // routes from the id alone), the workspace it belongs to, and the settings it runs with.
+          return {
+            id: created.publicId,
+            workspaceId,
+            model: modelId,
+            thinkingLevel,
+            speed,
+            autoFallback,
+            ...worker,
+          };
+        }
 
         const conversation = yield* attempt("pi.conversation.create", () =>
           this.harness.createConversation(
@@ -13085,6 +13356,12 @@ export class Agent extends DurableObject<Env> {
    * The repository a new session in workspace `id` inherits, read from one of its top-level
    * sessions; undefined when no such workspace exists. Sessions from before workspaces were
    * recorded are workspaces keyed by their own session ID.
+   *
+   * A workspace a web session created in an object of its own has no conversation here, so its
+   * `workspace-source:` record (written by the start that created it) answers instead. It is read
+   * only when no `workspace:` names the workspace, so an `owner`-hosted workspace costs exactly the
+   * one read it always did, and nothing stored is moved or rewritten: the record is beside the
+   * workspaces, not in place of one.
    */
   private workspaceSource = Effect.fn("Agent.workspaceSource")(function* (this: Agent, id: string) {
     let member = yield* attempt("workspace.read", () =>
@@ -13092,6 +13369,24 @@ export class Agent extends DurableObject<Env> {
     );
 
     if (!member) {
+      const source = yield* attempt("workspace.source", () =>
+        this.ctx.storage.get<WorkspaceSourceRecord>(workspaceSourceKey(id)),
+      );
+
+      if (source)
+        return {
+          // The same three fields a conversation's own workspace document answers with, ref and
+          // hosts resolved: what a start that joins this workspace inherits.
+          workspace:
+            source.repository === undefined
+              ? undefined
+              : {
+                  repository: source.repository,
+                  ref: source.ref ?? "HEAD",
+                  networkHosts: source.networkHosts ?? [],
+                },
+        };
+
       const legacy = yield* this.conversation(id);
 
       if (Option.isNone(legacy)) return undefined;
@@ -13255,7 +13550,10 @@ export class Agent extends DurableObject<Env> {
 
       if (existing) return existing;
 
-      const created = await this.createSession({});
+      // Pinned to `owner` (`createLocalSession`), never through the `web` switch: the chief is the
+      // one session `owner` creates for itself, the record here names its conversation, and a chief
+      // in an object of its own would be a sidebar with no chief at all.
+      const created = await this.createLocalSession({});
 
       if ("error" in created) return undefined;
 

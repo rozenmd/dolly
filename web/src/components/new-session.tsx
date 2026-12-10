@@ -117,7 +117,11 @@ export function NewSessionComposer({
       let session = created;
 
       if (!session) {
-        const body: ApiBody = {};
+        // One key per submit: a POST that has to be sent again is the same session, never a second
+        // one. A session the Worker hosts itself mints its own id and ignores it; one started in an
+        // object of its own claims on it (`create:<requestId>`), so a resubmit lands on the session
+        // the first attempt made.
+        const body: ApiBody = { requestId: crypto.randomUUID() };
 
         if (workspace) body.workspaceId = workspace.id;
         else if (orchestrator) {
