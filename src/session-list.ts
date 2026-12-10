@@ -842,12 +842,28 @@ export async function listSessions(
     state.mutated = true;
   }
 
+  // A stored row's parent that is not a stored row may be a session object's: keep that session's
+  // edge for the workspace walk even when its own row is outside the scope (a remote session can
+  // be a parent, so the walk must not lose it). With nothing homed there is no remote row to keep
+  // an edge for, and the live build does no extra scan.
+  const ancestors = new Set<string>();
+
+  if (remote !== undefined) {
+    const locals = new Set(lineage.keys());
+
+    for (const edge of lineage.values())
+      if (edge.parentId !== undefined && !locals.has(edge.parentId)) ancestors.add(edge.parentId);
+  }
+
   // A session object's session is not a conversation here: its row, running dot and activity are
   // merged in by public id, with the parent `owner` recorded beside its home.
   const merged = mergeRemoteRows(
     built.map(({ row }) => row),
     remote,
-    only === undefined ? { scope } : { scope, only },
+    {
+      ...(only === undefined ? { scope } : { scope, only }),
+      ancestors,
+    },
   );
 
   for (const [id, edge] of merged.lineage) lineage.set(id, edge);
