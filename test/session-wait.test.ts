@@ -244,14 +244,17 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
   restore = await runInDurableObject(owner(), (agent) => {
     const original = agent["wakeRemoteTurn"].bind(agent);
 
-    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+    agent["wakeRemoteTurn"] = async (
+      childPublicId: string,
+      ...rest: [number?, ReadonlyArray<string>?]
+    ) => {
       if (failing) {
         failing = false;
 
         throw new Error("owner restarted between the store and the wake");
       }
 
-      return original(childPublicId);
+      return original(childPublicId, ...rest);
     };
 
     return () => {
@@ -353,14 +356,17 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
   restore = await runInDurableObject(owner(), (agent) => {
     const original = agent["wakeRemoteTurn"].bind(agent);
 
-    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+    agent["wakeRemoteTurn"] = async (
+      childPublicId: string,
+      ...rest: [number?, ReadonlyArray<string>?]
+    ) => {
       if (failing) {
         failing = false;
 
         throw new Error("owner restarted between the store and the wake");
       }
 
-      return original(childPublicId);
+      return original(childPublicId, ...rest);
     };
 
     return () => {
@@ -374,6 +380,12 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
     .poll(() => runInDurableObject(child, (agent) => agent["factsWakePending"]?.seq), {
       timeout: 20_000,
     })
+    .toBeGreaterThan(0);
+
+  // The failed wake has been answered, so the eligible waits are fixed before the next one is
+  // registered: the stop names turn A's wait, not whatever waits when its replay runs.
+  await expect
+    .poll(() => runInDurableObject(child, (agent) => agent["factsRetryAt"]), { timeout: 20_000 })
     .toBeGreaterThan(0);
 
   // A follow-up starts turn B, and the wait registered now is for that later turn: the replay
@@ -394,7 +406,6 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
   expect(await runDurableObjectAlarm(child)).toBe(true);
 
   await new Promise((resolve) => setTimeout(resolve, 500));
-
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
   expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
 
@@ -459,14 +470,17 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
   const restoreOwner = await runInDurableObject(owner(), (agent) => {
     const original = agent["wakeRemoteTurn"].bind(agent);
 
-    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+    agent["wakeRemoteTurn"] = async (
+      childPublicId: string,
+      ...rest: [number?, ReadonlyArray<string>?]
+    ) => {
       if (failing) {
         failing = false;
 
         throw new Error("owner restarted between the store and the wake");
       }
 
-      return original(childPublicId);
+      return original(childPublicId, ...rest);
     };
 
     return () => {
