@@ -32,6 +32,26 @@
  *   defines that name (session-id.ts), so the record and the `home:` key written beside it cannot
  *   disagree.
  *
+ * The one flag written later than the create is the chief of staff's: `startSession` writes an
+ * ordinary `web` record for every session `owner` starts, and `ensureChief` adds `chief: true` in
+ * the put that appoints the session under `chief:session` — the create's instant preserved, one
+ * more key in a put (and a read) that already happens. So a session is flagged `chief` exactly
+ * while `chief:session` names it, and a create that fails after naming the session leaves an
+ * ordinary web-app record, never a chief that is not the chief.
+ *
+ * What a record means when a create did not finish, since it is written before the create's later
+ * steps run:
+ *
+ * - a web-app record is written with `session:<public id>`, which is the session's existence on
+ *   `owner`'s side, so a create that fails afterwards (a settings or workspace write) leaves that
+ *   session and its ordinary record — the same session a retried create is asked for;
+ * - a worker's record is a reservation in exactly the sense `home:` and `child-parent:` are: it
+ *   names the object and the parent `owner` created the session for, before that object adopts the
+ *   conversation. If adoption never succeeds the record stays (as `home:` does) and the spawn's
+ *   retry converges on the same id and the same `createdAt`. The presence of a record therefore does
+ *   not establish that the object has hosted a conversation: it is `owner`'s record of the create,
+ *   and anything that needs the conversation asks the object, as `status` does today.
+ *
  * Kinds with no public id get no record, because this mints none: a locally spawned child
  * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
  * automation run, an automatic review and a GitHub thread are not sessions with a public id yet.
@@ -80,7 +100,10 @@ export type SessionDirRecord =
       createdAt: number;
       /** Started as an orchestrator (orchestrator.ts): listed under the chief of staff. */
       orchestrator?: true;
-      /** The chief of staff (chief.ts): one standing web-app session per Dolly instance. */
+      /**
+       * The chief of staff (chief.ts): one standing web-app session per Dolly instance, added by the
+       * put that appoints it (`chief:session`), never by the create.
+       */
       chief?: true;
     }
   | {
@@ -107,7 +130,7 @@ export type SessionDirEntry =
       createdAt: number;
       /** `input.orchestrator` on a web-app start. */
       orchestrator?: boolean;
-      /** This is the session `owner` starts for itself as its chief of staff. */
+      /** This is the chief of staff `ensureChief` is appointing (chief.ts). */
       chief?: boolean;
     }
   | {

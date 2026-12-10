@@ -7,6 +7,8 @@ import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src
 import { isLocalConversationId, type PublicSessionId } from "../src/session-id";
 import { remoteParentKey } from "../src/session-facts";
 import type { RemoteSessions } from "../src/session-remote";
+import { CHIEF_KEY } from "../src/chief";
+import { Agent } from "../src/agent";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 
 /**
@@ -136,6 +138,8 @@ type StorageSpies = Awaited<ReturnType<typeof countStorage>>;
 
 type PutCall = StorageSpies["put"]["mock"]["calls"][number];
 
+type GetCall = StorageSpies["get"]["mock"]["calls"][number];
+
 /**
  * The keys one `put` call wrote: the entries object it was handed, or the single key of a
  * `put(key, value)` call. The object only ever uses those two forms.
@@ -147,6 +151,26 @@ function putKeys(call: PutCall): string[] {
 
   // SAFETY: the entries form hands `put` one object, whose own keys are the keys it writes.
   return Object.keys(first as object);
+}
+
+/** The value one batched `put` wrote for `key`, or undefined when that call did not write it. */
+function writtenRecord(call: PutCall, key: string): SessionDirRecord | undefined {
+  const [first] = call;
+
+  if (Array.isArray(first)) return undefined;
+
+  // SAFETY: the batched form hands `put` one entries object, whose values are what it wrote.
+  return (first as Record<string, SessionDirRecord>)[key];
+}
+
+/**
+ * The keys one `get` call read: the batched array of keys, or the single key. (The object never
+ * passes anything else.)
+ */
+function getKeys(call: GetCall): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
 }
 
 beforeEach(async () => {
@@ -307,6 +331,50 @@ it("writes a spawned worker's record in the put that records its home, with its 
   expect(naming).toHaveLength(1);
   expect(naming[0]).toContain(sessionDirKey(id));
   expect(naming[0]).toContain(remoteParentKey(spawned.id));
+}, 30_000);
+
+it("keeps a worker's record when adoption fails, and the retry converges on it", async () => {
+  mockFetch(async () => answer("Adopted on the retry"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const requestId = crypto.randomUUID();
+  const parentRecord = sessionDirKey(asPublicId(parent));
+
+  // The put that records the session succeeds; the object then refuses the adoption, so the spawn
+  // fails with no conversation there yet. The record is a reservation in exactly the sense `home:`
+  // and `child-parent:` are: `owner`'s record that it created the session for that object and that
+  // parent, not proof that the object has hosted a conversation.
+  const adopted = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockRejectedValueOnce(new Error("the object refused the adoption"));
+
+  await expect(spawnChild(parent, "Do it once", requestId)).rejects.toThrow();
+
+  adopted.mockRestore();
+
+  const children = [...(await directory())].filter(([key]) => key !== parentRecord);
+
+  expect(children).toHaveLength(1);
+
+  const [childKey, record] = children[0]!;
+  const id = asPublicId(childKey.slice(SESSION_DIR_PREFIX.length));
+
+  expect(record).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "worker",
+    parent: await idInOwner(parent),
+    createdAt: expect.any(Number),
+  });
+
+  // The retry finds the claim, adopts, and writes no second record: the reservation becomes the
+  // session it named, with the instant the first create wrote.
+  const retried = await spawnChild(parent, "Do it once", requestId);
+
+  expect(retried.id).toBe(id);
+  expect(await recordOf(id)).toEqual(record);
+  expect([...(await directory())].filter(([key]) => key === childKey)).toHaveLength(1);
 }, 30_000);
 
 it("writes no second record for a retried spawn, and keeps the instant the first wrote", async () => {

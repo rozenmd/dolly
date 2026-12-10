@@ -36,24 +36,33 @@ test("no module but the write sites names the session directory", () => {
   );
 });
 
-test("owner writes one record at each of the three sites that make a session exist", () => {
+test("owner writes one record at each of the three creates, and flags the chief once", () => {
   const agent = read("src/agent.ts");
 
-  assert.match(
-    agent,
-    /import \{ sessionDirKey, sessionDirRecord \} from "\.\/session-directory";/,
-    "the only import is the key helper and the encoder, never a reader",
+  assert.deepEqual(
+    agent
+      .match(/import \{([^}]+)\} from "\.\/session-directory";/)?.[1]
+      .split(",")
+      .map((name) => name.trim())
+      .sort(),
+    ["sessionDirKey", "sessionDirRecord", "type SessionDirRecord"],
+    "the only import is the key helper, the encoder and the record's type, never a reader",
   );
 
-  // startSession (a web-app session, the chief of staff), devSeed and createRemoteChild: three
-  // puts, each already writing the key that names the session. A fourth means a new write path (or
-  // a reader), which this change does not have.
+  // startSession (a web-app session, including an orchestrator), devSeed and createRemoteChild: the
+  // three puts that already make a session exist. The fourth site is `ensureChief`, which adds the
+  // chief of staff's flag in the put that appoints it. A fifth means a new write path (or a
+  // reader), which this change does not have.
   assert.equal(
     agent.match(/sessionDirKey\(/g)?.length,
-    3,
-    "three write sites write the key, in the put that already makes the session exist",
+    4,
+    "four write sites build the key, each for a put that already happens",
   );
-  assert.equal(agent.match(/sessionDirRecord\(/g)?.length, 3, "three write sites encode a record");
+  assert.equal(
+    agent.match(/sessionDirRecord\(/g)?.length,
+    4,
+    "four write sites encode a record: three creates and the chief's appointment",
+  );
 });
 
 test("the module can only encode: it reads no storage and exports no reader", () => {

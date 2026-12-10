@@ -483,7 +483,7 @@ import {
   readBorrowedMcp,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
-import { sessionDirKey, sessionDirRecord } from "./session-directory";
+import { sessionDirKey, sessionDirRecord, type SessionDirRecord } from "./session-directory";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -10424,17 +10424,7 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:other", () => this.startSession(input));
   }
 
-  /**
-   * The chief of staff's session (chief.ts), created by `owner` itself rather than in a request.
-   * It is a web-app session like any other; the one difference is the flag its directory record
-   * carries (session-directory.ts), which has to be known at the put that names the session: adding
-   * it afterwards would be a second storage operation on `owner`'s create path.
-   */
-  private createChiefSession() {
-    return this.rows.scopeOuter("route:other", () => this.startSession({}, { chief: true }));
-  }
-
-  private startSession(input: typeof NewSession.Type, origin: { chief?: boolean } = {}) {
+  private startSession(input: typeof NewSession.Type) {
     // Only `owner` mints a session: a session object hosts the one it was spawned for.
     this.ownerOnly();
 
@@ -10564,14 +10554,15 @@ export class Agent extends DurableObject<Env> {
             [`session:${id}`]: conversation.id,
             [`session-alias:${conversation.id}`]: id,
             // The session's directory record, in the write that names the session: it describes a
-            // session that exists as of this put, and adds no storage operation of its own
+            // session that exists as of this put, and adds no storage operation of its own. The
+            // chief of staff's flag is not here: it rides the put that appoints it (`ensureChief`),
+            // so a create that fails after this cannot leave a session flagged chief
             // (session-directory.ts).
             [sessionDirKey(id)]: sessionDirRecord({
               publicId: id,
               kind: "web",
               createdAt: Date.now(),
               orchestrator: input.orchestrator === true,
-              chief: origin.chief === true,
             }),
           }),
         );
@@ -11226,16 +11217,47 @@ export class Agent extends DurableObject<Env> {
 
       if (existing) return existing;
 
-      const created = await this.createChiefSession();
+      const created = await this.createSession({});
 
       if ("error" in created) return undefined;
 
-      const conversation = await this.ctx.storage.get<ConversationId>(`session:${created.id}`);
+      const id = parsePublicId(created.id);
+
+      if (id === undefined) return undefined;
+
+      const dirKey = sessionDirKey(id);
+
+      // Its conversation and the directory record its create wrote: one batched read either way.
+      const stored = await this.ctx.storage.get<ConversationId | SessionDirRecord>([
+        `session:${id}`,
+        dirKey,
+      ]);
+
+      // SAFETY: `session:` holds the conversation id `createSession` wrote for this session.
+      const conversation = stored.get(`session:${id}`) as ConversationId | undefined;
 
       if (conversation === undefined) return undefined;
 
+      // SAFETY: the key holds the record `createSession` wrote for this session.
+      const appointment = stored.get(dirKey) as SessionDirRecord | undefined;
+
       const record: ChiefRecord = { session: created.id, conversation };
-      await this.ctx.storage.put(CHIEF_KEY, record);
+
+      // The appointment and the record's `chief` flag are one write: the flag rides the put that
+      // makes the session the chief, so no session is ever flagged chief without being it, and a
+      // create that fails before this leaves an ordinary web-app record (session-directory.ts).
+      await this.ctx.storage.put({
+        [CHIEF_KEY]: record,
+        ...(appointment?.kind === "web" && {
+          [dirKey]: sessionDirRecord({
+            publicId: id,
+            kind: "web",
+            createdAt: appointment.createdAt,
+            orchestrator: appointment.orchestrator === true,
+            chief: true,
+          }),
+        }),
+      });
 
       return record;
     })().finally(() => {
