@@ -43,12 +43,17 @@ export type SessionFacts = {
   /**
    * What kind of session this is, in its own words: the kind its creation path decided, recorded
    * with its adoption and stated in every push. Read once, when `owner` writes the session's
-   * directory record from its first push (`statedSessionKind` in agent.ts narrows it to a kind that
-   * record can hold, and a push that states none is a worker).
+   * directory record from its first push (agent.ts's `statedSessionKind` narrows it, and a push that
+   * states none is a worker).
    *
-   * A `string` rather than this build's union: an object built for a kind this build predates must
-   * still have its row stored, and it is the record — not the row — that may only carry a kind this
-   * build knows. Costs the push no storage operation: it is one field of the value `save` writes.
+   * A push is unauthenticated, so this is a `string` on the wire and nothing more: `owner` keeps
+   * only a kind this build knows and drops anything else — a missing value, a kind from a build this
+   * one predates, a value that is not a string — so the stored value carries no `kind` at all for
+   * those, and no string an object chose is ever persisted. That also keeps `redactFacts`' contract
+   * (every string a session object put in a push is masked) true for this field without masking it:
+   * the only value that can reach it is a kind's name.
+   *
+   * Costs the push no storage operation: it is one field of the value `save` writes.
    */
   kind?: string;
   /**
