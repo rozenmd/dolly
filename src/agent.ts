@@ -475,6 +475,13 @@ type AdoptedSession = {
   spawnKey: string;
   conversation: ConversationId;
   parentPublicId?: string;
+  /**
+   * The spawn reached the end of `begin`, so this session has its workspace, first prompt and its
+   * sidebar row. Absent on an object that adopted and was never begun (a spawn that died between
+   * the two RPCs): such an object pushes no facts, so `owner` never lists a session it cannot
+   * cancel or archive. A retried spawn (or the object's next start) reads it back and converges.
+   */
+  begun?: boolean;
 };
 
 /** What `owner` asks a session object to host. Its model comes from the spawn, not from settings. */
@@ -512,6 +519,15 @@ export type BeginInput = {
  * writes it.
  */
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
+
+/**
+ * `owner`'s answer to a facts push. `stored` keeps its meaning (the push was kept, so a resend of
+ * the same `seq` is not). `woke` is the wake step a `running: false` push owes its parent's
+ * `session_turn` wait: absent when no such step ran (a running push, a stale one or a refused
+ * one, all definitive), `false` when it did not complete and the session object must resend the
+ * exact same push, and `true` once it ran.
+ */
+type SessionFactsAnswer = { stored: boolean; woke?: boolean };
 
 /** The RPC boundary of a push: a session object's facts, parsed before `owner` stores them. */
 const SessionFactsInput = Schema.Struct({
@@ -1016,6 +1032,12 @@ export class Agent extends DurableObject<Env> {
   private factsTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsSending = false;
   private factsPending = false;
+  /**
+   * The exact push that said the session stopped running, kept until `owner` confirms the wake
+   * its parent's `session_turn` wait is owed (`woke: true`). A resend carries the same `seq`, so
+   * `owner` stores nothing again; any newer change waits behind it.
+   */
+  private factsWakePending: SessionFacts | undefined;
   private factsSeq: number | undefined;
   private factsRetryAt: number | undefined;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
@@ -1501,8 +1523,14 @@ export class Agent extends DurableObject<Env> {
    * and feed exactly as a local row change does, with the row projection the sidebar can apply
    * without a rebuild. Nothing here moves or deletes stored data: a refused push writes nothing,
    * and no path removes a fact.
+   *
+   * A push that says the child stopped running also owes its parent's `session_turn` wait a wake,
+   * and answers whether that step ran (`woke`). A resend of the same `seq` is not stored again and
+   * bumps nothing, but it runs the wake step again: the previous instance may have been cut off
+   * between the write and the wake. The waiter's commit requires the exact task that was waiting,
+   * so a wait woken by the first attempt cannot be woken or committed twice.
    */
-  async sessionFacts(input: SessionFacts): Promise<{ stored: boolean }> {
+  async sessionFacts(input: SessionFacts): Promise<SessionFactsAnswer> {
     this.ownerOnly();
     // A push is key-value work only: one batched get, one put. Counted by name here, not by SQL.
     this.rows.count("sessionFacts");
@@ -1530,40 +1558,58 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
-      return { stored: false };
+    const stored = await this.remoteFacts.save({
+      ...facts,
+      publicId,
+      row: { ...facts.row, id: publicId },
+    });
 
-    // The push itself proves a home exists: the list merge may trust the in-memory answer now,
-    // even on an instance that had not asked the routing gate yet.
-    this.homesRecorded = true;
+    if (stored) {
+      // The push itself proves a home exists: the list merge may trust the in-memory answer now,
+      // even on an instance that had not asked the routing gate yet.
+      this.homesRecorded = true;
 
-    if (known === undefined) {
-      this.sessionsVersionBump("writer:remote_facts", [publicId]);
-    } else {
-      this.sessionsVersionBump(
-        "writer:remote_facts",
-        [publicId],
-        [remoteActivity(facts)],
-        [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
-      );
+      if (known === undefined) {
+        this.sessionsVersionBump("writer:remote_facts", [publicId]);
+      } else {
+        this.sessionsVersionBump(
+          "writer:remote_facts",
+          [publicId],
+          [remoteActivity(facts)],
+          [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+        );
+      }
     }
 
     // A push that says the child stopped running is the one signal `owner` ever gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
-    // wakes. Every stored push that says so is handed over, whatever the last one said: a start and
-    // an end can be coalesced into one push, and a wait registered between two of them must still
-    // wake. The check is in memory: with no wait registered on the id nothing is read, written or
-    // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
-    // not fail the push: the facts are already stored.
-    if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
+    // wakes. Every push that says so is handed over, whatever the last one said: a start and an
+    // end can be coalesced into one push, and a wait registered between two of them must still
+    // wake. A resend (same seq, not stored again) hands it over too, because the previous attempt
+    // may have been cut off here; a stale push (a newer seq already stored) wakes nothing, since
+    // its stop has been superseded. With no wait registered on the id the check is in memory and
+    // nothing is read, written or sent. The wake is reported, never left to fail the push: the
+    // facts are already stored, and the session object resends this exact push until it is done.
+    const current = stored ? facts : known;
 
-    return { stored: true };
+    if (facts.running || current === undefined || current.seq !== facts.seq) return { stored };
+
+    try {
+      await this.wakeRemoteTurn(publicId);
+
+      return { stored, woke: true };
+    } catch {
+      return { stored, woke: false };
+    }
   }
 
   /**
    * Wake the `session_turn` waits a parent registered on a remote child, if any, reading the
    * child's final state from the object hosting it (`read` is only asked when a wait exists). The
-   * waiter carries the wake in its own durable task; nothing here is stored.
+   * waiter carries the wake in its own durable task; nothing here is stored. A step that does not
+   * complete throws, so the caller can report it and the session object can resend the push; a
+   * step that completes with nothing to wake (no wait names the child, or the wait already moved
+   * on) returns normally.
    *
    * A woken wait is a task this object has to run: `resume` starts it now, and the alarm is the
    * backstop if this instance goes away first (Pi's own task record is what makes it durable).
@@ -1574,15 +1620,13 @@ export class Agent extends DurableObject<Env> {
       read: () => this.remoteStatus(publicId, 1).then(plainStatus),
     });
 
-    if (!woken) return false;
+    if (!woken) return;
 
     // A wake that found a wait: a status read of the child plus the waiter's commit, per wake.
     this.rows.count("remoteTurnEnded");
 
     this.harness.resume();
     await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
-
-    return true;
   }
 
   /**
@@ -2076,7 +2120,6 @@ export class Agent extends DurableObject<Env> {
 
           if (recorded) {
             this.adopted = recorded;
-            this.startRemoteFacts();
 
             // The control plane retried the spawn: the same answer, and no second conversation.
             return recorded.spawnKey === input.spawnKey
@@ -2160,8 +2203,9 @@ export class Agent extends DurableObject<Env> {
             }),
           );
 
+          // Nothing is pushed from here: `begin` is what says the session has begun, so an object
+          // that adopts and is never begun cannot show a sidebar row `owner` cannot cancel.
           this.adopted = record;
-          this.startRemoteFacts();
 
           return { publicId: record.publicId, conversationId: String(conversation.id) };
         }),
@@ -2177,6 +2221,11 @@ export class Agent extends DurableObject<Env> {
    * first prompt's request id: a retried create rewrites the same workspace, tools and record and
    * the library admits the prompt once, so a spawn interrupted between any two steps converges on
    * one child with one first turn.
+   *
+   * Its last step is the one that makes the session visible: the adoption record is marked begun
+   * and only then does the facts push start. A spawn that dies before this never pushes a row, so
+   * the sidebar cannot show a session the control plane has no child for; a retried spawn reaches
+   * this step with the same key and converges.
    */
   begin(input: BeginInput) {
     return Effect.runPromise(
@@ -2247,6 +2296,16 @@ export class Agent extends DurableObject<Env> {
             });
           }, BACKGROUND_CONTEXT),
         );
+
+        // The session has begun: mark it before the first facts push, so an object that dies
+        // between the two is repaired by a retry or by its next start, and one that never gets
+        // here never appears. A retry writes the same record and starts one push.
+        const begun: AdoptedSession = { ...adopted, begun: true };
+
+        yield* attempt("session.begin.mark", () => this.ctx.storage.put(ADOPTED_KEY, begun));
+
+        this.adopted = begun;
+        this.startRemoteFacts();
 
         return { ok: true, publicId: adopted.publicId };
       }),
@@ -2436,6 +2495,12 @@ export class Agent extends DurableObject<Env> {
   private startRemoteFacts() {
     if (this.role !== "session" || this.adopted === undefined) return;
 
+    // A session that only adopted has no first prompt and no row: the spawn died before `begin`,
+    // so the control plane has no child to cancel or archive, and a row here would be a ghost.
+    // `begin` starts the push at its own end; a begun session's restart reads the mark and starts
+    // it here.
+    if (this.adopted.begun !== true) return;
+
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
     // builds the facts now and only a newer `seq` is stored at the other end.
     this.remoteFactsChanged();
@@ -2527,20 +2592,43 @@ export class Agent extends DurableObject<Env> {
    * Send one coalesced push: the row, the running state and the activity, latest build wins. A
    * push that fails leaves the facts pending and arms the object's alarm; a definitive refusal
    * (no home recorded for it) is not retried, because there is nothing to converge on.
+   *
+   * A push that says the session stopped running is only done once `owner` answers `woke: true`:
+   * `owner` may be evicted or fail between storing the facts and waking the parent's
+   * `session_turn` wait, and that wait would then sleep to its timeout. The exact push is kept and
+   * resent with the same `seq` from the alarm — `owner` stores no second row for it and wakes the
+   * one waiting task at most once — until it is confirmed or definitively refused. A newer change
+   * waits behind it, so the resend never overtakes the state it is confirming.
    */
   private async flushRemoteFacts() {
-    if (this.factsSending || !this.factsPending) return;
+    const resend = this.factsWakePending;
+
+    if (this.factsSending || (resend === undefined && !this.factsPending)) return;
 
     const adopted = this.adopted;
 
     if (this.role !== "session" || adopted === undefined) return;
 
-    this.factsPending = false;
+    // A fresh build supersedes the pending flag; a resend leaves it for the change it is holding
+    // back to take the trailing edge once the wake is confirmed.
+    if (resend === undefined) this.factsPending = false;
+
     this.factsSending = true;
 
     let retry = false;
 
     try {
+      if (resend !== undefined) {
+        const answer = await this.sendRemoteFacts(resend);
+
+        // `woke` is absent only for a definitive answer (no home, or newer facts already stored):
+        // there is nothing to converge on. `false` is owner not having completed the wake.
+        if (answer.woke === false) retry = true;
+        else this.factsWakePending = undefined;
+
+        return;
+      }
+
       // A cold object has no sequence yet; a restart must not reuse one owner already dropped.
       this.factsSeq ??= (await this.ctx.storage.get<number>(REMOTE_FACTS_SEQ_KEY)) ?? 0;
 
@@ -2555,22 +2643,34 @@ export class Agent extends DurableObject<Env> {
       await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
       this.factsSeq = seq;
 
-      const result = await this.sendRemoteFacts({ ...facts, seq });
+      const pushed = { ...facts, seq };
+      const answer = await this.sendRemoteFacts(pushed);
 
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
       // lost push, so it is not retried.
-      if (result !== undefined && result.stored === false) return;
+      if (answer.stored === false) return;
+
+      // The row is stored; a stop still owes its parent's wait the wake. Keep this exact push,
+      // same seq, so the resend cannot store a second row or bump the list again.
+      if (!pushed.running && answer.woke !== true) {
+        this.factsWakePending = pushed;
+        retry = true;
+      }
     } catch {
       retry = true;
       this.factsPending = true;
-      this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
-      await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
     } finally {
       this.factsSending = false;
 
-      // A change that arrived while this push was building or sending goes out next. A failed
-      // push waits for the alarm instead of spinning.
-      if (this.factsPending && !retry) this.remoteFactsChanged();
+      if (retry) {
+        // The same alarm window a failed push already uses, coalesced behind any newer change.
+        this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+      } else if (this.factsPending) {
+        // A change that arrived while this push was building or sending goes out next. A failed
+        // push waits for the alarm instead of spinning.
+        this.remoteFactsChanged();
+      }
     }
   }
 
@@ -2578,7 +2678,7 @@ export class Agent extends DurableObject<Env> {
    * The one RPC a session object sends: its facts to `owner`. Its own method so the retry path
    * can be exercised without pretending the control plane is down through the RPC receiver.
    */
-  private sendRemoteFacts(facts: SessionFacts): Promise<{ stored: boolean }> {
+  private sendRemoteFacts(facts: SessionFacts): Promise<SessionFactsAnswer> {
     return this.env.AGENT.getByName("owner").sessionFacts(facts);
   }
 
@@ -4716,7 +4816,8 @@ export class Agent extends DurableObject<Env> {
     this.rows.scope("run", () => this.harness.resume());
 
     // A session object's one job beyond its own conversation: tell `owner` the row, running state
-    // and activity it cannot see. A no-op in `owner` and before an adoption.
+    // and activity it cannot see. A no-op in `owner`, before an adoption and before the session
+    // has begun (a begun session's restart reads its record and starts the push here).
     this.startRemoteFacts();
   });
 

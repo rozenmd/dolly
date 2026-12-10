@@ -1944,82 +1944,82 @@ export class CiWaiter {
    * and consumed when it installs the wait (`waitForSession`), so a push in that window is never
    * lost. The task id captured here is required by the commit, so a read that finishes after the
    * parent replaced its wait wakes nothing.
+   *
+   * A step that fails throws rather than answering "nothing was woken": the caller reports it to
+   * the session object, which resends the push, and the task id makes that resend a no-op for a
+   * wait this call already woke.
    */
   async remoteTurnEnded(input: {
     child: string;
     read: () => Promise<RemoteStatus>;
   }): Promise<boolean> {
+    const watched = await this.remotesWatched();
+    const waiters = watched.get(input.child);
+
+    if (waiters === undefined || waiters.size === 0) return false;
+
+    // The waits this push names, captured BEFORE the read: a wait the parent replaces while the
+    // read is in flight must not be woken for the turn that wait no longer watches.
+    const named = Array.from(waiters.entries());
+
+    if (named.length === 0) return false;
+
+    let status: RemoteStatus | undefined;
+    let readError: string | undefined;
+
     try {
-      const watched = await this.remotesWatched();
-      const waiters = watched.get(input.child);
+      status = await input.read();
+    } catch (error) {
+      readError = error instanceof Error ? error.message : String(error);
+    }
 
-      if (waiters === undefined || waiters.size === 0) return false;
+    const at = this.now();
 
-      // The waits this push names, captured BEFORE the read: a wait the parent replaces while the
-      // read is in flight must not be woken for the turn that wait no longer watches.
-      const named = Array.from(waiters.entries());
+    const wake: Omit<RemoteWake, "child"> = {
+      ...(status !== undefined && { status }),
+      ...(readError !== undefined && { readError }),
+      at,
+    };
 
-      if (named.length === 0) return false;
+    let woke = false;
 
-      let status: RemoteStatus | undefined;
-      let readError: string | undefined;
+    for (const [conversationId, namedWaiter] of named) {
+      if ("provisional" in namedWaiter) {
+        // A registration was reading its children when this push arrived: keep the completion
+        // for that registration only. If it has installed a task meanwhile, wake that now;
+        // whichever happens first, the commit requires the task id, so one wake is delivered.
+        this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
 
-      try {
-        status = await input.read();
-      } catch (error) {
-        readError = error instanceof Error ? error.message : String(error);
-      }
-
-      const at = this.now();
-
-      const wake: Omit<RemoteWake, "child"> = {
-        ...(status !== undefined && { status }),
-        ...(readError !== undefined && { readError }),
-        at,
-      };
-
-      let woke = false;
-
-      for (const [conversationId, namedWaiter] of named) {
-        if ("provisional" in namedWaiter) {
-          // A registration was reading its children when this push arrived: keep the completion
-          // for that registration only. If it has installed a task meanwhile, wake that now;
-          // whichever happens first, the commit requires the task id, so one wake is delivered.
-          this.bufferRemoteWake(conversationId, input.child, namedWaiter.provisional, wake);
-
-          const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
-
-          if (
-            installed !== undefined &&
-            "task" in installed &&
-            (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
-              undefined
-          ) {
-            this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
-            woke = true;
-          }
-
-          continue;
-        }
+        const installed = this.watchedRemotes?.get(input.child)?.get(conversationId);
 
         if (
-          (await this.replaceWithWake(conversationId, input.child, namedWaiter.task, wake)) !==
-          undefined
+          installed !== undefined &&
+          "task" in installed &&
+          (await this.replaceWithWake(conversationId, input.child, installed.task, wake)) !==
+            undefined
         ) {
+          this.dropBufferedRemoteWake(conversationId, input.child, namedWaiter.provisional);
           woke = true;
-
-          continue;
         }
 
-        // No wait of that conversation watches the child any more (finished, cancelled or
-        // replaced): drop it, so the next push for that id is one lookup again.
-        this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
+        continue;
       }
 
-      return woke;
-    } catch {
-      return false;
+      if (
+        (await this.replaceWithWake(conversationId, input.child, namedWaiter.task, wake)) !==
+        undefined
+      ) {
+        woke = true;
+
+        continue;
+      }
+
+      // No wait of that conversation watches the child any more (finished, cancelled or
+      // replaced): drop it, so the next push for that id is one lookup again.
+      this.forgetRemoteWaiter(input.child, conversationId, namedWaiter.task);
     }
+
+    return woke;
   }
 
   /**
