@@ -113,9 +113,16 @@ function recordSpawn(publicId: PublicSessionId, parent: string) {
   );
 }
 
+/**
+ * What an unauthenticated push may carry as its kind: the field's own type, or a value the field's
+ * type does not allow — a number, null, an object — which is exactly what a broken or newer sender
+ * can put on the wire.
+ */
+type StatedKind = string | number | null | { readonly kind: string };
+
 /** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
-function push(publicId: PublicSessionId, seq: number, kind?: string) {
-  return owner().sessionFacts({
+function push(publicId: PublicSessionId, seq: number, kind?: StatedKind) {
+  const facts = {
     publicId,
     seq,
     row: {
@@ -128,7 +135,11 @@ function push(publicId: PublicSessionId, seq: number, kind?: string) {
     running: false,
     at: Date.now(),
     ...(kind !== undefined && { kind }),
-  });
+  };
+
+  // SAFETY: the RPC boundary decodes this (`Schema.Unknown` for `kind`) and narrows it; a value of
+  // the wrong type is exactly what the compatibility test below sends.
+  return owner().sessionFacts(facts as SessionFacts);
 }
 
 /** One stored claim, as `owner` has written it since sessions in their own objects existed. */
@@ -284,7 +295,7 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
   for (const measurement of measured) expect(measurement.actual).toEqual(measurement.expected);
 }, 60_000);
 
-it("writes the kind its session states, and records one this build does not know as a worker", async () => {
+it("keeps a kind this build knows, and drops one it does not", async () => {
   const speaking = mintObjectSessionId();
 
   await recordSpawn(speaking, "2");
@@ -314,17 +325,24 @@ it("writes the kind its session states, and records one this build does not know
     createdAt: expect.any(Number),
   });
 
-  // A kind this build does not know is still a session with a row: its push is stored as it states
-  // itself, and the record only ever carries a kind this build can hold. Nothing reads the record,
-  // so the difference is inert; a reader of the kind is written in the change that adds it.
-  const newer = mintObjectSessionId();
+  // The push is an unauthenticated RPC, so `owner` stores nothing it cannot name: a kind this build
+  // does not know, and a value that is not even a string, are both dropped from the stored facts —
+  // the row is still kept and listed — and the record says worker, the one kind this build holds.
+  // Nothing reads the record, so a wrong kind would be inert anyway; not storing it is what keeps
+  // that true without trusting the sender.
+  for (const stated of ["some-future-kind", 42, { kind: "worker" }, null]) {
+    const id = mintObjectSessionId();
 
-  await recordSpawn(newer, "2");
-  expect((await push(newer, 1, "some-future-kind")).stored).toBe(true);
-  expect(await stored<SessionFacts>("owner", `remote-facts:${newer}`)).toMatchObject({
-    kind: "some-future-kind",
-  });
-  expect(await recordOf(newer)).toMatchObject({ kind: "worker" });
+    await recordSpawn(id, "2");
+
+    expect(await push(id, 1, stated)).toEqual({ stored: true, woke: true });
+
+    const facts = await stored<SessionFacts>("owner", `remote-facts:${id}`);
+
+    expect(facts).not.toHaveProperty("kind");
+    expect(facts?.row.title).toBe("push 1");
+    expect(await recordOf(id)).toMatchObject({ kind: "worker" });
+  }
 });
 
 it("carries the kind from the creation, through the adoption, to the record", async () => {
