@@ -4544,6 +4544,70 @@ it("lets a private repository's writes name other private repositories", async (
   expect(posted).toEqual(["/repos/example/project/pulls"]);
 });
 
+it("keeps a revoked account's private names in the public-write guard", async () => {
+  await connect();
+  const posted: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const token = new Headers(init?.headers).get("authorization");
+
+    if (path === "/app/installations")
+      return Response.json([
+        { id: 7, account: { login: "example" } },
+        { id: 8, account: { login: "another-owner" } },
+      ]);
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: path.includes("/7/") ? "example-token" : "another-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    // Each installation lists only its own account's repositories, as GitHub does.
+    if (path === "/installation/repositories")
+      return Response.json({
+        repositories: token?.includes("another-token")
+          ? [{ full_name: "another-owner/handbook", private: true, visibility: "internal" }]
+          : [{ full_name: "example/project", private: false, visibility: "public" }],
+      });
+
+    if (path === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: false });
+
+    if (init?.method === "POST") {
+      posted.push(path);
+
+      return Response.json(
+        { number: 49, html_url: "https://github.com/example/project/pull/49" },
+        { status: 201 },
+      );
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
+  });
+
+  // Warm the visibility list while another-owner is still allowed.
+  expect((await execute(openPull("Faster checkouts."))).status).toBe(200);
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+
+  await SELF.fetch("https://worker/api/integrations/github/accounts", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ accounts: ["example"] }),
+  });
+
+  // Revoking the account must not make its internal repository safe to name in a public PR.
+  const result = await (
+    await execute(openPull("Copied from another-owner/handbook."))
+  ).json<{ code: string }>();
+
+  expect(result).toMatchObject({ code: "names_private_repository" });
+  expect(posted).toEqual(["/repos/example/project/pulls"]);
+});
+
 it("refuses a workspace commit to a public repository whose message names a private one", async () => {
   await connect();
   const posted: string[] = [];

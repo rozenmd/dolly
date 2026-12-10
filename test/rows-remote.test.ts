@@ -331,6 +331,8 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
   await owner().sessionFacts(pushed);
   await owner().sessionFacts(pushed);
   await owner().ownerSecrets();
+  await owner().ownerGitHub();
+  await owner().ownerCoauthor();
   await owner().ownerRefreshCredential("openai");
   await owner().ownerClaudeTransport();
   await owner().ownerPapercut({ action: "toolFailures", options: {} });
@@ -346,6 +348,8 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
   // The two refused pushes and every owner-services RPC, in the same report as the rows.
   expect(calls["sessionFacts"]).toBe(2);
   expect(calls["ownerServices.secrets"]).toBe(1);
+  expect(calls["ownerServices.github"]).toBe(1);
+  expect(calls["ownerServices.coauthor"]).toBe(1);
   expect(calls["ownerServices.refresh"]).toBe(1);
   expect(calls["ownerServices.claudeTransport"]).toBe(1);
   expect(calls["ownerServices.papercut"]).toBe(1);

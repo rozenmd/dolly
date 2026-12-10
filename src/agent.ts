@@ -270,6 +270,7 @@ import { GitHubAuth } from "./github-auth";
 import { DEV_OWNER, DEV_SESSION_TITLE, devTranscript } from "./dev-seed";
 import {
   agentGitIdentityEnv,
+  CoauthorIdentity,
   commitAttributionPrompt,
   githubNoreplyIdentity,
 } from "./git-identity";
@@ -1607,6 +1608,8 @@ export class Agent extends DurableObject<Env> {
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
 
+    const coauthor = new CoauthorIdentity();
+
     return {
       credential: (providerId) => owner().ownerCredential(providerId),
       refresh: (providerId) => owner().ownerRefreshCredential(providerId),
@@ -1615,7 +1618,7 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
-      coauthor: () => owner().ownerCoauthor(),
+      coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
     };
   }
 
@@ -3394,6 +3397,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
   ownerGitHub() {
     this.ownerOnly();
+    this.rows.count("ownerServices.github");
 
     return this.localOwnerServices().github();
   }
@@ -3401,6 +3405,7 @@ export class Agent extends DurableObject<Env> {
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
   ownerCoauthor() {
     this.ownerOnly();
+    this.rows.count("ownerServices.coauthor");
 
     return this.localOwnerServices().coauthor();
   }
