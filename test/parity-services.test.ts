@@ -242,19 +242,8 @@ forEachHome(
     return { results: await home.toolResults() };
   },
   {
-    expectedGap: () => ({
-      reason:
-        "the GitHub App configuration is owner's storage (`github:connected`, `github:accounts`, `github:repositories`) and a session object serves the tool from its own (GitHub.layer(ctx.storage, env), agent.ts), so an App action answers `Connect a GitHub App first` there",
-      expect: {
-        results: [
-          {
-            tool: "github",
-            isError: false,
-            text: '{"ok":false,"code":"provider_error","message":"Connect a GitHub App first"}',
-          },
-        ],
-      },
-    }),
+    // No gap: a session object borrows the App state from `owner` (github-borrowed.ts), so an
+    // App-authenticated read answers the same list there.
     baseline: (observation) =>
       expect(observation.results).toEqual([
         {
@@ -309,15 +298,18 @@ forEachHome(
     };
   },
   {
+    // The pull request itself is opened (307 lends the App state), but the record of who owns it is
+    // still written where the session runs: `owner` holds no `pr-owner:` entry, so review findings
+    // have nowhere to be handed back to.
     expectedGap: () => ({
       reason:
-        "opening a pull request needs the App's installation token and the account allowlist, both owner's storage (GitHub.layer(ctx.storage, env)), so a session object answers `Connect a GitHub App first` and never writes owner's `pr-owner:` record; the same record would also have to name the session the way `owner` names it",
+        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>` and `session-created-pr:<id>`, agent.ts) — for a session object that is its own storage, so `owner` never learns which session opened the pull request; the record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
       expect: {
         results: [
           {
             tool: "github",
             isError: false,
-            text: '{"ok":false,"code":"provider_error","message":"Connect a GitHub App first"}',
+            text: '{"ok":true,"result":{"kind":"pull_request","number":8,"url":"https://github.com/example/project/pull/8","draft":true}}',
           },
         ],
         owners: {},
