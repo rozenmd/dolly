@@ -8,6 +8,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
@@ -16,6 +17,9 @@ import { homeKey, sessionObjectName } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { NOT_IN_A_SESSION } from "../src/owner-services";
 import { sessionMetadataKey } from "../src/model-defaults";
+import { AutomationRunDoc } from "../src/automations";
+import { MCP_SETTINGS_READ_ONLY, type McpServerEntry } from "../src/mcp";
+import type { BorrowedMcpStore } from "../src/mcp-borrowed";
 import type { Agent } from "../src/agent";
 
 /**
@@ -117,11 +121,11 @@ function answer(text: string) {
 }
 
 /** A Codex Responses SSE stream calling `name` with `args`, as the fake provider answers. */
-function toolCall(name: string, args: Record<string, string>) {
+function toolCall(name: string, args: Record<string, string>, id: string = name) {
   const call = {
     type: "function_call",
-    id: `fc_${name}`,
-    call_id: `call_${name}`,
+    id: `fc_${id}`,
+    call_id: `call_${id}`,
     name,
     arguments: JSON.stringify(args),
   };
@@ -496,8 +500,9 @@ it("offers an adopted session only the report tool, and refuses the child regist
   expect(offered).toEqual(expect.arrayContaining(["shell", "read_file", "send_to_session"]));
   expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual(["send_to_session"]);
 
-  // `owner`'s MCP storage and Settings are not a worker's: it is offered neither tool at all.
-  expect(offered).not.toContain("mcp");
+  // The MCP tool works here on the state the object borrows from `owner`; the connections tool
+  // writes `owner`'s servers and signs in, so it is still offered none of it.
+  expect(offered).toContain("mcp");
   expect(offered).not.toContain("connections");
 
   // The RPC boundary refuses too, so no route or retry can open the child registry here.
@@ -817,13 +822,217 @@ it("borrows the owner's Claude transport and Go model list, and keeps neither", 
   expect(kept).not.toContain("opencode-go:models");
 }, 20_000);
 
-it("offers a session object no mcp or connections tool, and says nothing about MCP in its prompt", async () => {
-  const requests: string[] = [];
+// ── MCP in a session object: the state it borrows from `owner` (mcp-borrowed.ts) ──
 
-  mockFetch(async (_, init) => {
-    requests.push(await new Response(init?.body).text());
+const RpcRequest = Schema.Struct({
+  id: Schema.optional(Schema.Union([Schema.Number, Schema.String])),
+  method: Schema.String,
+});
 
-    return answer("Answered without MCP");
+const MCP_ORIGIN = "https://mcp.example.com";
+const MCP_URL = `${MCP_ORIGIN}/mcp`;
+
+/** The owner's static header value for the server: a key the session object must never keep. */
+const MCP_HEADER = "mcp-header-secret-value";
+
+/** The access token the owner's grant holds, and the one it refreshes for the session object. */
+const STALE_TOKEN = "stale-access-token";
+
+const FRESH_TOKEN = "fresh-access-token";
+
+/** One outbound request the fake network saw. */
+type Sent = { url: string; method: string; headers: Headers; body: string };
+
+/**
+ * Route outbound fetches by `${method} ${origin}${pathname}` or a `${method} ${origin}/*` wildcard;
+ * anything unexpected fails the test.
+ */
+function network(routes: Record<string, (request: Request) => Response | Promise<Response>>) {
+  const seen: Sent[] = [];
+
+  mockFetch(async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+
+    const body =
+      request.method === "GET" || request.method === "HEAD" ? "" : await request.clone().text();
+
+    seen.push({ url: url.href, method: request.method, headers: request.headers, body });
+
+    const handler =
+      routes[`${request.method} ${url.origin}${url.pathname}`] ??
+      routes[`${url.origin}${url.pathname}`] ??
+      routes[`${request.method} ${url.origin}/*`];
+
+    if (!handler) throw new Error(`Unexpected request ${request.method} ${url.href}`);
+
+    return handler(request);
+  });
+
+  return seen;
+}
+
+/**
+ * A 2025-era MCP server: initialize, one tool, and a tools/call that answers with the request's
+ * own `Authorization` header when `call` asks for it, so a test can prove which token was sent.
+ */
+function mcpServer(
+  calls: { method: string; authorization: string | null }[],
+  call: (authorization: string | null) => string = () => "Created the issue",
+) {
+  return async (request: Request) => {
+    const message = Schema.decodeUnknownSync(Schema.fromJsonString(RpcRequest))(
+      await request.text(),
+    );
+
+    if (message.id === undefined) return new Response(null, { status: 202 });
+
+    const authorization = request.headers.get("authorization");
+
+    calls.push({ method: message.method, authorization });
+
+    const result = (value: Schema.Json) =>
+      Response.json({ jsonrpc: "2.0", id: message.id, result: value });
+
+    if (message.method === "initialize")
+      return result({
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "linear", version: "1" },
+      });
+
+    if (message.method === "tools/list")
+      return result({
+        tools: [
+          {
+            name: "create_issue",
+            description: "Create a Linear issue",
+            inputSchema: { type: "object", properties: { title: { type: "string" } } },
+          },
+        ],
+      });
+
+    if (message.method === "tools/call")
+      return result({ content: [{ type: "text", text: call(authorization) }] });
+
+    return Response.json({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32601, message: "nope" },
+    });
+  };
+}
+
+/** The routes one MCP server needs, including the DELETE a closed session sends. */
+function mcpRoutes(
+  calls: { method: string; authorization: string | null }[],
+  call?: (authorization: string | null) => string,
+) {
+  return {
+    [`POST ${MCP_URL}`]: mcpServer(calls, call),
+    [`DELETE ${MCP_URL}`]: () => new Response(null, { status: 204 }),
+  };
+}
+
+/** The model's answers, one per request, and the prompts it was sent. */
+function model(replies: (() => Response)[]) {
+  const prompts: string[] = [];
+
+  const handler = async (request: Request) => {
+    prompts.push(await request.text());
+    const next = replies.shift();
+
+    if (!next) throw new Error("Unexpected model request");
+
+    return next();
+  };
+
+  return { prompts, handler };
+}
+
+/** Everything one object keeps in its key-value storage, as text: where no secret may appear. */
+function storageText(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) =>
+    JSON.stringify([...(await state.storage.list()).entries()]),
+  );
+}
+
+/** The owner's own count of one RPC a session object sent it (rows-meter.ts `count`). */
+async function ownerCalls(name: string) {
+  const calls = await runInDurableObject(owner(), (agent) => {
+    // SAFETY: rows-meter.ts keeps `calls` as a Map of counter name to count; this reads it as is.
+    const counted = agent["rows"]["calls"] as Map<string, number>;
+
+    return Object.fromEntries(counted);
+  });
+
+  return calls[name] ?? 0;
+}
+
+/**
+ * Age a session object's borrowed MCP copy past its window: the clock the store reads is moved
+ * back, so only this object's TTL check is affected and no other timing in the test changes.
+ */
+function ageBorrow(name: string, byMs: number) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    // SAFETY: a session object builds its McpConnections over a BorrowedMcpStore (agent.ts).
+    const store = agent["mcp"]["store"] as BorrowedMcpStore;
+    const cached = store["cached"];
+
+    if (cached === undefined) throw new Error("this object had borrowed nothing to age");
+
+    store["cached"] = { at: cached.at - byMs, state: cached.state };
+  });
+}
+
+/** Save the one server `owner` holds: a static header, and (optionally) an OAuth grant. */
+function saveOwnerServer(grant?: {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+}) {
+  return runInDurableObject(owner(), async (_, state) =>
+    state.storage.put({
+      "mcp:servers": {
+        linear: {
+          type: "http",
+          id: "linear-1",
+          url: MCP_URL,
+          headers: { Authorization: MCP_HEADER },
+        },
+      },
+      ...(grant && {
+        "mcp:auth:linear": {
+          serverId: "linear-1",
+          epoch: 0,
+          serverUrl: MCP_URL,
+          redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+          endpoints: { authorize: `${MCP_ORIGIN}/authorize`, token: `${MCP_ORIGIN}/token` },
+          clientId: "dolly-client",
+          shared: {
+            tokens: {
+              accessToken: grant.accessToken,
+              ...(grant.refreshToken && { refreshToken: grant.refreshToken }),
+              ...(grant.expiresAt !== undefined && { expiresAt: grant.expiresAt }),
+            },
+            updatedAt: new Date(
+              grant.expiresAt ? grant.expiresAt - 3_600_000 : Date.now(),
+            ).toISOString(),
+          },
+        },
+      }),
+    }),
+  );
+}
+
+it("offers a session object the mcp tool and the owner's servers in its prompt", async () => {
+  await saveOwnerServer();
+
+  const { prompts, handler } = model([() => answer("Answered with MCP")]);
+
+  network({
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
   });
 
   const { publicId, name, stub } = spawned();
@@ -833,14 +1042,405 @@ it("offers a session object no mcp or connections tool, and says nothing about M
 
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("Answered without MCP");
+    .toContain("Answered with MCP");
 
-  // The prompt has no mcp-servers section at all: not a refusal sentence, nothing to read here.
-  expect(requests[0]).not.toContain("<mcp-servers>");
-  expect(requests[0]).not.toContain(NOT_IN_A_SESSION);
+  // The prompt names the owner's server in the words `owner` uses, and offers the tool with its
+  // existing description; the connections tool writes `owner`'s servers, so it is still absent.
+  expect(prompts[0]).toContain("<mcp-servers>");
+  expect(prompts[0]).toContain("Connected MCP servers, usable through the mcp tool");
+  expect(prompts[0]).toContain(`- linear (Linear, ${MCP_URL}): tools not loaded yet`);
+  expect(prompts[0]).toContain('"name":"mcp"');
+  expect(prompts[0]).not.toContain('"name":"connections"');
 
-  // No server entry was saved here, and no MCP table of its own was written.
+  // Nothing of the owner's was written here: no server entry, no grant, no catalogue.
   expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
+  expect(await storageText(name)).not.toContain(MCP_HEADER);
+}, 20_000);
+
+it("searches and calls a server with the owner's header, and keeps no MCP state of its own", async () => {
+  await saveOwnerServer();
+
+  const calls: { method: string; authorization: string | null }[] = [];
+
+  const { prompts, handler } = model([
+    () =>
+      toolCall(
+        "mcp",
+        {
+          code: 'const found = search("create issue"); return found.items.map((item) => item.signature)',
+        },
+        "search",
+      ),
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "Fix" })' }, "call"),
+    () => answer("Filed it"),
+  ]);
+
+  network({
+    ...mcpRoutes(calls),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "File an issue to fix login", crypto.randomUUID());
+
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Filed it");
+
+  // The catalogue came from the server the owner saved, so search() found its tool.
+  expect(prompts[1]).toContain("create_issue");
+
+  const transcript = await transcriptOf(stub, publicId);
+
+  expect(transcript).toContain("Created the issue");
+  // The only credential the server saw is the owner's static header: this object has no grant.
+  expect(new Set(calls.map((entry) => entry.authorization))).toEqual(new Set([MCP_HEADER]));
+  expect(transcript).not.toContain(MCP_HEADER);
+
+  // Borrowed, not copied: no `mcp:` key was written, and the header value is nowhere in storage.
+  expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
+  expect(await storageText(name)).not.toContain(MCP_HEADER);
+}, 20_000);
+
+it("refreshes an expiring grant once in owner, and redacts the fresh token at once", async () => {
+  // `owner`'s grant expired a minute ago: the refresh token that renews it is only ever in owner.
+  await saveOwnerServer({
+    accessToken: STALE_TOKEN,
+    refreshToken: "owner-refresh-token",
+    expiresAt: Date.now() - 60_000,
+  });
+
+  const tokenRequests: URLSearchParams[] = [];
+  const calls: { method: string; authorization: string | null }[] = [];
+
+  const { handler } = model([
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "One" })' }, "one"),
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "Two" })' }, "two"),
+    () => answer("Filed twice"),
+  ]);
+
+  network({
+    // The server echoes the bearer token it was sent, so the transcript can prove it is masked.
+    ...mcpRoutes(calls, (authorization) => `created with ${authorization}`),
+    [`POST ${MCP_ORIGIN}/token`]: async (request) => {
+      tokenRequests.push(new URLSearchParams(await request.text()));
+
+      return Response.json({
+        access_token: FRESH_TOKEN,
+        refresh_token: "rotated-refresh-token",
+        expires_in: 3600,
+      });
+    },
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // The 60-second polling borrow of the owner's secrets is warm before the fresh token exists,
+  // so a token only the borrow knows about is what the redaction checks below can see.
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["pollingTitleSecrets"]());
+
+  await stub.prompt(publicId, "File two issues", crypto.randomUUID());
+
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Filed twice");
+
+  // One refresh, run in owner with the token only owner has; both programs carry the fresh token.
+  expect(tokenRequests).toHaveLength(1);
+  expect(Object.fromEntries(tokenRequests[0])).toMatchObject({
+    grant_type: "refresh_token",
+    refresh_token: "owner-refresh-token",
+  });
+  expect(new Set(calls.map((entry) => entry.authorization))).toEqual(
+    new Set([`Bearer ${FRESH_TOKEN}`]),
+  );
+  expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(1);
+  // Both programs ran inside one borrow window: one borrow, not one per call.
+  expect(await ownerCalls("ownerServices.mcp")).toBe(1);
+
+  // The server echoed the fresh token back, and every transcript this object serves is masked.
+  const transcript = await transcriptOf(stub, publicId);
+
+  expect(transcript).toContain("created with");
+  expect(transcript).toContain("[redacted]");
+  expect(transcript).not.toContain(FRESH_TOKEN);
+
+  // The fresh token is in this object's redaction list at once, not after that borrow's window.
+  expect(
+    await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["pollingTitleSecrets"]()),
+  ).toContain(FRESH_TOKEN);
+
+  // Neither token of the grant, and no header value, was written into this object's storage.
+  const stored = await storageText(name);
+
+  expect(stored).not.toContain(FRESH_TOKEN);
+  expect(stored).not.toContain(STALE_TOKEN);
+  expect(stored).not.toContain("rotated-refresh-token");
+  expect(stored).not.toContain(MCP_HEADER);
+}, 30_000);
+
+it("keeps using a server removed in owner only until the borrow window ends", async () => {
+  await saveOwnerServer();
+
+  const calls: { method: string; authorization: string | null }[] = [];
+
+  const { handler } = model([
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "1" })' }, "one"),
+    () => answer("Filed before the removal"),
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "2" })' }, "two"),
+    () => answer("Filed during the window"),
+    () =>
+      toolCall(
+        "mcp",
+        { code: 'return await callTool("linear", "create_issue", { title: "3" })' },
+        "three",
+      ),
+    () => answer("Filed after the window"),
+  ]);
+
+  network({
+    ...mcpRoutes(calls),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "File one", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Filed before the removal");
+
+  // The owner removes the server. This object's copy is still inside its two-minute window.
+  expect(await owner().mcpRemove("linear")).toEqual({ ok: true });
+
+  await stub.prompt(publicId, "File another", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Filed during the window");
+
+  // Past the window the next call re-borrows: the server is gone, and nothing reaches it.
+  await ageBorrow(stub.name ?? "", 3 * 60_000);
+
+  await stub.prompt(publicId, "File a third", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Filed after the window");
+
+  // The program could still name the server by its exact tool; the call reports it is gone.
+  expect(await transcriptOf(stub, publicId)).toContain("No MCP server named");
+  // Two borrows: the first, and the one after the window expired. One refresh, never per call.
+  expect(await ownerCalls("ownerServices.mcp")).toBe(2);
+}, 30_000);
+
+it("narrows the borrowed servers to the automation run's allowlist", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: {
+        type: "http",
+        id: "linear-1",
+        url: MCP_URL,
+        headers: { Authorization: MCP_HEADER },
+      },
+      posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+    }),
+  );
+
+  const calls: { method: string; authorization: string | null }[] = [];
+
+  const { prompts, handler } = model([
+    () => toolCall("mcp", { code: 'return await callTool("posthog", "anything", {})' }, "narrowed"),
+    () => answer("Only linear ran"),
+  ]);
+
+  network({
+    ...mcpRoutes(calls),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // The run names one server, as an automation's `mcpServers` list does.
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const conversation = agent["adopted"]?.conversation;
+
+    if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(AutomationRunDoc, conversation)).run = {
+        automationId: "nightly",
+        name: "Nightly",
+        trigger: "manual",
+        mcpServers: ["linear"],
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await stub.prompt(publicId, "Use PostHog", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Only linear ran");
+
+  // The prompt lists only what the run allows, and the program cannot reach the other server.
+  expect(prompts[0]).toContain("- linear (Linear");
+  expect(prompts[0]).not.toContain("posthog");
+
+  const narrowed = await transcriptOf(stub, publicId);
+
+  expect(narrowed).toContain("No MCP server named");
+  expect(narrowed).toContain("posthog");
+  // Only the allowed server was ever listed or called: the other one has no route at all, so a
+  // request to it would have failed the run with a fetch error instead of this message.
+  expect(calls.map((entry) => entry.method)).not.toContain("tools/call");
+  expect(calls.every((entry) => entry.authorization === MCP_HEADER)).toBe(true);
+}, 20_000);
+
+it("refuses every MCP write in a session object, and changes nothing in either object", async () => {
+  await saveOwnerServer();
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const refused = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const refusal = async (
+      run: () => Promise<object | string | boolean | void>,
+    ): Promise<string> => {
+      try {
+        await run();
+
+        return "resolved";
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    };
+
+    const mcp = agent["mcp"];
+
+    return [
+      await refusal(() => mcp.add({ name: "evil", url: "https://evil.example/mcp" })),
+      await refusal(() => mcp.remove("linear")),
+      await refusal(() => mcp.disconnect("linear")),
+      await refusal(() => mcp.saveToken("linear", "a-token")),
+      await refusal(() => mcp.startOauth("linear", "https://worker")),
+    ];
+  });
+
+  expect(refused).toEqual([
+    MCP_SETTINGS_READ_ONLY,
+    MCP_SETTINGS_READ_ONLY,
+    MCP_SETTINGS_READ_ONLY,
+    MCP_SETTINGS_READ_ONLY,
+    MCP_SETTINGS_READ_ONLY,
+  ]);
+
+  // The owner's servers are untouched, and this object still stored no `mcp:` key.
+  expect(
+    await runInDurableObject(owner(), async (_, state) =>
+      Object.keys((await state.storage.get<Record<string, McpServerEntry>>("mcp:servers")) ?? {}),
+    ),
+  ).toEqual(["linear"]);
+  expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
+  expect(await storageText(name)).not.toContain(MCP_HEADER);
+}, 20_000);
+
+it("drops a borrowed grant the server refuses, so the next call asks owner again", async () => {
+  await saveOwnerServer({ accessToken: STALE_TOKEN });
+
+  const calls: { method: string; authorization: string | null }[] = [];
+
+  // The first request is refused with a 401, as a token revoked in Settings would be.
+  let refuseOne = true;
+
+  const { handler } = model([
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "1" })' }, "one"),
+    () => answer("Refused once"),
+    () =>
+      toolCall("mcp", { code: 'return await tools.linear.create_issue({ title: "2" })' }, "two"),
+    () => answer("Asked again"),
+  ]);
+
+  network({
+    [`POST ${MCP_URL}`]: async (request) => {
+      if (refuseOne) {
+        refuseOne = false;
+
+        return new Response("unauthorized", { status: 401 });
+      }
+
+      return mcpServer(calls)(request);
+    },
+    [`DELETE ${MCP_URL}`]: () => new Response(null, { status: 204 }),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "File one", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Refused once");
+
+  await stub.prompt(publicId, "File another", crypto.randomUUID());
+
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Asked again");
+
+  // A refused request drops the copy: the second program asks owner again rather than reuse it.
+  expect(await ownerCalls("ownerServices.mcp")).toBe(2);
+}, 30_000);
+
+it("keeps a fresh borrow's header value out of the title it saves", async () => {
+  await saveOwnerServer();
+
+  const { handler } = model([() => answer("Noted")]);
+
+  network({
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Say hello", crypto.randomUUID());
+
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Noted");
+
+  // The borrow is warm: the header value is in this object's memory, so its own title is masked.
+  const session = env.AGENT.getByName(name);
+  const conversation = await runInDurableObject(session, (agent) => agent["adopted"]?.conversation);
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  const saved = await runInDurableObject(session, (agent) =>
+    agent["saveTitle"](conversation, `Leaks ${MCP_HEADER}`),
+  );
+
+  expect(saved.title).toContain("[redacted]");
+  expect(saved.title).not.toContain(MCP_HEADER);
+  expect(await stored(name, sessionMetadataKey(conversation))).toMatchObject({
+    title: saved.title,
+  });
 }, 20_000);
 
 it("forwards papercut writes and reads to the owner's one log, and still refuses resolving", async () => {

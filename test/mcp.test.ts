@@ -12,7 +12,15 @@ import {
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Live, Snapshot } from "../src/transcript";
-import { McpConnections, type McpToolInput } from "../src/mcp";
+import {
+  McpConnections,
+  MCP_SETTINGS_READ_ONLY,
+  type McpGrant,
+  type McpServerAuth,
+  type McpServerEntry,
+  type McpToolInput,
+} from "../src/mcp";
+import { BorrowedMcpStore, readBorrowedMcp } from "../src/mcp-borrowed";
 import { ImageSink, scriptValue } from "../src/mcp-codemode";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
@@ -704,6 +712,161 @@ it("runs a session's code mode program against a connected server with a refresh
   expect(prompt).not.toContain("Create a Linear issue");
   expect(prompt).not.toContain("title");
 }, 30_000);
+
+/** A server's full record as `owner` stores it: the reduced part, plus its OAuth registration. */
+type StoredServerAuth = McpServerAuth & {
+  redirectUri: string;
+  endpoints: { authorize: string; token: string };
+  clientId: string;
+};
+
+/** What `owner` holds for a server, as `mcp.ts` stores it: the entry, and optionally its record. */
+type OwnerMcpState = { servers: Record<string, McpServerEntry>; auth?: StoredServerAuth };
+
+/** The MCP servers `owner` holds, for the tests below: one with a static header, one OAuth grant. */
+function saveOwnerMcp({ servers, auth }: OwnerMcpState) {
+  return runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+    state.storage.put({
+      "mcp:servers": servers,
+      ...(auth && { "mcp:auth:linear": auth }),
+    }),
+  );
+}
+
+/** A server entry with a static header, as Settings saves one. */
+function keyedServer(id: string, url: string, value: string): McpServerEntry {
+  return { type: "http", id, url, headers: { Authorization: value } };
+}
+
+/**
+ * The store a session object's `McpConnections` reads (mcp-borrowed.ts): one load is the owner's
+ * own batched read, exactly what `ownerMcp` answers with, and one refresh is what `ownerMcpRefresh`
+ * does in `owner`. Nothing here touches the session object's storage.
+ */
+function borrowedStore(refresh?: (name: string) => Promise<McpGrant | undefined>) {
+  const loads = { count: 0 };
+
+  const store = new BorrowedMcpStore(
+    async () => {
+      loads.count += 1;
+
+      return await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+        readBorrowedMcp(state.storage),
+      );
+    },
+    refresh ?? (async () => undefined),
+  );
+
+  return { store, loads };
+}
+
+it("gives a session object the same MCP prompt and program from a borrowed copy, writing nothing", async () => {
+  const mcpCalls: { method: string; authorization: string | null; session: string | null }[] = [];
+
+  network({ ...oauthServer(LINEAR, mcpEndpoint(mcpCalls)) });
+
+  await saveOwnerMcp({
+    servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer borrowed-key") },
+  });
+
+  const { store, loads } = borrowedStore();
+
+  // The same text `owner` builds from its own storage, before either object has listed tools.
+  expect(await new McpConnections(store).promptSection()).toBe(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      new McpConnections(state.storage).promptSection(),
+    ),
+  );
+
+  const program = new McpConnections(store);
+
+  const first = await program.execute(
+    'return await tools.linear.create_issue({ title: "Borrowed" })',
+  );
+
+  expect(resultText(first)).toContain("via create_issue");
+
+  // A second program in the same window reuses the copy: one borrow, however many calls.
+  const second = await program.execute(
+    'return await tools.linear.create_issue({ title: "Again" })',
+  );
+
+  expect(resultText(second)).toContain("via create_issue");
+  expect(loads.count).toBe(1);
+
+  // Every request carried the owner's header, and none of it was written down.
+  expect(new Set(mcpCalls.map((call) => call.authorization))).toEqual(
+    new Set(["Bearer borrowed-key"]),
+  );
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      state.storage.get("mcp:tools:linear"),
+    ),
+  ).toBeUndefined();
+
+  // The listing stayed in the borrowed object's memory, and every write is refused.
+  expect(await store.get("mcp:tools:linear")).toBeDefined();
+  await expect(store.put("mcp:servers", {})).rejects.toThrow(MCP_SETTINGS_READ_ONLY);
+  await expect(store.delete("mcp:auth:linear")).rejects.toThrow(MCP_SETTINGS_READ_ONLY);
+});
+
+it("re-borrows after owner could not refresh the grant, instead of reusing the copy", async () => {
+  const mcpCalls: { method: string; authorization: string | null; session: string | null }[] = [];
+  const tokenRequests: URLSearchParams[] = [];
+
+  network({
+    ...oauthServer(LINEAR, mcpEndpoint(mcpCalls)),
+    // The provider refuses the refresh, as it does once a refresh token was revoked.
+    [`POST ${LINEAR}/token`]: async (_url, _init, request) => {
+      tokenRequests.push(new URLSearchParams(await request.text()));
+
+      return new Response("invalid_grant", { status: 400 });
+    },
+  });
+
+  await saveOwnerMcp({
+    servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer borrowed-key") },
+    auth: {
+      serverId: "linear-1",
+      epoch: 0,
+      serverUrl: `${LINEAR}/mcp`,
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${LINEAR}/authorize`, token: `${LINEAR}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: {
+          accessToken: "stale-borrowed-token",
+          refreshToken: "owner-refresh-token",
+          expiresAt: Date.now() - 60_000,
+        },
+        updatedAt: new Date(Date.now() - 3_660_000).toISOString(),
+      },
+    },
+  });
+
+  // The refresh is `owner`'s: the borrowed store only asks, and gets the fresh grant or nothing.
+  const { store, loads } = borrowedStore((name) =>
+    runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      new McpConnections(state.storage).refreshBorrowed(name),
+    ),
+  );
+
+  await new McpConnections(store).execute(
+    'return await tools.linear.create_issue({ title: "Borrowed" })',
+  );
+
+  // `owner` tried to refresh (once per credentialed request: the listing and the call), and the
+  // session object never sent the token it had borrowed.
+  expect(tokenRequests.length).toBeGreaterThan(0);
+  expect(
+    tokenRequests.every((request) => request.get("refresh_token") === "owner-refresh-token"),
+  ).toBe(true);
+
+  // Nothing usable came back, so the copy was dropped rather than re-sent: every failed refresh
+  // costs one more borrow, and each re-borrowed copy is read again, not held.
+  expect(loads.count).toBeGreaterThan(1);
+  expect(mcpCalls.every((call) => call.authorization !== "Bearer stale-borrowed-token")).toBe(true);
+});
 
 it("offers and accepts token connect only on the provider's own origin", async () => {
   const seen = network({

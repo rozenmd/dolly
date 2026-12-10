@@ -131,7 +131,8 @@ export class BorrowedMcpStore implements McpStore {
   constructor(
     private readonly load: () => Promise<BorrowedMcpState>,
     private readonly refreshInOwner: (name: string) => Promise<McpGrant | undefined>,
-    private readonly now: () => number = Date.now,
+    // Read at every call, so a test can move the clock across the borrow window.
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   /** One server's record, or its stored tool listing, as `owner` last answered. */
@@ -175,7 +176,7 @@ export class BorrowedMcpStore implements McpStore {
   }
 
   /** Nothing borrowed is deleted: Settings is the only writer, and it writes in `owner`. */
-  async delete(): Promise<never> {
+  async delete(_keys: string | string[]): Promise<never> {
     throw new Error(MCP_SETTINGS_READ_ONLY);
   }
 
