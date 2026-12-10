@@ -143,7 +143,11 @@ forEachHome(
       thinkingLevel: "high",
     });
 
-    const row = await home.row((settled) => settled.title === "Parity rename");
+    // Wait for both facts the observation reads: the title and the archive are two pushes, and the
+    // row stops being polled as soon as the predicate holds.
+    const row = await home.row(
+      (settled) => settled.title === "Parity rename" && settled.archived === true,
+    );
 
     // Only the answer and the choice each route sets: the rest of a body (`previous`, timestamps,
     // the model a home would fall back to) is per-home and says nothing about the route.
