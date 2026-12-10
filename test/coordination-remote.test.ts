@@ -152,6 +152,7 @@ class FakeRemote implements RemoteSessions {
   readonly deliveries: { publicId: string; requestId: string; content: string }[] = [];
   readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
   readonly stopped: string[] = [];
+  readonly published: string[] = [];
 
   async enabled(parentPublicId: () => Promise<string>) {
     this.calls.push("enabled");
@@ -218,6 +219,11 @@ class FakeRemote implements RemoteSessions {
     this.stopped.push(publicId);
 
     return { ok: this.stopFor ? this.stopFor(publicId) : this.stopAnswer };
+  }
+
+  async publish(publicId: string) {
+    this.calls.push("publish");
+    this.published.push(publicId);
   }
 }
 

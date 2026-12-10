@@ -1533,6 +1533,11 @@ export class Coordination {
     if (planned.state === "recorded") {
       const existing = planned.existing;
 
+      // The parent's registry already holds it: a spawn that died between this entry and the
+      // child's publication is repaired here, so a retried spawn still shows the one row.
+      if (isRemote(existing))
+        yield* attempt("child.remote_publish", () => remote.publish(refOf(existing)));
+
       return {
         ok: true,
         taskId: refOf(existing),
@@ -1643,6 +1648,11 @@ export class Coordination {
     );
 
     if (!recorded.ok) return recorded;
+
+    // The parent's registry holds the child now: tell it, so its begun session may publish its
+    // one sidebar row. Best effort and idempotent: a retried spawn publishes again.
+    if (recorded.remote === true)
+      yield* attempt("child.remote_publish", () => remote.publish(recorded.taskId));
 
     // Read once: the commit above ran in a closure, so TS can't keep `deferred` narrowed.
     const overdue = deferred;

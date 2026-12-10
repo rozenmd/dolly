@@ -460,10 +460,14 @@ it("pushes no row from a session that adopted and never began, until a retried s
   expect(await owner().remoteFact(publicId)).toBeUndefined();
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
 
-  // The retried spawn converges on the child adoption recorded, runs its one first prompt, and
-  // only now does its begun session push the one row the sidebar should show.
+  // The retried spawn converges on the child adoption recorded and runs its one first prompt.
+  // `create` is only half the spawn: the parent's registry commit and the publication that
+  // follows it are `Coordination`'s, so the test calls the same publish boundary `spawnChild`
+  // reaches, and only then does the session push the one row the sidebar should show.
   expect(await create(input)).toEqual({ publicId });
   expect(await conversations(home)).toHaveLength(1);
+
+  await owner().publishRemote(publicId);
 
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })

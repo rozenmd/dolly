@@ -495,10 +495,11 @@ type AdoptedSession = {
   conversation: ConversationId;
   parentPublicId?: string;
   /**
-   * The spawn reached the end of `begin`, so this session has its workspace, first prompt and its
-   * sidebar row. Absent on an object that adopted and was never begun (a spawn that died between
-   * the two RPCs): such an object pushes no facts, so `owner` never lists a session it cannot
-   * cancel or archive. A retried spawn (or the object's next start) reads it back and converges.
+   * `owner` committed this session into its parent's children registry and sent `published`, so it
+   * may show its sidebar row. Absent on an object that adopted or began but was never recorded (a
+   * spawn that died before that commit): such an object pushes no facts, so `owner` never lists a
+   * session it cannot cancel or archive. A retried spawn publishes it; a begun session's restart
+   * reads it back.
    */
   begun?: boolean;
 };
@@ -1807,6 +1808,35 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * `owner` committed this session into its parent's children registry: only from here may it show
+   * its sidebar row. Idempotent: the adopted record is marked begun once and the push starts
+   * once; a retried spawn (or a later publish) calls it again harmlessly. `owner` calls it only.
+   */
+  published() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (adopted === undefined) return { error: "This object hosts no session yet" };
+
+        if (adopted.begun !== true) {
+          const begun: AdoptedSession = { ...adopted, begun: true };
+
+          yield* attempt("session.published.mark", () => this.ctx.storage.put(ADOPTED_KEY, begun));
+
+          this.adopted = begun;
+        }
+
+        this.startRemoteFacts();
+
+        return { ok: true as const, publicId: adopted.publicId };
+      }),
+    );
+  }
+
+  /**
    * One session object's facts, pushed by the object that hosts it (a session object calls this
    * on its own coalesced schedule). `owner` is the only writer of the sidebar, but it has no
    * conversation for a remote session, so the object sends the row it built from its own
@@ -2104,7 +2134,25 @@ export class Agent extends DurableObject<Env> {
       status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
         this.remoteStatus(publicId, lines, options),
       stop: (publicId) => this.stopRemote(publicId),
+      publish: (publicId) => this.publishRemote(publicId),
     };
+  }
+
+  /**
+   * Tell a session object its parent's children registry now holds it, so it may publish its
+   * sidebar row. `Coordination` calls this right after that commit (and a retried spawn whose
+   * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
+   * the sidebar. Best effort: a child that never hears it shows no row until the spawn is retried,
+   * never one its parent cannot list or cancel. Idempotent at the other end.
+   */
+  async publishRemote(publicId: string) {
+    this.ownerOnly();
+
+    const stub = await this.homeStub(publicId);
+
+    if (!stub) return;
+
+    await stub.published().catch(() => undefined);
   }
 
   /**
@@ -2613,10 +2661,10 @@ export class Agent extends DurableObject<Env> {
    * the library admits the prompt once, so a spawn interrupted between any two steps converges on
    * one child with one first turn.
    *
-   * Its last step is the one that makes the session visible: the adoption record is marked begun
-   * and only then does the facts push start. A spawn that dies before this never pushes a row, so
-   * the sidebar cannot show a session the control plane has no child for; a retried spawn reaches
-   * this step with the same key and converges.
+   * It does not publish anything: `owner` calls `published` after the parent's children registry
+   * holds this session, and only then does the facts push start. A spawn that dies before that
+   * commit never pushes a row, so the sidebar cannot show a session the control plane has no child
+   * for; a retried spawn reaches this step with the same key and converges.
    */
   begin(input: BeginInput) {
     return Effect.runPromise(
@@ -2688,16 +2736,8 @@ export class Agent extends DurableObject<Env> {
           }, BACKGROUND_CONTEXT),
         );
 
-        // The session has begun: mark it before the first facts push, so an object that dies
-        // between the two is repaired by a retry or by its next start, and one that never gets
-        // here never appears. A retry writes the same record and starts one push.
-        const begun: AdoptedSession = { ...adopted, begun: true };
-
-        yield* attempt("session.begin.mark", () => this.ctx.storage.put(ADOPTED_KEY, begun));
-
-        this.adopted = begun;
-        this.startRemoteFacts();
-
+        // Nothing is published here: `owner` calls `published` once the parent's children
+        // registry holds this session, which is the first moment its row can be cancelled.
         return { ok: true, publicId: adopted.publicId };
       }),
     );
