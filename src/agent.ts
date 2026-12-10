@@ -467,7 +467,16 @@ import {
 } from "./owner-services";
 import { refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
-import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
+import { HOME_KEY_PREFIX, homeKey } from "./session-home";
+import {
+  canonicalSessionId,
+  isLocalConversationId,
+  mintPublicId,
+  parsePublicId,
+  publicIdOf,
+  sessionObjectName,
+  type PublicSessionId,
+} from "./session-id";
 import {
   RemoteFacts,
   remoteActivity,
@@ -1275,8 +1284,8 @@ export class Agent extends DurableObject<Env> {
     // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
     // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
     // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
-    // because that object's conversation ID collides with `owner`'s. The UUID alias a session the
-    // owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    // because that object's conversation ID collides with `owner`'s. The public id alias a session
+    // the owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
     publicId: (id) => Promise.resolve(this.publicIdFor(id)),
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
@@ -1664,11 +1673,14 @@ export class Agent extends DurableObject<Env> {
   async homeOf(id: string) {
     this.ownerOnly();
 
-    const alias = /^\d+$/.test(id)
-      ? await this.ctx.storage.get<string>(`session-alias:${id}`)
+    // A public id in another case names the same session: every stored key is canonical.
+    const sessionId = canonicalSessionId(id);
+
+    const alias = isLocalConversationId(sessionId)
+      ? await this.ctx.storage.get<string>(`session-alias:${sessionId}`)
       : undefined;
 
-    return this.ctx.storage.get<string>(homeKey(alias ?? id));
+    return this.ctx.storage.get<string>(homeKey(alias ?? sessionId));
   }
 
   /**
@@ -1803,7 +1815,12 @@ export class Agent extends DurableObject<Env> {
     const pushed = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
 
     if (pushed === undefined) return { stored: false };
-    const publicId = pushed.publicId;
+
+    // Only a public id can name a session object: a spawn records `session-<public id>`, so
+    // anything else was never hosted here and is refused before any storage read.
+    const publicId = parsePublicId(pushed.publicId);
+
+    if (publicId === undefined) return { stored: false };
 
     // One batched read: the parent is the authorization (a home with no recorded parent was never
     // spawned here), and the home proves the id names this exact object rather than another one.
@@ -1824,13 +1841,17 @@ export class Agent extends DurableObject<Env> {
     const secrets = await this.titleSecrets();
     const facts = this.redactFacts(pushed, secrets);
 
+    // One facts value, in the canonical form, from the redacted push: the stored row and the deltas
+    // published from it must name the same row, or a warm list would advance its version without
+    // replacing the row.
+    const canonical = { ...facts, publicId, row: { ...facts.row, id: publicId } };
+
     // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
     // the publication is a membership change (a version-only invalidation) rather than a row delta
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    if (!(await this.remoteFacts.save({ ...facts, publicId, row: { ...facts.row, id: publicId } })))
-      return { stored: false };
+    if (!(await this.remoteFacts.save(canonical))) return { stored: false };
 
     // The push itself proves a home exists: the list merge may trust the in-memory answer now,
     // even on an instance that had not asked the routing gate yet.
@@ -1842,8 +1863,8 @@ export class Agent extends DurableObject<Env> {
       this.sessionsVersionBump(
         "writer:remote_facts",
         [publicId],
-        [remoteActivity(facts)],
-        [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+        [remoteActivity(canonical)],
+        [remoteProjection(canonical, await this.sidebarParentOf(parent), this.cachedListCounts())],
       );
     }
 
@@ -1854,7 +1875,7 @@ export class Agent extends DurableObject<Env> {
     // wake. The check is in memory: with no wait registered on the id nothing is read, written or
     // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
     // not fail the push: the facts are already stored.
-    if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
+    if (!canonical.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
   }
@@ -1960,9 +1981,11 @@ export class Agent extends DurableObject<Env> {
    * object pushed (`/api/sessions/:id/row`). Undefined when nothing was pushed for it; the parent
    * and the fields `owner` decides come from the contract's `remoteRow`, exactly as in a list.
    */
-  async remoteSessionRow(publicId: string) {
+  async remoteSessionRow(id: string) {
     this.ownerOnly();
 
+    // The route passes what the URL carried; the facts are keyed by the canonical public id.
+    const publicId = canonicalSessionId(id);
     const facts = await this.remoteFacts.one(publicId, this.homesRecorded === true);
 
     if (facts === undefined) return undefined;
@@ -1988,7 +2011,7 @@ export class Agent extends DurableObject<Env> {
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id.
     // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
     const parentConversation =
-      recorded !== undefined && /^\d+$/.test(recorded)
+      recorded !== undefined && isLocalConversationId(recorded)
         ? (Number(recorded) as ConversationId)
         : undefined;
 
@@ -2120,7 +2143,11 @@ export class Agent extends DurableObject<Env> {
     const recorded = await this.ctx.storage.get<{ publicId: string; contentDigest?: string }>(key);
 
     // A retried create keeps the id it minted: the home and the object's name are already that id.
-    const publicId = recorded?.publicId ?? crypto.randomUUID();
+    // The record is this object's own write of a minted id, so a value that is not a public id is
+    // not a stale id to replace: it is a record this spawn cannot be resumed from.
+    const publicId = recorded === undefined ? mintPublicId() : parsePublicId(recorded.publicId);
+
+    if (publicId === undefined) return { error: "The recorded spawn has no public session id" };
 
     // The child's own id is only known now: the config and the briefing carry a token where their
     // branch name goes (session-remote.ts), so both are resolved before the object reads them.
@@ -2431,9 +2458,13 @@ export class Agent extends DurableObject<Env> {
 
           if (objectName === undefined) return { error: "An unnamed object hosts no session" };
 
-          if (objectName !== sessionObjectName(input.publicId))
+          // The id `owner` minted, in the one form its keys and this object's name use: an id in
+          // another case names the same session, and anything that is not a public id names none.
+          const publicId = parsePublicId(input.publicId);
+
+          if (publicId === undefined || objectName !== sessionObjectName(publicId))
             return {
-              error: `This object is ${objectName}, not ${sessionObjectName(input.publicId)}`,
+              error: `This object is ${objectName}, not session-${input.publicId}`,
             };
 
           const recorded = yield* attempt("session.adopt.read", () =>
@@ -2472,7 +2503,7 @@ export class Agent extends DurableObject<Env> {
             existing[0] ??
             (yield* attempt("session.adopt.intent.write", () =>
               this.ctx.storage.put<Omit<AdoptedSession, "conversation">>(ADOPTING_KEY, {
-                publicId: input.publicId,
+                publicId,
                 spawnKey: input.spawnKey,
                 ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
               }),
@@ -2507,7 +2538,7 @@ export class Agent extends DurableObject<Env> {
           );
 
           const record: AdoptedSession = {
-            publicId: input.publicId,
+            publicId,
             spawnKey: input.spawnKey,
             conversation: conversation.id,
             ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
@@ -6145,7 +6176,7 @@ export class Agent extends DurableObject<Env> {
         for (const entry of devTranscript(now)) await tx.appendEntry(conversation.id, entry);
       }, BACKGROUND_CONTEXT);
 
-      const id = crypto.randomUUID();
+      const id = mintPublicId();
       const workspaceId = crypto.randomUUID();
 
       await this.ctx.storage.put({
@@ -9081,7 +9112,7 @@ export class Agent extends DurableObject<Env> {
             }, BACKGROUND_CONTEXT),
           );
 
-        const id = crypto.randomUUID();
+        const id = mintPublicId();
         yield* attempt("session.write", () =>
           this.ctx.storage.put({
             [`session:${id}`]: conversation.id,
@@ -9971,9 +10002,12 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
   }
 
-  private async buildSessionRow(id: string) {
+  private async buildSessionRow(raw: string) {
     this.ownerOnly();
 
+    // A deep link may carry a public id in another case: the list is keyed by the canonical form on
+    // both its live and its stored path, so normalise before either runs.
+    const id = canonicalSessionId(raw);
     const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
@@ -10481,7 +10515,7 @@ export class Agent extends DurableObject<Env> {
 
     if (remembered !== undefined) return remembered;
 
-    const alias = /^\d+$/.test(parent)
+    const alias = isLocalConversationId(parent)
       ? await this.ctx.storage.get<string>(`session-alias:${parent}`)
       : undefined;
 
@@ -10493,7 +10527,10 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** The conversation a public session ID names: a stored row, its alias, or a bare canonical ID. */
-  private async conversationOf(id: string) {
+  private async conversationOf(publicId: string) {
+    // A public id in another case names the same session: every stored key is canonical.
+    const id = canonicalSessionId(publicId);
+
     // A session object resolves the one conversation it hosts, by its public ID or its own ID.
     if (this.role === "session")
       return this.adopted !== undefined &&
@@ -10514,7 +10551,7 @@ export class Agent extends DurableObject<Env> {
 
     // A session with no public alias is listed (and linked) by its canonical ID.
     // SAFETY: the guard proves the string is a decimal conversation ID.
-    return /^\d+$/.test(id) ? (Number(id) as ConversationId) : undefined;
+    return isLocalConversationId(id) ? (Number(id) as ConversationId) : undefined;
   }
 
   /**
@@ -10575,8 +10612,8 @@ export class Agent extends DurableObject<Env> {
 
     if (cached !== undefined) return cached;
 
-    // A live list can race createSession and store the numeric conversation ID before the UUID
-    // alias key appears. The reverse key is durable and authoritative; never let that provisional
+    // A live list can race createSession and store the numeric conversation ID before the public
+    // id alias key appears. The reverse key is durable and authoritative; never let that provisional
     // stored ID win and clear the dirty mark.
     const indexed = await this.ctx.storage.get<string>(`session-alias:${conversationId}`);
 
@@ -11329,7 +11366,7 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Translate canonical conversation IDs to the public session IDs listSessions serves. Web
-   * sessions have a UUID alias under `session:`; other origins use their conversation ID.
+   * sessions have a public id alias under `session:`; other origins use their conversation ID.
    */
   private async publicSessionIds(ids: readonly string[]) {
     const wanted = new Set(ids);
@@ -11374,7 +11411,8 @@ export class Agent extends DurableObject<Env> {
     } while (start);
 
     for (const session of await this.sessions())
-      if (!ids.has(session.id) && /^\d+$/.test(session.id)) ids.set(session.id, Number(session.id));
+      if (!ids.has(session.id) && isLocalConversationId(session.id))
+        ids.set(session.id, Number(session.id));
 
     return ids;
   }
@@ -11530,7 +11568,10 @@ export class Agent extends DurableObject<Env> {
         return candidate;
   }
 
-  private conversation = Effect.fn("Agent.conversation")(function* (this: Agent, id: string) {
+  private conversation = Effect.fn("Agent.conversation")(function* (this: Agent, raw: string) {
+    // A public id in another case names the same session: every stored key is canonical.
+    const id = canonicalSessionId(raw);
+
     // A session object hosts one conversation and knows it by its public ID or its own ID. There
     // is no alias, no list row and no coordination entry to consult, and `owner` keeps them.
     const conversationId =
@@ -12435,7 +12476,7 @@ export class Agent extends DurableObject<Env> {
    *
    * The gate's cached answer comes first, so while nothing is homed this reads no key.
    */
-  private async remoteSessionIds(): Promise<string[]> {
+  private async remoteSessionIds(): Promise<PublicSessionId[]> {
     if (!(await this.homesExist())) return [];
 
     const records = new Map<string, string>();
@@ -12457,7 +12498,13 @@ export class Agent extends DurableObject<Env> {
     const updatedAt = new Map(facts.map((one) => [one.publicId, one.row.updatedAt]));
 
     return [...records]
-      .flatMap(([publicId, home]) => (home === sessionObjectName(publicId) ? [publicId] : []))
+      .flatMap(([publicId, home]) => {
+        const id = parsePublicId(publicId);
+
+        // Only `session-<canonical public id>` is a session object (session-id.ts): a record
+        // this programme could not have written is skipped, exactly as the routing gate skips it.
+        return id !== undefined && home === sessionObjectName(id) ? [id] : [];
+      })
       .sort((a, b) => (updatedAt.get(b) ?? 0) - (updatedAt.get(a) ?? 0) || a.localeCompare(b));
   }
 
@@ -12467,7 +12514,11 @@ export class Agent extends DurableObject<Env> {
    * list can be large), and a deadline means one object that never answers cannot hold the route
    * open. Both a timeout and a rejection are listed, exactly as a failed read is.
    */
-  private async sessionRows(id: string, hours: number, at: number): Promise<RowsAllSession> {
+  private async sessionRows(
+    id: PublicSessionId,
+    hours: number,
+    at: number,
+  ): Promise<RowsAllSession> {
     try {
       const totals = await deadline(
         this.sessionTotals(id, hours, at),
@@ -12482,7 +12533,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
-  private sessionTotals(id: string, hours: number, at: number): Promise<RowsTotals> {
+  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsTotals> {
     return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 
@@ -12648,10 +12699,14 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried before the registry
+        // compares it, so an upper-case link names the same child.
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const target = yield* this.conversation(childId);
+        const target = yield* this.conversation(child);
 
         // A model the child can't run now is not refused outright: its saved worker fallback takes
         // the follow-up, as it would a fresh worker's first run. Refused here, before the alarm is
@@ -12676,7 +12731,7 @@ export class Agent extends DurableObject<Env> {
           )) !== undefined;
 
         const sent = yield* this.coordination.send(parent.value.id, {
-          id: childId,
+          id: child,
           message: parsed.content,
           deliveryId: parsed.requestId,
         });
@@ -12684,7 +12739,7 @@ export class Agent extends DurableObject<Env> {
         // The owner typed it, so it is their prompt to the child, though delivered as the parent's.
         if (sent.ok && !retry && Option.isSome(target)) yield* this.ownerPrompted(target.value.id);
 
-        return sent.ok ? { id: childId, status: sent.status } : { error: sent.error };
+        return sent.ok ? { id: child, status: sent.status } : { error: sent.error };
       }),
     );
   }
@@ -12699,16 +12754,19 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(parent)) return undefined;
 
-        if (!(yield* this.coordination.isChild(parent.value.id, childId)))
+        // A child is named by its public id: normalise the case the URL carried (see `sendChild`).
+        const child = canonicalSessionId(childId);
+
+        if (!(yield* this.coordination.isChild(parent.value.id, child)))
           return { error: "Not a direct child of this session" };
 
-        const status = yield* this.coordination.status(parent.value.id, childId);
+        const status = yield* this.coordination.status(parent.value.id, child);
 
         if (!status.ok) return { error: status.error };
         const secrets = yield* this.secrets();
 
         return {
-          id: childId,
+          id: child,
           state: status.state,
           title: redact(status.title, secrets),
           text: redact(status.text, secrets),

@@ -12,7 +12,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
 import { mockFetch } from "./titles";
-import { homeKey, sessionObjectName } from "../src/session-home";
+import { mintPublicId, sessionObjectName, type PublicSessionId } from "../src/session-id";
+import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { NOT_IN_A_SESSION } from "../src/owner-services";
 import { sessionMetadataKey } from "../src/model-defaults";
@@ -236,7 +237,7 @@ const CHILD_TOOLS: ReadonlySet<string> = new Set([
 const owner = () => env.AGENT.getByName("owner");
 
 /** A session object whose public ID this test minted, as `owner` would. */
-function spawned(publicId: string = crypto.randomUUID()) {
+function spawned(publicId: PublicSessionId = mintPublicId()) {
   const name = sessionObjectName(publicId);
 
   return { publicId, name, stub: env.AGENT.getByName(name) };
@@ -420,6 +421,20 @@ it("adopts exactly one conversation, idempotent on its spawn key", async () => {
   expect(
     await refusal(owner().adopt({ publicId: crypto.randomUUID(), spawnKey, model: MODEL })),
   ).toContain("session object only");
+}, 20_000);
+
+it("resolves its own public ID in any case, and only that one", async () => {
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const lower = await stub.transcript(publicId);
+
+  expect(lower).toBeDefined();
+  // The same conversation, however the id was written: every comparison and stored key is canonical.
+  expect(await stub.transcript(publicId.toUpperCase())).toBe(lower);
+  // Anything that is not this session's id still names nothing here.
+  expect(await stub.transcript(mintPublicId())).toBeUndefined();
 }, 20_000);
 
 it("runs a prompt to a final answer on the owner's credential, keeping no secret of its own", async () => {
@@ -656,7 +671,7 @@ it("redacts a transcript it serves against the owner's secrets", async () => {
 });
 
 it("answers which object hosts a public session ID, and nothing else", async () => {
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
 
   expect(await owner().homeOf(publicId)).toBeUndefined();
 
@@ -1323,7 +1338,7 @@ it("redacts the owner's MCP header values in a worker's title and in the row own
 
 it("redacts every free-text field of a session row owner stores", async () => {
   const secret = "field-secret-value";
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
   const now = Date.now();
 
   await runInDurableObject(owner(), (_, state) =>
