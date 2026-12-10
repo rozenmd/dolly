@@ -483,6 +483,7 @@ import {
   readBorrowedMcp,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
+import { sessionDirKey, sessionDirRecord } from "./session-directory";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -2674,6 +2675,17 @@ export class Agent extends DurableObject<Env> {
       [remoteParentKey(publicId)]: input.parentPublicId,
       [childBranchKey(publicId)]: assigned,
       [HOMES_KEY]: true,
+      // The new session's directory record, in the same write as the home and the claim it
+      // describes: only the create that mints the id writes it, so a retry that finds the claim
+      // writes no second record and keeps the instant the first one stored (session-directory.ts).
+      ...(recorded === undefined && {
+        [sessionDirKey(publicId)]: sessionDirRecord({
+          publicId,
+          kind: "worker",
+          parent: input.parentPublicId,
+          createdAt: Date.now(),
+        }),
+      }),
     });
 
     this.homesRecorded = true;
@@ -7544,6 +7556,9 @@ export class Agent extends DurableObject<Env> {
         [`session:${id}`]: conversation.id,
         [`session-alias:${conversation.id}`]: id,
         [`workspace:${workspaceId}`]: conversation.id,
+        // The seeded session is a web-app session in `owner`, so its directory record rides the
+        // same put that names it (session-directory.ts).
+        [sessionDirKey(id)]: sessionDirRecord({ publicId: id, kind: "web", createdAt: now }),
         [sessionMetadataKey(conversation.id)]: {
           createdAt: now,
           workspaceId,
@@ -10409,7 +10424,17 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:other", () => this.startSession(input));
   }
 
-  private startSession(input: typeof NewSession.Type) {
+  /**
+   * The chief of staff's session (chief.ts), created by `owner` itself rather than in a request.
+   * It is a web-app session like any other; the one difference is the flag its directory record
+   * carries (session-directory.ts), which has to be known at the put that names the session: adding
+   * it afterwards would be a second storage operation on `owner`'s create path.
+   */
+  private createChiefSession() {
+    return this.rows.scopeOuter("route:other", () => this.startSession({}, { chief: true }));
+  }
+
+  private startSession(input: typeof NewSession.Type, origin: { chief?: boolean } = {}) {
     // Only `owner` mints a session: a session object hosts the one it was spawned for.
     this.ownerOnly();
 
@@ -10538,6 +10563,16 @@ export class Agent extends DurableObject<Env> {
           this.ctx.storage.put({
             [`session:${id}`]: conversation.id,
             [`session-alias:${conversation.id}`]: id,
+            // The session's directory record, in the write that names the session: it describes a
+            // session that exists as of this put, and adds no storage operation of its own
+            // (session-directory.ts).
+            [sessionDirKey(id)]: sessionDirRecord({
+              publicId: id,
+              kind: "web",
+              createdAt: Date.now(),
+              orchestrator: input.orchestrator === true,
+              chief: origin.chief === true,
+            }),
           }),
         );
 
@@ -11191,7 +11226,7 @@ export class Agent extends DurableObject<Env> {
 
       if (existing) return existing;
 
-      const created = await this.createSession({});
+      const created = await this.createChiefSession();
 
       if ("error" in created) return undefined;
 
