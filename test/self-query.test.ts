@@ -613,6 +613,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   // answers for the one repository worth knowing, so the privacy note is decided from what
   // `owner` actually holds.
   const publicRepo = "example-org/open-site";
+
   const ids = {
     local: "",
     alias: "",
