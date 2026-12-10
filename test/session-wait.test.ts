@@ -371,6 +371,45 @@ it("tells a remote child's parent its run failed once, however often the notice 
   expect(transcript).toContain("Incorrect API key provided");
 }, 60_000);
 
+it("reads past a first page of answered notices, so none of them can hide a pending one", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const { parent, publicId, home } = await remoteChild("Say something");
+  const child = env.AGENT.getByName(home);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
+    .toBe(false);
+
+  // A session that has failed many runs over its life keeps one small answered record per run;
+  // the keys sort, so a pending notice can sit behind a whole page of them.
+  await runInDurableObject(child, async (_, state) => {
+    const answered = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [
+        `session-failed:${String(index).padStart(3, "0")}`,
+        { error: "An older failure", at: 1, answeredAt: 2 },
+      ]),
+    );
+
+    await state.storage.put({
+      ...answered,
+      "session-failed:zzz-pending": { error: "Seeded failure after a restart", at: 3 },
+    });
+  });
+
+  // An eviction before the notice's retry: only a recovery that reads every page finds it.
+  await abortAllDurableObjects();
+
+  // Any call restarts the object, which reads its records back and resends what it still owes.
+  await env.AGENT.getByName(home).status(1);
+
+  await expect
+    .poll(() => occurrences(parent, `[Worker report ${publicId}: failed]`), { timeout: 20_000 })
+    .toBe(1);
+
+  expect(await transcriptOf(owner(), parent)).toContain("Seeded failure after a restart");
+}, 60_000);
+
 it("with the setting off, a local child's failed run still tells its parent, and nothing is queued", async () => {
   let calls = 0;
 

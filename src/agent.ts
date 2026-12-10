@@ -545,19 +545,29 @@ const RUN_FAILED_PAGE = 100;
  */
 const RUN_FAILED_ATTEMPTS = 5;
 
+/**
+ * A notice given up on is dropped, and the parent will not hear of that failure: said once per
+ * isolate, because the alternative is a log line per failed run of a broken worker.
+ */
+let runFailedDropWarned = false;
+
 /** A notice `owner` answered (written, or refused outright); a restart does not resend it. */
 type RunFailedRecord = { error: string; at: number; answeredAt?: number; attempts?: number };
 
 /**
  * What `owner` answers a session object's failed-run notice: `ok` ends the child's retries (the
- * notice was written, or this run's was already there), and `retry` asks for another attempt from
- * its alarm.
+ * notice was written, this run's was already there, the worker had reported, or the parent had
+ * already been told recently), and `retry` asks for another attempt from its alarm. `notice` is
+ * `Coordination`'s own union less `"failed"`, so a new answer it adds (a permanent `"no-parent"`,
+ * say) is terminal here without a second list to keep in step.
  */
+type RunFailedNotice = Exclude<
+  Awaited<ReturnType<Coordination["notifyRemoteParentOfFailedRun"]>>,
+  "failed"
+>;
+
 type RunFailedAnswer =
-  | {
-      ok: true;
-      notice: "sent" | "already-reported" | "already-notified" | "throttled";
-    }
+  | { ok: true; notice: RunFailedNotice }
   | { ok: false; retry: boolean; error: string };
 
 /** The live task states that make a session look running in the sidebar (sessions-feed.ts). */
@@ -2573,6 +2583,19 @@ export class Agent extends DurableObject<Env> {
           continue;
         }
 
+        // Given up on: the parent never hears of this run, so say it once per isolate rather than
+        // drop it in silence.
+        if (!answer.ok && answer.retry && !runFailedDropWarned) {
+          runFailedDropWarned = true;
+          console.warn("remote_run_failed_notice_dropped", {
+            event: "remote_run_failed_notice_dropped",
+            child: adopted.publicId,
+            runKey,
+            attempts,
+            error: record.error.slice(0, 300),
+          });
+        }
+
         // Answered, or given up on: this instance and a restart both stop asking.
         this.failedRuns.delete(runKey);
         await this.ctx.storage
@@ -2615,21 +2638,30 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Read back the notices a previous instance wrote but did not get an answer for. Once per
-   * instance, at start (or adoption): a session object's own prefix, which is empty for a session
-   * that never failed a run.
+   * instance, at start (or adoption): every page of a session object's own prefix, because an
+   * answered notice is kept and can sort before a pending one — a first page and no more would
+   * hide that notice on every restart, and the parent would never hear of the failure. A session
+   * that never failed a run lists one empty page.
    */
   private async recoverRunFailures() {
     if (this.role !== "session" || this.adopted === undefined || this.failedRecovered) return;
 
     try {
-      const page = await this.ctx.storage.list<RunFailedRecord>({
-        prefix: RUN_FAILED_PREFIX,
-        limit: RUN_FAILED_PAGE,
-      });
+      let start: string | undefined;
 
-      for (const [key, record] of page)
-        if (record.answeredAt === undefined)
-          this.failedRuns.set(key.slice(RUN_FAILED_PREFIX.length), record);
+      do {
+        const page = await this.ctx.storage.list<RunFailedRecord>({
+          prefix: RUN_FAILED_PREFIX,
+          startAfter: start,
+          limit: RUN_FAILED_PAGE,
+        });
+
+        for (const [key, record] of page)
+          if (record.answeredAt === undefined)
+            this.failedRuns.set(key.slice(RUN_FAILED_PREFIX.length), record);
+
+        start = page.size === RUN_FAILED_PAGE ? [...page.keys()].at(-1) : undefined;
+      } while (start);
     } catch {
       // A failed read leaves the flag clear: the next start (or adoption) asks once more.
       return;
@@ -2637,7 +2669,7 @@ export class Agent extends DurableObject<Env> {
 
     this.failedRecovered = true;
 
-    await this.flushRunFailures();
+    if (this.failedRuns.size > 0) await this.flushRunFailures();
   }
 
   /** This session's own row, built by the same builder as a local one, with its public id. */
