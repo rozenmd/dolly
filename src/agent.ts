@@ -264,9 +264,9 @@ import { GitHubAuth } from "./github-auth";
 import { DEV_OWNER, DEV_SESSION_TITLE, devTranscript } from "./dev-seed";
 import {
   agentGitIdentityEnv,
+  CoauthorIdentity,
   commitAttributionPrompt,
   githubNoreplyIdentity,
-  type GitIdentity,
 } from "./git-identity";
 import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
@@ -448,7 +448,7 @@ import {
   FALLBACK_ENTRY,
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
-import { BORROWED_GITHUB_TTL_MS, BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
+import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
@@ -1401,12 +1401,7 @@ export class Agent extends DurableObject<Env> {
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
 
-    /**
-     * The signed-in owner's public identity cannot change once claimed (GitHubAuth refuses a
-     * second account), so one answer serves every shell command and prompt. A null answer — nobody
-     * has signed in yet — is retried after the borrowed App's window, so a later sign-in is seen.
-     */
-    let coauthor: { at: number; value: GitIdentity | null } | undefined;
+    const coauthor = new CoauthorIdentity();
 
     return {
       credential: (providerId) => owner().ownerCredential(providerId),
@@ -1414,19 +1409,7 @@ export class Agent extends DurableObject<Env> {
       defaults: () => owner().ownerDefaults(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
-      coauthor: async () => {
-        if (
-          coauthor !== undefined &&
-          (coauthor.value !== null || Date.now() - coauthor.at < BORROWED_GITHUB_TTL_MS)
-        )
-          return coauthor.value;
-
-        const value = await owner().ownerCoauthor();
-
-        coauthor = { at: Date.now(), value };
-
-        return value;
-      },
+      coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
     };
   }
 

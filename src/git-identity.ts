@@ -8,6 +8,53 @@
 
 export type GitIdentity = { readonly name: string; readonly email: string };
 
+/**
+ * How long a session object reuses a null commit identity before asking `owner` again. A claimed
+ * identity never changes: `GitHubAuth` writes `auth:owner` once and refuses a second account.
+ */
+export const COAUTHOR_RETRY_MS = 120_000;
+
+/**
+ * The owner's public commit identity as a session object borrows it: one owner-only RPC answer,
+ * memoized in memory. A non-null answer is kept (it cannot change); a null one is retried after
+ * `COAUTHOR_RETRY_MS`, so a later sign-in is seen. Concurrent reads share one in-flight call, and
+ * a failed call is not cached.
+ */
+export class CoauthorIdentity {
+  private cached: { at: number; identity: GitIdentity | null } | undefined;
+  private pending: Promise<GitIdentity | null> | undefined;
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  read(load: () => Promise<GitIdentity | null>): Promise<GitIdentity | null> {
+    const cached = this.cached;
+
+    if (
+      cached !== undefined &&
+      (cached.identity !== null || this.now() - cached.at < COAUTHOR_RETRY_MS)
+    )
+      return Promise.resolve(cached.identity);
+
+    if (this.pending !== undefined) return this.pending;
+
+    this.pending = load().then(
+      (identity) => {
+        this.cached = { at: this.now(), identity };
+        this.pending = undefined;
+
+        return identity;
+      },
+      (error) => {
+        this.pending = undefined;
+
+        throw error;
+      },
+    );
+
+    return this.pending;
+  }
+}
+
 /** Sandbox env name carrying the `Co-authored-by` value (`Name <email>`) for the person behind the run. */
 export const GIT_COAUTHOR_ENV = "DOLLY_GIT_COAUTHOR";
 

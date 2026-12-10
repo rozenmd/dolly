@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SessionApp } from "./github-app";
 
 /**
  * The GitHub App state a session object borrows from `owner`.
@@ -40,14 +41,6 @@ export const BORROWED_GITHUB_TTL_MS = 120_000;
 
 const APP_KEYS: ReadonlySet<string> = new Set(GITHUB_APP_KEYS);
 
-/** The App a session object can use: the key that signs its JWTs, never its client id. */
-const SessionApp = Schema.Struct({
-  id: Schema.Number,
-  slug: Schema.String,
-  pem: Schema.String,
-  owner: Schema.Struct({ login: Schema.String, type: Schema.optional(Schema.String) }),
-});
-
 /** The webhook profile a session object can use: who may command dolly, never the signing secret. */
 const SessionWebhook = Schema.Struct({
   senders: Schema.Array(Schema.String),
@@ -74,6 +67,8 @@ function withoutSecrets(state: GitHubAppState): GitHubAppState {
       if (Option.isSome(connected)) {
         // SAFETY: decoded from JSON storage, and every field of the reduced App is JSON.
         reduced[key] = connected.value as Schema.Json;
+      } else {
+        console.warn(`github-borrowed: dropping ${key}, which no longer decodes`);
       }
 
       continue;
@@ -83,6 +78,8 @@ function withoutSecrets(state: GitHubAppState): GitHubAppState {
       if (Option.isSome(webhook)) {
         // SAFETY: decoded from JSON storage, and every field of the reduced profile is JSON.
         reduced[key] = webhook.value as Schema.Json;
+      } else {
+        console.warn(`github-borrowed: dropping ${key}, which no longer decodes`);
       }
 
       continue;
