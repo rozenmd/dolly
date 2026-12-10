@@ -3,6 +3,7 @@ import type { Env } from "./env";
 import {
   canonicalSessionId,
   isLocalConversationId,
+  isObjectSessionId,
   parsePublicId,
   sessionObjectName,
 } from "./session-id";
@@ -17,6 +18,11 @@ import {
  * sessions (`sessionObjects()` / `setSessionObjects()` on `owner`, exposed as
  * `GET|PUT /api/settings/session-objects` in index.ts); turning it off again only stops new homes,
  * so existing ones keep routing here.
+ *
+ * The gate and `homeOf` are paid by the id shapes that cannot say where they live: a 12-character
+ * NanoID, a legacy UUID, a conversation id and its alias. A 16-character id is minted only for a
+ * session `owner` spawned into its own object (`mintObjectSessionId`, `createRemoteChild`), so its
+ * length alone names its object and `destination` answers it without asking `owner` anything.
  */
 
 const OWNER = "owner";
@@ -157,7 +163,8 @@ type Destination = {
  * `sessionId` is whatever the URL carries: a public id (a 12-character NanoID for a session hosted
  * in `owner`, a 16-character one for a session hosted in its own object, or a legacy UUID), or a
  * conversation id alias, in any case (a public id is normalised first). Resolving an alias stays in
- * `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart.
+ * `owner` (`homeOf` in agent.ts), so this module never needs to tell the two apart — except for the
+ * 16-character shape, which names its own object and is answered without asking `owner` anything.
  */
 async function destination(
   env: Env,
@@ -167,6 +174,22 @@ async function destination(
   // A public id may arrive in any case (a hand-typed URL): every stored key and object name carries
   // the canonical form (session-id.ts), so normalise before it is used as one.
   const id = canonicalSessionId(sessionId);
+  const publicId = parsePublicId(id);
+
+  // An id minted for a session in its own object names that object directly: `sessionObjectName` is
+  // `session-<id>`, which is exactly what `owner` records under `home:<id>` when it mints one, and
+  // it mints this length nowhere else (agent.ts `createRemoteChild`). The length is the whole
+  // record (`isObjectSessionId`), so this is the answer `hasHomes` plus `homeOf` would give, given
+  // without either call: the control plane is not on the request path of a session it does not
+  // host. Every other id shape — a 12-character NanoID, a legacy UUID, a conversation id and its
+  // alias — takes the path below, unchanged.
+  if (publicId !== undefined && isObjectSessionId(publicId))
+    return {
+      stub: env.AGENT.getByName(sessionObjectName(publicId)),
+      homed: true,
+      cachedNoHomes: false,
+    };
+
   const owner = env.AGENT.getByName(OWNER);
   const gate = await homesExist(owner, options.write === true);
 
@@ -209,8 +232,6 @@ async function destination(
   // never route one session's request to an object that hosts a different one. (A request naming a
   // conversation-id alias is not a public id, so it never matches a home: a spawned session's only
   // unique name is its public id, and `owner`'s alias table only names `owner`'s own sessions.)
-  const publicId = parsePublicId(id);
-
   if (publicId === undefined || recorded !== sessionObjectName(publicId)) {
     warnMisrecorded(id, recorded);
 
