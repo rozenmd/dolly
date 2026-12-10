@@ -167,6 +167,12 @@ export type RemoteRowOptions = {
   only?: string | undefined;
   /** Public ids the caller already holds a row for: a remote row for one of them is left out. */
   exclude?: ReadonlySet<string> | undefined;
+  /**
+   * Ids a served local row's chain needs an edge for even though no remote row is shown for them:
+   * a stored row's parent that is not a stored row itself, so it may be a session object's. The
+   * caller takes them from its own lineage (session-list-store `serve`, session-list `listSessions`).
+   */
+  ancestors?: Iterable<string> | undefined;
 };
 
 export type MergeRemoteRowsOptions = RemoteRowOptions & {
@@ -191,9 +197,118 @@ const NO_ROWS: readonly SavedSession[] = [];
 export const byUpdatedAt = (a: SavedSession, b: SavedSession) =>
   b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 
+/** A remote session's order: its row's `updatedAt`, then its public id (as `byUpdatedAt` sorts). */
+const byRemoteOrder = (a: SessionFacts, b: SessionFacts) =>
+  b.row.updatedAt - a.row.updatedAt || a.publicId.localeCompare(b.publicId);
+
+/** The first index in `rows` whose fact does not order before `fact` (a lower bound). */
+function lowerBound(rows: readonly SessionFacts[], fact: SessionFacts) {
+  let low = 0;
+  let high = rows.length;
+
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    // SAFETY: `middle` is strictly inside `[low, high)`, which is inside the array.
+    const at = rows[middle] as SessionFacts;
+
+    if (byRemoteOrder(at, fact) < 0) low = middle + 1;
+    else high = middle;
+  }
+
+  return low;
+}
+
+/** Put `fact` where the sidebar order holds, keeping the list sorted without a full sort. */
+function insertRow(rows: SessionFacts[], fact: SessionFacts) {
+  rows.splice(lowerBound(rows, fact), 0, fact);
+}
+
+/** Drop the exact fact `rows` holds for `fact.publicId` (a no-op when it is not there). */
+function removeRow(rows: SessionFacts[], fact: SessionFacts) {
+  const index = lowerBound(rows, fact);
+
+  if (rows[index]?.publicId === fact.publicId) rows.splice(index, 1);
+}
+
+/** What one generation answers about itself: its ordered rows per scope, and its members. */
+type ScopeAnswer = {
+  /** The rows the scope shows and the one row a deep link asked for. */
+  rows: (scope: SessionScope | undefined, only: string | undefined) => readonly SessionFacts[];
+  /** Whether this generation holds the session, shown or not. */
+  has: (publicId: string) => boolean;
+};
+
+/**
+ * The per-scope rows a `RemoteFacts` view answers, keyed by the facts array `view()` handed out.
+ *
+ * The Agent builds `{ facts: view.facts, parents }` per list build, so that array is the one object
+ * a build keeps by reference. Carrying the selector here lets `serve`/`listSessions` ask for their
+ * own scope's ordered rows instead of walking every remote session the factory has ever created,
+ * and ask whether an ancestor is one of the generation's sessions at all.
+ * A plain array (a test's view, a caller with its own facts) has no entry and is filtered the
+ * direct way.
+ */
+const scopeRows = new WeakMap<readonly SessionFacts[], ScopeAnswer>();
+
+/** The facts a build must look at: a `RemoteFacts` view's rows for the scope, or all of a plain list. */
+function factsFor(
+  facts: readonly SessionFacts[],
+  scope: SessionScope | undefined,
+  only: string | undefined,
+): readonly SessionFacts[] {
+  return scopeRows.get(facts)?.rows(scope, only) ?? facts;
+}
+
+/** Whether a session belongs to the generation a build is reading, shown in its scope or not. */
+function isRemoteFact(facts: readonly SessionFacts[], publicId: string): boolean {
+  const answer = scopeRows.get(facts);
+
+  return answer === undefined
+    ? facts.some((fact) => fact.publicId === publicId)
+    : answer.has(publicId);
+}
+
+/** One scope's rows of a generation, ordered as the sidebar shows them. */
+function orderScope(all: readonly SessionFacts[], scope: SessionScope) {
+  return all.filter((facts) => inScope(facts.row, scope)).sort(byRemoteOrder);
+}
+
+/**
+ * One generation's rows for a scope: built on first use and kept current in place by pushes, so
+ * the arrays a build already holds never change under it through another generation's install.
+ */
+function selectScope(
+  all: readonly SessionFacts[],
+  scopes: Map<SessionScope, SessionFacts[]>,
+  scope: SessionScope | undefined,
+  only: string | undefined,
+): readonly SessionFacts[] {
+  // A deep link asks for one row of this generation, never one a later push added.
+  if (only !== undefined) {
+    const facts = all.find((held) => held.publicId === only);
+
+    return facts !== undefined && inScope(facts.row, scope) ? [facts] : NO_FACTS;
+  }
+
+  const key = scope ?? "all";
+  let rows = scopes.get(key);
+
+  if (rows === undefined) {
+    rows = orderScope(all, key);
+    scopes.set(key, rows);
+  }
+
+  return rows;
+}
+
 /**
  * The remote rows one scope serves, and their parent edges: the stored path's half of the list,
  * where the local rows are the table's own entries rather than `SavedSession` objects.
+ *
+ * Only the rows the scope shows are built and sorted (`RemoteFacts` keeps them pre-ordered per
+ * scope); a plain facts array is filtered here. The lineage holds the edges of those rows and of
+ * their remote ancestors, which is every edge a page needs to nest them: a remote session the
+ * scope leaves out contributes nothing unless a shown row hangs below it.
  *
  * A remote row carries the parent's sidebar row id from `remote.parents`; the caller merges
  * `lineage` into the map it hands `withWorkspaces`, which is what nests a remote row under its
@@ -206,28 +321,66 @@ export function remoteRows(
   if (remote === undefined || remote.facts.length === 0)
     return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
 
-  const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
+  const facts = factsFor(remote.facts, options.scope, options.only);
+  const anchors = [...(options.ancestors ?? [])];
+
+  // No shown row and no anchor means nothing to resolve; an anchor alone still needs its edges,
+  // because a stored row in this scope hangs below a session object the scope leaves out.
+  if (facts.length === 0 && anchors.length === 0)
+    return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
+
   const added: SavedSession[] = [];
 
-  for (const facts of remote.facts) {
-    const parentId = remote.parents.get(facts.publicId);
-
-    // Every edge, so a page's ancestry resolves even when the row itself is out of the page.
-    lineage.set(facts.publicId, { ...(parentId !== undefined && { parentId }) });
-
+  for (const fact of facts) {
     // The local side of a deep link is already filtered by the caller (`listSessions` builds the
     // one row it was asked for), so `only` here only narrows the remote rows.
-    if (options.only !== undefined && facts.publicId !== options.only) continue;
+    if (options.only !== undefined && fact.publicId !== options.only) continue;
 
-    if (options.exclude?.has(facts.publicId)) continue;
+    if (options.exclude?.has(fact.publicId)) continue;
 
-    const row = remoteRow(facts, parentId);
+    const row = remoteRow(fact, remote.parents.get(fact.publicId));
 
     if (!inScope(row, options.scope)) continue;
     added.push(row);
   }
 
-  return { rows: added.sort(byUpdatedAt), lineage };
+  // A `RemoteFacts` view hands out its scope's rows already ordered; a plain array is ordered here.
+  if (facts === remote.facts) added.sort(byUpdatedAt);
+
+  const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
+
+  /**
+   * One row's edge and every remote ancestor above it, so `withWorkspaces` climbs to the workspace
+   * and the nearest served parent without every other remote session in the map. A remote session
+   * with no recorded parent still gets an empty edge: it is a workspace root, exactly as the full
+   * lineage showed it before this narrowed one.
+   */
+  const walk = (start: string) => {
+    const seen = new Set<string>();
+    let id: string | undefined = start;
+
+    while (id !== undefined && !seen.has(id)) {
+      seen.add(id);
+
+      const parentId = remote.parents.get(id);
+
+      if (parentId !== undefined) lineage.set(id, { parentId });
+      else if (isRemoteFact(remote.facts, id)) lineage.set(id, {});
+
+      // A recorded parent names the next remote session up; an id that is not one of this
+      // generation's sessions is a stored row (its edge is in the served lineage) or unknown,
+      // and the walk stops there.
+      id = parentId !== undefined && isRemoteFact(remote.facts, parentId) ? parentId : undefined;
+    }
+  };
+
+  for (const row of added) walk(row.id);
+
+  // A stored row whose parent is not a stored row may hang under a session object the scope does
+  // not show: its edge is what keeps that row in its real workspace and under its real parent.
+  for (const id of anchors) if (isRemoteFact(remote.facts, id)) walk(id);
+
+  return { rows: added.length === 0 ? NO_ROWS : added, lineage };
 }
 
 /**
@@ -253,6 +406,7 @@ export function mergeRemoteRows(
     exclude: new Set(local.map((row) => row.id)),
   });
 
+  // Even with no shown row the lineage can hold an anchor's edge, which the caller's walk needs.
   if (added.rows.length === 0) return { rows: local, lineage: added.lineage };
 
   const rows = [...local, ...added.rows].sort(byUpdatedAt);
@@ -267,8 +421,19 @@ export function mergeRemoteRows(
  * `owner`'s stored remote facts, cached in memory per isolate.
  *
  * The first read behind a true `hasHomes()` lists the whole `remote-facts:` prefix (paged by
- * REMOTE_FACTS_PAGE, every page so no session is left out) and fills in the parents it does not
- * have yet in batched gets; every later list build and every push after it is served from memory.
+ * REMOTE_FACTS_PAGE, every page, so no session is left out) and fills in the parents it does not
+ * have yet in batched gets. That cold read is the only read proportional to how many remote
+ * sessions have ever been created: the keys carry no age or order, and the `all`/`archived` scopes
+ * show every one of them, so a smaller read would have to leave sessions out of a scope that lists
+ * them. Nothing is bounded away and nothing is deleted.
+ *
+ * After it, every list build is in memory and proportional to the rows its scope shows: each scope
+ * has one list, built on its first request and kept ordered in place by every push that updates a
+ * session it already holds (an activity-only push replaces its slot; a moved row is removed and
+ * re-inserted by binary search). A session's first push starts a new generation at the next `view`,
+ * because a build already in flight copied the parents it resolves and must not list that row
+ * without its edge: the generation rebuild is once per new session, not once per push or build.
+ *
  * While nothing is homed every caller passes `homes: false` and this class reads nothing at all.
  *
  * The parents it hands back are RAW `child-parent:` values, exactly as `owner` recorded them when it
@@ -286,8 +451,18 @@ export class RemoteFacts {
   private parentsPending = false;
   private loaded = false;
   private loading: Promise<void> | undefined;
-  /** The facts as a list, rebuilt on a push rather than on every list build. */
-  private listed: readonly SessionFacts[] | undefined;
+  /** Every fact, in the order first seen: the array `view()` hands out (not the list's order). */
+  private all: SessionFacts[] | undefined;
+  /** Public id → its slot in `all`, so a push replaces one fact instead of rebuilding the array. */
+  private slots = new Map<string, number>();
+  /** One ordered list per scope, built on its first build and updated in place by every push. */
+  private scopes = new Map<SessionScope, SessionFacts[]>();
+  /**
+   * Sessions the current generation does not hold yet: a first push, folded in by the next
+   * `view` (see `remember`). Their parent edges are not in a build's copied map, so a build that
+   * already took its view must keep not seeing them.
+   */
+  private readonly pending = new Set<string>();
 
   constructor(
     private readonly storage: DurableObjectStorage,
@@ -309,9 +484,14 @@ export class RemoteFacts {
 
     await this.loadParents();
 
-    this.listed ??= [...this.facts.values()];
+    // A first push can land while the parent gets are in flight above. Keep loading until every
+    // fact this view will hand out has an answer (the loop exits with no await before the rebuild,
+    // so nothing can slip in between).
+    while (this.parentsPending) await this.loadParents();
 
-    return { facts: this.listed, parents: this.parents };
+    if (this.pending.size > 0 && this.all !== undefined) this.rebuild();
+
+    return { facts: this.rows(), parents: this.parents };
   }
 
   /** One session's facts for a deep link, from the cache `view` filled. */
@@ -343,12 +523,26 @@ export class RemoteFacts {
   /**
    * Fold a push into the cache. False for a stale or duplicate seq, so the caller publishes
    * nothing: a repeated push must not move a sidebar row backwards.
+   *
+   * A push for a session the current generation already holds is replaced in place: its slot in
+   * the fact array, and its slot in every scope list built so far (an activity-only push keeps its
+   * slot; a moved row is removed and re-inserted by binary search). No list is thrown away for the
+   * next build to rebuild.
+   *
+   * A session's **first** push waits for the next `view`: a build that already took its view has
+   * already copied the parents it resolves, and it must not list a new row whose parent edge that
+   * copy cannot hold (`remoteRow` would show the child as a root). The next `view` folds it in by
+   * rebuilding the generation once, with its parent loaded, and every build after it sees the row.
    */
   remember(facts: SessionFacts) {
-    if (!newer(facts, this.facts.get(facts.publicId))) return false;
+    const stored = this.facts.get(facts.publicId);
+
+    if (!newer(facts, stored)) return false;
 
     this.facts.set(facts.publicId, facts);
-    this.listed = undefined;
+
+    if (stored === undefined || this.pending.has(facts.publicId)) this.pending.add(facts.publicId);
+    else this.replace(stored, facts);
 
     if (!this.checked.has(facts.publicId)) this.parentsPending = true;
 
@@ -357,13 +551,115 @@ export class RemoteFacts {
 
   /** Tests only: start from a cold cache, as a fresh isolate does. */
   resetForTests() {
+    // Invalidate the generation a held view still points at: after a reset it must answer nothing,
+    // not serve the rows this instance held before.
+    if (this.all !== undefined) scopeRows.set(this.all, { rows: () => NO_FACTS, has: () => false });
+
     this.facts.clear();
     this.parents.clear();
     this.checked.clear();
     this.parentsPending = false;
     this.loaded = false;
     this.loading = undefined;
-    this.listed = undefined;
+    this.all = undefined;
+    this.slots = new Map();
+    this.pending.clear();
+    this.scopes = new Map();
+  }
+
+  /** Put one kept push for a held session where it now belongs, without rebuilding a list. */
+  private replace(stored: SessionFacts, facts: SessionFacts) {
+    if (this.all !== undefined) {
+      const slot = this.slots.get(facts.publicId);
+
+      if (slot !== undefined) this.all[slot] = facts;
+    }
+
+    for (const [scope, rows] of this.scopes) {
+      const was = inScope(stored.row, scope);
+      const is = inScope(facts.row, scope);
+
+      // An activity-only push keeps the row's sort key and its scope: replace its slot in place
+      // instead of shifting the rest of the list out and back in.
+      if (was && is && stored.row.updatedAt === facts.row.updatedAt) {
+        const index = lowerBound(rows, stored);
+
+        if (rows[index]?.publicId === facts.publicId) {
+          rows[index] = facts;
+          continue;
+        }
+      }
+
+      if (was) removeRow(rows, stored);
+
+      if (is) insertRow(rows, facts);
+    }
+  }
+
+  /**
+   * The first generation of facts, in the order first seen, plus the per-scope selector for the
+   * list to ask its own scope's ordered rows.
+   */
+  private rows(): readonly SessionFacts[] {
+    if (this.all === undefined) this.install([...this.facts.values()]);
+
+    return this.all ?? NO_FACTS;
+  }
+
+  /** Fold the first pushes held since the last generation into a new one, once. */
+  private rebuild() {
+    const added: SessionFacts[] = [];
+
+    for (const id of this.pending) {
+      const facts = this.facts.get(id);
+
+      if (facts !== undefined) added.push(facts);
+    }
+
+    this.install([...this.facts.values()], added);
+  }
+
+  /**
+   * One generation: the facts array a view hands out and the ordered rows of every scope already
+   * served. A generation is replaced, never mutated, when a first push joins; the arrays an older
+   * in-flight build holds keep their own rows (and its copied parents still match them).
+   *
+   * `added` is the first pushes that pulled the new generation in. A scope one of them belongs to
+   * gets a copy of its ordered array with the new rows inserted by binary search; every other warm
+   * scope keeps its array, because nothing in it changed: a spawn never re-filters or re-sorts the
+   * history of a scope it is not even in.
+   */
+  private install(all: SessionFacts[], added: readonly SessionFacts[] = []) {
+    const scopes = new Map<SessionScope, SessionFacts[]>();
+
+    for (const [scope, rows] of this.scopes) {
+      const touched = added.filter((facts) => inScope(facts.row, scope));
+
+      if (touched.length === 0) {
+        scopes.set(scope, rows);
+        continue;
+      }
+
+      const next = [...rows];
+
+      for (const facts of touched) insertRow(next, facts);
+
+      scopes.set(scope, next);
+    }
+
+    const slots = new Map<string, number>();
+
+    for (const [index, facts] of all.entries()) slots.set(facts.publicId, index);
+
+    this.all = all;
+    this.scopes = scopes;
+    this.slots = slots;
+    this.pending.clear();
+
+    scopeRows.set(all, {
+      rows: (scope, only) => selectScope(all, scopes, scope, only),
+      has: (publicId) => slots.has(publicId),
+    });
   }
 
   /**
@@ -429,9 +725,14 @@ export class RemoteFacts {
       }
     }
 
-    this.parentsPending = false;
+    // A first push that landed during a get added a fact nobody has fetched a parent for: leave
+    // the flag set (checked is a subset of facts, so the sizes compare cheaply) and let the
+    // caller's loop fetch it rather than clearing it without its edge.
+    this.parentsPending = this.facts.size > this.checked.size;
   }
 }
+
+const NO_FACTS: readonly SessionFacts[] = [];
 
 /**
  * The facts a stored key holds, named by the key: the key is what `owner` wrote, so a value that

@@ -603,7 +603,7 @@ export class SessionListStore {
    * including rows the scope leaves out, so a scoped row still finds its workspace and a visible
    * sidebar parent.
    */
-  lineage(): SessionLineage {
+  lineage(): Map<string, { parentId?: string; workspaceId?: string }> {
     const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
 
     for (const row of this.sql
@@ -691,26 +691,40 @@ export class SessionListStore {
         text: row.row,
       }));
 
-    const served = {
+    const lineage = this.lineage();
+
+    const served: ServedList = {
       entries,
-      lineage: this.lineage(),
+      lineage,
       counts: this.counts(),
       expiry: this.expiry(),
     };
 
     if (remote === undefined || remote.facts.length === 0) return served;
 
-    const merged = remoteRows(remote, { scope, exclude: new Set(entries.map(({ id }) => id)) });
+    // A stored row's parent that is not a stored row may be a session object's: the workspace walk
+    // needs that session's edge even when its own row is out of the scope being served.
+    const locals = new Set(lineage.keys());
+    const ancestors = new Set<string>();
+
+    for (const edge of lineage.values())
+      if (edge.parentId !== undefined && !locals.has(edge.parentId)) ancestors.add(edge.parentId);
+
+    const merged = remoteRows(remote, {
+      scope,
+      exclude: new Set(entries.map(({ id }) => id)),
+      ancestors,
+    });
+
+    // A remote row's parent is `owner`'s own record (`child-parent:`), so the workspace walk that
+    // nests stored rows nests it too, and its workspace is its parent's. The lineage is this
+    // call's own map, so the edges go in directly: only the shown rows', their remote ancestors'
+    // and the anchors' edges are added, not one per remote session the factory has ever created.
+    for (const [id, edge] of merged.lineage) lineage.set(id, edge);
 
     if (merged.rows.length === 0) return served;
 
-    // A remote row's parent is `owner`'s own record (`child-parent:`), so the workspace walk that
-    // nests stored rows nests it too, and its workspace is its parent's.
-    const lineage = new Map(served.lineage);
-
-    for (const [id, edge] of merged.lineage) lineage.set(id, edge);
-
-    return { ...served, lineage, remote: merged.rows };
+    return { ...served, remote: merged.rows };
   }
 
   /** The IDs least recently checked by the sweep: the rotating drift sweep's next batch. */
@@ -1119,6 +1133,12 @@ export class SessionListStore {
  * SQLite read and one JSON.parse per row (a row already in its scope's workspace, needing no
  * sidebar parent, keeps its own object rather than being copied).
  *
+ * A remote row joins the same workspace walk as the stored entries, so it nests under its parent
+ * and joins its parent's workspace; the local rows keep the stored path above: they are parsed
+ * once and copied only when the walk moves their workspace. The remote rows are the scope's own,
+ * already filtered and ordered (`remoteRows`), and the two ordered lists are merged rather than
+ * the whole list re-sorted.
+ *
  * `only` is a deep link's single row: it narrows the remote rows the same way `serve` narrowed the
  * stored ones, so one remote session's page shows its row and no other.
  */
@@ -1128,70 +1148,119 @@ export function assembleServed(served: ServedList, chief?: string, only?: string
 
   if (remote === undefined || remote.length === 0) return assembleStored(served, chief);
 
-  // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-  const local = served.entries.map((entry) => JSON.parse(entry.text) as SavedSession);
-
-  const resolved = resolveWorkspaces([...local, ...remote], chief, served.lineage);
-
-  return [...local, ...remote]
-    .map((row) => {
-      const workspace = resolved.get(row.id);
-
-      if (!workspace) return row;
-
-      const sidebar =
-        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== row.parentId
-          ? workspace.sidebarParentId
-          : undefined;
-
-      return {
-        ...row,
-        workspaceId: workspace.workspaceId,
-        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
-      };
-    })
-    .sort(byUpdatedAt);
+  return assembleRows(served, chief, remote);
 }
 
 /** Today's path: a scope with no remote rows, resolved from the stored entries and nothing else. */
 function assembleStored(served: ServedList, chief?: string): SavedSession[] {
+  return assembleRows(served, chief, undefined);
+}
+
+/**
+ * The stored entries plus the remote rows the scope shows, resolved by one workspace walk.
+ *
+ * With no remote row this is exactly the stored path: entries only, and only the rows whose
+ * workspace moved are copied. With remote rows the walk additionally sees their edges, so a local
+ * row whose nearest served ancestor is a remote one is resolved through it (`serve` keeps the
+ * remote ancestry of any stored row whose parent is not a stored row too); the parse and the copy
+ * stay per stored row as they were, and the merge of the two ordered lists is linear.
+ */
+function assembleRows(
+  served: ServedList,
+  chief: string | undefined,
+  remote: readonly SavedSession[] | undefined,
+): SavedSession[] {
+  const nodes = served.entries.map((entry) => ({
+    id: entry.id,
+    parentId: entry.parentId,
+    workspaceId: entry.workspaceId,
+  }));
+
   const resolved = resolveWorkspaces(
-    served.entries.map((entry) => ({
-      id: entry.id,
-      parentId: entry.parentId,
-      workspaceId: entry.workspaceId,
-    })),
+    remote === undefined || remote.length === 0 ? nodes : [...nodes, ...remote],
     chief,
     served.lineage,
   );
 
-  return served.entries
-    .map((entry) => {
-      const workspace = resolved.get(entry.id);
+  const local = served.entries.map((entry) => {
+    const workspace = resolved.get(entry.id);
 
-      if (!workspace) {
-        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-        return JSON.parse(entry.text) as SavedSession;
-      }
-
-      const sidebar =
-        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== entry.parentId
-          ? workspace.sidebarParentId
-          : undefined;
-
-      if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) {
-        // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-        return JSON.parse(entry.text) as SavedSession;
-      }
-
+    if (!workspace) {
       // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-      const row = JSON.parse(entry.text) as SavedSession;
+      return JSON.parse(entry.text) as SavedSession;
+    }
 
-      return {
-        ...row,
-        workspaceId: workspace.workspaceId,
-        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
-      };
-    })
-    .sort(byUpdatedAt);
+    const sidebar =
+      workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== entry.parentId
+        ? workspace.sidebarParentId
+        : undefined;
+
+    if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) {
+      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+      return JSON.parse(entry.text) as SavedSession;
+    }
+
+    // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+    const row = JSON.parse(entry.text) as SavedSession;
+
+    return {
+      ...row,
+      workspaceId: workspace.workspaceId,
+      ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+    };
+  });
+
+  local.sort(byUpdatedAt);
+
+  if (remote === undefined || remote.length === 0) return local;
+
+  const added = remote.map((row) => {
+    const workspace = resolved.get(row.id);
+
+    if (!workspace) return row;
+
+    const sidebar =
+      workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== row.parentId
+        ? workspace.sidebarParentId
+        : undefined;
+
+    return {
+      ...row,
+      workspaceId: workspace.workspaceId,
+      ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+    };
+  });
+
+  return mergeRows(local, added.sort(byUpdatedAt));
+}
+
+/** Two lists already in sidebar order, in one: the merge keeps the order a full sort would. */
+function mergeRows(
+  local: readonly SavedSession[],
+  remote: readonly SavedSession[],
+): SavedSession[] {
+  const rows: SavedSession[] = [];
+  let left = 0;
+  let right = 0;
+
+  while (left < local.length && right < remote.length) {
+    const mine = local[left];
+    const theirs = remote[right];
+
+    if (mine === undefined || theirs === undefined) break;
+
+    if (byUpdatedAt(mine, theirs) <= 0) {
+      rows.push(mine);
+      left++;
+    } else {
+      rows.push(theirs);
+      right++;
+    }
+  }
+
+  for (const row of local.slice(left)) rows.push(row);
+
+  for (const row of remote.slice(right)) rows.push(row);
+
+  return rows;
 }
