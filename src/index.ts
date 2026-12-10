@@ -767,7 +767,7 @@ function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { erro
 
 /**
  * Owner-only like every `/api/*` route: what one object's SQLite database holds, for seeing how much
- * of the 10 GB an object may use is in which table (storage-report.ts).
+ * of what a Durable Object stores is in which table (storage-report.ts).
  *
  * Read-only and never automatic: it runs only when it is called, and it measures one table (its row
  * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The database's

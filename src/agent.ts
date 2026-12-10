@@ -16195,8 +16195,8 @@ export class Agent extends DurableObject<Env> {
    * nothing is stored. With nothing homed it reads no `home:` key at all (`remoteSessionIds`).
    *
    * Each entry also carries that object's own `databaseSize`, so one call says how full every object
-   * is; the sizes stay separate because the 10 GB limit is per object, so summing them would mean
-   * nothing.
+   * is; the sizes stay separate because the platform's limit applies per object, so summing them
+   * would mean nothing.
    */
   async allRowsReport(hours: number): Promise<RowsAllReport> {
     this.ownerOnly();

@@ -78,12 +78,12 @@ export type RowsReport = {
   now: string;
   /**
    * The used part of the object's SQLite file, in bytes, from the platform's `sql.databaseSize`: one
-   * property read, no statement and no scan, and the figure the 10 GB per-object limit is counted
-   * against. workerd computes it as (page_count − freelist_count) × page_size, so it is the pages
-   * holding data, not the file's size on disk: pages freed by a delete stop counting, and the number
-   * can fall even though SQLite still keeps them in the file. It covers everything the object stores
-   * — Pi's tables, the app tables, the transcript index and the key-value store — and says nothing
-   * about how much of it is any one table.
+   * property read, no statement and no scan. workerd computes it as (page_count − freelist_count) ×
+   * page_size, so it is the pages holding data, not the file's size on disk: pages freed by a delete
+   * stop counting, and the number can fall even though SQLite still keeps them in the file. It is the
+   * figure to watch against the per-object limit, which may count free pages too. It covers
+   * everything the object stores — Pi's tables, the app tables, the transcript index and the
+   * key-value store — and says nothing about how much of it is any one table.
    */
   databaseSize: number;
   hours: RowsHour[];
