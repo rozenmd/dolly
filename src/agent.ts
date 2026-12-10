@@ -1328,8 +1328,8 @@ export class Agent extends DurableObject<Env> {
   /** `owner`'s stored remote facts, cached in memory (session-facts.ts). Unused in a session object. */
   private readonly remoteFacts: RemoteFacts;
   /**
-   * A spawned session's parent, as the sidebar names it: `child-parent:` records the parent the
-   * way `publicIdFor` does (its conversation id in `owner`), while a sidebar row is named by the
+   * A spawned session's parent, as the sidebar names it: `child-parent:` records the parent's
+   * address (`addressOf`: its conversation id in `owner`), while a sidebar row is named by the
    * public alias (`session-alias:`). An alias never changes, so resolving one is remembered.
    */
   private readonly sidebarParents = new Map<string, string>();
@@ -1614,13 +1614,17 @@ export class Agent extends DurableObject<Env> {
       this.spawnTitles.set(key, titling);
       this.ctx.waitUntil(titling);
     },
-    // The name a session's sandboxes and branches are named by, and the name a child addresses its
-    // parent with: `publicIdFor`, the one rule for both. In `owner` that is the conversation ID
-    // (which is also what a shared checkout's `sharedWith` must be, or the child would get a
-    // sandbox of its own beside the parent's); in a session object it is the public ID it adopted,
-    // because that object's conversation ID collides with `owner`'s. The public id alias a session
-    // the owner created is *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
-    publicId: (id) => Promise.resolve(this.publicIdFor(id)),
+    // The name a session's sandboxes and branches are named by, so a child that shares its
+    // parent's checkout records the parent's name in `sharedWith` and lands in the parent's sandbox
+    // rather than one of its own. `workspaceNameOf`: in `owner` the conversation ID (exactly what a
+    // shared checkout's `sharedWith` must be); in a session object the public ID it adopted,
+    // because that object's conversation ID collides with `owner`'s.
+    workspaceName: (id) => Promise.resolve(this.workspaceNameOf(id)),
+    // The address a child records as its parent (`child-parent:`) and a message's `from` names. The
+    // same string as the name above today (`addressOf`), asked separately so an address of its own
+    // never renames a sandbox or a branch. The public id alias a session the owner created is
+    // *addressed* by stays a route alias, resolved by `homeOf`/`conversation`.
+    address: (id) => Promise.resolve(this.addressOf(id)),
     // Spawning into a session's own object, behind the setting that is off by default. Every spawn
     // asks `enabled()` and takes today's path when it is off: no request, no write.
     remote: this.remoteSessions(),
@@ -2077,20 +2081,44 @@ export class Agent extends DurableObject<Env> {
   // ── Session objects (inert foundation) ──
 
   /**
-   * The name the outside world knows `conversationId` by: the conversation ID in `owner`, which
-   * mints every public ID, and the public ID a session object adopted. Anything that names a
-   * session outside its own object — a sandbox, a branch, a link sent to `owner` — must use this
-   * rather than the local conversation ID, which is a small integer per object and collides
-   * across them.
+   * The name this session's checkout is known by outside its own object: the sandbox that holds it
+   * and every checkout attached to it (`workspace.ts`'s `sandboxFor`, `branchFor`), the branch it
+   * pushes, and the `sharedWith` a child records to work in it. The local conversation ID, which is
+   * that name throughout `owner`; and the public ID a session object adopted, because its own
+   * conversation ID is a small integer per object that collides with another object's.
+   *
+   * A NAME, not an address: what another session types to reach this one is `addressOf`. The two
+   * answer the same string today, and they are asked separately so that giving a session hosted in
+   * `owner` a public address of its own never renames a sandbox or a branch — every stored name is
+   * `workspaceNameOf`'s, whatever an address becomes.
    */
-  private publicIdFor(conversationId: ConversationId | string): string {
+  private workspaceNameOf(conversationId: ConversationId | string): string {
     const id = String(conversationId);
 
-    // `owner` mints public IDs and never adopts: there the conversation ID is the public ID. A
-    // session object answers with the public ID it adopted, which is the only name that is unique.
+    // `owner` mints public IDs and never adopts: there the conversation ID is the name. A session
+    // object answers with the public ID it adopted, which is the only name that is unique.
     return this.adopted !== undefined && String(this.adopted.conversation) === id
       ? this.adopted.publicId
       : id;
+  }
+
+  /**
+   * The address another session or `owner` reaches this one by: the parent a spawned child records
+   * in `child-parent:`, the id the session-objects allowlist is compared against, and the `from` a
+   * delivered message carries. The conversation ID in `owner`, which mints every public ID, and the
+   * public ID a session object adopted, whose own conversation ID names another object's session.
+   *
+   * A comparison the address decides has to move with it: `sessionObjectsEnabled` also resolves a
+   * public-id alias to the conversation ID, so an allowlist entry naming this session still matches
+   * when the address stops being that ID. The same for `hostedChild`'s check against a recorded
+   * `child-parent:`, which must accept the values written under either rule.
+   *
+   * The same string as `workspaceNameOf` in both homes today, and deliberately a separate question:
+   * an address is what a session hosted in `owner` can gain of its own without renaming a sandbox,
+   * a branch or a shared checkout, which are named for good (`workspaceNameOf`).
+   */
+  private addressOf(conversationId: ConversationId | string): string {
+    return this.workspaceNameOf(conversationId);
   }
 
   /**
@@ -5575,7 +5603,7 @@ export class Agent extends DurableObject<Env> {
             const workspace = await this.prepareWorkspace(api.conversationId);
             // The scratch sandbox is named after the public session, as staging names it: the
             // local conversation ID collides with `owner`'s and would share its sandbox.
-            const sandboxId = workspace?.sandboxId ?? this.publicIdFor(api.conversationId);
+            const sandboxId = workspace?.sandboxId ?? this.workspaceNameOf(api.conversationId);
             const sandbox = this.env.SANDBOX.getByName(sandboxId);
 
             const env = await this.agentGitEnv();
@@ -5675,7 +5703,7 @@ export class Agent extends DurableObject<Env> {
             const workspace = await this.prepareWorkspace(api.conversationId);
 
             const sandbox = this.env.SANDBOX.getByName(
-              workspace?.sandboxId ?? this.publicIdFor(api.conversationId),
+              workspace?.sandboxId ?? this.workspaceNameOf(api.conversationId),
             );
 
             if (action === "list") return sandbox.shellJobs();
@@ -5703,7 +5731,7 @@ export class Agent extends DurableObject<Env> {
 
       return {
         sandbox: this.env.SANDBOX.getByName(
-          workspace?.sandboxId ?? this.publicIdFor(conversationId),
+          workspace?.sandboxId ?? this.workspaceNameOf(conversationId),
         ),
         path: path.startsWith("/")
           ? path
@@ -6281,14 +6309,14 @@ export class Agent extends DurableObject<Env> {
             BACKGROUND_CONTEXT,
           );
 
-          const active = activeWorkspace(state, this.publicIdFor(api.conversationId));
+          const active = activeWorkspace(state, this.workspaceNameOf(api.conversationId));
 
           const restored =
             parsed.action === "start"
               ? (await this.prepareWorkspace(api.conversationId))?.restored
               : undefined;
 
-          const sandboxId = active?.sandboxId ?? this.publicIdFor(api.conversationId);
+          const sandboxId = active?.sandboxId ?? this.workspaceNameOf(api.conversationId);
           const sandbox = this.env.SANDBOX.getByName(sandboxId);
 
           if (parsed.action === "screenshot") {
@@ -6403,7 +6431,7 @@ export class Agent extends DurableObject<Env> {
                 .catch((error) => console.warn("transcripts.index", error)),
             );
 
-            const sandboxes = workspaceSandboxes(state, this.publicIdFor(api.conversationId));
+            const sandboxes = workspaceSandboxes(state, this.workspaceNameOf(api.conversationId));
 
             // The chief's answer to a source with a Slack origin goes to that thread too.
             const relay = await this.slackRelayFor(run, api.conversationId, context).catch(
@@ -6595,7 +6623,7 @@ export class Agent extends DurableObject<Env> {
         ),
         section("repository-skills", async ({ read, conversationId }, context) => {
           const state = await read.snapshot(ConversationWorkspace, conversationId, context);
-          const active = activeWorkspace(state, this.publicIdFor(conversationId));
+          const active = activeWorkspace(state, this.workspaceNameOf(conversationId));
 
           if (!active) return "No active repository; attach a repository to discover its skills.";
 
@@ -9344,7 +9372,7 @@ export class Agent extends DurableObject<Env> {
     const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
 
     await Promise.all(
-      workspaceSandboxes(state, this.publicIdFor(id)).map((sandboxId) =>
+      workspaceSandboxes(state, this.workspaceNameOf(id)).map((sandboxId) =>
         this.env.SANDBOX.getByName(sandboxId)
           .keepAlive()
           .catch(() => false),
@@ -9354,7 +9382,7 @@ export class Agent extends DurableObject<Env> {
 
   private async prepareWorkspace(id: ConversationId) {
     const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-    const active = activeWorkspace(state, this.publicIdFor(id));
+    const active = activeWorkspace(state, this.workspaceNameOf(id));
 
     if (!active) return null;
 
@@ -9462,7 +9490,7 @@ export class Agent extends DurableObject<Env> {
 
     if (input.action === "diagnostics" || input.action === "restart") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-      const active = activeWorkspace(state, this.publicIdFor(id));
+      const active = activeWorkspace(state, this.workspaceNameOf(id));
 
       // A worker that shares its parent's checkout works in the parent's sandbox
       // (`workspace.ts`'s sandboxFor): restarting it would destroy a container, and discard the
@@ -9474,7 +9502,7 @@ export class Agent extends DurableObject<Env> {
             "This session works in another session's checkout; restart that session's workspace instead",
         };
 
-      const sandbox = this.env.SANDBOX.getByName(active?.sandboxId ?? this.publicIdFor(id));
+      const sandbox = this.env.SANDBOX.getByName(active?.sandboxId ?? this.workspaceNameOf(id));
 
       if (input.action === "diagnostics") return sandbox.diagnostics();
       await sandbox.restart();
@@ -9515,7 +9543,7 @@ export class Agent extends DurableObject<Env> {
 
         // The checkout's branch is the session's public name, as when a session is created: one
         // session must not end up with `dolly/session-<local id>` here and its public ID elsewhere.
-        selectRepository(state, { ...input, repository }, this.publicIdFor(id));
+        selectRepository(state, { ...input, repository }, this.workspaceNameOf(id));
 
         return (
           previous?.repository !== state.config?.repository || previous?.ref !== state.config?.ref
@@ -9528,7 +9556,7 @@ export class Agent extends DurableObject<Env> {
     // Checked before the sandbox is prepared: the message alone decides it.
     if (input.action === "commit") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-      const active = activeWorkspace(state, this.publicIdFor(id));
+      const active = activeWorkspace(state, this.workspaceNameOf(id));
 
       const refusal =
         active && (await this.publicCommitRefusal(active.config.repository, input.message));
@@ -11170,7 +11198,7 @@ export class Agent extends DurableObject<Env> {
           yield* attempt("workspace.configure", () =>
             this.harness.commit(async (tx) => {
               const state = await tx.doc(ConversationWorkspace, conversation.id);
-              state.config = workspaceConfig(workspace, this.publicIdFor(conversation.id));
+              state.config = workspaceConfig(workspace, this.workspaceNameOf(conversation.id));
             }, BACKGROUND_CONTEXT),
           );
 
@@ -11220,8 +11248,8 @@ export class Agent extends DurableObject<Env> {
           this.ctx.waitUntil(
             Effect.runPromise(
               rpc("workspace.prewarm", () =>
-                this.env.SANDBOX.getByName(this.publicIdFor(conversation.id)).warm(
-                  workspaceConfig(workspace, this.publicIdFor(conversation.id)),
+                this.env.SANDBOX.getByName(this.workspaceNameOf(conversation.id)).warm(
+                  workspaceConfig(workspace, this.workspaceNameOf(conversation.id)),
                   this.objectName,
                 ),
               ).pipe(
@@ -14067,13 +14095,13 @@ export class Agent extends DurableObject<Env> {
    */
   private async stageFiles(id: ConversationId, files: readonly StagedFile[]) {
     const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-    // The sandbox is named after the session the outside world knows: a session object's local
-    // conversation ID would give the same sandbox as another object's first conversation.
-    const publicId = this.publicIdFor(id);
+    // The sandbox is named after the workspace name the outside world knows: a session object's
+    // local conversation ID would give the same sandbox as another object's first conversation.
+    const workspaceName = this.workspaceNameOf(id);
 
     const sandboxes = new Set([
-      activeWorkspace(state, publicId)?.sandboxId ?? publicId,
-      ...workspaceSandboxes(state, publicId),
+      activeWorkspace(state, workspaceName)?.sandboxId ?? workspaceName,
+      ...workspaceSandboxes(state, workspaceName),
     ]);
 
     await Promise.all(

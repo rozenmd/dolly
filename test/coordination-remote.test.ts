@@ -249,11 +249,13 @@ async function withCoordination<T>(
 }
 
 /**
- * `owner`'s name for a session: its conversation id, which is the name its sandbox, branch and
- * child registry use (what `deps.publicId` answers there).
+ * `owner`'s two names for a session, which are one string there: its conversation id, the name its
+ * sandbox, branch and child registry use (`deps.workspaceName`) and the address a child records as
+ * its parent (`deps.address`).
  */
 const depsFor = (parent: ConversationId): CoordinationDeps => ({
-  publicId: async () => String(parent),
+  workspaceName: async () => String(parent),
+  address: async () => String(parent),
   link: async (id) => `/session/${id}`,
 });
 
@@ -320,7 +322,7 @@ async function userMessages(id: string) {
 async function setWorkspace(
   parent: ConversationId,
   workspace: Parameters<typeof workspaceConfig>[0],
-  /** The name the parent's own checkout is named after: one name, as `publicIdFor` gives it. */
+  /** The name the parent's own checkout is named after: one name, as `workspaceNameOf` gives it. */
   name: string,
 ) {
   await runInDurableObject(owner(), async (agent) => {
@@ -547,13 +549,13 @@ it("spawns remotely only from listed parents when the setting names an allowlist
   const unlistedConversation = await conversationOf(unlisted);
   const before = await conversationCount();
 
-  // The list names the parent the way `deps.publicId` answers it.
+  // The list names the parent the way `deps.address` answers it.
   remote.parents = [String(listedConversation)];
 
   let parentLookups = 0;
 
   const deps: CoordinationDeps = {
-    publicId: async (id) => {
+    address: async (id) => {
       parentLookups += 1;
 
       return String(id);
@@ -595,8 +597,9 @@ it("spawns remotely only from listed parents when the setting names an allowlist
   expect(local).toBeDefined();
   expect(local).not.toHaveProperty("remote");
 
-  // The gate resolved each parent's public id once, because the setting names a list; the one
-  // remote spawn resolves its parent's once more when it builds the child's config.
+  // The gate resolved each parent's address once, because the setting names a list; the one remote
+  // spawn resolves its parent's once more when it records the child's parent. (Its workspace name
+  // is a second question, and unwired here, so it costs the default `String(parent)`.)
   expect(parentLookups).toBe(3);
 });
 
@@ -679,6 +682,67 @@ it("names a remote child's own checkout by the token its object resolves, and sh
   });
   expect(own?.workspace.workspace?.config?.branch).toBe(REMOTE_CHILD_TOKEN);
   expect(own?.prompt).toContain(`on branch ${REMOTE_CHILD_TOKEN}`);
+});
+
+it("keeps a session's workspace name and its address apart when the two differ", async () => {
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+
+  // A parent whose checkout is named one thing and whose address is another. Both functions answer
+  // the same string in `owner` and in a session object today; this pair is the reason they are two
+  // questions, so it is the one case that fails if a call site takes the wrong one.
+  await setWorkspace(conversation, { repository: "rozenmd/dolly", ref: "HEAD" }, "parent-name");
+
+  const deps: CoordinationDeps = {
+    workspaceName: async () => "parent-name",
+    address: async () => "parent-address",
+    link: async (id) => `/session/${id}`,
+  };
+
+  const spawned = await withCoordination(
+    remote,
+    (coordination) => spawnFrom(coordination, conversation, "tool:split"),
+    deps,
+  );
+
+  expect(spawned.ok).toBe(true);
+
+  const [created] = remote.creates;
+
+  // The child shares the parent's checkout, so `sharedWith` and the branch are the WORKSPACE NAME:
+  // the sandbox it lands in is the parent's, named for good.
+  expect(created?.workspace.workspace?.sharedWith).toBe("parent-name");
+  expect(created?.workspace.workspace?.config?.branch).toBe("dolly/session-parent-name");
+
+  // What `owner` records as its parent, and what the child's briefing tells it to reply to, are the
+  // ADDRESS.
+  expect(created?.parentPublicId).toBe("parent-address");
+  expect(created?.prompt).toContain("session `parent-address`");
+  expect(created?.prompt).toContain("Report back to `parent-address`");
+
+  if (!spawned.ok) return;
+
+  // A delivery to that child names the sender by the address too, never the checkout's name.
+  const sent = await withCoordination(
+    remote,
+    (coordination) =>
+      Effect.runPromise(
+        coordination.send(
+          conversation,
+          { id: spawned.taskId, message: "Do the tests too", deliveryId: "tool:split-send" },
+          BACKGROUND_CONTEXT,
+        ),
+      ),
+    deps,
+  );
+
+  expect(sent).toMatchObject({ ok: true, status: "sent" });
+
+  const [delivery] = remote.deliveries;
+
+  expect(delivery?.content).toContain("[Message from session parent-address]");
+  expect(delivery?.content).toContain("Your parent session `parent-address`");
 });
 
 it("converges on one child for a retried spawn, and records nothing when create fails", async () => {
@@ -1475,14 +1539,20 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
 
       const plainReads = childrenReads();
 
-      // The gate's own cost: with the setting off it must not resolve the parent's public id.
-      let parentLookups = 0;
+      // The gate's own cost: with the setting off it must resolve neither of the parent's names.
+      let addressLookups = 0;
+      let nameLookups = 0;
 
       const withRemote = await Effect.runPromise(
         new Coordination(() => harness, {
           link: async (id) => `/session/${id}`,
-          publicId: async (id) => {
-            parentLookups += 1;
+          address: async (id) => {
+            addressLookups += 1;
+
+            return String(id);
+          },
+          workspaceName: async (id) => {
+            nameLookups += 1;
 
             return String(id);
           },
@@ -1500,7 +1570,8 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
         plainModel: without.ok ? without.model : undefined,
         remoteModel: withRemote.ok ? withRemote.model : undefined,
         remoteReads: childrenReads() - plainReads,
-        parentLookups,
+        addressLookups,
+        nameLookups,
       };
     } finally {
       snapshots.mockRestore();
@@ -1514,8 +1585,9 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
   expect(counted.remoteReads).toBe(counted.plainReads);
   // The setting is the only thing it asks: no state read, no stop, no create.
   expect(remote.calls).toEqual(["enabled"]);
-  // And the off-path answer is in memory: the parent's public id was never resolved.
-  expect(counted.parentLookups).toBe(0);
+  // And the off-path answer is in memory: neither of the parent's names was resolved.
+  expect(counted.addressLookups).toBe(0);
+  expect(counted.nameLookups).toBe(0);
   expect(remote.parentLookups).toEqual([]);
 });
 

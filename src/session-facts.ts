@@ -86,7 +86,7 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
  * and `activity` are the facts (never this object's task graph, which sees one object only), and
  * `parentId` is the parent's sidebar row id: the value `owner` recorded in `child-parent:` resolved
  * to the id that parent is listed by, which the caller does before calling this (a raw value is
- * `publicIdFor`'s name for the parent, not its row id). `workspaceId` and `sidebarParentId` are
+ * `addressOf`'s name for the parent, not its row id). `workspaceId` and `sidebarParentId` are
  * scope-dependent (`withWorkspaces`): a pushed row must not decide which workspace a scope shows it
  * in.
  */
@@ -140,7 +140,7 @@ export function remoteProjection(
  * Everything the list and the feed need from `owner`'s stored remote facts. Read-only.
  *
  * `parents` is keyed by the remote session's public id and valued by the parent's SIDEBAR ROW ID:
- * what `owner` stores in `child-parent:` is how `publicIdFor` names the parent (in `owner`, its
+ * what `owner` stores in `child-parent:` is how `addressOf` names the parent (in `owner`, its
  * conversation id), which is not the id its row is listed by when it has a `session:` alias. The
  * caller resolves each recorded value to the alias (`Agent.sidebarParentOf`) before merging, so
  * every row id this contract sees is one a sidebar can nest under.
@@ -497,7 +497,7 @@ export function mergeRemoteRows(
  * without aggregating the stored table or walking the facts.
  *
  * The parents it hands back are RAW `child-parent:` values, exactly as `owner` recorded them when it
- * minted a home: `publicIdFor`'s name for the parent (in `owner`, its conversation id), which is not
+ * minted a home: `addressOf`'s name for the parent (in `owner`, its conversation id), which is not
  * the id that parent's row is listed by when it has a `session:` alias. Resolving them is the
  * caller's one job here (`Agent.remoteSessionFacts` → `sidebarParentOf`); nothing in this file
  * assumes a recorded value is a row id.
