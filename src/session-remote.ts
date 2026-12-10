@@ -53,8 +53,23 @@ const Parents = Schema.optional(
   Schema.Array(ParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
 );
 
-/** The value `settings:session-objects` stores, and the PUT body that writes it. */
-const StoredSessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean, parents: Parents });
+/**
+ * One per-kind switch. Optional and absent by default, so a setting stored before the switches
+ * existed decodes unchanged, and an off switch can stay out of the stored value.
+ */
+const KindSwitch = Schema.optional(Schema.Boolean);
+
+/**
+ * The value `settings:session-objects` stores, and the PUT body that writes it. `web` and
+ * `orchestrator` are the per-kind switches (`SessionObjectKind`): independent of `enabled`, which
+ * stays the worker switch.
+ */
+const StoredSessionObjectsSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: Parents,
+  web: KindSwitch,
+  orchestrator: KindSwitch,
+});
 
 /** The PUT body: exactly the stored value, with canonical, validated parent ids. */
 export const SessionObjectsSettingBody = StoredSessionObjectsSetting;
@@ -71,20 +86,56 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 }
 
 /**
- * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
- * `parents` is present it limits them to the parent sessions it names, and an empty list allows
- * none. A setting stored before the list existed is a plain boolean, which reads as `{ enabled }`:
- * no list, so every spawn.
+ * A kind of session the setting can send to its own object besides a spawned worker: `web` is a
+ * session the owner starts from the web app that is not an orchestrator, and `orchestrator` is a
+ * session started as an orchestrator. Each is a separate switch, off unless stored as true.
+ */
+export type SessionObjectKind = "web" | "orchestrator";
+
+/**
+ * The stored `settings:session-objects` setting.
+ *
+ * `enabled` turns session-object spawns of workers on; when `parents` is present it limits them to
+ * the parent sessions it names, and an empty list allows none. A setting stored before the list
+ * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
+ *
+ * `web` and `orchestrator` are the per-kind switches and mean exactly what `SessionObjectKind`
+ * says; they are independent of `enabled` (the worker switch) and of each other, so a stored
+ * `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators start in their own
+ * object, workers do not. Absent (or false) is off. A setting stored before they existed has
+ * neither, so both read as off.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
   parents?: readonly string[];
+  /** A session started from the web app that is not an orchestrator. */
+  web?: boolean;
+  /** A session started as an orchestrator. */
+  orchestrator?: boolean;
 };
+
+/**
+ * Whether `setting` switches `kind` on, read from that kind's own field and nothing else. Pure, so
+ * a caller that already holds the setting (`owner` caches it per instance) pays no storage read or
+ * request to ask. `enabled` is the worker switch and does not gate another kind, and neither kind
+ * gates the other; absent and false are both off.
+ */
+export function sessionObjectKindEnabled(
+  setting: SessionObjectsSetting,
+  kind: SessionObjectKind,
+): boolean {
+  return setting[kind] === true;
+}
 
 /**
  * Read `settings:session-objects`: a boolean written before the allowlist existed is a setting
  * with no list, and a stored value that does not decode as the expected value (a string in
  * `parents`, a null) reads as off rather than being spread into a malformed list.
+ *
+ * Decoding ignores a field this build does not know, so a value written by a later build (say one
+ * with `web: true`) reads here as the setting it already knew, with the fields it knows exactly as
+ * stored: nothing falls back to off because of an extra field. The value is only read, never
+ * rewritten.
  */
 export async function storedSessionObjects(
   storage: Pick<DurableObjectStorage, "get">,
@@ -102,6 +153,8 @@ export async function storedSessionObjects(
   return {
     enabled: decoded.value.enabled,
     ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web }),
+    ...(decoded.value.orchestrator !== undefined && { orchestrator: decoded.value.orchestrator }),
   };
 }
 

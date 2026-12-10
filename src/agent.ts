@@ -2370,11 +2370,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
-   * creates a worker in its own session object, and the parent sessions it is limited to when it
-   * carries an allowlist. Off unless the owner turned it on. It gates NEW spawns only. A session
-   * object whose home is recorded stays reachable through `homeOf` (and through the session
-   * object's own tools) whatever it says, so turning it off later strands nothing and moves no
-   * stored data.
+   * creates a worker in its own session object, the parent sessions it is limited to when it
+   * carries an allowlist, and the per-kind switches (`web`, `orchestrator`), off unless stored as
+   * true. Off unless the owner turned it on. It gates NEW sessions only. A session object whose
+   * home is recorded stays reachable through `homeOf` (and through the session object's own tools)
+   * whatever it says, so turning it off later strands nothing and moves no stored data.
    */
   sessionObjects() {
     this.ownerOnly();
@@ -2384,11 +2384,18 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Store the session-objects setting. `parents` limits new remote spawns to those parent public
-   * ids; omitting it lifts the limit, and an empty list allows none. Recorded, so it survives an
-   * eviction; no session, home or conversation is written, moved or deleted by changing it either
-   * way, and a value stored before the list existed is only replaced by the next call.
+   * ids; omitting it lifts the limit, and an empty list allows none. `kinds` carries the per-kind
+   * switches (`web`, `orchestrator`), each off when omitted: this writes the whole value, so an
+   * omitted optional field clears a stored one, exactly as `parents` already does. Recorded, so it
+   * survives an eviction; no session, home or conversation is written, moved or deleted by
+   * changing it either way, and a value stored before the list existed is only replaced by the
+   * next call.
    */
-  async setSessionObjects(enabled: boolean, parents?: readonly string[]) {
+  async setSessionObjects(
+    enabled: boolean,
+    parents?: readonly string[],
+    kinds: Pick<SessionObjectsSetting, "web" | "orchestrator"> = {},
+  ) {
     this.ownerOnly();
 
     // The route decodes and refuses a bad list with a 400; this is the owner-only method's own
@@ -2403,6 +2410,8 @@ export class Agent extends DurableObject<Env> {
     const value: SessionObjectsSetting = {
       enabled: enabled === true,
       ...(checked !== undefined && { parents: checked }),
+      ...(kinds.web !== undefined && { web: kinds.web === true }),
+      ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
     };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
