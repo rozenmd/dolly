@@ -1,5 +1,6 @@
 import { createPrivateKey } from "node:crypto";
-import { connectApp, forEachHome, scripted } from "./parity";
+import { expect } from "vite-plus/test";
+import { connectApp, forEachHome, scripted, whoIs } from "./parity";
 
 /**
  * Parity for the services a session calls that live outside its own object: the GitHub App and its
@@ -175,6 +176,16 @@ forEachHome("the github tool reads a public file anonymously", async (home) => {
   await home.start("Read the public README", { answer: "Read it" });
 
   return { results: await home.toolResults() };
+}, {
+  // No gap: an anonymous public read needs no App, so it already works in a session object.
+  baseline: (observation) =>
+    expect(observation.results).toEqual([
+      {
+        tool: "github",
+        isError: false,
+        text: expect.stringContaining("# Public README"),
+      },
+    ]),
 });
 
 forEachHome("the github tool lists the App's repositories", async (home) => {
@@ -188,6 +199,28 @@ forEachHome("the github tool lists the App's repositories", async (home) => {
   await home.start("List the repositories", { answer: "Listed" });
 
   return { results: await home.toolResults() };
+}, {
+  expectedGap: () => ({
+    reason:
+      "the GitHub App configuration is owner's storage (`github:connected`, `github:accounts`, `github:repositories`) and a session object serves the tool from its own (GitHub.layer(ctx.storage, env), agent.ts), so an App action answers `Connect a GitHub App first` there",
+    expect: {
+      results: [
+        {
+          tool: "github",
+          isError: false,
+          text: '{"ok":false,"code":"provider_error","message":"Connect a GitHub App first"}',
+        },
+      ],
+    },
+  }),
+  baseline: (observation) =>
+    expect(observation.results).toEqual([
+      {
+        tool: "github",
+        isError: false,
+        text: '{"ok":true,"result":{"kind":"repositories","repositories":["example/project"]}}',
+      },
+    ]),
 });
 
 forEachHome("open_pull_request records the session as the pull request's owner", async (home) => {
@@ -204,7 +237,7 @@ forEachHome("open_pull_request records the session as the pull request's owner",
             title: "A parity pull request",
             body: "Opened by a parity scenario.",
             base: "main",
-            head: "parity-branch",
+            branch: "parity-branch",
           },
         }),
       },
@@ -214,7 +247,40 @@ forEachHome("open_pull_request records the session as the pull request's owner",
 
   await home.start("Open a pull request", { answer: "Opened" });
 
-  return { results: await home.toolResults(), owners: (await home.ownerView()).pullOwners };
+  const pullOwners = (await home.ownerView()).pullOwners;
+
+  return {
+    results: await home.toolResults(),
+    // The record names a session by an id that is per-home: compare which session it names.
+    owners: Object.fromEntries(
+      Object.entries(pullOwners).map(([key, value]) => [key, whoIs(home, value)]),
+    ),
+  };
+}, {
+  expectedGap: () => ({
+    reason:
+      "opening a pull request needs the App's installation token and the account allowlist, both owner's storage (GitHub.layer(ctx.storage, env)), so a session object answers `Connect a GitHub App first` and never writes owner's `pr-owner:` record; the same record would also have to name the session the way `owner` names it",
+    expect: {
+      results: [
+        {
+          tool: "github",
+          isError: false,
+          text: '{"ok":false,"code":"provider_error","message":"Connect a GitHub App first"}',
+        },
+      ],
+      owners: {},
+    },
+  }),
+  baseline: (observation) => {
+    expect(observation.results).toEqual([
+      {
+        tool: "github",
+        isError: false,
+        text: expect.stringContaining('"kind":"pull_request","number":8'),
+      },
+    ]);
+    expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
+  },
 });
 
 forEachHome("the mcp tool lists and calls a server connected in owner", async (home) => {
@@ -247,4 +313,28 @@ forEachHome("the mcp tool lists and calls a server connected in owner", async (h
   await home.start("Use the MCP server", { answer: "Used it" });
 
   return { results: await home.toolResults() };
+}, {
+  expectedGap: () => ({
+    reason:
+      "the MCP servers are owner's storage (`mcp:servers`, McpConnections(ctx.storage) in agent.ts), so a session object's prompt catalog and its `mcp` tool see no servers: search() finds nothing and a call fails with UnknownTool",
+    expect: {
+      results: [
+        { tool: "mcp", isError: false, text: "[]" },
+        {
+          tool: "mcp",
+          isError: true,
+          text: "UnknownTool: Unknown tool 'parity.create_issue'.",
+        },
+      ],
+    },
+  }),
+  baseline: (observation) =>
+    expect(observation.results).toEqual([
+      {
+        tool: "mcp",
+        isError: false,
+        text: expect.stringContaining("tools.parity.create_issue"),
+      },
+      { tool: "mcp", isError: false, text: 'Created {"title":"Parity issue"} via create_issue' },
+    ]),
 });

@@ -90,6 +90,9 @@ export class Home {
    */
   parentConversationId = "";
 
+  /** The session's local conversation id in the object hosting it (its own Pi integer). */
+  localId = "";
+
   private readonly requests: ModelRequest[] = [];
   private hosting: DurableObjectStub<Agent> | undefined;
 
@@ -150,6 +153,15 @@ export class Home {
     this.publicId = spawned.id;
     this.hosting =
       this.home === "owner" ? this.owner : env.AGENT.getByName(sessionObjectName(spawned.id));
+    this.localId =
+      this.home === "owner"
+        ? this.publicId
+        : String(
+            await runInDurableObject(
+              this.hosting,
+              (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
+            ),
+          );
 
     await this.settled(options.answer);
   }
@@ -328,16 +340,9 @@ export class Home {
 
   /** The session's local conversation id in the object that hosts it (its own Pi integer). */
   async localConversationId(): Promise<string> {
-    if (this.home === "owner") return this.publicId;
+    if (this.localId === "") throw new Error("call start() before reading the local id");
 
-    const adopted = await runInDurableObject(
-      this.stub,
-      (agent) => agent["adopted"] as { conversation: number } | undefined,
-    );
-
-    if (adopted === undefined) throw new Error("the session object adopted no conversation");
-
-    return String(adopted.conversation);
+    return this.localId;
   }
 
   /** The parent's conversation id in `owner`: the id its sandbox and branch were named by. */
@@ -618,8 +623,11 @@ const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
  * "2" in a transcript.
  */
 export function normalise(home: Home, observation: Observation): Observation {
+  // The session's own id in every form: its public id, and the local conversation id its own
+  // object names it by (the id `owner` would record for a local session of the same number).
   const ids: [string, string][] = [
     [home.publicId, "<self>"],
+    [home.localId, "<self>"],
     [home.parent, "<parent>"],
   ];
 
@@ -651,6 +659,19 @@ export function normalise(home: Home, observation: Observation): Observation {
       .replace(/\b\d{13}\b/g, "<ms>")
       .replace(ISO_TIME, "<time>");
   }) as Observation;
+}
+
+/**
+ * A scenario's own named fact about an id `owner` stored: which session it names. It is compared
+ * instead of the id itself, because the same session is a UUID in one home and a small integer in
+ * the other — and a bare number is not normalised, since a count is not an id.
+ */
+export function whoIs(home: Home, value: unknown): "the session" | "the parent" | "another session" {
+  const id = String(value);
+
+  if (id === home.publicId || id === home.localId) return "the session";
+
+  return id === home.parent ? "the parent" : "another session";
 }
 
 function walk(value: unknown, text: (value: string) => string): unknown {
