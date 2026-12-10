@@ -67,7 +67,9 @@ export interface OwnerServices {
    * reading or writing its own empty per-object store. In role `owner` this is the store's own
    * method, called directly and with nothing added; a session object's call is
    * `owner.ownerAutomations` with the public id it was spawned under, whose records `owner` checks
-   * before it acts (agent.ts).
+   * before it acts (agent.ts). A claim it cannot confirm is tagged in that answer, and the
+   * forwarding seam raises it as the tool's own refusal, so the call fails rather than succeeding
+   * with an `{error}` result.
    */
   automations(input: AutomationToolInput): Promise<AutomationToolResult>;
   /**

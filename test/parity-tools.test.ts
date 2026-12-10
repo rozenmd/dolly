@@ -7,6 +7,10 @@ import { AutomationIndex } from "../src/automations";
 import { AUTOMATION_TOOL_REFUSAL } from "../src/automation-tool";
 import { parseSessionMessage } from "../src/child-report-message";
 import { Snapshot } from "../src/transcript";
+import { homeKey } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
+import { sessionOriginKey } from "../src/session-origin";
+import type { PublicSessionId } from "../src/session-id";
 import {
   expiredCredential,
   forEachHome,
@@ -291,16 +295,7 @@ forEachHome(
 
     await home.start("List the automations", { answer: "Refused" });
 
-    return {
-      results: await toolFacts(home),
-      // The same call, straight to the RPC the tool forwards with: `owner` checks the claim against
-      // its own records, so the parent id it recorded for this worker refuses even though the tool
-      // never reached it. An id it never minted refuses too.
-      claims: {
-        worker: await home.owner.ownerAutomations(home.publicId, { action: "list" }),
-        unknown: await home.owner.ownerAutomations("abcdefgh12345678", { action: "list" }),
-      },
-    };
+    return { results: await toolFacts(home) };
   },
   {
     baseline: (observation) => {
@@ -311,13 +306,78 @@ forEachHome(
           text: expect.stringContaining(AUTOMATION_TOOL_REFUSAL),
         },
       ]);
-      expect(observation.claims).toEqual({
-        worker: { error: AUTOMATION_TOOL_REFUSAL },
-        unknown: { error: AUTOMATION_TOOL_REFUSAL },
-      });
     },
   },
 );
+
+/**
+ * The claim `owner` checks on the forwarded call: a public id it cannot confirm as one of its own
+ * web session objects is tagged as refused, and the forwarding seam raises it as the tool's own
+ * error rather than a successful `{error}` answer.
+ */
+it("refuses an automations claim owner cannot confirm", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  home.script(scripted([{ say: "Ready" }]));
+
+  await home.start("Say ready", { answer: "Ready" });
+
+  // A spawned worker in its own object: `owner` has a home and a parent record for it, and no web
+  // origin.
+  expect(await home.owner.ownerAutomations(home.publicId, { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+
+  // A real session `owner` minted itself, but hosted in `owner`: it has no home record at all.
+  expect(await home.owner.ownerAutomations(home.parent, { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+
+  // An id of the right shape it never minted.
+  expect(await home.owner.ownerAutomations("abcdefgh12345678", { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+}, 60_000);
+
+/**
+ * A claim `owner` cannot confirm fails the tool exactly as the tool's own refusal does: the
+ * forwarding seam raises owner's `refused` tag as the tool's own error, so the call is a failed
+ * tool result rather than a successful `{error}` answer.
+ */
+it("fails the automations tool when owner cannot confirm the session's claim", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  home.script(
+    scripted([
+      { say: "Ready" },
+      { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+      { say: "Refused" },
+    ]),
+  );
+
+  await home.startWeb("Say ready", { answer: "Ready" });
+
+  // The object still holds the web session it adopted; `owner`'s own record of that creation is
+  // gone, so the id the tool forwards can no longer be confirmed.
+  await runInDurableObject(home.owner, (_, state) =>
+    // SAFETY: `startWeb` set `publicId` from the id `createWebSession` minted, a `PublicSessionId`.
+    state.storage.delete(sessionOriginKey(home.publicId as PublicSessionId)),
+  );
+
+  await home.prompt("List the automations", { answer: "Refused" });
+
+  expect(await toolFacts(home)).toEqual([
+    {
+      tool: "automations",
+      isError: true,
+      text: expect.stringContaining(AUTOMATION_TOOL_REFUSAL),
+    },
+  ]);
+}, 60_000);
 
 /**
  * Every action of the automations tool, from a web session in each home, against the one store
@@ -479,9 +539,10 @@ it("keeps a session object's own automations store empty", async () => {
 
 /**
  * `owner`-hosted sessions are unchanged: the tool calls the store's own method, exactly as it did
- * before the borrow existed, and makes no RPC. A session object makes exactly one per tool call.
+ * before the borrow existed, and makes no RPC. A session object makes exactly one per tool call,
+ * and `owner` reads the claim in one batched three-key `get` inside it.
  */
-it("takes no owner RPC from a session hosted in owner, and one per call from a session object", async () => {
+it("takes no owner RPC from a session hosted in owner, and one claim read per call from a session object", async () => {
   // The owner home: one tool call, and the method a session object's RPC would reach is never
   // entered — the store is called directly.
   await prepare("owner");
@@ -518,12 +579,31 @@ it("takes no owner RPC from a session hosted in owner, and one per call from a s
 
   adopted.script(
     scripted([
+      { say: "Ready" },
       { call: { name: "automations", arguments: () => ({ action: "list" }) } },
       { say: "Listed" },
     ]),
   );
 
-  await adopted.startWeb("List the automations", { answer: "Listed" });
+  // Create and settle the session first, so the measured call is the tool's alone.
+  await adopted.startWeb("Say ready", { answer: "Ready" });
+
+  // The keys the claim check reads, as `owner` stores them: the home it minted, the parent record
+  // a spawn would have written (absent here), and the web origin it wrote.
+  const claim = [
+    homeKey(adopted.publicId),
+    remoteParentKey(adopted.publicId),
+    // SAFETY: `startWeb` set `publicId` from the id `createWebSession` minted, a `PublicSessionId`.
+    sessionOriginKey(adopted.publicId as PublicSessionId),
+  ];
+
+  const reads = await runInDurableObject(adopted.owner, (_, state) =>
+    vi.spyOn(state.storage, "get"),
+  );
+
+  reads.mockClear();
+
+  await adopted.prompt("List the automations", { answer: "Listed" });
 
   expect(await toolFacts(adopted)).toEqual([
     {
@@ -533,7 +613,22 @@ it("takes no owner RPC from a session hosted in owner, and one per call from a s
     },
   ]);
   expect(rpc).toHaveBeenCalledTimes(1);
+  expect(batchedReads(reads, claim)).toBe(1);
 }, 120_000);
+
+/** How many of a storage `get` spy's calls read exactly `keys` in one batch. */
+function batchedReads(
+  spy: { mock: { calls: readonly unknown[][] } },
+  keys: readonly string[],
+): number {
+  return spy.mock.calls.filter((call) => {
+    const [read] = call;
+
+    return (
+      Array.isArray(read) && read.length === keys.length && keys.every((key) => read.includes(key))
+    );
+  }).length;
+}
 
 /** The tool results a scenario reported, as the fact the baselines assert on. */
 function observedToolFacts(
@@ -552,9 +647,8 @@ function observedToolFacts(
   );
 }
 
-/** The ids of the automations the tool created, in the order the provider first saw them. */ function automationIds(
-  home: Home,
-): string[] {
+/** The ids of the automations the tool created, in the order the provider first saw them. */
+function automationIds(home: Home): string[] {
   const ids: string[] = [];
 
   for (const request of home.modelRequests)
