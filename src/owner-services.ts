@@ -8,6 +8,7 @@ import type { McpGrant, McpServerBinding } from "./mcp";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
+import type { RowOrigin } from "./session-facts";
 
 /** What a session object asks `owner` for and gets no answer to yet. */
 export const NOT_IN_A_SESSION = "Not available in a session object yet";
@@ -83,6 +84,14 @@ export interface OwnerServices {
    * session object credits the same person on its commits. Null before anyone has signed in.
    */
   coauthor(): Promise<GitIdentity | null>;
+  /**
+   * The half of this session's sidebar row only `owner` can decide (session-facts.ts's `RowOrigin`):
+   * the parent it recorded when it minted the session's home, whether that parent is the chief of
+   * staff, and the workspace a row under any other parent joins. Read once per session-object
+   * instance and kept in memory, never stored: it is not a secret, and it is `owner`'s record to
+   * answer, so nothing but the answer travels.
+   */
+  rowOrigin(publicId: string): Promise<RowOrigin>;
 }
 
 /**

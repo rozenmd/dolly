@@ -189,10 +189,10 @@ const session = (c: Context<{ Bindings: Env }>) =>
  *
  * Nothing routes through this any more: `refusedRoutes` is empty, because every `/api/sessions/:id…`
  * route is served by the object that hosts the session (`agentFor`/`routedRead`/`routedWrite`, and
- * `factsRoutes` for the row `owner` keeps from the facts a session pushed). It is kept, and pinned
- * to `refusedRoutes` by the route-walk test, so a route that ever has to stay on `owner` gets the
- * plain 409 instead of describing a different conversation with the same local id. It asks `owner`
- * nothing while no home exists (session-home.ts).
+ * `sessionRow` for the row). It is kept, and pinned to `refusedRoutes` by the route-walk test, so a
+ * route that ever has to stay on `owner` gets the plain 409 instead of describing a different
+ * conversation with the same local id. It asks `owner` nothing while no home exists
+ * (session-home.ts).
  */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");
@@ -727,12 +727,11 @@ app.get("/api/debug/rows/:id", (c) =>
 );
 
 /**
- * Empty: with this change and the ones beside it, no `/api/sessions/:id…` route reads `owner`'s copy
- * of a session any more. A homed session answers its own transcript, history, prompts, messages and
- * abort, the sidebar choices it owns (a rename, archive, "keep in sidebar", a pin, a seen mark, the
- * model settings), its child registry (the parent's own document; api.ts's `children`), and its
- * queue with its order, scheduler, CI wait and workspace (api.ts). `owner` serves the list row from
- * the facts the session pushed here (`factsRoutes`).
+ * Empty: no `/api/sessions/:id…` route reads `owner`'s copy of a session any more. A homed session
+ * answers its own transcript, history, prompts, messages and abort, the sidebar choices it owns (a
+ * rename, archive, "keep in sidebar", a pin, a seen mark, the model settings), its child registry
+ * (the parent's own document; api.ts's `children`), its sidebar row, and its queue with its order,
+ * scheduler, CI wait and workspace (api.ts).
  *
  * The list and the middleware below are kept as the seam the route-walk test pins: a route that ever
  * needs to stay on `owner` goes here, and a refusal never parses a body or reaches the control
@@ -744,16 +743,16 @@ app.get("/api/debug/rows/:id", (c) =>
 export const refusedRoutes: readonly (readonly [string, string])[] = [];
 
 /**
- * The per-session routes `owner` serves from the facts a homed session pushed to it (its session
- * object reports `sessionFacts`, and `owner.remoteSessionRow` answers with what it stored), never
- * from `owner`'s own records: a row that is safe for a session whose conversation lives elsewhere.
- * A homed session with no facts yet answers not-found, which is a different answer from `owner`'s
- * row for the local conversation that shares its id.
+ * Empty: the row route was the last one `owner` answered from the facts a homed session pushed to it
+ * (`remoteSessionRow`), and the object that hosts a session now answers it itself (`sessionRow` in
+ * agent.ts, routed in api.ts), applying `owner`'s half of the row to the conversation it adopted.
+ * `owner.remoteSessionRow` is kept as that path's reference answer, not as a route.
  *
- * While nothing is homed the route costs the same gate check the refusal middleware makes and then
- * `owner`'s own row, exactly as before (`sessionRow` in api.ts).
+ * Kept as the table the route-walk test pins, beside `refusedRoutes`: a route that has to be served
+ * from `owner`'s copy of a session's pushed facts goes here. While nothing is homed the row costs
+ * the same gate check every per-session read makes and then `owner`'s own row, exactly as before.
  */
-export const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
+export const factsRoutes: readonly (readonly [string, string])[] = [];
 
 for (const [method, path] of refusedRoutes)
   app.on(method, path, async (c, next) => {
@@ -1105,10 +1104,13 @@ app.get("/api/sessions/:id/prompts", (c) =>
 );
 
 /**
- * One row, for a deep link into a scope the sidebar has not loaded yet. `sessionRow` (api.ts) asks
- * the gate which object owes it: a session without a home gets `owner`'s row, as before; a homed one
- * gets the row its own object pushed to `owner` (`factsRoutes` in index.ts), and not-found until its
- * first facts arrive — never `owner`'s row for the local conversation that shares its id.
+ * One row, for a deep link into a scope the sidebar has not loaded yet. `sessionRow` (api.ts) reads
+ * through the object that serves the session (`routedRead`): a session without a home gets `owner`'s
+ * row, exactly as before; a homed one gets the row its own object builds from the conversation it
+ * adopted, never `owner`'s row for the local conversation that shares its id.
+ *
+ * Access is unchanged: this route sits behind the same `/api/*` middleware as every other one
+ * (Cloudflare Access, then the signed-in owner), because only the call inside it moved.
  */
 app.get("/api/sessions/:id/row", (c) =>
   handle(
