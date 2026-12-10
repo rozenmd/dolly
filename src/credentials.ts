@@ -21,7 +21,29 @@ export class Account extends Context.Service<
 
 export class Credentials implements CredentialStore {
   private readonly permit = Semaphore.makeUnsafe(1);
-  constructor(readonly storage: DurableObjectStorage) {}
+  constructor(
+    readonly storage: DurableObjectStorage,
+    /**
+     * Called before and after every write of a credential, so a redaction list `owner` keeps in
+     * memory (redaction-secrets.ts) is never missing a secret this object has stored. Defaults to
+     * nothing: a store built outside `owner` has no list to keep.
+     */
+    private readonly changed: () => void = () => {},
+  ) {}
+
+  /**
+   * Run a credential write, dropping the redaction list on both sides: the first so a list being
+   * loaded now is not kept, the second so one loaded while the write was in flight is not either.
+   */
+  private async write<A>(write: () => Promise<A>): Promise<A> {
+    this.changed();
+
+    try {
+      return await write();
+    } finally {
+      this.changed();
+    }
+  }
 
   locked<A, E, R>(effect: Effect.Effect<A, E, R>) {
     return this.permit.withPermit(effect);
@@ -34,11 +56,15 @@ export class Credentials implements CredentialStore {
   );
 
   put = Effect.fn("Account.put")((providerId: string, credential: Credential) =>
-    attempt("credential.write", () => this.storage.put(`credential:${providerId}`, credential)),
+    attempt("credential.write", () =>
+      this.write(() => this.storage.put(`credential:${providerId}`, credential)),
+    ),
   );
 
   remove = Effect.fn("Account.remove")((providerId: string) =>
-    attempt("credential.delete", () => this.storage.delete(`credential:${providerId}`)),
+    attempt("credential.delete", () =>
+      this.write(() => this.storage.delete(`credential:${providerId}`)),
+    ),
   );
 
   // Pi requires a Promise-based CredentialStore. Run only at that interop boundary.
