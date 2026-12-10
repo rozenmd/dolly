@@ -447,6 +447,7 @@ import {
   FALLBACK_ENTRY,
 } from "./model-defaults";
 import { BorrowedCredentials, type OwnerServices } from "./owner-services";
+import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
@@ -838,6 +839,8 @@ export class Agent extends DurableObject<Env> {
   private adopted: AdoptedSession | undefined;
   /** Credentials, settings and secrets: `owner`'s own, or a session object's RPC to it. */
   private readonly ownerServices: OwnerServices;
+  /** `owner`'s GitHub App state, borrowed and cached in memory (role `session` only). */
+  private readonly borrowedGitHub: BorrowedGitHubState | undefined;
   private harness!: Harness;
   /** Counts the SQLite rows this object reads and writes, by caller and statement shape. */
   private readonly rows: RowsMeter;
@@ -1237,6 +1240,10 @@ export class Agent extends DurableObject<Env> {
     this.credentials = new Credentials(ctx.storage);
     this.ownerServices =
       this.role === "owner" ? this.localOwnerServices() : this.remoteOwnerServices();
+    this.borrowedGitHub =
+      this.role === "owner"
+        ? undefined
+        : new BorrowedGitHubState(() => this.ownerServices.github());
     this.papercuts = new Papercuts(this.rows.sql);
     this.webPages = new WebPages(this.rows.sql);
     this.transcripts = new TranscriptIndex(this.rows.sql, {
@@ -1265,7 +1272,7 @@ export class Agent extends DurableObject<Env> {
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
-      GitHub.layer(ctx.storage, env),
+      GitHub.layer(ctx.storage, env, this.borrowedGitHub),
       GitHubAuth.layer(ctx.storage),
     );
     this.slackServices = SlackHostService.layer({
@@ -1381,12 +1388,22 @@ export class Agent extends DurableObject<Env> {
       ],
       goModels: async () =>
         goModelList(await Effect.runPromise(readGoModels(this.ctx.storage))).models,
+      github: () => readGitHubAppState(this.ctx.storage),
+      coauthor: () =>
+        Effect.runPromise(
+          Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
+            Effect.map(Option.match({ onNone: () => null, onSome: githubNoreplyIdentity })),
+            Effect.orElseSucceed(() => null),
+            Effect.provide(this.services),
+          ),
+        ),
     };
   }
 
   /**
    * `OwnerServices` in role `session`: RPC to the control plane, the only object that holds the
-   * credentials, the model settings, the redaction secrets and the account's Go allowlist.
+   * credentials, the model settings, the redaction secrets, the account's Go allowlist and the
+   * GitHub App.
    */
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
@@ -1398,7 +1415,22 @@ export class Agent extends DurableObject<Env> {
       secrets: () => owner().ownerSecrets(),
       titleSecrets: () => owner().ownerTitleSecrets(),
       goModels: () => owner().ownerGoModels(),
+      github: () => owner().ownerGitHub(),
+      coauthor: () => owner().ownerCoauthor(),
     };
+  }
+
+  /**
+   * The ingress URL `owner` stores. `owner` reads its own key; a session object reads the borrowed
+   * App state (`github:ingress` names the App's webhook, which preview WebSocket tickets route
+   * through), so it never needs a copy of it.
+   */
+  private async githubIngress(): Promise<string | undefined> {
+    if (this.borrowedGitHub === undefined) return this.ctx.storage.get<string>("github:ingress");
+
+    const value = (await this.borrowedGitHub.read())["github:ingress"];
+
+    return Schema.is(Schema.String)(value) ? value : undefined;
   }
 
   // ── Session objects (inert foundation) ──
@@ -2995,6 +3027,20 @@ export class Agent extends DurableObject<Env> {
     return this.localOwnerServices().goModels();
   }
 
+  /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
+  ownerGitHub() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().github();
+  }
+
+  /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
+  ownerCoauthor() {
+    this.ownerOnly();
+
+    return this.localOwnerServices().coauthor();
+  }
+
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
     // The one session this object hosts, if it has adopted it: every start reads it back, so an
     // evicted object still knows which conversation is its own.
@@ -3835,7 +3881,7 @@ export class Agent extends DurableObject<Env> {
             const { token } = await sandbox.previewCapability();
             const hostname = `preview-${crypto.randomUUID()}.test`;
             // The page's WebSockets connect through the ingress Worker (preview-socket.ts).
-            const ingress = await this.ctx.storage.get("github:ingress");
+            const ingress = await this.githubIngress();
 
             const sockets = previewSocketOrigin(
               Schema.is(Schema.String)(ingress) ? ingress : undefined,
@@ -5263,8 +5309,8 @@ export class Agent extends DurableObject<Env> {
         const now = yield* Clock.currentTimeMillis;
         const harnessAt = wake.active ? Math.min(now + 60_000, wake.at ?? Infinity) : wake.at;
 
-        // Automations and the list table are `owner`'s: a session object keeps neither, so its
-        // alarm holds only its own harness wake, fallback return and (never armed) draft sweep.
+        // Automations, the list table and the draft sweep are `owner`'s: a session object keeps
+        // none of them, so its alarm holds only its own harness wake and retries.
         const automationAt =
           this.role === "owner"
             ? Math.min(this.automationWake ?? Infinity, ...this.automationSaves.values())
@@ -5296,7 +5342,9 @@ export class Agent extends DurableObject<Env> {
           fallbackAt,
           factsAt,
           failedAt,
-          this.draftWatchAt,
+          // Only `owner` advances this deadline; a session object must never keep waking for one
+          // it cannot clear (see the open_pull_request bookkeeping).
+          this.role === "owner" ? this.draftWatchAt : Infinity,
         );
 
         yield* at === Infinity
@@ -5388,15 +5436,12 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** The person agent commits credit: this instance's single owner, at their GitHub noreply address. */
+  /**
+   * The person agent commits credit: the signed-in owner, at their GitHub noreply address, read
+   * from `owner` itself in a session object (owner-services.ts).
+   */
   private commitCoauthor() {
-    return Effect.runPromise(
-      Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
-        Effect.map(Option.match({ onNone: () => null, onSome: githubNoreplyIdentity })),
-        Effect.orElseSucceed(() => null),
-        Effect.provide(this.services),
-      ),
-    );
+    return this.ownerServices.coauthor();
   }
 
   /** Bot author and committer plus the owner co-author, for sandbox commands that may commit. */
@@ -5435,6 +5480,8 @@ export class Agent extends DurableObject<Env> {
     );
   }
   githubConfigureAccounts(input: typeof GitHubAccounts.Type) {
+    this.ownerOnly();
+
     return this.githubRun(
       Schema.decodeUnknownEffect(GitHubAccounts)(input).pipe(
         Effect.orDie,
@@ -5465,6 +5512,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   githubEnrollRepository(repository: string, remove: boolean) {
+    this.ownerOnly();
+
     if (remove)
       return this.githubRun(
         Effect.flatMap(GitHub, (github) => github.removeRepository(repository)),
@@ -5578,9 +5627,13 @@ export class Agent extends DurableObject<Env> {
     return this.githubRun(Effect.flatMap(GitHubAuth, (auth) => auth.signOut(token)));
   }
   githubConfigureIngress(url: string) {
+    this.ownerOnly();
+
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.configureIngress(url)));
   }
   githubStart(input: typeof GitHubSetup.Type, origin: string) {
+    this.ownerOnly();
+
     return this.githubRun(
       Schema.decodeUnknownEffect(GitHubSetup)(input).pipe(
         Effect.orDie,
@@ -5594,6 +5647,8 @@ export class Agent extends DurableObject<Env> {
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.manifest(state)));
   }
   githubComplete(state: string, code: string) {
+    this.ownerOnly();
+
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.complete(state, code)));
   }
   githubExecute(
@@ -5743,6 +5798,8 @@ export class Agent extends DurableObject<Env> {
       reply.ok &&
       reply.result.kind === "pull_request"
     ) {
+      const nextDraftWatch = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+
       // Record before returning: workspace RPCs need not produce transcript entries,
       // and a long conversation may outlive the historical transcript scan window.
       await this.ctx.storage.put({
@@ -5753,9 +5810,13 @@ export class Agent extends DurableObject<Env> {
         },
         // The other direction, for handing the PR's review findings back to this session.
         [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
-        "draft-watch:next": Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL),
+        // The draft sweep is `owner`'s. A session object runs no sweep, and a deadline it can never
+        // advance would keep waking its own alarm, so only `owner` stores and schedules one.
+        ...(this.role === "owner" && { "draft-watch:next": nextDraftWatch }),
       });
-      this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+
+      if (this.role === "owner") this.draftWatchAt = nextDraftWatch;
+
       await Effect.runPromise(this.arm(this.harness.wake()));
       await this.draftWatch().opened({
         repository: input.operation.repository,
@@ -6040,9 +6101,7 @@ export class Agent extends DurableObject<Env> {
   slackStatus(publicBaseUrl: string) {
     return this.githubRun(
       Effect.gen({ self: this }, function* () {
-        const ingress = yield* attempt("github.ingress.read", () =>
-          this.ctx.storage.get<string>("github:ingress"),
-        );
+        const ingress = yield* attempt("github.ingress.read", () => this.githubIngress());
 
         // Opening Slack settings records the web origin that session links in Slack point to.
         yield* rememberPublicBaseUrl(this.ctx.storage, publicBaseUrl);
