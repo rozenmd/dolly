@@ -1258,6 +1258,33 @@ it("sends static headers and a User-Agent on every request to a server that requ
   );
 });
 
+it("remembers a borrowed access token for redaction whatever its length", async () => {
+  // A server may issue a short access token; the header floor (MIN_SECRET_LENGTH) must not apply to
+  // it, or the token would reach a session object's stored transcript and its next model request.
+  await saveOwnerMcp({
+    servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer short-header-key") },
+    auth: {
+      serverId: "linear-1",
+      epoch: 0,
+      serverUrl: `${LINEAR}/mcp`,
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${LINEAR}/authorize`, token: `${LINEAR}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: { accessToken: "ab", expiresAt: Date.now() + 3_600_000 },
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  });
+
+  const { store } = borrowedStore();
+
+  // `secrets()` is memory only (no RPC of its own), so the copy is read once first.
+  await store.scope();
+
+  await expect(store.secrets()).resolves.toEqual(expect.arrayContaining(["ab"]));
+});
+
 it("doesn't blame static headers for the 401 an OAuth server gives a status check without its grant", async () => {
   network(oauthServer(LINEAR));
   await call("/connections/mcp", "POST", {

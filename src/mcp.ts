@@ -225,6 +225,18 @@ export type InheritedMcpScope = false | { allow?: readonly string[] };
 export type McpServerBinding = Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">;
 
 /**
+ * A binding as it arrives at an RPC boundary: the three fields {@link sameServer} compares, as a
+ * schema. A caller's arguments are not typed at runtime, so `owner` decodes a refresh request
+ * before comparing anything — a malformed binding must answer "no grant", never throw inside
+ * `owner`.
+ */
+export const McpServerBindingSchema = Schema.Struct({
+  serverId: Schema.String,
+  epoch: Schema.Number,
+  serverUrl: Schema.String,
+});
+
+/**
  * What a session object is told when it tries to change MCP servers or a grant: Settings is the
  * only writer, because only there does the owner see and confirm what is saved and signed in to.
  */

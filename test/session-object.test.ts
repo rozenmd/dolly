@@ -21,7 +21,7 @@ import { NOT_IN_A_SESSION } from "../src/owner-services";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { AutomationRunDoc } from "../src/automations";
 import { GitHubThreads } from "../src/github-inbox";
-import { MCP_SETTINGS_READ_ONLY, type McpServerEntry } from "../src/mcp";
+import { MCP_SETTINGS_READ_ONLY, type McpServerBinding, type McpServerEntry } from "../src/mcp";
 import type { BorrowedMcpStore } from "../src/mcp-borrowed";
 import type { Agent } from "../src/agent";
 
@@ -1674,6 +1674,29 @@ it("adds mcp to a worker adopted before it was offered, and leaves a read-only o
     ),
   ).toEqual(["shell", "read_file"]);
 }, 40_000);
+
+it("answers no grant for a binding that is not one, instead of throwing in owner", async () => {
+  await saveOwnerServer();
+
+  const { publicId, stub } = spawned();
+
+  await adopt(stub, publicId);
+
+  // Nothing about an RPC's arguments is typed at runtime: a binding with the wrong shapes is
+  // refused at `owner`'s boundary rather than reaching `sameServer` and throwing inside `owner`
+  // (which a worker would see as a failed refresh, not as "no grant").
+  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; the fields the types
+  // require are the wrong shapes on purpose, which is the boundary this test is about.
+  const malformed = JSON.parse(
+    '{"serverId":42,"epoch":"soon","serverUrl":null}',
+  ) as McpServerBinding;
+
+  expect(await owner().ownerMcpRefresh(publicId, "linear", malformed)).toBeUndefined();
+
+  // Refused before anything is read or refreshed: no refresh was counted, and the server's token
+  // endpoint was never reached.
+  expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(0);
+}, 20_000);
 
 it("refuses every MCP write in a session object, and changes nothing in either object", async () => {
   await saveOwnerServer();
