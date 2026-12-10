@@ -42,8 +42,9 @@ export type SessionObjectsSetting = {
 export function storedSessionObjects(
   stored: boolean | SessionObjectsSetting | undefined,
 ): SessionObjectsSetting {
-  if (typeof stored === "boolean") return { enabled: stored };
   if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
 
   return {
     enabled: stored.enabled === true,

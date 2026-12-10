@@ -500,9 +500,11 @@ it("spawns remotely only from listed parents when the setting names an allowlist
   remote.parents = [String(listedConversation)];
 
   let parentLookups = 0;
+
   const deps: CoordinationDeps = {
     publicId: async (id) => {
       parentLookups += 1;
+
       return String(id);
     },
     link: async (id) => `/session/${id}`,
@@ -513,6 +515,7 @@ it("spawns remotely only from listed parents when the setting names an allowlist
     (coordination) => spawnFrom(coordination, listedConversation, "tool:listed"),
     deps,
   );
+
   const fromUnlisted = await withCoordination(
     remote,
     (coordination) => spawnFrom(coordination, unlistedConversation, "tool:unlisted"),
@@ -1429,6 +1432,7 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
           link: async (id) => `/session/${id}`,
           publicId: async (id) => {
             parentLookups += 1;
+
             return String(id);
           },
           remote,

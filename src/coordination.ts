@@ -1298,6 +1298,7 @@ export class Coordination {
     // it has one, names parents by public id: that is resolved only then, so the gate costs one
     // in-memory answer while the setting is off or on for every spawn.
     const remote = this.deps.remote;
+
     const hosted =
       remote !== undefined &&
       (yield* attempt("child.remote", () =>

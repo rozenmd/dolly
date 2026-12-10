@@ -458,8 +458,10 @@ it("reads a stored boolean from before the allowlist existed as on for every spa
 
 it("resolves the parent's public id only when the setting names an allowlist", async () => {
   let asked = 0;
+
   const parent = async () => {
     asked += 1;
+
     return "parent-session";
   };
 
