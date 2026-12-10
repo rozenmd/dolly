@@ -483,7 +483,7 @@ import {
   type OwnerDefaults,
   type OwnerServices,
 } from "./owner-services";
-import { refreshStoredCredential } from "./credential-refresh";
+import { credentialRejected, refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import {
   BORROWED_MCP_TTL_MS,
@@ -2623,6 +2623,13 @@ export class Agent extends DurableObject<Env> {
 
   /** A session object's in-memory copy of the owner's transport, and when it was read. */
   private borrowedTransport?: { at: number; value: ClaudeTransport };
+
+  /**
+   * The session object's borrowed-credential cache, held so a credential the provider rejects can
+   * be dropped from `afterResponse` (`BorrowedCredentials.forget`, owner-services.ts). `owner` has
+   * none: its own paths read its storage directly.
+   */
+  private borrowedCredentials?: BorrowedCredentials;
 
   /** The transport borrow in flight, so request attempts in one window share an RPC. */
   private borrowingTransport?: Promise<ClaudeTransport>;
@@ -6890,9 +6897,15 @@ export class Agent extends DurableObject<Env> {
 
     // Pi reads the credential for each model request from this store: `owner`'s own, or — in a
     // session object, which holds no secrets — the same credentials lent over RPC (owner-services.ts).
+    // The borrowed store keeps a credential in memory for at most a minute, so a turn's requests
+    // do not each ask `owner` for it.
+    const borrowedCredentials =
+      this.role === "owner" ? undefined : new BorrowedCredentials(this.ownerServices);
+
+    this.borrowedCredentials = borrowedCredentials;
+
     const models = createModels({
-      credentials:
-        this.role === "owner" ? this.credentials : new BorrowedCredentials(this.ownerServices),
+      credentials: borrowedCredentials ?? this.credentials,
     });
 
     this.models = models;
@@ -7884,6 +7897,15 @@ export class Agent extends DurableObject<Env> {
 
             const error = message.errorMessage ?? "Model request failed";
             const provider = providerOf(message.model);
+
+            // The provider rejected the credential this request was signed with: drop this session
+            // object's borrowed copy so the next request asks `owner` for its current one instead of
+            // reusing a credential that is no longer good (owner-services.ts `BorrowedCredentials`).
+            // No model or provider switch needs this: the cache is per provider, and a switch uses
+            // another provider's own entry.
+            if (provider !== undefined && credentialRejected(error))
+              this.borrowedCredentials?.forget(provider);
+
             const verdict = provider ? modelError(provider, error) : ({ kind: "other" } as const);
             const piRetries = retriedByPi(message);
 
