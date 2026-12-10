@@ -208,6 +208,7 @@ function counted(spies: {
 /** A web creation, through the owner-only method the later route will call. */
 function createWebSession(input: {
   requestId?: string;
+  model?: string;
   workspace?: { repository: string };
   startedOn?: {
     from: string;
@@ -482,10 +483,11 @@ it("answers a finished repeat with the same session, writes nothing, and republi
   const begin = vi.spyOn(Agent.prototype, "begin");
   const published = vi.spyOn(Agent.prototype, "published");
 
-  const again = created(await createWebSession({ requestId }));
+  const again = created(await createWebSession({ requestId, model: "not-a-model" }));
 
   // The same session, and no second object: one conversation, one home, one claim, and no marker (it
-  // was removed when the first create published).
+  // was removed when the first create published). The body is not read at all: this one names a model
+  // that is not in the catalogue, and the claim still answers before anything validates it.
   expect(again).toBe(first);
 
   const home = sessionObjectNameOf(first);
@@ -591,7 +593,7 @@ it("finishes a create that died after its claim, from its alarm, across a restar
 
   const repaired = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
-  expect(repaired).toBe(0);
+  expect(repaired).toEqual({ unfinished: 0, more: false });
   expect(probesOf(puts, "create-open:")).toBe(1);
   expect(counted(puts)).toEqual({ get: 0, put: 0, list: 1, delete: 0 });
   expect(await conversationsOf(home)).toHaveLength(1);
@@ -695,6 +697,13 @@ it("refuses what a web start in owner refuses, before anything is claimed", asyn
   expect(await owner().createWebSession({ model: "not-a-model" })).toEqual({
     error: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog",
   });
+
+  // A fallback start says which model it moved off, and has to end on the one this session runs on.
+  expect(
+    await createWebSession({
+      startedOn: { from: "gpt-6-sol", to: "claude-sonnet-5-5", returnThinkingLevel: "high" },
+    }),
+  ).toEqual({ error: "A fallback start has to end on the session's own model." });
 
   await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
 
@@ -803,10 +812,21 @@ it("costs owner one bounded list per instance start and nothing per alarm pass",
 
   expect(await removed("owner", `create-open:${publicId}`)).toBe(true);
 
+  // The create finished, so the deadline it set for itself was dropped: the next alarm pass does no
+  // `create-open:` list at all, rather than one for nothing a window later.
+  const settled = await countStorage();
+
+  await runInDurableObject(owner(), (agent) => agent.alarm());
+
+  expect(probesOf(settled, "create-open:")).toBe(0);
+
   const repair = vi.spyOn(Agent.prototype, "adopt");
   const after = await countStorage();
 
-  expect(await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]())).toBe(0);
+  expect(await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
 
   // One bounded read of the marker prefix, no claim read and no facts read: nothing is open, so there is
   // nothing to get. (The list count's total is not asserted: the list table's own maintenance shares this
@@ -840,4 +860,116 @@ it("costs owner one bounded list per instance start and nothing per alarm pass",
   });
 
   expect(probesOf(every, "create-open:")).toBe(1);
+}, 60_000);
+
+it("walks past a page of open markers that cannot drain, so a later one still finishes", async () => {
+  await switchWebOn();
+
+  // Nine creations that all die at their adoption: nine claims, nine open markers, nothing published.
+  const notReady = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  for (let attempt = 0; attempt < 9; attempt += 1)
+    expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
+      error: "the session object is not ready",
+    });
+
+  notReady.mockRestore();
+
+  const markers = (await keysOf("owner")).filter((key) => key.startsWith("create-open:")).sort();
+
+  expect(markers).toHaveLength(9);
+
+  // The first marker's object keeps refusing its setup, so the page it is on never drains: the cursor is
+  // what lets a later pass reach the ninth instead of reading the same eight for ever.
+  const stuck = markers[0]?.slice("create-open:".length);
+
+  if (stuck === undefined) throw new Error("no open marker was written");
+
+  const realAdopt = Agent.prototype.adopt;
+
+  vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: Parameters<Agent["adopt"]>[0],
+  ) {
+    return input.publicId === stuck
+      ? Promise.resolve({ error: "the session object is not ready" })
+      : realAdopt.call(this, input);
+  });
+
+  // One pass reads its page (eight) and stops; the page was full and one creation stayed open, so the
+  // next pass continues after it and finds the ninth.
+  const first = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+
+  expect(first).toEqual({ unfinished: 1, more: true });
+
+  const second = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+
+  expect(second).toEqual({ unfinished: 0, more: false });
+
+  // The ninth is published and its marker gone; the stuck one is still exactly where it was.
+  expect(await removed("owner", markers[0] ?? "")).toBe(false);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([
+    markers[0],
+  ]);
+}, 60_000);
+
+it("answers the row route for a web session as a root row, the same on both paths", async () => {
+  await switchWebOn();
+
+  const publicId = created(await createWebSession({ requestId: crypto.randomUUID() }));
+  const home = sessionObjectNameOf(publicId);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // `GET /api/sessions/:id/row` for a session in its own object: its object builds the row, asking
+  // `owner` for the half only `owner` can decide (`ownerRowOrigin`). A web session has no
+  // `child-parent:`, so the answer is a root: no parent, no workspace of its own — the scope places it,
+  // as it places a local root.
+  const hers = await runInDurableObject(env.AGENT.getByName(home), (agent) =>
+    agent.sessionRow(publicId),
+  );
+
+  const merged = await owner().remoteSessionRow(publicId);
+
+  expect(hers).toBeDefined();
+  expect(hers).toEqual(merged);
+  expect(hers?.id).toBe(publicId);
+  expect(hers?.workspaceId).toBeUndefined();
+  expect(hers?.parentId).toBeUndefined();
+  expect(hers?.sidebarParentId).toBeUndefined();
+}, 60_000);
+
+it("never marks a web session's row as a kept worker, whatever its metadata says", async () => {
+  await switchWebOn();
+
+  const publicId = created(await createWebSession({ requestId: crypto.randomUUID() }));
+  const home = sessionObjectNameOf(publicId);
+  const conversation = await conversationOf(home);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // `kept` is a spawned worker's own "keep in sidebar" choice, and the row builder reads it only for a
+  // session the object marks as spawned. This one writes the choice too — the field a worker's metadata
+  // would carry — so the flag, not the absence of data, is what the assertion holds down.
+  await runInDurableObject(env.AGENT.getByName(home), async (_, state) => {
+    const key = sessionMetadataKey(conversation);
+    const meta = await state.storage.get<SessionMetadata>(key);
+
+    if (meta === undefined) throw new Error("the object wrote no metadata");
+
+    await state.storage.put(key, { ...meta, kept: true });
+  });
+
+  const row = await runInDurableObject(env.AGENT.getByName(home), (agent) =>
+    agent.sessionRow(publicId),
+  );
+
+  expect(row?.kept).toBeUndefined();
+  expect((await owner().remoteSessionRow(publicId))?.kept).toBeUndefined();
 }, 60_000);

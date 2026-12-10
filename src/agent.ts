@@ -1667,6 +1667,9 @@ const WEB_CREATION_REPAIR_MS = 30_000;
  */
 const WEB_CREATION_REPAIR_CLAIMS = 8;
 
+/** What one repair pass did: how many creations stayed unfinished, and whether its page was full. */
+type WebRepairPass = { unfinished: number; more: boolean };
+
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
 
@@ -2027,6 +2030,14 @@ export class Agent extends DurableObject<Env> {
   private draftWatchAt = Infinity;
   /** The open markers this instance could not read, so it says so once and not every window. */
   private readonly unreadableWebClaims = new Set<string>();
+  /**
+   * The open markers this instance wrote and has not finished. The repair's deadline is cleared as
+   * soon as this is empty, so a create that finished leaves no pass behind it; a marker another
+   * instance left is not in here, and the instance-start probe is what finds those.
+   */
+  private readonly webOpen = new Set<string>();
+  /** Where the last repair pass stopped in the marker list, so a page that never drains is still walked. */
+  private webRepairAfter: string | undefined;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
 
@@ -3673,6 +3684,10 @@ export class Agent extends DurableObject<Env> {
    *   batched read of the claim keys it names. With nothing open — the steady state, and the state of
    *   an `owner` that never started a web session this way — a pass is that one bounded list, and no
    *   pass runs at all unless its deadline is due;
+   * - the list is a page, and the pass remembers where it stopped (`webRepairAfter`, in memory): a full
+   *   page continues after its last marker on the next pass, a short one starts at the beginning again.
+   *   A page that never drains — markers whose objects keep refusing — therefore cannot starve a marker
+   *   past it, and the pass says its page was full so the alarm keeps it armed for the next one;
    * - the deadline is set by a create (before its claim is written) and by an instance start that finds
    *   a marker, and it is part of `arm`'s own deadline list, so the end of an alarm pass cannot drop it.
    *   A pass that finds nothing open clears it;
@@ -3680,15 +3695,21 @@ export class Agent extends DurableObject<Env> {
    *   once per instance, never rewritten or deleted, and counted for nobody: it cannot keep the alarm
    *   armed for ever, and a later build can still read it.
    *
-   * It answers how many creations it found and worked on, so the alarm knows whether to try again.
+   * It answers how many creations really stayed unfinished, and whether its page was full, so the
+   * alarm knows whether there is anything left to try again.
    */
-  private async repairWebCreations(): Promise<number> {
+  private async repairWebCreations(): Promise<WebRepairPass> {
     const open = await this.ctx.storage.list<string>({
       prefix: WEB_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
+      ...(this.webRepairAfter !== undefined && { startAfter: this.webRepairAfter }),
     });
 
-    if (open.size === 0) return 0;
+    // A short page is the end of the prefix, so the next pass wraps; a full one continues after it.
+    this.webRepairAfter =
+      open.size < WEB_CREATION_REPAIR_CLAIMS ? undefined : [...open.keys()].at(-1);
+
+    if (open.size === 0) return { unfinished: 0, more: false };
 
     // One batched read of the claims those markers name: the creation is rebuilt from its own record.
     const recorded = await this.ctx.storage.get<unknown>([...open.values()]);
@@ -3718,14 +3739,25 @@ export class Agent extends DurableObject<Env> {
         continue;
       }
 
-      unfinished += 1;
-
       try {
         // The same creation, rebuilt from its own claim: its claim is found, so nothing is written
         // there, and the steps after it converge on the session it minted — including the delete of
-        // this marker, once it has published.
-        await this.createSessionObject(creation);
+        // this marker, once it has published. A refusal is an unfinished creation as much as a throw
+        // is: its marker is still open, so it counts and the alarm stays armed for it.
+        const answered = await this.createSessionObject(creation);
+
+        if ("error" in answered) {
+          this.webOpen.add(marker);
+          unfinished += 1;
+          continue;
+        }
+
+        this.webOpen.delete(marker);
       } catch (error) {
+        // It is still open: a create that finished after this pass cannot be what clears the deadline.
+        this.webOpen.add(marker);
+        unfinished += 1;
+
         // Bounded by the number of open creations and retried at the next window: nothing here can
         // make a session visible wrongly, and an object that is wedged stays unwatched until it
         // answers.
@@ -3736,7 +3768,7 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    return unfinished;
+    return { unfinished, more: open.size === WEB_CREATION_REPAIR_CLAIMS };
   }
 
   /**
@@ -3926,7 +3958,7 @@ export class Agent extends DurableObject<Env> {
     // rebuilt from it: a repeat with the same key is the session it already made, and nothing the
     // caller changed since can move its model, its workspace or its meta. A worker keeps its own
     // input and is matched on the content digest below.
-    const plan = recorded !== undefined && creation.resume ? creation.resume(recorded) : creation;
+    let plan = recorded !== undefined && creation.resume ? creation.resume(recorded) : creation;
 
     // The claim lives as long as the session does, while the parent's registry entry for the child
     // can be pruned: a create that reuses the key for different content is the same conflict the
@@ -3944,16 +3976,40 @@ export class Agent extends DurableObject<Env> {
       return { error: "requestId already used with different content or model" };
 
     if (plan.kind === "web") {
-      // The model's subscription is checked here, inside the per-claim critical section and only on
-      // the branch that is about to claim: a create that already ran answers its id whatever the
-      // caller's credentials say now (`startSession` settles a session's model when it creates it,
-      // and a retry of an existing session does not re-check it), and a first create that could never
-      // run writes nothing. The model itself was decoded by `createWebSession`, before this call.
+      // The body is settled here, inside the per-claim critical section and only on the branch that is
+      // about to claim: a create that already ran answers its id whatever the caller says now
+      // (`startSession` settles a model when it creates a session, and a retry of an existing one does
+      // not re-check it), and a first create that could never run writes nothing. These are the same
+      // refusals in the same words as `startSession`, except for the fallback start, which this path is
+      // the first to be able to receive with a model of its own choosing.
       if (recorded === undefined) {
+        const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(plan.model));
+
+        if (modelId === undefined)
+          return {
+            error: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog",
+          };
+
+        // A start on the fallback says which model it was moved off; one that does not end on the model
+        // this session runs on is not a fallback, and nothing may be claimed for it.
+        if (plan.startedOn !== undefined && plan.startedOn.to !== modelId)
+          return { error: "A fallback start has to end on the session's own model." };
+
         const { connected, goModels } = await Effect.runPromise(this.modelAccess);
-        const unavailable = modelUnavailable(plan.model, connected, goModels);
+        const unavailable = modelUnavailable(modelId, connected, goModels);
 
         if (unavailable) return { error: unavailable };
+
+        // What the claim stores, and what the object adopts, is the model this build knows and the
+        // effort normalised for it once — never the caller's strings.
+        plan = webSessionCreation({
+          claimKey: plan.claimKey,
+          model: modelId,
+          thinkingLevel: normalizeEffort(modelId, plan.thinkingLevel ?? DEFAULT_THINKING_LEVEL),
+          ...(plan.workspace !== undefined && { workspace: plan.workspace }),
+          ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
+          meta: plan.meta,
+        });
       }
 
       // The wake that finishes a web creation this one does not is scheduled **before** its claim is
@@ -3965,6 +4021,8 @@ export class Agent extends DurableObject<Env> {
       // routing gate reads, and the marker that says it is not published yet. Everything after this
       // point is idempotent, and a create that finds its claim and its marker is a repeat of the same
       // session, so nothing here is ever rewritten.
+      if (recorded === undefined) this.webOpen.add(webOpenKey(publicId));
+
       if (recorded === undefined)
         await this.ctx.storage.put({
           [plan.claimKey]: plan.claim(publicId),
@@ -4097,6 +4155,12 @@ export class Agent extends DurableObject<Env> {
     // life; a crash between the publication and this delete costs one idempotent repair pass.
     await this.ctx.storage.delete(webOpenKey(publicId));
 
+    // The deadline this create set for itself is now a pass with nothing to do, unless another marker
+    // this instance wrote is still open: drop it here, and the next alarm pass costs nothing at all.
+    this.webOpen.delete(webOpenKey(publicId));
+
+    if (this.webOpen.size === 0) this.webRepairAt = undefined;
+
     return { publicId };
   }
 
@@ -4159,23 +4223,15 @@ export class Agent extends DurableObject<Env> {
           "An orchestrator in its own session object is not built yet, so this start made nothing.",
       };
 
-    // The model is decoded here (no reads: a value that is not a model is the route's own refusal,
-    // and it names no session that could already exist), and its subscription is checked by the
-    // creator, in the per-claim critical section and only when it is about to claim — the same
-    // refusals in the same words as `startSession`, but a retry of a session that already exists still
-    // answers its id.
-    const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(input.model));
-
-    if (modelId === undefined)
-      return { error: "Select a model from the pinned OpenAI, Anthropic or OpenCode Go catalog" };
-
-    // The effort the session runs at, normalised for that model once, so its claim and its adoption
-    // carry the value the conversation is configured with.
-    const thinkingLevel = normalizeEffort(modelId, input.thinkingLevel ?? DEFAULT_THINKING_LEVEL);
-
+    // Nothing in the body is read before the claim is: the model, its effort and the fallback start are
+    // settled by the creator, inside the per-claim critical section and only on the branch that is
+    // about to claim, so a repeat of a session that already exists answers its id whatever the caller
+    // says now — a model this build does not know included. A first create that could never run is
+    // still refused, in `startSession`'s own words, before anything is written.
+    //
     // The claim may be written before the rest of the creation is: its repair deadline is put in the
     // alarm before that write (`armWebCreationRepair`), so `owner` always finishes it later.
-    return this.createSessionObject(webCreation({ ...input, model: modelId, thinkingLevel }));
+    return this.createSessionObject(webCreation(input));
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
@@ -9298,13 +9354,14 @@ export class Agent extends DurableObject<Env> {
             if (this.webRepairAt !== undefined && this.webRepairAt <= now) {
               this.webRepairAt = undefined;
 
-              const unfinished = yield* Effect.promise(() =>
+              const pass = yield* Effect.promise(() =>
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
-              // Something was still open (or failed again): the next window tries it. A pass that
-              // finished everything stands down until a create schedules its own deadline.
-              if (unfinished > 0) this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
+              // Something was still open, or the page was full and may hide more: the next window
+              // continues it. A pass that finished everything stands down until a create schedules its
+              // own deadline.
+              if (pass.unfinished > 0 || pass.more) this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
             }
           }
 
