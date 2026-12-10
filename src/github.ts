@@ -97,6 +97,12 @@ const App = Schema.Struct({
 
 const Connected = Schema.Struct({ app: App });
 
+/** The webhook profile a session object reads: its senders, never its signing secret. */
+const WebhookAccess = Schema.Struct({
+  senders: WebhookProfile.fields.senders,
+  reviews: WebhookProfile.fields.reviews,
+});
+
 const Pending = Schema.Struct({
   state: Schema.String,
   expires: Schema.Number,
@@ -1403,11 +1409,33 @@ function makeGitHub(
     pruneSnapshots(lastComments, Date.now(), MAX_LAST_COMMENTS);
   };
 
+  /** The allowlist this layer last read, so a borrowed policy change can clear what it built. */
+  let allowedAccounts: readonly string[] | undefined;
+
   // Stored policy is authoritative: absence or an empty list denies every owner.
   const accounts = Effect.gen(function* () {
     const raw = yield* attempt("github.accounts.read", () => storage.get("github:accounts"));
+    const next = raw === undefined ? [] : yield* decode(GitHubAccounts.fields.accounts)(raw);
 
-    return raw === undefined ? [] : yield* decode(GitHubAccounts.fields.accounts)(raw);
+    // A session object borrows this policy from `owner`, which can revoke an account at any time.
+    // Answers built under the old list must not answer for the new one: drop them when it changes.
+    if (storage.refreshBorrowed !== undefined) {
+      const changed =
+        allowedAccounts !== undefined &&
+        (allowedAccounts.length !== next.length ||
+          allowedAccounts.some((account, index) => account !== next[index]));
+
+      if (changed) {
+        tokens.clear();
+        commentSnapshots.clear();
+        lastComments.clear();
+        known = undefined;
+      }
+
+      allowedAccounts = next;
+    }
+
+    return next;
   });
 
   const accountAllowed = Effect.fn("GitHub.accountAllowed")(function* (owner: string) {
@@ -1445,7 +1473,7 @@ function makeGitHub(
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
 
     if (raw === undefined) return { senders: [] };
-    const profile = yield* decode(WebhookProfile)(raw);
+    const profile = yield* decode(WebhookAccess)(raw);
 
     return { senders: profile.senders };
   });
@@ -1499,17 +1527,21 @@ function makeGitHub(
       range,
     );
 
+  /** The refusal every GitHub call gives for a repository owner `owner` has not allowed. */
+  const accountRefusal = (repository: string) =>
+    new OperationError({
+      operation: "github.account",
+      message: `GitHub repository owner is not allowed. Add ${repository.split("/")[0]} to Settings → Accounts dolly can work in. Installing the GitHub App alone does not set this allowlist.`,
+      details: null,
+    });
+
   const tokenFor = Effect.fn("GitHub.token")(function* (
     connected: typeof Connected.Type,
     repository: string,
     scope: "read" | "write" | "code",
   ) {
     if (!(yield* accountAllowed(repository.split("/")[0])))
-      return yield* new OperationError({
-        operation: "github.account",
-        message: `GitHub repository owner is not allowed. Add ${repository.split("/")[0]} to Settings → Accounts dolly can work in. Installing the GitHub App alone does not set this allowlist.`,
-        details: null,
-      });
+      return yield* accountRefusal(repository);
 
     const key = `${repository}:${scope}`;
     const cached = tokens.get(key);
@@ -3280,7 +3312,20 @@ function makeGitHub(
       sweepComments(Date.now());
 
       const page = op.page ?? 1;
-      const held = op.cursor ? commentSnapshots.get(op.cursor) : undefined;
+      let held = op.cursor ? commentSnapshots.get(op.cursor) : undefined;
+      const refresh = storage.refreshBorrowed;
+
+      // A cached page was read under the allowlist of its read. A session object borrows that
+      // policy from `owner`, which can be revoked, so refresh it before serving a page from memory:
+      // a changed list clears the snapshots, and a repository whose account is gone is refused.
+      if (op.cursor && held !== undefined && refresh !== undefined) {
+        yield* attempt("github.borrowed.refresh", () => refresh());
+
+        if (!(yield* accountAllowed(op.repository.split("/")[0])))
+          return yield* accountRefusal(op.repository);
+
+        held = commentSnapshots.get(op.cursor);
+      }
 
       if (
         op.cursor &&

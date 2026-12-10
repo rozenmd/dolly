@@ -1,14 +1,16 @@
-import type * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 /**
  * The GitHub App state a session object borrows from `owner`.
  *
  * The App lives in `owner`'s storage — `github:connected`, `github:accounts`, `github:webhook`,
  * `github:ingress` — beside the enrolled-repository cache under `github:repositories`. A session
- * object is a different Durable Object and cannot read those keys, so `owner` lends them over one
- * owner-only RPC (`OwnerServices.github`, owner-services.ts): a snapshot held in memory for a short
- * while and never written to the session object's storage. `github.ts` decodes the borrowed values
- * with the same schemas and takes the same paths as when it reads them from its own storage.
+ * object is a different Durable Object and cannot read those keys, so `owner` lends it a reduced
+ * snapshot over one owner-only RPC (`OwnerServices.github`, owner-services.ts): the values below,
+ * with the webhook signing secret and the App's client id removed, held in memory for a short while
+ * and never written to the session object's storage. `github.ts` decodes the borrowed values with
+ * the same schemas and takes the same paths as when it reads them from its own storage.
  */
 
 /** The App keys a session object borrows from `owner`, exactly as `owner` stores them. */
@@ -29,13 +31,49 @@ export type GitHubAppState = Readonly<Partial<Record<GitHubAppKey, Schema.Json>>
 export const GITHUB_APP_READ_ONLY = "The GitHub App is read-only in a session object";
 
 /**
- * How long a session object keeps a borrowed snapshot before asking `owner` again: a change made
- * in Settings reaches a session object within this window, and a busy one costs at most one RPC
- * per window rather than one per GitHub read.
+ * How long a session object keeps a borrowed snapshot before asking `owner` again. Two minutes
+ * halves the cost of a GitHub-active session (at most half a wake per minute) while a change made
+ * in Settings still reaches it within two; a cached comment cursor, which may serve a private
+ * conversation, re-reads the policy itself (`github.ts`) rather than waiting the window out.
  */
-export const BORROWED_GITHUB_TTL_MS = 30_000;
+export const BORROWED_GITHUB_TTL_MS = 120_000;
 
 const APP_KEYS: ReadonlySet<string> = new Set(GITHUB_APP_KEYS);
+
+/** The App a session object can use: the key that signs its JWTs, never its client id. */
+const SessionApp = Schema.Struct({
+  id: Schema.Number,
+  slug: Schema.String,
+  pem: Schema.String,
+  owner: Schema.Struct({ login: Schema.String, type: Schema.optional(Schema.String) }),
+});
+
+/** The webhook profile a session object can use: who may command dolly, never the signing secret. */
+const SessionWebhook = Schema.Struct({
+  senders: Schema.Array(Schema.String),
+  reviews: Schema.optional(Schema.Boolean),
+});
+
+/** The snapshot a session object gets: no client id and no webhook signing secret. */
+function withoutSecrets(state: GitHubAppState): GitHubAppState {
+  const connected = Schema.decodeUnknownOption(Schema.Struct({ app: SessionApp }))(
+    state["github:connected"],
+  );
+
+  const webhook = Schema.decodeUnknownOption(SessionWebhook)(state["github:webhook"]);
+
+  return {
+    ...state,
+    ...(Option.isSome(connected) && {
+      // SAFETY: decoded from JSON storage, and every field of the reduced App is JSON.
+      "github:connected": connected.value as Schema.Json,
+    }),
+    ...(Option.isSome(webhook) && {
+      // SAFETY: decoded from JSON storage, and every field of the reduced profile is JSON.
+      "github:webhook": webhook.value as Schema.Json,
+    }),
+  };
+}
 
 /** The App state `owner` holds, read in one batched storage call for the RPC that lends it. */
 export async function readGitHubAppState(storage: DurableObjectStorage): Promise<GitHubAppState> {
@@ -50,7 +88,7 @@ export async function readGitHubAppState(storage: DurableObjectStorage): Promise
     if (value !== undefined) state[key] = value;
   }
 
-  return state;
+  return withoutSecrets(state);
 }
 
 /**
@@ -77,23 +115,33 @@ export class BorrowedGitHubState {
 
     // Concurrent reads of one object share the request in flight; a failed one is not cached, so
     // the next read asks `owner` again rather than serving a stale or empty App.
-    let pending = this.loading;
+    if (this.loading !== undefined) return this.loading;
 
-    if (pending === undefined) {
-      pending = this.load()
-        .then((state) => {
-          this.cached = { at: this.now(), state };
+    return this.reload();
+  }
 
-          return state;
-        })
-        .finally(() => {
-          this.loading = undefined;
-        });
+  /** Read the App state now, ignoring the cached copy: a borrowed policy can be revoked at any time. */
+  async refresh(): Promise<GitHubAppState> {
+    this.cached = undefined;
 
-      this.loading = pending;
-    }
+    return this.reload();
+  }
 
-    return pending;
+  private reload(): Promise<GitHubAppState> {
+    const loading = this.load()
+      .then((state) => {
+        this.cached = { at: this.now(), state };
+
+        return state;
+      })
+      .finally(() => {
+        // `refresh` may have replaced this request with a newer one; only the current clears it.
+        if (this.loading === loading) this.loading = undefined;
+      });
+
+    this.loading = loading;
+
+    return loading;
   }
 }
 
@@ -107,6 +155,11 @@ export interface GitHubStore {
   put<T>(key: string, value: T): Promise<void>;
   put<T>(entries: Record<string, T>): Promise<void>;
   delete(key: string): Promise<boolean>;
+  /**
+   * Read a borrowed App state now, ignoring the cache window; absent in role `owner`, whose own
+   * settings writes already clear the caches built under its policy.
+   */
+  readonly refreshBorrowed?: () => Promise<GitHubAppState>;
 }
 
 /** A session object's view of GitHub's storage: App state from `owner`, everything else local. */
@@ -139,6 +192,9 @@ class BorrowedGitHubStore implements GitHubStore {
   delete = async (): Promise<boolean> => {
     throw new Error(GITHUB_APP_READ_ONLY);
   };
+
+  /** `owner`'s App state, fetched now rather than from the cache window. */
+  readonly refreshBorrowed = () => this.state.refresh();
 }
 
 /**
