@@ -396,7 +396,7 @@ import {
   type RowsAllSession,
   type RowsTotals,
 } from "./rows-meter";
-import { SavedSession, type SessionScope } from "./session-contracts";
+import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -559,6 +559,40 @@ const BORROWED_SECRETS_MS = 60_000;
  * an RPC per use.
  */
 const BORROWED_DEFAULTS_MS = 5_000;
+
+/**
+ * How long a session object reuses the owner's current Claude transport. The `beforeRequest` hook
+ * runs on every model request attempt, so asking `owner` each time put an unbounded RPC on that
+ * path; one answer every few seconds keeps a Settings change within that window.
+ */
+const BORROWED_TRANSPORT_MS = 5_000;
+
+/**
+ * The longest a model request waits for `owner` to report its Claude transport. A slow or wedged
+ * `owner` must not hold a worker's request: past this the last known value is used.
+ */
+const BORROWED_TRANSPORT_TIMEOUT_MS = 1_500;
+
+/**
+ * `call`, or a rejection after `ms` — whichever settles first. A later settlement of `call` is
+ * handled (not an unhandled rejection) and ignored.
+ */
+function bounded<A>(call: Promise<A>, ms: number): Promise<A> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("owner did not answer in time")), ms);
+
+    call.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (reason: Error) => {
+        clearTimeout(timer);
+        reject(reason);
+      },
+    );
+  });
+}
 
 /**
  * A session object's record of a run that ended in error without reporting back:
@@ -1470,6 +1504,40 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
+  /** A session object's in-memory copy of the owner's transport, and when it was read. */
+  private borrowedTransport?: { at: number; value: ClaudeTransport };
+
+  /** The transport borrow in flight, so request attempts in one window share an RPC. */
+  private borrowingTransport?: Promise<ClaudeTransport>;
+
+  /**
+   * The owner's current Claude transport for a model request attempt. Cached for
+   * {@link BORROWED_TRANSPORT_MS} and bounded by {@link BORROWED_TRANSPORT_TIMEOUT_MS}: `owner`
+   * being slow or wedged keeps the last known value rather than delaying the request. A failed or
+   * timed-out attempt is not cached, so the next attempt asks again.
+   */
+  private async borrowClaudeTransport(): Promise<ClaudeTransport> {
+    const cached = this.borrowedTransport;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_TRANSPORT_MS) return cached.value;
+
+    this.borrowingTransport ??= bounded(
+      this.ownerServices.claudeTransport(),
+      BORROWED_TRANSPORT_TIMEOUT_MS,
+    )
+      .then((value) => {
+        this.borrowedTransport = { at: Date.now(), value };
+
+        return value;
+      })
+      .catch(() => this.claudeTransport)
+      .finally(() => {
+        this.borrowingTransport = undefined;
+      });
+
+    return this.borrowingTransport;
+  }
+
   /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
   private localOwnerServices(): OwnerServices {
     return {
@@ -1670,7 +1738,7 @@ export class Agent extends DurableObject<Env> {
     // can be a minute old, so a credential saved or rotated since could slip through. `owner` is
     // the object that persists the row, so it re-redacts every string with its current secrets
     // here rather than trusting the sender's list. Only a push that passed the home check costs it.
-    const secrets = await Effect.runPromise(this.secrets());
+    const secrets = await this.titleSecrets();
     const facts = this.redactFacts(pushed, secrets);
 
     // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
@@ -1718,16 +1786,28 @@ export class Agent extends DurableObject<Env> {
     const text = (value: string) => redact(value, secrets);
     const row = facts.row;
 
+    // Keyed by session-contracts.ts's `SESSION_TEXT_FIELDS`, which a compile-time check keeps in
+    // step with `SavedSession`'s string fields: a new field fails to compile here until it is
+    // masked. Nested text (status, attention detail, the automation name, the pull request) is
+    // handled below, where the struct nests it.
+    const masked = {
+      title: text(row.title),
+      repository: text(row.repository),
+      area: row.area === undefined ? undefined : text(row.area),
+      ref: row.ref === undefined ? undefined : text(row.ref),
+      activity: row.activity === undefined ? undefined : text(row.activity),
+    } satisfies Record<(typeof SESSION_TEXT_FIELDS)[number], string | undefined>;
+
     return {
       ...facts,
       ...(facts.activity !== undefined && { activity: text(facts.activity) }),
       row: {
         ...row,
-        title: text(row.title),
-        repository: text(row.repository),
-        ...(row.area !== undefined && { area: text(row.area) }),
-        ...(row.ref !== undefined && { ref: text(row.ref) }),
-        ...(row.activity !== undefined && { activity: text(row.activity) }),
+        title: masked.title,
+        repository: masked.repository,
+        ...(masked.area !== undefined && { area: masked.area }),
+        ...(masked.ref !== undefined && { ref: masked.ref }),
+        ...(masked.activity !== undefined && { activity: masked.activity }),
         ...(row.status !== undefined && {
           status: { ...row.status, text: text(row.status.text) },
         }),
@@ -2120,7 +2200,7 @@ export class Agent extends DurableObject<Env> {
 
     // `owner` writes the report into the parent's conversation, so it redacts the worker's words
     // and its evidence with the secrets it holds now: the child's own list can be a minute old.
-    const secrets = await Effect.runPromise(this.secrets());
+    const secrets = await this.titleSecrets();
     const now = Date.now();
 
     await parent.commit(async (tx) => {
@@ -2223,7 +2303,7 @@ export class Agent extends DurableObject<Env> {
 
     // The notice is persisted in the parent's conversation: redact the worker's error and its
     // evidence with `owner`'s current secrets, not the possibly stale list the child sent with.
-    const secrets = await Effect.runPromise(this.secrets());
+    const secrets = await this.titleSecrets();
 
     const notice = await this.coordination.notifyRemoteParentOfFailedRun({
       parent: parent.id,
@@ -3138,6 +3218,7 @@ export class Agent extends DurableObject<Env> {
    */
   ownerRefreshCredential(providerId: string) {
     this.ownerOnly();
+    this.rows.count("ownerServices.refresh");
 
     return refreshStoredCredential(this.credentials, providerId);
   }
@@ -3165,16 +3246,22 @@ export class Agent extends DurableObject<Env> {
    */
   ownerClaudeTransport(): ClaudeTransport {
     this.ownerOnly();
+    this.rows.count("ownerServices.claudeTransport");
 
     return this.claudeTransport;
   }
 
-  /** `OwnerServices.secrets` for a session object: the redaction list, and nothing else. */
+  /**
+   * `OwnerServices.secrets` for a session object: the list `owner` itself redacts titles with,
+   * MCP header values and tokens included. A session object's own MCP table is empty, so without
+   * this a worker-written title could carry one past redaction. Only `owner` holds those secrets;
+   * the answer is a list, never stored.
+   */
   ownerSecrets() {
     this.ownerOnly();
     this.rows.count("ownerServices.secrets");
 
-    return this.localOwnerServices().secrets();
+    return this.titleSecrets();
   }
 
   /**
@@ -3186,6 +3273,7 @@ export class Agent extends DurableObject<Env> {
    */
   async ownerPapercut(call: PapercutCall): Promise<PapercutResult> {
     this.ownerOnly();
+    this.rows.count("ownerServices.papercut");
 
     const parsed = Schema.decodeUnknownSync(PapercutCall)(call);
 
@@ -3203,7 +3291,7 @@ export class Agent extends DurableObject<Env> {
 
     // A write: redact the message with the secrets `owner` holds now (the sender's list can be a
     // minute old), and mark the source as coming from that worker and its public id.
-    const secrets = await Effect.runPromise(this.secrets());
+    const secrets = await this.titleSecrets();
 
     if (parsed.action === "recordToolFailure")
       return this.papercuts.recordToolFailure({
@@ -4273,12 +4361,10 @@ export class Agent extends DurableObject<Env> {
           beforeRequest: async ({ messages }, api, context) => {
             // A session object resolves the owner's Claude transport before each request attempt:
             // the setting promises to apply to every session's next request, and a worker's copy
-            // from startup would otherwise route it through the choice made at its start. A failed
-            // read keeps the last known value rather than failing the request.
-            if (this.role === "session")
-              this.claudeTransport = await this.ownerServices
-                .claudeTransport()
-                .catch(() => this.claudeTransport);
+            // from startup would otherwise route it through the choice made at its start. The
+            // answer is cached briefly and bounded, so a slow `owner` keeps the last value rather
+            // than delaying the request (BORROWED_TRANSPORT_MS / _TIMEOUT_MS).
+            if (this.role === "session") this.claudeTransport = await this.borrowClaudeTransport();
 
             // A turn can work for minutes without touching a checkout (model calls, MCP, a long
             // command in another checkout): keep its live containers from idling out and losing

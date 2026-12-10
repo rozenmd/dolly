@@ -1103,3 +1103,208 @@ it("starts a session object on the default transport when owner cannot answer at
     bindings.getByName = original;
   }
 }, 20_000);
+
+it("caches, single-flights and bounds the owner transport read on the request path", async () => {
+  mockFetch(async () => answer("unused"));
+
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const shared = await runInDurableObject(stub, async (agent) => {
+    let calls = 0;
+    let settle!: (value: "claude-code") => void;
+
+    const pending = new Promise<"claude-code">((resolve) => {
+      settle = resolve;
+    });
+
+    Object.assign(agent["ownerServices"], {
+      claudeTransport: () => {
+        calls += 1;
+
+        return pending;
+      },
+    });
+
+    const first = agent["borrowClaudeTransport"]();
+    const second = agent["borrowClaudeTransport"]();
+
+    settle("claude-code");
+
+    const values = await Promise.all([first, second]);
+    const reused = await agent["borrowClaudeTransport"]();
+
+    return { values, reused, calls };
+  });
+
+  // Two attempts in one window share one RPC, and the answered value is reused inside the window.
+  expect(shared).toEqual({
+    values: ["claude-code", "claude-code"],
+    reused: "claude-code",
+    calls: 1,
+  });
+
+  const wedged = await runInDurableObject(stub, async (agent) => {
+    Object.assign(agent["ownerServices"], { claudeTransport: () => new Promise<never>(() => {}) });
+
+    // Past the window the request asks again; a wedged owner must not hold it.
+    agent["borrowedTransport"] = { at: Date.now() - 6_000, value: "direct" };
+
+    const started = Date.now();
+    const value = await agent["borrowClaudeTransport"]();
+
+    return { value, elapsed: Date.now() - started };
+  });
+
+  expect(wedged.value).toBe("direct");
+  expect(wedged.elapsed).toBeLessThan(3_000);
+}, 20_000);
+
+it("tells the worker why the owner's refresh failed, past the model library's wrapper", async () => {
+  mockFetch(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+
+    if (url === "https://auth.openai.com/api/accounts/oauth/token")
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+
+    return answer("unused");
+  });
+
+  // The owner's credential is inside Pi's refresh window, so auth resolution refreshes it first.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: "expired-access",
+      refresh: "old-refresh",
+      expires: Date.now() + 60_000,
+      clientId: "app_dolly_registered",
+      scopes: ["chatgpt.tokens.use.direct"],
+    }),
+  );
+
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const message = await runInDurableObject(stub, async (agent) => {
+    try {
+      await agent["models"].getAuth("openai");
+
+      return "resolved";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  });
+
+  // Pi re-wraps a plain error as "Credential store modify failed for openai"; the reason reaches
+  // the worker only because the borrowed store throws Pi's own error type.
+  expect(message).toContain("ChatGPT returned HTTP 400");
+}, 20_000);
+
+it("redacts the owner's MCP header values in a worker's title and in the row owner stores", async () => {
+  const header = "mcp-header-secret-value";
+
+  mockFetch(async () => answer("Noted"));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const session = env.AGENT.getByName(name);
+  const conversation = await runInDurableObject(session, (agent) => agent["adopted"]!.conversation);
+
+  // The worker's minute-long polling borrow is warm before the server exists: it cannot know the
+  // header, so the row it builds below still carries it.
+  await runInDurableObject(session, (agent) => agent["pollingTitleSecrets"]());
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: {
+        type: "http",
+        id: "server-1",
+        url: "https://mcp.example.com/mcp",
+        headers: { authorization: header },
+      },
+    }),
+  );
+
+  // A title saved by the worker itself uses a fresh list from owner, which now includes it.
+  const saved = await runInDurableObject(session, (agent) =>
+    agent["saveTitle"](conversation, `Leaks ${header}`),
+  );
+
+  expect(saved.title).not.toContain(header);
+  expect(saved.title).toContain("[redacted]");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectName(publicId),
+      [remoteParentKey(publicId)]: "parent",
+    }),
+  );
+
+  // A row built from the stale borrow still carries the header; owner re-redacts on receipt.
+  await runInDurableObject(session, (_, state) =>
+    state.storage.put(sessionMetadataKey(conversation), { title: `Leaks ${header}` }),
+  );
+
+  const built = await runInDurableObject(session, (agent) =>
+    agent["buildRemoteFacts"](agent["adopted"]!),
+  );
+
+  if (built === undefined) throw new Error("the session object built no facts");
+
+  expect(JSON.stringify(built)).toContain(header);
+
+  await runInDurableObject(session, (agent) => agent["sendRemoteFacts"]({ ...built, seq: 1 }));
+
+  const storedFacts = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get(`remote-facts:${publicId}`),
+  );
+
+  expect(JSON.stringify(storedFacts)).not.toContain(header);
+  expect(JSON.stringify(storedFacts)).toContain("[redacted]");
+}, 20_000);
+
+it("redacts every free-text field of a session row owner stores", async () => {
+  const secret = "field-secret-value";
+  const publicId = crypto.randomUUID();
+  const now = Date.now();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectName(publicId),
+      [remoteParentKey(publicId)]: "parent",
+      "credential:anthropic": { type: "api_key", key: secret },
+    }),
+  );
+
+  await owner().sessionFacts({
+    publicId,
+    seq: 1,
+    row: {
+      id: publicId,
+      model: "gpt-6-sol",
+      title: `title ${secret}`,
+      repository: `repo ${secret}`,
+      area: `area ${secret}`,
+      ref: `ref ${secret}`,
+      activity: `activity ${secret}`,
+      status: { text: `status ${secret}`, waitingOn: "owner", at: now },
+      attention: { reason: "failed", at: now, detail: `detail ${secret}` },
+      automationRun: { id: "run-1", name: `run ${secret}` },
+      updatedAt: now,
+    },
+    activity: `activity ${secret}`,
+    running: false,
+    at: now,
+  });
+
+  const stored = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get(`remote-facts:${publicId}`),
+  );
+
+  expect(JSON.stringify(stored)).not.toContain(secret);
+  expect(JSON.stringify(stored)).toContain("[redacted]");
+}, 20_000);

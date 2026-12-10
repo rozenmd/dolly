@@ -1,4 +1,5 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
 import type { ClaudeTransport } from "./claude-code";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
@@ -64,13 +65,18 @@ export class BorrowedCredentials implements CredentialStore {
     try {
       return await this.services.refresh(providerId);
     } catch (cause) {
-      // Surface why the refresh failed (the owner has already redacted it) rather than letting Pi
-      // wrap a bare RPC rejection into a generic auth error the worker cannot act on.
+      // Surface why the refresh failed (the owner has already redacted it). Pi's refresh wrapper
+      // re-wraps any *other* error into a generic "Credential store modify failed for <id>" whose
+      // cause nothing walks, so the reason must travel as Pi's own error type to reach the worker.
       const reason = cause instanceof Error ? cause.message : String(cause);
 
-      throw new Error(`Could not refresh the ${providerId} credential in owner: ${reason}`, {
-        cause,
-      });
+      throw new ModelsError(
+        "oauth",
+        `Could not refresh the ${providerId} credential in owner: ${reason}`,
+        {
+          cause,
+        },
+      );
     }
   };
 
