@@ -896,6 +896,25 @@ function chiefChildFacts(
 }
 
 /**
+ * The directory record a session object's first facts push writes: its home from its public id, the
+ * parent `owner` recorded in `child-parent:` when that is a public id, and `owner`'s instant at that
+ * push — when the object first reported, not when the spawn was claimed (session-directory.ts).
+ */
+function firstFactsDirectory(publicId: PublicSessionId, parent: string) {
+  const parentPublicId = parsePublicId(parent);
+
+  return {
+    publicId,
+    record: sessionDirRecord({
+      publicId,
+      kind: "worker",
+      ...(parentPublicId !== undefined && { parent: parentPublicId }),
+      createdAt: Date.now(),
+    }),
+  };
+}
+
+/**
  * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
  * `hasHomes()` answers the routing gate from it. Flagged separately from the `home:` keys so the
  * answer costs one read rather than a scan, and kept when the setting above is turned off, so every
@@ -2226,26 +2245,10 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    // The session's directory record, written in the same put as its first stored facts: `owner`
-    // recorded the claim, the home and the parent when it spawned this session, but the session
-    // exists once its object has reported, so a record never precedes the session it describes.
-    // Its `createdAt` is when the object first reported, not when the spawn was claimed, and its
-    // parent is the `child-parent:` value read above, only when that is a public id
-    // (session-directory.ts).
-    const directoryParent = parsePublicId(parent);
-
-    const directory =
-      known === undefined
-        ? {
-            publicId,
-            record: sessionDirRecord({
-              publicId,
-              kind: "worker",
-              ...(directoryParent !== undefined && { parent: directoryParent }),
-              createdAt: Date.now(),
-            }),
-          }
-        : undefined;
+    // The session's directory record, built only for the session's first push: a later push compares
+    // `known` and does nothing else here. It rides the put that stores those facts, so a record never
+    // precedes the session it describes (session-directory.ts).
+    const directory = known === undefined ? firstFactsDirectory(publicId, parent) : undefined;
 
     const saved = await this.remoteFacts.save(canonical, directory);
 

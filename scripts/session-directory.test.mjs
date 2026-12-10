@@ -71,7 +71,9 @@ test("every use of the key is inside the put that already happens", () => {
 
     // And every use of the key is inside a `storage.put(...)` batch: the storage call that most
     // recently started before it is a put, never a get, a list or a delete. This is what tells a
-    // write from a read, which a count alone cannot.
+    // write from a read, which a count alone cannot. It is a textual heuristic, not a proof: it
+    // reads the nearest preceding call name, so a read hidden inside a put's own argument, or one
+    // built through another helper, would need a person to notice it.
     for (const match of source.matchAll(/sessionDirKey\(/g)) {
       const before = source.slice(0, match.index);
       const put = before.lastIndexOf("storage.put(");

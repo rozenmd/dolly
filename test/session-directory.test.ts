@@ -419,6 +419,44 @@ it("writes nothing for a later push or a resend, and keeps the first push's inst
   expect(await recordOf(id)).toEqual(marker);
 });
 
+it("writes neither the facts nor the record when the first put fails, and the resend writes both", async () => {
+  const id = mintObjectSessionId();
+
+  await recordSpawn(id, "2");
+
+  const spies = await countStorage();
+
+  // The first push's one put fails: `owner` keeps neither half of it.
+  await runInDurableObject(owner(), async (agent) => {
+    spies.put.mockRejectedValueOnce(new Error("the first put failed"));
+
+    await expect(
+      agent.sessionFacts({
+        publicId: id,
+        seq: 1,
+        row: { id, model: MODEL, title: "push 1", repository: "", updatedAt: Date.now() },
+        running: false,
+        at: Date.now(),
+      }),
+    ).rejects.toThrow("the first put failed");
+  });
+
+  expect(await stored("owner", `remote-facts:${id}`)).toBeUndefined();
+  expect(await stored("owner", sessionDirKey(id))).toBeUndefined();
+
+  // The session object resends the same push: one put writes the facts and the record together, so
+  // the record cannot be lost while the facts are kept.
+  const before = spies.put.mock.calls.length;
+
+  expect((await push(id, 1)).stored).toBe(true);
+
+  const writes = spies.put.mock.calls.slice(before).map(putKeys);
+
+  expect(writes[0]).toEqual([`remote-facts:${id}`, sessionDirKey(id)]);
+  expect(await stored("owner", `remote-facts:${id}`)).toBeDefined();
+  expect(await recordOf(id)).toMatchObject({ kind: "worker", createdAt: expect.any(Number) });
+});
+
 it("writes nothing for a push the home guard refuses", async () => {
   const id = mintObjectSessionId();
 
