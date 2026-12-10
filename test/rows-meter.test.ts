@@ -264,6 +264,50 @@ it("serves the aggregate from the owner-only debug route", async () => {
   expect(rowsRead).toEqual([...rowsRead].sort((a, b) => b - a));
 });
 
+it("carries the object's database size from one property read, not a statement", async () => {
+  await withMeter(async (meter, storage) => {
+    // The handle the meter wraps: a spy here sees every statement, including one the wrapper
+    // might hide from its own counters.
+    const exec = vi.spyOn(storage.sql, "exec");
+
+    try {
+      const empty = await meter.report(1);
+
+      // The platform's own number for this object's file, exactly as `sql.databaseSize` answers it.
+      expect(Number.isInteger(empty.databaseSize)).toBe(true);
+      expect(empty.databaseSize).toBeGreaterThan(0);
+      expect(empty.databaseSize).toBe(storage.sql.databaseSize);
+
+      // No statement at all: the size is a property the platform already keeps, not a query for it.
+      // (PRAGMA page_count is refused in Durable Object SQLite and dbstat is not built in, both
+      // checked by test, so a statement could not have answered this cheaply anyway.)
+      expect(exec).not.toHaveBeenCalled();
+      expect(meter.snapshot().keys).toHaveLength(0);
+
+      // Text the object stores moves the file: the same one-read figure follows it.
+      meter.sql.exec("CREATE TABLE meter_size (x TEXT)");
+      meter.sql.exec("INSERT INTO meter_size (x) VALUES (?)", "x".repeat(200_000));
+
+      const grown = await meter.report(1);
+
+      expect(grown.databaseSize).toBe(storage.sql.databaseSize);
+      expect(grown.databaseSize).toBeGreaterThan(empty.databaseSize);
+
+      // The spy does see statements through this handle, so the negative above is not vacuous.
+      expect(exec).toHaveBeenCalledTimes(2);
+      // And the meter counted only those two: reading a report ran none.
+      expect(
+        meter
+          .snapshot()
+          .keys.map((key) => key.statement)
+          .sort(),
+      ).toEqual(["create table meter_size", "insert meter_size"]);
+    } finally {
+      exec.mockRestore();
+    }
+  });
+});
+
 it("buckets rows by the UTC hour they were counted in, not the hour they flushed in", async () => {
   await runInDurableObject(
     env.AGENT.getByName(`rows-meter-${crypto.randomUUID()}`),

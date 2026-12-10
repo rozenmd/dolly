@@ -413,7 +413,7 @@ import {
   reportTotals,
   type RowsAllReport,
   type RowsAllSession,
-  type RowsTotals,
+  type RowsObjectTotals,
 } from "./rows-meter";
 import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
@@ -16165,14 +16165,18 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The same window's totals, summed in the object that counted them, for the owner-only
-   * `GET /api/debug/rows/all` route: fifty sessions' reports would be a lot of data to hand back
-   * only to add it up, so the aggregate asks for the sum instead and never moves a report.
+   * The same window's totals and the same object's database size, both summed/read in the object
+   * that counted them, for the owner-only `GET /api/debug/rows/all` route: fifty sessions' reports
+   * would be a lot of data to hand back only to add it up, so the aggregate asks for the sum instead
+   * and never moves a report. The size comes from the same `sql.databaseSize` property the report
+   * carries, so a session object that answers this costs no statement for it either.
    */
-  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsTotals> {
+  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsObjectTotals> {
     this.sessionOnly();
 
-    return reportTotals(await this.rows.report(hours, at));
+    const report = await this.rows.report(hours, at);
+
+    return { totals: reportTotals(report), databaseSize: report.databaseSize };
   }
 
   /**
@@ -16182,6 +16186,10 @@ export class Agent extends DurableObject<Env> {
    * them. Each object is asked a batch at a time (`ROWS_ALL_PARALLEL`) and one that fails is listed
    * with its error, never thrown. It runs only when the route is called: no timer, no alarm, and
    * nothing is stored. With nothing homed it reads no `home:` key at all (`remoteSessionIds`).
+   *
+   * Each entry also carries that object's own `databaseSize`, so one call says how full every object
+   * is; the sizes stay separate because the 10 GB limit is per object, so summing them would mean
+   * nothing.
    */
   async allRowsReport(hours: number): Promise<RowsAllReport> {
     this.ownerOnly();
@@ -16260,20 +16268,20 @@ export class Agent extends DurableObject<Env> {
     at: number,
   ): Promise<RowsAllSession> {
     try {
-      const totals = await deadline(
+      const answer = await deadline(
         this.sessionTotals(id, hours, at),
         ROWS_ALL_TIMEOUT_MS,
         `the session object for \`${id}\``,
       );
 
-      return { id, totals };
+      return { id, totals: answer.totals, databaseSize: answer.databaseSize };
     } catch (error) {
       return { id, error: exceptionDetails(error).message };
     }
   }
 
-  /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
-  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsTotals> {
+  /** The totals-and-size RPC itself: what `sessionRows` reads, and what its deadline races. */
+  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsObjectTotals> {
     return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 

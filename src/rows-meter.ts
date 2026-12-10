@@ -76,14 +76,27 @@ export type RowsReport = {
   /** When the earliest retained hour started counting, ISO, or null before the first flush. */
   since: string | null;
   now: string;
+  /**
+   * The object's whole SQLite database in bytes, from the platform's `sql.databaseSize`: one
+   * property read, no statement and no scan, and the figure the 10 GB per-object limit is counted
+   * against. It covers everything the object stores — Pi's tables, the app tables, the transcript
+   * index and the key-value store — and says nothing about how much of it is any one table.
+   */
+  databaseSize: number;
   hours: RowsHour[];
 };
 
 /** One object's totals over a whole window: every hour's counters summed and calls added up. */
 export type RowsTotals = RowsCounters & { calls: RowsCallCounts };
 
-/** One session object's entry in `GET /api/debug/rows/all`: its totals, or why it did not answer. */
-export type RowsAllSession = { id: string; totals: RowsTotals } | { id: string; error: string };
+/** One session object's entry in `GET /api/debug/rows/all`: its totals and database size, or why it did not answer. */
+export type RowsAllSession = ({ id: string } & RowsObjectTotals) | { id: string; error: string };
+
+/**
+ * What one object answers `GET /api/debug/rows/all` about itself: its window's counters summed, and
+ * its own database size. Both cross the RPC boundary, so neither the report nor its key list does.
+ */
+export type RowsObjectTotals = { totals: RowsTotals; databaseSize: number };
 
 /**
  * What `GET /api/debug/rows/all` answers: `owner`'s own report, one entry per session object it
@@ -450,14 +463,19 @@ export class RowsMeter {
 
   /**
    * The retained hours' aggregates, oldest first, for the owner-only debug routes: the `hours`
-   * ending with the one `at` falls in.
+   * ending with the one `at` falls in, plus the size of the object's own database.
    *
    * `at` is when the window ends. It defaults to now; a caller that adds several objects together
    * (`GET /api/debug/rows/all`) captures it once and passes the same moment to every object it sums,
    * so an hour boundary crossed mid-read cannot drop one object's bucket while another's is kept.
    * Both bounds come from `at`, so an hour another object stored after it is not part of this window.
+   *
+   * The size is the platform handle's own `databaseSize` property (bytes): one read of a number the
+   * platform already keeps, so a report costs no statement, no scan and no extra storage call — an
+   * object can be asked about itself as often as the owner likes.
    */
   async report(hours: number, at = Date.now()): Promise<RowsReport> {
+    const databaseSize = this.sql.databaseSize;
     const keep = Math.min(Math.max(Math.trunc(hours), 1), KEEP_HOURS);
     const to = hourStart(at);
     const from = to - (keep - 1) * HOUR_MS;
@@ -479,7 +497,12 @@ export class RowsMeter {
 
     found.sort((a, b) => a.hour.localeCompare(b.hour));
 
-    return { since: found[0]?.since ?? null, now: new Date(at).toISOString(), hours: found };
+    return {
+      since: found[0]?.since ?? null,
+      now: new Date(at).toISOString(),
+      databaseSize,
+      hours: found,
+    };
   }
 
   /** One statement: count it, then hand back a cursor whose every step settles its rows. */
