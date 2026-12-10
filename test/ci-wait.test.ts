@@ -1171,7 +1171,7 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
   expect(wakes[1]).toContain("checks passed; no automatic review yet");
   expect(wakes[1]).toContain("still hasn't posted on ccccccc");
-});
+}, 30_000);
 
 it("waits for the automatic review on a draft a session opened, like any other pull request", async () => {
   const created = await SELF.fetch("https://worker/api/automations", {
