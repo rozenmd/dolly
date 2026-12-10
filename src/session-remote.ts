@@ -61,8 +61,8 @@ const KindSwitch = Schema.optional(Schema.Boolean);
 
 /**
  * The value `settings:session-objects` stores, and the PUT body that writes it. `web` and
- * `orchestrator` are the per-kind switches (`SessionObjectKind`): independent of `enabled`, which
- * stays the worker switch.
+ * `orchestrator` are the per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`,
+ * which stays the worker switch.
  */
 const StoredSessionObjectsSetting = Schema.Struct({
   enabled: Schema.Boolean,
@@ -86,11 +86,13 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 }
 
 /**
- * A kind of session the setting can send to its own object besides a spawned worker: `web` is a
- * session the owner starts from the web app that is not an orchestrator, and `orchestrator` is a
- * session started as an orchestrator. Each is a separate switch, off unless stored as true.
+ * A switch on the setting, one per kind of session it can send to its own object besides a spawned
+ * worker: `web` is a session the owner starts from the web app that is not an orchestrator, and
+ * `orchestrator` is a session started as an orchestrator. Each is a separate switch, off unless
+ * stored as true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory
+ * record's object-hosted kind: that is what a session is, this is a switch about what to create.
  */
-export type SessionObjectKind = "web" | "orchestrator";
+export type SessionObjectSwitchKind = "web" | "orchestrator";
 
 /**
  * The stored `settings:session-objects` setting.
@@ -99,8 +101,9 @@ export type SessionObjectKind = "web" | "orchestrator";
  * the parent sessions it names, and an empty list allows none. A setting stored before the list
  * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
  *
- * `web` and `orchestrator` are the per-kind switches and mean exactly what `SessionObjectKind`
- * says; they are independent of `enabled` (the worker switch) and of each other, so a stored
+ * `web` and `orchestrator` are the per-kind switches and mean exactly what
+ * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
+ * other, so a stored
  * `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators start in their own
  * object, workers do not. Absent (or false) is off. A setting stored before they existed has
  * neither, so both read as off.
@@ -122,7 +125,7 @@ export type SessionObjectsSetting = {
  */
 export function sessionObjectKindEnabled(
   setting: SessionObjectsSetting,
-  kind: SessionObjectKind,
+  kind: SessionObjectSwitchKind,
 ): boolean {
   return setting[kind] === true;
 }
