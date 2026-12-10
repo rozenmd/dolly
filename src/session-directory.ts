@@ -50,8 +50,8 @@ import { sessionObjectName, type PublicSessionId } from "./session-id";
 export const SESSION_DIR_PREFIX = "session-dir:";
 
 /**
- * The key a session's directory record is stored under (`session-dir:<public id>`). Written by the
- * two puts below, in `owner`; nothing reads it yet.
+ * The key a session's directory record is stored under (`session-dir:<public id>`). Written where
+ * the session is created, beside the key that names it; nothing reads it yet.
  */
 export function sessionDirKey(publicId: PublicSessionId): string {
   return `${SESSION_DIR_PREFIX}${publicId}`;

@@ -190,6 +190,33 @@ it("writes a web-app session's record in the put that names the session", async 
   expect([...(await directory()).keys()]).toEqual([sessionDirKey(id)]);
 });
 
+it("writes the dev seed's record in the put that seeds it", async () => {
+  const spies = await countStorage();
+
+  await owner().devSeed();
+
+  const records = await directory();
+  const [key] = [...records.keys()];
+  const id = asPublicId(String(key).slice(SESSION_DIR_PREFIX.length));
+
+  // The seeded session is a web-app session: `devSeed` is local development only, and what it
+  // creates is the ordinary session the web app lists.
+  expect(records.get(key)).toEqual({
+    home: "owner",
+    kind: "web",
+    createdAt: expect.any(Number),
+  });
+
+  // One put seeds it: the session, its alias, its workspace, its metadata, the seed marker and the
+  // record, together.
+  const seeding = spies.put.mock.calls.map(putKeys).filter((keys) => keys.includes("dev:seeded"));
+
+  expect(seeding).toHaveLength(1);
+  expect(seeding[0]).toContain(sessionDirKey(id));
+  expect(seeding[0]).toContain(`session:${id}`);
+  expect(await stored("owner", "dev:seeded")).toBe(id);
+});
+
 it("adds no storage operation to a web-app session's create", async () => {
   // Warm the object first: settings, the model catalogue and the migrations are read and written
   // once, and this test is about the create path alone.
