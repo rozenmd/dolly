@@ -161,6 +161,27 @@ function answers(name: string, homes: Homes, served: Served[]) {
 
       return { aborted: id };
     },
+    // The sidebar's own choices: the object that hosts the session writes them into its own
+    // metadata and answers what it applied. `owner` has no conversation for a public id it never
+    // minted, so its answer is not-found and nothing is written.
+    updateSession: async (
+      id: string,
+      patch: { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number },
+    ) => {
+      record("updateSession");
+
+      return name === "owner" ? undefined : { ...patch };
+    },
+    renameSession: async (id: string, title: string) => {
+      record("renameSession");
+
+      return name === "owner" ? undefined : { title };
+    },
+    configureSession: async (id: string, settings: { speed?: string }) => {
+      record("configureSession");
+
+      return name === "owner" ? undefined : settings;
+    },
     // The child registry is the parent's own document, so these answer in whichever object hosts
     // the parent: a homed session's routes reach its home, and a session without one reaches
     // `owner`, exactly as before.
@@ -183,17 +204,6 @@ function answers(name: string, homes: Homes, served: Served[]) {
       record("childStatus");
 
       return { id: "90003", state: "done", title: "A child", text: "…" };
-    },
-    // Left on `owner`: these need state a session object doesn't serve yet, and the routes refuse a
-    // homed session before reaching them. For a session without a home they answer as today.
-    updateSession: async () => {
-      record("updateSession");
-    },
-    renameSession: async () => {
-      record("renameSession");
-    },
-    configureSession: async () => {
-      record("configureSession");
     },
     sessionRow: async () => {
       record("sessionRow");
@@ -749,6 +759,121 @@ describe("Worker routes through a session's home", () => {
     }
   });
 
+  it("serves a session's archive, kept, pin, seen, title and model settings from its own object", async () => {
+    const { env, served } = fakeAgent(homes());
+
+    for (const [method, path, body] of choiceRoutes) {
+      // A public id: an all-digit id is a conversation id in `owner`, never a session's home.
+      const response = await call(env, path.replace(":id", S90001), {
+        method,
+        body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json" },
+      });
+
+      expect(response.status, `${method} ${path}`).toBe(200);
+      // The object that hosts the session applied it, not `owner`'s copy of the id.
+      expect(served.at(-1)?.object).toBe(`session-${S90001}`);
+    }
+
+    expect(
+      await (
+        await call(env, `/api/sessions/${S90001}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            archived: true,
+            kept: true,
+            pinned: true,
+            seen: 1_700_000_000_000,
+          }),
+          headers: { "Content-Type": "application/json" },
+        })
+      ).json(),
+    ).toEqual({ archived: true, kept: true, pinned: true, seen: 1_700_000_000_000 });
+
+    expect(served.map(({ operation }) => operation)).toEqual([
+      "updateSession",
+      "renameSession",
+      "configureSession",
+      "updateSession",
+    ]);
+  });
+
+  it("serves the same choices from owner, unchanged, for a session without a home", async () => {
+    const { env, served } = fakeAgent(homes());
+
+    for (const [method, path, body] of choiceRoutes) {
+      const concrete = path.replace(":id", "90002");
+
+      const response = await call(env, concrete, {
+        method,
+        body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json" },
+      });
+
+      // `owner` hosts this session and has no record of the id the fake was given: the route is
+      // `owner`'s own, answered exactly as before session objects existed (its own not-found).
+      expect(response.status, `${method} ${concrete}`).toBe(404);
+      expect(served.at(-1)?.object).toBe("owner");
+    }
+  });
+
+  it("retries a sidebar choice on the home after a cached 'no homes'", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env, served } = fakeAgent(homes);
+    const id = asPublicId(crypto.randomUUID());
+
+    // A read while nothing is homed caches "no homes" for a minute.
+    expect((await call(env, `/api/sessions/${id}`)).status).toBe(200);
+    expect(homes.gateAsked).toBe(1);
+
+    // The worker is spawned in that minute: its home exists, and `owner` knows no conversation for
+    // its public id, so `owner` answers not-found and wrote nothing.
+    homes.record(id);
+    homes.unknownAtOwner.add(id);
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
+
+    const archived = await call(env, `/api/sessions/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ archived: true }),
+      headers: { "Content-Type": "application/json" },
+    });
+
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toEqual({ archived: true });
+    expect(served).toEqual([
+      { object: "owner", operation: "transcript" },
+      { object: "owner", operation: "updateSession" },
+      { object: sessionObjectName(id), operation: "updateSession" },
+    ]);
+    expect(homes.gateAsked).toBe(2);
+  });
+
+  it("costs one gate answer a minute and no lookup for those choices while nothing is homed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+    const homes = new Homes();
+    const { env } = fakeAgent(homes);
+
+    const title = () =>
+      call(env, "/api/sessions/90002/title", {
+        method: "PUT",
+        body: JSON.stringify({ title: "Renamed" }),
+        headers: { "Content-Type": "application/json" },
+      });
+
+    // The same cached answer the refusal middleware used to ask for: no `homeOf`, and the owner's
+    // own session is served by owner exactly as before.
+    for (let i = 0; i < 3; i++) expect((await title()).status).toBe(404);
+
+    expect(homes.gateAsked).toBe(1);
+    expect(homes.lookups).toEqual([]);
+  });
+
   it("normalises a public id's case, so an upper-case URL reaches the same session", async () => {
     const homes = new Homes().record(S90001);
     const { env, served } = fakeAgent(homes);
@@ -966,9 +1091,6 @@ describe("the row a homed session reads", () => {
  * could serve the route later, but the route is not moved in this change.
  */
 const refusedRoutes = [
-  ["PUT", "/api/sessions/:id", { archived: true }, 404],
-  ["PUT", "/api/sessions/:id/title", { title: "Renamed" }, 404],
-  ["PUT", "/api/sessions/:id/settings", { speed: "fast" }, 404],
   ["POST", "/api/sessions/:id/workspace", { action: "status" }, 409],
   ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
   ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
@@ -990,6 +1112,9 @@ const refusedRoutes = [
 /** The per-session routes a session object already serves itself. */
 const servedRoutes = [
   ["GET", "/api/sessions/:id"],
+  ["PUT", "/api/sessions/:id"],
+  ["PUT", "/api/sessions/:id/title"],
+  ["PUT", "/api/sessions/:id/settings"],
   ["GET", "/api/sessions/:id/history"],
   ["GET", "/api/sessions/:id/prompts"],
   ["POST", "/api/sessions/:id/messages"],
@@ -999,6 +1124,20 @@ const servedRoutes = [
   ["POST", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children/:childId/messages"],
   ["GET", "/api/sessions/:id/children/:childId"],
+] as const;
+
+/**
+ * The sidebar's own choices, with the body that asks for each: the session's own metadata, so the
+ * object that hosts the session applies them (index.ts's `PUT /api/sessions/:id…` routes).
+ */
+const choiceRoutes = [
+  [
+    "PUT",
+    "/api/sessions/:id",
+    { archived: true, kept: true, pinned: true, seen: 1_700_000_000_000 },
+  ],
+  ["PUT", "/api/sessions/:id/title", { title: "Renamed" }],
+  ["PUT", "/api/sessions/:id/settings", { speed: "fast" }],
 ] as const;
 
 /**
