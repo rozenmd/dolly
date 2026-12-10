@@ -202,6 +202,11 @@ type ChildFields = {
   lastReportAt?: number;
   /** When the server last told this parent the child's run died. */
   notifiedAt?: number;
+  /**
+   * The run a remote child's failure notice was sent for (`notifyRemoteParentOfFailedRun`): a
+   * retried notice for the same run finds it and sends nothing. Local children never write it.
+   */
+  notifiedRun?: string;
 };
 
 /**
@@ -478,17 +483,30 @@ export async function remoteChildrenOf(harness: Harness, id: ConversationId, con
 }
 
 /**
+ * The sessions `id` spawned directly, oldest first, split by where they run: the conversations of
+ * this object, and the public ids of children in their own session objects. One read of the
+ * registry answers both, so a caller that must consider every child reads nothing twice.
+ */
+export async function childrenByHome(harness: Harness, id: ConversationId, context: Context) {
+  const state = await harness.snapshot(Children, id, context);
+
+  const entries = Object.values(state?.children ?? {}).sort(
+    (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0),
+  );
+
+  return {
+    local: entries.filter(isLocal).map((child) => child.id),
+    remote: entries.filter(isRemote).map(refOf),
+  };
+}
+
+/**
  * The sessions `id` spawned directly, oldest first. Remote children are left out: every caller
  * reads a conversation here (what it is doing, when its turn ends), and a remote child's public
  * id names no conversation in this object.
  */
 export async function childrenOf(harness: Harness, id: ConversationId, context: Context) {
-  const state = await harness.snapshot(Children, id, context);
-
-  return Object.values(state?.children ?? {})
-    .filter(isLocal)
-    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
-    .map((child) => child.id);
+  return (await childrenByHome(harness, id, context)).local;
 }
 
 /** The first of `ids` that is working, if any. Task reads: before the commit's first table write. */
@@ -631,7 +649,7 @@ export type SpawnResult =
       model: string;
       url: string;
       createdAt: number;
-      /** The child runs in its own session object, so a session_turn wait cannot watch it. */
+      /** The child runs in its own session object: its public id is the only name it has here. */
       remote?: true;
     }
   | { ok: false; error: string };
@@ -1075,20 +1093,16 @@ export class Coordination {
   /**
    * The session `caller` may watch or read by `id`: task_status's rule, for session_turn waits.
    *
-   * A remote child is refused plainly: a session_turn wait watches a conversation's turn in this
-   * object (`awaitChildTurnEnd`), and a remote child's turn belongs to the object hosting it, so
-   * watching it here would either hang or resolve on another object's session of the same number.
-   * task_status reads its state from that object instead.
+   * A remote child is answered by its public id (`remote`): its turn ends in the object hosting
+   * it, which tells this one through the facts it pushes, so the wait is registered here and woken
+   * by `CiWaiter.remoteTurnEnded` rather than by a conversation's live tasks.
    */
   watchable = async (caller: ConversationId, id: string, context: Context) => {
     const reached = await this.reach(caller, id, context);
 
     if (!reached.ok) return { error: reached.error };
 
-    if (reached.remote !== undefined)
-      return {
-        error: `\`${id}\` runs in its own session object, so wait_for session_turn isn't supported for it yet. Read it with task_status instead.`,
-      };
+    if (reached.remote !== undefined) return { remote: reached.remote };
 
     return { target: reached.target };
   };
@@ -2178,6 +2192,86 @@ export class Coordination {
     }
   };
 
+  /**
+   * Tell a remote worker's parent that one of its runs died, for the owner-side handler a session
+   * object's failure reaches. The child runs in its own object, so this object has no transcript
+   * to read: the message is the same one a local child's failed run produces (workerFailureMessage,
+   * with the public id where the conversation id goes), and `evidence` is what the child's own
+   * object computed for it (`status`).
+   *
+   * `parent` is resolved by the caller from owner's own `child-parent:` record, so a caller can
+   * only ever notify the session that spawned the child. The dedupe mark, the message and the
+   * submission are ONE commit against the parent: a repeated call for the same run finds the mark
+   * and does nothing, so at-least-once calls notify exactly once. A worker that reported within
+   * REPORT_GRACE_MS suppresses the notice as a local one's does, and the beacon throttle a local
+   * child's parent gets still applies.
+   */
+  notifyRemoteParentOfFailedRun = async (input: {
+    parent: ConversationId;
+    child: string;
+    /** Stable for one failed run, so a retried notice finds the mark the first one wrote. */
+    runKey: string;
+    error: string;
+    /** The child's server-computed facts, from its own object when it could be read. */
+    evidence?: string;
+    now: number;
+  }): Promise<
+    "sent" | "already-reported" | "already-notified" | "throttled" | "no-parent" | "failed"
+  > => {
+    try {
+      const now = input.now;
+
+      const record = findChild(
+        await this.harness.snapshot(Children, input.parent, BACKGROUND_CONTEXT),
+        input.child,
+      );
+
+      // A local child's failure is not this path's, and a record that is here but local means the
+      // caller named the wrong child: nothing to notify, however often it is retried.
+      if (record !== undefined && !isRemote(record)) return "no-parent";
+
+      // The parent's registry is where a local child's failure is read from. A remote child's
+      // entry can be pruned once it is idle, so a missing one still notifies: the submission's
+      // request id is the dedupe that keeps at-least-once retries to one notice.
+      if (record?.notifiedRun === input.runKey) return "already-notified";
+
+      if (record?.lastReportAt !== undefined && now - record.lastReportAt < REPORT_GRACE_MS)
+        return "already-reported";
+
+      if (record?.notifiedAt !== undefined && now - record.notifiedAt < BEACON_THROTTLE_MS)
+        return "throttled";
+
+      const conversation = await this.harness.conversation(input.parent, BACKGROUND_CONTEXT);
+
+      // The parent session is not hosted here: no retry can find it, so this is terminal too.
+      if (!conversation) return "no-parent";
+
+      await conversation.commit(async (tx) => {
+        await conversation.submit(tx, {
+          type: "input",
+          content: workerFailureMessage({
+            child: input.child,
+            error: input.error,
+            evidence: input.evidence ?? "",
+          }),
+          requestId: `worker-failure:${input.child}:${input.runKey}`,
+          whenBusy: "steer",
+        });
+
+        const current = findChild(await tx.doc(Children, input.parent), input.child);
+
+        if (current) {
+          current.notifiedAt = now;
+          current.notifiedRun = input.runKey;
+        }
+      }, BACKGROUND_CONTEXT);
+
+      return "sent";
+    } catch {
+      return "failed";
+    }
+  };
+
   tools(): ToolRegistration[] {
     const text = (value: string): ToolExecutionResult => ({
       output: [{ type: "text", text: value }],
@@ -2219,11 +2313,7 @@ export class Coordination {
           if (!result.ok) return text(result.error);
 
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. ${
-              result.remote
-                ? "It runs in its own session object: read its state with task_status(taskId) and stop it with cancel_task. wait_for kind=session_turn on it is not supported yet."
-                : `It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`
-            }`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`,
           );
         },
       }),
