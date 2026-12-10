@@ -9,7 +9,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
 import { isLocalConversationId, mintPublicId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
-import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
+import {
+  remoteFactsKey,
+  remoteParentKey,
+  remoteRowAtOrigin,
+  type SessionFacts,
+} from "../src/session-facts";
 
 /**
  * A session object pushing its facts to `owner`, so the sidebar `owner` serves can show a remote
@@ -650,3 +655,64 @@ it("with the setting off, no session object exists and owner stores no remote fa
   expect(listed.map((row) => row.id)).toContain(spawned.id);
   expect(await owner().remoteFact(spawned.id)).toBeUndefined();
 }, 30_000);
+
+/**
+ * The rule `owner` used to apply inline when it built a homed session's row, now one function both
+ * paths call (`remoteRowAtOrigin`): a chief of staff's delegation is not an automatic review, and it
+ * keeps a workspace of its own instead of joining the chief's. `owner` applies it to the facts a
+ * session object pushed; the object applies it to the row it builds itself, so neither can answer a
+ * different row for the same session. The rest of the rule (the parent, the workspace a row under
+ * any other parent joins) is proven end to end by `test/parity-routes.test.ts`.
+ */
+it("builds a chief's delegation row from its own workspace, without the review marker", () => {
+  const pushed: SessionFacts = {
+    publicId: "aaaaaaaa-aaaa-4aaa-8aaa-000000009001",
+    seq: 1,
+    row: {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-000000009001",
+      model: "gpt-6-sol",
+      title: "Investigated the ordering bug",
+      repository: "",
+      updatedAt: 1,
+      // What a read-only worker's own object sets, because it cannot see that its parent is the
+      // chief: `automation` is the sidebar's "this is an automatic review" marker.
+      automation: "review",
+      workspaceId: "11111111-1111-4111-8111-111111111111",
+    },
+    running: false,
+    at: 1,
+  };
+
+  const chief = "chief-of-staff";
+
+  // The chief's child: the marker is dropped, and its own recorded workspace is kept rather than the
+  // chief's, exactly as `owner` answered for a local one before this rule moved here.
+  expect(
+    remoteRowAtOrigin(pushed, { parentId: chief, chiefChild: true, parentWorkspaceId: "chief-ws" }),
+  ).toEqual({
+    id: pushed.publicId,
+    model: "gpt-6-sol",
+    title: "Investigated the ordering bug",
+    repository: "",
+    updatedAt: 1,
+    running: false,
+    parentId: chief,
+    workspaceId: "11111111-1111-4111-8111-111111111111",
+  });
+
+  // Any other worker under a read-only parent stays labelled, and joins its parent's workspace.
+  expect(
+    remoteRowAtOrigin(pushed, { parentId: "a-parent", chiefChild: false, parentWorkspaceId: "ws" }),
+  ).toMatchObject({ automation: "review", workspaceId: "ws", parentId: "a-parent" });
+
+  // A parent recorded before workspaces existed is a workspace of its own id.
+  expect(remoteRowAtOrigin(pushed, { parentId: "a-parent", chiefChild: false })).toMatchObject({
+    workspaceId: "a-parent",
+  });
+
+  // A row with no parent recorded keeps no workspace: the scope decides one, as for a local root.
+  const root = remoteRowAtOrigin(pushed, { chiefChild: false });
+
+  expect(root).not.toHaveProperty("workspaceId");
+  expect(root).not.toHaveProperty("parentId");
+});

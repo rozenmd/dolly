@@ -1,8 +1,11 @@
-import { expect } from "vite-plus/test";
+import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import { expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { reportTotals, type RowsReport } from "../src/rows-meter";
+import { SavedSession } from "../src/session-contracts";
 import { HistoryPage, PromptIndex, Snapshot } from "../src/transcript";
-import { forEachHome, messageText, scripted, type Home } from "./parity";
+import { forEachHome, Home, messageText, ownerStub, prepare, scripted, whoIs } from "./parity";
 
 /**
  * Parity for the per-session routes the web app calls: the same request against a worker hosted in
@@ -167,6 +170,180 @@ forEachHome(
       expect(observation.renamed).toEqual({ status: 200, title: "Parity rename" });
       expect(observation.archived).toEqual({ status: 200, archived: true });
       expect(observation.settings).toEqual({ status: 200, thinkingLevel: "high" });
+    },
+  },
+);
+
+/**
+ * The row route for a session that lives in its own object: the one place this change could have
+ * made the route answer something `owner` never did.
+ *
+ * `owner.remoteSessionRow` is what `GET /api/sessions/:id/row` answered for a homed session until the
+ * route moved, so it is the answer to match, field for field, from the same session at the same
+ * moment. Both are the same `remoteRowAtOrigin` over the same conversation; what could differ is the
+ * three fields only `owner` decides (the parent it recorded, whether that parent is the chief, the
+ * workspace a row under any other parent joins), which is what the comparison is for.
+ */
+it("serves a homed session's row from its own object, field for field what owner answers", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    // `owner`'s answer is built from the facts the object pushes on its own timer (250 ms after a
+    // change), so wait for the push before comparing the two answers.
+    await expect
+      .poll(() => ownerStub().remoteFact(home.publicId), { timeout: 30_000, interval: 100 })
+      .toBeDefined();
+
+    const bodies: string[] = [];
+
+    for (let read = 0; read < 3; read++) {
+      const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+      expect(response.status).toBe(200);
+      bodies.push(await response.text());
+    }
+
+    // One row, whoever asked and however often: the object answers from its own state.
+    expect(new Set(bodies).size).toBe(1);
+
+    // The cost, in the counters `owner` keeps for exactly this (rows-meter.ts): `owner` answered no
+    // row for any of the three reads, and it was asked for the object's row origin once.
+    await runInDurableObject(ownerStub(), (agent) => agent["rows"].flush());
+
+    const report = await home.route("GET", "/api/debug/rows?hours=1");
+
+    expect(report.status).toBe(200);
+
+    const calls = reportTotals((await report.json()) as RowsReport).calls;
+
+    expect(calls["remoteSessionRow"]).toBeUndefined();
+    expect(calls["ownerServices.rowOrigin"]).toBe(1);
+
+    // What `owner` answers for the same session, serialised the way the route serialises its own.
+    const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
+
+    expect(ownerRow).toBeDefined();
+    expect(JSON.parse(bodies[0] ?? "null")).toEqual(JSON.parse(JSON.stringify(ownerRow)));
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
+ * A chief of staff's child: the one row where `owner` decides something from a record the object
+ * cannot see — its parent is the chief, so its row is a delegation rather than an automatic review
+ * and it keeps a workspace of its own instead of joining the chief's (`RowOrigin`'s `chiefChild`).
+ *
+ * The parent is recorded as the chief after the spawn and before the route is first read, because
+ * the object asks `owner` for its row origin once per instance, on the first row request. A worker
+ * the chief really spawned is spawned differently (a workspace of its own from the start); what this
+ * proves is that the flag reaches both paths and that they answer one row, and the rule it turns on
+ * is tested with both answers in `test/session-facts.test.ts` (`remoteRowAtOrigin`).
+ */
+it("answers a chief's child row as owner does", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Investigated it" }]));
+
+    await home.start("Investigate it", { answer: "Investigated it" });
+
+    await runInDurableObject(ownerStub(), (_, state) =>
+      state.storage.put("chief:session", home.parent),
+    );
+
+    await expect
+      .poll(() => ownerStub().remoteFact(home.publicId), { timeout: 30_000, interval: 100 })
+      .toBeDefined();
+
+    const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+    expect(response.status).toBe(200);
+
+    const row = await response.json<{ parentId?: string; workspaceId?: string }>();
+    const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
+
+    // `owner`'s record of the chief is the only place the flag comes from, and both answers have it.
+    expect(row.parentId).toBe(home.parent);
+    expect(JSON.parse(JSON.stringify(row))).toEqual(JSON.parse(JSON.stringify(ownerRow)));
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
+ * The fields of the row this change moved, compared across the two homes: the row's own identity,
+ * the parent it hangs from, the workspace that follows from that parent, and the two markers
+ * `remoteRowAtOrigin` decides. The rest of the row (its title, the model settings a spawn seeds) is
+ * a per-home difference the scripted title and the seeded settings already produce on `main`, and
+ * `GET /api/sessions/:id/row` answers it from the session's own state in both homes; the test above
+ * compares that whole answer against `owner`'s for the same session.
+ */
+forEachHome(
+  "the row route reports the same parent, workspace and markers in either home",
+  async (home) => {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+    expect(response.status).toBe(200);
+
+    const row = Schema.decodeUnknownSync(Schema.fromJsonString(SavedSession))(
+      await response.text(),
+    );
+
+    // An id is named by the session it points at (`whoIs`), because `owner` names a spawned worker by
+    // its conversation id and a session object by the public id it was minted as. A workspace is a
+    // UUID the harness replaces with `<id>`, so it is reported as it is, and compared again by the
+    // one fact this test is about: that the row joined the parent's workspace rather than its own.
+    const named = (value: string | undefined) => (value === undefined ? null : whoIs(home, value));
+
+    const parentWorkspace = await runInDurableObject(ownerStub(), async (_, state) => {
+      const metadata = await state.storage.get<{ workspaceId?: string }>(
+        `session-meta:${home.parentConversation()}`,
+      );
+
+      return metadata?.workspaceId;
+    });
+
+    return {
+      id: named(row.id),
+      parentId: named(row.parentId),
+      workspaceId: row.workspaceId ?? null,
+      joinsParentWorkspace: row.workspaceId !== undefined && row.workspaceId === parentWorkspace,
+      automation: row.automation ?? null,
+      archived: row.archived ?? null,
+      kept: row.kept ?? null,
+      running: row.running ?? null,
+    };
+  },
+  {
+    // No gap: the parent `owner` recorded, the workspace that follows from it and the markers it
+    // decides are the same whichever object answers.
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        id: "the session",
+        parentId: "the parent",
+        // The parent's own recorded workspace, which both homes resolve to the same UUID shape.
+        workspaceId: "<id>",
+        joinsParentWorkspace: true,
+        automation: null,
+        archived: false,
+        kept: null,
+        running: false,
+      });
     },
   },
 );

@@ -140,8 +140,14 @@ export class Home {
    * `answer` is the final answer the scripted model gives: the run is over when it lands in the
    * transcript. Without it, the run is over when the transcript's last model message is an
    * assistant message, which is also how a failed run ends.
+   *
+   * `mode` is the spawn's own (`ask` is read-only, as an automatic review is), for a scenario about
+   * what a read-only worker's row says.
    */
-  async start(content: string, options: { answer?: string } = {}): Promise<void> {
+  async start(
+    content: string,
+    options: { answer?: string; mode?: "ask" | "code" | "scratch" } = {},
+  ): Promise<void> {
     const created = await this.owner.createSession({});
 
     if (!("id" in created)) throw new Error(`owner refused to create a session: ${created.error}`);
@@ -152,6 +158,7 @@ export class Home {
     const spawned = await this.owner.spawnChild(this.parent, {
       content,
       requestId: crypto.randomUUID(),
+      ...(options.mode !== undefined && { mode: options.mode }),
     });
 
     if (!spawned || "error" in spawned)
@@ -582,8 +589,11 @@ export function forEachHome(
  * Full reset per home: empty Durable Object storage, the owner's credential and sign-in re-seeded,
  * a cold routing gate (session-home.ts caches answers per isolate, and the "no homes" answer for a
  * minute), and the setting this home needs.
+ *
+ * Exported for a test that is about one home only and has nothing to compare across the two, such as
+ * the row route's answer against the one `owner` gives for the same session.
  */
-async function prepare(home: ParityHome): Promise<void> {
+export async function prepare(home: ParityHome): Promise<void> {
   // Stop every object first: a stopped object keeps its storage, and `resetStorage` wakes then
   // clears it, so this leaves no cached row, adoption record or gate answer behind.
   await abortAllDurableObjects();

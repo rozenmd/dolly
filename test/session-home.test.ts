@@ -84,8 +84,11 @@ class Homes {
   /** Public ids `owner` has no conversation for: its routes answer not-found. */
   readonly unknownAtOwner = new Set<string>();
 
-  /** The row each homed session pushed to `owner`, by public id (`remoteSessionRow` reads it). */
-  readonly facts = new Map<string, { id: string; pushed: true }>();
+  /**
+   * Public ids whose session object answers no row (it has adopted no session under that id): the
+   * route's 404 for a homed session, which is never `owner`'s row for the id it collides with.
+   */
+  readonly rowless = new Set<string>();
 
   /** Public ids `homeOf` was asked about. */
   lookups: string[] = [];
@@ -106,12 +109,9 @@ class Homes {
     return this;
   }
 
-  /** Record a home and the one row its session pushed, as `sessionFacts` leaves them. */
-  push(
-    publicId: PublicSessionId,
-    row: { id: string; pushed: true } = { id: publicId, pushed: true },
-  ) {
-    this.facts.set(publicId, row);
+  /** Record a home whose session object answers no row. */
+  withoutRow(publicId: PublicSessionId) {
+    this.rowless.add(publicId);
 
     return this;
   }
@@ -213,20 +213,16 @@ function answers(name: string, homes: Homes, served: Served[]) {
 
       return { id: "90003", state: "done", title: "A child", text: "…" };
     },
-    sessionRow: async () => {
+    sessionRow: async (id: string) => {
       record("sessionRow");
 
       // `owner`'s own row for a conversation it hosts. A homed session's id also names a local
-      // conversation there (the collision the facts path exists to avoid), so this row must never
-      // answer for one.
-      return { id: "owner-row", local: true };
-    },
-    remoteSessionRow: async (publicId: string) => {
-      record("remoteSessionRow");
+      // conversation there (the collision the routed row exists to avoid), so its row must never
+      // answer for one: that object builds the row from the conversation it adopted instead.
+      if (name === "owner") return { id: "owner-row", local: true };
 
-      // What the session object pushed, or undefined before its first facts or for an id with no
-      // home at all: a homed session with no facts answers 404 rather than `owner`'s local row.
-      return homes.recorded.has(publicId) ? homes.facts.get(publicId) : undefined;
+      // Nor does an object that hosts no session answer for one: `hubless` is the not-found.
+      return homes.rowless.has(id) ? undefined : { id, object: name };
     },
     // The queue, the scheduler, the CI wait and the workspace: each answers for the conversation
     // its own object hosts, so the answer names the object that served it.
@@ -1075,26 +1071,27 @@ describe("Worker routes through a session's home", () => {
 describe("the row a homed session reads", () => {
   beforeEach(() => resetSessionHomesForTests());
 
-  it("comes from the facts the session pushed, not owner's row for the same id", async () => {
-    const pushed = { id: S90001, pushed: true } as const;
-    const { env, served } = fakeAgent(new Homes().record(S90001).push(S90001, pushed));
-
-    const response = await call(env, `/api/sessions/${S90001}/row`);
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(pushed);
-    // `owner`'s own row names the local conversation that shares the id; it is never read.
-    expect(served).toEqual([{ object: "owner", operation: "remoteSessionRow" }]);
-  });
-
-  it("is not-found until the session has pushed any facts", async () => {
+  it("is built by the session's own object, not owner's row for the same id", async () => {
     const { env, served } = fakeAgent(new Homes().record(S90001));
 
     const response = await call(env, `/api/sessions/${S90001}/row`);
 
+    expect(response.status).toBe(200);
+    // The object that hosts the session answered from the conversation it adopted.
+    expect(await response.json()).toEqual({ id: S90001, object: sessionObjectName(S90001) });
+    // `owner`'s own row names the local conversation that shares the id; it is never read.
+    expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "sessionRow" }]);
+  });
+
+  it("is not-found when the object that hosts the session answers no row", async () => {
+    const { env, served } = fakeAgent(new Homes().record(S90001).withoutRow(S90001));
+
+    const response = await call(env, `/api/sessions/${S90001}/row`);
+
+    // The one object that owes the row answered nothing: never `owner`'s row for the id it shares.
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: "Session not found" });
-    expect(served).toEqual([{ object: "owner", operation: "remoteSessionRow" }]);
+    expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "sessionRow" }]);
   });
 
   it("is owner's own row, unchanged, for a session without a home", async () => {
@@ -1122,9 +1119,9 @@ describe("the row a homed session reads", () => {
 });
 
 /**
- * Nothing: with this change and the ones beside it, every per-session route is served where the
- * session lives (`servedRoutes`) or from the facts it pushed (`factsRoutes`). The list is kept as
- * the table the route-walk test pins, and it must match `index.ts`'s.
+ * Nothing: every per-session route is served where the session lives (`servedRoutes`), so no route
+ * is left for `owner` to refuse. The list is kept as the table the route-walk test pins, and it must
+ * match `index.ts`'s.
  */
 const refusedRoutes: readonly (readonly [string, string, unknown, number])[] = [];
 
@@ -1157,6 +1154,7 @@ const homedRoutes = [
 /** The per-session routes a session object serves itself. */
 const servedRoutes = [
   ["GET", "/api/sessions/:id"],
+  ["GET", "/api/sessions/:id/row"],
   ["PUT", "/api/sessions/:id"],
   ["PUT", "/api/sessions/:id/title"],
   ["PUT", "/api/sessions/:id/settings"],
@@ -1187,11 +1185,11 @@ const choiceRoutes = [
 ] as const;
 
 /**
- * The per-session routes `owner` answers from the facts a homed session pushed to it. The row is the
- * whole list: `owner` reads what the session object reported (`remoteSessionRow`) instead of its own
- * record of the conversation that shares the id.
+ * Nothing: the row route was the last one `owner` answered from the facts a homed session pushed to
+ * it, and the object that hosts the session answers it itself now (as every route above). The list
+ * is kept as the table the route-walk test pins, and it must match `index.ts`'s.
  */
-const factsRoutes = [["GET", "/api/sessions/:id/row"]] as const;
+const factsRoutes: readonly (readonly [string, string])[] = [];
 
 /** A route pattern with concrete params, for the behaviour tests. */
 const ownerRoute = (path: string) =>
@@ -1471,8 +1469,9 @@ describe("Worker routes through a real Agent object", () => {
   /**
    * Record a remote session's home and its first facts, as a spawn does: the home, the parent it
    * reports to and the gate's flag in one write, then the push its object makes from its own
-   * conversation (agent.ts's `createRemoteChild` and `sessionFacts`). Used by the row test, which
-   * reads what that push stored.
+   * conversation (agent.ts's `createRemoteChild` and `sessionFacts`). Used by the row test, whose id
+   * also names a local conversation here: the push is what `owner`'s list shows for the session,
+   * and the route must answer from the object instead.
    */
   const recordHome = async (
     publicId: PublicSessionId,
@@ -1623,7 +1622,7 @@ describe("Worker routes through a real Agent object", () => {
     expect(await canonical.text()).toBe(coldBody);
   });
 
-  it("answers a homed session's row from the facts the session pushed, not owner's own row", async () => {
+  it("answers a homed session's row from its own object, never owner's row for the same id", async () => {
     await signIn();
     await connectOpenAI();
 
@@ -1638,8 +1637,7 @@ describe("Worker routes through a real Agent object", () => {
     const { id: noFacts } = await other.json<{ id: string }>();
 
     // The home is recorded for an id `owner` also has a conversation for, which is the collision
-    // this route must not fall into: `owner`'s row belongs to a different session. The child's own
-    // row is the one it pushed from its object.
+    // this route must not fall into: `owner`'s row is a different session's.
     const publicId = asPublicId(id);
 
     await recordHome(publicId, {
@@ -1648,8 +1646,17 @@ describe("Worker routes through a real Agent object", () => {
       activity: "Editing test/session-home.test.ts",
     });
 
-    // A second home with nothing pushed yet: a spawn that has not sent its first facts. The first
-    // push above already taught this `owner` instance that a home exists.
+    // The id really does name a local conversation here, with a row of its own.
+    expect((await owner().sessionRow(id))?.id).toBe(id);
+
+    // The object named `session-<id>` hosts no session, so the route answers not-found rather than
+    // that local row: the row comes from the object that serves the session, or from nowhere.
+    const shared = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+    expect(shared.status).toBe(404);
+    expect(await shared.json()).toEqual({ error: "Session not found" });
+
+    // The same for a home with no adoption at all: never the local row.
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put({
         [homeKey(noFacts)]: sessionObjectName(asPublicId(noFacts)),
@@ -1658,18 +1665,6 @@ describe("Worker routes through a real Agent object", () => {
       }),
     );
 
-    const shared = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
-
-    expect(shared.status).toBe(200);
-    expect(await shared.json()).toMatchObject({
-      id,
-      title: "Moved the fixtures",
-      parentId: "parent-session",
-      running: true,
-      activity: "Editing test/session-home.test.ts",
-    });
-
-    // Its object has pushed no facts yet, so there is no row: never the local one.
     const missing = await SELF.fetch(`https://worker/api/sessions/${noFacts}/row`, { headers });
 
     expect(missing.status).toBe(404);
