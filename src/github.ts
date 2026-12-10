@@ -75,6 +75,7 @@ import type { PullReadiness } from "./attention";
 import { CHIEF_KEY, type ChiefRecord } from "./chief";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
+import { githubStore, type BorrowedGitHubState, type GitHubStore } from "./github-borrowed";
 
 import {
   GITHUB_APP_GRANT_PERMISSIONS,
@@ -1346,7 +1347,7 @@ export function pullOwnerKey(repository: string, number: number) {
 }
 
 function makeGitHub(
-  storage: DurableObjectStorage,
+  storage: GitHubStore,
   images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
 ) {
   const setupPermit = Semaphore.makeUnsafe(1);
@@ -4698,5 +4699,7 @@ export class GitHub extends Context.Service<GitHub, ReturnType<typeof makeGitHub
   static readonly layer = (
     storage: DurableObjectStorage,
     images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
-  ) => Layer.succeed(GitHub, makeGitHub(storage, images));
+    /** `owner`'s App state, which a session object borrows instead of reading its own storage. */
+    borrowed?: BorrowedGitHubState,
+  ) => Layer.succeed(GitHub, makeGitHub(githubStore(storage, borrowed), images));
 }
