@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
-import { sessionObjectName } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 
 /**
  * `owner`'s in-memory redaction list (redaction-secrets.ts), through real Durable Objects and
@@ -57,7 +57,7 @@ function redactionReads(calls: readonly unknown[][]) {
 async function recordHome(publicId: string, parent = "90001") {
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
-      [`home:${publicId}`]: sessionObjectName(publicId),
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
       [remoteParentKey(publicId)]: parent,
       "homes:any": true,
     }),

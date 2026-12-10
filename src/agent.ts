@@ -11379,8 +11379,9 @@ export class Agent extends DurableObject<Env> {
         // The home must be the object the id names, as `sessionFacts` checks on a push: a home
         // recorded for something else must not read another session's transcript here.
         const home = await this.ctx.storage.get<string>(homeKey(session));
+        const publicId = parsePublicId(session);
 
-        if (home !== sessionObjectName(session)) return undefined;
+        if (publicId === undefined || home !== sessionObjectName(publicId)) return undefined;
 
         const stub = this.env.AGENT.getByName(home);
 
