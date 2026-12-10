@@ -4,7 +4,6 @@ import {
   driftFields,
   resolveWorkspaces,
   type BuiltSessionRow,
-  type SessionLineage,
   type SessionListCounts,
 } from "./session-list";
 import type { SavedSession, SessionScope } from "./session-contracts";
@@ -91,7 +90,8 @@ const LAST_TASK_PREFIX = "last-";
 /** What a served scope needs: the row JSON in order, the lineage walk's inputs and the counts. */
 export type ServedList = {
   entries: ServedEntry[];
-  lineage: SessionLineage;
+  /** This call's own lineage map, so a remote row's edges can be added without copying it. */
+  lineage: Map<string, { parentId?: string; workspaceId?: string }>;
   counts: SessionListCounts;
   /** When a stored row's cached readiness expires, for the conditional read's freshness. */
   expiry: number;
@@ -603,7 +603,7 @@ export class SessionListStore {
    * including rows the scope leaves out, so a scoped row still finds its workspace and a visible
    * sidebar parent.
    */
-  lineage(): SessionLineage {
+  lineage(): Map<string, { parentId?: string; workspaceId?: string }> {
     const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
 
     for (const row of this.sql
@@ -1230,18 +1230,23 @@ function mergeRows(
   let right = 0;
 
   while (left < local.length && right < remote.length) {
-    // SAFETY: both indexes are strictly inside their array, as the loop condition proves.
-    const next =
-      byUpdatedAt(local[left] as SavedSession, remote[right] as SavedSession) <= 0
-        ? local[left++]
-        : remote[right++];
+    const mine = local[left];
+    const theirs = remote[right];
 
-    // SAFETY: one of the two indexed rows above is `next`.
-    rows.push(next as SavedSession);
+    if (mine === undefined || theirs === undefined) break;
+
+    if (byUpdatedAt(mine, theirs) <= 0) {
+      rows.push(mine);
+      left++;
+    } else {
+      rows.push(theirs);
+      right++;
+    }
   }
 
-  for (; left < local.length; left++) rows.push(local[left] as SavedSession);
-  for (; right < remote.length; right++) rows.push(remote[right] as SavedSession);
+  for (const row of local.slice(left)) rows.push(row);
+
+  for (const row of remote.slice(right)) rows.push(row);
 
   return rows;
 }

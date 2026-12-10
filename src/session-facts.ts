@@ -487,6 +487,7 @@ export class RemoteFacts {
 
     for (const [scope, rows] of this.scopes) {
       if (stored !== undefined && inScope(stored.row, scope)) removeRow(rows, stored);
+
       if (inScope(facts.row, scope)) insertRow(rows, facts);
     }
   }

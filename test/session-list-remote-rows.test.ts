@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { reset, runInDurableObject } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { beforeEach, expect, it } from "vite-plus/test";
 import type { SavedSession, SessionScope } from "../src/session-contracts";
 import {
@@ -7,10 +8,12 @@ import {
   REMOTE_FACTS_PREFIX,
   remoteFactsKey,
   remoteParentKey,
+  remoteRows,
   type SessionFacts,
 } from "../src/session-facts";
 import { assembleServed } from "../src/session-list-store";
 import type { BuiltSessionRow } from "../src/session-list";
+import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { signIn } from "./session";
 
 /**
@@ -27,13 +30,15 @@ type Meter = { rowsRead: number; statements: number };
 let sink: Meter | undefined;
 
 type SqlCursor = ReturnType<DurableObjectStorage["sql"]["exec"]>;
+
 type SqlProto = { exec: (this: SqlStorage, query: string, ...params: never[]) => SqlCursor };
+
 type SqlRow = Record<string, SqlStorageValue>;
 
 let patched = false;
 
 class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
-  private readonly counted = 0;
+  private counted = 0;
 
   constructor(
     private readonly inner: SqlStorageCursor<Row>,
@@ -168,10 +173,33 @@ const row = (id: string): SavedSession => ({
 /** The optional fields a production row usually carries, so a parse is a realistic one. */
 const details = (index: number) => ({
   promptedAt: 9_000 + index,
-  status: { state: "idle" as const, at: 9_000 + index },
-  attention: { at: 9_000 + index, reasons: [] },
   workspaceId: `workspace-${index % 40}`,
 });
+
+/** One remote session's facts, as its own object pushes them. */
+function facts(
+  publicId: string,
+  seq: number,
+  state: {
+    updatedAt?: number;
+    running?: boolean;
+    activity?: string;
+    row?: Partial<SavedSession>;
+  } = {},
+): SessionFacts {
+  return {
+    publicId,
+    seq,
+    row: {
+      ...row(publicId),
+      updatedAt: state.updatedAt ?? 1,
+      ...state.row,
+    },
+    running: state.running ?? false,
+    ...(state.activity !== undefined && { activity: state.activity }),
+    at: 1,
+  };
+}
 
 /**
  * 1,000 stored local rows, shaped like a served list: a fifth archived, an eighth automatic
@@ -260,20 +288,21 @@ beforeEach(async () => {
 
 type Line = {
   remote: number;
-  scope: SessionScope;
+  scope: SessionScope | string;
   rows: number;
   remoteRows: number;
   coldMs: number;
   pushMs: number;
   rowsRead: number;
   statements: number;
-  ms: number;
+  readMs: number;
+  assembleMs: number;
 };
 
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >>> 1] ?? 0;
 
 /** Builds one measurement repeats: the runtime clock ticks in whole milliseconds. */
-const BUILD_REPEATS = 20;
+const BUILD_REPEATS = 100;
 const PUSH_RUNS = 2_000;
 
 it("serves a stored scope in proportion to the remote rows it shows", async () => {
@@ -306,32 +335,37 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
 
       const view = await remote.view(true);
 
-      // The whole build the list runs: `Agent.remoteSessionFacts` resolves every parent through
-      // its cached map, then the store serves the scope and `assembleServed` merges it.
-      const build = async (scope: SessionScope) =>
+      // What `Agent.remoteSessionFacts` does per build: resolve every parent through its cached
+      // map (an in-memory step `src/agent.ts` owns, so it is equal before and after).
+      const scoped = async (scope: SessionScope) => {
+        const parents = new Map<string, string>();
+
+        for (const [publicId, parent] of view?.parents ?? [])
+          parents.set(publicId, await Promise.resolve(parent));
+
+        return agent["sessionList"].serve(scope, { facts: view?.facts ?? [], parents });
+      };
+
+      // The two halves of a stored build, each repeated: the store's scope read and remote merge,
+      // then the assembly of the stored rows with the remote rows the scope shows.
+      const read = async (scope: SessionScope) =>
         measure(async () => {
-          for (let run = 0; run < BUILD_REPEATS; run++) {
-            const parents = new Map<string, string>();
-
-            for (const [publicId, parent] of view?.parents ?? [])
-              parents.set(publicId, await Promise.resolve(parent));
-
-            const served = agent["sessionList"].serve(scope, {
-              facts: view?.facts ?? [],
-              parents,
-            });
-
-            assembleServed(served);
-          }
+          for (let run = 0; run < BUILD_REPEATS; run++) await scoped(scope);
         });
+
+      const assemble = async (scope: SessionScope) => {
+        const served = await scoped(scope);
+
+        return measure(async () => {
+          for (let run = 0; run < BUILD_REPEATS; run++) assembleServed(served);
+        });
+      };
 
       // A session pushes while it runs (about every two seconds): folding a push into the cache
       // must not throw the list away for the next build to rebuild.
       const pushes: number[] = [];
 
       for (let run = 0; run < 3; run++) {
-        const seededSeq = seeded[0]!.seq;
-
         pushes.push(
           (
             await measure(async () => {
@@ -351,17 +385,10 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
         );
       }
 
-      console.log(
-        "pushes",
-        count,
-        pushes,
-        "seq",
-        remote.one(seeded[0]!.publicId, true) && (await remote.one(seeded[0]!.publicId, true))?.seq,
-      );
-
       for (const scope of ["all", "active"] as const) {
-        const measured = await build(scope);
-        const served = agent["sessionList"].serve(scope, view);
+        const readMeasured = await read(scope);
+        const assembleMeasured = await assemble(scope);
+        const served = await scoped(scope);
         const rows = assembleServed(served);
 
         lines.push({
@@ -371,18 +398,68 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
           remoteRows: served.remote?.length ?? 0,
           coldMs: median(cold),
           pushMs: median(pushes),
-          rowsRead: measured.rowsRead / BUILD_REPEATS,
-          statements: measured.statements / BUILD_REPEATS,
-          ms: measured.ms / BUILD_REPEATS,
+          rowsRead: readMeasured.rowsRead / BUILD_REPEATS,
+          statements: readMeasured.statements / BUILD_REPEATS,
+          readMs: readMeasured.ms / BUILD_REPEATS,
+          assembleMs: assembleMeasured.ms / BUILD_REPEATS,
         });
       }
 
       expect(view?.facts).toHaveLength(count);
     }
 
+    // The bound at its clearest: 1,000 archived remote sessions, none of which the active scope
+    // shows. Before the per-scope cache, every build built all 1,000 remote rows to filter them
+    // out; now the build builds none of them.
+    await clearRemote(state.storage);
+
+    const archived = remoteFacts(1_000).map((fact) => ({
+      ...fact,
+      row: { ...fact.row, archived: true, automation: undefined },
+    }));
+
+    await seedRemote(state.storage, archived);
+
+    const paused = new RemoteFacts(state.storage);
+    const pausedView = await paused.view(true);
+
+    const scoped = async () => {
+      const parents = new Map<string, string>();
+
+      for (const [publicId, parent] of pausedView?.parents ?? [])
+        parents.set(publicId, await Promise.resolve(parent));
+
+      return agent["sessionList"].serve("active", { facts: pausedView?.facts ?? [], parents });
+    };
+
+    const readPaused = await measure(async () => {
+      for (let run = 0; run < BUILD_REPEATS; run++) await scoped();
+    });
+
+    const servedPaused = await scoped();
+
+    const assemblePaused = await measure(async () => {
+      for (let run = 0; run < BUILD_REPEATS; run++) assembleServed(servedPaused);
+    });
+
+    expect(servedPaused.remote).toBeUndefined();
+
+    lines.push({
+      remote: 1_000,
+      scope: "active (1,000 archived)",
+      rows: assembleServed(servedPaused).length,
+      remoteRows: 0,
+      coldMs: 0,
+      pushMs: 0,
+      rowsRead: readPaused.rowsRead / BUILD_REPEATS,
+      statements: readPaused.statements / BUILD_REPEATS,
+      readMs: readPaused.ms / BUILD_REPEATS,
+      assembleMs: assemblePaused.ms / BUILD_REPEATS,
+    });
+
     // The local table is what the scope reads: a remote session adds no SQL read of its own.
     for (const scope of ["all", "active"] as const) {
-      const totals = lines.filter((line) => line.scope === scope).map((line) => line.rowsRead);
+      const totals = lines.flatMap((line) => (line.scope === scope ? [line.rowsRead] : []));
 
       expect(new Set(totals).size, scope).toBe(1);
     }
@@ -395,11 +472,148 @@ it("serves a stored scope in proportion to the remote rows it shows", async () =
           (line) =>
             `${String(line.remote).padStart(4)} remote, ${line.scope.padEnd(6)}: rows=${line.rows} ` +
             `remoteRows=${line.remoteRows} sqlRowsRead=${line.rowsRead} statements=${line.statements} ` +
-            `buildMs=${line.ms.toFixed(2)} coldMs=${line.coldMs.toFixed(2)} ` +
-            `pushTotalMs(${PUSH_RUNS})=${line.pushMs.toFixed(2)}`,
+            `readMs=${line.readMs.toFixed(2)} assembleMs=${line.assembleMs.toFixed(2)} ` +
+            `coldMs=${line.coldMs.toFixed(2)} pushTotalMs(${PUSH_RUNS})=${line.pushMs.toFixed(2)}`,
         )
         .join("\n"),
   );
 
-  expect(lines.length).toBe(6);
+  expect(lines.length).toBe(7);
 }, 300_000);
+
+/** A real local session with a transcript, as the list's stored rows and a live build read it. */
+async function seedSession(prompt: string, at: number) {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const conversation = await agent["harness"].commit(async (tx) => {
+      const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+      await tx.appendEntry(created.id, {
+        kind: "pi.input",
+        model: [{ role: "user", content: prompt, timestamp: at }],
+      });
+
+      (await tx.doc(ConversationWorkspace, created.id)).config = workspaceConfig(
+        { repository: "octo/app", ref: "main" },
+        String(created.id),
+      );
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    return { id: String(conversation.id), cid: conversation.id };
+  });
+}
+
+it("builds only the rows the scope shows and folds a push in place", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const paused = facts("paused", 1, { updatedAt: 40, row: { archived: true } });
+
+    const review = {
+      ...facts("review", 1, { updatedAt: 30 }),
+      row: { ...row("review"), automation: "review" },
+    };
+
+    const active = facts("active", 1, { updatedAt: 20 });
+
+    await state.storage.put({
+      [remoteFactsKey(paused.publicId)]: paused,
+      [remoteFactsKey(review.publicId)]: review,
+      [remoteFactsKey(active.publicId)]: active,
+      [remoteParentKey(active.publicId)]: "local-parent",
+    });
+
+    const remote = new RemoteFacts(state.storage);
+    const view = await remote.view(true);
+
+    // The facts array is one object per view: the per-scope lists hang off it, not off a rebuild.
+    const factsArray = view?.facts;
+
+    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["active"]);
+
+    // The edge of the shown row and of no remote session the scope leaves out.
+    expect([...remoteRows(view, { scope: "active" }).lineage.keys()]).toEqual(["active"]);
+    expect(remoteRows(view, { scope: "archived" }).rows.map(({ id }) => id)).toEqual(["paused"]);
+    expect(remoteRows(view, { scope: "reviews" }).rows.map(({ id }) => id)).toEqual(["review"]);
+
+    // A push moves a row between scopes in place: no view is rebuilt for the next build.
+    remote.remember({ ...paused, seq: 2, row: { ...paused.row, archived: false } });
+
+    expect(view?.facts).toBe(factsArray);
+    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "paused",
+      "active",
+    ]);
+    expect(remoteRows(view, { scope: "archived" }).rows).toEqual([]);
+
+    // A push for a session the cache never held joins the list where its `updatedAt` orders it.
+    const late = facts("late", 1, { updatedAt: 50 });
+
+    remote.remember(late);
+
+    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "late",
+      "paused",
+      "active",
+    ]);
+    expect(view?.facts).toBe(factsArray);
+  });
+});
+
+it("lists every page of old archived remote sessions under all and archived", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const older = Array.from({ length: 5 }, (_, index) =>
+      facts(`old-${index}`, 1, { updatedAt: index, row: { archived: true } }),
+    );
+
+    for (const fact of older) await state.storage.put(remoteFactsKey(fact.publicId), fact);
+
+    // Two keys a page: the cold read pages through all of them (nothing is bounded away).
+    const remote = new RemoteFacts(state.storage, 2);
+    const view = await remote.view(true);
+
+    expect(view?.facts).toHaveLength(older.length);
+    expect(remoteRows(view, { scope: "all" }).rows.map(({ id }) => id)).toEqual([
+      "old-4",
+      "old-3",
+      "old-2",
+      "old-1",
+      "old-0",
+    ]);
+    expect(remoteRows(view, { scope: "archived" }).rows).toHaveLength(5);
+    expect(remoteRows(view, { scope: "active" }).rows).toEqual([]);
+  });
+});
+
+it("serves the stored list with remote rows exactly as a live build does", async () => {
+  const parent = await seedSession("Parent prompt", 10);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    // owner knows a home and a remote child of the parent above: the child joins the parent's
+    // workspace and nests under its sidebar row, on both paths.
+    await state.storage.put({
+      [remoteFactsKey("child")]: facts("child", 1, {
+        updatedAt: 20,
+        running: true,
+        activity: "Reading",
+      }),
+      [remoteParentKey("child")]: parent.id,
+    });
+
+    agent["homesRecorded"] = true;
+    agent["remoteFacts"].resetForTests();
+
+    const globals = await agent["listGlobals"]();
+    const live = await agent["liveSessions"]("all", undefined, globals);
+    const stored = await agent["storedSessions"]("all", undefined, globals);
+
+    expect(stored.path).toBe("stored");
+    expect(stored.sessions).toEqual(live.sessions);
+
+    const child = stored.sessions.find(({ id }) => id === "child");
+
+    expect(child?.parentId).toBe(parent.id);
+    expect(child?.workspaceId).toBe(parent.id);
+    expect(child?.running).toBe(true);
+    expect(child?.activity).toBe("Reading");
+  });
+});
