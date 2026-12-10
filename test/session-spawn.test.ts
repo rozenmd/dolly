@@ -1362,8 +1362,10 @@ it("records a remote worker's parent by its address, in either home", async () =
   // A parent that lives in its own object: its address is the public id it adopted, because its own
   // conversation id is a small integer that names another object's session.
   const workerHome = sessionObjectNameOf(worker.id);
+  const workerConversation = String(await adoptedConversationOf(workerHome));
 
-  expect(await adoptedConversationOf(workerHome)).not.toBe(Number(worker.id));
+  expect(workerConversation).toMatch(/^\d+$/);
+  expect(workerConversation).not.toBe(worker.id);
 
   expect(
     await runInDurableObject(env.AGENT.getByName(workerHome), (agent) => {
