@@ -800,13 +800,6 @@ export type SessionCreation = SessionCreationJob &
          * conversation-keyed record here.
          */
         meta: WebSessionMeta;
-        /**
-         * The model and subscription check, run by the creator **before it writes the claim** and
-         * only when there is no claim yet: a model that cannot be run must never be claimed, and a
-         * retry of a session that already exists must still answer its id, even if the subscription
-         * behind it was disconnected in between (the documented retry contract).
-         */
-        verify?: () => Promise<string | undefined>;
       }
   );
 
@@ -1492,11 +1485,6 @@ type CreateWebSession = {
    * object of its own is a later change, and the switch it is gated by is chosen from this flag.
    */
   orchestrator?: boolean;
-  /**
-   * The model and subscription check, run by the creator before it writes a first claim (never for a
-   * repeat that finds one): `createWebSession` passes `modelUnavailable`'s answer read here.
-   */
-  verify?: () => Promise<string | undefined>;
 };
 
 /** The parts of a web creation its own claim stores, so a retry rebuilds it from that record. */
@@ -1507,8 +1495,6 @@ type WebCreationParts = {
   workspace?: WorkspaceState;
   startedOn?: WebCreationStart;
   meta: WebSessionMeta;
-  /** The first create's model check (`CreateWebSession.verify`): never stored in the claim. */
-  verify?: () => Promise<string | undefined>;
 };
 
 /**
@@ -1535,7 +1521,6 @@ function webCreation(input: CreateWebSession): SessionCreation {
     claimKey,
     model: input.model,
     ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
-    ...(input.verify !== undefined && { verify: input.verify }),
     ...(workspace !== undefined && { workspace }),
     ...(input.startedOn !== undefined && { startedOn: input.startedOn }),
     meta: {
@@ -1594,13 +1579,12 @@ function claimedWebCreation(
  * `adopt` and `begin` deduplicate a repeat on the same session whatever the caller says now.
  */
 function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
-  const { claimKey, model, thinkingLevel, workspace, startedOn, meta, verify } = parts;
+  const { claimKey, model, thinkingLevel, workspace, startedOn, meta } = parts;
 
   return {
     kind: "web",
     spawnKey: claimKey,
     claimKey,
-    ...(verify !== undefined && { verify }),
     claim: (publicId) => ({
       publicId,
       model,
@@ -3908,13 +3892,16 @@ export class Agent extends DurableObject<Env> {
       return { error: "requestId already used with different content or model" };
 
     if (plan.kind === "web") {
-      // The model and its subscription are checked here, inside the per-claim critical section and
-      // only on the branch that is about to claim: a create that already ran answers its id whatever
-      // the caller's credentials say now, and a first create that could never run writes nothing.
-      if (recorded === undefined && plan.verify !== undefined) {
-        const refused = await plan.verify();
+      // The model's subscription is checked here, inside the per-claim critical section and only on
+      // the branch that is about to claim: a create that already ran answers its id whatever the
+      // caller's credentials say now (`startSession` settles a session's model when it creates it,
+      // and a retry of an existing session does not re-check it), and a first create that could never
+      // run writes nothing. The model itself was decoded by `createWebSession`, before this call.
+      if (recorded === undefined) {
+        const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+        const unavailable = modelUnavailable(plan.model, connected, goModels);
 
-        if (refused !== undefined) return { error: refused };
+        if (unavailable) return { error: unavailable };
       }
 
       // The wake that finishes a web creation this one does not is scheduled **before** its claim is
@@ -4120,10 +4107,11 @@ export class Agent extends DurableObject<Env> {
           "An orchestrator in its own session object is not built yet, so this start made nothing.",
       };
 
-    // The model is decoded here (no reads), and its subscription is checked by the creator, in the
-    // per-claim critical section and only when it is about to claim: the same refusals in the same
-    // words as `startSession` (`modelUnavailable`'s for a subscription that is not connected, the
-    // route's for an unknown model), but a retry of a session that already exists still answers its id.
+    // The model is decoded here (no reads: a value that is not a model is the route's own refusal,
+    // and it names no session that could already exist), and its subscription is checked by the
+    // creator, in the per-claim critical section and only when it is about to claim — the same
+    // refusals in the same words as `startSession`, but a retry of a session that already exists still
+    // answers its id.
     const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(input.model));
 
     if (modelId === undefined)
@@ -4133,17 +4121,9 @@ export class Agent extends DurableObject<Env> {
     // carry the value the conversation is configured with.
     const thinkingLevel = normalizeEffort(modelId, input.thinkingLevel ?? DEFAULT_THINKING_LEVEL);
 
-    const verify = async () => {
-      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
-
-      return modelUnavailable(modelId, connected, goModels);
-    };
-
     // The claim may be written before the rest of the creation is: its repair deadline is put in the
     // alarm before that write (`armWebCreationRepair`), so `owner` always finishes it later.
-    return this.createSessionObject(
-      webCreation({ ...input, model: modelId, thinkingLevel, verify }),
-    );
+    return this.createSessionObject(webCreation({ ...input, model: modelId, thinkingLevel }));
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
