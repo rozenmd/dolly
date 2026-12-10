@@ -1364,12 +1364,11 @@ export class Agent extends DurableObject<Env> {
    * through), so it never needs a copy of it.
    */
   private async githubIngress(): Promise<string | undefined> {
-    if (this.borrowedGitHub === undefined)
-      return this.ctx.storage.get<string>("github:ingress");
+    if (this.borrowedGitHub === undefined) return this.ctx.storage.get<string>("github:ingress");
 
     const value = (await this.borrowedGitHub.read())["github:ingress"];
 
-    return typeof value === "string" ? value : undefined;
+    return Schema.is(Schema.String)(value) ? value : undefined;
   }
 
   // ── Session objects (inert foundation) ──
