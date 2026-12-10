@@ -111,7 +111,7 @@ import {
   privacyRefusal,
   privateMentions,
 } from "./repository-privacy";
-import type { GitGrantResult } from "./git-transport";
+import type { GitFactsResult, GitGrantResult, GitPolicyResult, GitRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import { pullRequestChanges, WebhookProfile, WebhookSetup } from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
@@ -7496,47 +7496,83 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The grant a sandbox's git request needs (git-transport.ts): a repository-scoped installation
-   * token, the default branch the push guard refuses, and — for a push — the facts the public-write
-   * guard reads. The sandbox asks at most once per git operation, so no pack byte and no per-request
-   * work reaches this object: the request itself is handled by the outbound beside the container and
-   * goes straight to github.com with the token it was given.
-   *
-   * `not_connected` says this object holds no GitHub App state, which a session object does not
-   * until it borrows the owner's; the sandbox then asks `owner`, which holds it (Sandbox.gitGrant).
+   * The installation token a sandbox's git request uses (git-transport.ts): one repository, and
+   * read or write ability. The sandbox holds it for the rest of the git operation, so no pack byte
+   * and no per-request work reaches this object: the request itself is handled by the outbound
+   * beside the container and goes straight to github.com with the token it was given.
    */
   gitGrant(input: { repository: string; write: boolean }): Promise<GitGrantResult> {
-    return Effect.runPromise(
+    return this.gitAppAnswer("git_grant_failed", () =>
       Effect.gen({ self: this }, function* () {
         const authorized = yield* Effect.flatMap(GitHub, (github) =>
           github.authorize(input.repository, input.write),
         );
 
-        const policy = input.write
-          ? yield* Effect.flatMap(GitHub, (github) => github.publicWriteContext(input.repository))
-          : null;
-
-        return {
-          ok: true as const,
-          grant: { token: authorized.token, defaultBranch: authorized.defaultBranch, policy },
-        };
-      }).pipe(
-        Effect.provide(this.services),
-        Effect.catch((error) =>
-          Effect.sync((): GitGrantResult => {
-            console.error("git_grant_failed", {
-              operation: error.operation,
-              ...exceptionDetails(error),
-            });
-
-            return {
-              ok: false,
-              code: error.operation === "github.setup" ? "not_connected" : "failed",
-            };
-          }),
-        ),
-      ),
+        return { ok: true as const, grant: { token: authorized.token } };
+      }),
     );
+  }
+
+  /**
+   * The default branch the ref rule refuses, read for every receive-pack POST: a branch that
+   * became the default after a token was cached must still be refused.
+   */
+  gitFacts(input: { repository: string }): Promise<GitFactsResult> {
+    return this.gitAppAnswer("git_facts_failed", () =>
+      Effect.gen({ self: this }, function* () {
+        const authorized = yield* Effect.flatMap(GitHub, (github) =>
+          github.authorize(input.repository, false),
+        );
+
+        return { ok: true as const, facts: { defaultBranch: authorized.defaultBranch } };
+      }),
+    );
+  }
+
+  /**
+   * The public-write policy: the destination's visibility as it is now and the repositories the App
+   * can reach. Read only for a POST that carries ref updates — nothing else is published.
+   */
+  gitPolicy(input: { repository: string }): Promise<GitPolicyResult> {
+    return this.gitAppAnswer("git_policy_failed", () =>
+      Effect.gen({ self: this }, function* () {
+        const policy = yield* Effect.flatMap(GitHub, (github) =>
+          github.publicWriteContext(input.repository),
+        );
+
+        return { ok: true as const, policy };
+      }),
+    );
+  }
+
+  /**
+   * One git guard answer, read under the App state as it is now: a session object borrows that
+   * state from `owner`, and the copy it holds can be minutes old, so a revoked account must not be
+   * re-authorized from a snapshot taken before the revocation (the cached-comment path refreshes
+   * the same way). A failure is answered as `not_connected` — this object holds no App, so the
+   * sandbox asks `owner` — or `failed`, rather than as a rejected RPC.
+   */
+  private async gitAppAnswer<A extends { ok: true }>(
+    event: string,
+    read: () => Effect.Effect<A, OperationError, GitHub>,
+  ): Promise<A | GitRefusal> {
+    try {
+      await this.borrowedGitHub?.refresh();
+
+      return await Effect.runPromise(read().pipe(Effect.provide(this.services)));
+    } catch (error) {
+      if (error instanceof OperationError)
+        console.error(event, { operation: error.operation, ...exceptionDetails(error) });
+      else console.error(event, exceptionDetails(error));
+
+      return {
+        ok: false,
+        code:
+          error instanceof OperationError && error.operation === "github.setup"
+            ? "not_connected"
+            : "failed",
+      };
+    }
   }
 
   startLogin() {

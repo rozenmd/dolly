@@ -9,9 +9,12 @@ import {
   GIT_GRANT_IDLE_MS,
   GIT_GRANT_MAX_MS,
   WorkspaceOutbound,
-  type GitGrant,
+  type GitFactsRequest,
+  type GitFactsResult,
   type GitGrantRequest,
   type GitGrantResult,
+  type GitPolicyResult,
+  type GitRefusal,
 } from "./git-transport";
 import {
   CHECKPOINT_TIMEOUT_MS,
@@ -41,6 +44,7 @@ import {
   SHELL_TIMEOUT_MAX_SECONDS,
 } from "./shell-output";
 import type { Env } from "./env";
+import type { Agent } from "./agent";
 import { ATTACHMENT_PATH } from "./attachment-files";
 import { FILE_KEY, type StagedFile } from "./files";
 import {
@@ -518,6 +522,11 @@ interface SandboxState extends DurableObjectState {
   };
 }
 
+/** Whether a git guard was asked for a repository this checkout does not hold. */
+const pinned = (checkout: { repository: string | undefined }, repository: string) =>
+  checkout.repository === undefined ||
+  checkout.repository.toLowerCase() !== repository.toLowerCase();
+
 export class Sandbox extends DurableObject<Env> {
   private readonly permit = Semaphore.makeUnsafe(1);
   private initialized = false;
@@ -527,22 +536,24 @@ export class Sandbox extends DurableObject<Env> {
   /** How long a turn-end snapshot may take; tests shorten it. */
   private checkpointTimeoutMs = CHECKPOINT_TIMEOUT_MS;
   /**
-   * Git grants by scope, in memory only and never stored: a token minted for this checkout's one
+   * Git tokens by scope, in memory only and never stored: a token minted for this checkout's one
    * repository, reused for the rest of the git operation (see GIT_GRANT_IDLE_MS).
    */
   private readonly gitGrants = new Map<
     "read" | "write",
-    { grant: GitGrant; mintedAt: number; usedAt: number }
+    { token: string; at: number; used: number }
   >();
-  /** How long a grant serves consecutive git requests; tests shorten it. */
+  /** How long a token serves consecutive git requests, and for how long at most; tests shorten them. */
   private gitGrantIdleMs = GIT_GRANT_IDLE_MS;
+  private gitGrantMaxMs = GIT_GRANT_MAX_MS;
   /**
-   * What a git grant needs from this object's own storage, read once per object: the Agent object
-   * that hosts the session (`workspace:agent`, written by `prepare`) and the checkout's repository.
+   * What a guard needs from this object's own storage, read once per object: the Agent object that
+   * hosts the session (`workspace:agent`, written by `prepare`), the checkout's repository, and
+   * whether that checkout is read-only.
    */
-  private gitCheckout: { agent: string; repository: string | undefined } | undefined;
-  /** The name `prepare` recorded, so `workspace:agent` is written once per sandbox object. */
-  private rememberedAgent: string | undefined;
+  private gitCheckout:
+    | { agent: string; repository: string | undefined; readOnly: boolean; recorded: boolean }
+    | undefined;
   private setupAbort: AbortController | undefined;
   private setupOperations = 0;
   /** In-progress `run` calls by execution ID, for `cancel`. */
@@ -1423,33 +1434,36 @@ export class Sandbox extends DurableObject<Env> {
 
   /**
    * Keep the name of the Agent object that hosts this checkout's session, so the sandbox can ask it
-   * for git grants. One small put per sandbox object (and again after an eviction, or if the host
-   * ever changed); the value is an object name and nothing else.
+   * for git guards. The first host to prepare the checkout names it and a later one never replaces
+   * it: a child that shares its parent's checkout prepares the same sandbox from its own object,
+   * and answering the parent's git from the child's borrowed App state would be someone else's
+   * policy. One small put per sandbox object; the value is an object name and nothing else.
    */
   private async rememberAgent(agent: string | undefined) {
-    if (!agent || this.rememberedAgent === agent) return;
+    if (!agent) return;
 
-    this.rememberedAgent = agent;
-    this.gitCheckout = { agent, repository: this.gitCheckout?.repository };
+    const checkout = await this.storedCheckout();
+
+    if (checkout.recorded) return;
+
+    this.gitCheckout = { ...checkout, agent, recorded: true };
     await this.ctx.storage.put("workspace:agent", agent);
   }
 
   /**
-   * The one grant a git request needs (see git-transport.ts): the installation token for this
-   * checkout's repository and the policy facts the push guard reads. Answered from memory for the
-   * rest of the git operation, so a clone, fetch or push costs the hosting object one call rather
-   * than one per HTTP request, and no pack byte passes through any Durable Object.
+   * The installation token a git request uses (see git-transport.ts): one repository, and read or
+   * write ability. Answered from memory for the rest of the git operation, so a clone, fetch or
+   * push costs the hosting object one call rather than one per HTTP request, and no pack byte
+   * passes through any Durable Object.
    *
    * The repository always comes from this object's own stored checkout, never from the caller: a
-   * grant is only ever for the repository the container's git remote names.
+   * token is only ever for the repository the container's git remote names. A read-only checkout
+   * never receives a write token, whatever asks.
    */
   async gitGrant(input: GitGrantRequest): Promise<GitGrantResult> {
     const checkout = await this.storedCheckout();
 
-    if (
-      !checkout.repository ||
-      input.repository.toLowerCase() !== checkout.repository.toLowerCase()
-    )
+    if (pinned(checkout, input.repository) || (input.write && checkout.readOnly))
       return { ok: false, code: "failed" };
 
     const scope = input.write ? "write" : "read";
@@ -1458,46 +1472,108 @@ export class Sandbox extends DurableObject<Env> {
 
     if (
       cached &&
-      now - cached.usedAt <= this.gitGrantIdleMs &&
-      now - cached.mintedAt <= GIT_GRANT_MAX_MS
+      now - cached.used <= this.gitGrantIdleMs &&
+      now - cached.at <= this.gitGrantMaxMs
     ) {
-      cached.usedAt = now;
+      cached.used = now;
 
-      return { ok: true, grant: cached.grant };
+      return { ok: true, grant: { token: cached.token } };
     }
 
-    const host = checkout.agent;
-    let granted = await this.mintGrant(host, input);
+    this.gitGrants.delete(scope);
 
-    // A session object holds no GitHub App state until it borrows the owner's, so it answers
-    // `not_connected` and the control plane — which holds the App — answers instead. Only the grant
-    // is asked of it; the token still goes straight from here to the outbound.
-    if (!granted.ok && granted.code === "not_connected" && host !== "owner")
-      granted = await this.mintGrant("owner", input);
+    const granted = await this.askHost(checkout, (host) => this.mintGrant(host, input));
 
     if (!granted.ok) return granted;
 
-    this.gitGrants.set(scope, { grant: granted.grant, mintedAt: now, usedAt: now });
+    this.gitGrants.set(scope, { token: granted.grant.token, at: now, used: now });
 
     return granted;
   }
 
-  /** One grant RPC to `agent`: the object that owns the App state, and nothing else. */
+  /**
+   * The default branch the ref rule refuses, read for every receive-pack POST: a branch that
+   * became the default after a token was cached must still be refused.
+   */
+  async gitFacts(input: GitFactsRequest): Promise<GitFactsResult> {
+    const checkout = await this.storedCheckout();
+
+    if (pinned(checkout, input.repository)) return { ok: false, code: "failed" };
+
+    return this.askHost(checkout, (host) => this.mintFacts(host, input));
+  }
+
+  /**
+   * The public-write policy, read only for a POST that carries ref updates: the destination's
+   * visibility as it is now, and the repositories the App can reach.
+   */
+  async gitPolicy(input: GitFactsRequest): Promise<GitPolicyResult> {
+    const checkout = await this.storedCheckout();
+
+    if (pinned(checkout, input.repository)) return { ok: false, code: "failed" };
+
+    return this.askHost(checkout, (host) => this.mintPolicy(host, input));
+  }
+
+  /**
+   * Ask the object that hosts this checkout's session, and `owner` when that one cannot answer: a
+   * session object borrows the App state, which can be unavailable, and `owner` holds it — with the
+   * same allowlist, the same guards and the same repository. So a host that cannot answer costs one
+   * more call, never a git operation that worked before this change. The answer itself is returned
+   * as it came: a refusal (a revoked account, a signing failure) is not a failure to ask.
+   */
+  private async askHost<T extends { ok: true } | GitRefusal>(
+    checkout: { agent: string },
+    ask: (agent: string) => Promise<T>,
+  ): Promise<T> {
+    const answer = await ask(checkout.agent);
+
+    if (answer.ok || checkout.agent === "owner") return answer;
+
+    console.error("git_guard_host_unavailable", { host: checkout.agent, code: answer.code });
+
+    return ask("owner");
+  }
+
+  /** One guard RPC to `agent`: the object that owns the App state, and nothing else. */
   private async mintGrant(agent: string, input: GitGrantRequest): Promise<GitGrantResult> {
+    return this.guardAnswer<GitGrantResult>("git_grant_failed", agent, async (stub) =>
+      stub.gitGrant(input),
+    );
+  }
+
+  private async mintFacts(agent: string, input: GitFactsRequest): Promise<GitFactsResult> {
+    return this.guardAnswer<GitFactsResult>("git_facts_failed", agent, async (stub) =>
+      stub.gitFacts(input),
+    );
+  }
+
+  private async mintPolicy(agent: string, input: GitFactsRequest): Promise<GitPolicyResult> {
+    return this.guardAnswer<GitPolicyResult>("git_policy_failed", agent, async (stub) =>
+      stub.gitPolicy(input),
+    );
+  }
+
+  /** Run one guard RPC, answering a failed call as a refusal rather than a rejected RPC. */
+  private async guardAnswer<A extends { ok: boolean }>(
+    event: string,
+    agent: string,
+    ask: (stub: DurableObjectStub<Agent>) => Promise<A>,
+  ): Promise<A | GitRefusal> {
     try {
-      // SAFETY: Agent.gitGrant answers GitGrantResult in either role (git-transport.ts).
-      return await this.env.AGENT.getByName(agent).gitGrant(input);
+      return await ask(this.env.AGENT.getByName(agent));
     } catch (error) {
-      console.error("git_grant_failed", { host: agent, ...exceptionDetails(error) });
+      console.error(event, { host: agent, ...exceptionDetails(error) });
 
       return { ok: false, code: "failed" };
     }
   }
 
   /**
-   * The host object's name and this checkout's repository, from this object's own storage, read
-   * once per sandbox object (a grant is then answered from memory). `owner` when nothing was
-   * recorded, which is every checkout made before git grants existed: today's behaviour exactly.
+   * The host object's name, this checkout's repository and whether it is read-only, from this
+   * object's own storage, read once per sandbox object (a token is then answered from memory).
+   * `owner` when nothing was recorded, which is every checkout made before git guards existed:
+   * today's behaviour exactly.
    */
   private async storedCheckout() {
     if (this.gitCheckout?.repository !== undefined) return this.gitCheckout;
@@ -1508,8 +1584,12 @@ export class Sandbox extends DurableObject<Env> {
     ]);
 
     this.gitCheckout = {
-      agent: agent ?? "owner",
+      agent: this.gitCheckout?.recorded
+        ? this.gitCheckout.agent
+        : (agent ?? this.gitCheckout?.agent ?? "owner"),
       repository: this.gitCheckout?.repository ?? workspace?.repository,
+      readOnly: workspace?.readOnly === true,
+      recorded: this.gitCheckout?.recorded ?? agent !== undefined,
     };
 
     return this.gitCheckout;

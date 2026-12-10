@@ -4995,6 +4995,402 @@ it("falls back to owner for a grant an object holds no GitHub App state to answe
   expect(grants).toEqual([host, "owner"]);
 });
 
+it("reads the destination's visibility at the ref-update POST, not from discovery", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "56");
+  const { sandbox } = await gitSandbox(config);
+  let isPrivate = true;
+  let upstream = 0;
+
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    if (url.pathname === "/app/installations")
+      return Response.json([{ id: 7, account: { login: "another-owner" } }]);
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    if (url.pathname === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          { full_name: "another-owner/project", private: false, visibility: "public" },
+          { full_name: "another-owner/secret-app", private: true, visibility: "private" },
+        ],
+      });
+
+    expect(new Headers(init?.headers).get("Authorization")).toContain("Bearer");
+
+    return Response.json({ default_branch: "main", private: isPrivate });
+  });
+
+  // Discovery while the destination is private, then the ref-update POST once it is public: the
+  // scan must run (here it can't, so the push is refused rather than published unchecked).
+  const discovery = await gitRequest(
+    sandbox,
+    config,
+    new Request(
+      "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
+    ),
+  );
+
+  expect(discovery.status).toBe(200);
+
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
+
+  const push = () =>
+    gitRequest(
+      sandbox,
+      config,
+      new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+        method: "POST",
+        body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+      }),
+    );
+
+  isPrivate = false;
+
+  const forwarded = upstream;
+  const refused = await push();
+
+  expect(refused.status).toBe(403);
+  expect(refused.text).toContain("couldn't check this push's commits");
+  expect(upstream).toBe(forwarded);
+
+  // While it stays private the same push is forwarded, as before.
+  isPrivate = true;
+  expect((await push()).status).toBe(200);
+  expect(upstream).toBe(forwarded + 1);
+});
+
+it("reads the default branch at the ref-update POST, so a branch that became it is refused", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "57");
+  const { sandbox } = await gitSandbox(config);
+  let defaultBranch = "main";
+  let upstream = 0;
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: defaultBranch, private: true });
+  });
+
+  const discovery = await gitRequest(
+    sandbox,
+    config,
+    new Request(
+      "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
+    ),
+  );
+
+  expect(discovery.status).toBe(200);
+
+  const forwarded = upstream;
+  defaultBranch = "release";
+
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/release\0report-status\n`;
+
+  const response = await gitRequest(
+    sandbox,
+    config,
+    new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+      method: "POST",
+      body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+    }),
+  );
+
+  expect(response.status).toBe(403);
+  expect(response.text).toBe(
+    "Pushes may update any branch except the default branch (release), and may not delete branches or push tags",
+  );
+  expect(upstream).toBe(forwarded);
+});
+
+it("publishes nothing and loads no inventory for discovery or git's probe", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "58");
+  const { sandbox } = await gitSandbox(config);
+  let upstream = 0;
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    // The App's installation listing fails: the privacy inventory cannot be read at all.
+    if (url.pathname === "/app/installations")
+      return Response.json({ message: "boom" }, { status: 500 });
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: "main", private: false });
+  });
+
+  // Discovery and the probe carry no commands, so they need no inventory and must still work.
+  for (const request of [
+    new Request(
+      "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
+    ),
+    new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+      method: "POST",
+      body: "0000",
+    }),
+  ])
+    expect((await gitRequest(sandbox, config, request)).status).toBe(200);
+
+  expect(upstream).toBe(2);
+
+  // A POST that does carry ref updates cannot be checked, so it fails closed.
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
+
+  const push = await gitRequest(
+    sandbox,
+    config,
+    new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+      method: "POST",
+      body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+    }),
+  );
+
+  expect(push.status).toBe(502);
+  expect(upstream).toBe(2);
+});
+
+it("refuses a git guard asked for another checkout's repository", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "59");
+  const { sandbox } = await gitSandbox(config);
+
+  const fetch = mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: "main", private: true });
+  });
+
+  const answers = await runInDurableObject(sandbox, async (instance) => ({
+    grant: await instance.gitGrant({ repository: "another-owner/other", write: false }),
+    facts: await instance.gitFacts({ repository: "another-owner/other" }),
+    policy: await instance.gitPolicy({ repository: "another-owner/other" }),
+    own: await instance.gitFacts({ repository: "ANOTHER-OWNER/PROJECT" }),
+  }));
+
+  expect(answers.grant).toEqual({ ok: false, code: "failed" });
+  expect(answers.facts).toEqual({ ok: false, code: "failed" });
+  expect(answers.policy).toEqual({ ok: false, code: "failed" });
+  // The checkout's own repository, in any case, is the one it answers for.
+  expect(answers.own).toEqual({ ok: true, facts: { defaultBranch: "main" } });
+  expect(fetch).toHaveBeenCalled();
+});
+
+it("never mints a write token for a read-only checkout", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "60", { readOnly: true });
+  const { sandbox, grants } = await gitSandbox(config);
+  const minted: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+
+    if (url.pathname.endsWith("/access_tokens")) {
+      // SAFETY: the App's own token request, which this test wrote: one field it sets.
+      const body = JSON.parse(String(init?.body)) as { permissions: Record<string, string> };
+
+      minted.push(body.permissions.contents);
+
+      return Response.json({
+        token: "read-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+    }
+
+    return Response.json({ id: 7, default_branch: "main", private: true });
+  });
+
+  const answers = await runInDurableObject(sandbox, async (instance) => ({
+    write: await instance.gitGrant({ repository: "another-owner/project", write: true }),
+    read: await instance.gitGrant({ repository: "another-owner/project", write: false }),
+  }));
+
+  expect(answers.write).toEqual({ ok: false, code: "failed" });
+  expect(answers.read).toEqual({ ok: true, grant: { token: "read-token" } });
+  expect(grants).toEqual(["owner"]);
+  expect(minted).toEqual(["read"]);
+});
+
+it("stops reusing a token at the grant's maximum age, however busy git is", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "61");
+  const { sandbox, grants } = await gitSandbox(config);
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: "main", private: true });
+  });
+
+  const grant = () =>
+    runInDurableObject(sandbox, (instance) =>
+      instance.gitGrant({ repository: "another-owner/project", write: false }),
+    );
+
+  expect(await grant()).toMatchObject({ ok: true });
+  expect(await grant()).toMatchObject({ ok: true });
+  expect(grants).toEqual(["owner"]);
+
+  // Inside the idle window but past the maximum age: the token is fetched again.
+  await runInDurableObject(sandbox, (instance) => {
+    instance["gitGrantMaxMs"] = -1;
+  });
+
+  expect(await grant()).toMatchObject({ ok: true });
+  expect(grants).toEqual(["owner", "owner"]);
+});
+
+it("keeps the host name the first object recorded, so a sharing child cannot answer for it", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "62");
+
+  mockFetch(async () => Response.json({ id: 7, default_branch: "main", private: true }));
+
+  // A checkout a parent recorded, then prepared again by a child that shares it.
+  const { sandbox } = await gitSandbox(config, "owner");
+
+  expect(
+    await runInDurableObject(sandbox, async (instance, state) => {
+      await instance["rememberAgent"](`session-${crypto.randomUUID()}`);
+
+      return state.storage.get("workspace:agent");
+    }),
+  ).toBe("owner");
+
+  // A checkout that recorded none is named once, by the first object to prepare it.
+  const unnamed = await gitSandbox(config, null);
+
+  expect(
+    await runInDurableObject(unnamed.sandbox, async (instance, state) => {
+      await instance["rememberAgent"]("session-first");
+      await instance["rememberAgent"]("session-second");
+
+      return state.storage.get("workspace:agent");
+    }),
+  ).toBe("session-first");
+});
+
+it("falls back to owner when the hosting object cannot answer, not only when it has no App", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "63");
+  const { sandbox } = await gitSandbox(config, "session-host");
+
+  // The host's own answer, whether it has no App or its borrow failed, is a refusal: `owner` asks
+  // again, and an owner answer is never retried.
+  const asked = await runInDurableObject(sandbox, async (instance) => {
+    const hosts: string[] = [];
+
+    const answer = await instance["askHost"]({ agent: "session-host" }, async (host: string) => {
+      hosts.push(host);
+
+      return host === "session-host"
+        ? { ok: false as const, code: "failed" as const }
+        : { ok: true as const, facts: { defaultBranch: "main" } };
+    });
+
+    await instance["askHost"]({ agent: "owner" }, async (host: string) => {
+      hosts.push(host);
+
+      return { ok: false as const, code: "failed" as const };
+    });
+
+    return { hosts, answer };
+  });
+
+  expect(asked.answer).toEqual({ ok: true, facts: { defaultBranch: "main" } });
+  // The failed host asked, then owner; owner's own answer is final (one call).
+  expect(asked.hosts).toEqual(["session-host", "owner", "owner"]);
+});
+
+it("reads the borrowed App state again when a session object answers a git guard", async () => {
+  await connect();
+  const session = env.AGENT.getByName(`session-${crypto.randomUUID()}`);
+  const input = { repository: "another-owner/project", write: false };
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: "main", private: true });
+  });
+
+  expect(await session.gitGrant(input)).toMatchObject({
+    ok: true,
+    grant: { token: "private-installation-token" },
+  });
+
+  // Revoking the account is seen on the next grant even though the borrowed snapshot the session
+  // object holds is still well inside its two-minute window.
+  await setAccounts([]);
+
+  expect(await session.gitGrant(input)).toEqual({ ok: false, code: "failed" });
+});
+
 // ── Pull request images ─────────────────────────────────────────────────────
 
 /** Magic-byte prefixes: what a real PNG, JPEG or WebP starts with. */

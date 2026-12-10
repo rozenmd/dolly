@@ -60,53 +60,65 @@ function readOnlyDestination(method: string, url: URL) {
 /** What a git request asks the session's object for: one repository, read or write. */
 export type GitGrantRequest = { repository: string; write: boolean };
 
+/** What a guard asks for: the checkout's own repository, which the sandbox pins. */
+export type GitFactsRequest = { repository: string };
+
+/**
+ * The one thing a burst of git requests reuses: the installation token for this checkout's
+ * repository, scoped to whether the burst may write. Nothing else is cached, because every guard
+ * fact (the default branch, the destination's visibility, the inventory) is read where it is used.
+ */
+export type GitGrant = { token: string };
+
+/** The default branch the ref rule refuses, read for every receive-pack POST. */
+export type GitFacts = { defaultBranch: string };
+
 /**
  * The public-write guard's policy, as `GitHub.publicWriteContext` answers it: whether the
  * repository is public, and when it is, every repository the App can reach with its visibility.
- * Only a write grant carries one: a fetch publishes nothing.
+ * Read only for a POST that carries ref updates: nothing else is published.
  */
 export type GitPolicy = { public: false } | { public: true; repositories: KnownRepository[] };
 
 /**
- * Everything a git request needs from the App, fetched once per git operation instead of once per
- * HTTP request: the installation token (scoped to the one repository and to the request's write
- * ability), the default branch the push guard refuses, and the push policy.
+ * A guard fact the object asked could not answer. `not_connected` means it holds no GitHub App
+ * state: a session object holds none of its own, and borrows the owner's. Either way the sandbox
+ * asks `owner` next, which holds the App (see Sandbox.gitGrant).
  */
-export type GitGrant = {
-  token: string;
-  defaultBranch: string;
-  policy: GitPolicy | null;
-};
+export type GitRefusal = { ok: false; code: "not_connected" | "failed" };
 
-/**
- * `not_connected` means the object asked holds no GitHub App state: a session object does not until
- * it borrows the owner's, so the sandbox asks `owner` next (see Sandbox.gitGrant).
- */
-export type GitGrantResult =
-  | { ok: true; grant: GitGrant }
-  | { ok: false; code: "not_connected" | "failed" };
+export type GitGrantResult = { ok: true; grant: GitGrant } | GitRefusal;
+
+export type GitFactsResult = { ok: true; facts: GitFacts } | GitRefusal;
+
+export type GitPolicyResult = { ok: true; policy: GitPolicy } | GitRefusal;
 
 /** The Worker code beside the sandbox that a git request borrows: neither is the control plane. */
 export type GitDeps = {
-  /** A grant from the checkout's own sandbox, which caches it for one git operation. */
+  /** A token from the checkout's own sandbox, which holds it for one git operation. */
   grant(request: GitGrantRequest): Promise<GitGrantResult>;
+  /** The default branch as it is now, for the POST whose refs are validated against it. */
+  facts(request: GitFactsRequest): Promise<GitFactsResult>;
+  /** The destination's visibility and the inventory, for a POST with ref updates to scan. */
+  policy(request: GitFactsRequest): Promise<GitPolicyResult>;
   /** Run the push scan in the sandbox that pushes (see pushScanScript). */
   scanPush(script: string): Promise<{ exitCode: number; stdout: string }>;
 };
 
 /**
- * How long one grant serves consecutive git requests from one sandbox: a clone, fetch or push is a
- * burst of two or three HTTP requests, and the sandbox reuses the grant for the rest of the burst.
- * Fifteen seconds of silence ends the operation, so a policy change (a revoked account) takes
- * effect within that window and a new operation always asks again.
+ * How long one token serves consecutive git requests from one sandbox: a clone, fetch or push is a
+ * burst of two or three HTTP requests, and the sandbox reuses the token for the rest of the burst.
+ * Fifteen seconds of silence ends the operation, so a revoked account stops git within that window
+ * of the sandbox's last git request and a new operation always asks again.
  */
 export const GIT_GRANT_IDLE_MS = 15_000;
 
 /**
- * The longest one grant is reused, however busy git is: a session that pushes continuously still
- * re-reads the App's policy every two minutes — the window a session object's borrowed GitHub App
- * state uses (github-borrowed.ts) — so one revocation figure covers both: git stops within fifteen
- * seconds of the sandbox's last git request, and never later than two minutes.
+ * The longest one token is reused, however busy git is: a session that pushes continuously still
+ * re-reads the App's allowlist every two minutes. Both the object that mints a grant and the one
+ * that borrows its App state read that state fresh when they answer (Sandbox.gitGrant,
+ * Agent.gitGrant), so the windows never stack: a revocation is seen within fifteen seconds of the
+ * sandbox's last git request, and never later than two minutes.
  */
 export const GIT_GRANT_MAX_MS = 2 * 60_000;
 
@@ -288,12 +300,12 @@ export function pushRefusal(reason: string, sideband: boolean) {
  * refused.
  */
 export async function publicPushRefusal(
-  policy: GitPolicy | null,
+  policy: GitPolicy,
   repository: string,
   scanPush: GitDeps["scanPush"],
   updates: readonly string[],
 ) {
-  if (!updates.length || !policy?.public) return undefined;
+  if (!policy.public || !updates.length) return undefined;
 
   const names = privateNames(repository, policy.repositories).flatMap((item) => item.names);
 
@@ -318,9 +330,13 @@ export async function publicPushRefusal(
 
 /**
  * One git HTTP request: the route and the push guards run here, in Worker code beside the sandbox,
- * and the request then goes to github.com directly — no Durable Object is on the byte path. The
- * App facts the guards need (`GitGrant`) are asked for once per git operation and cached by the
- * sandbox, so a clone, fetch or push costs the session's object one call rather than one a request.
+ * and the request then goes to github.com directly — no Durable Object is on the byte path.
+ *
+ * Only the installation token is reused across a git operation (the sandbox holds it for the
+ * burst). Every guard fact is read where the guard uses it: the default branch for each
+ * receive-pack POST, and the destination's visibility with the inventory for the POST that carries
+ * ref updates — so a repository that became public, or a branch that became the default, since the
+ * token was minted is judged on what it is now, exactly as when the request went through `owner`.
  */
 export async function gitTransport(
   request: Request,
@@ -358,34 +374,45 @@ export async function gitTransport(
 
     if (!granted.ok) return failure();
 
-    const { grant } = granted;
+    if (request.method === "POST" && route.write) {
+      // The refs a POST carries are judged against the default branch as it is now, not one a
+      // cached grant named: a branch that became the default since must still be refused.
+      const read = await deps.facts({ repository: workspace.repository });
 
-    const checked =
-      request.method === "POST" && route.write
-        ? await checkedPush(request.body, grant.defaultBranch)
-        : { accepted: true as const, body: request.body, updates: [], sideband: false };
+      if (!read.ok) return failure();
+      const checked = await checkedPush(request.body, read.facts.defaultBranch);
 
-    if (!checked.accepted)
-      return pushRefusal(
-        `Pushes may update any branch except the default branch (${grant.defaultBranch}), and may not delete branches or push tags`,
-        checked.sideband,
-      );
+      if (!checked.accepted)
+        return pushRefusal(
+          `Pushes may update any branch except the default branch (${read.facts.defaultBranch}), and may not delete branches or push tags`,
+          checked.sideband,
+        );
 
-    body = checked.body;
+      body = checked.body;
 
-    const refusal = await publicPushRefusal(
-      grant.policy,
-      workspace.repository,
-      deps.scanPush,
-      checked.updates,
-    );
+      // The publication check runs only for a POST with ref updates, on the destination's
+      // visibility as it is now: discovery and git's `0000` probe publish nothing and load no
+      // inventory. A policy that cannot be read refuses the push (fail closed).
+      if (checked.updates.length) {
+        const policy = await deps.policy({ repository: workspace.repository });
 
-    if (refusal) {
-      await body?.cancel().catch(() => {});
-      body = null;
+        if (!policy.ok) return failure();
 
-      return pushRefusal(refusal, checked.sideband);
-    }
+        const refusal = await publicPushRefusal(
+          policy.policy,
+          workspace.repository,
+          deps.scanPush,
+          checked.updates,
+        );
+
+        if (refusal) {
+          await body.cancel().catch(() => {});
+          body = null;
+
+          return pushRefusal(refusal, checked.sideband);
+        }
+      }
+    } else body = request.body;
 
     const headers = new Headers();
 
@@ -395,10 +422,10 @@ export async function gitTransport(
       if (value) headers.set(name, value);
     }
 
-    const authorization = `Basic ${btoa(`x-access-token:${grant.token}`)}`;
+    const authorization = `Basic ${btoa(`x-access-token:${granted.grant.token}`)}`;
 
     headers.set("Authorization", authorization);
-    secrets = [grant.token, authorization];
+    secrets = [granted.grant.token, authorization];
 
     const response = await fetch(`https://github.com${route.path}`, {
       method: request.method,
@@ -461,6 +488,12 @@ export class WorkspaceOutbound extends WorkerEntrypoint<
       return gitTransport(request, this.ctx.props, {
         grant: (input) =>
           this.checkout()?.gitGrant(input) ??
+          Promise.resolve({ ok: false as const, code: "failed" as const }),
+        facts: (input) =>
+          this.checkout()?.gitFacts(input) ??
+          Promise.resolve({ ok: false as const, code: "failed" as const }),
+        policy: (input) =>
+          this.checkout()?.gitPolicy(input) ??
           Promise.resolve({ ok: false as const, code: "failed" as const }),
         scanPush: (script) =>
           this.checkout()?.scanPush(script) ?? Promise.resolve({ exitCode: -1, stdout: "" }),
