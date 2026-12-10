@@ -12,7 +12,8 @@ import { SlackThreads } from "../src/slack-inbox";
 import { GitHubThreads } from "../src/github-inbox";
 import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
-import { homeKey, sessionObjectName } from "../src/session-home";
+import { homeKey } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 import { boundWindow } from "../src/self-query";
 
@@ -839,7 +840,7 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   // What crosses the RPC: the window, clipped here to what an answer can show (`maxChars` per
   // message, `maxTotalChars` in all), not the 1.2 MB message the transcript holds.
   const wire = JSON.stringify(
-    await env.AGENT.getByName(sessionObjectName(hosted)).readTranscriptTail({
+    await env.AGENT.getByName(sessionObjectNameOf(hosted)).readTranscriptTail({
       limit: 50,
       full: true,
       maxChars: 2_000,
@@ -853,7 +854,7 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 
   // A caller that names no limits gets the answer's own defaults: the object bounds itself.
   const unlimited = JSON.stringify(
-    await env.AGENT.getByName(sessionObjectName(hosted)).readTranscriptTail({
+    await env.AGENT.getByName(sessionObjectNameOf(hosted)).readTranscriptTail({
       limit: 50,
       full: true,
     }),
@@ -875,7 +876,7 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   // A recorded home that names another session's object is never read through: the answer stays
   // what `owner` holds, rather than serving the other session's transcript.
   await runInDurableObject(owner(), async (_, state) => {
-    await state.storage.put(homeKey(hosted), sessionObjectName(other));
+    await state.storage.put(homeKey(hosted), sessionObjectNameOf(other));
   });
 
   await run(reader, "Read the huge one again");
@@ -1005,20 +1006,23 @@ it("warns a hosted worker that reads private text from a public checkout", async
 
   // Its own object switches to an attached public checkout, as the workspace tool does. The row it
   // pushed still names the private primary: only its own object knows where its work lands.
-  await runInDurableObject(env.AGENT.getByName(sessionObjectName(hosted)), async (agent, state) => {
-    const adopted = (await state.storage.get<{ conversation: ConversationId }>(
-      "session-home:adopted",
-    ))!;
+  await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(hosted)),
+    async (agent, state) => {
+      const adopted = (await state.storage.get<{ conversation: ConversationId }>(
+        "session-home:adopted",
+      ))!;
 
-    await agent["harness"].commit(async (tx) => {
-      const workspace = await tx.doc(ConversationWorkspace, adopted.conversation);
+      await agent["harness"].commit(async (tx) => {
+        const workspace = await tx.doc(ConversationWorkspace, adopted.conversation);
 
-      workspace.attached = [
-        workspaceConfig({ repository: publicRepo, ref: "main" }, String(adopted.conversation)),
-      ];
-      workspace.activeRepository = publicRepo;
-    }, BACKGROUND_CONTEXT);
-  });
+        workspace.attached = [
+          workspaceConfig({ repository: publicRepo, ref: "main" }, String(adopted.conversation)),
+        ];
+        workspace.activeRepository = publicRepo;
+      }, BACKGROUND_CONTEXT);
+    },
+  );
 
   await run(hosted, "Read the private session again");
   const [, switched] = await dollyResults(hosted);
