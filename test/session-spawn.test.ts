@@ -10,6 +10,7 @@ import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
+import { SESSION_OBJECT_PARENTS_MAX } from "../src/session-remote";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -305,7 +306,7 @@ it("with the setting off, a spawn is today's spawn: no home, no flag, no session
   const spawned = await spawnChild(parent, "Child prompt");
 
   // The setting is off with nothing saved, and the spawn took exactly today's path.
-  expect(await owner().sessionObjects()).toBe(false);
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
   expect(await owner().homeOf(spawned.id)).toBeUndefined();
   expect(await owner().hasHomes()).toBe(false);
 
@@ -349,7 +350,7 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   const spawned = await spawnChild(parent, "Do the thing");
 
   // The home and the flag `owner` records, and the answer the routing gate reads.
-  expect(await owner().sessionObjects()).toBe(true);
+  expect(await owner().sessionObjects()).toEqual({ enabled: true });
   expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
   expect(await owner().hasHomes()).toBe(true);
   expect(await keys("owner")).toEqual(expect.arrayContaining([`home:${spawned.id}`, "homes:any"]));
@@ -461,6 +462,263 @@ it("begins a worker's title redacted before it is cut, so its row holds no fragm
   expect(JSON.stringify(dolly.list)).toContain("[redacted]");
   expect(JSON.stringify(dolly)).not.toContain(fragment);
 }, 30_000);
+
+it("with an allowlist, only the parent sessions it names spawn remotely", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const listed = await createSession();
+  const unlisted = await createSession();
+
+  // The list names a parent the way the gate resolves it: its public id.
+  await owner().setSessionObjects(true, [await conversationOf(listed)]);
+
+  const remote = await spawnChild(listed, "A listed parent's worker");
+  const local = await spawnChild(unlisted, "An unlisted parent's worker");
+
+  // Only the listed parent's child has a home and an object of its own.
+  expect(await owner().homeOf(remote.id)).toBe(sessionObjectName(remote.id));
+  expect(await owner().homeOf(local.id)).toBeUndefined();
+  expect(await conversations(sessionObjectName(remote.id))).toHaveLength(1);
+
+  // The other is a conversation in `owner`, exactly as with the setting off: two parents and it.
+  expect(await conversations("owner")).toHaveLength(3);
+
+  await expect
+    .poll(() => transcriptOf(owner(), local.id), { timeout: 10_000 })
+    .toContain("Answered");
+}, 30_000);
+
+it("matches an allowlisted parent by the id in its URL and by its conversation id", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  // A session created in the web app is linked by a UUID alias, while its conversation id is the
+  // internal name (also the only id a locally spawned session has). Either one selects it.
+  const byUrl = await createSession();
+
+  await owner().setSessionObjects(true, [byUrl]);
+
+  const fromUrl = await spawnChild(byUrl, "Matched by URL id");
+
+  expect(await owner().homeOf(fromUrl.id)).toBe(sessionObjectName(fromUrl.id));
+
+  const byConversation = await createSession();
+
+  await owner().setSessionObjects(true, [await conversationOf(byConversation)]);
+
+  const fromConversation = await spawnChild(byConversation, "Matched by conversation id");
+
+  expect(await owner().homeOf(fromConversation.id)).toBe(sessionObjectName(fromConversation.id));
+
+  // An entry that names neither id leaves the spawn local.
+  const unmatched = await createSession();
+
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+
+  const fromUnmatched = await spawnChild(unmatched, "Matches nothing");
+
+  expect(await owner().homeOf(fromUnmatched.id)).toBeUndefined();
+
+  // A UUID is accepted in either case: it is stored in the lower-case form its alias has, so an
+  // upper-case entry still selects its session.
+  const upper = await createSession();
+
+  await owner().setSessionObjects(true, [upper.toUpperCase()]);
+
+  const fromUpper = await spawnChild(upper, "Matched by an upper-case URL id");
+
+  expect(await owner().homeOf(fromUpper.id)).toBe(sessionObjectName(fromUpper.id));
+}, 30_000);
+
+it("matches a session created before the reverse alias index by its URL id", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const parent = await createSession();
+  const conversation = await conversationOf(parent);
+
+  // Before the reverse index, only `session:<UUID>` was written; the URL still resolves through
+  // it, while this gate used to read only `session-alias:<conversation>`.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.delete(`session-alias:${conversation}`),
+  );
+
+  await owner().setSessionObjects(true, [parent]);
+
+  const spawned = await spawnChild(parent, "A legacy parent's worker");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+}, 30_000);
+
+it("bounds an allowlist miss to the allowlist and never scans the alias history", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  const parent = await createSession();
+
+  // One web session is listed, but this spawn comes from an unlisted local session whose URL id
+  // is its conversation id. The miss may read the listed UUID's forward alias; it must never fall
+  // back to scanning every `session:` key.
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+
+  const run = await runInDurableObject(owner(), async (agent) => {
+    let scans = 0;
+    const aliases = agent["sessionAliases"].bind(agent);
+
+    agent["sessionAliases"] = async (force?: boolean) => {
+      scans += 1;
+
+      return aliases(force);
+    };
+
+    const spawned = await agent["spawnChild"](parent, {
+      content: "An unlisted parent's worker",
+      requestId: crypto.randomUUID(),
+    });
+
+    return { scans, spawned };
+  });
+
+  expect(run.scans).toBe(0);
+
+  if (!run.spawned || "error" in run.spawned) throw new Error("spawn refused");
+
+  // It stayed local, as an unlisted parent's spawn must.
+  expect(await owner().homeOf(run.spawned.id)).toBeUndefined();
+}, 30_000);
+
+it("matches an allowlisted parent whose URL id is a NanoID", async () => {
+  mockFetch(async () => answer("Answered"));
+
+  const parent = await createSession();
+  const conversation = await conversationOf(parent);
+  const nanoId = "abc123def456";
+
+  // A new-style session is linked by its NanoID through the same forward `session:<id>` key a
+  // UUID uses; write that link for this conversation and list the NanoID.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`session:${nanoId}`, Number(conversation)),
+  );
+
+  await owner().setSessionObjects(true, [nanoId]);
+
+  const spawned = await spawnChild(nanoId, "Matched by a NanoID");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+}, 30_000);
+
+it("with an empty allowlist, no spawn goes remote", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  const parent = await createSession();
+
+  await owner().setSessionObjects(true, []);
+
+  const spawned = await spawnChild(parent, "Stays local");
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: true, parents: [] });
+  expect(await owner().homeOf(spawned.id)).toBeUndefined();
+  // Nothing recorded a home or the flag: every object that would host one is untouched.
+  expect(await owner().hasHomes()).toBe(false);
+  expect(await conversations("owner")).toHaveLength(2);
+}, 30_000);
+
+it("reads a stored boolean from before the allowlist existed as on for every spawn", async () => {
+  mockFetch(async () => answer("Answered remotely"));
+
+  // The previous shape: a bare boolean, read as a setting with no list and left exactly as stored.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", true),
+  );
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: true });
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Goes remote");
+
+  expect(await owner().homeOf(spawned.id)).toBe(sessionObjectName(spawned.id));
+  // A read migrates nothing: the next PUT is what replaces it.
+  expect(await stored("owner", "settings:session-objects")).toBe(true);
+}, 30_000);
+
+it("resolves the parent's public id only when the setting names an allowlist", async () => {
+  let asked = 0;
+
+  const parent = async () => {
+    asked += 1;
+
+    return "42";
+  };
+
+  // Off: one in-memory answer, what a spawn costs on main, and no resolution.
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(false);
+  expect(asked).toBe(0);
+
+  // On for every spawn: still no resolution.
+  await owner().setSessionObjects(true);
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(true);
+  expect(asked).toBe(0);
+
+  // A non-empty list is the only state that resolves it, once per check.
+  await owner().setSessionObjects(true, ["42"]);
+  expect(await remote((sessions) => sessions.enabled(parent))).toBe(true);
+  expect(asked).toBe(1);
+
+  // A list naming the URL alias of a web app session matches after that one resolution: the direct
+  // id misses, one alias read names the URL id, and the parent is selected.
+  const urlListed = await createSession();
+  const urlConversation = await conversationOf(urlListed);
+
+  await owner().setSessionObjects(true, [urlListed]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(true);
+
+  // The conversation id in the list matches directly.
+  await owner().setSessionObjects(true, [urlConversation]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(true);
+
+  // An entry naming neither id of the parent does not match it.
+  await owner().setSessionObjects(true, [crypto.randomUUID()]);
+  expect(await remote((sessions) => sessions.enabled(async () => urlConversation))).toBe(false);
+});
+
+it("reads a stored setting that is not the expected value as off", async () => {
+  mockFetch(async () => answer("Answered in owner"));
+
+  // Storage is not a boundary: a string in `parents` would spread into characters, and a null
+  // would throw when spread. Both read as off, never as a malformed allowlist.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", { enabled: true, parents: "123" }),
+  );
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("settings:session-objects", { enabled: true, parents: null }),
+  );
+  await abortAllDurableObjects();
+
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
+
+  const parent = await createSession();
+  const spawned = await spawnChild(parent, "Stays local");
+
+  expect(await owner().homeOf(spawned.id)).toBeUndefined();
+  expect(await conversations("owner")).toHaveLength(2);
+}, 30_000);
+
+it("refuses an invalid or over-long allowlist in setSessionObjects", async () => {
+  // Called inside the object: a thrown RPC error is also reported as an unhandled rejection by
+  // the runtime, which would muddy the run even though the test asserts it.
+  await runInDurableObject(owner(), async (agent) => {
+    await expect(
+      agent["setSessionObjects"](
+        true,
+        Array.from({ length: SESSION_OBJECT_PARENTS_MAX + 1 }, (_, index) => String(index + 1)),
+      ),
+    ).rejects.toThrow(`at most ${SESSION_OBJECT_PARENTS_MAX} session ids`);
+
+    await expect(agent["setSessionObjects"](true, ["042"])).rejects.toThrow(
+      `at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
+    );
+  });
+});
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
   mockFetch(async () => answer("Only once"));
