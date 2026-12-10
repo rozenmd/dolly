@@ -495,6 +495,19 @@ it("refuses facts for an id no spawn recorded a home for, and stores nothing", a
   ).toEqual({ stored: false });
 
   expect(await owner().remoteFact(unknown)).toBeUndefined();
+
+  // A public id outside the format names no session object: it is refused before any storage
+  // read, so it writes no key — and an all-digit id could otherwise collide with a local
+  // conversation id.
+  expect(
+    await owner().sessionFacts({
+      ...base,
+      publicId: "12",
+      seq: 1,
+      row: { ...base.row, id: "12" },
+    }),
+  ).toEqual({ stored: false });
+
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([
     `remote-facts:${publicId}`,
   ]);

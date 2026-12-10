@@ -784,6 +784,27 @@ const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
 /**
+ * A remote row as `owner` stores and serves it. A local chief delegation carries no `automation:
+ * "review"` marker (`buildSessionRow` skips it when the row's parent is the chief); a remote row
+ * must match it, because the web hides the standalone workspace of a row that looks automated
+ * unless it is pinned or selected. The child's own object cannot see its owner edge (`child-parent:`
+ * is `owner`'s record), so the exception is applied where that edge is known, on the one value that
+ * is both stored and published. Nothing else about the row changes: an ordinary read-only worker
+ * keeps the marker its own object built.
+ */
+function chiefChildFacts(
+  facts: SessionFacts,
+  parentId: string | undefined,
+  chief: string | undefined,
+): SessionFacts {
+  if (chief === undefined || parentId !== chief || facts.row.automation === undefined) return facts;
+
+  const { automation: _automation, ...row } = facts.row;
+
+  return { ...facts, row };
+}
+
+/**
  * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
  * `hasHomes()` answers the routing gate from it. Flagged separately from the `home:` keys so the
  * answer costs one read rather than a scan, and kept when the setting above is turned off, so every
@@ -1672,7 +1693,8 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `OwnerServices` in role `session`: RPC to the control plane, the only object that holds the
-   * credentials, the model settings, the redaction secrets and the GitHub App.
+   * credentials, the model settings, the redaction secrets, the account's Go allowlist and the
+   * GitHub App.
    */
   private remoteOwnerServices(): OwnerServices {
     const owner = () => this.env.AGENT.getByName("owner");
@@ -1917,17 +1939,27 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined) return { stored: false };
 
-    // One batched read: the parent is the authorization (a home with no recorded parent was never
-    // spawned here), and the home proves the id names this exact object rather than another one.
-    const recorded = await this.ctx.storage.get<string>([
+    // One batched read, three keys: the parent is the authorization (a home with no recorded parent
+    // was never spawned here), the home proves the id names this exact object rather than another
+    // one, and the chief record is what a chief-spawned row is compared against (see below).
+    const recorded = await this.ctx.storage.get<string | ChiefRecord>([
       remoteParentKey(publicId),
       homeKey(publicId),
+      CHIEF_KEY,
     ]);
 
-    const parent = recorded.get(remoteParentKey(publicId));
-    const home = recorded.get(homeKey(publicId));
+    // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
+    const parent = recorded.get(remoteParentKey(publicId)) as string | undefined;
+    // SAFETY: `homeKey` holds the session object's name, a string.
+    const home = recorded.get(homeKey(publicId)) as string | undefined;
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
+    const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
 
     if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
+
+    // The row id the parent is listed under: the delta carries it, and it is how the chief-child
+    // exception is decided. Cached per parent in `owner`, so a repeat push reads nothing.
+    const parentId = await this.sidebarParentOf(parent);
 
     // The session object redacted what it sent with its own borrow: the facts/activity loop's copy
     // can be a minute old, so a credential saved or rotated since could slip through. `owner` is
@@ -1935,11 +1967,6 @@ export class Agent extends DurableObject<Env> {
     // here rather than trusting the sender's list. Only a push that passed the home check costs it.
     const secrets = await this.titleSecrets();
     const facts = this.redactFacts(pushed, secrets);
-
-    // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
-    // the publication is a membership change (a version-only invalidation) rather than a row delta
-    // that `advanceScopes` would silently skip for an id absent from its cached scope.
-    const known = await this.remoteFacts.one(publicId, true);
 
     // What a replay of this stopped push may wake, recorded in the same value and the same put
     // (no extra I/O): the conversations with a wait on the child now (a registration still reading
@@ -1956,35 +1983,43 @@ export class Agent extends DurableObject<Env> {
 
     // One facts value, in the canonical form, from the redacted push: the stored row and the deltas
     // published from it must name the same row, or a warm list would advance its version without
-    // replacing the row. A stopped push also carries what a replay of it may wake.
-    const canonical: SessionFacts = {
-      ...facts,
-      publicId,
-      row: { ...facts.row, id: publicId },
-      ...(wake !== undefined && wake),
-    };
+    // replacing the row. A chief-spawned worker's row is the delegation's, marker and all (see
+    // `chiefChildFacts`), applied to this one value so nothing can disagree with it. A stopped push
+    // also carries what a replay of it may wake.
+    const canonical = chiefChildFacts(
+      {
+        ...facts,
+        publicId,
+        row: { ...facts.row, id: publicId },
+        ...(wake !== undefined && wake),
+      },
+      parentId,
+      chief?.session,
+    );
 
-    const stored = await this.remoteFacts.save(canonical);
+    // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
+    // the publication is a membership change (a version-only invalidation) rather than a row delta
+    // that `advanceScopes` would silently skip for an id absent from its cached scope.
+    const known = await this.remoteFacts.one(publicId, true);
 
-    if (stored) {
+    const saved = await this.remoteFacts.save(canonical);
+
+    if (saved.stored) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
       // even on an instance that had not asked the routing gate yet.
       this.homesRecorded = true;
 
-      if (known === undefined) {
+      // A first push, or one that moved a badge (an archive, a pin): a warm sidebar has no row to
+      // replace, or its cached counts are no longer what a rebuild would give, so it is told to
+      // rebuild. Every other push is a row delta it can apply without refetching.
+      if (known === undefined || saved.counted) {
         this.sessionsVersionBump("writer:remote_facts", [publicId]);
       } else {
         this.sessionsVersionBump(
           "writer:remote_facts",
           [publicId],
           [remoteActivity(canonical)],
-          [
-            remoteProjection(
-              canonical,
-              await this.sidebarParentOf(parent),
-              this.cachedListCounts(),
-            ),
-          ],
+          [remoteProjection(canonical, parentId, this.cachedListCounts())],
         );
       }
     }
@@ -2000,16 +2035,17 @@ export class Agent extends DurableObject<Env> {
     // facts are already stored, and the session object resends this exact push until it is done.
     // On a resend the cutoff and the eligible conversations are the ones stored with the push,
     // not fresh ones: a wait registered since is watching a later turn and must keep waiting.
-    const current = stored ? canonical : known;
+    const current = saved.stored ? canonical : known;
 
-    if (facts.running || current === undefined || current.seq !== facts.seq) return { stored };
+    if (facts.running || current === undefined || current.seq !== facts.seq)
+      return { stored: saved.stored };
 
     try {
       await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeConversations);
 
-      return { stored, woke: true };
+      return { stored: saved.stored, woke: true };
     } catch {
-      return { stored, woke: false };
+      return { stored: saved.stored, woke: false };
     }
   }
 
@@ -2108,8 +2144,9 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The count roll-up a remote row projection compares against: the one the last cached scope was
-   * built with. A remote row cannot change a count, so a push (about every two seconds while a
-   * session runs) must not aggregate the stored table again just to prove that.
+   * built with. A push that moves a badge (an archive, a pin) is published as a membership change
+   * instead of a row delta, which drops the cached scopes, so a projection only ever carries counts
+   * a cached scope still holds, and a session pushing every two seconds never aggregates the table.
    */
   private cachedListCounts(): SessionListCounts {
     for (const baseline of this.sessionsCache.values()) return baseline.counts;
@@ -3592,8 +3629,12 @@ export class Agent extends DurableObject<Env> {
     };
 
     // The owner edge is absent in this object (an adopted conversation is ownerless): `owner`
-    // adds the parent from its own `child-parent:` record when it merges the row.
-    const built = await buildSessionRow(context, adopted.conversation, { parent: undefined });
+    // adds the parent from its own `child-parent:` record when it merges the row. `spawned` says so
+    // for the one field the row decides from it: this worker's "keep in sidebar" choice (`kept`).
+    const built = await buildSessionRow(context, adopted.conversation, {
+      parent: undefined,
+      spawned: true,
+    });
 
     if (built === undefined) return undefined;
 
@@ -8220,7 +8261,7 @@ export class Agent extends DurableObject<Env> {
         );
 
     // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,
-    // and the list is account-wide. A session object reads the list `owner` stored.
+    // and the list is account-wide.
     if (
       this.role === "owner" &&
       connected[OPENCODE_GO] &&
@@ -10761,6 +10802,9 @@ export class Agent extends DurableObject<Env> {
       sessions: built
         ? withWorkspaces([built.row], globals.chief?.session, this.sessionList.lineage())
         : [],
+      // A deep link's snapshot: its counts are not served (`/row` answers one row) and nothing
+      // compares them, so the remote roll-up is left out rather than making a single-row read load
+      // the `remote-facts:` prefix on a cold isolate (`RemoteFacts.counts`).
       counts: this.sessionList.counts(),
       expiresAt: this.sessionList.expiry(),
       mutated: pass.state.mutated,
@@ -10774,9 +10818,15 @@ export class Agent extends DurableObject<Env> {
   private async projectSessions(_scope: SessionScope, id: string) {
     const globals = await this.listGlobals();
 
+    // The counts a projection carries are compared with the cached scopes' (`advanceScopes`), and
+    // those count the remote rows too (session-facts.ts): without them every local row write would
+    // read as a count change and invalidate every scope while one remote session exists. In memory,
+    // and undefined — so local-only, exactly as before — while nothing is homed.
+    const counts = this.sessionList.counts(this.remoteFacts.counts());
+
     const empty = {
       sessions: [],
-      counts: this.sessionList.counts(),
+      counts,
       mutated: false,
       expiresAt: Infinity,
       review: undefined,
@@ -10796,7 +10846,7 @@ export class Agent extends DurableObject<Env> {
 
     return {
       sessions: withWorkspaces([built.row], globals.chief?.session, lineage),
-      counts: this.sessionList.counts(),
+      counts,
       expiresAt: built.readyExpires ?? Infinity,
       mutated: pass.state.mutated,
       review: built.review,
@@ -10872,7 +10922,13 @@ export class Agent extends DurableObject<Env> {
     for (const [publicId, parent] of view.parents)
       parents.set(publicId, await this.sidebarParentOf(parent));
 
-    return { facts: view.facts, parents };
+    // The counts travel with the rows: the badges are the list's own, so they count a remote
+    // session the same way (`session-facts.ts` keeps the roll-up, `listSessions`/`serve` add it).
+    return {
+      facts: view.facts,
+      parents,
+      ...(view.counts !== undefined && { counts: view.counts }),
+    };
   }
 
   /**
@@ -11711,12 +11767,17 @@ export class Agent extends DurableObject<Env> {
       // with no home, a home that does not name the object that session is named after, or an object
       // that failed or ran past the deadline — none of which is an empty transcript.
       remoteTail: async (session: string, window: TranscriptWindow) => {
+        // The id names a session object only in its canonical public form (session-id.ts): a
+        // conversation id, or anything else a caller could pass, has no home here.
+        const publicId = parsePublicId(session);
+
+        if (publicId === undefined) return undefined;
+
         // The home must be the object the id names, as `sessionFacts` checks on a push: a home
         // recorded for something else must not read another session's transcript here.
-        const id = parsePublicId(session);
-        const home = await this.ctx.storage.get<string>(homeKey(session));
+        const home = await this.ctx.storage.get<string>(homeKey(publicId));
 
-        if (id === undefined || home !== sessionObjectName(id)) return undefined;
+        if (home !== sessionObjectName(publicId)) return undefined;
 
         const stub = this.env.AGENT.getByName(home);
 
