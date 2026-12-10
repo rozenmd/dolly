@@ -88,6 +88,12 @@ let sent: Sent[] = [];
 /** The pull request these tests open, and whether it is still a draft. */
 const pull = { number: 8, draft: true, merged: false };
 
+/** What the head's check run concluded: a change to it changes the draft gate on the same head. */
+let conclusion = "success";
+
+/** Pull requests opened in this test, so a second open gets a number of its own. */
+let opened = 0;
+
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
   const path = url.pathname;
   const method = init?.method ?? "GET";
@@ -122,11 +128,16 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
   if (path === `/repos/${repository}`)
     return Response.json({ default_branch: "main", private: false });
 
-  if (path === `/repos/${repository}/pulls` && method === "POST")
+  if (path === `/repos/${repository}/pulls` && method === "POST") {
+    const number = pull.number + opened;
+
+    opened += 1;
+
     return Response.json(
-      { number: pull.number, html_url: `https://github.com/${repository}/pull/${pull.number}` },
+      { number, html_url: `https://github.com/${repository}/pull/${number}` },
       { status: 201 },
     );
+  }
 
   if (path === `/repos/${repository}/pulls/${pull.number}`)
     return Response.json({
@@ -146,7 +157,10 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     });
 
   if (path === `/repos/${repository}/commits/${HEAD}/check-runs`)
-    return Response.json({ total_count: 1, check_runs: [checkRun] });
+    return Response.json({
+      total_count: 1,
+      check_runs: [{ ...checkRun, conclusion }],
+    });
 
   if (path === `/repos/${repository}/commits/${HEAD}/status`)
     return Response.json({ state: "success", statuses: [] });
@@ -365,6 +379,8 @@ beforeEach(async () => {
   await reset();
 
   sent = [];
+  opened = 0;
+  conclusion = "success";
   pull.number = 8;
   pull.draft = true;
   pull.merged = false;
@@ -538,6 +554,77 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 30_000 }).toBe(publicId);
   expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
+}, 60_000);
+
+it("persists the claim with the local records, so a crash before the send still replays", async () => {
+  const { home, publicId } = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  const child = env.AGENT.getByName(home);
+
+  // The object dies between writing the claim and sending it: the write happened, the RPC did not.
+  await runInDurableObject(child, (agent) => {
+    agent["pendPullOwned"] = async () => {
+      throw new Error("evicted before the claim was sent");
+    };
+  });
+
+  await child.prompt(publicId, "Open another PR", crypto.randomUUID());
+
+  const second = `pr-owner:${repository}#${pull.number + 1}`;
+
+  // The claim is in this object's storage, unanswered, and `owner` never heard of it.
+  await expect
+    .poll(() => stored(home, `session-pull-owned:${repository}#${pull.number + 1}`), {
+      timeout: 20_000,
+    })
+    .toMatchObject({ number: pull.number + 1 });
+  expect(
+    await stored(home, `session-pull-owned:${repository}#${pull.number + 1}`),
+  ).not.toHaveProperty("answeredAt");
+  expect(await ownerStored(second)).toBeUndefined();
+
+  // A restart reads the claim back and sends it: `owner` owns the second pull request too.
+  await abortAllDurableObjects();
+
+  await env.AGENT.getByName(home)
+    .status(1)
+    .catch(() => undefined);
+
+  await expect.poll(() => ownerStored(second), { timeout: 30_000 }).toBe(publicId);
+}, 60_000);
+
+it("asks again when a draft's problems change on the same head", async () => {
+  const { publicId, stub } = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  const child = env.AGENT.getByName(sessionObjectName(publicId));
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
+  // The first rung is asked once.
+  await sweep(Date.now() + 200_000);
+
+  await expect
+    .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
+    .toBe(1);
+
+  await expect
+    .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
+
+  // A check failed without a new commit: the watch resets to the session rung on the same head, and
+  // its message is a new one — not the request id the first rung already used, which would dedupe.
+  conclusion = "failure";
+
+  await sweep(Date.now() + 400_000);
+
+  await expect
+    .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
+    .toBe(2);
 }, 60_000);
 
 it("forwards a CI webhook to the session object whose wait is on the pull request", async () => {

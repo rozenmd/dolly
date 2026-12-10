@@ -78,13 +78,20 @@ const commentPrompt = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
 type PullHead = { open: boolean; sha: string; ref: string; repository: string | null };
 
 /** Whether `head` is still the open pull request head `review` was made for, on the same repository. */
+/**
+ * Attempts one remote hand-off makes when the session object cannot take it (an RPC that rejects,
+ * or an object that answers it hosts no session): the review is already posted and nothing else
+ * will deliver this head's findings, so it is retried on the same request id before it is given up.
+ */
+const REMOTE_HANDOFF_ATTEMPTS = 4;
+
 const isCurrent = (review: Review, head: PullHead) =>
   head.open && head.sha === review.sha && head.repository === review.repository;
 
 type Checkpoint =
   | { phase: "deliver" }
   | { phase: "reply"; text: string; attempts: number; verdict?: ReviewVerdict }
-  | { phase: "handoff"; text: string; verdict: ReviewVerdict };
+  | { phase: "handoff"; text: string; verdict: ReviewVerdict; attempts?: number };
 
 /**
  * Where review findings go: a session of this object's, and the Slack thread it answers in when
@@ -563,26 +570,48 @@ export function githubDelivery({
             const message = remote;
 
             if (message) {
+              // A rejection (the object reset before it admitted the message) is retried like a
+              // refusal: `deliver` dedupes on the request id, so a reply lost after admission
+              // starts no second turn, and a worker whose object bounced still gets its findings.
               const sent = yield* attempt("github.handoff.remote", () =>
                 handoff.remote(message.publicId, {
                   requestId: message.requestId,
                   content: message.content,
                 }),
+              ).pipe(
+                Effect.catchTag("OperationError", (error) =>
+                  Effect.succeed({ ok: false as const, error: error.message }),
+                ),
               );
 
               if (!sent.ok) {
+                const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
                 yield* Effect.logWarning({
                   event: "github_review_handoff_remote_failed",
                   pull: key,
                   sha: review.sha,
                   owner: message.publicId,
+                  attempts,
                   error: sent.error,
                 });
 
-                // A missed handoff costs a fix round, never the review, which is already posted.
-                yield* attempt("github.handoff.remote.failed", () =>
-                  runtime.commit(() => done, context),
-                );
+                // The review is already posted and nothing else delivers this head's findings, so
+                // a transient failure is retried here on the same request id: a reply lost after
+                // admission starts no second turn, and a worker whose object was reset still gets
+                // them. Past the bound it costs a fix round.
+                if (attempts < REMOTE_HANDOFF_ATTEMPTS)
+                  yield* attempt("github.handoff.remote.retry", () =>
+                    runtime.sleepUntil(
+                      Date.now() + 2 ** attempts * 5_000,
+                      { ...task.state.checkpoint, attempts },
+                      context,
+                    ),
+                  );
+                else
+                  yield* attempt("github.handoff.remote.failed", () =>
+                    runtime.commit(() => done, context),
+                  );
               } else
                 yield* attempt("github.handoff.remote.record", () =>
                   runtime.commit(async (tx) => {

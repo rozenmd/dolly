@@ -2952,13 +2952,24 @@ export class Agent extends DurableObject<Env> {
     const key = pullOwnedKey(repository, number);
     const record: PullOwnedRecord = { repository, number, at: Date.now() };
 
-    this.pullOwnedClaims.set(key, record);
-
     try {
       await this.ctx.storage.put(key, record);
     } catch {
       // A storage failure still lets this instance send it; only a restart loses it.
     }
+
+    await this.pendPullOwned(record);
+  }
+
+  /**
+   * Send a claim already written to this object's storage (the open path writes it with the local
+   * pull request records, so neither can exist without the other). A failure keeps it queued and
+   * the alarm retries it, so `owner` hears about it at least once.
+   */
+  private async pendPullOwned(record: PullOwnedRecord) {
+    if (this.role !== "session" || this.adopted === undefined) return;
+
+    this.pullOwnedClaims.set(pullOwnedKey(record.repository, record.number), record);
 
     await this.flushPullOwned();
   }
@@ -6079,10 +6090,11 @@ export class Agent extends DurableObject<Env> {
       const repository = input.operation.repository;
       const number = reply.result.number;
       const nextDraftWatch = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+      const claim: PullOwnedRecord = { repository, number, at: Date.now() };
 
       // Record before returning: workspace RPCs need not produce transcript entries,
       // and a long conversation may outlive the historical transcript scan window.
-      await this.ctx.storage.put({
+      const records = {
         [`session-created-pr:${id}`]: {
           repository,
           number,
@@ -6092,9 +6104,14 @@ export class Agent extends DurableObject<Env> {
         // session object this names its own conversation; `owner`'s copy names the public ID (below).
         [pullOwnerKey(repository, number)]: id,
         // The draft sweep is `owner`'s. A session object runs no sweep, and a deadline it can never
-        // advance would keep waking its own alarm, so only `owner` stores and schedules one.
+        // advance would keep waking its own alarm, so only `owner` stores and schedules one. What a
+        // session object keeps instead is the claim on `owner`, written here so a restart has it to
+        // resend even when it lands between this write and the send.
         ...(this.role === "owner" && { "draft-watch:next": nextDraftWatch }),
-      });
+        ...(this.role === "session" && { [pullOwnedKey(repository, number)]: claim }),
+      };
+
+      await this.ctx.storage.put(records);
 
       if (this.role === "owner") {
         this.draftWatchAt = nextDraftWatch;
@@ -6103,8 +6120,8 @@ export class Agent extends DurableObject<Env> {
       } else {
         // Everything that acts on a pull request — the review hand-off, the draft sweep, its
         // parent being allowed to mark it ready — runs in `owner`, so it is told who opened this
-        // one. Persisted first, and retried from the alarm, so an eviction loses nothing.
-        await this.recordPullOwned(repository, number);
+        // one: the record written above is sent now, and resent from the alarm until it answers.
+        await this.pendPullOwned(claim);
       }
 
       // Subscribe the session to its own PR's checks, so failing CI comes back here unasked.

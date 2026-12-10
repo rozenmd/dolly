@@ -74,6 +74,12 @@ export type PullWatchRecord = {
    * either, and what the rung waits for is the session's own state (see `askRemote`).
    */
   remote?: { stage: PullWatchStage; head?: string; at: number };
+  /**
+   * How many times this watch has been reset to the session rung: a new head, or different problems
+   * on the same head. A rung's message carries it, so a reset asks again with a request id of its
+   * own while a retry of one rung still dedupes.
+   */
+  epoch?: number;
 };
 
 /** Live watches and the resume point for the bounded scan of existing ownership keys. */
@@ -258,6 +264,7 @@ export class DraftWatch {
 
       if (newHead || JSON.stringify(problems) !== JSON.stringify(watch.problems)) {
         watch.stage = "session";
+        watch.epoch = (watch.epoch ?? 0) + 1;
         delete watch.stuckSince;
         delete watch.submission;
         delete watch.pausedForQuestion;
@@ -391,7 +398,7 @@ export class DraftWatch {
 
     if (available === "available" && watch.remote === undefined) {
       const delivered = await remote.deliver(pull.opener, {
-        requestId: `draft-watch:${key}:session:${watch.head ?? "none"}`,
+        requestId: `draft-watch:${key}:session:${watch.epoch ?? 0}:${watch.head ?? "none"}`,
         content: rungMessage(key, "session"),
       });
 

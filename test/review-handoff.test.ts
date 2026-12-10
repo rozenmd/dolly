@@ -2188,6 +2188,67 @@ async function occurrences(stub: DurableObjectStub<Agent>, id: string, needle: s
   return text.split(needle).length - 1;
 }
 
+it("retries a hand-off whose delivery rejected, on the same request id", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.setSessionObjects(true));
+
+  const { id: parent } = await root();
+
+  openBranch = "dolly/session-remote";
+
+  const spawned = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.spawnChild(parent, { content: "Open a PR", requestId: crypto.randomUUID() }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const child = env.AGENT.getByName(sessionObjectName(spawned.id));
+
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+          state.storage.get(`pr-owner:${repository}#8`),
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(spawned.id);
+
+  // The worker's object resets as the first delivery reaches it: the RPC rejects before the message
+  // is admitted, as an object restart does.
+  let rejected = 0;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
+    const original = agent["deliverToRemote"].bind(agent);
+
+    agent["deliverToRemote"] = async (publicId, message) => {
+      if (rejected > 0) return original(publicId, message);
+
+      rejected += 1;
+
+      throw new Error("The session object was reset");
+    };
+  });
+
+  verdicts.push(
+    "Found a null dereference in parse().\nVERDICT: verdict=request_changes blocking=1 findings=2 confidence=2",
+  );
+
+  const first = "a".repeat(40);
+
+  expect(await pullRequestHook("opened", 8, first)).toBe(202);
+
+  // The retry re-sends the round after its backoff, and its findings arrive once: the same request
+  // id means a reply lost after admission would not start a second turn either.
+  await expect
+    .poll(() => occurrences(child, spawned.id, "[Review handoff]"), { timeout: 40_000 })
+    .toBe(1);
+  expect(rejected).toBe(1);
+
+  const state = await handoffState();
+
+  expect(state?.pulls[`${repository}#8`]).toMatchObject({ rounds: 1, sessionId: spawned.id });
+}, 60_000);
+
 it("hands an automatic review's findings to a session in its own object, exactly once", async () => {
   // A worker spawned into its own object (session-home.ts), as the setting makes it.
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.setSessionObjects(true));
