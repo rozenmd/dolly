@@ -9,6 +9,8 @@ import app, {
 import { agentFor, homeKey, resetSessionHomesForTests, sessionHasHome } from "../src/session-home";
 import {
   isLocalConversationId,
+  isObjectSessionId,
+  mintObjectSessionId,
   mintPublicId,
   parsePublicId,
   publicIdOf,
@@ -923,17 +925,21 @@ describe("Worker routes through a session's home", () => {
     expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "transcript" }]);
   });
 
-  it("routes a minted NanoID, whose object is session-<id>", async () => {
-    const id = mintPublicId();
-    const homes = new Homes().record(id);
-    const { env, served } = fakeAgent(homes);
+  it("routes a minted NanoID of either length to the object its home names", async () => {
+    // A 12-character id with a home record is the fixture shape only: production has never hosted
+    // an object session under one (the setting has never been on). Both lengths route the same way,
+    // because the gate asks `owner` for the home rather than reading the id's shape.
+    for (const id of [mintPublicId(), mintObjectSessionId()]) {
+      const homes = new Homes().record(id);
+      const { env, served } = fakeAgent(homes);
 
-    const transcript = await call(env, `/api/sessions/${id}`);
+      const transcript = await call(env, `/api/sessions/${id}`);
 
-    expect(transcript.status).toBe(200);
-    expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
-    expect(homes.lookups).toEqual([id]);
-    expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
+      expect(transcript.status).toBe(200);
+      expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id });
+      expect(homes.lookups).toEqual([id]);
+      expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
+    }
   });
 
   it("opens the session's events WebSocket on its own object", async () => {
@@ -1570,7 +1576,7 @@ describe("Worker routes through a real Agent object", () => {
     expect(await upper.text()).toBe(await lower.text());
   });
 
-  it("mints a NanoID for a new session", async () => {
+  it("mints a 12-character NanoID for a new web session, whose conversation lives in owner", async () => {
     await signIn();
     await connectOpenAI();
 
@@ -1581,6 +1587,8 @@ describe("Worker routes through a real Agent object", () => {
 
     expect(id).toMatch(/^[0-9a-z]{12}$/);
     expect(id).not.toMatch(/^[0-9]+$/);
+    // The object-hosted shape (16 characters) is minted only for a session in its own object.
+    expect(isObjectSessionId(id)).toBe(false);
   });
 
   it("answers /row for an upper-case id the same cold and after a list build", async () => {

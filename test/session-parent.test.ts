@@ -311,7 +311,9 @@ it("keeps a grandchild hidden when the remote parent never recorded it", async (
 
   // Publishing it is refused at the boundary rather than answered as success — the call a session
   // object's `publish` forward makes — so a begun child nobody can cancel never appears.
-  expect(await refusal(owner().publishRemote(created.publicId))).toContain("registry does not hold");
+  expect(await refusal(owner().publishRemote(created.publicId))).toContain(
+    "registry does not hold",
+  );
 
   await expect
     .poll(
@@ -325,6 +327,34 @@ it("keeps a grandchild hidden when the remote parent never recorded it", async (
   await new Promise((resolve) => setTimeout(resolve, 1_000));
 
   expect(await owner().remoteFact(created.publicId)).toBeUndefined();
+}, 60_000);
+
+it("refuses automation through the relay for an archived grandchild, and still takes a message", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+  const grand = await grandchild(worker, "Do the thing");
+
+  // Archiving a remote session writes its flag in its own object (#310), which is where the
+  // refusal is decided: `owner` only forwards the relayed call there.
+  await home(grand.id).archiveSession(grand.id, true);
+
+  const automated = await owner().remoteChildDeliver(worker.publicId, grand.id, {
+    requestId: crypto.randomUUID(),
+    content: "Please review this pull request",
+    automated: true,
+  });
+
+  expect(automated).toMatchObject({ ok: false, permanent: true });
+  expect(JSON.stringify(automated)).toContain("archived");
+
+  // An ordinary message is what a stopped session still takes, exactly as on main.
+  expect(
+    await owner().remoteChildDeliver(worker.publicId, grand.id, {
+      requestId: crypto.randomUUID(),
+      content: "One more thing",
+    }),
+  ).toMatchObject({ ok: true });
 }, 60_000);
 
 it("carries a grandchild's report to a parent that is itself remote", async () => {

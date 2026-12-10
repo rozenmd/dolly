@@ -410,40 +410,18 @@ forEachHome(
     const results = await home.toolResults();
 
     return {
-      // A tool the harness does not know cannot be called: it refuses with "Tool mcp is not
-      // available" before any server is reached, which is what "not offered" looks like from inside
-      // a run. `connections` is left out on purpose: it is a separate exclusion (`toolsHere`) that
-      // also refuses a worker in `owner` on policy, so folding it in here would stop this gap from
-      // closing when MCP alone returns.
+      // Whether the run was offered the tool at all: a harness that does not know a tool refuses a
+      // call to it with "Tool mcp is not available" before any server is reached. Both homes now
+      // offer it, and the results below show the server answering through `owner`'s copy either
+      // way (the session object borrows it; ownerMcp/readBorrowedMcp in mcp-borrowed.ts).
+      // `connections` is left out on purpose: it is a separate exclusion (`toolsHere`) that also
+      // refuses a worker in `owner` on policy, so folding it in here would stop this scenario from
+      // comparing MCP alone.
       mcpOffered: !results.some((result) => result.text.includes("Tool mcp is not available")),
       results,
     };
   },
   {
-    // A decided difference, not a gap that closes by moving code: #306 lent a session object the
-    // owner's credentials, settings and log, but not the owner's MCP servers. A session object has
-    // no servers of its own and none are lent, so its run is offered no `mcp` and a call that names
-    // it is refused before it reaches a server. This records exactly that one tool, so a PR that
-    // makes MCP usable from a session object closes it without touching anything else.
-    expectedGap: () => ({
-      reason:
-        "`mcp` is not offered in a session object (#306 lends the owner's credentials, settings and log, not its servers: `mcp:servers` and `McpConnections(ctx.storage)` stay `owner`'s), so the run's toolset has no `mcp` and a call that names it is refused with `Tool mcp is not available`; `connections` has its own, owner-only exclusion and is not part of this comparison",
-      expect: {
-        mcpOffered: false,
-        results: [
-          {
-            tool: "mcp",
-            isError: true,
-            text: "<harness>\n[error] Tool mcp is not available\n</harness>",
-          },
-          {
-            tool: "mcp",
-            isError: true,
-            text: "<harness>\n[error] Tool mcp is not available\n</harness>",
-          },
-        ],
-      },
-    }),
     baseline: (observation) => {
       expect(observation.mcpOffered).toBe(true);
       expect(observation.results).toEqual([
