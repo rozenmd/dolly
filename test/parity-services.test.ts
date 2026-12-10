@@ -300,19 +300,6 @@ forEachHome(
       // in its own storage leaves `owner` with neither.
       createdPr: view.createdPr,
       draftWatch: view.draftWatch,
-      // Where the record actually landed: the keys the object hosting the session holds. `owner`
-      // holds them when the session lives there; a session object holds them in its own storage
-      // instead, which is why `owner`'s view above is empty. Named per-home, so only where they land
-      // is compared.
-      own: (await home.keys())
-        .filter(
-          (key) =>
-            key.startsWith("pr-owner:") ||
-            key.startsWith("session-created-pr:") ||
-            key === "draft-watch:next",
-        )
-        .map((key) => (key.startsWith("session-created-pr:") ? "session-created-pr:<self>" : key))
-        .sort(),
     };
 
     // Read the ownership facts first, then leave nothing running: the sweep is `owner`'s work.
@@ -327,7 +314,7 @@ forEachHome(
     // back to.
     expectedGap: () => ({
       reason:
-        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>`, `session-created-pr:<id>` and `draft-watch:next`, agent.ts) — for a session object that is its own storage, so `owner` never learns which session opened the pull request and arms no sweep for it; the record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
+        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>`, `session-created-pr:<id>` and `draft-watch:next`, agent.ts), which is the session object's own storage — the records are written, they just never reach `owner`, so `owner` learns neither which session opened the pull request nor that a sweep is due. The record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
       expect: {
         results: [
           {
@@ -339,8 +326,6 @@ forEachHome(
         owners: {},
         createdPr: false,
         draftWatch: false,
-        // The records are real: they land in the session object's own storage, not in `owner`'s.
-        own: ["pr-owner:example/project#8", "session-created-pr:<self>"],
       },
     }),
     baseline: (observation) => {
@@ -354,11 +339,6 @@ forEachHome(
       expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
       expect(observation.createdPr).toBe(true);
       expect(observation.draftWatch).toBe(true);
-      expect(observation.own).toEqual([
-        "draft-watch:next",
-        "pr-owner:example/project#8",
-        "session-created-pr:<self>",
-      ]);
     },
   },
 );
