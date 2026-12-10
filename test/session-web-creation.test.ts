@@ -173,6 +173,13 @@ function probesOf(spies: { list: { mock: { calls: readonly unknown[][] } } }, pr
   return listPrefixes(spies).filter((listed) => listed === prefix).length;
 }
 
+/** The keys one `get` call read: the batched array of keys, or the single key. */
+function getKeys(call: readonly unknown[]): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
+}
+
 /** The keys one `put` call wrote: the entries object it was handed, or the single key. */
 function putKeys(call: readonly unknown[]): string[] {
   const [first, ...rest] = call;
@@ -490,11 +497,11 @@ it("answers a finished repeat with the same session, writes nothing, and republi
   // written, no second session minted, no adoption, no begin, no publication and no second facts push.
   // (A total is not assertable here: `owner`'s own list maintenance shares the instance in this window.)
   expect(
-    puts.get.mock.calls.map((call) => call[0]).filter((key) => key === `create:${requestId}`),
-  ).toEqual([`create:${requestId}`]);
+    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(`create:${requestId}`)),
+  ).toEqual([[`create:${requestId}`]]);
   expect(
-    puts.get.mock.calls.map((call) => call[0]).filter((key) => key === `create-open:${first}`),
-  ).toEqual([`create-open:${first}`]);
+    puts.get.mock.calls.map(getKeys).filter((keys) => keys.includes(`create-open:${first}`)),
+  ).toEqual([[`create-open:${first}`]]);
   expect(puts.put.mock.calls.map(putKeys)).toEqual([]);
   expect(puts.delete.mock.calls).toEqual([]);
   expect(adopt).not.toHaveBeenCalled();
@@ -799,7 +806,9 @@ it("costs owner one bounded list per instance start and nothing per alarm pass",
   // instance.)
   expect(probesOf(after, "create-open:")).toBe(1);
   expect(
-    after.get.mock.calls.map((call) => call[0]).filter((key) => String(key).startsWith("create")),
+    after.get.mock.calls
+      .map(getKeys)
+      .filter((keys) => keys.some((key) => key.startsWith("create"))),
   ).toEqual([]);
   expect(repair).not.toHaveBeenCalled();
 
