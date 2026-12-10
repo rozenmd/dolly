@@ -5224,16 +5224,13 @@ export class Agent extends DurableObject<Env> {
       if (!setup) return;
       const conversation = conversationId === undefined ? undefined : String(conversationId);
 
-      this.logPapercutOnce(
-        `setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`,
-        {
-          source: "system:workspace-setup",
-          kind: "error",
-          conversationId: conversation,
-          repository,
-          message: setup.message,
-        },
-      );
+      this.logPapercutOnce(`setup:${conversation ?? ""}:${repository ?? ""}:${setup.updatedAt}`, {
+        source: "system:workspace-setup",
+        kind: "error",
+        conversationId: conversation,
+        repository,
+        message: setup.message,
+      });
     } catch {
       console.error("Setup failure capture failed");
     }
@@ -7259,11 +7256,11 @@ export class Agent extends DurableObject<Env> {
     // The account's Go model list is `owner`'s: it needs the saved key there, and it is
     // account-wide. A session object borrows it with the owner's defaults, in one RPC, so a
     // worker offers the same Go models the owner does (owner-services.ts).
-    const stored = yield* (this.role === "owner"
+    const stored = yield* this.role === "owner"
       ? readGoModels(this.ctx.storage)
       : attempt("opencode-go.models.read", () =>
           this.ownerServices.defaults().then((borrowed) => borrowed.goModels),
-        ));
+        );
 
     // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,
     // and the list is account-wide. A session object reads the list `owner` stored.

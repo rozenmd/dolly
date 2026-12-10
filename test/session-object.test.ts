@@ -763,6 +763,7 @@ it("refuses the mcp and connections tools plainly, so nothing of the owner's is 
     requests.push(await new Response(init?.body).text());
 
     if (requests.length === 1) return toolCall("mcp", { code: "return 1" });
+
     if (requests.length === 2) return toolCall("connections", { action: "list" });
 
     return answer("Both refused");
@@ -773,7 +774,9 @@ it("refuses the mcp and connections tools plainly, so nothing of the owner's is 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
   await stub.prompt(publicId, "Try both tools", crypto.randomUUID());
 
-  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Both refused");
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Both refused");
 
   const transcript = await transcriptOf(stub, publicId);
 
@@ -792,6 +795,7 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
 
     if (requests.length === 1)
       return toolCall("papercuts", { action: "log", message: "A worker papercut" });
+
     if (requests.length === 2) return toolCall("papercuts", { action: "list" });
 
     return answer("Logged and listed");
@@ -808,7 +812,10 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
 
   // The entry is in the owner's shared log; the session object wrote none of its own.
   expect(
-    await row("owner", "SELECT COUNT(*) AS n FROM app_papercuts WHERE message = 'A worker papercut'"),
+    await row(
+      "owner",
+      "SELECT COUNT(*) AS n FROM app_papercuts WHERE message = 'A worker papercut'",
+    ),
   ).toEqual({ n: 1 });
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
 
@@ -836,31 +843,28 @@ it("reuses the owner's redaction secrets in memory, and reads them again after t
 
   // Count the borrows on the session object's own seam: the RPC the facts push and the activity
   // check used to send every two seconds.
-  type Counted = Agent & { testSecretReads?: number };
-
-  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+  await runInDurableObject(env.AGENT.getByName(name), (agent, state) => {
     const services = agent["ownerServices"];
     const original = services.secrets.bind(services);
 
-    Object.assign(agent, { testSecretReads: 0 });
     services.secrets = async () => {
-      const counted = agent as Counted;
+      const count = ((await state.storage.get<number>("test:secret-reads")) ?? 0) + 1;
 
-      counted.testSecretReads = (counted.testSecretReads ?? 0) + 1;
+      await state.storage.put("test:secret-reads", count);
 
       return original();
     };
   });
 
-  const reads = () =>
-    runInDurableObject(env.AGENT.getByName(name), (agent) => (agent as Counted).testSecretReads ?? 0);
+  const reads = async () =>
+    (await runInDurableObject(env.AGENT.getByName(name), (_, state) =>
+      state.storage.get<number>("test:secret-reads"),
+    )) ?? 0;
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
   await stub.prompt(publicId, "What is the token?", crypto.randomUUID());
 
-  await expect
-    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("as stored");
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("as stored");
 
   // One borrow covers the whole run: the facts push and the activity check reuse it.
   expect(await reads()).toBe(1);
