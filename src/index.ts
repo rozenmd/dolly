@@ -177,13 +177,14 @@ const session = (c: Context<{ Bindings: Env }>) =>
       );
 
 /**
- * A per-session route that still lives on `owner`: its rename, archive, settings and `session-meta:<id>`,
- * the child registry, the queue with its alarm, the scheduler, CI waits and the workspace tool.
+ * A per-session route that still lives on `owner` (`refusedRoutes` below): its list row and
+ * `session-meta:<id>` for rename, archive, kept, pinned and model settings, and the child registry.
  * Answering one for a session that has its own object would describe a different conversation with
  * the same local id, or 404 — so until the route moves, a homed session is refused plainly instead.
- * (The list row a homed session *reads* moved to `factsRoutes`: `owner` serves it from the facts the
- * session pushed.) Sessions without a home are unchanged, and this asks `owner` nothing while no
- * home exists (session-home.ts).
+ * (The list row a homed session *reads* comes from `factsRoutes`, and its queue, scheduler, CI wait
+ * and workspace are served by the object that hosts it: api.ts routes those through
+ * `agentFor`/`routedRead`.) Sessions without a home are unchanged, and this asks `owner` nothing
+ * while no home exists (session-home.ts).
  */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");

@@ -64,8 +64,18 @@ class Homes {
   /** Public ids `homeOf` was asked about. */
   lookups: string[] = [];
 
+  /** Conversation id → public alias, as `owner` records it when it mints a session's public id. */
+  readonly aliases = new Map<string, string>();
+
   record(publicId: string, objectName = sessionObjectName(publicId)) {
     this.recorded.set(publicId, objectName);
+
+    return this;
+  }
+
+  /** Record that `owner`'s conversation `id` is known outside by `publicId`. */
+  alias(id: string, publicId: string) {
+    this.aliases.set(id, publicId);
 
     return this;
   }
@@ -90,12 +100,14 @@ function answers(name: string, homes: Homes, served: Served[]) {
 
       return homes.anyHome;
     },
-    homeOf: async (publicId: string) => {
-      homes.lookups.push(publicId);
+    homeOf: async (id: string) => {
+      homes.lookups.push(id);
 
       if (homes.homeOfFails) throw new Error("owner is unavailable");
 
-      return homes.recorded.get(publicId);
+      // `Agent.homeOf` resolves a conversation id to the public alias it minted, then reads the home
+      // recorded for that public id: a numeric id never names a home of its own.
+      return homes.recorded.get(homes.aliases.get(id) ?? id);
     },
     authSession: async (token: string) => (token === TOKEN ? { login: "octocat" } : null),
     transcript: async (id: string) => {
@@ -1096,6 +1108,33 @@ describe("routes the object that hosts the session serves itself", () => {
     // minute and a write for five seconds; both are cached, so one ask covers them all.)
     expect(homes.lookups).toEqual([]);
     expect(homes.gateAsked).toBe(1);
+  });
+
+  it("never serves a numeric conversation id from a session object", async () => {
+    // `owner` has a conversation 90001 whose public alias is a homed worker's UUID: a home exists
+    // for the alias, so `homeOf("90001")` answers the worker's object name.
+    const publicId = crypto.randomUUID();
+    const homes = new Homes().record(publicId).alias("90001", publicId);
+    const { env, served } = fakeAgent(homes);
+
+    // Silence the one log line a mis-recorded answer writes: a recorded name that does not match the
+    // id the URL carries is no home (the next test covers that warning).
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // The numeric id names the conversation in `owner`: the request is served there, never by the
+    // object its alias is homed in.
+    expect((await call(env, "/api/sessions/90001/scheduled")).status).toBe(200);
+    expect(served.at(-1)).toEqual({ object: "owner", operation: "scheduledPrompts" });
+
+    // The public id the home was recorded for is served by that object.
+    expect((await call(env, `/api/sessions/${publicId}/scheduled`)).status).toBe(200);
+    expect(served.at(-1)).toEqual({
+      object: sessionObjectName(publicId),
+      operation: "scheduledPrompts",
+    });
+
+    // The numeric id never reached it.
+    expect(served.filter(({ object }) => object === sessionObjectName(publicId))).toHaveLength(1);
   });
 
   it("finds a home recorded after a cached 'no homes' for a write, never for a read's window", async () => {

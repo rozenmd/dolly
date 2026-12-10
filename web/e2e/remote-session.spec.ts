@@ -78,9 +78,16 @@ const transcript = () => ({
 
 type Pending = { id: string; at: string; prompt: string; source: "agent" | "owner" };
 
-async function open(page: Page) {
+/**
+ * Serve the API a session hosted by its own object answers. `scheduled` picks what the scheduler's
+ * list route says: the object's pending prompts, or the refusal a route that still lives on `owner`
+ * gives, which is what the menu used to turn into its own line.
+ */
+async function open(page: Page, options: { scheduled?: "pending" | "refused" } = {}) {
   // What the session object's scheduler holds, as the menu reads it back.
   const pending: Pending[] = [];
+  // The queue actions this session's own object was asked to perform.
+  const steered: string[] = [];
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.route("**/api/**", (route) => {
@@ -100,12 +107,19 @@ async function open(page: Page) {
       return route.fulfill({ status: 201, json: { id: "41", at: body.at } });
     }
 
+    if (path === `/api/sessions/${remote}/scheduled` && options.scheduled === "refused")
+      return route.fulfill({ status: 409, json: { error: NOT_HOME } });
+
     if (path === `/api/sessions/${remote}/scheduled`)
       return route.fulfill({ json: { now: new Date().toISOString(), scheduled: pending } });
 
-    // The queue lives there too: a "Send now" no longer answers the refusal.
-    if (path === `/api/sessions/${remote}/queue/7/interrupt`)
-      return route.fulfill({ status: 202, json: { state: "interrupted" } });
+    // The queue lives there too: the composer's "Send now" steers the queued message there, so the
+    // fixture answers the route the app actually posts, and records it.
+    if (path === `/api/sessions/${remote}/queue/7/steer`) {
+      steered.push(path);
+
+      return route.fulfill({ status: 202, json: { state: "steering" } });
+    }
 
     // Archive is still `owner`'s route for a session with a home: the refusal the app turns into a
     // plain status line.
@@ -133,6 +147,8 @@ async function open(page: Page) {
       ),
     );
   });
+
+  return { steered };
 }
 
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Workspaces", exact: true });
@@ -194,7 +210,7 @@ test("opens a remote session's transcript, and schedules and steers in its own o
 });
 
 test("sends a queued message now, from the object that hosts the session", async ({ page }) => {
-  await open(page);
+  const { steered } = await open(page);
   await page.goto(`/workspace/parent/session/${remote}`);
 
   // The session object publishes its own queue, so the composer lists the waiting message.
@@ -202,11 +218,32 @@ test("sends a queued message now, from the object that hosts the session", async
   await expect(queue).toContainText("A second task");
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
 
-  // The action reached the session's own object: no refusal line, no alert, and the queue the
-  // stream publishes is left alone.
+  // "Send now" steers the message: the request names the route the object that hosts the session
+  // answers, and no other. A route the app does not post would leave the queue as it was, and the
+  // action would pass unnoticed.
+  await expect.poll(() => steered.length).toBe(1);
+  expect(steered).toEqual([`/api/sessions/${remote}/queue/7/steer`]);
+
+  // No refusal line and no alert: nothing here is a missing feature any more.
   await expect(page.getByText(NOT_HOME, { exact: true })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(queue).toContainText("A second task");
+});
+
+test("a scheduler refusal no longer reads as a missing feature", async ({ page }) => {
+  // The route this PR made the session object answer used to be the one the menu turned into
+  // "Scheduling is not available for this session yet."; that line is gone, so even a refusal
+  // leaves the menu as an ordinary menu, with no sentence about the session.
+  await open(page, { scheduled: "refused" });
+  await page.goto(`/workspace/parent/session/${remote}`);
+
+  await page.getByRole("button", { name: "Send later", exact: true }).click();
+
+  const menu = page.getByRole("menu", { name: "Send later" });
+  await expect(menu.getByRole("menuitem", { name: "Custom time…", exact: true })).toBeVisible();
+  await expect(page.getByText(/Scheduling is not available/)).toHaveCount(0);
+  await expect(page.getByText(NOT_HOME, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("says what still lives on owner is not available yet without raising an alert", async ({
