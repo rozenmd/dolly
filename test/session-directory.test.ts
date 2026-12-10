@@ -112,6 +112,18 @@ async function spawnChild(parent: string, content: string, requestId = crypto.ra
   return spawned;
 }
 
+/** A child spawned through a session object's own spawn boundary (Agent.spawnChild). */
+async function spawnFrom(name: string, parent: PublicSessionId, content: string) {
+  const spawned = await env.AGENT.getByName(name).spawnChild(parent, {
+    content,
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return spawned;
+}
+
 /** `owner`'s records for a spawn it claimed: its home, the parent it recorded, and the gate's flag. */
 function recordSpawn(publicId: PublicSessionId, parent: string) {
   return runInDurableObject(owner(), (_, state) =>
@@ -388,6 +400,33 @@ it("names the parent only when `owner` recorded a public id for it", async () =>
   });
   expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "parent"]);
 });
+
+it("names a session-object parent spawned through its object's own boundary", async () => {
+  mockFetch(async () => answer("Spawned from the session object"));
+
+  await owner().setSessionObjects(true);
+
+  // A web-app session's worker, then that worker's own child: the parent is itself a session object,
+  // and it spawns the child through `Agent.spawnChild` on its own object, as `spawn_task` does.
+  const grandparent = await createSession();
+  const parent = asPublicId((await spawnChild(grandparent, "Be the parent")).id);
+
+  await expect.poll(async () => recordOf(parent), { timeout: 20_000 }).toBeDefined();
+
+  const spawned = await spawnFrom(sessionObjectNameOf(parent), parent, "Be the child");
+  const id = asPublicId(spawned.id);
+
+  await expect.poll(async () => recordOf(id), { timeout: 20_000 }).toBeDefined();
+
+  // `owner` recorded the parent's public id for this spawn, so the child's first push names it: the
+  // one form of parent id the directory carries, and the only way a record has one.
+  expect(await recordOf(id)).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "worker",
+    parent,
+    createdAt: expect.any(Number),
+  });
+}, 60_000);
 
 it("writes nothing for a later push or a resend, and keeps the first push's instant", async () => {
   const id = mintObjectSessionId();
