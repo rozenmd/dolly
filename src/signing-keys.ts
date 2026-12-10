@@ -119,13 +119,14 @@ export function keyListCache<T, C>(
 
   return {
     async read(context, now, refresh = false) {
+      // A warm read never waits for someone else's refresh: the cached list still verifies, so the
+      // common request path takes no object latency at all.
+      if (cached !== undefined && !refresh) return cached;
+
       if (loading === undefined) {
         // Too soon after the last attempt — successful or not — answer from the cache, which may
         // be nothing at all. Fail closed either way, and never call the object per request.
         if (now - attemptedAt < floorMs) return cached;
-
-        // The floor has passed: reuse what is cached unless a reader asked for a re-read.
-        if (cached !== undefined && !refresh) return cached;
 
         attemptedAt = now;
         loading = load(context, now).finally(() => {

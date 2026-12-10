@@ -236,6 +236,43 @@ describe("the signed access cookie", () => {
   });
 });
 
+describe("a warm isolate", () => {
+  it("keeps verifying while another request refreshes the key list", async () => {
+    await signIn();
+    await warm();
+
+    // Past the floor, so an unknown key id may trigger one refresh — and hold it open.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 31_000));
+
+    const valid = await mint();
+    const forged = base64url(crypto.getRandomValues(new Uint8Array(12)));
+    const unknown = await mint({ kid: forged });
+
+    let release = () => {};
+
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const real = Auth.prototype.keyList;
+
+    vi.spyOn(Auth.prototype, "keyList").mockImplementation(async (...args) => {
+      await held;
+
+      return real.apply(env.AUTH.getByName("auth"), args);
+    });
+
+    const refreshing = request(accessCookie(unknown));
+
+    // The refresh is still in flight; a cookie the cached list already covers must not wait for it.
+    expect((await request(accessCookie(valid))).status).toBe(404);
+
+    release();
+    expect((await refreshing).status).toBe(401);
+  });
+});
+
 describe("an unreadable key list", () => {
   it("answers 502 rather than signing out, asks once per window, and lets a live renewal through", async () => {
     await signIn();
