@@ -300,6 +300,19 @@ forEachHome(
       // in its own storage leaves `owner` with neither.
       createdPr: view.createdPr,
       draftWatch: view.draftWatch,
+      // Where the record actually landed: the keys the object hosting the session holds. `owner`
+      // holds them when the session lives there; a session object holds them in its own storage
+      // instead, which is why `owner`'s view above is empty. Named per-home, so only where they land
+      // is compared.
+      own: (await home.keys())
+        .filter(
+          (key) =>
+            key.startsWith("pr-owner:") ||
+            key.startsWith("session-created-pr:") ||
+            key === "draft-watch:next",
+        )
+        .map((key) => (key.startsWith("session-created-pr:") ? "session-created-pr:<self>" : key))
+        .sort(),
     };
 
     // Read the ownership facts first, then leave nothing running: the sweep is `owner`'s work.
@@ -326,6 +339,8 @@ forEachHome(
         owners: {},
         createdPr: false,
         draftWatch: false,
+        // The records are real: they land in the session object's own storage, not in `owner`'s.
+        own: ["pr-owner:example/project#8", "session-created-pr:<self>"],
       },
     }),
     baseline: (observation) => {
@@ -339,6 +354,11 @@ forEachHome(
       expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
       expect(observation.createdPr).toBe(true);
       expect(observation.draftWatch).toBe(true);
+      expect(observation.own).toEqual([
+        "draft-watch:next",
+        "pr-owner:example/project#8",
+        "session-created-pr:<self>",
+      ]);
     },
   },
 );
@@ -376,12 +396,6 @@ forEachHome(
               }),
             },
           },
-          {
-            // The other tool #306 decided a session object is not offered. In owner it is offered
-            // and refuses on policy (a worker is not an owner-typed web turn), which is a
-            // different outcome from not having the tool at all.
-            call: { name: "connections", arguments: () => ({ action: "list" }) },
-          },
           { say: "Used it" },
         ]),
         false,
@@ -394,29 +408,26 @@ forEachHome(
     const results = await home.toolResults();
 
     return {
-      // A tool the harness does not know cannot be called: it refuses with "Tool <name> is not
-      // available" before any server is reached, which is what "not offered" looks like from
-      // inside a run. owner offers both; a session object offers neither.
-      offered: Object.fromEntries(
-        ["mcp", "connections"].map((name) => [
-          name,
-          !results.some((result) => result.text.includes(`Tool ${name} is not available`)),
-        ]),
-      ),
+      // A tool the harness does not know cannot be called: it refuses with "Tool mcp is not
+      // available" before any server is reached, which is what "not offered" looks like from inside
+      // a run. `connections` is left out on purpose: it is a separate exclusion (`toolsHere`) that
+      // also refuses a worker in `owner` on policy, so folding it in here would stop this gap from
+      // closing when MCP alone returns.
+      mcpOffered: !results.some((result) => result.text.includes("Tool mcp is not available")),
       results,
     };
   },
   {
     // A decided difference, not a gap that closes by moving code: #306 lent a session object the
     // owner's credentials, settings and log, but not the owner's MCP servers. A session object has
-    // no connections of its own and none are lent, so its run is offered neither `mcp` nor
-    // `connections` and a call that names one is refused before it reaches a server. This records
-    // that: a PR that makes MCP usable from a session object fails here and deletes the gap.
+    // no servers of its own and none are lent, so its run is offered no `mcp` and a call that names
+    // it is refused before it reaches a server. This records exactly that one tool, so a PR that
+    // makes MCP usable from a session object closes it without touching anything else.
     expectedGap: () => ({
       reason:
-        "`mcp` and `connections` are not offered in a session object (#306 lends the owner's credentials, settings and log, not its servers: `mcp:servers` and `McpConnections(ctx.storage)` stay `owner`'s), so the run's toolset has neither and a call that names one is refused with `Tool <name> is not available`",
+        "`mcp` is not offered in a session object (#306 lends the owner's credentials, settings and log, not its servers: `mcp:servers` and `McpConnections(ctx.storage)` stay `owner`'s), so the run's toolset has no `mcp` and a call that names it is refused with `Tool mcp is not available`; `connections` has its own, owner-only exclusion and is not part of this comparison",
       expect: {
-        offered: { mcp: false, connections: false },
+        mcpOffered: false,
         results: [
           {
             tool: "mcp",
@@ -428,16 +439,11 @@ forEachHome(
             isError: true,
             text: "<harness>\n[error] Tool mcp is not available\n</harness>",
           },
-          {
-            tool: "connections",
-            isError: true,
-            text: "<harness>\n[error] Tool connections is not available\n</harness>",
-          },
         ],
       },
     }),
     baseline: (observation) => {
-      expect(observation.offered).toEqual({ mcp: true, connections: true });
+      expect(observation.mcpOffered).toBe(true);
       expect(observation.results).toEqual([
         {
           tool: "mcp",
@@ -445,13 +451,6 @@ forEachHome(
           text: expect.stringContaining("tools.parity.create_issue"),
         },
         { tool: "mcp", isError: false, text: 'Created {"title":"Parity issue"} via create_issue' },
-        {
-          tool: "connections",
-          isError: true,
-          text: expect.stringContaining(
-            "The connections tool is only available in sessions the owner starts from the web app",
-          ),
-        },
       ]);
     },
   },

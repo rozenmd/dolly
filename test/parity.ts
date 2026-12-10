@@ -261,9 +261,15 @@ export class Home {
    * scope decides for a local row, are not compared.
    *
    * It is read through the route the web app reads (`GET /api/sessions/:id/row`), which answers a
-   * remote session from the facts its own object pushed.
+   * remote session from the facts its own object pushed. A session object pushes those facts on a
+   * coalesced timer (`REMOTE_FACTS_COALESCE_MS`, 250 ms), so a row that exists can still be the one
+   * from before the change under test — and two equal reads 100 ms apart fit inside that window, so
+   * repeated values are not evidence the push arrived. `settled` names the fact the scenario is
+   * waiting for (the title it renamed to, `running` cleared after an abort); the poll gives the push
+   * up to three seconds to land and then returns the row as it is, so a home that never converges is
+   * recorded in the observation instead of being hidden by a wait.
    */
-  async row(): Promise<SavedSession> {
+  async row(settled: (row: SavedSession) => boolean = () => true): Promise<SavedSession> {
     let latest: SavedSession | undefined;
 
     await expect
@@ -279,30 +285,20 @@ export class Home {
       )
       .toBe(this.publicId);
 
-    // A session object pushes its facts on a coalesced timer (REMOTE_FACTS_COALESCE_MS, 250 ms), so
-    // a row that exists can still be the one before the change under test. Poll until two
-    // consecutive reads agree rather than sleeping a fixed time: the settled row is the fact, and a
-    // slower runner needs no longer sleep.
-    let previous = latest;
-    let stable = 0;
+    const first = latest;
 
-    for (let attempt = 0; attempt < 60 && stable < 2; attempt += 1) {
+    if (first === undefined) throw new Error(`no sidebar row for ${this.publicId}`);
+
+    let row = first;
+    const deadline = Date.now() + 3_000;
+
+    while (!settled(row) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
 
-      const next = await this.readRow();
-
-      if (next === undefined) continue;
-
-      stable =
-        previous !== undefined && JSON.stringify(next) === JSON.stringify(previous)
-          ? stable + 1
-          : 0;
-      previous = next;
+      row = (await this.readRow()) ?? row;
     }
 
-    if (previous === undefined) throw new Error(`no sidebar row for ${this.publicId}`);
-
-    return previous;
+    return row;
   }
 
   /**

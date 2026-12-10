@@ -135,7 +135,7 @@ forEachHome(
 
     await home.start("Name this session", { answer: "Renamed" });
 
-    const row = await home.row();
+    const row = await home.row((settled) => settled.title === "Parity title");
 
     return {
       // Only whether the call worked: the `previous` title its result carries is the automatic

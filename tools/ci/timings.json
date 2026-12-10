@@ -21,7 +21,7 @@
   "test/browser-preview.test.ts": 27,
   "test/integration-http.test.ts": 46,
   "test/dependency-cache.test.ts": 28,
-  "test/parity-routes.test.ts": 4773,
+  "test/parity-routes.test.ts": 5200,
   "test/parity-services.test.ts": 6668,
   "test/parity-tools.test.ts": 7839,
   "test/preview.test.ts": 38,

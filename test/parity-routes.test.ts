@@ -101,7 +101,8 @@ forEachHome(
 
     await expect.poll(() => aborted, { timeout: 20_000, interval: 25 }).toBe(true);
 
-    const row = await home.row();
+    // The abort has to leave the run stopped, not just answer: wait for the row to say so.
+    const row = await home.row((settled) => settled.running !== true);
 
     return {
       sent: { status: sent.status, accepted: accepted(await sent.text()) },
