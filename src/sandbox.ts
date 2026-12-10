@@ -1291,7 +1291,6 @@ export class Sandbox extends DurableObject<Env> {
 
   /** Persist intent before returning; tools join the same serialized prepare. */
   async warm(config: WorkspaceConfig, agent?: string) {
-    await this.rememberAgent(agent);
     const existing = await this.ctx.storage.get<WorkspaceConfig>("workspace");
 
     if (existing && JSON.stringify(existing) !== JSON.stringify(config))
@@ -1300,6 +1299,9 @@ export class Sandbox extends DurableObject<Env> {
         message: "This conversation already owns a different workspace",
         details: null,
       });
+
+    // After the checkout is known to be this object's: a refused workspace records nothing.
+    await this.rememberAgent(agent);
 
     if (!existing) {
       await this.ctx.storage.put("workspace", config);
@@ -1418,8 +1420,10 @@ export class Sandbox extends DurableObject<Env> {
    * changes since the previous tool, the notice is returned exactly once.
    */
   async prepare(config: WorkspaceConfig, agent?: string) {
-    await this.rememberAgent(agent);
     const prepared = await this.prepareSerialized(config);
+
+    // After the prepare succeeded: a refused workspace (another checkout's) records no host name.
+    await this.rememberAgent(agent);
 
     const restored = await this.ctx.storage.transaction(async (tx) => {
       const restore = await tx.get<WorkspaceRestore>("workspace:restored");

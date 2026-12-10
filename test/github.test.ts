@@ -16,7 +16,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig, type WorkspaceConfig } from "../src/workspace";
-import type { WorkspaceOutbound, GitGrantRequest } from "../src/git-transport";
+import type { WorkspaceOutbound, GitFactsRequest, GitGrantRequest } from "../src/git-transport";
 import type { Sandbox } from "../src/sandbox";
 import { Anchor } from "../src/coordination";
 
@@ -1607,16 +1607,25 @@ it("discovers repositories across App installations and paginates GitHub's repos
   expect(result.result.repositories).toContain("third-owner/newly-granted");
 });
 
+/** One guard RPC the sandbox made to an Agent object: which guard, and which object answered. */
+type GuardCall = { guard: "token" | "facts" | "policy"; host: string };
+
+/** The token RPCs alone: the one thing a git operation reuses (Sandbox.gitGrant). */
+const tokenCalls = (calls: readonly GuardCall[]) =>
+  calls.flatMap((call) => (call.guard === "token" ? [call.host] : []));
+
 /**
  * A Sandbox object holding `config` as its checkout, as `prepare` leaves one, with no container: the
  * Worker test runtime has none, so a push scan answers as the refused kind (exit code -1).
  *
- * `grants` records every RPC this sandbox makes to an Agent object (`mintGrant`) — the only way the
- * git path reaches the control plane — so a test can count what a git request costs.
+ * `calls` records every guard RPC this sandbox makes to an Agent object — the only way the git path
+ * reaches the control plane — with which guard asked: the installation token, the default branch
+ * (`facts`) or the publication policy. Counting all three keeps the stated budget honest, since
+ * only the token is reused and both guard facts are read where their guard uses them.
  */
 async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner") {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
-  const grants: string[] = [];
+  const calls: GuardCall[] = [];
 
   await runInDurableObject(sandbox, async (instance, state) => {
     await state.storage.put("workspace", config);
@@ -1625,15 +1634,29 @@ async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner
     if (agent !== null) await state.storage.put("workspace:agent", agent);
 
     const mint = instance["mintGrant"].bind(instance);
+    const facts = instance["mintFacts"].bind(instance);
+    const policy = instance["mintPolicy"].bind(instance);
 
     instance["mintGrant"] = (host: string, input: GitGrantRequest) => {
-      grants.push(host);
+      calls.push({ guard: "token", host });
 
       return mint(host, input);
     };
+
+    instance["mintFacts"] = (host: string, input: GitFactsRequest) => {
+      calls.push({ guard: "facts", host });
+
+      return facts(host, input);
+    };
+
+    instance["mintPolicy"] = (host: string, input: GitFactsRequest) => {
+      calls.push({ guard: "policy", host });
+
+      return policy(host, input);
+    };
   });
 
-  return { sandbox, grants };
+  return { sandbox, calls };
 }
 
 /**
@@ -1664,7 +1687,7 @@ async function gitRequest(
 it("brokers Git requests through the sandbox's outbound without exposing credentials or allowing default branch updates", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "42");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
   let upstream = 0;
   mockFetch(async (input, init) => {
     const url = new URL(String(input));
@@ -1718,7 +1741,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
 
   expect(upstream).toBe(3);
   // The fetch and the three pushes cost the control plane one grant each, not one a request.
-  expect(grants).toEqual(["owner", "owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
 
 it("lets a session push and force-push any branch but the default one", async () => {
@@ -1882,7 +1905,7 @@ it("keeps a read-only session from changing repositories", async () => {
     return Response.json({ default_branch: "main" });
   });
   const agent = env.AGENT.getByName("owner");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
 
   // Fetching still works; every push request is refused before it reaches GitHub.
   const fetched = await gitRequest(
@@ -1913,7 +1936,7 @@ it("keeps a read-only session from changing repositories", async () => {
   }
 
   // A refused push never asks for a grant at all: the only grant is the fetch's.
-  expect(grants).toEqual(["owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner"]);
 
   expect(upstream).toEqual(["/another-owner/project.git/info/refs?service=git-upload-pack"]);
   api.length = 0;
@@ -2131,7 +2154,7 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
   }
 
   const config = workspaceConfig({ repository }, "policy");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
 
   const response = await gitRequest(
     sandbox,
@@ -2142,7 +2165,7 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
   expect(response.status).toBe(502);
   expect(fetch).not.toHaveBeenCalled();
   // The grant is what refused, before any request left for GitHub.
-  expect(grants).toEqual(["owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner"]);
 });
 
 const head = "b".repeat(40);
@@ -4699,7 +4722,7 @@ it("refuses a push to a public repository that it can't check for private reposi
 it("asks the control plane for one git grant per operation, not one per request", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "46");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -4730,8 +4753,8 @@ it("asks the control plane for one git grant per operation, not one per request"
   expect((await gitRequest(sandbox, config, info)).status).toBe(200);
   expect((await gitRequest(sandbox, config, pack)).status).toBe(200);
 
-  // One grant served both, so neither request cost the control plane a call.
-  expect(grants).toEqual(["owner"]);
+  // One token served both requests: a clone costs the control plane exactly one call.
+  expect(calls).toEqual([{ guard: "token", host: "owner" }]);
 
   // The reuse is bounded by the operation's idle window: with none, the next request asks again.
   await runInDurableObject(sandbox, (instance) => {
@@ -4739,13 +4762,97 @@ it("asks the control plane for one git grant per operation, not one per request"
   });
 
   expect((await gitRequest(sandbox, config, info.clone())).status).toBe(200);
-  expect(grants).toEqual(["owner", "owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
+});
+
+it("keeps one token per git operation, and reads each guard fact where its guard uses it", async () => {
+  await connect();
+  const config = workspaceConfig({ repository: "another-owner/project" }, "64");
+  const { sandbox, calls } = await gitSandbox(config);
+  let upstream = 0;
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      upstream++;
+
+      return new Response("Git response");
+    }
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    return Response.json({ default_branch: "main", private: true });
+  });
+
+  const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
+
+  const push = () =>
+    new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+      method: "POST",
+      body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+    });
+
+  // A push the way git makes it: discovery, the `0000` probe, then the ref updates.
+  for (const request of [
+    new Request(
+      "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
+    ),
+    new Request("http://github.workspace/another-owner/project.git/git-receive-pack", {
+      method: "POST",
+      body: "0000",
+    }),
+    push(),
+  ])
+    expect((await gitRequest(sandbox, config, request)).status).toBe(200);
+
+  // Three requests, one token: the receive-pack POSTs read the default branch and only the one
+  // carrying ref updates reads the publication policy — four control-plane calls in total, which
+  // is one more than the three this push cost when every request went through `owner`.
+  expect(calls).toEqual([
+    { guard: "token", host: "owner" },
+    { guard: "facts", host: "owner" },
+    { guard: "facts", host: "owner" },
+    { guard: "policy", host: "owner" },
+  ]);
+  expect(upstream).toBe(3);
+
+  // A push without the probe: three requests become discovery and the ref updates, three calls.
+  const plain = await gitSandbox(config);
+
+  for (const request of [
+    new Request(
+      "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
+    ),
+    push(),
+  ])
+    expect((await gitRequest(plain.sandbox, config, request)).status).toBe(200);
+
+  expect(plain.calls).toEqual([
+    { guard: "token", host: "owner" },
+    { guard: "facts", host: "owner" },
+    { guard: "policy", host: "owner" },
+  ]);
+
+  // A second push inside the token's window reuses it, and pays only its own guard facts.
+  calls.length = 0;
+  expect((await gitRequest(sandbox, config, push())).status).toBe(200);
+  expect(calls).toEqual([
+    { guard: "facts", host: "owner" },
+    { guard: "policy", host: "owner" },
+  ]);
 });
 
 it("stops a revoked account within one git grant window, not at the token's expiry", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "48");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -4785,7 +4892,7 @@ it("stops a revoked account within one git grant window, not at the token's expi
 
   // With the window closed the grant is asked again and the account policy refuses it.
   expect((await read()).status).toBe(502);
-  expect(grants).toEqual(["owner", "owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
 
 it("scopes a git grant to the one repository, read for a fetch and code for a push", async () => {
@@ -4893,7 +5000,7 @@ it("keeps the git token in memory: the sandbox stores a name, never a credential
 it("asks owner for a checkout that recorded no host object, as every sandbox did before grants", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "51");
-  const { sandbox, grants } = await gitSandbox(config, null);
+  const { sandbox, calls } = await gitSandbox(config, null);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -4920,14 +5027,14 @@ it("asks owner for a checkout that recorded no host object, as every sandbox did
   );
 
   expect(response.status).toBe(200);
-  expect(grants).toEqual(["owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner"]);
 });
 
 it("takes a git grant from the session object that hosts the checkout", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "52");
   const host = `session-${crypto.randomUUID()}`;
-  const { sandbox, grants } = await gitSandbox(config, host);
+  const { sandbox, calls } = await gitSandbox(config, host);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -4955,15 +5062,15 @@ it("takes a git grant from the session object that hosts the checkout", async ()
 
   expect(response.status).toBe(200);
   // The session object answered from the App state it borrows from owner: owner was never asked
-  // for the grant, and the token it minted went straight to the request.
-  expect(grants).toEqual([host]);
+  // for the token, and the one it minted went straight to the request.
+  expect(tokenCalls(calls)).toEqual([host]);
 });
 
 it("falls back to owner for a grant an object holds no GitHub App state to answer", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "53");
   const host = `no-app-state-${crypto.randomUUID()}`;
-  const { sandbox, grants } = await gitSandbox(config, host);
+  const { sandbox, calls } = await gitSandbox(config, host);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -4990,9 +5097,9 @@ it("falls back to owner for a grant an object holds no GitHub App state to answe
   );
 
   expect(response.status).toBe(200);
-  // The object asked holds no App, so the sandbox asked the one that does. Only the grant is
+  // The object asked holds no App, so the sandbox asked the one that does. Only the token is
   // asked of it: no byte and no request of this git client reaches owner.
-  expect(grants).toEqual([host, "owner"]);
+  expect(tokenCalls(calls)).toEqual([host, "owner"]);
 });
 
 it("reads the destination's visibility at the ref-update POST, not from discovery", async () => {
@@ -5229,7 +5336,7 @@ it("refuses a git guard asked for another checkout's repository", async () => {
 it("never mints a write token for a read-only checkout", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "60", { readOnly: true });
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
   const minted: string[] = [];
 
   mockFetch(async (input, init) => {
@@ -5257,14 +5364,14 @@ it("never mints a write token for a read-only checkout", async () => {
 
   expect(answers.write).toEqual({ ok: false, code: "failed" });
   expect(answers.read).toEqual({ ok: true, grant: { token: "read-token" } });
-  expect(grants).toEqual(["owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner"]);
   expect(minted).toEqual(["read"]);
 });
 
 it("stops reusing a token at the grant's maximum age, however busy git is", async () => {
   await connect();
   const config = workspaceConfig({ repository: "another-owner/project" }, "61");
-  const { sandbox, grants } = await gitSandbox(config);
+  const { sandbox, calls } = await gitSandbox(config);
 
   mockFetch(async (input) => {
     const url = new URL(String(input));
@@ -5287,7 +5394,7 @@ it("stops reusing a token at the grant's maximum age, however busy git is", asyn
 
   expect(await grant()).toMatchObject({ ok: true });
   expect(await grant()).toMatchObject({ ok: true });
-  expect(grants).toEqual(["owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner"]);
 
   // Inside the idle window but past the maximum age: the token is fetched again.
   await runInDurableObject(sandbox, (instance) => {
@@ -5295,7 +5402,7 @@ it("stops reusing a token at the grant's maximum age, however busy git is", asyn
   });
 
   expect(await grant()).toMatchObject({ ok: true });
-  expect(grants).toEqual(["owner", "owner"]);
+  expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
 
 it("keeps the host name the first object recorded, so a sharing child cannot answer for it", async () => {
