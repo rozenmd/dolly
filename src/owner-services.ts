@@ -8,6 +8,7 @@ import type { McpGrant, McpServerBinding } from "./mcp";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
+import type { RowPull } from "./pull-summary";
 import type { RowOrigin } from "./session-facts";
 
 /** What a session object asks `owner` for and gets no answer to yet. */
@@ -92,6 +93,15 @@ export interface OwnerServices {
    * answer, so nothing but the answer travels.
    */
   rowOrigin(publicId: string): Promise<RowOrigin>;
+  /**
+   * The pull-request half of this session's sidebar row (`pull-summary.ts`'s `RowPull`): the ref
+   * the pushed facts kept, with the cached GitHub read `owner` holds merged over it, and the
+   * instant a fresh read found it ready. Asked per row request, and only when the row names a pull
+   * request — never for one that names none — and never kept: a readiness expires (`READY_FRESH_MS`),
+   * so a copy held for the instance's life would outlive the badge it decides. The session object
+   * applies it to the row it built from its own conversation, so its route shows what the list does.
+   */
+  rowPull(publicId: string): Promise<RowPull>;
 }
 
 /**

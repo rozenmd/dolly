@@ -15,12 +15,7 @@ import type { PullRequestState, SavedSession, SessionScope } from "./session-con
 import { SessionIndex } from "./coordination";
 import { scanLive } from "./task-scans";
 import { sessionMetadataKey, type SessionMetadata } from "./model-defaults";
-import {
-  pullReadyDeadline,
-  pullReadySince,
-  pullSummaryKey,
-  type CachedPullSummary,
-} from "./pull-summary";
+import { pullRow, pullSummaryKey, type CachedPullSummary } from "./pull-summary";
 import { AutomationRunDoc } from "./automations";
 import { sessionActivity } from "./session-activity";
 import { addCounts, byUpdatedAt, mergeRemoteRows, type RemoteSessionsView } from "./session-facts";
@@ -435,6 +430,12 @@ export type BuiltSessionRow = {
   /** The cached pull read the row was built from, for the refresh queue's staleness order. */
   pullChecked?: number;
   pullState?: PullRequestState;
+  /**
+   * What this build had already seen of the session's attention: its max(`attentionSeenAt`,
+   * `promptedAt`). A session object sends it with its facts (`SessionFacts.seenAt`), so `owner`
+   * can hide a `pr_ready` badge the owner has seen; one number, no storage operation.
+   */
+  seenAt?: number;
 };
 
 /**
@@ -501,6 +502,9 @@ export async function buildSessionRow(
   // Read now, not when the run ended: waits and schedules end without an answered run too.
   const waits = (status || createdPull) && waitingOn(await ctx.pending(conversationId));
 
+  // Opening the session, or the owner prompting it (promptedAt), sees what needed attention.
+  const seenAt = Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0);
+
   // The pull request the row shows, its cached read (GitHub's state, title and diff size) and
   // whether that read still says it is ready to merge (attention.ts's pr_ready).
   const pull = createdPull ?? transcript?.pullRequest;
@@ -513,6 +517,17 @@ export async function buildSessionRow(
       : await storage.get<CachedPullSummary>(key)
     : undefined;
 
+  // The row's pull fields, from the one function the remote-row merge and the row route apply:
+  // the cached read merged over the ref, whether `pr_ready` is due, and when that read expires.
+  const pullFields = pullRow({
+    pull,
+    cached,
+    now,
+    created: createdPull !== undefined,
+    waitingOn: waits,
+    running: live,
+  });
+
   // Needs attention (attention.ts): never while running, nor for what the owner has seen.
   const attentionInputs = live
     ? undefined
@@ -522,12 +537,8 @@ export async function buildSessionRow(
         question: status?.ask ? { at: status.at, text: redact(status.ask, secrets) } : undefined,
         // Only a PR it opened, once it no longer waits on CI or another session: a pr_checks wait
         // settles only after the automatic review has posted.
-        pullReadySince:
-          createdPull && (waits === "owner" || waits === "schedule")
-            ? pullReadySince(cached, now)
-            : undefined,
-        // Opening the session, or the owner prompting it (promptedAt), sees it.
-        seenAt: Math.max(metadata?.attentionSeenAt ?? 0, metadata?.promptedAt ?? 0),
+        pullReadySince: pullFields.readySince,
+        seenAt,
       };
 
   let attention = attentionInputs && sessionAttention(attentionInputs);
@@ -566,7 +577,7 @@ export async function buildSessionRow(
     if (backfilled.mutated) state.mutated = true;
   } else if (!ctx.fill && backfilled.mutated) state.mutated = true;
 
-  const deadline = pullReadyDeadline(cached, now);
+  const deadline = pullFields.expiresAt;
 
   const row: SavedSession = {
     id: (await aliasOf(conversationId)) ?? String(conversationId),
@@ -618,7 +629,7 @@ export async function buildSessionRow(
       waits && {
         status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
       }),
-    pullRequest: pull && cached ? { ...pull, ...cached.summary } : pull,
+    pullRequest: pullFields.pullRequest,
     ...(attention && { attention }),
   };
 
@@ -633,6 +644,7 @@ export async function buildSessionRow(
     ...(key && { pullKey: key }),
     ...(key && deadline !== undefined && { readyExpires: deadline }),
     ...(key && cached && { pullChecked: cached.checked, pullState: cached.summary.state }),
+    seenAt,
   };
 }
 
@@ -669,6 +681,12 @@ export async function listSessions(
    * read and this function does exactly what it did before session objects existed.
    */
   remote?: RemoteSessionsView,
+  /**
+   * The one clock this build stamps every row with (readiness freshness, attention). A caller
+   * that compares two builds of the same request (the test-only drift check) passes the same
+   * value to both, so a time-dependent badge is not read as drift.
+   */
+  now = Date.now(),
 ): Promise<{
   sessions: SavedSession[];
   /** Every row this pass built, for the stored-row table: a full scope builds them all. */
@@ -818,8 +836,6 @@ export async function listSessions(
 
       if (pull) await readPullCache(storage, pulls, pullSummaryKey(pull));
     }
-
-    const now = Date.now();
 
     // Keep cold backfill bounded without serializing every storage read across all sessions.
     for (let offset = 0; offset < included.length; offset += 8) {

@@ -1,3 +1,10 @@
+import {
+  pullRow,
+  pullSummaryKey,
+  rowWithPull,
+  type CachedPullSummary,
+  type RowPullRequest,
+} from "./pull-summary";
 import type { SavedSession, SessionScope } from "./session-contracts";
 import { sessionDirKey, type SessionDirRecord } from "./session-directory";
 import type { PublicSessionId } from "./session-id";
@@ -74,6 +81,16 @@ export type SessionFacts = {
    */
   wakeAt?: number;
   wakeConversations?: readonly string[];
+  /**
+   * What its object's build had already seen when it pushed: its max(`attentionSeenAt`,
+   * `promptedAt`) (session-list.ts), one number in the value `save` writes, so the push costs no
+   * storage operation for it. `owner` uses it to decide whether a `pr_ready` badge is due on the
+   * row it merges: a cached read that found the pull request ready at or before it is one the
+   * owner has already seen, so no badge. It can only ever hide that session's own badge — the
+   * object can neither show one `owner`'s records deny nor hide one it does not own. Absent on a
+   * value stored before the field existed, which reads as 0.
+   */
+  seenAt?: number;
 };
 
 /** `remote-facts:<public id>`: one key per remote session, and the prefix a cold cache lists. */
@@ -206,25 +223,130 @@ export function remoteActivity(facts: SessionFacts): ActivityChange {
 }
 
 /**
+ * A remote session's row with the pull-request half `owner` holds applied: the cached GitHub read
+ * merged over the ref the push kept, the `pr_ready` badge its `seenAt` allows, and the instant
+ * that badge stops being trusted (`pull-summary.ts`'s `pullRow`/`rowWithPull`, the same pair
+ * `buildSessionRow` uses for a session in `owner`).
+ *
+ * Only a push whose `pullRequest` `owner`'s `pr-owner:` record claims for the session reaches
+ * here: `sessionFacts` drops the ref otherwise, so `created` is true — a kept ref is one the
+ * session opened. The facts' `seenAt` is what its own object had seen, so a badge owner's records
+ * do not justify never shows.
+ */
+export function remotePullRow(
+  row: SavedSession,
+  facts: Pick<SessionFacts, "running" | "seenAt">,
+  pull: RowPullRequest,
+  cached: CachedPullSummary | undefined,
+  now: number,
+): PulledRow {
+  const fields = pullRow({
+    pull,
+    cached,
+    now,
+    created: true,
+    waitingOn: row.status?.waitingOn,
+    running: facts.running,
+  });
+
+  return {
+    row: rowWithPull(row, fields, facts.seenAt ?? 0),
+    expiresAt: fields.expiresAt ?? Infinity,
+  };
+}
+
+/** One remote row with its pull request applied, and the expiry of its `pr_ready` badge. */
+export type PulledRow = {
+  row: SavedSession;
+  /** `Infinity` when no fresh ready read applies: nothing to rebuild for. */
+  expiresAt: number;
+};
+
+/** A list's remote rows after the pull merge, and the earliest expiry among them. */
+export type PulledRows = {
+  rows: SavedSession[];
+  /** `Infinity` when no served remote row's badge can go stale. */
+  expiresAt: number;
+};
+
+/**
+ * The remote rows a served list holds, with their pull requests' cached reads applied (and the
+ * earliest badge expiry, for the list's rebuild clock).
+ *
+ * The caller reads the `pull-summary:` values it already reads for the refresh queue and hands
+ * them here (`pull-summary.ts`), so this costs no storage operation: it is one map lookup and one
+ * merge per remote row that shows a pull request. Rows that are not a remote session's, or show
+ * no pull request, come back untouched and identical; with no cached read the row is left as it
+ * was built (its push kept only the ref).
+ */
+export function remotePullRows(
+  rows: SavedSession[],
+  remote: RemoteSessionsView | undefined,
+  cached: ReadonlyMap<string, CachedPullSummary>,
+  now: number,
+): PulledRows {
+  if (remote === undefined || remote.facts.length === 0 || cached.size === 0)
+    return { rows, expiresAt: Infinity };
+
+  const facts = new Map(remote.facts.map((fact) => [fact.publicId, fact]));
+  let expiresAt = Infinity;
+  let changed = false;
+
+  const pulled = rows.map((row) => {
+    const fact = facts.get(row.id);
+    const pull = row.pullRequest;
+
+    if (fact === undefined || pull === undefined) return row;
+
+    const read = cached.get(pullSummaryKey(pull));
+
+    if (read === undefined) return row;
+
+    const merged = remotePullRow(row, fact, pull, read, now);
+
+    expiresAt = Math.min(expiresAt, merged.expiresAt);
+    changed = true;
+
+    return merged.row;
+  });
+
+  return { rows: changed ? pulled : rows, expiresAt };
+}
+
+/**
  * The row projection `owner` publishes when a session object's facts move its list row: the
- * running dot, the activity line and the parent at once, keyed by the public id.
+ * running dot, the activity line, the pull request and the parent at once, keyed by the public id.
  *
  * `counts` is the list's own count roll-up as `owner` computes it, and it must be what the cached
  * scopes still hold: a push that moves a remote row between scopes (`archived`, a review's pin)
  * changes a badge too, and `owner` publishes that one as a membership change instead of a row
  * delta rather than patch rows under a stale count (`Agent.sessionFacts`).
+ *
+ * `pull` is the cached read `owner`'s push intake already read for the row's pull request (one
+ * more key in the same batched get, never another storage operation) and the clock the push was
+ * stored at: the projection carries the merged pull request the list serves and the expiry of its
+ * badge, so a warm sidebar applies the same row a rebuild would. Absent for a row with no pull
+ * request, and then the projection expires nothing (`Infinity`).
  */
 export function remoteProjection(
   facts: SessionFacts,
   parentId: string | undefined,
   counts: SessionListCounts,
+  pull?: { cached?: CachedPullSummary | undefined; now: number } | undefined,
 ): RowProjection {
+  const row = remoteRow(facts, parentId);
+  const ref = facts.row.pullRequest;
+
+  const pulled =
+    ref !== undefined && pull !== undefined
+      ? remotePullRow(row, facts, ref, pull.cached, pull.now)
+      : { row, expiresAt: Infinity };
+
   return {
     sourceId: facts.publicId,
-    row: remoteRow(facts, parentId),
+    row: pulled.row,
     counts,
-    // A remote row has no cached pull readiness of its own to expire.
-    expiresAt: Infinity,
+    expiresAt: pulled.expiresAt,
   };
 }
 
