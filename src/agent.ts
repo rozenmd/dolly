@@ -66,15 +66,19 @@ import { orchestratorNote } from "./orchestrator";
 import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./child-report";
 import { workerReportMessage } from "./child-report-message";
 import {
+  REMOTE_CHILD_PLACEHOLDER,
   resolveRemoteIds,
+  resolveWorkspaceIds,
   SESSION_OBJECT_PARENTS_MAX,
   SESSION_OBJECTS_KEY,
+  sessionObjectKindEnabled,
   sessionObjectParents,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
   type SessionObjectsSetting,
+  type SessionObjectSwitchKind,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -94,6 +98,7 @@ import { REVIEW_INSTRUCTIONS } from "./review-instructions";
 import {
   ConversationWorkspace,
   workspaceConfig,
+  WorkspaceInput,
   activeWorkspace,
   isReadOnly,
   READ_ONLY_GITHUB_ACTIONS,
@@ -205,6 +210,7 @@ import {
   DefaultModelSetting,
   MODEL_PROVIDERS,
   type Connected,
+  type Speed,
 } from "./models";
 import {
   RETITLE_TOOL_NAME,
@@ -493,7 +499,7 @@ import {
   type SessionDirRecord,
   type SessionObjectHome,
 } from "./session-directory";
-import { sessionOriginKey, type SessionOriginRecord } from "./session-origin";
+import { sessionOriginKey, sessionOriginRecord, type SessionOriginRecord } from "./session-origin";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -507,6 +513,7 @@ import {
 import {
   RemoteFacts,
   remoteActivity,
+  remoteFactsKey,
   remoteParentKey,
   remoteProjection,
   remoteRow,
@@ -595,17 +602,48 @@ export type AdoptInput = {
 };
 
 /**
- * What `owner` tells a session object to write before its session's first run: the workspace and
- * config the spawn built, the tools it may use, its title, and its first prompt (`begin`). The
- * spawn's depth is not here: it is recorded once, by `adopt`, with the adoption record.
+ * What `owner` tells a session object to write before its session's first run (`begin`).
+ *
+ * Two shapes, and the difference is what the session is told: a spawned worker is given the
+ * workspace and config the spawn built, the tools it may use, its title and its first prompt; a
+ * web-app session `owner` started itself is given its setup and **nothing to do**, because a web
+ * start has no first prompt — its owner types the first message. So a web begin has no `prompt`, no
+ * `requestId` and no worker start record of its own, and nothing in its config is a credential: a
+ * session object keeps no secret. The spawn's depth is not in either: it is recorded once, by
+ * `adopt`, with the adoption record.
  */
-export type BeginInput = {
-  /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
-  spawnKey: string;
-  /** The first prompt's idempotency key: the library admits one input per request id. */
-  requestId: string;
-  prompt: string;
-  config: RemoteChildConfig;
+export type BeginInput =
+  | {
+      /**
+       * A spawned worker's begin, and the shape every object had before web sessions lived in
+       * objects. Optional so an `owner` built before the kinds travelled — which sends none — still
+       * begins a worker over the same RPC.
+       */
+      kind?: "worker";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      /** The first prompt's idempotency key: the library admits one input per request id. */
+      requestId: string;
+      prompt: string;
+      config: RemoteChildConfig;
+    }
+  | {
+      /** A web creation's begin: its own setup, and no first prompt at all. */
+      kind: "web";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      config: WebBeginConfig;
+    };
+
+/**
+ * What a web creation writes into its own object when it begins: the checkout `owner` built for it
+ * and its own meta. No tools allowlist, no title, no worker start record, and no secret of any kind.
+ */
+export type WebBeginConfig = {
+  /** Its workspace document, its branch already named after the id it was minted. */
+  workspace?: WorkspaceState;
+  /** The session's own meta, written under `session-meta:<conversation>` in this object, once. */
+  meta: WebSessionMeta;
 };
 
 /**
@@ -689,23 +727,107 @@ type SessionClaim = { publicId: string; contentDigest?: string };
 /**
  * One session being created in an object of its own: the parts of that job the creator cannot
  * derive, named by the creation path that knows them. Everything else — the public id it mints (or
- * finds in its claim), the token in the config and the prompt that becomes that id, the branches its
- * checkout may use, the adoption, the first turn — is the creator's.
+ * finds in its claim), the adoption, the publication — is the creator's.
  *
- * A new kind of session is a new value here, and the differences that matter are exactly these
- * fields: what it is (`kind`), how its creation is claimed (`claimKey`, `claim`), the parent it is
- * created for (`parent`), and what it is told and given (`prompt`, `config`). Its own PR widens
- * `SessionObjectKind` (with the record's own union) and adds the creation path that builds the value;
- * the creator, `owner`'s writes and the publication step do not learn about it.
+ * Two shapes, told apart by `kind`, and the difference is where the session came from:
+ *
+ * - a spawned worker was created for a parent: it has one (`parent`), a depth counted from it, a
+ *   briefing built for it (`prompt`, `config`), and its claim put records the parent under
+ *   `child-parent:<public id>`;
+ * - a web-app session `owner` started itself has no parent at all: those fields do not exist on its
+ *   shape (not "are empty"), so it cannot write a `child-parent:` and a worker cannot omit one, and
+ *   its claim put records `session-origin:<public id>` instead (session-origin.ts). It is published
+ *   by its creator, because no parent's registry holds it.
+ *
+ * A new kind of session is a new value here: its own PR widens `SessionObjectKind` (with the
+ * record's own union) and adds the creation path that builds the value; the creator, `owner`'s
+ * writes and the publication step learn nothing about it beyond the shape it fills in.
  */
-type SessionCreation = {
+type SessionCreation = SessionCreationJob &
+  (
+    | {
+        /** A spawned worker: the only kind whose creation is recorded in a parent's registry. */
+        kind: "worker";
+        /**
+         * The parent this session reports to, recorded under `child-parent:<public id>`: the edge
+         * `owner` verifies a spawned session's push, relays and publication against.
+         */
+        parent: string;
+        /**
+         * The PARENT's spawn depth, so this session is one hop further out (`adopt` records the
+         * depth it starts from).
+         */
+        depth: number;
+        /**
+         * The first prompt this session is given, with REMOTE_CHILD_TOKEN where its own id goes: the
+         * creator resolves it with the id it minted (session-remote.ts's `resolveRemoteIds`).
+         */
+        prompt: string;
+        /** The first prompt's idempotency key: the library admits one input per request id. */
+        requestId: string;
+        /** What the object writes into the new conversation and its workspace (`begin`). */
+        config: RemoteChildConfig;
+        /**
+         * The creator's own task text hashed: the claim compares this, not the resolved briefing, so
+         * a retry with the same key and different content is refused.
+         */
+        contentDigest?: string;
+      }
+    | {
+        /** A session `owner` started itself, with no parent: a web-app session, today the only one. */
+        kind: "web";
+        /**
+         * Its own checkout, still naming its branch by REMOTE_CHILD_TOKEN: the creator resolves it
+         * with the id it minted (session-remote.ts's `resolveWorkspaceIds`).
+         */
+        workspace?: WorkspaceState;
+        /**
+         * What its own meta records, written by `begin` in its object rather than as a
+         * conversation-keyed record here.
+         */
+        meta: WebSessionMeta;
+      }
+  );
+
+/** The worker kind's shape of `SessionCreation`, told apart by `kind`. */
+type WorkerSessionCreation = Extract<SessionCreation, { kind: "worker" }>;
+
+/** The web kind's shape of `SessionCreation`. */
+type WebSessionCreation = Extract<SessionCreation, { kind: "web" }>;
+
+/**
+ * The branches `owner` handed a spawned worker: its own, its primary checkout's (its own, its
+ * parent's when the checkout is shared, or the one the spawn named), and every repository it
+ * inherits attached to that checkout, each of which has a branch of its own. Recorded with the home,
+ * so a pull request's claim is checked against what `owner` gave the spawn rather than a name the
+ * session supplies (`pullOwned`).
+ *
+ * A web creation records none: the only reader falls back to exactly the one branch such a session
+ * has (`branchFor(publicId)`, its own checkout), so a `child-branch:` for it would write a key whose
+ * reader already answers the same.
+ */
+function branchesOf(publicId: PublicSessionId, config: RemoteChildConfig): string[] {
+  return [
+    ...new Set(
+      [
+        branchFor(publicId),
+        config.workspace?.config?.branch,
+        ...(config.workspace?.attached ?? []).map((item) => item.branch),
+      ].filter((branch): branch is string => branch !== undefined),
+    ),
+  ];
+}
+
+/** A spawned worker's config, its own checkout's branch named after the id `owner` minted for it. */
+function resolvedConfig(plan: WorkerSessionCreation, publicId: PublicSessionId): RemoteChildConfig {
+  return resolveRemoteIds(plan.config, publicId);
+}
+
+/** What every creation supplies to the creator, whatever kind it is. */
+type SessionCreationJob = {
   /**
-   * What kind of session this is, as session-directory.ts's record names it: recorded with its
-   * adoption, and stated by the object in its facts pushes, which is where its directory record
-   * takes the kind from. `owner` never assumes one.
+   * The idempotency key `adopt` and `begin` are deduplicated on: one key, one conversation.
    */
-  kind: SessionObjectKind;
-  /** The idempotency key `adopt` and `begin` are deduplicated on: one key, one conversation. */
   spawnKey: string;
   /**
    * The durable claim this creation is: read before it is written, so the same key from the same
@@ -720,39 +842,32 @@ type SessionCreation = {
    */
   claim: (publicId: PublicSessionId) => SessionClaim;
   /**
-   * The parent this session reports to, recorded under `child-parent:<public id>`. Required: every
-   * session in its own object is created for a parent today, and `owner.sessionFacts` accepts a push
-   * whose id has no recorded parent only when `owner` itself created the session (its
-   * `session-origin:` record, session-origin.ts), which no `SessionCreation` writes yet — so a
-   * creation with no parent and no origin record would never get a row. The creation path that adds
-   * the first parentless kind makes this optional, writes that record in the same put as the home,
-   * and publishes the session itself: it is recorded in no parent's registry, so it has no registry
-   * commit to wait for (session-remote.ts's `publish`).
+   * How this creation finishes when its claim already exists: a kind whose claim stores everything
+   * the rest of the creation needs resumes from that record, so a repeat with the same key is the
+   * session it already made and nothing the caller changed since can move it. A kind without one (a
+   * worker) keeps its own input and compares the content digest instead.
    */
-  parent: string;
-  /**
-   * The first prompt this session is given, with REMOTE_CHILD_TOKEN where its own id goes: the
-   * creator resolves it with the id it minted (session-remote.ts's `resolveRemoteIds`).
-   */
-  prompt: string;
+  resume?: (recorded: SessionClaim) => SessionCreation;
   /** The model it runs on: configured on its conversation by the adoption. */
   model: string;
   thinkingLevel?: string;
-  /** The first prompt's idempotency key: the library admits one input per request id. */
-  requestId: string;
-  /** What the object writes into the new conversation and its workspace (`begin`). */
-  config: RemoteChildConfig;
-  /**
-   * The creator's own task text hashed, when the kind has one: the claim compares this, not the
-   * resolved briefing, so a retry with the same key and different content is refused.
-   */
-  contentDigest?: string;
-  /**
-   * The PARENT's spawn depth, so this session is one hop further out (`adopt` records the depth it
-   * starts from). Required for the same reason `parent` is: a creation always has a parent to count
-   * the hops from, and a parentless kind would bring its own answer with it.
-   */
-  depth: number;
+};
+
+/**
+ * What a web creation adds to its own object's meta (the conversation-keyed record `owner` writes
+ * for a session it hosts, written by `begin` here): the fields a sidebar row is built from, and the
+ * instant the session was created — `owner`'s, recorded with the claim it came from.
+ *
+ * It carries no conversation id and no credential: the object's own key is its conversation's, and
+ * a session object keeps no secret (its model calls borrow `owner`'s credentials).
+ */
+export type WebSessionMeta = {
+  createdAt: number;
+  workspaceId: string;
+  speed: Speed;
+  autoFallback: boolean;
+  /** Started as an orchestrator. Absent on every session this change can create (see `webCreation`). */
+  orchestrator?: true;
 };
 
 /** A report relayed from a child to the object that hosts its parent. */
@@ -1254,6 +1369,162 @@ function workerCreation(input: CreateRemoteSession): SessionCreation {
 }
 
 /**
+ * The claim key a web creation is claimed under: `create:<requestId>` when the caller brings one,
+ * and a fresh key when it does not (a create nobody asked to be idempotent names one session of its
+ * own, minted once and never asked for again).
+ *
+ * The prefix is also the probe `owner`'s repair reads (agent.ts `repairWebCreations`): nothing else
+ * in `owner` writes a `create:` key, so a prefix read answers "was any web session ever created this
+ * way" without a marker of its own.
+ */
+const WEB_CLAIM_PREFIX = "create:";
+
+const webClaimKey = (requestId?: string) =>
+  `${WEB_CLAIM_PREFIX}${requestId ?? crypto.randomUUID()}`;
+
+/**
+ * What a web creation's claim stores, beside the id it minted: everything a repeated create, and
+ * `owner`'s own repair after a crash, needs to run the rest of the creation — the model, its own
+ * workspace (with its branch named after the id) and the meta its object writes. Nothing here is a
+ * credential: a claim is `owner`'s own record, and a session object keeps no secret.
+ */
+type WebClaim = SessionClaim &
+  WebSessionMeta & {
+    model: string;
+    thinkingLevel?: string;
+    workspace?: WorkspaceState;
+  };
+
+/**
+ * What `owner` starts a web-app session in an object of its own with, as the composer's `NewSession`
+ * (src/models.ts) carries it: the repository/ref or existing workspace it starts in, the model and
+ * effort, its speed and auto-fallback, and whether it was started as an orchestrator.
+ *
+ * Two differences from the route's body, both deliberate: `model` is required (the caller resolves
+ * the owner's default and its fallback first, as `startSession` does), and `requestId` is an
+ * optional idempotency key — a repeat with the same one is the same session (see `webClaimKey`).
+ */
+type CreateWebSession = {
+  /**
+   * The idempotency key: one key, one session. A repeat with the same id returns the session it
+   * already created and writes nothing; absent, every call creates a session of its own.
+   */
+  requestId?: string;
+  /** The model it runs on, as the caller resolved it (its own choice, or the owner's default). */
+  model: string;
+  thinkingLevel?: string;
+  /** Its own speed and auto-fallback; absent, standard speed and auto-fallback on. */
+  speed?: Speed;
+  autoFallback?: boolean;
+  /** The checkout it starts in, as `NewSession.workspace` carries it. */
+  workspace?: typeof WorkspaceInput.Type;
+  /** Start it in this existing workspace instead of a new one; absent, a fresh id is minted. */
+  workspaceId?: string;
+  /**
+   * Started as an orchestrator. Refused by `createWebSession` in this change: an orchestrator in an
+   * object of its own is a later change, and the switch it is gated by is chosen from this flag.
+   */
+  orchestrator?: boolean;
+};
+
+/** The parts of a web creation its own claim stores, so a retry rebuilds it from that record. */
+type WebCreationParts = {
+  claimKey: string;
+  model: string;
+  thinkingLevel?: string;
+  workspace?: WorkspaceState;
+  meta: WebSessionMeta;
+};
+
+/**
+ * One web-app session `owner` starts itself, in an object of its own: the creation the one creator
+ * (`createSessionObject`) runs for a session with no parent.
+ *
+ * What it is not is the point: it has no `parent`, no `depth`, no `prompt` and no `requestId`, so it
+ * cannot write a `child-parent:` and nothing is submitted to its conversation — a web start has no
+ * first prompt. Its claim put records `session-origin:<public id>` instead (session-origin.ts), in
+ * the same put as its home, so `owner.sessionFacts`, `publishRemote` and `hostedFrom` accept it
+ * (those are the readers #330 added).
+ */
+function webCreation(input: CreateWebSession): SessionCreation {
+  const claimKey = webClaimKey(input.requestId);
+
+  // Its checkout is named after the id `owner` is about to mint, which does not exist yet: the same
+  // token a spawn's config carries, resolved with the id it was given (session-remote.ts).
+  const workspace =
+    input.workspace === undefined
+      ? undefined
+      : { config: workspaceConfig(input.workspace, REMOTE_CHILD_PLACEHOLDER) };
+
+  return webSessionCreation({
+    claimKey,
+    model: input.model,
+    ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+    ...(workspace !== undefined && { workspace }),
+    meta: {
+      // One instant for the session: its origin record and its own meta carry the same one.
+      createdAt: Date.now(),
+      workspaceId: input.workspaceId ?? crypto.randomUUID(),
+      speed: input.speed ?? DEFAULT_SPEED,
+      autoFallback: input.autoFallback ?? DEFAULT_AUTO_FALLBACK,
+      ...(input.orchestrator === true && { orchestrator: true }),
+    },
+  });
+}
+
+/** The creation a web claim stores, read back out of its own record: how a retry and the repair run it. */
+function claimedWebCreation(claimKey: string, recorded: SessionClaim): SessionCreation {
+  // SAFETY: `webSessionCreation` built this value and only `owner` writes that key, so the fields
+  // beside the id are exactly the ones it stored there.
+  const claim = recorded as WebClaim;
+
+  return webSessionCreation({
+    claimKey,
+    model: claim.model,
+    ...(claim.thinkingLevel !== undefined && { thinkingLevel: claim.thinkingLevel }),
+    ...(claim.workspace !== undefined && { workspace: claim.workspace }),
+    meta: {
+      createdAt: claim.createdAt,
+      workspaceId: claim.workspaceId,
+      speed: claim.speed,
+      autoFallback: claim.autoFallback,
+      ...(claim.orchestrator === true && { orchestrator: true }),
+    },
+  });
+}
+
+/**
+ * A web creation from its parts, whichever way they were found: a caller's request (`webCreation`)
+ * or the claim a repeated create, or `owner`'s repair, reads back (`claimedWebCreation`).
+ *
+ * The claim key is the `spawnKey` too: it is the one durable name a create of this kind has, so
+ * `adopt` and `begin` deduplicate a repeat on the same session whatever the caller says now.
+ */
+function webSessionCreation(parts: WebCreationParts): SessionCreation {
+  const { claimKey, model, thinkingLevel, workspace, meta } = parts;
+
+  return {
+    kind: "web",
+    spawnKey: claimKey,
+    claimKey,
+    claim: (publicId) => ({
+      publicId,
+      model,
+      ...(thinkingLevel !== undefined && { thinkingLevel }),
+      // Its branch is named after the id it was minted: stored resolved, so a repair that reads this
+      // claim back has the checkout the session actually runs in.
+      ...(workspace !== undefined && { workspace: resolveWorkspaceIds(workspace, publicId) }),
+      ...meta,
+    }),
+    resume: (recorded) => claimedWebCreation(claimKey, recorded),
+    model,
+    ...(thinkingLevel !== undefined && { thinkingLevel }),
+    ...(workspace !== undefined && { workspace }),
+    meta,
+  };
+}
+
+/**
  * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
  * `hasHomes()` answers the routing gate from it. Flagged separately from the `home:` keys so the
  * answer costs one read rather than a scan, and kept when the setting above is turned off, so every
@@ -1290,6 +1561,18 @@ const FILL_INTERVAL_MS = 2_000;
 const DRAIN_INTERVAL_MS = 2_000;
 const SWEEP_INTERVAL_MS = 30_000;
 const PRESENCE_INTERVAL_MS = 30_000;
+
+/**
+ * How often `owner` looks for a web creation it never finished, on its own alarm: one bounded read
+ * per window, and none at all once a pass has found no claim (see `repairWebCreations`).
+ */
+const WEB_CREATION_REPAIR_MS = 30_000;
+
+/**
+ * How many `create:` claims one repair pass reads and finishes. A pass continues where the last one
+ * stopped and wraps at the end, so a session created long after the first is still probed.
+ */
+const WEB_CREATION_REPAIR_CLAIMS = 8;
 
 /** Hibernation tag for per-session transcript streams, apart from sidebar feed sockets. */
 const STREAM_TAG = "stream";
@@ -1649,6 +1932,17 @@ export class Agent extends DurableObject<Env> {
   /** The registrations already read back on this instance: a start reads the prefix once. */
   private pullOwnedRecovered = false;
   private draftWatchAt = Infinity;
+  /**
+   * Whether any `create:` claim (a web creation, agent.ts's `webCreation`) exists here: `undefined`
+   * until this instance has looked, `false` once a pass found none. A false makes every later repair
+   * pass on this instance cost nothing at all, which is the ordinary state of an `owner` that never
+   * started a web session in an object of its own.
+   */
+  private webClaimed: boolean | undefined;
+  /** Where the last repair pass stopped among the `create:` keys, so the next one continues there. */
+  private webClaimsAfter: string | undefined;
+  /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
+  private webRepairAt: number | undefined;
 
   private draftWatch() {
     return new DraftWatch(
@@ -3167,12 +3461,12 @@ export class Agent extends DurableObject<Env> {
    *
    * This is the parented creation path's publication step: a session in its own object that a parent
    * spawned is created with a parent (`SessionCreation.parent`), that parent recorded it, and this is
-   * how it is told. A session with no parent is created by `owner` itself (session-origin.ts), so it
-   * is in no parent's registry and its creator publishes it: the origin record is the evidence that
-   * `owner` brought it into being, exactly as the registry commit is for a spawned child. Nothing
-   * creates such a session yet; the creation path that does adds its publication repair (a session
-   * object cannot ask `recordsChild` for one — that is `healPublication`'s path for a spawned child —
-   * so its creator re-publishes it, from the claim that created it).
+   * how it is told. A session with no parent is created by `owner` itself (a web creation,
+   * `createWebSession`), so it is in no parent's registry and its creator publishes it: the origin
+   * record written with its home is the evidence that `owner` brought it into being, exactly as the
+   * registry commit is for a spawned child. Its repair is the creator's too, from the claim that
+   * created it (`repairWebCreations`): a session object cannot ask `recordsChild` for one — that is
+   * `healPublication`'s path for a spawned child — so the only object that can finish it is `owner`.
    *
    * A rejection is the spawn's to report, never swallowed here: the child may have restarted
    * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
@@ -3227,6 +3521,88 @@ export class Agent extends DurableObject<Env> {
     return id === undefined
       ? undefined
       : await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(id));
+  }
+
+  /**
+   * Finish a web creation that died between its claim and its row: `owner` started the session, the
+   * claim is stored, and nothing ever published it, so no sidebar lists it. Finishing one is always
+   * right (a web start has no first prompt to replay) and idempotent (adopt, `begin` and `published`
+   * converge on the session the claim minted), so this runs the same creation again from its claim.
+   *
+   * Its cost is one bounded read when there is nothing to repair, and nothing at all once a pass has
+   * found no claim:
+   *
+   * - the claims a web creation writes are the `create:` keys, and nothing else in `owner` writes
+   *   that prefix, so a prefix read answers both "was one ever created here" and "which ones are
+   *   there" without a marker, a marker's write, or a scan of the homes;
+   * - the first pass on an instance costs that one read (`WEB_CREATION_REPAIR_CLAIMS` keys at most);
+   *   an empty answer sets `webClaimed` and every later pass on the instance returns here, with no
+   *   storage operation at all. An instance that has created one knows it without reading (the
+   *   create sets the flag), and a restart reads it once;
+   * - with claims present it is one more batched read (`remote-facts:` for the page), and only the
+   *   sessions with no stored push are finished. A pass continues where the last one stopped and
+   *   wraps, so a claim past the first page is still reached;
+   * - a creation is never deleted or rewritten: its claim stays the record it was, and the finished
+   *   session is recognised by the facts push its object has already stored.
+   */
+  private async repairWebCreations() {
+    if (this.webClaimed === false) return;
+
+    const fromStart = this.webClaimsAfter === undefined;
+
+    const claims = await this.ctx.storage.list<SessionClaim>({
+      prefix: WEB_CLAIM_PREFIX,
+      limit: WEB_CREATION_REPAIR_CLAIMS,
+      ...(this.webClaimsAfter !== undefined && { startAfter: this.webClaimsAfter }),
+    });
+
+    // A short page is the end of the prefix, so the next pass wraps; a full one continues after it.
+    this.webClaimsAfter =
+      claims.size < WEB_CREATION_REPAIR_CLAIMS ? undefined : [...claims.keys()].at(-1);
+
+    if (claims.size === 0) {
+      // No claim anywhere: nothing was ever created this way, so no later pass looks again.
+      if (fromStart) this.webClaimed = false;
+
+      return;
+    }
+
+    this.webClaimed = true;
+
+    // A web creation is finished when its object's first facts push is stored: the push is what
+    // writes its row, and it starts only once `published` has told the object it may. One batched
+    // read for the page.
+    const pushed = await this.ctx.storage.get<SessionFacts>(
+      [...claims.values()].map((claim) => remoteFactsKey(claim.publicId)),
+    );
+
+    for (const [key, claim] of claims) {
+      if (pushed.get(remoteFactsKey(claim.publicId)) !== undefined) continue;
+
+      try {
+        // The same creation, rebuilt from its own claim: its claim is found, so nothing is written
+        // there, and the steps after it converge on the session it minted.
+        await this.createSessionObject(claimedWebCreation(key, claim));
+      } catch (error) {
+        // Bounded by the number of unfinished claims and retried at the next window: nothing here
+        // can make the session visible wrongly, and a session object that is wedged stays unwatched
+        // until it answers.
+        console.warn("web_creation_repair_failed", {
+          event: "web_creation_repair_failed",
+          ...exceptionDetails(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * Arm this object's alarm so `repairWebCreations` runs in its next window: a web creation that
+   * failed after its claim leaves a session nothing lists, and no caller may ever ask for it again.
+   */
+  private async armWebCreationRepair() {
+    this.webClaimed = true;
+
+    await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
   }
 
   /**
@@ -3326,33 +3702,37 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The one creator for a session that lives in an object of its own, whatever created it: mint
-   * its public id (or find the one its claim already minted), write the claim with the home, the
-   * parent and the branches in one put, adopt the conversation in its object, and give it its first
-   * prompt. What differs between kinds is the `SessionCreation` handed in, and nothing else.
+   * The one creator for a session that lives in an object of its own, whatever created it: mint its
+   * public id (or find the one its claim already minted), write the claim with the home and where
+   * the session came from in one put, adopt the conversation in its object, and set it up. What
+   * differs between kinds is the `SessionCreation` handed in, and nothing else.
    *
    * The contract, in order, and what a crash between any two steps leaves:
    *
    * 1. one storage read of the claim. A create that already ran finds the id it minted and carries on
-   *    with that same session; a claim whose content digest disagrees with this create is refused and
-   *    writes nothing;
-   * 2. one storage put of the claim, `home:<public id>`, `child-parent:<public id>` (only for a
-   *    creation that has a parent), `child-branch:<public id>` and `homes:any`. This is the only
-   *    write that makes the session exist for `owner`, and it comes before anything in the session's
-   *    own object, so a crash after it leaves a session with no conversation and a home key: the
-   *    object `session-<public id>` is empty and a retry adopts into it;
+   *    with that same session (from what its claim stores, when the kind can be rebuilt from it); a
+   *    worker claim whose content digest disagrees with this create is refused and writes nothing;
+   * 2. one storage put of the claim, `home:<public id>`, `homes:any`, and where the session came
+   *    from: `child-parent:<public id>` and `child-branch:<public id>` for a creation that has a
+   *    parent, `session-origin:<public id>` (session-origin.ts) for a web creation that has none —
+   *    never both, which the shape of `SessionCreation` makes impossible. This is the only write that
+   *    makes the session exist for `owner`, and it comes before anything in the session's own object,
+   *    so a crash after it leaves a session with no conversation and a home key: the object
+   *    `session-<public id>` is empty and a retry adopts into it. A create that finds its claim
+   *    writes nothing here: that put is atomic, so there is nothing left to write;
    * 3. `adopt` on that object: one conversation and one adoption record (which carries the kind),
-   *    idempotent on the spawn key. A crash after it leaves an adopted but begun-not session with no
-   *    first prompt: a retry finds the record and begins it;
+   *    idempotent on the spawn key. A crash after it leaves an adopted but begun-not session: a retry
+   *    finds the record and begins it;
    * 4. `begin` on that object: the workspace, the tools, the title, the start record and the first
-   *    prompt, idempotent on the spawn key and the request id. A crash after it leaves a session with
-   *    one first turn and no parent registry entry, which pushes no row at all (`published` is the
-   *    step after that commit); a retry records it and publishes it without a second first turn.
+   *    prompt (a worker), or the workspace and its own meta and nothing to do (a web creation),
+   *    idempotent on the spawn key. A crash after it leaves a session with no publication behind it,
+   *    which pushes no row at all (`published` is the step after that); a retry publishes it without
+   *    a second first turn.
    *
-   * Nothing here publishes the session, and nothing is ever deleted on a failure: it becomes visible
-   * only when a parented kind's caller commits it into the parent's children registry and then calls
-   * `publishRemote`, which is what tells its object it may show its row. A create that dies at any
-   * step therefore leaves a session no sidebar lists.
+   * Publication is the creator's for a web creation (no parent's registry holds it: `publishRemote`
+   * accepts it on its origin record) and the parent's for a worker. Nothing is ever deleted on a
+   * failure, and nothing becomes visible before that step: a create that dies at any step leaves a
+   * session no sidebar lists, which a retry — or, for a web creation, `owner`'s own repair — finishes.
    */
   private createSessionObject(
     creation: SessionCreation,
@@ -3374,6 +3754,12 @@ export class Agent extends DurableObject<Env> {
   ): Promise<{ publicId: string } | { error: string }> {
     const recorded = await this.ctx.storage.get<SessionClaim>(creation.claimKey);
 
+    // A create that finds its claim resumes from what that claim stores, when its kind can be
+    // rebuilt from it: a repeat with the same key is the session it already made, and nothing the
+    // caller changed since can move its model, its workspace or its meta. A worker keeps its own
+    // input and is matched on the content digest below.
+    const plan = recorded !== undefined && creation.resume ? creation.resume(recorded) : creation;
+
     // A retried create keeps the id it minted, whatever its length: the home and the object's name
     // are already that id. The record is this object's own write of a minted id, so a value that is
     // not a public id is not a stale id to replace: it is a record this creation cannot be resumed
@@ -3387,49 +3773,59 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined) return { error: "The recorded spawn has no public session id" };
 
-    // The session's own id is only known now: the config and the first prompt carry a token where
-    // their branch name goes (session-remote.ts), so both are resolved before the object reads them.
-    const config = resolveRemoteIds(creation.config, publicId);
-    const prompt = resolveRemoteIds(creation.prompt, publicId);
-
-    // The branches `owner` handed the session: its own, its primary checkout's (its own, its
-    // parent's when the checkout is shared, or the one the spawn named), and every repository it
-    // inherits attached to that checkout, each of which has a branch of its own. The derivation is
-    // the same for every kind that is given a checkout, and it is recorded with the home, so a claim
-    // is checked against what `owner` gave it rather than a name it supplies.
-    const assigned = [
-      ...new Set(
-        [
-          branchFor(publicId),
-          config.workspace?.config?.branch,
-          ...(config.workspace?.attached ?? []).map((item) => item.branch),
-        ].filter((branch): branch is string => branch !== undefined),
-      ),
-    ];
-
     // The claim lives as long as the session does, while the parent's registry entry for the child
     // can be pruned: a create that reuses the key for different content is the same conflict the
     // registry answers, not a second session. It compares the creator's task text, not the briefing
     // above: the briefing changes when the parent's checkout does, and replaying an unchanged
     // request must still find its session. A claim or a caller without a digest matches, as a
-    // registry entry without one does.
+    // registry entry without one does. A web creation has no task text to compare: its claim is the
+    // idempotency key's own record.
     if (
+      plan.kind === "worker" &&
       recorded?.contentDigest !== undefined &&
-      creation.contentDigest !== undefined &&
-      recorded.contentDigest !== creation.contentDigest
+      plan.contentDigest !== undefined &&
+      recorded.contentDigest !== plan.contentDigest
     )
       return { error: "requestId already used with different content or model" };
 
-    // One write: which creation this is, where the session lives, who its parent is, the branches it
-    // was handed and the flag the routing gate reads. Everything after this point is idempotent, so
-    // a failure here leaves nothing an object can't be retried into.
-    await this.ctx.storage.put({
-      [creation.claimKey]: creation.claim(publicId),
-      [homeKey(publicId)]: sessionObjectName(publicId),
-      [remoteParentKey(publicId)]: creation.parent,
-      [childBranchKey(publicId)]: assigned,
-      [HOMES_KEY]: true,
-    });
+    // One write: which creation this is, where the session lives, where it came from and the flag
+    // the routing gate reads. Everything after this point is idempotent, so a failure here leaves
+    // nothing an object can't be retried into. A create that already found its claim writes nothing:
+    // this put is atomic, so every key it wrote is there, and a repeat is not a rewrite.
+    if (plan.kind === "web") {
+      if (recorded === undefined)
+        await this.ctx.storage.put({
+          [plan.claimKey]: plan.claim(publicId),
+          [homeKey(publicId)]: sessionObjectName(publicId),
+          // `owner`'s own record that it created this session itself, in the put that brings the
+          // session into being: what its push, its publication and its origin are checked on
+          // (session-origin.ts). Never beside a `child-parent:`, which its shape cannot carry.
+          [sessionOriginKey(publicId)]: sessionOriginRecord({
+            kind: "web",
+            at: plan.meta.createdAt,
+            ...(plan.meta.orchestrator === true && { orchestrator: true }),
+          }),
+          [HOMES_KEY]: true,
+        });
+
+      this.homesRecorded = true;
+
+      return this.finishWebCreation(plan, publicId);
+    }
+
+    // The session's own id is only known now: the config and the first prompt carry a token where
+    // their branch name goes (session-remote.ts), so both are resolved before the object reads them.
+    const config = resolvedConfig(plan, publicId);
+    const prompt = resolveRemoteIds(plan.prompt, publicId);
+
+    if (recorded === undefined)
+      await this.ctx.storage.put({
+        [plan.claimKey]: plan.claim(publicId),
+        [homeKey(publicId)]: sessionObjectName(publicId),
+        [remoteParentKey(publicId)]: plan.parent,
+        [childBranchKey(publicId)]: branchesOf(publicId, config),
+        [HOMES_KEY]: true,
+      });
 
     this.homesRecorded = true;
 
@@ -3437,28 +3833,89 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = await stub.adopt({
       publicId,
-      spawnKey: creation.spawnKey,
-      model: creation.model,
-      ...(creation.thinkingLevel !== undefined && {
-        thinkingLevel: normalizeEffort(creation.model, creation.thinkingLevel),
+      spawnKey: plan.spawnKey,
+      model: plan.model,
+      ...(plan.thinkingLevel !== undefined && {
+        thinkingLevel: normalizeEffort(plan.model, plan.thinkingLevel),
       }),
-      kind: creation.kind,
-      parentPublicId: creation.parent,
-      parentDepth: creation.depth,
+      kind: plan.kind,
+      parentPublicId: plan.parent,
+      parentDepth: plan.depth,
     });
 
     if ("error" in adopted)
       return { error: adopted.error ?? "The session object refused the adoption" };
 
     const begun = await stub.begin({
-      spawnKey: creation.spawnKey,
-      requestId: creation.requestId,
+      spawnKey: plan.spawnKey,
+      requestId: plan.requestId,
       prompt,
       config,
     });
 
     if ("error" in begun)
       return { error: begun.error ?? "The session object refused its first prompt" };
+
+    return { publicId };
+  }
+
+  /**
+   * The rest of a web creation, after its claim put: adopt the conversation in its object, write its
+   * own setup, and publish it. Every step is idempotent, so this is also its repair — `owner`'s alarm
+   * runs it again from the claim for a create that died here (agent.ts `repairWebCreations`).
+   *
+   * It publishes the session itself: no parent's children registry holds it, so there is no commit
+   * to wait for, and the origin record written with its home is the evidence `publishRemote` accepts
+   * it on. A failure arms the alarm, so a create nobody retries is still finished later.
+   */
+  private async finishWebCreation(
+    plan: WebSessionCreation,
+    publicId: PublicSessionId,
+  ): Promise<{ publicId: string } | { error: string }> {
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    const adopted = await stub.adopt({
+      publicId,
+      spawnKey: plan.spawnKey,
+      model: plan.model,
+      ...(plan.thinkingLevel !== undefined && {
+        thinkingLevel: normalizeEffort(plan.model, plan.thinkingLevel),
+      }),
+      kind: plan.kind,
+    });
+
+    if ("error" in adopted) {
+      await this.armWebCreationRepair();
+
+      return { error: adopted.error ?? "The session object refused the adoption" };
+    }
+
+    const begun = await stub.begin({
+      kind: "web",
+      spawnKey: plan.spawnKey,
+      config: {
+        ...(plan.workspace !== undefined && {
+          workspace: resolveWorkspaceIds(plan.workspace, publicId),
+        }),
+        meta: plan.meta,
+      },
+    });
+
+    if ("error" in begun) {
+      await this.armWebCreationRepair();
+
+      return { error: begun.error ?? "The session object refused its setup" };
+    }
+
+    // A throw here (a wedged `owner`, an evicted object) is the caller's to see, but the repair is
+    // armed first: nothing lists the session until this succeeds.
+    try {
+      await this.publishRemote(publicId);
+    } catch (error) {
+      await this.armWebCreationRepair();
+
+      throw error;
+    }
 
     return { publicId };
   }
@@ -3474,6 +3931,51 @@ export class Agent extends DurableObject<Env> {
     input: CreateRemoteSession,
   ): Promise<{ publicId: string } | { error: string }> {
     return this.createSessionObject(workerCreation(input));
+  }
+
+  /**
+   * Start a web-app session in an object of its own, with no parent: the creation path this change
+   * adds, and nothing calls it yet. `POST /api/sessions` still goes through `createSession`
+   * (`startSession`), which hosts the session here in `owner` exactly as on main; the change that
+   * routes the web app's composer here calls this instead.
+   *
+   * The switch is `web` — or `orchestrator` for a start that asks to be one — and it is read and
+   * enforced here, from this creation's own flag, rather than by the caller: a caller can never
+   * create one with the switch off, exactly as `createChildForSessionObject` re-checks the worker
+   * switch for a spawn from a session object. One setting read, cached per instance, on the create
+   * path only, and a create that is refused writes nothing at all.
+   *
+   * An orchestrator is refused for now, whatever the switch says: one in an object of its own needs
+   * owner decisions this change does not make (the chief it is listed under, the tree it starts).
+   * The flag is still an input, because the switch above is chosen from it; the change that builds
+   * orchestrators turns this refusal into the create.
+   */
+  async createWebSession(
+    input: CreateWebSession,
+  ): Promise<{ publicId: string } | { error: string }> {
+    this.ownerOnly();
+
+    const orchestrator = input.orchestrator === true;
+    const kind: SessionObjectSwitchKind = orchestrator ? "orchestrator" : "web";
+
+    if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), kind))
+      return {
+        error: orchestrator
+          ? "An orchestrator cannot be started in its own object: that switch is off."
+          : "A web session cannot be started in its own object: that switch is off.",
+      };
+
+    if (orchestrator)
+      return {
+        error:
+          "An orchestrator in its own session object is not built yet, so this start made nothing.",
+      };
+
+    // A claim may be written before the rest of the creation is: `owner`'s alarm finishes it from
+    // there (`repairWebCreations`), so this instance must look even if it never has before.
+    this.webClaimed = true;
+
+    return this.createSessionObject(webCreation(input));
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
@@ -4303,16 +4805,22 @@ export class Agent extends DurableObject<Env> {
   // ── The one adopted session (role `session`) ──
 
   /**
-   * Write what the spawn built for this session's conversation and deliver its first prompt
-   * (`owner`'s create calls this right after `adopt`). Idempotent on the spawn key and on the
-   * first prompt's request id: a retried create rewrites the same workspace, tools and record and
-   * the library admits the prompt once, so a spawn interrupted between any two steps converges on
-   * one child with one first turn.
+   * Write what the creation built for this session's conversation, and — for a spawned worker —
+   * deliver its first prompt (`owner`'s create calls this right after `adopt`). Idempotent on the
+   * spawn key, and on the first prompt's request id: a retried create rewrites the same workspace,
+   * tools and record and the library admits the prompt once, so a spawn interrupted between any two
+   * steps converges on one child with one first turn.
    *
-   * It does not publish anything: `owner` calls `published` after the parent's children registry
-   * holds this session, and only then does the facts push start. A spawn that dies before that
-   * commit never pushes a row, so the sidebar cannot show a session the control plane has no child
-   * for; a retried spawn reaches this step with the same key and converges.
+   * A web creation's begin is the same call with nothing to do: it writes its own checkout and its
+   * own meta and stops there, because a web start has no first prompt (its owner types the first
+   * message). It keeps ask_owner — nothing removes it — so no `tools` list and no credential is
+   * ever in its config: a session object holds no secret, and the setup it is given is the workspace
+   * document `owner` built plus the meta it decided. Both of its writes are no-ops on a repeat.
+   *
+   * It does not publish anything: `owner` calls `published` once the session is recorded — after the
+   * parent's children registry holds a spawned worker, and straight after `begin` for a web creation
+   * its own creator publishes — and only then does the facts push start. A create that dies before
+   * that step never pushes a row, so the sidebar cannot show a session `owner` has not recorded.
    */
   begin(input: BeginInput) {
     return Effect.runPromise(
@@ -4333,6 +4841,57 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (!conversation) return { error: "The adopted conversation is gone" };
+
+        // A web creation's begin: its own checkout and its own meta, and nothing to do. Nothing here
+        // may run as a worker's would: no tools allowlist (it keeps ask_owner), no title (its first
+        // line is nobody's task), no worker start record and no first prompt.
+        if (input.kind === "web") {
+          const { workspace, meta } = input.config;
+
+          if (workspace)
+            yield* attempt("session.begin.workspace", () =>
+              this.harness.commit(async (tx) => {
+                const state = await tx.doc(ConversationWorkspace, adopted.conversation);
+
+                // Its setup is already written: a repeated begin writes nothing.
+                if (state.config !== null) return;
+
+                Object.assign(state, workspace);
+              }, BACKGROUND_CONTEXT),
+            );
+
+          // Its own meta, in this object's storage and keyed by this object's conversation: the
+          // workspace it belongs to, its speed and auto-fallback, the flag it was started with and
+          // when it was created. Written once — a field already there is one the session has since
+          // chosen for itself, and a repeat finds every field present and writes nothing.
+          yield* attempt("session.begin.meta", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const key = sessionMetadataKey(adopted.conversation);
+              const existing = await tx.get<SessionMetadata>(key);
+
+              const patch: SessionMetadata = {
+                ...(existing?.createdAt === undefined && { createdAt: meta.createdAt }),
+                ...(existing?.workspaceId === undefined && { workspaceId: meta.workspaceId }),
+                ...(existing?.speed === undefined && { speed: meta.speed }),
+                ...(existing?.autoFallback === undefined && {
+                  autoFallback: meta.autoFallback,
+                }),
+                ...(existing?.orchestrator === undefined &&
+                  meta.orchestrator === true && { orchestrator: true }),
+              };
+
+              if (!Object.keys(patch).length) return;
+
+              await tx.put(key, { ...existing, ...patch });
+            }),
+          );
+
+          // Watch its runs from here, before `owner` publishes it: the running dot on its row is
+          // this object's answer, and its first run is the owner's first message.
+          this.watchOwnRunsOnce();
+
+          return { ok: true, publicId: adopted.publicId };
+        }
 
         const { workspace, tools, keepsAskOwner, start, title } = input.config;
 
@@ -4781,8 +5340,8 @@ export class Agent extends DurableObject<Env> {
    * at the next of those, and nothing is stored unless the record is there.
    *
    * A session `owner` created itself has no parent's registry to be repaired from, so this path never
-   * publishes one: its creator does, and the creation path that adds one brings its own repair (see
-   * `publishRemote`).
+   * publishes one: its creator publishes it when it creates it, and `owner`'s own alarm finishes a
+   * create that died before that (`repairWebCreations`, see `publishRemote`).
    */
   private healPublication(): Promise<void> {
     const adopted = this.adopted;
@@ -8448,6 +9007,20 @@ export class Agent extends DurableObject<Env> {
                   this.ctx.storage.put("draft-watch:next", this.draftWatchAt),
                 );
               }
+            }
+
+            // A web creation `owner` started but never published is finished here, in the same
+            // owner-only window as the rest of its background work: at most one probe per window,
+            // and none at all on an instance that has found there is nothing to repair.
+            if (
+              this.webClaimed !== false &&
+              (this.webRepairAt === undefined || this.webRepairAt <= now)
+            ) {
+              this.webRepairAt = now + WEB_CREATION_REPAIR_MS;
+
+              yield* Effect.promise(() =>
+                this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
+              );
             }
           }
 

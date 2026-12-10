@@ -302,10 +302,10 @@ export interface RemoteSessions {
    * began but was never recorded never appears and a recorded one converges. Idempotent.
    *
    * This is the parented creation path's step, and it is why `owner` refuses to publish a session no
-   * parent's registry holds (agent.ts's `publishRemote`). A session with no parent cannot be created
-   * today — `owner.sessionFacts` refuses a push whose id has no recorded `child-parent:`, so it would
-   * never get a row — and the creation path that adds one changes that path first, publishes the
-   * session itself, and only then makes `SessionCreation.parent` optional.
+   * parent's registry holds (agent.ts's `publishRemote`). A session with no parent, `owner` created
+   * itself in an object of its own, is published by its own creator instead (`Agent.createWebSession`
+   * → `publishRemote`, on the `session-origin:` record session-origin.ts writes): it is in no
+   * parent's registry, so there is no commit to wait for.
    */
   publish(publicId: string): Promise<void>;
 }
@@ -324,23 +324,31 @@ const resolveCheckoutConfig = (config: WorkspaceConfig, publicId: string): Works
   branch: resolveBranch(config.branch, publicId),
 });
 
+/**
+ * One workspace document with its own checkout's branch named after the session, once its public id
+ * exists: the same resolution `resolveRemoteIds` gives a child's config, for a creation whose
+ * document is not a `RemoteChildConfig` (a web-app session `owner` starts itself, agent.ts's
+ * `webCreation`, which has no briefing and no title).
+ */
+export function resolveWorkspaceIds(workspace: WorkspaceState, publicId: string): WorkspaceState {
+  return {
+    ...workspace,
+    ...(workspace.config && {
+      config: resolveCheckoutConfig(workspace.config, publicId),
+    }),
+    ...(workspace.attached && {
+      attached: workspace.attached.map((attached) => resolveCheckoutConfig(attached, publicId)),
+    }),
+  };
+}
+
 /** The child's workspace document, with its own checkout's branch named after it. */
 function resolveConfigIds(config: RemoteChildConfig, publicId: string): RemoteChildConfig {
   const workspace = config.workspace;
 
   return {
     ...config,
-    ...(workspace && {
-      workspace: {
-        ...workspace,
-        ...(workspace.config && {
-          config: resolveCheckoutConfig(workspace.config, publicId),
-        }),
-        ...(workspace.attached && {
-          attached: workspace.attached.map((attached) => resolveCheckoutConfig(attached, publicId)),
-        }),
-      },
-    }),
+    ...(workspace && { workspace: resolveWorkspaceIds(workspace, publicId) }),
     checkout:
       config.checkout.kind === "shared" || config.checkout.kind === "isolated"
         ? { ...config.checkout, branch: resolveBranch(config.checkout.branch, publicId) }
