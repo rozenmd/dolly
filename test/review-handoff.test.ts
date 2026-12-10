@@ -604,8 +604,10 @@ async function model({
   if (lastIsTool) return answer("Opened");
 
   // A worker spawned into its own object opens from the branch its briefing names: the claim on the
-  // pull request is only accepted for the session's own branch.
-  openBranch = lastUser.match(/dolly\/session-[0-9a-f-]{36}/)?.[0] ?? openBranch;
+  // pull request is only accepted for a branch `owner` handed it at spawn. Public ids are NanoIDs
+  // now (12 characters) and legacy ones are UUIDs, so the match takes either — and a shared
+  // checkout's branch, which is named after the parent's id.
+  openBranch = lastUser.match(/dolly\/session-[0-9a-z][0-9a-z-]*/)?.[0] ?? openBranch;
 
   return call("github", openPull());
 }
