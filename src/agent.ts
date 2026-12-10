@@ -3118,20 +3118,34 @@ export class Agent extends DurableObject<Env> {
         if (!input.content.trim())
           return { ok: false as const, error: "Nothing to send (empty message)." };
 
-        // Automation is refused for a read-only session, and says so permanently: a review hand-off
-        // or a draft nudge would only be re-sent, and the caller has an unavailable path for this.
-        // An ordinary message — its parent's `send_to_session` — is what a read-only (`ask`) worker
-        // is for, and is admitted exactly as on main. Archiving lives in `owner`, so a session
-        // object cannot have an archived session to refuse.
-        if (
-          input.automated === true &&
-          (yield* attempt("session.deliver.readonly", () => this.isReadOnly(adopted.conversation)))
-        )
-          return {
-            ok: false as const,
-            permanent: true as const,
-            error: "This session is read-only, so automation cannot ask it for work.",
-          };
+        // Automation is refused for a session that cannot act on it, and says so permanently: a
+        // review hand-off or a draft nudge would only be re-sent, and the caller has a path for it
+        // (the sweep escalates, the hand-off stops). Two cases, both asked here because this object
+        // is where they live: a read-only (`ask`) worker, and an archived one — archiving a remote
+        // session writes its flag in this object (#310), and automation would otherwise restart a
+        // session the owner stopped. An ordinary message — its parent's `send_to_session` — is what
+        // such a worker still takes, exactly as on main.
+        if (input.automated === true) {
+          const meta = yield* attempt("session.deliver.meta", () =>
+            this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(adopted.conversation)),
+          );
+
+          if (meta?.archived)
+            return {
+              ok: false as const,
+              permanent: true as const,
+              error: "This session is archived, so automation cannot ask it for work.",
+            };
+
+          if (
+            yield* attempt("session.deliver.readonly", () => this.isReadOnly(adopted.conversation))
+          )
+            return {
+              ok: false as const,
+              permanent: true as const,
+              error: "This session is read-only, so automation cannot ask it for work.",
+            };
+        }
 
         const conversation = yield* attempt("session.deliver.open", () =>
           this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),

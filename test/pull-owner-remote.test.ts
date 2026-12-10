@@ -934,6 +934,44 @@ it("leaves a read-only worker's messages from its parent alone, and refuses auto
   ).toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
 }, 60_000);
 
+it("refuses automation for an archived worker, and still lets its parent through", async () => {
+  const { home, publicId } = await remoteChild("Investigate", { mode: "ask" });
+  const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  await expect
+    .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
+
+  // What archiving a remote session writes: its own object's metadata (#310).
+  const conversation = await runInDurableObject(child, (agent) => agent["adopted"]?.conversation);
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  await runInDurableObject(child, async (_, state) => {
+    const key = `session-meta:${conversation}`;
+    const meta = (await state.storage.get<{ archived?: boolean }>(key)) ?? {};
+
+    await state.storage.put(key, { ...meta, archived: true });
+  });
+
+  // A fresh object reads the flag back from storage, as a restart would.
+  await abortAllDurableObjects();
+
+  const restarted = env.AGENT.getByName(home);
+
+  expect(
+    await restarted.deliver({
+      requestId: crypto.randomUUID(),
+      content: "Finish the draft",
+      automated: true,
+    }),
+  ).toMatchObject({ ok: false, permanent: true, error: expect.stringContaining("archived") });
+
+  expect(
+    await restarted.deliver({ requestId: crypto.randomUUID(), content: "One more question" }),
+  ).toMatchObject({ ok: true });
+}, 60_000);
+
 it("keeps a claim it gave up on unanswered, so a restart resends it", async () => {
   const { home, publicId } = await remoteChild();
 
