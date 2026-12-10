@@ -1195,18 +1195,21 @@ it("answers the row route for a web session as a root row, the same on both path
 
   // `GET /api/sessions/:id/row` for a session in its own object: its object builds the row, asking
   // `owner` for the half only `owner` can decide (`ownerRowOrigin`). A web session has no
-  // `child-parent:`, so the answer is a root: no parent, no workspace of its own — the scope places it,
-  // as it places a local root.
+  // `child-parent:`, so the answer is a root: no parent — and the workspace it starts, from its own
+  // meta, is the one its row keeps (`owner`'s `session-origin:` record is what says so), so the
+  // scope groups it there rather than under a workspace named after the session.
   const hers = await runInDurableObject(env.AGENT.getByName(home), (agent) =>
     agent.sessionRow(publicId),
   );
 
   const merged = await owner().remoteSessionRow(publicId);
+  const conversation = await conversationOf(home);
+  const metadata = await stored<SessionMetadata>(home, sessionMetadataKey(conversation));
 
   expect(hers).toBeDefined();
   expect(hers).toEqual(merged);
   expect(hers?.id).toBe(publicId);
-  expect(hers?.workspaceId).toBeUndefined();
+  expect(hers?.workspaceId).toBe(metadata?.workspaceId);
   expect(hers?.parentId).toBeUndefined();
   expect(hers?.sidebarParentId).toBeUndefined();
 }, 60_000);

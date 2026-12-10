@@ -2972,12 +2972,14 @@ export class Agent extends DurableObject<Env> {
    * naming exactly its own object (`session-<public id>`), and either a `child-parent:` — a parent
    * spawned it — or a `session-origin:` record, which says `owner` created it itself with no parent
    * (session-origin.ts). All of them are read in one batched get, so the second route costs the push
-   * one more key in a read that already happens, never a storage operation. The contract's
-   * `RemoteFacts.save` keeps one key per remote session and writes only a strictly newer `seq`, so
-   * a duplicate, a retry or an out-of-order push changes nothing. A kept push then bumps the list
-   * and feed exactly as a local row change does, with the row projection the sidebar can apply
-   * without a rebuild. Nothing here moves or deletes stored data: a refused push writes nothing,
-   * and no path removes a fact.
+   * one more key in a read that already happens, never a storage operation. That same read is where
+   * `owner` decides the one row field its own records settle: a session it created itself keeps the
+   * workspace its row states (`SessionFacts.ownWorkspace`), and every other push's is dropped as it
+   * always was. The contract's `RemoteFacts.save` keeps one key per remote session and writes only a
+   * strictly newer `seq`, so a duplicate, a retry or an out-of-order push changes nothing. A kept
+   * push then bumps the list and feed exactly as a local row change does, with the row projection the
+   * sidebar can apply without a rebuild. Nothing here moves or deletes stored data: a refused push
+   * writes nothing, and no path removes a fact.
    *
    * A push that says the child stopped running also owes its parent's `session_turn` wait a wake,
    * and answers whether that step ran (`woke`). A resend of the same `seq` is not stored again and
@@ -3096,11 +3098,17 @@ export class Agent extends DurableObject<Env> {
     // replacing the row. A chief-spawned worker's row is the delegation's, marker and all (see
     // `chiefChildFacts`), applied to this one value so nothing can disagree with it. A stopped push
     // also carries what a replay of it may wake.
+    //
+    // A session `owner` created itself with no parent keeps the workspace its row states
+    // (`SessionFacts.ownWorkspace`): its own origin record above is what decides that, in the batched
+    // get this push already made, and the list reads the decision with the facts rather than asking
+    // again. Every other push stores exactly the value it did before, field for field.
     const canonical = chiefChildFacts(
       {
         ...facts,
         publicId,
         row: { ...facts.row, id: publicId },
+        ...("origin" in provenance && { ownWorkspace: true as const }),
         ...(wake !== undefined && wake),
       },
       parentId,
@@ -3328,21 +3336,44 @@ export class Agent extends DurableObject<Env> {
   /**
    * The half of a session object's sidebar row only `owner` can decide (session-facts.ts's
    * `RowOrigin`): the parent it recorded when it minted the home, as the sidebar lists that parent,
-   * whether that parent is the chief of staff, and — for a parent that is not the chief — the
-   * workspace the row joins.
+   * whether that parent is the chief of staff, the workspace a row under any other parent joins —
+   * and, for a session it created itself with no parent, the fact that its own row's workspace is
+   * the one it starts.
    *
-   * Read from `owner`'s own storage (`child-parent:`, the parent's alias, the chief record and the
-   * parent's metadata), the same reads the row it serves for a local child makes. The session object
-   * applies the answer to the row it builds from its own conversation, so both paths decide these
-   * fields in one place. Nothing about it is a secret, and nothing here is a session object's to
-   * record: `owner` stays the only object that knows who a spawned session's parent is.
+   * Read from `owner`'s own storage (`child-parent:` and `session-origin:` in one batched get, then
+   * the parent's alias, the chief record and the parent's metadata), the same reads the row it
+   * serves for a local child makes and no storage operation more: a parentless session needs only the
+   * first, and stops there. The session object applies the answer to the row it builds from its own
+   * conversation, so both paths decide these fields in one place. Nothing about it is a secret, and
+   * nothing here is a session object's to record: `owner` stays the only object that knows who a
+   * spawned session's parent is, and which sessions it created itself.
    */
   private async rowOrigin(publicId: string): Promise<RowOrigin> {
-    const recorded = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+    // Both records are keyed by a public id, and only a public id names a session object: an id that
+    // is not one has neither.
+    const id = parsePublicId(publicId);
 
-    if (recorded === undefined) return NO_ROW_ORIGIN;
+    if (id === undefined) return NO_ROW_ORIGIN;
 
-    const parentId = await this.sidebarParentOf(recorded);
+    const recorded = await this.ctx.storage.get<string | SessionOriginRecord>([
+      remoteParentKey(id),
+      sessionOriginKey(id),
+    ]);
+
+    // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
+    const recordedParent = recorded.get(remoteParentKey(id)) as string | undefined;
+
+    // No parent recorded. `owner`'s own origin record says whether it created this session itself,
+    // whose row states the workspace it starts, or whether it knows nothing about this id (a root
+    // the scope places, as it places a local one).
+    if (recordedParent === undefined) {
+      // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
+      const origin = recorded.get(sessionOriginKey(id)) as SessionOriginRecord | undefined;
+
+      return origin === undefined ? NO_ROW_ORIGIN : { chiefChild: false, ownWorkspace: true };
+    }
+
+    const parentId = await this.sidebarParentOf(recordedParent);
     const chief = (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.session;
     const chiefChild = parentId === chief;
 
@@ -3351,9 +3382,9 @@ export class Agent extends DurableObject<Env> {
     // The workspace a local child joins: its root's, read from the parent's metadata as the list's
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id, which
     // `remoteRowAtOrigin` falls back to.
-    // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
-    const parentConversation = isLocalConversationId(recorded)
-      ? (Number(recorded) as ConversationId)
+    // SAFETY: the guard proves `recordedParent` is a decimal conversation id, the type Pi's ids are.
+    const parentConversation = isLocalConversationId(recordedParent)
+      ? (Number(recordedParent) as ConversationId)
       : undefined;
 
     const parentWorkspace =
@@ -6494,7 +6525,8 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `OwnerServices.rowOrigin` for a session object: the parent `owner` recorded for it, whether
-   * that parent is the chief of staff and the workspace a row under any other parent joins
+   * that parent is the chief of staff, the workspace a row under any other parent joins, and whether
+   * `owner` created the session itself with no parent — whose row keeps the workspace it states
    * (`rowOrigin` above). The object asks once per instance, for `GET /api/sessions/:id/row`, and
    * keeps the answer in memory; `owner` itself reads the same fields when it applies them to a
    * pushed row (`remoteSessionRow`).
@@ -13550,13 +13582,14 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `owner`'s answer for the fields of this row it alone decides (`RowOrigin`): the parent it
-   * recorded for this session, whether that parent is the chief of staff, and the workspace a row
-   * under any other parent joins.
+   * recorded for this session, whether that parent is the chief of staff, the workspace a row under
+   * any other parent joins, and whether it created the session itself with no parent — a row that
+   * keeps the workspace it states.
    *
    * Asked once per object instance and kept in memory — never stored: none of it is a secret, but it
    * is `owner`'s record rather than this object's, so nothing but the answer travels. A failed ask
    * is not remembered, so the next request asks again rather than serving a row without its parent.
-   * None of the three inputs changes today (see `rowOriginCopy`), so the one answer is right for the
+   * None of the inputs changes today (see `rowOriginCopy`), so the one answer is right for the
    * instance's life; a re-parent or a workspace move added later has to invalidate it.
    */
   private ownRowOrigin(publicId: string): Promise<RowOrigin> {
