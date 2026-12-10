@@ -574,7 +574,8 @@ const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
  * the same `seq` is not). `woke` is the wake step a `running: false` push owes its parent's
  * `session_turn` wait: absent when no such step ran (a running push, a stale one or a refused
  * one, all definitive), `false` when it did not complete and the session object must resend the
- * exact same push, and `true` once it ran.
+ * exact same push, and `true` once it ran. It says the step ran on `owner`, not that a waiter was
+ * woken: a stop with no wait registered still answers `woke: true`.
  */
 type SessionFactsAnswer = { stored: boolean; woke?: boolean };
 
@@ -3560,6 +3561,12 @@ export class Agent extends DurableObject<Env> {
   private startRemoteFacts() {
     if (this.role !== "session" || this.adopted === undefined) return;
 
+    // A pull request this session opened before an eviction owes `owner` its claim, and `owner`
+    // keeps the first owner it recorded, so a repeat changes nothing. This runs on every start,
+    // before the publication gate: an object that restarted unpublished still resends it, as it
+    // did on main (a claim is not a sidebar fact and needs no `begun`).
+    void this.recoverPullOwned().catch(() => undefined);
+
     // Until `owner` publishes it, this session has no row: the spawn died before the parent's
     // children registry held it, so there is no child to cancel or archive, and a row here would
     // be a ghost. `published` and a published object's restart are what start the push.
@@ -3581,9 +3588,6 @@ export class Agent extends DurableObject<Env> {
     // A run that failed before an eviction still owes `owner` its notice: the record is read back
     // and resent once per instance, with the run key it was queued under.
     void this.recoverRunFailures().catch(() => undefined);
-
-    // So does a pull request this session opened before an eviction: `owner` is told who owns it.
-    void this.recoverPullOwned().catch(() => undefined);
 
     this.watchOwnRunsOnce();
   }
