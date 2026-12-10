@@ -582,8 +582,11 @@ export function forEachHome(
  * Full reset per home: empty Durable Object storage, the owner's credential and sign-in re-seeded,
  * a cold routing gate (session-home.ts caches answers per isolate, and the "no homes" answer for a
  * minute), and the setting this home needs.
+ *
+ * Exported for a test that is about one home only and has nothing to compare across the two, such as
+ * the row route's answer against the one `owner` gives for the same session.
  */
-async function prepare(home: ParityHome): Promise<void> {
+export async function prepare(home: ParityHome): Promise<void> {
   // Stop every object first: a stopped object keeps its storage, and `resetStorage` wakes then
   // clears it, so this leaves no cached row, adoption record or gate answer behind.
   await abortAllDurableObjects();
@@ -650,11 +653,9 @@ function sidebarRow(row: SavedSession): SavedSession {
   return remoteRow(
     {
       publicId: row.id,
-      seq: 0,
       row,
       running: row.running === true,
       ...(row.activity !== undefined && { activity: row.activity }),
-      at: 0,
     },
     row.parentId,
   );

@@ -21,7 +21,7 @@ import {
  *
  * The gate and `homeOf` are paid by the id shapes that cannot say where they live: a 12-character
  * NanoID, a legacy UUID, a conversation id and its alias. A 16-character id is minted only for a
- * session `owner` spawned into its own object (`mintObjectSessionId`, `createRemoteChild`), so its
+ * session `owner` spawned into its own object (`mintObjectSessionId`, `createSessionObject`), so its
  * length alone names its object and `destination` answers it without asking `owner` anything.
  */
 
@@ -178,7 +178,7 @@ async function destination(
 
   // An id minted for a session in its own object names that object directly: `sessionObjectName` is
   // `session-<id>`, which is exactly what `owner` records under `home:<id>` when it mints one, and
-  // it mints this length nowhere else (agent.ts `createRemoteChild`). The length is the whole
+  // it mints this length nowhere else (agent.ts `createSessionObjectNow`). The length is the whole
   // record (`isObjectSessionId`), so this is the answer `hasHomes` plus `homeOf` would give, given
   // without either call: the control plane is not on the request path of a session it does not
   // host. Every other id shape — a 12-character NanoID, a legacy UUID, a conversation id and its
@@ -408,12 +408,12 @@ export async function routedStream(
  * Whether this session is served by its own object.
  *
  * Every per-session route is served where the session lives (`agentFor`/`routedRead`/`routedWrite`),
- * so nothing needs a refusal any more — `refusedRoutes` in index.ts is empty and keeps this gate
- * only as the seam that test walks. What still asks is the one row route `owner` serves for a homed
- * session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to choose
- * between its own row and those facts, and `/api/debug/rows/:id` (index.ts). A 16-character id is
- * answered from its shape with no request at all; every other shape costs no request while nothing
- * is homed (the gate answers false), and otherwise reuses `agentFor`'s per-session cache.
+ * so nothing needs a refusal any more — `refusedRoutes` and `factsRoutes` in index.ts are both empty
+ * and keep this gate only as the seam that test walks. What still asks is the owner-only
+ * `GET /api/debug/rows/:id` route, which answers a homed session's counters from the object that
+ * hosts it and 404s every other id. A 16-character id is answered from its shape with no request at
+ * all; every other shape costs no request while nothing is homed (the gate answers false), and
+ * otherwise reuses `agentFor`'s per-session cache.
  */
 export async function sessionHasHome(env: Env, sessionId: string) {
   return (await destination(env, sessionId, {})).homed;

@@ -505,12 +505,16 @@ import {
   type PublicSessionId,
 } from "./session-id";
 import {
+  NO_ROW_ORIGIN,
   RemoteFacts,
   remoteActivity,
   remoteParentKey,
   remoteProjection,
   remoteRow,
+  remoteRowAtOrigin,
   type RemoteSessionsView,
+  type RowFacts,
+  type RowOrigin,
   type SessionFacts,
 } from "./session-facts";
 
@@ -2164,6 +2168,19 @@ export class Agent extends DurableObject<Env> {
   /** A session object's in-memory copy of the owner's secrets, and when it was read. Never stored. */
   private borrowedSecrets?: { at: number; value: readonly string[] };
 
+  /**
+   * `owner`'s answer for the fields of this session's sidebar row it alone decides (`RowOrigin`), or
+   * the ask in flight. Asked once per instance, kept in memory and never written: `buildOwnRow`
+   * reads it on every row request and `owner` is re-asked only by a later instance.
+   *
+   * All three inputs are written once today — `child-parent:` when `owner` mints the home, the chief
+   * record when the chief of staff is created, the parent's `session-meta.workspaceId` when that
+   * session starts — so a cached answer cannot go stale. A future feature that re-parents a session
+   * or moves it between workspaces must invalidate this (a push from `owner`, or a version this
+   * object compares), or this route will describe the row it asked about.
+   */
+  private rowOriginCopy?: Promise<RowOrigin>;
+
   /** The borrow in flight, so callers in one window share an RPC rather than each starting one. */
   private borrowingSecrets?: Promise<readonly string[]>;
 
@@ -2270,6 +2287,7 @@ export class Agent extends DurableObject<Env> {
             Effect.provide(this.services),
           ),
         ),
+      rowOrigin: (publicId) => this.rowOrigin(canonicalSessionId(publicId)),
     };
   }
 
@@ -2327,6 +2345,7 @@ export class Agent extends DurableObject<Env> {
       mcp: (publicId) => owner().ownerMcp(publicId),
       mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
       coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
+      rowOrigin: (publicId) => owner().ownerRowOrigin(publicId),
     };
   }
 
@@ -2781,6 +2800,18 @@ export class Agent extends DurableObject<Env> {
    * the row, so it redacts at receipt rather than trusting the worker's list.
    */
   private redactFacts(facts: SessionFacts, secrets: readonly string[]): SessionFacts {
+    return { ...facts, ...this.redactRowFacts(facts, secrets) };
+  }
+
+  /**
+   * The masking `redactFacts` does, for the row alone: every text field of a row, with `secrets`.
+   *
+   * `owner` masks a push before it stores it, and the object that hosts the session masks the row it
+   * serves to the browser: `buildSessionRow` masks only what it reads through `ctx.secrets` (a
+   * title, a status line, the activity), so a field it copies from workspace config (`repository`,
+   * `ref`), a cached pull summary or an automation's name is masked by this and nowhere else.
+   */
+  private redactRowFacts(facts: RowFacts, secrets: readonly string[]): RowFacts {
     const text = (value: string) => redact(value, secrets);
     const row = facts.row;
 
@@ -2880,12 +2911,20 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * One remote session's row, for the per-session route a homed session serves from what its own
-   * object pushed (`/api/sessions/:id/row`). Undefined when nothing was pushed for it; the parent
-   * and the fields `owner` decides come from the contract's `remoteRow`, exactly as in a list.
+   * One remote session's row, from the facts its own object pushed and the fields `owner` alone can
+   * decide. Undefined when nothing was pushed for it.
+   *
+   * This was the per-session route's answer (`/api/sessions/:id/row`) until the route moved to the
+   * object that hosts the session; nothing in production calls it now. It is kept as that path's
+   * reference answer — the parity test compares the object's answer with it — and `remoteRowAtOrigin`
+   * is the one function both apply, so the two cannot describe different rows.
    */
   async remoteSessionRow(id: string) {
     this.ownerOnly();
+    // Counted by name: the route reaches the object that hosts the session now, so a row request
+    // that still lands here is measurable (`GET /api/debug/rows`), and the answer it gives is what
+    // `test/parity-routes.test.ts` holds the object's own answer to.
+    this.rows.count("remoteSessionRow");
 
     // The route passes what the URL carried; the facts are keyed by the canonical public id.
     const publicId = canonicalSessionId(id);
@@ -2893,30 +2932,39 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
+    return remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+  }
+
+  /**
+   * The half of a session object's sidebar row only `owner` can decide (session-facts.ts's
+   * `RowOrigin`): the parent it recorded when it minted the home, as the sidebar lists that parent,
+   * whether that parent is the chief of staff, and — for a parent that is not the chief — the
+   * workspace the row joins.
+   *
+   * Read from `owner`'s own storage (`child-parent:`, the parent's alias, the chief record and the
+   * parent's metadata), the same reads the row it serves for a local child makes. The session object
+   * applies the answer to the row it builds from its own conversation, so both paths decide these
+   * fields in one place. Nothing about it is a secret, and nothing here is a session object's to
+   * record: `owner` stays the only object that knows who a spawned session's parent is.
+   */
+  private async rowOrigin(publicId: string): Promise<RowOrigin> {
     const recorded = await this.ctx.storage.get<string>(remoteParentKey(publicId));
-    const parent = recorded === undefined ? undefined : await this.sidebarParentOf(recorded);
 
-    const row = remoteRow(facts, parent);
+    if (recorded === undefined) return NO_ROW_ORIGIN;
 
-    if (parent === undefined) return row;
-
+    const parentId = await this.sidebarParentOf(recorded);
     const chief = (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.session;
+    const chiefChild = parentId === chief;
 
-    // A session the chief spawned starts a workspace of its own (as a local one does): the row's
-    // own recorded workspace, which `remoteRow` drops because a scope usually decides it.
-    if (parent === chief)
-      return {
-        ...row,
-        ...(facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
-      };
+    if (chiefChild) return { parentId, chiefChild };
 
     // The workspace a local child joins: its root's, read from the parent's metadata as the list's
-    // lineage does. A parent recorded before workspaces existed is a workspace of its own id.
+    // lineage does. A parent recorded before workspaces existed is a workspace of its own id, which
+    // `remoteRowAtOrigin` falls back to.
     // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
-    const parentConversation =
-      recorded !== undefined && isLocalConversationId(recorded)
-        ? (Number(recorded) as ConversationId)
-        : undefined;
+    const parentConversation = isLocalConversationId(recorded)
+      ? (Number(recorded) as ConversationId)
+      : undefined;
 
     const parentWorkspace =
       parentConversation === undefined
@@ -2924,7 +2972,11 @@ export class Agent extends DurableObject<Env> {
         : (await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(parentConversation)))
             ?.workspaceId;
 
-    return { ...row, workspaceId: parentWorkspace ?? parent };
+    return {
+      parentId,
+      chiefChild,
+      ...(parentWorkspace !== undefined && { parentWorkspaceId: parentWorkspace }),
+    };
   }
 
   /** Tests and diagnostics only: the facts this isolate holds for one remote session. */
@@ -5354,13 +5406,21 @@ export class Agent extends DurableObject<Env> {
   /** This session's own row, built by the same builder as a local one, with its public id. */
   private async buildRemoteFacts(
     adopted: AdoptedSession,
+    /**
+     * The list to mask the row with, when the caller already read one. Absent for the push loop,
+     * which uses the once-a-minute borrow: a row served over HTTP passes the fresh list it read for
+     * the response, so an idle object pays one `ownerSecrets` for that request instead of that plus
+     * a cold borrow.
+     */
+    fresh?: readonly string[],
   ): Promise<Omit<SessionFacts, "seq"> | undefined> {
     const running =
       this.factsRunning ??
       (await this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT));
 
-    // The sidebar's live row: redacted from the once-a-minute borrow, not a fresh RPC per push.
-    const secrets = await this.pollingTitleSecrets();
+    // The sidebar's live row: redacted with the caller's list, or the once-a-minute borrow, which
+    // is not a fresh RPC per push.
+    const secrets = fresh ?? (await this.pollingTitleSecrets());
 
     const context: SessionRowContext = {
       harness: this.harness,
@@ -5592,6 +5652,24 @@ export class Agent extends DurableObject<Env> {
     this.rows.count("ownerServices.secrets");
 
     return this.titleSecrets();
+  }
+
+  /**
+   * `OwnerServices.rowOrigin` for a session object: the parent `owner` recorded for it, whether
+   * that parent is the chief of staff and the workspace a row under any other parent joins
+   * (`rowOrigin` above). The object asks once per instance, for `GET /api/sessions/:id/row`, and
+   * keeps the answer in memory; `owner` itself reads the same fields when it applies them to a
+   * pushed row (`remoteSessionRow`).
+   *
+   * The local implementation of `OwnerServices.rowOrigin` (`localOwnerServices`) reaches `rowOrigin`
+   * directly and is unreachable in practice: only a session object borrows it, and `owner` answers
+   * this route for its own sessions by building the row itself.
+   */
+  async ownerRowOrigin(publicId: string): Promise<RowOrigin> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.rowOrigin");
+
+    return await this.rowOrigin(canonicalSessionId(publicId));
   }
 
   /**
@@ -12521,12 +12599,18 @@ export class Agent extends DurableObject<Env> {
     return sessions;
   }
 
-  /** One row for a deep link whose scope the sidebar has not loaded yet. */
+  /**
+   * One row for a deep link whose scope the sidebar has not loaded yet: `owner`'s own row for a
+   * conversation it hosts, or — for a session that lives in its own object — the row that object
+   * builds from the conversation it adopted (`routedRead` in api.ts sends the request here).
+   */
   async sessionRow(id: string) {
     return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
   }
 
   private async buildSessionRow(raw: string) {
+    if (this.role === "session") return await this.buildOwnRow(raw);
+
     this.ownerOnly();
 
     // A deep link may carry a public id in another case: the list is keyed by the canonical form on
@@ -12537,6 +12621,74 @@ export class Agent extends DurableObject<Env> {
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
     return sessions[0];
+  }
+
+  /**
+   * This object's own row: the one it pushes to `owner` (`buildRemoteFacts`), with the fields only
+   * `owner` can decide applied exactly as `owner` applies them to a pushed row
+   * (`remoteRowAtOrigin`). Field for field what `owner.remoteSessionRow` answers for the same
+   * session, from one conversation's state instead of a pushed copy of it.
+   *
+   * Masked exactly as `owner` masks a push before storing it (`redactRowFacts`): the builder only
+   * masks what it reads through its secrets (a title, a status line, the activity), so the
+   * repository, the ref and a cached pull summary are masked here and nowhere else.
+   *
+   * The list is `titleSecrets`, read at the moment of the response — the same list `owner` reads to
+   * mask a push — and not the minute-long borrow the facts push uses (`pollingTitleSecrets`). A
+   * borrow taken before a value was saved as a secret would serve that value in the clear while
+   * `owner`'s copy of the same row is masked: `titleSecrets` in a session object is always a fresh
+   * read (it has no writers, so no cache to keep), and this is the one call to `owner` a row request
+   * makes. The borrow would remove it and re-open that window, which is why the route pays it.
+   */
+  private async buildOwnRow(raw: string): Promise<SavedSession | undefined> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return undefined;
+
+    // The route passes what the URL carried: the public id this object was spawned as, or the local
+    // conversation id it adopted. Anything else names no session here.
+    const id = canonicalSessionId(raw);
+
+    if (id !== adopted.publicId && id !== String(adopted.conversation)) return undefined;
+
+    // One read of the list, used for the build and for the final masking: the builder would otherwise
+    // take its own borrow as well, and an idle object's borrow is cold (this route is not polled, so
+    // the request is often the first thing after a minute of quiet).
+    const secrets = await this.titleSecrets();
+    const facts = await this.buildRemoteFacts(adopted, secrets);
+
+    if (facts === undefined) return undefined;
+
+    const origin = await this.ownRowOrigin(adopted.publicId);
+
+    return remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
+  }
+
+  /**
+   * `owner`'s answer for the fields of this row it alone decides (`RowOrigin`): the parent it
+   * recorded for this session, whether that parent is the chief of staff, and the workspace a row
+   * under any other parent joins.
+   *
+   * Asked once per object instance and kept in memory — never stored: none of it is a secret, but it
+   * is `owner`'s record rather than this object's, so nothing but the answer travels. A failed ask
+   * is not remembered, so the next request asks again rather than serving a row without its parent.
+   * None of the three inputs changes today (see `rowOriginCopy`), so the one answer is right for the
+   * instance's life; a re-parent or a workspace move added later has to invalidate it.
+   */
+  private ownRowOrigin(publicId: string): Promise<RowOrigin> {
+    if (this.rowOriginCopy === undefined) {
+      const asked = this.ownerServices.rowOrigin(publicId);
+
+      this.rowOriginCopy = asked;
+
+      // A failed ask is not an answer: the next request asks again rather than serving the row
+      // without its parent.
+      asked.catch(() => {
+        if (this.rowOriginCopy === asked) this.rowOriginCopy = undefined;
+      });
+    }
+
+    return this.rowOriginCopy;
   }
 
   /**

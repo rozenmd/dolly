@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { rpc } from "./operations";
-import { agentFor, routedRead, routedWrite, sessionHasHome } from "./session-home";
+import { agentFor, routedRead, routedWrite } from "./session-home";
 import type { ChildRequest, ChildMessage, NewSession, SessionSettings } from "./models";
 import type { SessionUpdate } from "./session-contracts";
 import type { PromptDocument } from "./documents";
@@ -19,14 +19,12 @@ function makeAgentApi(env: Env) {
   // that session (session-home.ts): its transcript, history, prompts, a new message and abort; the
   // sidebar choices it owns (archive, "keep in sidebar", pin, seen, a title, its model settings),
   // which it writes to its own metadata and pushes back as fresh facts; its child registry, which is
-  // the parent's own document; and the queue and its order, the scheduler, the CI wait and the
-  // workspace. The reads retry once on the home when a stale cached "no homes" made `owner` answer
-  // not-found. A message, an abort, those setters and every queue, schedule, wait, workspace and
-  // child change are writes: they must reach the object that hosts the session, so they never trust
-  // the per-session "no home". `sessionRow` is the exception that stays on `owner`: a homed
-  // session's row is the one its own object pushed there, so `owner` answers it from those facts
-  // instead of its own records (see `sessionRow` below). Nothing per-session is left on `owner` for
-  // a homed session to be refused from: `index.ts`'s `refusedRoutes` is empty.
+  // the parent's own document; its sidebar row; and the queue and its order, the scheduler, the CI
+  // wait and the workspace. The reads retry once on the home when a stale cached "no homes" made
+  // `owner` answer not-found. A message, an abort, those setters and every queue, schedule, wait,
+  // workspace and child change are writes: they must reach the object that hosts the session, so
+  // they never trust the per-session "no home". Nothing per-session is left on `owner` for a homed
+  // session to be refused from: `index.ts`'s `refusedRoutes` and `factsRoutes` are both empty.
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -95,14 +93,13 @@ function makeAgentApi(env: Env) {
       ),
     ),
     sessionRow: Effect.fn("AgentApi.sessionRow")((id: string) =>
-      rpc("agent.session.row", async () =>
-        // A session that has a home reads the row its own object pushed to `owner`
-        // (`remoteSessionRow`), never `owner`'s row for the local conversation that shares its id;
-        // a homed session with no facts yet is not-found, not somebody else's row. A session
-        // without a home is unchanged. The gate is the same one the refusal middleware makes.
-        (await sessionHasHome(env, id))
-          ? await agent.remoteSessionRow(id)
-          : await agent.sessionRow(id),
+      // Served where the session lives: an object that hosts a session answers its own row
+      // (`sessionRow` in agent.ts builds it as `owner` builds a pushed one), and `owner` keeps
+      // answering for every session it hosts, exactly as before. The read retries once on the home
+      // when a stale cached "no homes" made `owner` answer not-found (`routedRead`).
+      rpc(
+        "agent.session.row",
+        async () => await routedRead(env, id, (agent) => agent.sessionRow(id)),
       ),
     ),
     history: Effect.fn("AgentApi.history")((id: string, through: number, limit: number) =>
