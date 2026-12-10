@@ -743,7 +743,7 @@ type SessionClaim = { publicId: string; contentDigest?: string };
  * record's own union) and adds the creation path that builds the value; the creator, `owner`'s
  * writes and the publication step learn nothing about it beyond the shape it fills in.
  */
-type SessionCreation = SessionCreationJob &
+export type SessionCreation = SessionCreationJob &
   (
     | {
         /** A spawned worker: the only kind whose creation is recorded in a parent's registry. */
@@ -3954,6 +3954,14 @@ export class Agent extends DurableObject<Env> {
     input: CreateWebSession,
   ): Promise<{ publicId: string } | { error: string }> {
     this.ownerOnly();
+
+    // The claim key is `create:<requestId>`, so the id is held to the size the other creation paths
+    // hold theirs to (a request id, 1 to 256 characters): a caller cannot name an unbounded key.
+    if (
+      input.requestId !== undefined &&
+      (input.requestId.length === 0 || input.requestId.length > 256)
+    )
+      return { error: "A web session's request id is 1 to 256 characters." };
 
     const orchestrator = input.orchestrator === true;
     const kind: SessionObjectSwitchKind = orchestrator ? "orchestrator" : "web";

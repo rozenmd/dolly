@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
-import { Agent } from "../src/agent";
+import { Agent, type SessionCreation } from "../src/agent";
 import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
 import { sessionOriginKey } from "../src/session-origin";
 import { homeKey } from "../src/session-home";
@@ -37,6 +37,25 @@ const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.
 
 /** An OpenAI catalogue model, so a session started here is one this build knows. */
 const MODEL = "gpt-6-luna";
+
+/** A web creation's shape, and a spawned worker's, as the one creator takes them. */
+type WebCreation = Extract<SessionCreation, { kind: "web" }>;
+
+type WorkerCreation = Extract<SessionCreation, { kind: "worker" }>;
+
+/** `true` when `T` has no field `K`, so a shape that gains one fails to compile. */
+type HasNoField<T, K extends PropertyKey> = K extends keyof T ? { unexpected: K } : true;
+
+/**
+ * The two records a claim put can write are exclusive **by type**, not by a comment: a web creation
+ * has no `parent` to write a `child-parent:` from, and a worker creation has no `meta` (a worker's
+ * claim put writes its parent and its branches). These two lines are the test — `pnpm typecheck`
+ * compiles this file, so either shape gaining the other's field is a compile error — and the tests
+ * below check the same thing at runtime, in the keys `owner` really stores.
+ */
+export type WebCreationHasNoParent = HasNoField<WebCreation, "parent">;
+
+export type WorkerCreationHasNoMeta = HasNoField<WorkerCreation, "meta">;
 
 const owner = () => env.AGENT.getByName("owner");
 
@@ -489,6 +508,15 @@ it("refuses a web creation with the switch off, and an orchestrator always, writ
 
   expect(refused).toEqual({
     error: "A web session cannot be started in its own object: that switch is off.",
+  });
+
+  // An idempotency key names a storage key, so it is held to the size the other creation paths hold
+  // theirs to — refused before anything is read, switched on or off.
+  expect(await createWebSession({ requestId: "x".repeat(257) })).toEqual({
+    error: "A web session's request id is 1 to 256 characters.",
+  });
+  expect(await createWebSession({ requestId: "" })).toEqual({
+    error: "A web session's request id is 1 to 256 characters.",
   });
 
   // The worker switch does not gate it, and neither kind's switch gates the other.
