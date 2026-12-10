@@ -17,7 +17,7 @@ import { ingress } from "../src/ingress";
 import { GitHubIngress } from "../src/github-ingress";
 import type { GitHubRequest } from "../src/github-contracts";
 import { sessionObjectName } from "../src/session-home";
-import { branchFor } from "../src/workspace";
+import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PullWatches } from "../src/pull-watch";
 import type { Agent } from "../src/agent";
 
@@ -277,8 +277,12 @@ type GitHubOperation = typeof GitHubRequest.Type.operation;
 
 type ToolInput = { operation: GitHubOperation } | { command: string };
 
-/** The branch a remote worker was spawned on, as its briefing names it. */
-const spawnedBranch = (prompt: string) => prompt.match(/dolly\/session-[0-9a-f-]{36}/)?.[0];
+/**
+ * The branch a remote worker was spawned on, as its briefing names it: its own public id (a UUID),
+ * or the id of the session whose checkout it shares — a conversation id in `owner`.
+ */
+const spawnedBranch = (prompt: string) =>
+  prompt.match(/dolly\/session-[0-9a-zA-Z][0-9a-zA-Z-]*/)?.[0];
 
 /**
  * The branch the next pull request is opened from: the one a spawned worker's briefing names, and
@@ -340,18 +344,44 @@ async function createSession() {
 }
 
 /** A worker spawned into its own object through the real setting (session-home.ts). */
-async function remoteChild(content = "Open a PR") {
+async function remoteChild(
+  content = "Open a PR",
+  options: { shared?: boolean; mode?: "code" | "ask" } = {},
+) {
   await owner().setSessionObjects(true);
 
   const parent = await createSession();
 
-  // A checkout of its own, as a worker that opens a pull request has: its briefing names the branch
-  // it works on, and the claim on the pull request is only accepted for that branch.
+  // A shared worker takes the parent's checkout, so the parent needs one first: a top-level
+  // session's branch is named after its public id.
+  if (options.shared)
+    await runInDurableObject(owner(), async (agent) => {
+      const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
+
+      if (conversation === undefined) throw new Error("the parent session has no conversation");
+
+      // SAFETY: the id is read from `owner`'s own `session:` alias, which maps to a conversation.
+      const id = conversation as ConversationId;
+
+      await agent["harness"].commit(async (tx) => {
+        (await tx.doc(ConversationWorkspace, id)).config = workspaceConfig(
+          { repository, ref: "main" },
+          agent["publicIdFor"](id),
+        );
+      }, BACKGROUND_CONTEXT);
+    });
+
+  // A checkout whose branch its briefing names: its own for an isolated worker, the parent's when
+  // it shares that checkout — and the claim is accepted for either, because `owner` recorded the
+  // branch it handed the child at spawn.
   const spawned = await owner().spawnChild(parent, {
     content,
     requestId: crypto.randomUUID(),
-    isolatedWorktree: true,
     repo: repository,
+    ...(options.mode !== undefined && { mode: options.mode }),
+    // The default spawn shares the parent's checkout (coordination.ts `childWorkspace`): isolation
+    // is opted into, never assumed, so a test that forgets it exercises the shared path.
+    isolatedWorktree: options.shared !== true,
   });
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
@@ -561,8 +591,21 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
         : original(sessionPublicId, record);
   });
 
+  await runInDurableObject(child, (_, state) =>
+    state.storage.put(`session-pull-owned:${repository}#${pull.number}`, {
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+      at: Date.now(),
+    }),
+  );
   await runInDurableObject(child, (agent) =>
-    agent["recordPullOwned"](repository, pull.number, branchFor(publicId)),
+    agent["pendPullOwned"]({
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+      at: Date.now(),
+    }),
   );
 
   // Kept, not lost: the record is still pending and the alarm is armed to retry it.
@@ -720,6 +763,77 @@ it("refuses a claim for a pull request another session owns, or one that is not 
     }),
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#98`)).toBeUndefined();
+}, 60_000);
+
+it("registers a worker that shares its parent's checkout, on the parent's branch", async () => {
+  const { home, publicId } = await remoteChild("Open a PR", { shared: true });
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  const record = await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
+    state.storage.get<{ branch?: string }>(`session-pull-owned:${repository}#${pull.number}`),
+  );
+
+  // Its head is the root session's branch, which `owner` assigned at spawn — not its own.
+  expect(record?.branch).toBe(refs.get(pull.number));
+  expect(record?.branch).not.toBe(branchFor(publicId));
+}, 60_000);
+
+it("accepts the branch a spawn named, and refuses one it did not hand out", async () => {
+  const { publicId } = await remoteChild("Investigate", { shared: true });
+
+  // A pull request GitHub reports on the branch the spawn named (`feature/x`).
+  const named = 70;
+
+  refs.set(named, "feature/x");
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`child-branch:${publicId}`, [branchFor(publicId), "feature/x"]),
+  );
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: named,
+      branch: "feature/x",
+    }),
+  ).toEqual({ ok: true });
+  expect(await ownerStored(`pr-owner:${repository}#${named}`)).toBe(publicId);
+
+  // A branch nobody handed this session is refused before GitHub is asked.
+  refs.set(71, "someone/elses-branch");
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: 71,
+      branch: "someone/elses-branch",
+    }),
+  ).toMatchObject({ ok: false, retry: false });
+  expect(await ownerStored(`pr-owner:${repository}#71`)).toBeUndefined();
+}, 60_000);
+
+it("leaves a read-only worker's messages from its parent alone, and refuses automation", async () => {
+  // A remote `ask` worker with a checkout is read-only by design; it opens no pull request.
+  const { publicId } = await remoteChild("Investigate", { mode: "ask" });
+  const child = env.AGENT.getByName(sessionObjectName(publicId));
+
+  await expect
+    .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
+
+  // What the parent's `send_to_session` does, and what a review hand-off or a draft nudge does.
+  expect(
+    await child.deliver({ requestId: crypto.randomUUID(), content: "Check one more file" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await child.deliver({
+      requestId: crypto.randomUUID(),
+      content: "Finish the draft",
+      automated: true,
+    }),
+  ).toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
 }, 60_000);
 
 it("keeps a claim it gave up on unanswered, so a restart resends it", async () => {

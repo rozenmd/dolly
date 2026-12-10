@@ -214,8 +214,14 @@ export interface RemoteSessions {
    */
   deliver(
     publicId: string,
-    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
-  ): Promise<{ ok: true } | { ok: false; error: string }>;
+    message: {
+      requestId: string;
+      content: string;
+      whenBusy?: "steer" | "followUp";
+      /** Automation, which a read-only session refuses; a parent's message is not. */
+      automated?: true;
+    },
+  ): Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
   /**
    * Its state, tail and evidence, or with `stateOnly` just its state: the children list asks that
    * for each remote child it shows, so one list is a few live-task checks and no evidence scan.

@@ -735,6 +735,14 @@ const conversationIdOf = (id: string): PullOwner => (/^\d+$/.test(id) ? Number(i
  */
 const PULL_OWNED_PREFIX = "session-pull-owned:";
 
+/**
+ * The head branches `owner` handed a remote session when it spawned it: its checkout's, its own
+ * (`branchFor(publicId)`, for a repository it attaches later) and any branch a shared checkout
+ * inherited from the parent. `owner` wrote it, so a claim naming one of them is naming a branch this
+ * object gave that session, and no session can forge it.
+ */
+const childBranchKey = (publicId: string) => `child-branch:${publicId}`;
+
 const pullOwnedKey = (repository: string, number: number) =>
   `${PULL_OWNED_PREFIX}${repository.toLowerCase()}#${number}`;
 
@@ -773,6 +781,12 @@ type PullOwnedRecord = {
  * alarm. A refusal that can never converge (an ID with no home recorded here) is terminal.
  */
 type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string };
+
+/**
+ * What `deliver` answers. `permanent` marks a refusal no retry can change (a read-only session
+ * refusing automation), so a caller with an unavailable path takes it instead of retrying.
+ */
+type DeliverAnswer = { ok: true } | { ok: false; error: string; permanent?: true };
 
 /**
  * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
@@ -1011,7 +1025,7 @@ export class Agent extends DurableObject<Env> {
       // A session in its own object has no conversation here: its findings go over
       // `RemoteSessions.deliver`, which admits one input per request id.
       remote: (publicId, message) =>
-        this.deliverToRemote(publicId, { ...message, whenBusy: "followUp" }),
+        this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
       slackNotice: this.slackNoticeTask,
       comment: (review, body) =>
         Effect.flatMap(GitHub, (github) =>
@@ -1220,20 +1234,37 @@ export class Agent extends DurableObject<Env> {
           try {
             const status = await stub.status(1, true);
 
+            this.unreadableStatus.delete(publicId);
+
             return status.state === "running" ? "busy" : "available";
           } catch {
-            // Its object could not answer. That is not proof it is gone, so the rung waits for the
-            // next pass rather than escalating a healthy worker's draft to its parent.
-            return "busy";
+            // Its object could not answer. That is not proof it is gone, so the rung waits rather
+            // than escalating a healthy worker's draft — but not forever: a few passes of silence
+            // is a worker nobody can reach, and the parent should hear about it.
+            const misses = (this.unreadableStatus.get(publicId) ?? 0) + 1;
+
+            this.unreadableStatus.set(publicId, misses);
+
+            return misses >= 3 ? "unavailable" : "busy";
           }
         },
-        deliver: async (publicId, message) => (await this.deliverToRemote(publicId, message)).ok,
+        deliver: async (publicId, message) => {
+          const answer = await this.deliverToRemote(publicId, { ...message, automated: true });
+
+          return answer.ok
+            ? ("delivered" as const)
+            : answer.permanent
+              ? ("refused" as const)
+              : ("retry" as const);
+        },
       },
     );
   }
   private automations!: Automations;
   /** The earliest pending automation fire, folded into the alarm (automations.ts). */
   private automationWake: number | undefined;
+  /** Consecutive unreadable status reads per remote session (see `draftWatch`'s `available`). */
+  private readonly unreadableStatus = new Map<string, number>();
   /** Sessions on a fallback, and when each may return to its configured model (returnFromFallback). */
   private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
 
@@ -2217,6 +2248,13 @@ export class Agent extends DurableObject<Env> {
     const config = resolveRemoteIds(input.workspace, publicId);
     const prompt = resolveRemoteIds(input.prompt, publicId);
 
+    // The branches this spawn handed the child: its checkout's (its own, its parent's when the
+    // checkout is shared, or the one the spawn named). Recorded with the home, so a claim can be
+    // checked against what `owner` gave it rather than against a name the caller supplies.
+    const assigned = [...new Set([branchFor(publicId), config.workspace?.config?.branch])].filter(
+      (branch): branch is string => branch !== undefined,
+    );
+
     // The claim lives as long as the spawn does, while the parent's registry entry for the child can
     // be pruned: a create that reuses the key for different content is the same conflict the
     // registry answers, not a second child. It compares the parent's task text, not the briefing
@@ -2243,6 +2281,7 @@ export class Agent extends DurableObject<Env> {
       },
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: input.parentPublicId,
+      [childBranchKey(publicId)]: assigned,
       [HOMES_KEY]: true,
     });
 
@@ -2286,8 +2325,13 @@ export class Agent extends DurableObject<Env> {
 
   private async deliverToRemote(
     publicId: string,
-    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
-  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    message: {
+      requestId: string;
+      content: string;
+      whenBusy?: "steer" | "followUp";
+      automated?: true;
+    },
+  ): Promise<DeliverAnswer> {
     this.ownerOnly();
 
     const stub = await this.homeStub(publicId);
@@ -2536,7 +2580,14 @@ export class Agent extends DurableObject<Env> {
     const number = claim.number;
     const branch = claim.branch;
 
-    const home = await this.ctx.storage.get<string>(homeKey(publicId));
+    // One batched read: the home proves the id names this exact object, and the recorded branches
+    // are the ones the spawn handed it.
+    const recorded = await this.ctx.storage.get<string | string[]>([
+      homeKey(publicId),
+      childBranchKey(publicId),
+    ]);
+
+    const home = recorded.get(homeKey(publicId));
 
     if (home !== sessionObjectName(publicId))
       return {
@@ -2544,6 +2595,9 @@ export class Agent extends DurableObject<Env> {
         retry: false as const,
         error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
       };
+
+    const handed = recorded.get(childBranchKey(publicId));
+    const assigned = Array.isArray(handed) ? handed : [branchFor(publicId)];
 
     const key = pullOwnerKey(repository, number);
     const owner = await this.pullOwnerAt(key);
@@ -2559,19 +2613,18 @@ export class Agent extends DurableObject<Env> {
             error: `${repository}#${number} already belongs to another session.`,
           };
 
-    // A session's own branch is its public id's (`branchFor`), so a head branch names the session
-    // that opened the pull request: a claim for any other head is another session's, and refused
-    // without a read. (A session that opened one from a branch of its own choosing is not
-    // registered: the claim has to be checkable to be worth anything.)
-    if (branch !== branchFor(publicId))
-      return {
-        ok: false as const,
-        retry: false as const,
-        error: `${repository}#${number} is not on this session's own branch, so it does not own it.`,
-      };
+    // A claim is checkable when its head is a branch this object handed the session at spawn. That
+    // covers every way a worker gets a checkout: its own branch (and a repository it attached
+    // later), the one a spawn named, and the parent's when it shares that checkout — which is the
+    // default for a same-repository spawn. Any other head belongs to another session.
+    if (!assigned.includes(branch))
+      return this.refusePullOwned(
+        `${repository}#${number} is not on a branch this session was given, so it does not own it.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
 
-    // And the branch has to be that pull request's actual head, in this repository and open, so a
-    // claim is about a pull request rather than about a number: one read, remote claims only.
+    // And it has to be that pull request: open, in this repository, its head, and opened by this
+    // App's own bot — one read, on the remote claim path only.
     const verified = await this.pullHeadIs(repository, number, branch);
 
     if (verified === "unknown")
@@ -2581,12 +2634,17 @@ export class Agent extends DurableObject<Env> {
         error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
       };
 
-    if (!verified)
-      return {
-        ok: false as const,
-        retry: false as const,
-        error: `${repository}#${number} is not an open pull request of this repository on ${branch}.`,
-      };
+    if (verified === "closed")
+      return this.refusePullOwned(
+        `${repository}#${number} is not an open pull request on ${branch}.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
+
+    if (verified === "foreign")
+      return this.refusePullOwned(
+        `${repository}#${number} was not opened by this App, so it is not this session's.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
 
     // Between the check and this write another claim could have landed; keep the first owner.
     const raced = await this.pullOwnerAt(key);
@@ -2611,29 +2669,66 @@ export class Agent extends DurableObject<Env> {
     return { ok: true as const };
   }
 
+  /**
+   * A claim that cannot be checked, or does not check out, is answered `retry: false` — the session
+   * stops asking — so it is said once in the log rather than dropped in silence.
+   */
+  private refusePullOwned(
+    error: string,
+    context: { session: string; pull: string; branch: string },
+  ): PullOwnedAnswer {
+    console.warn("remote_pull_owned_refused", {
+      event: "remote_pull_owned_refused",
+      ...context,
+      error,
+    });
+
+    return { ok: false as const, retry: false as const, error };
+  }
+
+  /**
+   * What GitHub says about the pull request a claim names: `"yes"`, or why not. `"closed"` is a
+   * terminal answer (there is nothing to own, and a 404 is GitHub's own answer for a pull request
+   * that is gone), `"foreign"` is one this App did not open (a branch name is not exclusive to
+   * Dolly), and `"unknown"` is a read that failed, which is retried rather than refused.
+   */
+  private async pullHeadIs(
+    repository: string,
+    number: number,
+    branch: string,
+  ): Promise<"yes" | "closed" | "foreign" | "unknown"> {
+    const head = await Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
+        Effect.provide(this.services),
+        Effect.map((value) => ({ kind: "read" as const, value })),
+        Effect.catchTag("OperationError", (error) =>
+          Effect.succeed({
+            kind: "failed" as const,
+            // GitHub's own 404 for a pull request that is not there, versus a read that failed.
+            status: Option.getOrUndefined(
+              Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(error.details),
+            )?.status,
+          }),
+        ),
+      ),
+    ).catch(() => ({ kind: "failed" as const, status: undefined }));
+
+    if (head.kind === "failed") return head.status === 404 ? "closed" : "unknown";
+
+    const pull = head.value;
+
+    if (!pull.open || pull.ref !== branch || pull.repository !== repository.toLowerCase())
+      return "closed";
+
+    // The branch is not exclusive to Dolly: only a pull request this App's bot opened is ours.
+    return pull.author === pull.self ? "yes" : "foreign";
+  }
+
   /** The owner recorded for a pull request's key, parsed: a conversation id or a public id. */
   private async pullOwnerAt(key: string): Promise<PullOwner | undefined> {
     return Option.getOrUndefined(
       Schema.decodeUnknownOption(PullOwner)(await this.ctx.storage.get<unknown>(key)),
     );
-  }
-
-  /**
-   * Whether GitHub reports `repository#number` as an open pull request of this repository whose
-   * head is `branch`: the one read a remote session's claim costs, and what makes it a claim about
-   * that pull request rather than about a number. "unknown" when GitHub could not be read, which is
-   * not a refusal: the claim is retried.
-   */
-  private async pullHeadIs(repository: string, number: number, branch: string) {
-    const head = await Effect.runPromise(
-      Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
-        Effect.provide(this.services),
-      ),
-    ).catch(() => undefined);
-
-    if (head === undefined) return "unknown" as const;
-
-    return head.open && head.ref === branch && head.repository === repository.toLowerCase();
   }
 
   /**
@@ -2868,6 +2963,12 @@ export class Agent extends DurableObject<Env> {
     content: string;
     /** Wait for the run in flight instead of steering it. A hand-off queues, as a local one does. */
     whenBusy?: "steer" | "followUp";
+    /**
+     * Sent by automation — a review hand-off, a draft nudge — rather than by the session's parent
+     * or the owner. Only automation is refused for a read-only session: a read-only worker cannot
+     * act on it, while ordinary messages are what a read-only (`ask`) worker is for.
+     */
+    automated?: true;
   }) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -2880,19 +2981,19 @@ export class Agent extends DurableObject<Env> {
         if (!input.content.trim())
           return { ok: false as const, error: "Nothing to send (empty message)." };
 
-        // A stopped session takes no new work: this object is where its archive and read-only state
-        // live, so it is the only place that can tell, and delivering would revive it.
-        const meta = yield* attempt("session.deliver.meta", () =>
-          this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(adopted.conversation)),
-        );
-
+        // Automation is refused for a read-only session, and says so permanently: a review hand-off
+        // or a draft nudge would only be re-sent, and the caller has an unavailable path for this.
+        // An ordinary message — its parent's `send_to_session` — is what a read-only (`ask`) worker
+        // is for, and is admitted exactly as on main. Archiving lives in `owner`, so a session
+        // object cannot have an archived session to refuse.
         if (
-          meta?.archived ||
+          input.automated === true &&
           (yield* attempt("session.deliver.readonly", () => this.isReadOnly(adopted.conversation)))
         )
           return {
             ok: false as const,
-            error: "This session is archived or read-only, so it cannot take new work.",
+            permanent: true as const,
+            error: "This session is read-only, so automation cannot ask it for work.",
           };
 
         const conversation = yield* attempt("session.deliver.open", () =>
@@ -3378,28 +3479,6 @@ export class Agent extends DurableObject<Env> {
   }
 
   // ── A pull request this session opened, registered with `owner` ──
-
-  /**
-   * Tell `owner` a pull request is this session's. Everything that acts on one runs there — the
-   * review hand-off, the draft sweep and its escalation, the draft-state gate its parent and the
-   * chief read — and this object's own keys are invisible to it. Queued in storage before the send,
-   * so a restart between opening the pull request and `owner`'s answer reads the record back
-   * (`recoverPullOwned`) and resends the same claim, which `owner` records idempotently.
-   */
-  private async recordPullOwned(repository: string, number: number, branch: string) {
-    if (this.role !== "session" || this.adopted === undefined) return;
-
-    const key = pullOwnedKey(repository, number);
-    const record: PullOwnedRecord = { repository, number, branch, at: Date.now() };
-
-    try {
-      await this.ctx.storage.put(key, record);
-    } catch {
-      // A storage failure still lets this instance send it; only a restart loses it.
-    }
-
-    await this.pendPullOwned(record);
-  }
 
   /**
    * Send a claim already written to this object's storage (the open path writes it with the local

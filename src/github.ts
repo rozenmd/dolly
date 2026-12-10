@@ -4273,7 +4273,11 @@ function makeGitHub(
       : "Enable Pull request events in GitHub App settings so pull requests reach dolly, then approve installation changes";
   });
 
-  /** A pull request's state and head, read fresh. */
+  /**
+   * A pull request's state, head and author, read fresh. The author is the login that opened it and
+   * `self` is this App's own bot login, so a caller deciding whether a pull request is automation's
+   * needs no second read and no knowledge of the App's slug.
+   */
   const pullHead = Effect.fn("GitHub.pullHead")(function* (repository: string, number: number) {
     const connected = yield* read();
     const token = yield* tokenFor(connected, repository, "read");
@@ -4288,6 +4292,7 @@ function makeGitHub(
               ref: Schema.String,
               repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
             }),
+            user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
           }),
         ),
       ),
@@ -4298,6 +4303,8 @@ function makeGitHub(
       sha: pull.head.sha,
       ref: pull.head.ref,
       repository: pull.head.repo?.full_name.toLowerCase() ?? null,
+      author: pull.user?.login ?? null,
+      self: `${connected.app.slug}[bot]`,
     };
   });
 

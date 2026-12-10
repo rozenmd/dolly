@@ -124,8 +124,14 @@ export type RemoteWatch = {
   parent(publicId: string): Promise<ConversationId | undefined>;
   /** Whether the opener can take the message now, read from its own object. */
   available(publicId: string): Promise<"available" | "busy" | "unavailable">;
-  /** Deliver the rung's message there; false when its object could not take it. */
-  deliver(publicId: string, message: { requestId: string; content: string }): Promise<boolean>;
+  /**
+   * Deliver the rung's message there: "refused" when the object says it will never take it (a
+   * read-only session and automation), which is the rung moving on rather than retrying.
+   */
+  deliver(
+    publicId: string,
+    message: { requestId: string; content: string },
+  ): Promise<"delivered" | "retry" | "refused">;
 };
 
 export const DRAFT_WATCH_INTERVAL = 120_000;
@@ -413,7 +419,10 @@ export class DraftWatch {
       });
 
       // Its object could not take it: leave the watch unasked, so the next pass tries again.
-      if (!delivered) return;
+      if (delivered === "retry") return;
+
+      // It never will (a read-only session and automation): escalate rather than ask forever.
+      if (delivered === "refused") return this.advance(key, "session", now);
 
       await this.harness.commit(async (tx) => {
         const current = (await tx.doc(PullWatches)).watches[key];
