@@ -483,7 +483,7 @@ import {
   readBorrowedMcp,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
-import { sessionDirKey, sessionDirRecord, type SessionDirRecord } from "./session-directory";
+import { sessionDirKey, sessionDirRecord } from "./session-directory";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -2660,6 +2660,16 @@ export class Agent extends DurableObject<Env> {
     )
       return { error: "requestId already used with different content or model" };
 
+    // One instant for this create: the spawn claim and the directory record carry the same one.
+    const createdAt = Date.now();
+
+    // The parent as the directory can name it: a public id. `owner` addresses a session it hosts by
+    // its decimal conversation id, which is `owner`'s own name for it, so such a parent is left out
+    // of the record rather than written as an id nothing outside `owner` resolves (`child-parent:`
+    // keeps the truth for every spawn, and a later change that knows the parent's public id here
+    // fills it in for new sessions).
+    const parent = parsePublicId(input.parentPublicId);
+
     // One write: which spawn this is, where the session lives, who its parent is, and the flag the
     // routing gate reads. Everything after this point is idempotent, so a failure here leaves
     // nothing an object can't be retried into.
@@ -2669,7 +2679,7 @@ export class Agent extends DurableObject<Env> {
         ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
         parentPublicId: input.parentPublicId,
         model: input.model,
-        createdAt: Date.now(),
+        createdAt,
       },
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: input.parentPublicId,
@@ -2682,8 +2692,8 @@ export class Agent extends DurableObject<Env> {
         [sessionDirKey(publicId)]: sessionDirRecord({
           publicId,
           kind: "worker",
-          parent: input.parentPublicId,
-          createdAt: Date.now(),
+          ...(parent !== undefined && { parent }),
+          createdAt,
         }),
       }),
     });
@@ -10549,19 +10559,20 @@ export class Agent extends DurableObject<Env> {
           );
 
         const id = mintPublicId();
+        // One instant for the session: its directory record and its metadata carry the same one.
+        const createdAt = Date.now();
+
+        // The session's directory record, in the write that names the session: it describes a
+        // session that exists as of this put, and adds no storage operation of its own
+        // (session-directory.ts).
         yield* attempt("session.write", () =>
           this.ctx.storage.put({
             [`session:${id}`]: conversation.id,
             [`session-alias:${conversation.id}`]: id,
-            // The session's directory record, in the write that names the session: it describes a
-            // session that exists as of this put, and adds no storage operation of its own. The
-            // chief of staff's flag is not here: it rides the put that appoints it (`ensureChief`),
-            // so a create that fails after this cannot leave a session flagged chief
-            // (session-directory.ts).
             [sessionDirKey(id)]: sessionDirRecord({
               publicId: id,
               kind: "web",
-              createdAt: Date.now(),
+              createdAt,
               orchestrator: input.orchestrator === true,
             }),
           }),
@@ -10575,7 +10586,7 @@ export class Agent extends DurableObject<Env> {
         yield* attempt("session.metadata", () =>
           this.ctx.storage.put({
             [sessionMetadataKey(conversation.id)]: {
-              createdAt: Date.now(),
+              createdAt,
               workspaceId,
               archived: false,
               speed,
@@ -11221,43 +11232,12 @@ export class Agent extends DurableObject<Env> {
 
       if ("error" in created) return undefined;
 
-      const id = parsePublicId(created.id);
-
-      if (id === undefined) return undefined;
-
-      const dirKey = sessionDirKey(id);
-
-      // Its conversation and the directory record its create wrote: one batched read either way.
-      const stored = await this.ctx.storage.get<ConversationId | SessionDirRecord>([
-        `session:${id}`,
-        dirKey,
-      ]);
-
-      // SAFETY: `session:` holds the conversation id `createSession` wrote for this session.
-      const conversation = stored.get(`session:${id}`) as ConversationId | undefined;
+      const conversation = await this.ctx.storage.get<ConversationId>(`session:${created.id}`);
 
       if (conversation === undefined) return undefined;
 
-      // SAFETY: the key holds the record `createSession` wrote for this session.
-      const appointment = stored.get(dirKey) as SessionDirRecord | undefined;
-
       const record: ChiefRecord = { session: created.id, conversation };
-
-      // The appointment and the record's `chief` flag are one write: the flag rides the put that
-      // makes the session the chief, so no session is ever flagged chief without being it, and a
-      // create that fails before this leaves an ordinary web-app record (session-directory.ts).
-      await this.ctx.storage.put({
-        [CHIEF_KEY]: record,
-        ...(appointment?.kind === "web" && {
-          [dirKey]: sessionDirRecord({
-            publicId: id,
-            kind: "web",
-            createdAt: appointment.createdAt,
-            orchestrator: appointment.orchestrator === true,
-            chief: true,
-          }),
-        }),
-      });
+      await this.ctx.storage.put(CHIEF_KEY, record);
 
       return record;
     })().finally(() => {

@@ -4,7 +4,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
 import { agentFor, homeKey, resetSessionHomesForTests, sessionHasHome } from "../src/session-home";
 import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src/session-directory";
-import { isLocalConversationId, type PublicSessionId } from "../src/session-id";
+import {
+  isLocalConversationId,
+  mintObjectSessionId,
+  type PublicSessionId,
+} from "../src/session-id";
 import { remoteParentKey } from "../src/session-facts";
 import type { RemoteSessions } from "../src/session-remote";
 import { CHIEF_KEY } from "../src/chief";
@@ -87,15 +91,6 @@ function recordOf(publicId: PublicSessionId) {
 /** The conversation a public id names in `owner`. */
 function conversationOf(publicId: string) {
   return stored<number>("owner", `session:${publicId}`);
-}
-
-/** A session `owner` hosts, as it addresses it: its decimal conversation id, written as a string. */
-async function idInOwner(publicId: string) {
-  const conversation = await conversationOf(publicId);
-
-  if (conversation === undefined) throw new Error(`no session in owner for ${publicId}`);
-
-  return String(conversation);
 }
 
 /** A session `owner` started, through the same call the web app's composer makes. */
@@ -262,7 +257,7 @@ it("adds no storage operation to a web-app session's create", async () => {
   }).toEqual({ get: 7, put: 6, list: 0 });
 });
 
-it("flags an orchestrator and the chief of staff beside kind web, not as separate kinds", async () => {
+it("flags an orchestrator beside kind web, and writes the chief as an ordinary web-app session", async () => {
   const orchestrator = await createSession({ orchestrator: true });
 
   expect(await recordOf(asPublicId(orchestrator))).toEqual({
@@ -278,49 +273,37 @@ it("flags an orchestrator and the chief of staff beside kind web, not as separat
   if (chief === undefined) throw new Error("owner did not create a chief of staff");
 
   const id = asPublicId(chief.session);
-  const record = await recordOf(id);
+  const recordKey = sessionDirKey(id);
+  const writes = spies.put.mock.calls;
 
-  expect(record).toEqual({
+  // The chief of staff is a web-app session and nothing more: one put writes its record, with the
+  // session and its alias, and it carries no flag of its own (`chief:session` names the chief).
+  expect(writes.map(putKeys).filter((keys) => keys.includes(recordKey))).toEqual([
+    [`session:${id}`, `session-alias:${chief.conversation}`, recordKey],
+  ]);
+
+  expect(
+    writtenRecord(
+      writes.find((call) => putKeys(call).includes(`session:${id}`))!,
+      recordKey,
+    ),
+  ).toEqual({ home: "owner", kind: "web", createdAt: expect.any(Number) });
+
+  // Creating the chief reads no directory record, and its appointment (`chief:session`) writes only
+  // that key: the record is written once and never read. (Checked before the storage assertions
+  // below, whose own reads the spy would count too.)
+  expect(spies.get.mock.calls.map(getKeys).filter((keys) => keys.includes(recordKey))).toEqual([]);
+  expect(writes.map(putKeys).filter((keys) => keys.includes(CHIEF_KEY))).toEqual([[CHIEF_KEY]]);
+
+  expect(await recordOf(id)).toEqual({
     home: "owner",
     kind: "web",
     createdAt: expect.any(Number),
-    chief: true,
   });
-  expect(Object.keys(record ?? {}).sort()).toEqual(["chief", "createdAt", "home", "kind"]);
-
-  // The create writes an ordinary web-app record; the flag is added in the put that appoints the
-  // chief (`chief:session`), keeping the instant the create wrote. Two keys in that put, not a
-  // third write, and never a session flagged chief without being it.
-  const writes = spies.put.mock.calls;
-  const recordKey = sessionDirKey(id);
-
-  expect(writes.map(putKeys).filter((keys) => keys.includes(recordKey))).toEqual([
-    [`session:${id}`, `session-alias:${chief.conversation}`, recordKey],
-    [CHIEF_KEY, recordKey],
-  ]);
-
-  const created = writtenRecord(
-    writes.find((call) => putKeys(call).includes(`session:${id}`))!,
-    recordKey,
-  );
-
-  const appointed = writtenRecord(
-    writes.find((call) => putKeys(call).includes(CHIEF_KEY))!,
-    recordKey,
-  );
-
-  if (created === undefined || appointed === undefined) throw new Error("no record was written");
-
-  // Between the two puts the session is an ordinary web-app session: only the appointment makes it
-  // the chief, so a create that never finishes cannot leave one flagged.
-  expect(created).toEqual({ home: "owner", kind: "web", createdAt: expect.any(Number) });
-  expect(appointed).toEqual({ ...created, chief: true });
-
-  // The appointment reads the conversation and the record in one batched get: no extra operation.
-  expect(spies.get.mock.calls.map(getKeys)).toContainEqual([`session:${id}`, recordKey]);
+  expect(Object.keys((await recordOf(id)) ?? {}).sort()).toEqual(["createdAt", "home", "kind"]);
 });
 
-it("writes a spawned worker's record in the put that records its home, with its parent", async () => {
+it("writes a spawned worker's record in the put that records its home", async () => {
   mockFetch(async () => answer("Answered from my own object"));
 
   await owner().setSessionObjects(true);
@@ -332,15 +315,11 @@ it("writes a spawned worker's record in the put that records its home, with its 
   const home = sessionObjectNameOf(spawned.id);
   const record = await recordOf(id);
 
-  // The parent as the spawn recorded it (`child-parent:`): `owner` addresses a session it hosts by
-  // its conversation id, so a web-app parent is a decimal id here.
-  expect(record).toEqual({
-    home,
-    kind: "worker",
-    parent: await idInOwner(parent),
-    createdAt: expect.any(Number),
-  });
-  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "parent"]);
+  // This parent is a session `owner` hosts, which `owner` addresses by its decimal conversation id:
+  // that id is private to `owner`, so the directory leaves the parent out rather than write an id
+  // nothing outside `owner` can resolve (`child-parent:` keeps it).
+  expect(record).toEqual({ home, kind: "worker", createdAt: expect.any(Number) });
+  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind"]);
 
   // The record's home is the object `home:` names for the session, so the two cannot disagree.
   expect(await owner().homeOf(spawned.id)).toBe(home);
@@ -354,6 +333,42 @@ it("writes a spawned worker's record in the put that records its home, with its 
   expect(naming).toHaveLength(1);
   expect(naming[0]).toContain(sessionDirKey(id));
   expect(naming[0]).toContain(remoteParentKey(spawned.id));
+}, 30_000);
+
+it("names the parent when the spawn recorded a public id for it", async () => {
+  mockFetch(async () => answer("Answered for a parent with a public id"));
+
+  await owner().setSessionObjects(true);
+
+  // A spawn from a session object records that object's public id as the parent: the one form of
+  // parent id the directory can carry.
+  const parent = mintObjectSessionId();
+
+  const created = await remote((sessions) =>
+    sessions.create({
+      spawnKey: crypto.randomUUID(),
+      parentPublicId: parent,
+      model: MODEL,
+      prompt: "Do the thing",
+      requestId: crypto.randomUUID(),
+      workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "A child" },
+      mode: "code",
+      depth: 0,
+    }),
+  );
+
+  if ("error" in created) throw new Error(`spawn refused: ${created.error}`);
+
+  const id = asPublicId(created.publicId);
+  const record = await recordOf(id);
+
+  expect(record).toEqual({
+    home: sessionObjectNameOf(created.publicId),
+    kind: "worker",
+    parent,
+    createdAt: expect.any(Number),
+  });
+  expect(Object.keys(record ?? {}).sort()).toEqual(["createdAt", "home", "kind", "parent"]);
 }, 30_000);
 
 it("keeps a worker's record when adoption fails, and the retry converges on it", async () => {
@@ -387,7 +402,6 @@ it("keeps a worker's record when adoption fails, and the retry converges on it",
   expect(record).toEqual({
     home: sessionObjectNameOf(id),
     kind: "worker",
-    parent: await idInOwner(parent),
     createdAt: expect.any(Number),
   });
 
@@ -411,8 +425,8 @@ it("writes no second record for a retried spawn, and keeps the instant the first
   const id = asPublicId(first.id);
 
   expect(await recordOf(id)).toMatchObject({
+    home: sessionObjectNameOf(first.id),
     kind: "worker",
-    parent: await idInOwner(parent),
     createdAt: expect.any(Number),
   });
 

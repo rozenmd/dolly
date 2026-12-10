@@ -15,7 +15,7 @@ import { test } from "node:test";
 
 const MODULE = "src/session-directory.ts";
 
-const source = execFileSync("git", ["ls-files", "src"], { encoding: "utf8" })
+const sources = execFileSync("git", ["ls-files", "src"], { encoding: "utf8" })
   .split("\n")
   .filter((file) => file !== "" && file !== MODULE);
 
@@ -25,18 +25,18 @@ test("no module but the write sites names the session directory", () => {
   // Nothing outside the write sites may import the module, and nobody may spell the key out: a
   // reader would have to do one of the two.
   assert.deepEqual(
-    source.filter((file) => read(file).includes('"./session-directory"')),
+    sources.filter((file) => read(file).includes('"./session-directory"')),
     ["src/agent.ts"],
     "only src/agent.ts writes a session directory record; a reader is a change of its own",
   );
   assert.deepEqual(
-    source.filter((file) => read(file).includes("session-dir:")),
+    sources.filter((file) => read(file).includes("session-dir:")),
     [],
     "the key is built only by sessionDirKey, in src/session-directory.ts",
   );
 });
 
-test("owner writes one record at each of the three creates, and flags the chief once", () => {
+test("owner builds the key only inside the puts that make a session exist", () => {
   const agent = read("src/agent.ts");
 
   assert.deepEqual(
@@ -45,24 +45,34 @@ test("owner writes one record at each of the three creates, and flags the chief 
       .split(",")
       .map((name) => name.trim())
       .sort(),
-    ["sessionDirKey", "sessionDirRecord", "type SessionDirRecord"],
-    "the only import is the key helper, the encoder and the record's type, never a reader",
+    ["sessionDirKey", "sessionDirRecord"],
+    "the only import is the key helper and the encoder, never a reader",
   );
 
   // startSession (a web-app session, including an orchestrator), devSeed and createRemoteChild: the
-  // three puts that already make a session exist. The fourth site is `ensureChief`, which adds the
-  // chief of staff's flag in the put that appoints it. A fifth means a new write path (or a
+  // three puts that already make a session exist. A fourth use means a new write path (or a
   // reader), which this change does not have.
-  assert.equal(
-    agent.match(/sessionDirKey\(/g)?.length,
-    4,
-    "four write sites build the key, each for a put that already happens",
-  );
-  assert.equal(
-    agent.match(/sessionDirRecord\(/g)?.length,
-    4,
-    "four write sites encode a record: three creates and the chief's appointment",
-  );
+  assert.equal(agent.match(/sessionDirKey\(/g)?.length, 3, "three write sites build the key");
+  assert.equal(agent.match(/sessionDirRecord\(/g)?.length, 3, "three write sites encode a record");
+
+  // And every use of the key is inside a `storage.put(...)` batch: the storage call that most
+  // recently started before it is a put, never a get, a list or a delete. This is what tells a
+  // write from a read, which a count alone cannot.
+  for (const match of agent.matchAll(/sessionDirKey\(/g)) {
+    const before = agent.slice(0, match.index);
+    const put = before.lastIndexOf("storage.put(");
+
+    const read = Math.max(
+      before.lastIndexOf("storage.get("),
+      before.lastIndexOf("storage.list("),
+      before.lastIndexOf("storage.delete("),
+    );
+
+    assert.ok(
+      put > read,
+      "every sessionDirKey use is inside a storage.put batch, never a read of the record",
+    );
+  }
 });
 
 test("the module can only encode: it reads no storage and exports no reader", () => {
