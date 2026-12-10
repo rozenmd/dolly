@@ -1671,6 +1671,45 @@ describe("Worker routes through a real Agent object", () => {
     expect(await missing.json()).toEqual({ error: "Session not found" });
   });
 
+  it("answers a row from an adopted object before it has pushed any facts", async () => {
+    await signIn();
+    await connectOpenAI();
+
+    const publicId = mintPublicId();
+    const name = sessionObjectName(publicId);
+
+    // The records a spawn writes, and nothing else: the home, the parent it reports to and the
+    // gate's flag. No `remote-facts:` — the object has not pushed, so `owner` has no row at all.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put({
+        [homeKey(publicId)]: name,
+        [remoteParentKey(publicId)]: "parent-session",
+        "homes:any": true,
+      }),
+    );
+
+    // `adopt` is the object's own entry point; the facts push starts at `published`, which this
+    // does not call.
+    await bindings.AGENT.getByName(name).adopt({
+      publicId,
+      spawnKey: crypto.randomUUID(),
+      model: "gpt-6-luna",
+    });
+
+    expect(await owner().remoteFact(publicId)).toBeUndefined();
+
+    const response = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+    // The object answers from the conversation it adopted: the 404 the route gave until the first
+    // push is gone the moment the session is adopted, and `owner`'s copy of the id (a local
+    // conversation, if any) is still never the answer.
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: publicId });
+
+    // ...and it answered nothing from `owner`'s stored facts: there still are none.
+    expect(await owner().remoteFact(publicId)).toBeUndefined();
+  });
+
   it("answers not-found for a write inside the gate's five-second window, touching no conversation", async () => {
     await signIn();
     await connectOpenAI();

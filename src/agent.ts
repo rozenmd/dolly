@@ -1927,6 +1927,12 @@ export class Agent extends DurableObject<Env> {
    * `owner`'s answer for the fields of this session's sidebar row it alone decides (`RowOrigin`), or
    * the ask in flight. Asked once per instance, kept in memory and never written: `buildOwnRow`
    * reads it on every row request and `owner` is re-asked only by a later instance.
+   *
+   * All three inputs are written once today — `child-parent:` when `owner` mints the home, the chief
+   * record when the chief of staff is created, the parent's `session-meta.workspaceId` when that
+   * session starts — so a cached answer cannot go stale. A future feature that re-parents a session
+   * or moves it between workspaces must invalidate this (a push from `owner`, or a version this
+   * object compares), or this route will describe the row it asked about.
    */
   private rowOriginCopy?: Promise<RowOrigin>;
 
@@ -2596,7 +2602,8 @@ export class Agent extends DurableObject<Env> {
    * decide. Undefined when nothing was pushed for it.
    *
    * This was the per-session route's answer (`/api/sessions/:id/row`) until the route moved to the
-   * object that hosts the session; it is kept as that path's reference answer, and `remoteRowAtOrigin`
+   * object that hosts the session; nothing in production calls it now. It is kept as that path's
+   * reference answer — the parity test compares the object's answer with it — and `remoteRowAtOrigin`
    * is the one function both apply, so the two cannot describe different rows.
    */
   async remoteSessionRow(id: string) {
@@ -5285,6 +5292,10 @@ export class Agent extends DurableObject<Env> {
    * (`rowOrigin` above). The object asks once per instance, for `GET /api/sessions/:id/row`, and
    * keeps the answer in memory; `owner` itself reads the same fields when it applies them to a
    * pushed row (`remoteSessionRow`).
+   *
+   * The local implementation of `OwnerServices.rowOrigin` (`localOwnerServices`) reaches `rowOrigin`
+   * directly and is unreachable in practice: only a session object borrows it, and `owner` answers
+   * this route for its own sessions by building the row itself.
    */
   async ownerRowOrigin(publicId: string): Promise<RowOrigin> {
     this.ownerOnly();
@@ -12219,10 +12230,14 @@ export class Agent extends DurableObject<Env> {
    *
    * Masked exactly as `owner` masks a push before storing it (`redactRowFacts`): the builder only
    * masks what it reads through its secrets (a title, a status line, the activity), so the
-   * repository, the ref and a cached pull summary are masked here and nowhere else. The list is the
-   * one borrow the two-second facts push uses (`pollingTitleSecrets`), never a per-request RPC, so a
-   * credential rotated in the last minute can appear on this route until the borrow refreshes (see
-   * the PR's limits), where `owner` re-redacts a push with its own fresh list.
+   * repository, the ref and a cached pull summary are masked here and nowhere else.
+   *
+   * The list is `titleSecrets`, read at the moment of the response — the same list `owner` reads to
+   * mask a push — and not the minute-long borrow the facts push uses (`pollingTitleSecrets`). A
+   * borrow taken before a value was saved as a secret would serve that value in the clear while
+   * `owner`'s copy of the same row is masked: `titleSecrets` in a session object is always a fresh
+   * read (it has no writers, so no cache to keep), and this is the one call to `owner` a row request
+   * makes. The borrow would remove it and re-open that window, which is why the route pays it.
    */
   private async buildOwnRow(raw: string): Promise<SavedSession | undefined> {
     const adopted = this.adopted;
@@ -12241,7 +12256,7 @@ export class Agent extends DurableObject<Env> {
 
     const origin = await this.ownRowOrigin(adopted.publicId);
 
-    return remoteRowAtOrigin(this.redactRowFacts(facts, await this.pollingTitleSecrets()), origin);
+    return remoteRowAtOrigin(this.redactRowFacts(facts, await this.titleSecrets()), origin);
   }
 
   /**
@@ -12252,9 +12267,8 @@ export class Agent extends DurableObject<Env> {
    * Asked once per object instance and kept in memory — never stored: none of it is a secret, but it
    * is `owner`'s record rather than this object's, so nothing but the answer travels. A failed ask
    * is not remembered, so the next request asks again rather than serving a row without its parent.
-   * The answer is not re-read for the instance's life, so a session re-parented in the sidebar, or a
-   * chief of staff changed after this object last asked, is seen by `owner`'s list at once and by
-   * this route on the object's next instance (see the PR's limits).
+   * None of the three inputs changes today (see `rowOriginCopy`), so the one answer is right for the
+   * instance's life; a re-parent or a workspace move added later has to invalidate it.
    */
   private ownRowOrigin(publicId: string): Promise<RowOrigin> {
     if (this.rowOriginCopy === undefined) {

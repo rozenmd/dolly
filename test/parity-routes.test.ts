@@ -316,6 +316,120 @@ it("masks the row fields only owner's facts sanitizer masks", async () => {
 }, 60_000);
 
 /**
+ * What the route answers when it cannot read the secret list, which is the one thing that must never
+ * be served stale *and* unmasked: it fails closed. `titleSecrets` in a session object is a read from
+ * `owner` (`ownerServices.secrets`), so a broken control plane fails the row read rather than serving
+ * a row whose title was never masked — the same 502 every other route answers when its operation
+ * fails, and no body that could carry the title.
+ */
+it("fails closed when owner's secret list cannot be read", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    // The object's secret list is a read from `owner` (`ownerServices.secrets`), so this is the
+    // failure the route has to survive: an unavailable control plane, not a missing key.
+    await runInDurableObject(ownerStub(), async (agent) => {
+      agent["ownerSecrets"] = () => {
+        throw new Error("owner is unavailable");
+      };
+    });
+
+    const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+    const body = await response.text();
+
+    expect(response.status).toBe(502);
+    expect(body).not.toContain("Say hello");
+    expect(JSON.parse(body)).toEqual({ error: "Request failed; check Worker logs" });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
+ * The list a row is masked with has to be the one `owner` has now, not the one the object borrowed a
+ * minute ago for its facts push.
+ *
+ * The title carries a plain token while nobody holds it as a secret. `owner` then saves that token
+ * as a credential, and the next push is masked with it on receipt — so `owner`'s copy of the row is
+ * masked. A route that masked with the object's warm borrow (taken before the credential existed)
+ * would serve the token in the clear, which is the one difference a deep link could show against the
+ * sidebar.
+ */
+it("masks a row with the secrets owner has now, not the borrow it took a minute ago", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    const secret = "value-saved-as-a-credential-later";
+
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    // The title carries the value while it is not a secret: nothing masks it yet.
+    const titled = await home.route("PUT", `/api/sessions/${home.publicId}/title`, {
+      title: `Investigation of ${secret}`,
+    });
+
+    expect(titled.status).toBe(200);
+
+    await expect
+      .poll(async () => (await ownerStub().remoteFact(home.publicId))?.row.title, {
+        timeout: 30_000,
+        interval: 100,
+      })
+      .toBe(`Investigation of ${secret}`);
+
+    // The object's borrow for its facts push is warm by now (it pushed for the rename). Saving the
+    // value as an api-key credential puts it in `owner`'s list — and not in that warm borrow. The
+    // invalidation is the half of a save that keeps `owner`'s own list current (redaction-secrets.ts):
+    // a credential is written through `Credentials`, which calls it, so writing storage directly has
+    // to do it here.
+    await runInDurableObject(ownerStub(), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+
+      agent["redaction"]?.invalidate();
+    });
+
+    // One more change so `owner` re-masks a push with its new list: its copy of the row is masked.
+    const archived = await home.route("PUT", `/api/sessions/${home.publicId}`, { archived: true });
+
+    expect(archived.status).toBe(200);
+
+    await expect
+      .poll(async () => (await ownerStub().remoteFact(home.publicId))?.row.title, {
+        timeout: 30_000,
+        interval: 100,
+      })
+      .toBe("Investigation of [redacted]");
+
+    const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+    expect(response.status).toBe(200);
+
+    const body = await response.text();
+
+    expect(body).not.toContain(secret);
+    expect(JSON.parse(body)).toMatchObject({ title: "Investigation of [redacted]" });
+    // Field for field what `owner` answers for the same session: masked, with the current list.
+    expect(JSON.parse(body)).toEqual(
+      JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
+    );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
  * A chief of staff's child: the one row where `owner` decides something from a record the object
  * cannot see — its parent is the chief, so its row is a delegation rather than an automatic review
  * and it keeps a workspace of its own instead of joining the chief's (`RowOrigin`'s `chiefChild`).
@@ -344,11 +458,23 @@ it("answers a chief's child row from its own workspace, as owner does", async ()
     // SAFETY: the parent's conversation id is the number `createSession` minted (a Pi conversation).
     const chiefConversation = Number(home.parentConversation()) as ConversationId;
 
-    await runInDurableObject(home.stub, async (_, state) => {
+    await runInDurableObject(home.stub, async (agent) => {
       const key = sessionMetadataKey(childConversation);
-      const metadata = (await state.storage.get<SessionMetadata>(key)) ?? {};
+      const metadata = (await agent["ctx"].storage.get<SessionMetadata>(key)) ?? {};
 
-      await state.storage.put(key, { ...metadata, workspaceId: ownWorkspace });
+      await agent["ctx"].storage.put(key, { ...metadata, workspaceId: ownWorkspace });
+
+      // A read-only checkout, as a review delegation has: the worker's own build marks that as an
+      // automatic review, because it cannot see that its parent is the chief of staff.
+      await agent["harness"].commit(async (tx) => {
+        const doc = await tx.doc(ConversationWorkspace, childConversation);
+
+        doc.config = workspaceConfig(
+          { repository: "octocat/project", ref: "main" },
+          home.sandboxName(),
+          { readOnly: true },
+        );
+      }, BACKGROUND_CONTEXT);
     });
 
     const chief: ChiefRecord = { session: home.parent, conversation: chiefConversation };
@@ -367,7 +493,11 @@ it("answers a chief's child row from its own workspace, as owner does", async ()
 
     expect(response.status).toBe(200);
 
-    const row = await response.json<{ parentId?: string; workspaceId?: string }>();
+    const row = await response.json<{
+      automation?: string;
+      parentId?: string;
+      workspaceId?: string;
+    }>();
 
     // The chief's child, with a workspace of its own. The parent's recorded workspace is what the
     // other branch of `remoteRowAtOrigin` would have joined instead (`parentWorkspaceId`, falling
@@ -383,6 +513,9 @@ it("answers a chief's child row from its own workspace, as owner does", async ()
     expect(row.parentId).toBe(home.parent);
     expect(row.workspaceId).toBe(ownWorkspace);
     expect(row.workspaceId).not.toBe(chiefWorkspace);
+    // The review marker a read-only worker's own build sets is not on a chief's delegation, exactly
+    // as `owner` answers for a local one (`test/chief.test.ts`).
+    expect(row.automation).toBeUndefined();
     // And field for field what `owner` answers for the same session.
     expect(JSON.parse(JSON.stringify(row))).toEqual(
       JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
@@ -407,6 +540,23 @@ forEachHome(
     home.script(scripted([{ say: "Hello from the worker" }]));
 
     await home.start("Say hello", { answer: "Hello from the worker" });
+
+    // A read-only checkout with a repository: what makes a worker's row an automatic review, which
+    // is a row field the route decides (`remoteRowAtOrigin`), so both homes must answer it.
+    await runInDurableObject(home.stub, async (agent) => {
+      // SAFETY: the session this home hosts is one Pi conversation id (owner's own in `owner`).
+      const conversation = Number(home.localConversationId()) as ConversationId;
+
+      await agent["harness"].commit(async (tx) => {
+        const doc = await tx.doc(ConversationWorkspace, conversation);
+
+        doc.config = workspaceConfig(
+          { repository: "octocat/project", ref: "main" },
+          home.sandboxName(),
+          { readOnly: true },
+        );
+      }, BACKGROUND_CONTEXT);
+    });
 
     const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
 
@@ -435,6 +585,7 @@ forEachHome(
       parentId: named(row.parentId),
       workspaceId: row.workspaceId ?? null,
       joinsParentWorkspace: row.workspaceId !== undefined && row.workspaceId === parentWorkspace,
+      repository: row.repository,
       automation: row.automation ?? null,
       archived: row.archived ?? null,
       kept: row.kept ?? null,
@@ -451,7 +602,10 @@ forEachHome(
         // The parent's own recorded workspace, which both homes resolve to the same UUID shape.
         workspaceId: "<id>",
         joinsParentWorkspace: true,
-        automation: null,
+        repository: "octocat/project",
+        // A read-only worker under a parent that is not the chief is an automatic review, whichever
+        // object builds the row.
+        automation: "review",
         archived: false,
         kept: null,
         running: false,
