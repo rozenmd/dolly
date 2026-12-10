@@ -30,8 +30,10 @@ export type SessionFacts = {
   seq: number;
   /**
    * Its list row, exactly as `buildSessionRow` builds it (already redacted by its own object,
-   * which borrows `owner`'s secrets). `owner` keeps the row's content and overrides `id`,
-   * `running`, `activity` and `parentId` from its own records.
+   * which borrows `owner`'s secrets). It is not served as it stands: `remoteRow` and
+   * `remoteRowAtOrigin` apply the fields only `owner` decides on top of it — `id`, `running`,
+   * `activity`, `parentId`, the workspace the row joins, and a chief delegation's missing
+   * automatic-review marker — on both the push path and the object's own row route.
    */
   row: SavedSession;
   /** Its object has live, non-background work: the running dot. */
