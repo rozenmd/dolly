@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
-import { expect, it, vi } from "vite-plus/test";
+import { afterAll, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -61,23 +61,11 @@ export const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.
 /** The refresh token every scenario's seeded credential carries. */
 export const REFRESH = "test-refresh";
 
-/** What one model request tells a scenario: the tools it offered and the tool results it saw. */
-type ModelRequest = { readonly tools: readonly string[]; readonly outputs: readonly string[] };
+/** What one model request tells a scenario: the tool results it saw. */
+type ModelRequest = { readonly outputs: readonly string[] };
 
-/** The two fields of a Codex Responses request a scenario reads; everything else is ignored. */
-const ModelRequestBody = Schema.fromJsonString(
-  Schema.Struct({
-    tools: Schema.optional(Schema.Array(Schema.Struct({ name: Schema.optional(Schema.String) }))),
-    input: Schema.optional(
-      Schema.Array(
-        Schema.Struct({
-          type: Schema.optional(Schema.String),
-          output: Schema.optional(Schema.String),
-        }),
-      ),
-    ),
-  }),
-);
+/** A JSON object, decoded from a response-body string. */
+const JSON_OBJECT = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
 
 /** The control plane: the object that hosts every session today. */
 export const ownerStub = () => env.AGENT.getByName("owner");
@@ -253,11 +241,6 @@ export class Home {
       .filter((text) => text.length > 0);
   }
 
-  /** The tool names the session offered the model on its first request. */
-  offeredTools(): string[] {
-    return [...(this.requests.at(0)?.tools ?? [])].sort();
-  }
-
   /** The tool results the model was handed, as the raw output the provider sent back. */
   toolOutputs(): string[] {
     return this.requests.flatMap((request) => request.outputs);
@@ -297,15 +280,53 @@ export class Home {
       .toBe(this.publicId);
 
     // A session object pushes its facts on a coalesced timer (REMOTE_FACTS_COALESCE_MS, 250 ms), so
-    // a row that exists can still be the one before the change under test: read it again once the
-    // push its run scheduled has drained.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // a row that exists can still be the one before the change under test. Poll until two
+    // consecutive reads agree rather than sleeping a fixed time: the settled row is the fact, and a
+    // slower runner needs no longer sleep.
+    let previous = latest;
+    let stable = 0;
 
-    const settled = (await this.readRow()) ?? latest;
+    for (let attempt = 0; attempt < 60 && stable < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
 
-    if (settled === undefined) throw new Error(`no sidebar row for ${this.publicId}`);
+      const next = await this.readRow();
 
-    return settled;
+      if (next === undefined) continue;
+
+      stable =
+        previous !== undefined && JSON.stringify(next) === JSON.stringify(previous)
+          ? stable + 1
+          : 0;
+      previous = next;
+    }
+
+    if (previous === undefined) throw new Error(`no sidebar row for ${this.publicId}`);
+
+    return previous;
+  }
+
+  /**
+   * Forget the pull requests this scenario opened, in `owner` and in the object that hosts the
+   * session.
+   *
+   * An opened pull request arms a draft sweep in `owner` (`draft-watch:next`, plus the `pr-owner:`
+   * records it walks). Left behind, the sweep runs on `owner`'s next wake — a later test's reset —
+   * and fails there for want of the App this scenario lent, which reads as a fault in that test.
+   * The scenario reads the records it came for first, then clears this work and its alarm.
+   */
+  async clearPullRequestWork(): Promise<void> {
+    for (const stub of [this.stub, this.owner]) {
+      await runInDurableObject(stub, async (_, state) => {
+        for (const prefix of ["pr-owner:", "session-created-pr:"]) {
+          for (const key of (await state.storage.list({ prefix })).keys()) {
+            await state.storage.delete(key);
+          }
+        }
+
+        await state.storage.delete("draft-watch:next");
+        await state.storage.deleteAlarm();
+      });
+    }
   }
 
   /** The key-value keys of the object that hosts the session. */
@@ -405,6 +426,12 @@ export class Home {
         ),
       );
 
+      const createdPr = (
+        await state.storage.list({ prefix: `session-created-pr:${this.publicId}` })
+      ).size;
+
+      const draftWatch = await state.storage.get("draft-watch:next");
+
       return {
         papercuts,
         credentials: Object.fromEntries(
@@ -415,6 +442,10 @@ export class Home {
         ),
         mcpServers: Object.keys(servers ?? {}).sort(),
         pullOwners,
+        // The record that the session opened a pull request, and the draft sweep's deadline: both
+        // are `owner`'s, and both are lost when the session runs in its own object.
+        createdPr: createdPr > 0,
+        draftWatch: draftWatch !== undefined,
         home,
         facts:
           facts === undefined
@@ -460,6 +491,8 @@ export type OwnerView = {
   };
   readonly mcpServers: readonly string[];
   readonly pullOwners: { readonly [key: string]: string };
+  readonly createdPr: boolean;
+  readonly draftWatch: boolean;
   readonly home: string | undefined;
   readonly facts: { title: string; running: boolean; id: string } | null;
 };
@@ -499,6 +532,10 @@ export function forEachHome(
   } = {},
 ) {
   const observations = new Map<ParityHome, Observation>();
+
+  // Leave the isolate as cold as the scenarios found it: the routing gate caches answers for the
+  // module's life, and a later file must not inherit a warm "homes exist" from these.
+  afterAll(resetSessionHomesForTests);
 
   for (const home of ["owner", "session-object"] as const) {
     it(`${name} [${home}]`, async () => {
@@ -591,21 +628,29 @@ function modelUrl(input: RequestInfo | URL): string | undefined {
  * A `Request`'s body is never read here: the provider runs inside a Durable Object, and reading a
  * stream it owns from a fetch stub fails with "Cannot perform I/O on behalf of a different Durable
  * Object". The provider passes a JSON string, so nothing is lost.
+ *
+ * The request carries no tool list (checked on this code path): the harness keeps its toolset to
+ * itself, so whether a tool is offered is observed where a call meets it — an unknown tool is
+ * refused with "Tool <name> is not available".
  */
 function requestFacts(init: RequestInit | undefined): ModelRequest {
   const text = init?.body;
-  const empty = { tools: [], outputs: [] };
 
-  if (!Schema.is(Schema.String)(text)) return empty;
+  if (!Schema.is(Schema.String)(text)) return { outputs: [] };
 
-  const body = Option.getOrUndefined(Schema.decodeUnknownOption(ModelRequestBody)(text));
+  const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(text));
 
-  if (body === undefined) return empty;
+  if (parsed === undefined) return { outputs: [] };
+
+  const input = parsed["input"];
 
   return {
-    tools: (body.tools ?? []).flatMap((tool) => (tool.name === undefined ? [] : [tool.name])),
-    outputs: (body.input ?? []).flatMap((item) =>
-      item.type === "function_call_output" && item.output !== undefined ? [item.output] : [],
+    outputs: (isJsonArray(input) ? input : []).flatMap((item) =>
+      isJsonObject(item) &&
+      item["type"] === "function_call_output" &&
+      Schema.is(Schema.String)(item["output"])
+        ? [item["output"]]
+        : [],
     ),
   };
 }
@@ -662,7 +707,9 @@ export function normalise(home: Home, observation: Observation): Observation {
 
       const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-      if (result.trim() === id) result = name;
+      // A whole-value id is replaced only for an id that is not a bare number: `owner` names a
+      // local session by a small integer, and a count that happens to equal it is not that session.
+      if (result.trim() === id && !/^\d+$/.test(id)) result = name;
       else
         result = result
           .replace(new RegExp(`\`${escaped}\``, "g"), `\`${name}\``)

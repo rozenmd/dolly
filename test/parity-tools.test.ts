@@ -14,7 +14,7 @@ import { expiredCredential, forEachHome, Home, messageText, scripted } from "./p
  * session's own, never the object's colliding local id) and `send_to_session` (the parent's
  * transcript is written by `owner`, so a report from an adopted worker has to reach it too).
  *
- * GitHub and MCP live in test/parity-github.test.ts: each is one more outbound protocol to fake.
+ * GitHub and MCP live in test/parity-services.test.ts: each is one more outbound protocol to fake.
  */
 
 forEachHome(
@@ -44,22 +44,20 @@ forEachHome(
     };
   },
   {
-    expectedGap: () => ({
-      reason:
-        "the papercuts tool writes the store of the object it runs in (agent.ts constructs `new Papercuts(this.rows.sql)` per object and the tool calls `this.papercuts.log`), so a session object logs into its own SQLite and owner's papercut store never sees it",
-      expect: {
-        results: [{ tool: "papercuts", isError: false, text: '{"id":"<id>"}' }],
-        ownerPapercuts: [],
-      },
-    }),
-    baseline: (observation) =>
+    // No gap: since #306 the papercut store is `owner`'s whichever object logs the entry. The
+    // baseline pins both halves: the tool answered, and the entry is in `owner`'s store.
+    baseline: (observation) => {
+      expect(observation.results).toEqual([
+        { tool: "papercuts", isError: false, text: '{"id":"<id>"}' },
+      ]);
       expect(observation.ownerPapercuts).toEqual([
         {
           message: "Parity scenario: a worker logged this papercut",
           resolved: false,
           area: "repo-tooling",
         },
-      ]),
+      ]);
+    },
   },
 );
 
@@ -113,18 +111,8 @@ forEachHome(
     };
   },
   {
-    expectedGap: () => ({
-      reason:
-        "a session object borrows owner's credentials read-only (BorrowedCredentials.modify in owner-services.ts throws `Not available in a session object yet`), so an OAuth refresh inside a session object fails the run and owner's stored token is never rotated",
-      expect: {
-        answers: [],
-        failures: [
-          "Credential store modify failed for openai: Not available in a session object yet",
-        ],
-        // Owner's own read path rotated the token even here: the gap is the run, not the token.
-        credential: { rotated: true, usable: true },
-      },
-    }),
+    // No gap: since #306 a session object refreshes the owner's credential through owner, and the
+    // run answers on the rotated token. The baseline pins all three facts.
     baseline: (observation) => {
       expect(observation.answers).toEqual(["Answered on a refreshed credential"]);
       expect(observation.failures).toEqual([]);
@@ -159,7 +147,10 @@ forEachHome(
   {
     // No gap: an adopted session's title change does reach `owner`'s row, through the facts its
     // object pushes (session-facts.ts). This scenario is the proof that it keeps doing so.
-    baseline: (observation) => expect(observation.title).toBe("Parity title"),
+    baseline: (observation) => {
+      expect(observation.results).toEqual([{ tool: "retitle_session", isError: false }]);
+      expect(observation.title).toBe("Parity title");
+    },
   },
 );
 
@@ -202,6 +193,14 @@ forEachHome(
     // writes into the sandbox named by its public id, never the integer its own object happens to
     // share with the parent. The scenario fails if that stops holding.
     baseline: (observation) => {
+      expect(observation.results).toEqual([
+        {
+          tool: "write_file",
+          isError: false,
+          text: '{"path":"/workspace/notes.txt","created":true,"added":1,"removed":0}',
+        },
+        { tool: "read_file", isError: false, text: "parity\n" },
+      ]);
       expect(observation.ownSandbox).toBe("parity\n");
       expect(observation.parentSandbox).toBeNull();
     },

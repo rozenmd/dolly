@@ -133,17 +133,21 @@ forEachHome(
       title: "Parity rename",
     });
 
-    return { renamed: { status: renamed.status, ...json(renamed.body) } };
+    // Only the route's answer and the title it set: the rest of the body (`previous`, a timestamp)
+    // is per-home, and a PR that serves this route from the session's home must be able to close
+    // the gap by comparing the outcome the caller acts on.
+    return {
+      renamed: { status: renamed.status, title: json(renamed.body)["title"] ?? null },
+    };
   },
   {
     expectedGap: () => ({
       reason:
         "PUT /api/sessions/:id/title is served by owner, which refuses a session that has a home (`refuseHomedSession`, index.ts: 409 `Not available for this session yet`) because the rename writes owner's own `session-meta:<id>` for a colliding local conversation; a session object serves its own title",
-      expect: { renamed: { status: 409, error: "Not available for this session yet" } },
+      expect: { renamed: { status: 409, title: null } },
     }),
     baseline: (observation) => {
-      // `previous` is the automatic title, a different feature: this scenario is the route's answer.
-      expect(observation.renamed).toMatchObject({ status: 200, title: "Parity rename" });
+      expect(observation.renamed).toEqual({ status: 200, title: "Parity rename" });
     },
   },
 );

@@ -287,23 +287,34 @@ forEachHome(
 
     await home.start("Open a pull request", { answer: "Opened" });
 
-    const pullOwners = (await home.ownerView()).pullOwners;
+    const view = await home.ownerView();
 
-    return {
+    const observation = {
       results: await home.toolResults(),
       // The record names a session by an id that is per-home: compare which session it names.
       owners: Object.fromEntries(
-        Object.entries(pullOwners).map(([key, value]) => [key, whoIs(home, value)]),
+        Object.entries(view.pullOwners).map(([key, value]) => [key, whoIs(home, value)]),
       ),
+      // What `owner` was told about the pull request: the session-created record the next sweep
+      // walks, and the sweep's deadline. Both are `owner`'s, so a session object that writes them
+      // in its own storage leaves `owner` with neither.
+      createdPr: view.createdPr,
+      draftWatch: view.draftWatch,
     };
+
+    // Read the ownership facts first, then leave nothing running: the sweep is `owner`'s work.
+    await home.clearPullRequestWork();
+
+    return observation;
   },
   {
     // The pull request itself is opened (307 lends the App state), but the record of who owns it is
-    // still written where the session runs: `owner` holds no `pr-owner:` entry, so review findings
-    // have nowhere to be handed back to.
+    // still written where the session runs: `owner` holds no `pr-owner:` entry, no
+    // `session-created-pr:` record and no draft sweep, so review findings have nowhere to be handed
+    // back to.
     expectedGap: () => ({
       reason:
-        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>` and `session-created-pr:<id>`, agent.ts) — for a session object that is its own storage, so `owner` never learns which session opened the pull request; the record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
+        "`githubForSession` records the pull request's owner in `this.ctx.storage` (`pr-owner:<repo>#<n>`, `session-created-pr:<id>` and `draft-watch:next`, agent.ts) — for a session object that is its own storage, so `owner` never learns which session opened the pull request and arms no sweep for it; the record has to be written in `owner`, as `childReport` already does, and name the session the way `owner` names it",
       expect: {
         results: [
           {
@@ -313,6 +324,8 @@ forEachHome(
           },
         ],
         owners: {},
+        createdPr: false,
+        draftWatch: false,
       },
     }),
     baseline: (observation) => {
@@ -324,6 +337,8 @@ forEachHome(
         },
       ]);
       expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
+      expect(observation.createdPr).toBe(true);
+      expect(observation.draftWatch).toBe(true);
     },
   },
 );
@@ -361,6 +376,12 @@ forEachHome(
               }),
             },
           },
+          {
+            // The other tool #306 decided a session object is not offered. In owner it is offered
+            // and refuses on policy (a worker is not an owner-typed web turn), which is a
+            // different outcome from not having the tool at all.
+            call: { name: "connections", arguments: () => ({ action: "list" }) },
+          },
           { say: "Used it" },
         ]),
         false,
@@ -370,24 +391,53 @@ forEachHome(
 
     await home.start("Use the MCP server", { answer: "Used it" });
 
-    return { results: await home.toolResults() };
+    const results = await home.toolResults();
+
+    return {
+      // A tool the harness does not know cannot be called: it refuses with "Tool <name> is not
+      // available" before any server is reached, which is what "not offered" looks like from
+      // inside a run. owner offers both; a session object offers neither.
+      offered: Object.fromEntries(
+        ["mcp", "connections"].map((name) => [
+          name,
+          !results.some((result) => result.text.includes(`Tool ${name} is not available`)),
+        ]),
+      ),
+      results,
+    };
   },
   {
+    // A decided difference, not a gap that closes by moving code: #306 lent a session object the
+    // owner's credentials, settings and log, but not the owner's MCP servers. A session object has
+    // no connections of its own and none are lent, so its run is offered neither `mcp` nor
+    // `connections` and a call that names one is refused before it reaches a server. This records
+    // that: a PR that makes MCP usable from a session object fails here and deletes the gap.
     expectedGap: () => ({
       reason:
-        "the MCP servers are owner's storage (`mcp:servers`, McpConnections(ctx.storage) in agent.ts), so a session object's prompt catalog and its `mcp` tool see no servers: search() finds nothing and a call fails with UnknownTool",
+        "`mcp` and `connections` are not offered in a session object (#306 lends the owner's credentials, settings and log, not its servers: `mcp:servers` and `McpConnections(ctx.storage)` stay `owner`'s), so the run's toolset has neither and a call that names one is refused with `Tool <name> is not available`",
       expect: {
+        offered: { mcp: false, connections: false },
         results: [
-          { tool: "mcp", isError: false, text: "[]" },
           {
             tool: "mcp",
             isError: true,
-            text: "UnknownTool: Unknown tool 'parity.create_issue'.",
+            text: "<harness>\n[error] Tool mcp is not available\n</harness>",
+          },
+          {
+            tool: "mcp",
+            isError: true,
+            text: "<harness>\n[error] Tool mcp is not available\n</harness>",
+          },
+          {
+            tool: "connections",
+            isError: true,
+            text: "<harness>\n[error] Tool connections is not available\n</harness>",
           },
         ],
       },
     }),
-    baseline: (observation) =>
+    baseline: (observation) => {
+      expect(observation.offered).toEqual({ mcp: true, connections: true });
       expect(observation.results).toEqual([
         {
           tool: "mcp",
@@ -395,6 +445,14 @@ forEachHome(
           text: expect.stringContaining("tools.parity.create_issue"),
         },
         { tool: "mcp", isError: false, text: 'Created {"title":"Parity issue"} via create_issue' },
-      ]),
+        {
+          tool: "connections",
+          isError: true,
+          text: expect.stringContaining(
+            "The connections tool is only available in sessions the owner starts from the web app",
+          ),
+        },
+      ]);
+    },
   },
 );
