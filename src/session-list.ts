@@ -23,7 +23,7 @@ import {
 } from "./pull-summary";
 import { AutomationRunDoc } from "./automations";
 import { sessionActivity } from "./session-activity";
-import { byUpdatedAt, mergeRemoteRows, type RemoteSessionsView } from "./session-facts";
+import { addCounts, byUpdatedAt, mergeRemoteRows, type RemoteSessionsView } from "./session-facts";
 import { GitHubThreads } from "./github-inbox";
 import {
   sessionStatusKey,
@@ -391,6 +391,14 @@ export type RowPreload = {
   tip?: EntryId | undefined;
   /** The conversation that owns this one (Pi's ownership edge), absent at the top level. */
   parent?: ConversationId | undefined;
+  /**
+   * The row is a spawned session whose owner edge is recorded outside the object building it (a
+   * session object's worker: `owner` holds `child-parent:` and builds the row's `parentId`). The
+   * one field that needs it is `kept`, which only means anything for a spawned session. The row's
+   * `automation` marker is left exactly as its workspace gives it: the web reads it, so a remote
+   * row must carry what a local one would.
+   */
+  spawned?: boolean | undefined;
   /** The saved transcript summary: `null` proves there is none. */
   summary?: TranscriptSummary | null;
   /** The pull request this session opened (`session-created-pr:<id>`). */
@@ -593,7 +601,7 @@ export async function buildSessionRow(
     archived: metadata?.archived ?? false,
     ...(metadata?.pinnedAt && { pinnedAt: metadata.pinnedAt }),
     ...(parentId && { parentId }),
-    ...(parent && metadata?.kept && { kept: true }),
+    ...((parent || preload.spawned) && metadata?.kept && { kept: true }),
     ...(metadata?.orchestrator && { orchestrator: true }),
     ...(metadata?.orchestrator && transcript?.title && { area: transcript.title }),
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
@@ -873,7 +881,9 @@ export async function listSessions(
     built,
     lineage,
     mutated: state.mutated,
-    counts,
+    // A remote row is not a conversation here, so the scan above cannot count it, but it is a row
+    // the sidebar shows: the badges count it too, from the roll-up its own pushes keep (no scan).
+    counts: remote?.counts === undefined ? counts : addCounts(counts, remote.counts),
   };
 }
 
