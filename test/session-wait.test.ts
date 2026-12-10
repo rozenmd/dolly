@@ -300,6 +300,238 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
   expect(await occurrences(parent, "[Session wait ")).toBe(1);
 }, 60_000);
 
+it("does not wake a wait registered after the stop it is replaying", async () => {
+  let calls = 0;
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+
+  const heldA = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  const heldB = new Promise<void>((resolve) => {
+    releaseB = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    if (calls === 1) {
+      await heldA;
+
+      return answer("Turn A finished");
+    }
+
+    if (calls === 2) {
+      await heldB;
+
+      return answer("Turn B finished");
+    }
+
+    return answer("Noted");
+  });
+
+  const { parent, publicId, home } = await remoteChild();
+  const child = env.AGENT.getByName(home);
+  const state = () =>
+    runInDurableObject(owner(), (agent) =>
+      agent["remoteSessions"]()
+        .status(publicId, 1)
+        .then((view) => view.state),
+    );
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
+    .toBe(true);
+
+  const first = await waitForTurn(parent, publicId);
+
+  if (!("id" in first)) throw new Error(`wait refused: ${JSON.stringify(first)}`);
+
+  // Turn A's stop is stored, but its wake fails once, so the child keeps it pending.
+  let failing = true;
+
+  restore = await runInDurableObject(owner(), (agent) => {
+    const original = agent["wakeRemoteTurn"].bind(agent);
+
+    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+      if (failing) {
+        failing = false;
+
+        throw new Error("owner restarted between the store and the wake");
+      }
+
+      return original(childPublicId);
+    };
+
+    return () => {
+      agent["wakeRemoteTurn"] = original;
+    };
+  });
+
+  releaseA();
+
+  await expect
+    .poll(() => runInDurableObject(child, (agent) => agent["factsWakePending"]?.seq), {
+      timeout: 20_000,
+    })
+    .toBeGreaterThan(0);
+
+  // A follow-up starts turn B, and the wait registered now is for that later turn: the replay
+  // of turn A's stop must not complete it.
+  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
+    ok: true,
+  });
+  await expect.poll(state, { timeout: 10_000 }).toBe("running");
+
+  const second = await waitForTurn(parent, publicId);
+
+  if (!("id" in second)) throw new Error(`wait refused: ${JSON.stringify(second)}`);
+
+  await runInDurableObject(child, (agent) => {
+    agent["factsRetryAt"] = Date.now() - 1;
+  });
+
+  expect(await runDurableObjectAlarm(child)).toBe(true);
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  expect(await occurrences(parent, "[Session wait ")).toBe(0);
+  expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
+
+  // Turn B's own end is a later stop that names its wait, and it wakes it once.
+  releaseB();
+
+  await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
+  expect(await transcriptOf(owner(), parent)).toContain("Turn B finished");
+}, 60_000);
+
+it("keeps a stop whose push answer is lost, and wakes the wait on the replay", async () => {
+  let calls = 0;
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+
+  const heldA = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  const heldB = new Promise<void>((resolve) => {
+    releaseB = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    if (calls === 1) {
+      await heldA;
+
+      return answer("Turn A finished");
+    }
+
+    if (calls === 2) {
+      await heldB;
+
+      return answer("Turn B finished");
+    }
+
+    return answer("Noted");
+  });
+
+  const { parent, publicId, home } = await remoteChild();
+  const child = env.AGENT.getByName(home);
+  const state = () =>
+    runInDurableObject(owner(), (agent) =>
+      agent["remoteSessions"]()
+        .status(publicId, 1)
+        .then((view) => view.state),
+    );
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
+    .toBe(true);
+
+  const waited = await waitForTurn(parent, publicId);
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  // `owner` stores the stop but is cut off before waking: the wake throws once, and the child's
+  // RPC never gets an answer. That is a rejected send, not a `woke: false` answer.
+  let failing = true;
+
+  const restoreOwner = await runInDurableObject(owner(), (agent) => {
+    const original = agent["wakeRemoteTurn"].bind(agent);
+
+    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+      if (failing) {
+        failing = false;
+
+        throw new Error("owner restarted between the store and the wake");
+      }
+
+      return original(childPublicId);
+    };
+
+    return () => {
+      agent["wakeRemoteTurn"] = original;
+    };
+  });
+
+  let dropped = 0;
+
+  const restoreChild = await runInDurableObject(child, (agent) => {
+    const original = agent["sendRemoteFacts"].bind(agent);
+
+    agent["sendRemoteFacts"] = async (facts: Parameters<typeof original>[0]) => {
+      if (!facts.running && dropped === 0) {
+        dropped += 1;
+
+        // The real push still reaches `owner` and is stored there; only its answer is lost.
+        void original(facts).catch(() => undefined);
+
+        throw new Error("the answer was lost after owner stored the facts");
+      }
+
+      return original(facts);
+    };
+
+    return () => {
+      agent["sendRemoteFacts"] = original;
+    };
+  });
+
+  restore = () => {
+    restoreOwner();
+    restoreChild();
+  };
+
+  releaseA();
+
+  await expect.poll(() => dropped, { timeout: 20_000 }).toBe(1);
+
+  // The stop is kept even though no answer arrived; the store behind the lost answer lands too.
+  const pending = await runInDurableObject(child, (agent) => agent["factsWakePending"]);
+
+  expect(pending?.running).toBe(false);
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.seq, { timeout: 10_000 })
+    .toBe(pending?.seq);
+
+  // A follow-up starts turn B before the retry: rebuilding from the current state would send a
+  // running push and lose turn A's wake. The replay must send the stopped push instead.
+  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
+    ok: true,
+  });
+  await expect.poll(state, { timeout: 10_000 }).toBe("running");
+
+  await runInDurableObject(child, (agent) => {
+    agent["factsRetryAt"] = Date.now() - 1;
+  });
+
+  expect(await runDurableObjectAlarm(child)).toBe(true);
+
+  await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
+  expect(await transcriptOf(owner(), parent)).toContain("Turn A finished");
+  expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
+}, 60_000);
+
 it("wakes a wait registered on a remote child that is already idle, at once", async () => {
   mockFetch(async () => answer("Nothing left to do"));
 

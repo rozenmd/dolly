@@ -410,13 +410,14 @@ it("pushes no row from a session that adopted and never began, until a retried s
   // a gate on `startRemoteFacts` alone does not close.
   const real = Agent.prototype["recordChildStart"];
 
-  const begin = vi
-    .spyOn(Agent.prototype, "recordChildStart")
-    .mockImplementationOnce(function (this: Agent, ...args: Parameters<typeof real>) {
-      return real.call(this, ...args).then(() => {
-        throw new Error("begin died after its start");
-      });
+  const begin = vi.spyOn(Agent.prototype, "recordChildStart").mockImplementationOnce(function (
+    this: Agent,
+    ...args: Parameters<typeof real>
+  ) {
+    return real.call(this, ...args).then(() => {
+      throw new Error("begin died after its start");
     });
+  });
 
   await expect(create(input)).rejects.toThrow();
 
