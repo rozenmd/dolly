@@ -2,6 +2,8 @@ import type { OAuthCredential } from "@earendil-works/pi-ai";
 import * as Effect from "effect/Effect";
 import { ChatGPTProtocol, refreshCredential } from "./chatgpt-login";
 import type { Credentials } from "./credentials";
+import { exceptionDetails, redact } from "./diagnostics";
+import { OperationError } from "./operations";
 
 /**
  * Pi refreshes a stored OAuth credential once it has less than five minutes left (`auth/resolve`'s
@@ -23,6 +25,26 @@ export const oauthDue = (credential: OAuthCredential, now = Date.now()) =>
 const refreshable = (providerId: string) => providerId === "openai";
 
 /**
+ * Refresh `credential` through the same hook the ChatGPT provider uses, with the provider's own
+ * error mapping: a failed refresh can echo a token in its message or details, so both are redacted
+ * against the credential being replaced before anything returns to a caller.
+ */
+const refresh = (credential: OAuthCredential) =>
+  Effect.runPromise(
+    refreshCredential(credential).pipe(
+      Effect.provide(ChatGPTProtocol.layer),
+      Effect.mapError(
+        (error) =>
+          new OperationError({
+            operation: "chatgpt.refresh",
+            message: redact(error.message, [credential.access, credential.refresh]),
+            details: exceptionDetails(error, [credential.access, credential.refresh]),
+          }),
+      ),
+    ),
+  );
+
+/**
  * Refresh `providerId`'s stored OAuth credential where it lives, and return it: Pi's `modify`
  * refresh, moved off a session object. The store's lock is held throughout and the credential is
  * re-read under it, so a concurrent refresh, login or logout is seen rather than overwritten.
@@ -33,7 +55,5 @@ export const refreshStoredCredential = (credentials: Credentials, providerId: st
     if (current?.type !== "oauth" || !oauthDue(current) || !refreshable(providerId))
       return undefined;
 
-    return Effect.runPromise(
-      refreshCredential(current).pipe(Effect.provide(ChatGPTProtocol.layer)),
-    );
+    return refresh(current);
   });

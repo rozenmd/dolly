@@ -11,8 +11,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
 import { mockFetch } from "./titles";
-import { sessionObjectName } from "../src/session-home";
+import { homeKey, sessionObjectName } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
 import { NOT_IN_A_SESSION } from "../src/owner-services";
+import { sessionMetadataKey } from "../src/model-defaults";
 import type { Agent } from "../src/agent";
 
 /**
@@ -300,6 +302,7 @@ it("starts a session object with none of the control plane's global work", async
     await refusal(
       stub.ownerPapercut({
         action: "log",
+        worker: publicId,
         input: { kind: "error", source: "agent", message: "not here" },
       }),
     ),
@@ -438,6 +441,10 @@ it("offers an adopted session only the report tool, and refuses the child regist
 
   expect(offered).toEqual(expect.arrayContaining(["shell", "read_file", "send_to_session"]));
   expect(offered.filter((tool) => CHILD_TOOLS.has(tool))).toEqual(["send_to_session"]);
+
+  // `owner`'s MCP storage and Settings are not a worker's: it is offered neither tool at all.
+  expect(offered).not.toContain("mcp");
+  expect(offered).not.toContain("connections");
 
   // The RPC boundary refuses too, so no route or retry can open the child registry here.
   expect(
@@ -756,41 +763,33 @@ it("borrows the owner's Claude transport and Go model list, and keeps neither", 
   expect(kept).not.toContain("opencode-go:models");
 }, 20_000);
 
-it("refuses the mcp and connections tools plainly, so nothing of the owner's is used or saved", async () => {
+it("offers a session object no mcp or connections tool, and says nothing about MCP in its prompt", async () => {
   const requests: string[] = [];
 
   mockFetch(async (_, init) => {
     requests.push(await new Response(init?.body).text());
 
-    if (requests.length === 1) return toolCall("mcp", { code: "return 1" });
-
-    if (requests.length === 2) return toolCall("connections", { action: "list" });
-
-    return answer("Both refused");
+    return answer("Answered without MCP");
   });
 
   const { publicId, name, stub } = spawned();
 
   await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
-  await stub.prompt(publicId, "Try both tools", crypto.randomUUID());
+  await stub.prompt(publicId, "Say hello", crypto.randomUUID());
 
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("Both refused");
+    .toContain("Answered without MCP");
 
-  const transcript = await transcriptOf(stub, publicId);
-
-  // Each refused call is recorded (twice: the call and its result), and both tools refused.
-  expect(transcript.match(new RegExp(NOT_IN_A_SESSION, "g"))!.length).toBeGreaterThanOrEqual(2);
-
-  // The prompt says so too: the worker is not told about an empty MCP setup of its own.
-  expect(requests[0]).toContain(NOT_IN_A_SESSION);
+  // The prompt has no mcp-servers section at all: not a refusal sentence, nothing to read here.
+  expect(requests[0]).not.toContain("<mcp-servers>");
+  expect(requests[0]).not.toContain(NOT_IN_A_SESSION);
 
   // No server entry was saved here, and no MCP table of its own was written.
   expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
 }, 20_000);
 
-it("forwards its papercuts to the owner's one log, and refuses the log's read actions", async () => {
+it("forwards papercut writes and reads to the owner's one log, and still refuses resolving", async () => {
   const requests: string[] = [];
 
   mockFetch(async (_, init) => {
@@ -801,7 +800,9 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
 
     if (requests.length === 2) return toolCall("papercuts", { action: "list" });
 
-    return answer("Logged and listed");
+    if (requests.length === 3) return toolCall("papercuts", { action: "resolve", id: "unknown" });
+
+    return answer("Logged, listed and refused");
   });
 
   const { publicId, name, stub } = spawned();
@@ -811,10 +812,18 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
 
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("Logged and listed");
+    .toContain("Logged, listed and refused");
 
-  // The entry is in the owner's shared log, named by the session's public id rather than its
-  // per-object conversation id; the session object wrote none of its own.
+  const transcript = await transcriptOf(stub, publicId);
+
+  // The list was answered by `owner`: it names the forwarded entry as this worker's own.
+  expect(transcript).toContain(`worker:${publicId}:agent`);
+
+  // Resolving another session's entries stays the owner's decision.
+  expect(transcript).toContain(NOT_IN_A_SESSION);
+
+  // The entry is in the owner's shared log, named by the session's public ID rather than its
+  // per-object conversation ID; the session object wrote none of its own.
   expect(
     await row(
       "owner",
@@ -822,9 +831,6 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
     ),
   ).toEqual({ conversation_id: publicId });
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
-
-  // Listing here refuses rather than serving an empty local copy.
-  expect(await transcriptOf(stub, publicId)).toContain(NOT_IN_A_SESSION);
 
   // An automatic `system:` capture forwards too, from a real capture path.
   const conversation = await runInDurableObject(
@@ -839,9 +845,9 @@ it("forwards its papercuts to the owner's one log, and refuses the log's read ac
   expect(
     await row(
       "owner",
-      "SELECT conversation_id FROM app_papercuts WHERE source = 'system:session-object-test'",
+      "SELECT conversation_id, source FROM app_papercuts WHERE message = 'captured in the worker'",
     ),
-  ).toEqual({ conversation_id: publicId });
+  ).toEqual({ conversation_id: publicId, source: `worker:${publicId}:system:session-object-test` });
   expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
 }, 20_000);
 
@@ -932,4 +938,168 @@ it("picks up the owner's Claude transport change before its next model request",
   expect(
     await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["claudeTransport"]),
   ).toBe("claude-code");
+}, 20_000);
+
+it("redacts what it stores from a worker with its own current secrets, not the worker's stale list", async () => {
+  const secret = "rotated-secret-value";
+
+  mockFetch(async () => answer("Noted"));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // Owner accepts this session's pushes, and the worker warms its minute-long polling borrow.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectName(publicId),
+      [remoteParentKey(publicId)]: "parent",
+    }),
+  );
+
+  const session = env.AGENT.getByName(name);
+
+  await runInDurableObject(session, (agent) => agent["pollingTitleSecrets"]());
+
+  // `owner` gains a secret the worker's borrow cannot know about until the minute is up.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:anthropic", { type: "api_key", key: secret }),
+  );
+
+  // A message the worker failed to redact, forwarded as a papercut: `owner` stores it redacted.
+  await runInDurableObject(session, (agent) =>
+    agent["logPapercut"]({
+      source: "system:stale-borrow",
+      kind: "error",
+      message: `leaked ${secret}`,
+    }),
+  );
+
+  expect(
+    await row(
+      "owner",
+      "SELECT message FROM app_papercuts WHERE source LIKE '%system:stale-borrow'",
+    ),
+  ).toEqual({ message: "leaked [redacted]" });
+
+  // A row the worker builds with its stale borrow: every string `owner` stores is re-redacted.
+  const conversation = await runInDurableObject(session, (agent) => agent["adopted"]!.conversation);
+
+  await runInDurableObject(session, (_, state) =>
+    state.storage.put(sessionMetadataKey(conversation), { title: `Leaks ${secret}` }),
+  );
+
+  const built = await runInDurableObject(session, async (agent) =>
+    agent["buildRemoteFacts"](agent["adopted"]!),
+  );
+
+  if (built === undefined) throw new Error("the session object built no facts");
+
+  // The push itself still carried the secret: the worker's borrow is stale by design.
+  expect(JSON.stringify(built)).toContain(secret);
+
+  await runInDurableObject(session, (agent) => agent["sendRemoteFacts"]({ ...built, seq: 1 }));
+
+  const stored = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get(`remote-facts:${publicId}`),
+  );
+
+  expect(JSON.stringify(stored)).not.toContain(secret);
+  expect(JSON.stringify(stored)).toContain("[redacted]");
+}, 20_000);
+
+it("keeps a rejected papercut forward from failing the capture that reported it", async () => {
+  mockFetch(async () => answer("Fine"));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const captured = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const bindings = agent["env"].AGENT;
+    const original = bindings.getByName.bind(bindings);
+
+    // SAFETY: only this one lookup is replaced, and only the method the capture calls is used.
+    bindings.getByName = ((name: string) =>
+      name === "owner"
+        ? { ownerPapercut: () => Promise.reject(new Error("owner is down")) }
+        : original(name)) as typeof bindings.getByName;
+
+    try {
+      // The capture's guard must swallow the rejection: it resolves, and the turn goes on.
+      return await agent["capturePapercut"]("system:reject-test", "boom");
+    } finally {
+      bindings.getByName = original;
+    }
+  });
+
+  expect(captured).toBeUndefined();
+}, 20_000);
+
+it("borrows the owner's model settings once per short window, not once per use", async () => {
+  mockFetch(async () => answer("Fine"));
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  await runInDurableObject(env.AGENT.getByName(name), (agent, state) => {
+    const services = agent["ownerServices"];
+    const original = services.defaults.bind(services);
+
+    services.defaults = async () => {
+      const count = ((await state.storage.get<number>("test:default-reads")) ?? 0) + 1;
+
+      await state.storage.put("test:default-reads", count);
+
+      return original();
+    };
+
+    // The start-up transport borrow already warmed the cache: age it so this test sees a borrow.
+    if (agent["borrowedOwnerDefaults"] !== undefined)
+      agent["borrowedOwnerDefaults"] = {
+        at: Date.now() - 6_000,
+        value: agent["borrowedOwnerDefaults"].value,
+      };
+  });
+
+  const values = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const first = await Effect.runPromise(agent["storedDefaults"]());
+    const second = await Effect.runPromise(agent["storedDefaults"]());
+    const access = await Effect.runPromise(agent["modelAccess"]);
+
+    return { first, second, goModels: access.goModels };
+  });
+
+  expect(values.first).toEqual(values.second);
+  expect(values.goModels.length).toBeGreaterThan(0);
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName(name), (_, state) =>
+      state.storage.get<number>("test:default-reads"),
+    ),
+  ).toBe(1);
+}, 20_000);
+
+it("starts a session object on the default transport when owner cannot answer at startup", async () => {
+  const bindings = env.AGENT;
+  const original = bindings.getByName.bind(bindings);
+
+  // SAFETY: only this one lookup is replaced, and it only needs the method start-up calls.
+  bindings.getByName = ((name: string) =>
+    name === "owner"
+      ? ({ ownerDefaults: () => Promise.reject(new Error("owner is down")) } as never)
+      : original(name)) as typeof bindings.getByName;
+
+  try {
+    const { name } = spawned();
+
+    // The setting, not a secret: a failed borrow falls back to the built-in default and the
+    // object still starts.
+    expect(
+      await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["claudeTransport"]),
+    ).toBe("direct");
+  } finally {
+    bindings.getByName = original;
+  }
 }, 20_000);

@@ -250,6 +250,7 @@ import {
   refreshOpenCodeGoModels,
   saveOpenCodeGo,
   testOpenCodeGo,
+  StoredGoModels,
 } from "./opencode-go";
 import {
   ChatGPTProtocol,
@@ -278,6 +279,9 @@ import {
   setupFailure,
   systemToolFailure,
   harnessInterruption,
+  PapercutCall,
+  workerSource,
+  type PapercutResult,
   type PapercutWrite,
 } from "./papercuts";
 import { dropUnknownFields, repairToolDeclarations, toolParameters } from "./tool-schema";
@@ -430,6 +434,8 @@ import {
   withServiceTier,
   chatgptPlan,
   readDefaults,
+  defaultsFrom,
+  DEFAULTS_KEYS,
   RequestBody,
   retriedByPi,
   SESSION_METADATA_PREFIX,
@@ -538,6 +544,14 @@ const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
  * read a minute keeps a newly saved credential out of everything served from the minute after.
  */
 const BORROWED_SECRETS_MS = 60_000;
+
+/**
+ * How long a session object reuses one borrow of the owner's defaults (the model settings, the Go
+ * list and the Claude transport). Model access and title generation both read them within a turn,
+ * and `owner` is CPU-bound, so a few seconds keeps a Settings change effectively immediate without
+ * an RPC per use.
+ */
+const BORROWED_DEFAULTS_MS = 5_000;
 
 /**
  * A session object's record of a run that ended in error without reporting back:
@@ -1313,11 +1327,19 @@ export class Agent extends DurableObject<Env> {
 
     // One adopted conversation still reports to the parent that spawned it; the rest of the child
     // tools (CHILD_TOOLS) would link a second local conversation by an ID that names `owner`'s
-    // session of the same number, so it is offered none of them.
+    // session of the same number, so it is offered none of them. The MCP and connections tools
+    // act on `owner`'s storage and credentials: a worker is offered neither rather than a tool
+    // that always refuses.
     const report = this.sessionReportTool;
 
     return [
-      ...tools.filter((tool) => tool !== report && !CHILD_TOOLS.has(tool.name)),
+      ...tools.filter(
+        (tool) =>
+          tool !== report &&
+          !CHILD_TOOLS.has(tool.name) &&
+          tool.name !== MCP_TOOL_NAME &&
+          tool.name !== CONNECTIONS_TOOL_NAME,
+      ),
       ...(report === undefined ? [] : [report]),
     ];
   }
@@ -1376,6 +1398,35 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
+  /** A session object's in-memory copy of the owner's defaults, and when they were borrowed. */
+  private borrowedOwnerDefaults?: { at: number; value: OwnerDefaults };
+
+  /** The defaults borrow in flight, so a turn's model access and title share one RPC. */
+  private borrowingOwnerDefaults?: Promise<OwnerDefaults>;
+
+  /**
+   * The owner's defaults, borrowed at most once per {@link BORROWED_DEFAULTS_MS} in a session
+   * object and shared by everything that reads them (model access, titles, the start-up
+   * transport). `owner` never calls this: its own paths read their storage directly, as on main.
+   */
+  private async remoteDefaults(): Promise<OwnerDefaults> {
+    const cached = this.borrowedOwnerDefaults;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_DEFAULTS_MS) return cached.value;
+
+    this.borrowingOwnerDefaults ??= this.ownerServices.defaults().then((value) => {
+      this.borrowedOwnerDefaults = { at: Date.now(), value };
+
+      return value;
+    });
+
+    try {
+      return await this.borrowingOwnerDefaults;
+    } finally {
+      this.borrowingOwnerDefaults = undefined;
+    }
+  }
+
   /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
   private localOwnerServices(): OwnerServices {
     return {
@@ -1391,16 +1442,28 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Everything `ownerDefaults` hands a session object: the stored defaults, the account's Go model
-   * list and the Claude transport. Only an RPC from a session object reaches it today.
+   * list and the Claude transport — in **one** batched `storage.get`, where main's defaults read
+   * alone was one and the Go list and transport two more. Only an RPC from a session object
+   * reaches this today.
    */
   private async borrowedDefaults(): Promise<OwnerDefaults> {
-    const [defaults, goModels, claudeTransport] = await Promise.all([
-      Effect.runPromise(this.storedDefaults()),
-      Effect.runPromise(readGoModels(this.ctx.storage)),
-      this.storedClaudeTransport(),
+    const values = await this.ctx.storage.get([
+      ...DEFAULTS_KEYS,
+      OPENCODE_GO_MODELS_KEY,
+      CLAUDE_TRANSPORT_KEY,
     ]);
 
-    return { defaults, goModels, claudeTransport };
+    const goModels = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredGoModels)(values.get(OPENCODE_GO_MODELS_KEY)),
+    );
+
+    const transport = values.get(CLAUDE_TRANSPORT_KEY);
+
+    return {
+      defaults: defaultsFrom(values),
+      goModels,
+      claudeTransport: Schema.is(ClaudeTransport)(transport) ? transport : DEFAULT_CLAUDE_TRANSPORT,
+    };
   }
 
   /** How Claude requests go out, as stored: read once at start (initialize). */
@@ -1541,9 +1604,16 @@ export class Agent extends DurableObject<Env> {
     this.ownerOnly();
 
     // The RPC boundary: a push that does not decode as facts stores nothing.
-    const facts = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
+    const pushed = Option.getOrUndefined(Schema.decodeUnknownOption(SessionFactsInput)(input));
 
-    if (facts === undefined) return { stored: false };
+    if (pushed === undefined) return { stored: false };
+
+    // The session object redacts what it stores with its own borrow: the facts/activity loop's
+    // copy can be a minute old, so a credential saved or rotated since could slip through. `owner`
+    // is the object that persists the row, so it re-redacts every string with its current secrets
+    // here rather than trusting the sender's list.
+    const secrets = await Effect.runPromise(this.secrets());
+    const facts = this.redactFacts(pushed, secrets);
     const publicId = facts.publicId;
 
     // One batched read: the parent is the authorization (a home with no recorded parent was never
@@ -1591,6 +1661,54 @@ export class Agent extends DurableObject<Env> {
     if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
+  }
+
+  /**
+   * The push `owner` stores, with every string a session object put in it redacted against
+   * `secrets`: the title, status, activity, attention detail and the rest. The sender's own copy
+   * can be a minute old (the facts/activity loop caches it), and `owner` is the object that keeps
+   * the row, so it redacts at receipt rather than trusting the worker's list.
+   */
+  private redactFacts(facts: SessionFacts, secrets: readonly string[]): SessionFacts {
+    const text = (value: string) => redact(value, secrets);
+    const row = facts.row;
+
+    return {
+      ...facts,
+      ...(facts.activity !== undefined && { activity: text(facts.activity) }),
+      row: {
+        ...row,
+        title: text(row.title),
+        repository: text(row.repository),
+        ...(row.area !== undefined && { area: text(row.area) }),
+        ...(row.ref !== undefined && { ref: text(row.ref) }),
+        ...(row.activity !== undefined && { activity: text(row.activity) }),
+        ...(row.status !== undefined && {
+          status: { ...row.status, text: text(row.status.text) },
+        }),
+        ...(row.attention !== undefined && {
+          attention: {
+            ...row.attention,
+            ...(row.attention.detail !== undefined && {
+              detail: text(row.attention.detail),
+            }),
+          },
+        }),
+        ...(row.automationRun !== undefined && {
+          automationRun: { ...row.automationRun, name: text(row.automationRun.name) },
+        }),
+        ...(row.pullRequest !== undefined && {
+          pullRequest: {
+            ...row.pullRequest,
+            repository: text(row.pullRequest.repository),
+            url: text(row.pullRequest.url),
+            ...(row.pullRequest.title !== undefined && {
+              title: text(row.pullRequest.title),
+            }),
+          },
+        }),
+      },
+    };
   }
 
   /**
@@ -1950,6 +2068,9 @@ export class Agent extends DurableObject<Env> {
           .catch(() => "")
       : "";
 
+    // `owner` writes the report into the parent's conversation, so it redacts the worker's words
+    // and its evidence with the secrets it holds now: the child's own list can be a minute old.
+    const secrets = await Effect.runPromise(this.secrets());
     const now = Date.now();
 
     await parent.commit(async (tx) => {
@@ -1957,8 +2078,8 @@ export class Agent extends DurableObject<Env> {
         type: "input",
         content: workerReportMessage({
           child: input.childPublicId,
-          message: input.message,
-          evidence,
+          message: redact(input.message, secrets),
+          evidence: redact(evidence, secrets),
         }),
         // The key names the reporting child: task ids are per object's own SQLite, and a delivery id
         // is the caller's, so two siblings could otherwise present the same one and Pi would drop
@@ -2049,12 +2170,16 @@ export class Agent extends DurableObject<Env> {
           .catch(() => "")
       : "";
 
+    // The notice is persisted in the parent's conversation: redact the worker's error and its
+    // evidence with `owner`'s current secrets, not the possibly stale list the child sent with.
+    const secrets = await Effect.runPromise(this.secrets());
+
     const notice = await this.coordination.notifyRemoteParentOfFailedRun({
       parent: parent.id,
       child,
       runKey,
-      error: input.error,
-      evidence,
+      error: redact(input.error, secrets),
+      evidence: redact(evidence, secrets),
       now: Date.now(),
     });
 
@@ -2998,18 +3123,49 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * A papercut write forwarded from a session object (papercuts.ts `PapercutWrite`): the log is
-   * one table in `owner`, so a worker's entry is visible to the owner and its automatic captures
-   * count here rather than in a table nothing reads.
+   * The papercut log as a session object uses it: the writes it must not keep locally, and the
+   * reads it would otherwise serve from its own empty table. The payload is validated here — it
+   * crosses an RPC boundary — and a forwarded entry is attributed to its worker in `source`.
+   * `resolve` and `resolve_stale` are not accepted from a session object: resolving another
+   * session's entries is the owner's decision, so those actions refuse on the sender's side.
    */
-  ownerPapercut(
-    write: PapercutWrite,
-  ): Promise<
-    ReturnType<Papercuts["log"]> | ReturnType<Papercuts["recordToolFailure"]> | undefined
-  > {
+  async ownerPapercut(call: PapercutCall): Promise<PapercutResult> {
     this.ownerOnly();
 
-    return this.writePapercut(write);
+    const parsed = Schema.decodeUnknownSync(PapercutCall)(call);
+
+    if (parsed.action === "list") {
+      const { group, by, options } = parsed;
+
+      return group
+        ? this.papercuts.groups({ ...options, ...(by !== undefined && { by }) })
+        : this.papercuts.list(options);
+    }
+
+    if (parsed.action === "read") return this.papercuts.read(parsed.id);
+
+    if (parsed.action === "toolFailures") return this.papercuts.toolFailures(parsed.options);
+
+    // A write: redact the message with the secrets `owner` holds now (the sender's list can be a
+    // minute old), and mark the source as coming from that worker and its public id.
+    const secrets = await Effect.runPromise(this.secrets());
+
+    if (parsed.action === "recordToolFailure")
+      return this.papercuts.recordToolFailure({
+        ...parsed.input,
+        source: workerSource(parsed.worker, parsed.input.source),
+        message: redact(parsed.input.message, secrets),
+      });
+
+    const input = {
+      ...parsed.input,
+      source: workerSource(parsed.worker, parsed.input.source),
+      message: redact(parsed.input.message, secrets),
+    };
+
+    if (parsed.action === "log") return this.papercuts.log(input);
+
+    return this.papercuts.logOnce(parsed.key, input);
   }
 
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
@@ -3067,10 +3223,14 @@ export class Agent extends DurableObject<Env> {
 
     // The Claude transport is `owner`'s setting: a session object borrows it with the defaults, in
     // the same RPC, so a worker sends Claude requests the way the owner chose (owner-services.ts).
+    // A session object's start must not fail because `owner` is restarting: the transport is a
+    // setting, not a secret, so a failed borrow falls back to the built-in default.
     const transport = yield* attempt("settings.claude-transport.read", () =>
       this.role === "owner"
         ? this.storedClaudeTransport()
-        : this.ownerServices.defaults().then((borrowed) => borrowed.claudeTransport),
+        : this.remoteDefaults()
+            .then((borrowed) => borrowed.claudeTransport)
+            .catch(() => DEFAULT_CLAUDE_TRANSPORT),
     );
 
     this.claudeTransport = transport;
@@ -3514,14 +3674,59 @@ export class Agent extends DurableObject<Env> {
       execute: async (input: typeof PapercutRequest.Type, api) => {
         const parsed = Schema.decodeUnknownSync(PapercutRequest)(input);
 
-        // The log is one table in `owner`: a session object forwards its entries there instead of
-        // writing its own, and reads that table through `owner` rather than an empty local copy.
-        if (this.role === "session" && parsed.action !== "log")
-          throw new OperationError({
-            operation: "papercuts.refused",
-            message: NOT_IN_A_SESSION,
-            details: null,
-          });
+        // The log is one table in `owner`: a session object forwards its entries and its reads
+        // there rather than writing or serving an empty local copy. Resolving is the owner's
+        // decision (the entry may belong to another session), so it stays refused here.
+        if (this.role === "session" && parsed.action !== "log") {
+          if (parsed.action === "resolve" || parsed.action === "resolve_stale")
+            throw new OperationError({
+              operation: "papercuts.refused",
+              message: NOT_IN_A_SESSION,
+              details: null,
+            });
+
+          const owner = this.env.AGENT.getByName("owner");
+
+          if (parsed.action === "list") {
+            const { action: _, group, by, ...options } = parsed;
+
+            return {
+              output: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify(
+                    await owner.ownerPapercut({ action: "list", group, by, options }),
+                  ),
+                },
+              ],
+            };
+          }
+
+          if (parsed.action === "read")
+            return {
+              output: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify(
+                    await owner.ownerPapercut({ action: "read", id: parsed.id }),
+                  ),
+                },
+              ],
+            };
+
+          const { action: _, ...options } = parsed;
+
+          return {
+            output: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  await owner.ownerPapercut({ action: "toolFailures", options }),
+                ),
+              },
+            ],
+          };
+        }
 
         let result;
 
@@ -4222,9 +4427,9 @@ export class Agent extends DurableObject<Env> {
         ),
         section("papercuts", () => papercutsPrompt),
         section("mcp-servers", async ({ read, conversationId }, context) => {
-          // MCP servers and their tokens are `owner`'s; a session object neither reads its own
-          // empty copy nor tells the model about servers it will refuse to call.
-          if (this.role === "session") return NOT_IN_A_SESSION;
+          // MCP servers and their tokens are `owner`'s. A worker is offered neither the `mcp` tool
+          // nor the `connections` tool (toolsHere), so its prompt says nothing about them.
+          if (this.role === "session") return undefined;
 
           // Snapshots only: a section cannot commit. The tool itself runs the full check.
           const [workspace, github, slack, automation] = await Promise.all([
@@ -5348,11 +5553,7 @@ export class Agent extends DurableObject<Env> {
    * so a forwarded entry names the session by its public ID — the only name it has outside its own
    * object — and a once-per-event key is prefixed with it so two workers cannot share one.
    */
-  private writePapercut(
-    write: PapercutWrite,
-  ): Promise<
-    ReturnType<Papercuts["log"]> | ReturnType<Papercuts["recordToolFailure"]> | undefined
-  > {
+  private writePapercut(write: PapercutWrite): Promise<PapercutResult> {
     if (this.role === "owner") {
       switch (write.action) {
         case "log":
@@ -5361,31 +5562,45 @@ export class Agent extends DurableObject<Env> {
           return Promise.resolve(this.papercuts.logOnce(write.key, write.input));
         case "recordToolFailure":
           return Promise.resolve(this.papercuts.recordToolFailure(write.input));
+        default:
+          return Promise.reject(new Error("Unknown papercut write"));
       }
     }
 
-    const owner = this.env.AGENT.getByName("owner");
+    // Before it has adopted, a session object has no public ID to attribute an entry to, and its
+    // local conversation ID would collide with `owner`'s: the write is dropped, not mislabelled.
     const publicId = this.adopted?.publicId;
 
+    if (publicId === undefined) return Promise.resolve(undefined);
+
+    const owner = this.env.AGENT.getByName("owner");
+
     const attributed = <Input extends { conversationId?: string }>(input: Input): Input =>
-      publicId === undefined || input.conversationId === undefined
-        ? input
-        : { ...input, conversationId: publicId };
+      input.conversationId === undefined ? input : { ...input, conversationId: publicId };
 
-    if (write.action === "log")
-      return owner.ownerPapercut({ action: "log", input: attributed(write.input) });
-
-    if (write.action === "recordToolFailure")
-      return owner.ownerPapercut({
-        action: "recordToolFailure",
-        input: attributed(write.input),
-      });
-
-    return owner.ownerPapercut({
-      action: "logOnce",
-      key: publicId === undefined ? write.key : `session:${publicId}:${write.key}`,
-      input: attributed(write.input),
-    });
+    switch (write.action) {
+      case "log":
+        return owner.ownerPapercut({
+          action: "log",
+          worker: publicId,
+          input: attributed(write.input),
+        });
+      case "recordToolFailure":
+        return owner.ownerPapercut({
+          action: "recordToolFailure",
+          worker: publicId,
+          input: attributed(write.input),
+        });
+      case "logOnce":
+        return owner.ownerPapercut({
+          action: "logOnce",
+          worker: publicId,
+          key: `session:${publicId}:${write.key}`,
+          input: attributed(write.input),
+        });
+      default:
+        return Promise.reject(new Error("Unknown papercut write"));
+    }
   }
 
   private logPapercut(input: Parameters<Papercuts["log"]>[0]) {
@@ -7217,6 +7432,8 @@ export class Agent extends DurableObject<Env> {
 
   /** Choose how Claude requests go out; applies to the next request of every session. */
   async anthropicTransport(transport: ClaudeTransport) {
+    this.ownerOnly();
+
     await this.ctx.storage.put(CLAUDE_TRANSPORT_KEY, transport);
     this.claudeTransport = transport;
 
@@ -7322,7 +7539,7 @@ export class Agent extends DurableObject<Env> {
     attempt("settings.model.read", () =>
       this.role === "owner"
         ? readDefaults(this.ctx.storage)
-        : this.ownerServices.defaults().then((borrowed) => borrowed.defaults),
+        : this.remoteDefaults().then((borrowed) => borrowed.defaults),
     );
 
   /** Set while a background read of the Go model list runs, so uses don't start another. */
@@ -7346,7 +7563,7 @@ export class Agent extends DurableObject<Env> {
     const stored = yield* this.role === "owner"
       ? readGoModels(this.ctx.storage)
       : attempt("opencode-go.models.read", () =>
-          this.ownerServices.defaults().then((borrowed) => borrowed.goModels),
+          this.remoteDefaults().then((borrowed) => borrowed.goModels),
         );
 
     // Only `owner` refreshes the account's Go model list: the saved credential it needs is there,

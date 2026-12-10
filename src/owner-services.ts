@@ -60,7 +60,19 @@ export class BorrowedCredentials implements CredentialStore {
   list = async (): Promise<readonly CredentialInfo[]> => [];
 
   /** Pi's refresh: `owner` runs it and returns the credential after it, as `modify` resolves. */
-  modify = (providerId: string) => this.services.refresh(providerId);
+  modify = async (providerId: string) => {
+    try {
+      return await this.services.refresh(providerId);
+    } catch (cause) {
+      // Surface why the refresh failed (the owner has already redacted it) rather than letting Pi
+      // wrap a bare RPC rejection into a generic auth error the worker cannot act on.
+      const reason = cause instanceof Error ? cause.message : String(cause);
+
+      throw new Error(`Could not refresh the ${providerId} credential in owner: ${reason}`, {
+        cause,
+      });
+    }
+  };
 
   delete = async (): Promise<void> => {
     throw new Error(NOT_IN_A_SESSION);

@@ -455,11 +455,13 @@ export class Papercuts {
     input: { source: string; repository?: string; area?: PapercutArea },
     message: string,
   ) {
-    if (input.source !== "agent") return papercutSignature(input.source, message);
+    if (!isAgentSource(input.source)) return papercutSignature(input.source, message);
     const repository = input.repository?.toLowerCase() ?? null;
     const area = input.area ?? null;
     // Exact repeats keep their signature even after resolution (recurrence) or outside the window.
-    const scope = "source = 'agent' AND repository IS ? AND area IS ?";
+    // An entry forwarded from a session object carries a `worker:<public id>:` source prefix; it is
+    // still the agent's report for grouping purposes.
+    const scope = `${AGENT_SCOPE} AND repository IS ? AND area IS ?`;
 
     const exact = this.sql
       .exec<{ signature: string }>(
@@ -504,14 +506,7 @@ export class Papercuts {
     return signature ?? `agent:${crypto.randomUUID()}`;
   }
 
-  log(input: {
-    conversationId?: string;
-    repository?: string;
-    kind: "error" | "improvement";
-    source: string;
-    message: string;
-    area?: PapercutArea;
-  }) {
+  log(input: PapercutLog) {
     const message = input.message.trim().slice(0, 4000);
 
     if (!message) throw new Error("Papercut message is empty");
@@ -540,10 +535,10 @@ export class Papercuts {
     if (input.conversationId !== undefined) {
       // An agent signature identifies a group, not a message. Only an exact retry in the same
       // scope is a duplicate (legacy signatures can be shared across scopes).
-      const agent = input.source === "agent";
+      const agent = isAgentSource(input.source);
 
       const match = agent
-        ? "AND source = 'agent' AND repository IS ? AND area IS ? AND message = ?"
+        ? `AND ${AGENT_SCOPE} AND repository IS ? AND area IS ? AND message = ?`
         : "";
 
       const duplicate = this.sql
@@ -606,12 +601,7 @@ export class Papercuts {
    * Count one failed tool call under today's (UTC) row for its signature and session, keeping
    * the latest redacted summary as the sample. Counts older than {@link TOOL_FAILURE_DAYS} go.
    */
-  recordToolFailure(input: {
-    conversationId?: string;
-    repository?: string;
-    source: string;
-    message: string;
-  }) {
+  recordToolFailure(input: PapercutFailure) {
     const message = input.message.trim().slice(0, 4000) || "Tool failed without details";
     const signature = papercutSignature(input.source, message);
     const now = Date.now();
@@ -994,9 +984,99 @@ export class Papercuts {
  * a worker's entries and failed-tool counts must not land in its own, unseen table.
  */
 export type PapercutWrite =
-  | { action: "log"; input: Parameters<Papercuts["log"]>[0] }
-  | { action: "logOnce"; key: string; input: Parameters<Papercuts["log"]>[0] }
-  | { action: "recordToolFailure"; input: Parameters<Papercuts["recordToolFailure"]>[0] };
+  | { action: "log"; input: PapercutLog }
+  | { action: "logOnce"; key: string; input: PapercutLog }
+  | { action: "recordToolFailure"; input: PapercutFailure };
+
+/** A papercut entry (`PapercutLogInput`) or a failed-tool count (`PapercutFailureInput`). */
+export type PapercutLog = {
+  conversationId?: string;
+  repository?: string;
+  kind: "error" | "improvement";
+  source: string;
+  message: string;
+  area?: PapercutArea;
+};
+
+export type PapercutFailure = {
+  conversationId?: string;
+  repository?: string;
+  source: string;
+  message: string;
+};
+
+/** A papercut log entry, as the RPC from a session object carries it. */
+export const PapercutLogInput = Schema.Struct({
+  conversationId: Schema.optional(Schema.String),
+  repository: Schema.optional(Schema.String),
+  kind: Schema.Literals(["error", "improvement"]),
+  source: Schema.String,
+  message: Schema.String,
+  area: Schema.optional(Area),
+});
+
+/** A failed tool call counted by signature and day, as the RPC carries it. */
+export const PapercutFailureInput = Schema.Struct({
+  conversationId: Schema.optional(Schema.String),
+  repository: Schema.optional(Schema.String),
+  source: Schema.String,
+  message: Schema.String,
+});
+
+const PapercutListOptions = Schema.Struct({
+  repository: Schema.optional(Schema.String),
+  status: Schema.optional(Status),
+  signature: Schema.optional(Schema.String),
+  area: Schema.optional(Schema.String),
+  limit: Schema.optional(Schema.Finite),
+  cursor: Schema.optional(Schema.String),
+});
+
+const PapercutFailureOptions = Schema.Struct({
+  days: Schema.optional(Schema.Finite),
+  repository: Schema.optional(Schema.String),
+  limit: Schema.optional(Schema.Finite),
+});
+
+/**
+ * Everything a session object asks `owner` to do with the one shared papercut log: writes it must
+ * not keep locally, and the reads whose answer it would otherwise serve from an empty table.
+ * Validated at that RPC boundary.
+ */
+export const PapercutCall = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("log"), worker: Schema.String, input: PapercutLogInput }),
+  Schema.Struct({
+    action: Schema.Literal("logOnce"),
+    worker: Schema.String,
+    key: Schema.String,
+    input: PapercutLogInput,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("recordToolFailure"),
+    worker: Schema.String,
+    input: PapercutFailureInput,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("list"),
+    group: Schema.optional(Schema.Boolean),
+    by: Schema.optional(GroupBy),
+    options: PapercutListOptions,
+  }),
+  Schema.Struct({ action: Schema.Literal("read"), id: Schema.String }),
+  Schema.Struct({ action: Schema.Literal("toolFailures"), options: PapercutFailureOptions }),
+]);
+
+export type PapercutCall = typeof PapercutCall.Type;
+
+/** What one {@link PapercutCall} answers: a write's result, a read's page, or an entry. */
+export type PapercutResult =
+  | ReturnType<Papercuts["list"]>
+  | ReturnType<Papercuts["groups"]>
+  | ReturnType<Papercuts["read"]>
+  | ReturnType<Papercuts["toolFailures"]>
+  | ReturnType<Papercuts["log"]>
+  | ReturnType<Papercuts["recordToolFailure"]>
+  | undefined;
 
 function summary(row: Papercut): PapercutSummary {
   const { message, resolved_at, resolution_reason, resolution_note, area, last_seen_at, ...rest } =
@@ -1014,10 +1094,24 @@ function summary(row: Papercut): PapercutSummary {
   };
 }
 
+/** A session object's source, attributed to the worker in the one shared log. */
+export const workerSource = (publicId: string, source: string) => `worker:${publicId}:${source}`;
+
+const WORKER_PREFIX = /^worker:[^:]+:/;
+
+/** `source` without a session object's attribution prefix. */
+const withoutWorker = (source: string) => source.replace(WORKER_PREFIX, "");
+
+/** Whether `source` is an agent-authored report, possibly forwarded from a session object. */
+export const isAgentSource = (source: string) => withoutWorker(source) === "agent";
+
+/** The SQL scope of an agent-authored entry, forwarded ones included. */
+const AGENT_SCOPE = "(source = 'agent' OR source LIKE 'worker:%:agent')";
+
 /** Sources of the automatic entries kept for failures in Dolly's own infrastructure. */
 export const SYSTEM_PREFIX = "system:";
 
-export const isSystemSource = (source: string) => source.startsWith(SYSTEM_PREFIX);
+export const isSystemSource = (source: string) => withoutWorker(source).startsWith(SYSTEM_PREFIX);
 
 const SetupEnd = Schema.Struct({
   state: Schema.Literals(["failed", "warning"]),
