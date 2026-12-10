@@ -727,7 +727,27 @@ type CreateRemoteSession = {
  * which a retry with the same key is matched on. A kind stores whatever else its own retry needs
  * beside those two.
  */
-type SessionClaim = { publicId: string; contentDigest?: string };
+/**
+ * What the one creator answers for a session it made: the id it minted or found, whether this call
+ * is the one that finished it (a repeat that finds it published answers `false` and wrote nothing),
+ * and — for a web creation, whose claim stores it — the workspace the session belongs to.
+ */
+type CreatedObjectSession = {
+  publicId: PublicSessionId;
+  finished: boolean;
+  workspaceId?: string;
+};
+
+type SessionClaim = {
+  publicId: string;
+  contentDigest?: string;
+  /**
+   * A web creation's workspace, stored with the rest of the session's own meta. The creator's answer
+   * reads it back, so a repeat tells its caller the workspace the session really belongs to rather
+   * than the fresh one a first create would have minted.
+   */
+  workspaceId?: string;
+};
 
 /**
  * One session being created in an object of its own: the parts of that job the creator cannot
@@ -4095,7 +4115,7 @@ export class Agent extends DurableObject<Env> {
    */
   private createSessionObject(
     creation: SessionCreation,
-  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
+  ): Promise<CreatedObjectSession | { error: string }> {
     this.ownerOnly();
 
     // Serialised per claim: the key is read before it is written, so concurrent creates for one key
@@ -4110,7 +4130,7 @@ export class Agent extends DurableObject<Env> {
 
   private async createSessionObjectNow(
     creation: SessionCreation,
-  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
+  ): Promise<CreatedObjectSession | { error: string }> {
     const recorded = await this.ctx.storage.get<SessionClaim>(creation.claimKey);
 
     // A retried create keeps the id it minted, whatever its length: the home and the object's name
@@ -4134,7 +4154,8 @@ export class Agent extends DurableObject<Env> {
     if (recorded !== undefined && creation.kind === "web") {
       const open = await this.ctx.storage.get<string>(webOpenKey(publicId));
 
-      if (open === undefined) return { publicId, finished: false };
+      if (open === undefined)
+        return { publicId, finished: false, ...(recorded.workspaceId !== undefined && { workspaceId: recorded.workspaceId }) };
     }
 
     // A create that finds its claim resumes from what that claim stores, when its kind can be
@@ -4296,7 +4317,7 @@ export class Agent extends DurableObject<Env> {
   private async finishWebCreation(
     plan: WebSessionCreation,
     publicId: PublicSessionId,
-  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
+  ): Promise<CreatedObjectSession | { error: string }> {
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
     const adopted = await stub.adopt({
@@ -4347,7 +4368,7 @@ export class Agent extends DurableObject<Env> {
     // clearing it here would strand that creation for good. The pass it costs is one list.
     await this.ctx.storage.delete(webOpenKey(publicId));
 
-    return { publicId, finished: true };
+    return { publicId, finished: true, workspaceId: plan.meta.workspaceId };
   }
 
   /**
@@ -4388,7 +4409,7 @@ export class Agent extends DurableObject<Env> {
    */
   async createWebSession(
     input: CreateWebSession,
-  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
+  ): Promise<{ publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }> {
     this.ownerOnly();
 
     // The claim key is `create:<requestId>`, so the id is held to the size the other creation paths
@@ -4423,7 +4444,21 @@ export class Agent extends DurableObject<Env> {
     //
     // The claim may be written before the rest of the creation is: its repair deadline is put in the
     // alarm before that write (`armWebCreationRepair`), so `owner` always finishes it later.
-    return this.createSessionObject(webCreation(input));
+    const creation = webCreation(input);
+    const answered = await this.createSessionObject(creation);
+
+    if ("error" in answered) return answered;
+
+    // Its claim stores the workspace the session belongs to, so the creator answers it, and a repeat
+    // answers the one its session really has — never the fresh id a first create would have minted.
+    if (answered.workspaceId === undefined)
+      return { error: "The web creation answered without the workspace it belongs to" };
+
+    return {
+      publicId: answered.publicId,
+      workspaceId: answered.workspaceId,
+      finished: answered.finished,
+    };
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
@@ -12829,7 +12864,9 @@ export class Agent extends DurableObject<Env> {
           // routes from the id alone), the workspace it belongs to, and the settings it runs with.
           return {
             id: created.publicId,
-            workspaceId,
+            // The creation's own answer: a repeat must report the workspace its session is in, not
+            // the fresh id this start would have minted for a new one.
+            workspaceId: created.workspaceId,
             model: modelId,
             thinkingLevel,
             speed,

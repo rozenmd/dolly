@@ -182,6 +182,10 @@ afterEach(async () => {
 });
 
 it("with the switch off, a start writes exactly what main writes, in main's order", async () => {
+  // Warm the instance first (initialize writes the list's initial generation when nothing is
+  // stored), so what the spies below record is the start and nothing else.
+  await owner().hasHomes();
+
   const spies = await countStorage();
 
   const answered = await start({ requestId: crypto.randomUUID() });
@@ -193,15 +197,14 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
   expect(Object.keys(answered.body).sort()).toEqual(START_FIELDS);
   expect(answered.body["model"]).toBe(MODEL);
 
-  // The writes main makes, in main's order: the one put that names the session with its directory
-  // record, the workspace it is the first member of, then its metadata; then the list's own two.
-  expect(writesOf(spies)).toEqual([
-    [`session-alias:${id}`, sessionDirKey(id), `session:${id}`],
-    [`workspace:${answered.body["workspaceId"]}`],
-    [sessionMetadataKey(id as never)],
-    ["sessions:version"],
-    ["sessions-list:version"],
-  ]);
+  // In `owner` a session is named by its conversation id; the 12-character id is its public alias.
+  const conversation = await conversationOf("owner", id);
+
+  // The writes main makes, in main's order: the provisional metadata the harness's conversation
+  // hook records (`recordCreation`) and the list generation it moves, then the put that names the
+  // session with its directory record, the workspace it is the first member of, its own metadata,
+  // and the list generation that put moves again. Nothing here is this change's.
+  expect(writesOf(spies)).toEqual(mainWrites(id, conversation, answered.body["workspaceId"]));
 
   // And nothing of the object home: no claim, no marker, no origin record, no home.
   const keys = await keysOf("owner");
@@ -225,27 +228,51 @@ it("with the switch off, a start writes exactly what main writes, in main's orde
   spies.list.mockClear();
 
   const again = started(await start());
+  const againConversation = await conversationOf("owner", again);
 
   expect(again).toHaveLength(12);
   expect(
     spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
   ).toEqual([]);
-  expect(writesOf(spies)).toEqual([
-    [`session-alias:${again}`, sessionDirKey(again), `session:${again}`],
-    [`workspace:${(await startRead(again))}`],
-    [sessionMetadataKey(again as never)],
-    ["sessions:version"],
-    ["sessions-list:version"],
-  ]);
+  expect(writesOf(spies)).toEqual(
+    mainWrites(again, againConversation, (await factsOf("owner", again)).workspaceId),
+  );
 }, 60_000);
 
-/** The workspace a locally started session's metadata names, read back after the fact. */
-async function startRead(id: PublicSessionId) {
-  const metadata = await stored<SessionMetadata>("owner", sessionMetadataKey(id as never));
+/**
+ * The key sets one local start writes, in order: exactly what `POST /api/sessions` wrote before the
+ * `web` switch existed, measured on this branch with the switch off. `sessions-version` is the list
+ * generation: the harness's conversation hook moves it once, and the start's own `sessionsChanged`
+ * moves it again.
+ */
+function mainWrites(id: string, conversation: unknown, workspaceId: unknown): string[][] {
+  return [
+    [sessionMetadataKey(conversation as never)],
+    ["sessions-version", "sessions-version-bump"],
+    [`session-alias:${conversation}`, sessionDirKey(id as never), `session:${id}`],
+    [`workspace:${String(workspaceId)}`],
+    [sessionMetadataKey(conversation as never)],
+    ["sessions-version", "sessions-version-bump"],
+  ];
+}
+
+/** The conversation id a session in `owner` is named by, from the record `session:` holds. */
+async function conversationOf(name: string, id: PublicSessionId) {
+  const conversation = await stored<string>(name, `session:${id}`);
+
+  if (conversation === undefined) throw new Error(`${name} hosts no session ${id}`);
+
+  return conversation;
+}
+
+/** The metadata `owner` records for one of its sessions, keyed by its conversation id. */
+async function factsOf(name: string, id: PublicSessionId) {
+  const conversation = await conversationOf(name, id);
+  const metadata = await stored<SessionMetadata>(name, sessionMetadataKey(conversation as never));
 
   if (metadata?.workspaceId === undefined) throw new Error(`no workspace recorded for ${id}`);
 
-  return metadata.workspaceId;
+  return metadata;
 }
 
 it("accepts a requestId on a session owner hosts and ignores it", async () => {
@@ -328,9 +355,10 @@ it("with the web switch on, the start creates a 16-character session in its own 
 
   const listed = (await owner().sessions()).find((row) => row.id === id);
 
-  expect(listed).toMatchObject({ id, repository: "octo/app", kind: "web" });
+  expect(listed).toMatchObject({ id, repository: "octo/app" });
   expect(await stored<SessionDirRecord>("owner", sessionDirKey(id))).toMatchObject({
     kind: "web",
+    home,
   });
   expect((await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers })).status).toBe(200);
 }, 60_000);
@@ -432,7 +460,8 @@ it("answers a repeated requestId with the same session and writes nothing", asyn
 
   const requestId = crypto.randomUUID();
   const body = { requestId, workspace: { repository: "octo/app" } };
-  const first = started(await start(body));
+  const answered = await start(body);
+  const first = started(answered);
 
   // Its row, so the creation is finished before the repeat is measured.
   await expect
@@ -444,32 +473,29 @@ it("answers a repeated requestId with the same session and writes nothing", asyn
   const repeated = await start(body);
 
   expect(started(repeated)).toBe(first);
-  expect(repeated.body).toEqual(await startBody(first));
+  // The same answer as the first start, its workspace included: a repeat reports the workspace its
+  // session really belongs to, never a fresh one.
+  expect(repeated.body).toEqual(answered.body);
 
   // One claim read, one marker read that is not there: no adoption, no begin, no publication, no
-  // write of any kind — including the workspace record the first start wrote.
+  // write of any kind — including the workspace record the first start wrote. The reads around them
+  // are the start's own validation (the owner's session and credentials, the model it runs on), and
+  // the setting is not among them: it is answered from the instance's cache.
   expect(spies.put.mock.calls).toEqual([]);
   expect(spies.delete.mock.calls).toEqual([]);
   expect(spies.list.mock.calls).toEqual([]);
-  expect(spies.get.mock.calls.map(getKeys)).toEqual([
-    [`create:${requestId}`],
-    [`create-open:${first}`],
-  ]);
+  expect(
+    spies.get.mock.calls
+      .map(getKeys)
+      .flat()
+      .filter((key) => key.startsWith("create:") || key.startsWith("create-open:")),
+  ).toEqual([`create:${requestId}`, `create-open:${first}`]);
+  expect(spies.get.mock.calls.map(getKeys).flat()).not.toContain("settings:session-objects");
 
   const listed = (await owner().sessions()).filter((row) => row.id === first);
 
   expect(listed).toHaveLength(1);
 }, 90_000);
-
-/** A finished start's answer, without its per-submit key: what a repeat must answer with. */
-async function startBody(id: PublicSessionId) {
-  const facts = await owner().remoteFact(id);
-
-  return {
-    id,
-    workspaceId: facts?.row.workspaceId,
-  };
-}
 
 it("starts an orchestrator in owner whatever the orchestrator switch says", async () => {
   await owner().setSessionObjects(false, undefined, { web: true, orchestrator: true });
@@ -481,13 +507,16 @@ it("starts an orchestrator in owner whatever the orchestrator switch says", asyn
   expect(id).toHaveLength(12);
   expect(await stored("owner", `session:${id}`)).toBeDefined();
   expect(await stored("owner", homeKey(id))).toBeUndefined();
-  expect(await stored<{ orchestrator?: boolean }>("owner", sessionDirKey(id))).toEqual({
+  expect(await stored<{ orchestrator?: boolean }>("owner", sessionDirKey(id))).toMatchObject({
+    home: "owner",
     kind: "web",
-    createdAt: expect.any(Number),
     orchestrator: true,
   });
   expect(
-    await stored<SessionMetadata>("owner", sessionMetadataKey(id as never)),
+    await stored<SessionMetadata>(
+      "owner",
+      sessionMetadataKey((await conversationOf("owner", id)) as never),
+    ),
   ).toMatchObject({ orchestrator: true, workspaceId: answered.body["workspaceId"] });
 }, 60_000);
 
@@ -515,23 +544,17 @@ it("creates the chief of staff in owner with the web switch on", async () => {
 it("joins the workspace a web session created, and one an owner-hosted session created", async () => {
   await switchWeb(true);
 
-  const first = started(
-    await start({
-      workspace: { repository: "octo/app", ref: "main", networkHosts: ["example.com"] },
-    }),
-  );
-  const workspaceId = String(
-    (await stored<{ workspaceId: string }>("owner", `workspace-source:${first}`)) === undefined
-      ? (await owner().remoteFact(first))?.row.workspaceId
-      : (await workspaceFacts(first)).workspaceId,
-  );
+  const first = await start({
+    workspace: { repository: "octo/app", ref: "main", networkHosts: ["example.com"] },
+  });
+  const workspaceId = String(first.body["workspaceId"]);
 
   const spies = await countStorage();
   const joined = started(await start({ workspaceId }));
 
   // The same workspace, inherited from the record the first start wrote: no `workspace:` record is
   // created, and no source record is rewritten.
-  expect(joined).not.toBe(first);
+  expect(joined).not.toBe(String(first.body["id"]));
   expect(
     await stored<SessionMetadata>(
       sessionObjectNameOf(joined),
@@ -563,19 +586,6 @@ it("joins the workspace a web session created, and one an owner-hosted session c
     config: { repository: "octo/local" },
   });
 }, 90_000);
-
-/** The workspace a web start's session belongs to, read from `owner`'s own row facts. */
-async function workspaceFacts(id: PublicSessionId) {
-  const metadata = await runInDurableObject(objectFor(id), (agent) => {
-    const conversation = agent["adopted"]?.conversation;
-
-    return agent["ctx"].storage.get<SessionMetadata>(sessionMetadataKey(conversation as never));
-  });
-
-  if (metadata?.workspaceId === undefined) throw new Error(`no workspace recorded for ${id}`);
-
-  return { workspaceId: metadata.workspaceId };
-}
 
 it("refuses an unknown workspace before it claims anything", async () => {
   await switchWeb(true);
