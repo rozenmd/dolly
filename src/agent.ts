@@ -3200,10 +3200,14 @@ export class Agent extends DurableObject<Env> {
    * `owner`'s own record that it created this session itself, in an object of its own with no parent
    * (`session-origin:<public id>`): the evidence a parentless session is published on, and the record
    * its directory `kind` and MCP/dolly origin come from. One key read; undefined for every session a
-   * parent spawned.
+   * parent spawned, and for a value that is not a public id (which names no session object).
    */
-  private async ownedOrigin(publicId: PublicSessionId): Promise<SessionOriginRecord | undefined> {
-    return await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+  private async ownedOrigin(publicId: string): Promise<SessionOriginRecord | undefined> {
+    const id = parsePublicId(publicId);
+
+    return id === undefined
+      ? undefined
+      : await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(id));
   }
 
   /**
@@ -5768,6 +5772,11 @@ export class Agent extends DurableObject<Env> {
    * conversation, because there is none. That costs a second key read only for an id with no
    * `child-parent:`, so a spawned session's walk is unchanged.
    *
+   * The same record ends a walk that reaches such a session: a worker whose recorded parent is one
+   * has an edge, but its parent has neither a conversation here nor a parent of its own, so the walk
+   * would otherwise stop short of the origin it can prove. It reads that parent's record — one key,
+   * once, only when the chain has no `child-parent:` left — and answers the same origin.
+   *
    * Undefined for an id that is not a public id, an object `owner` did not create, or a parent that
    * is gone: every caller refuses on that rather than defaulting to anything.
    */
@@ -5816,7 +5825,15 @@ export class Agent extends DurableObject<Env> {
 
       const next: string | undefined = await this.ctx.storage.get<string>(remoteParentKey(root));
 
-      if (next === undefined) return undefined;
+      // The chain ends at an id with no parent of its own and no conversation here. A session `owner`
+      // created in an object of its own is exactly that, so the chain's root carries no conversation
+      // at all and the answer is the origin `owner` recorded for it. Otherwise nothing proves an
+      // origin, and the caller refuses as it always has.
+      if (next === undefined) {
+        const origin = await this.ownedOrigin(root);
+
+        return origin === undefined ? undefined : { origin: { kind: origin.kind } };
+      }
 
       root = next;
     }

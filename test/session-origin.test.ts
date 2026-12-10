@@ -7,7 +7,7 @@ import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src
 import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
-import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
+import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 
 /**
  * A session that has no parent: `owner` created it itself, in an object of its own, and recorded
@@ -417,6 +417,51 @@ it("answers a parentless session where it came from, as a web-started session in
   );
   expect((await owner().ownerMcp(unknown)).scope).toBe(false);
 }, 60_000);
+
+it("walks a worker's ancestry through a parentless parent to the web origin", async () => {
+  const parentless = mintObjectSessionId();
+  const worker = mintObjectSessionId();
+
+  await recordOrigin(parentless);
+
+  // A spawn from that session records the worker's home and its parent: the edge the walk follows,
+  // and the only edge there is — the parent has no conversation in `owner` and no parent of its own,
+  // so the walk has to end at the parent's own origin record.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(worker)]: sessionObjectNameOf(worker),
+      [remoteParentKey(worker)]: parentless,
+      "homes:any": true,
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](worker))).toEqual({
+    origin: { kind: "web" },
+  });
+
+  // Which is what the two callers ask for: every server, and other sessions' history readable —
+  // the answers its parent gets.
+  expect((await owner().ownerMcp(worker)).scope).toEqual({});
+  expect(
+    await owner().selfQueryFor({ caller: worker, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+
+  // An edge that ends at an id with no origin record and no conversation still refuses: the record
+  // is the only thing that ends a walk, never the absence of a parent edge.
+  const broken = mintObjectSessionId();
+  const nowhere = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(broken)]: sessionObjectNameOf(broken),
+      [remoteParentKey(broken)]: nowhere,
+      "homes:any": true,
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](broken))).toBe(undefined);
+  expect((await owner().ownerMcp(broken)).scope).toBe(false);
+});
 
 it("keeps the directory record out of the creation put: only the first push writes it", async () => {
   const id = mintObjectSessionId();
