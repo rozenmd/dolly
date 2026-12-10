@@ -3707,6 +3707,30 @@ export class Agent extends DurableObject<Env> {
    * alarm knows whether a completed cycle left anything behind.
    */
   private async repairWebCreations(): Promise<WebRepairPass> {
+    try {
+      return await this.repairWebCreationPage();
+    } catch (error) {
+      // The alarm took the deadline before this pass ran, so a pass that throws — a storage read that
+      // fails, an object that never answers — must put one back, or the sessions it never reached stay
+      // unlisted for ever. The cycle starts again at the top; the error is logged, not rethrown: the
+      // alarm's other blocks fail the same way, and the wake is what matters here.
+      console.warn("web_creation_repair_failed", {
+        event: "web_creation_repair_failed",
+        ...exceptionDetails(error),
+      });
+
+      this.webRepairAfter = undefined;
+      this.webCycleOpen = 0;
+      this.webRepairAt = Math.min(
+        this.webRepairAt ?? Infinity,
+        Date.now() + WEB_CREATION_REPAIR_MS,
+      );
+
+      return { unfinished: 1, more: true };
+    }
+  }
+
+  private async repairWebCreationPage(): Promise<WebRepairPass> {
     const open = await this.ctx.storage.list<string>({
       prefix: WEB_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
@@ -4056,6 +4080,12 @@ export class Agent extends DurableObject<Env> {
         });
 
       this.homesRecorded = true;
+
+      // Armed again now that the marker is on disk: the arm above happened *before* the put, and a pass
+      // can take the deadline and list the prefix in between — it would miss this marker, and a create
+      // that then fails would leave one with no wake at all. Both arms are `min`, so this never pushes a
+      // deadline later, and it costs no storage beyond the alarm write `arm` already makes.
+      await this.armWebCreationRepair();
 
       return this.finishWebCreation(plan, publicId);
     }

@@ -1126,6 +1126,63 @@ it("keeps the wake for a claim created while a clean pass is waiting", async () 
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 60_000);
 
+it("puts the repair deadline back when a pass throws, and a later pass repairs", async () => {
+  await switchWebOn();
+
+  // One creation dies at its adoption: its marker is the thing a later pass has to find.
+  const notReady = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
+    error: "the session object is not ready",
+  });
+
+  notReady.mockRestore();
+
+  const markers = (await keysOf("owner")).filter((key) => key.startsWith("create-open:"));
+
+  expect(markers).toHaveLength(1);
+
+  const stranded = (markers[0] ?? "").slice("create-open:".length);
+
+  // The pass's first read fails: the deadline it took at the start of the pass must come back, or the
+  // marker it never reached has no wake at all.
+  await runInDurableObject(owner(), async (agent, state) => {
+    const real = state.storage.list.bind(state.storage);
+
+    vi.spyOn(state.storage, "list").mockImplementation((options?: { prefix?: string }) =>
+      options?.prefix === "create-open:"
+        ? Promise.reject(new Error("storage unavailable"))
+        : // SAFETY: this branch is every other caller's own options object, passed straight through to
+          // the storage API, which is what typed it.
+          real(options as never),
+    );
+
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+
+    expect(agent["webRepairAt"]).toEqual(expect.any(Number));
+    expect(await state.storage.getAlarm()).toEqual(expect.any(Number));
+  });
+
+  vi.restoreAllMocks();
+
+  // The storage answers again: a later pass finishes the stranded creation.
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+
+  await expect
+    .poll(async () => (await owner().remoteFact(stranded ?? "")) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  expect(await removed("owner", markers[0] ?? "")).toBe(true);
+}, 60_000);
+
 it("answers the row route for a web session as a root row, the same on both paths", async () => {
   await switchWebOn();
 
