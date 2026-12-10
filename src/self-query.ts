@@ -504,19 +504,42 @@ export function boundWindow(
     else droppedOlder = true;
   }
 
-  // One entry alone can still be too big: cut its messages' text further.
+  // One entry alone can still be too big: cut its messages' text further. The fit is *measured*,
+  // not estimated: serializing a field can be longer than the field itself (a newline becomes two
+  // characters), so an even share of the budget can still overflow the cap.
   if (messages.length && size() > limits.maxTotalChars) {
-    const share = Math.max(200, Math.floor(limits.maxTotalChars / (messages.length * 2) - 200));
+    // The surviving entry's messages, unclipped: every attempt clips these, so a marker is
+    // appended once and counts what the original field actually lost.
+    const kept = new Set(messages.map((message) => message.entry));
+    const originals = tail.messages.filter((message) => kept.has(message.entry));
+    const at = (limit: number) => originals.map((message) => clipMessage(message, limit));
 
-    messages.splice(0, messages.length, ...messages.map((message) => clipMessage(message, share)));
+    let limit = Math.max(200, Math.floor(limits.maxTotalChars / (messages.length * 2) - 200));
+
+    while (limit > 200 && JSON.stringify(at(limit)).length > limits.maxTotalChars)
+      limit = Math.max(200, Math.floor(limit / 2));
+
+    messages.splice(0, messages.length, ...at(limit));
+
+    // One entry whose fields cannot be cut small enough even at the floor (a single message with
+    // very many tool calls): keep what fits and say more is missing, rather than answer past it.
+    while (messages.length > 1 && size() > limits.maxTotalChars) {
+      messages.pop();
+      droppedNewer = true;
+    }
   }
 
-  return {
+  const window: TailWindow = {
     messages,
     more: tail.more || droppedOlder,
     newer: tail.newer || droppedNewer,
-    bounded: true,
   };
+
+  // Only a window that really fits says so: one that could not be cut small enough is left for the
+  // answer to measure and bound again, rather than claiming a bound it does not have.
+  if (size() <= limits.maxTotalChars) window.bounded = true;
+
+  return window;
 }
 
 async function readSession(

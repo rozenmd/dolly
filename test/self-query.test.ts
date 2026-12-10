@@ -873,6 +873,53 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   expect(JSON.stringify(unavailable)).not.toContain("Other hosted answer");
 }, 90_000);
 
+it("fits one large entry in the window, escaped size and all", async () => {
+  // Two tool calls whose arguments are CSV with line breaks: serializing them escapes every
+  // newline, so an even share of the 40 KB budget still overflows it. An entry that overflows here
+  // would be clipped a second time downstream, and its own marker would be cut.
+  const csv = `id,name\n${"1,example\n".repeat(1_995)}`;
+  const limits = { maxChars: 20_000, maxTotalChars: 40_000, around: undefined, after: undefined };
+
+  const bounded = boundWindow(
+    {
+      messages: [
+        {
+          entry: 7,
+          role: "assistant",
+          toolCalls: [
+            { tool: "write_file", arguments: csv },
+            { tool: "write_file", arguments: csv },
+          ],
+        },
+      ],
+      more: false,
+      newer: false,
+    },
+    limits,
+  );
+
+  const serialized = JSON.stringify(bounded.messages);
+
+  // It fits, because the fit was measured on the serialized window rather than estimated.
+  expect(serialized.length).toBeLessThanOrEqual(40_000);
+  expect(bounded.bounded).toBe(true);
+
+  // Each argument carries exactly one marker, counting what it actually lost.
+  const marker = /\u2026 \[(\d+) more characters\]$/;
+
+  for (const call of bounded.messages[0].toolCalls ?? []) {
+    const found = call.arguments.match(marker);
+
+    expect(call.arguments.match(/more characters\]/g)).toHaveLength(1);
+    expect(Number(found?.[1])).toBe(
+      csv.length - (call.arguments.length - (found?.[0].length ?? 0)),
+    );
+  }
+
+  // And the answer's own pass leaves it alone: the same window, not a re-clipped one.
+  expect(boundWindow(bounded, limits)).toBe(bounded);
+});
+
 it("bounds a window that claims to be bounded but is not", async () => {
   // What a peer that sets the flag without doing the work would return. `owner` measures the
   // messages before trusting it, so the answer is still bounded, and the marker is counted once.
