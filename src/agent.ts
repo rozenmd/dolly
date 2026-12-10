@@ -415,6 +415,13 @@ import {
   type RowsAllSession,
   type RowsObjectTotals,
 } from "./rows-meter";
+import {
+  listTables,
+  measureKv,
+  measureTable,
+  type StorageAsk,
+  type StorageReport,
+} from "./storage-report";
 import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -16214,6 +16221,41 @@ export class Agent extends DurableObject<Env> {
     for (const session of sessions) if ("totals" in session) addTotals(total, session.totals);
 
     return { hours, owner, sessions, total, truncated: homes.length > chosen.length };
+  }
+
+  /**
+   * One object's SQLite storage for the owner-only `GET /api/debug/storage` route: the size of its
+   * database, the tables it holds, and — when the request names one — what that one table or key
+   * prefix stores (storage-report.ts). `undefined` means the object holds no such table, which the
+   * route answers with a 404 rather than an empty measure.
+   *
+   * Nothing here runs unless the route is called: no timer, no alarm, nothing stored and nothing
+   * written. One table or one key prefix per request keeps the answer bounded to what was asked.
+   */
+  async storageReport(ask: StorageAsk): Promise<StorageReport | undefined> {
+    this.ownerOnly();
+
+    const now = new Date().toISOString();
+    const sql = this.rows.sql;
+    const databaseSize = sql.databaseSize;
+    const tables = listTables(sql);
+
+    if (ask.table !== undefined) {
+      // Only a table this object actually holds: a name from the request never reaches SQL first.
+      if (!tables.some((table) => table.name === ask.table)) return undefined;
+
+      return { now, databaseSize, tables, table: measureTable(sql, ask.table, ask.bytes === true) };
+    }
+
+    if (ask.kv !== undefined)
+      return {
+        now,
+        databaseSize,
+        tables,
+        kv: await measureKv(this.ctx.storage, ask.kv, ask.after),
+      };
+
+    return { now, databaseSize, tables };
   }
 
   /**

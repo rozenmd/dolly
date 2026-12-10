@@ -29,6 +29,7 @@ import { exceptionDetails } from "./diagnostics";
 import { AnthropicSetup, AnthropicProbe } from "./anthropic";
 import { OpenCodeGoSetup, OpenCodeGoProbe } from "./opencode-go";
 import { ClaudeTransportSetting } from "./claude-code";
+import { STORAGE_NAME_MAX, type StorageAsk } from "./storage-report";
 import { LoginCallback } from "./chatgpt-login";
 import type { Env } from "./env";
 import {
@@ -722,6 +723,70 @@ app.get("/api/debug/rows/:id", (c) =>
       const agent = yield* rpc("debug.rows.session.object", () => agentFor(c.env, id));
 
       return c.json(yield* rpc("debug.rows.session", () => agent.sessionRowsReport(window.hours)));
+    }),
+  ),
+);
+
+/**
+ * The longest key `after` accepts: a key-value key, not a name the object has to look up.
+ */
+const STORAGE_AFTER_MAX = 512;
+
+/**
+ * What `GET /api/debug/storage` was asked to measure — one table (`table`, with `bytes=1` for its
+ * value lengths) or one key prefix (`kv`, with `after` to continue a truncated page) — or the body of
+ * the 400 that says what is wrong. Never both: one request measures one thing, so its cost stays
+ * bounded to that thing.
+ */
+function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { error: string } {
+  const table = c.req.query("table");
+  const kv = c.req.query("kv");
+  const after = c.req.query("after");
+  const bytes = c.req.query("bytes");
+
+  if (table !== undefined && kv !== undefined)
+    return { error: "Expected at most one of table or kv" };
+
+  if (bytes !== undefined && bytes !== "1") return { error: "Expected bytes=1" };
+
+  if (bytes !== undefined && table === undefined)
+    return { error: "Expected bytes only with table" };
+
+  if (after !== undefined && kv === undefined) return { error: "Expected after only with kv" };
+
+  for (const [name, value, most] of [
+    ["table", table, STORAGE_NAME_MAX],
+    ["kv", kv, STORAGE_NAME_MAX],
+    ["after", after, STORAGE_AFTER_MAX],
+  ] as const)
+    if (value !== undefined && (value.length === 0 || value.length > most))
+      return { error: `Expected ${name} to be 1 to ${most} characters` };
+
+  return { ask: { table, kv, after, bytes: bytes === "1" } };
+}
+
+/**
+ * Owner-only like every `/api/*` route: what one object's SQLite database holds, for seeing how much
+ * of the 10 GB an object may use is in which table (storage-report.ts).
+ *
+ * Read-only and never automatic: it runs only when it is called, and it measures one table (its row
+ * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The file's own
+ * size is a property read, so asking without a `table` or `kv` costs one schema read. Per-table bytes
+ * are not available on this platform (no `dbstat`, `PRAGMA page_count` refused), so a table's answer
+ * is its rows and, when asked, the bytes of its values — never the pages it occupies.
+ */
+app.get("/api/debug/storage", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const parsed = storageAsk(c);
+
+      if ("error" in parsed) return c.json(parsed, 400);
+
+      const report = yield* rpc("debug.storage", () => owner(c).storageReport(parsed.ask));
+
+      // A table the object does not hold names nothing: a 404 says so instead of an empty measure.
+      return report ? c.json(report) : c.json({ error: "Table not found" }, 404);
     }),
   ),
 );

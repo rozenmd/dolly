@@ -434,6 +434,8 @@ it("starts a session object with none of the control plane's global work", async
   expect(await refusal(stub.homeOf(publicId))).toContain("owner only");
   // The debug route asks `owner` about the control plane's rows; a session object is not it.
   expect(await refusal(stub.rowsReport(1))).toContain("owner only");
+  // And about the control plane's storage: one object's file is measured in `owner` alone.
+  expect(await refusal(stub.storageReport({}))).toContain("owner only");
   // The RPCs a session object sends `owner` (credentials, defaults, secrets, papercut writes)
   // refuse here in turn: only the control plane holds them.
   expect(await refusal(stub.ownerRefreshCredential("openai"))).toContain("owner only");
