@@ -210,6 +210,21 @@ export const MCP_REFUSAL =
   "MCP servers use the owner's credentials, so they are only available in writable sessions the owner starts from the web app. Slack and GitHub sessions can be steered by other people, automatic reviews are read-only, and automation runs may use only the servers their automation lists.";
 
 /**
+ * What a spawned worker may use from the owner's MCP servers, resolved in `owner` from the parent
+ * it came from: the parent's origin decides whether MCP is available at all, and its automation
+ * run's `mcpServers` decides which servers. `false` means none, and a worker with no recorded
+ * scope resolves to `false` too: a session object cannot see its parent's origin or run.
+ */
+export type InheritedMcpScope = false | { allow?: readonly string[] };
+
+/**
+ * Which server a grant belongs to: what a refresh may answer for, and nothing else. A worker
+ * borrows a server by id, URL and epoch, and a refresh for a server that was removed and re-added
+ * under the same name must never be attached to the record it borrowed.
+ */
+export type McpServerBinding = Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">;
+
+/**
  * What a session object is told when it tries to change MCP servers or a grant: Settings is the
  * only writer, because only there does the owner see and confirm what is saved and signed in to.
  */
@@ -430,6 +445,18 @@ export function currentMcpRecord<T extends McpServerAuth>(
     record.epoch === epochOf(entry)
     ? record
     : undefined;
+}
+
+/** Whether a record is the server a caller borrowed: same id, URL and epoch. */
+export function sameServer(
+  record: Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">,
+  binding: McpServerBinding,
+) {
+  return (
+    record.serverId === binding.serverId &&
+    record.serverUrl === binding.serverUrl &&
+    record.epoch === binding.epoch
+  );
 }
 
 /**
@@ -926,7 +953,7 @@ export class McpConnections {
     if (!auth?.shared) return undefined;
 
     if (needsRefresh(auth.shared)) {
-      await this.refreshGrant(name);
+      await this.refreshGrant(name, auth);
       ({ auth } = await this.current(name));
     }
 
@@ -1009,10 +1036,14 @@ export class McpConnections {
    * An answer with nothing usable leaves the borrowed copy dropped (mcp-borrowed.ts), so the next
    * call re-borrows instead of re-sending the same token for the rest of the window.
    */
-  private async refreshGrant(name: string) {
+  private async refreshGrant(name: string, auth: McpServerAuth) {
     if (this.store.refreshGrant === undefined) return await this.refresh(name);
 
-    await this.store.refreshGrant(name);
+    await this.store.refreshGrant(name, {
+      serverId: auth.serverId,
+      epoch: auth.epoch,
+      serverUrl: auth.serverUrl,
+    });
   }
 
   /**
@@ -1021,10 +1052,18 @@ export class McpConnections {
    * there is no usable grant to answer with, so the caller drops its copy rather than keep a stale
    * one.
    */
-  async refreshBorrowed(name: string): Promise<McpGrant | undefined> {
+  async refreshBorrowed(name: string, binding: McpServerBinding): Promise<McpGrant | undefined> {
+    const { auth } = await this.current<ServerAuth>(name);
+
+    // The server the caller borrowed is gone, or another one took its name: nothing may be
+    // refreshed for it, and no grant for the server that replaced it may reach the caller.
+    if (auth === undefined || !sameServer(auth, binding)) return undefined;
+
     await this.refresh(name);
-    const { auth } = await this.current(name);
-    const grant = auth?.shared;
+    const { auth: fresh } = await this.current<ServerAuth>(name);
+
+    if (fresh === undefined || !sameServer(fresh, binding)) return undefined;
+    const grant = fresh.shared;
 
     return grant && !isExpired(grant) ? borrowableGrant(grant) : undefined;
   }
@@ -1044,6 +1083,14 @@ export class McpConnections {
     }
 
     return headers;
+  }
+
+  /**
+   * What this object may use of the owner's MCP servers: everything where it reads the servers
+   * itself (`owner`), and the scope `owner` resolved for it where it borrows them.
+   */
+  async scope(): Promise<InheritedMcpScope> {
+    return this.store.scope === undefined ? {} : await this.store.scope();
   }
 
   /** Every stored token and header value, for redacting diagnostics. */

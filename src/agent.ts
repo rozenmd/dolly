@@ -327,8 +327,10 @@ import {
 } from "./connections-tool";
 import {
   AddMcpServer,
+  type InheritedMcpScope,
   McpConnections,
   type McpGrant,
+  type McpServerBinding,
   McpToolInput,
   MCP_NAME,
   MCP_TOOL_NAME,
@@ -468,7 +470,7 @@ import {
 } from "./owner-services";
 import { refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
-import { BorrowedMcpStore, readBorrowedMcp } from "./mcp-borrowed";
+import { BorrowedMcpStore, NOTHING_BORROWED, readBorrowedMcp } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
@@ -1329,8 +1331,20 @@ export class Agent extends DurableObject<Env> {
         ? new McpConnections(ctx.storage)
         : new McpConnections(
             new BorrowedMcpStore(
-              () => this.ownerServices.mcp(),
-              (name) => this.ownerServices.mcpRefresh(name),
+              async () => {
+                const publicId = this.adopted?.publicId;
+
+                return publicId === undefined
+                  ? NOTHING_BORROWED
+                  : await this.ownerServices.mcp(publicId);
+              },
+              async (name, binding) => {
+                const publicId = this.adopted?.publicId;
+
+                return publicId === undefined
+                  ? undefined
+                  : await this.ownerServices.mcpRefresh(publicId, name, binding);
+              },
             ),
           );
     this.sessionsFeed = new SessionsFeed(
@@ -1406,6 +1420,31 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "session") return true;
 
     return (await this.ctx.storage.get(key)) !== undefined;
+  }
+
+  /**
+   * Add the `mcp` tool to the one conversation this object hosts, once, if the spawn's tool list
+   * predates the tool being offered here. A read-only worker keeps the allowlist it was created
+   * with (it has no `write_file`), and `connections` is never added: it writes `owner`'s servers.
+   */
+  private async upgradeMcpTool() {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return;
+
+    if (await this.ctx.storage.get("migration:session-mcp-tool")) return;
+
+    await this.harness.commit(async (tx) => {
+      const agent = await tx.doc(AgentDoc, adopted.conversation);
+
+      // A read-only worker's allowlist has no write_file: it keeps exactly what it was given.
+      if (!Array.isArray(agent.tools) || !agent.tools.includes("write_file")) return;
+
+      for (const names of [agent.tools, agent.modelTools])
+        if (Array.isArray(names) && !names.includes(MCP_TOOL_NAME)) names.push(MCP_TOOL_NAME);
+    }, BACKGROUND_CONTEXT);
+
+    await this.ctx.storage.put("migration:session-mcp-tool", true);
   }
 
   /** Work only the control plane does: creating sessions, automations, the list, settings. */
@@ -1563,8 +1602,9 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
-      mcp: () => readBorrowedMcp(this.ctx.storage),
-      mcpRefresh: (name) => this.mcp.refreshBorrowed(name),
+      mcp: async (publicId) =>
+        await readBorrowedMcp(this.ctx.storage, await this.workerScope(publicId)),
+      mcpRefresh: (publicId, name, binding) => this.refreshWorkerGrant(publicId, name, binding),
       coauthor: () =>
         Effect.runPromise(
           Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
@@ -1624,8 +1664,8 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
-      mcp: () => owner().ownerMcp(),
-      mcpRefresh: (name) => owner().ownerMcpRefresh(name),
+      mcp: (publicId) => owner().ownerMcp(publicId),
+      mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
       coauthor: () => owner().ownerCoauthor(),
     };
   }
@@ -3414,11 +3454,11 @@ export class Agent extends DurableObject<Env> {
    * its refresh token or its OAuth registration (mcp-borrowed.ts). One batched read; the copy is
    * the worker's to keep in memory for its borrow window and nowhere else.
    */
-  ownerMcp() {
+  ownerMcp(publicId: string) {
     this.ownerOnly();
     this.rows.count("ownerServices.mcp");
 
-    return this.localOwnerServices().mcp();
+    return this.localOwnerServices().mcp(publicId);
   }
 
   /**
@@ -3426,11 +3466,67 @@ export class Agent extends DurableObject<Env> {
    * under the per-server lock `owner` already holds, answered with the fresh token and nothing
    * else. A name that could not be a server never reaches storage.
    */
-  async ownerMcpRefresh(name: string): Promise<McpGrant | undefined> {
+  async ownerMcpRefresh(
+    publicId: string,
+    name: string,
+    binding: McpServerBinding,
+  ): Promise<McpGrant | undefined> {
     this.ownerOnly();
     this.rows.count("ownerServices.mcpRefresh");
 
-    return MCP_NAME.test(name) ? await this.localOwnerServices().mcpRefresh(name) : undefined;
+    return MCP_NAME.test(name)
+      ? await this.localOwnerServices().mcpRefresh(publicId, name, binding)
+      : undefined;
+  }
+
+  /**
+   * What a session object may use of the owner's MCP servers, resolved here and failing closed: a
+   * session object has no origin and no automation run of its own (`sessionOrigin` there always
+   * reads "web" and `AutomationRunDoc` is never written), so the answer comes from the session that
+   * spawned it — walked through `owner`'s own records — and anything unresolvable allows none.
+   */
+  private workerScope(publicId: string): Promise<InheritedMcpScope> {
+    return this.ctx.storage
+      .get<string>(remoteParentKey(publicId))
+      .then((parent) => (parent === undefined ? false : this.inheritedMcpScope(parent)));
+  }
+
+  /**
+   * The MCP scope a child of `parentPublicId` inherits: the same rules a local child gets. The
+   * parent's origin — through the root conversation, as `mcpScope` reads it — decides whether MCP
+   * is available at all, and the parent's automation run decides which servers. A parent that
+   * cannot be found refuses rather than defaulting to every server.
+   */
+  private async inheritedMcpScope(parentPublicId: string): Promise<InheritedMcpScope> {
+    const parent = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(parentPublicId)),
+    );
+
+    if (parent === undefined || !(await this.startedFromWeb(parent.id))) return false;
+    const run = (await this.harness.snapshot(AutomationRunDoc, parent.id, BACKGROUND_CONTEXT))?.run;
+
+    if (!run) return {};
+
+    return run.mcpServers.length ? { allow: run.mcpServers } : false;
+  }
+
+  /**
+   * `OwnerServices.mcpRefresh` inside `owner`: the scope decided above, then the grant of the very
+   * server the caller borrowed. A server outside what the session may use, or one that was removed
+   * and replaced under the same name, is refused here before the refresh runs.
+   */
+  private async refreshWorkerGrant(
+    publicId: string,
+    name: string,
+    binding: McpServerBinding,
+  ): Promise<McpGrant | undefined> {
+    const scope = await this.workerScope(publicId);
+
+    if (scope === false) return undefined;
+
+    if (scope.allow !== undefined && !scope.allow.includes(name)) return undefined;
+
+    return await this.mcp.refreshBorrowed(name, binding);
   }
 
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
@@ -4168,7 +4264,7 @@ export class Agent extends DurableObject<Env> {
             details: null,
           });
 
-        return await this.mcp.execute(code, scope.allow);
+        return await this.redactMcpAnswer(await this.mcp.execute(code, scope.allow));
       },
     } satisfies ToolRegistration;
 
@@ -4690,8 +4786,15 @@ export class Agent extends DurableObject<Env> {
         ),
         section("papercuts", () => papercutsPrompt),
         section("mcp-servers", async ({ read, conversationId }, context) => {
-          // The same section in either object: a session object reads the servers it borrows from
-          // `owner` (mcp-borrowed.ts), so the text and the tool list match a session in `owner`.
+          // A session object's servers and restrictions are the scope its spawn inherited
+          // (`mcpScope`), and it is the same check the tool runs, so the prompt and the tool always
+          // agree on what is reachable.
+          if (this.role === "session") {
+            const scope = await this.mcpScope(conversationId);
+
+            return scope ? await this.mcp.promptSection(scope.allow) : MCP_UNAVAILABLE_PROMPT;
+          }
+
           // Snapshots only: a section cannot commit. The tool itself runs the full check.
           const [workspace, github, slack, automation] = await Promise.all([
             read.snapshot(ConversationWorkspace, conversationId, context),
@@ -5042,6 +5145,12 @@ export class Agent extends DurableObject<Env> {
           }, BACKGROUND_CONTEXT)
           .then(() => this.ctx.storage.put("migration:mcp-tool", true)),
       );
+
+    // A session object's own upgrade: a worker adopted before the `mcp` tool was offered here keeps
+    // the tool list written at its creation, and `migrationDone` answers for a session object
+    // without reading, so `owner`'s migration above cannot reach it.
+    if (this.role === "session")
+      yield* attempt("mcp.session.tools.update", () => this.upgradeMcpTool());
 
     if (
       !(yield* attempt("automations.migration.read", () =>
@@ -5433,6 +5542,28 @@ export class Agent extends DurableObject<Env> {
    */
   private async pollingTitleSecrets() {
     return this.withMcpSecrets(await Effect.runPromise(this.pollingSecrets()));
+  }
+
+  /**
+   * The `mcp` tool's answer with the MCP secrets this object holds masked. A server can echo the
+   * token or header value it was sent, and Pi persists a tool result and sends it back to the
+   * model, so masking only when a transcript is served is too late: a session object's borrowed
+   * tokens must not reach its storage or the next request. `owner` keeps its own behaviour (its
+   * storage already holds these, and its transcript read masks them, as it always has), and the
+   * borrowed list is memory only, so this costs no RPC.
+   */
+  private async redactMcpAnswer(result: Awaited<ReturnType<McpConnections["execute"]>>) {
+    if (this.role === "owner") return result;
+    const secrets = await this.mcp.secrets();
+
+    if (!secrets.length) return result;
+
+    return {
+      ...result,
+      output: result.output.map((block) =>
+        block.type === "text" ? { ...block, text: redact(block.text, secrets) } : block,
+      ),
+    };
   }
 
   /**
@@ -6603,10 +6734,14 @@ export class Agent extends DurableObject<Env> {
   // ── MCP connections (Settings > Connections; mcp.ts) ──
 
   mcpConnections(force: boolean) {
+    this.ownerOnly();
+
     return this.mcp.connections(force).then((mcpServers) => ({ mcpServers }));
   }
 
   async mcpAdd(input: typeof AddMcpServer.Type) {
+    this.ownerOnly();
+
     const result = await this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
 
     if ("ok" in result) this.sessionsChanged("writer:credentials");
@@ -6615,6 +6750,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async mcpRemove(name: string) {
+    this.ownerOnly();
+
     const result = await this.mcp.remove(name);
 
     if ("ok" in result) this.sessionsChanged("writer:credentials");
@@ -6623,6 +6760,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   mcpOauthStatus(name: string) {
+    this.ownerOnly();
+
     return this.mcp.oauthStatus(name);
   }
 
@@ -6636,6 +6775,8 @@ export class Agent extends DurableObject<Env> {
 
   /** Expected failures (no OAuth, refused registration) come back as `{ error }` for the UI. */
   async mcpOauthStart(name: string, origin: string) {
+    this.ownerOnly();
+
     try {
       return await this.mcp.startOauth(name, origin, await this.ownerLogin());
     } catch (error) {
@@ -6644,6 +6785,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async mcpOauthComplete(state: string, code: string) {
+    this.ownerOnly();
+
     try {
       const result = await this.mcp.completeOauth(state, code);
       this.sessionsChanged("writer:credentials");
@@ -6655,6 +6798,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async mcpOauthDisconnect(name: string) {
+    this.ownerOnly();
+
     const ok = await this.mcp.disconnect(name);
 
     if (ok) this.sessionsChanged("writer:credentials");
@@ -6663,6 +6808,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   async mcpToken(name: string, token: string) {
+    this.ownerOnly();
+
     try {
       await this.mcp.saveToken(name, token, await this.ownerLogin());
       this.sessionsChanged("writer:credentials");
@@ -7303,8 +7450,15 @@ export class Agent extends DurableObject<Env> {
    * MCP servers carry the owner's credentials: only writable sessions started from the web app,
    * and an automation's runs only with the servers it lists. False, or the allowlist to apply.
    */
-  private async mcpScope(id: ConversationId): Promise<false | { allow?: readonly string[] }> {
-    if ((await this.isReadOnly(id)) || !(await this.startedFromWeb(id))) return false;
+  private async mcpScope(id: ConversationId): Promise<InheritedMcpScope> {
+    if (await this.isReadOnly(id)) return false;
+
+    // A session object's servers and restrictions are what `owner` answered for it when it
+    // borrowed them (mcp-borrowed.ts): its own origin always reads "web" and its automation run is
+    // never written here, so resolving that locally would allow every server.
+    if (this.role === "session") return await this.mcp.scope();
+
+    if (!(await this.startedFromWeb(id))) return false;
     const run = (await this.harness.snapshot(AutomationRunDoc, id, BACKGROUND_CONTEXT))?.run;
 
     if (!run) return {};

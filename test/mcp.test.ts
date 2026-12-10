@@ -15,8 +15,10 @@ import { Live, Snapshot } from "../src/transcript";
 import {
   McpConnections,
   MCP_SETTINGS_READ_ONLY,
+  type InheritedMcpScope,
   type McpGrant,
   type McpServerAuth,
+  type McpServerBinding,
   type McpServerEntry,
   type McpToolInput,
 } from "../src/mcp";
@@ -743,7 +745,10 @@ function keyedServer(id: string, url: string, value: string): McpServerEntry {
  * own batched read, exactly what `ownerMcp` answers with, and one refresh is what `ownerMcpRefresh`
  * does in `owner`. Nothing here touches the session object's storage.
  */
-function borrowedStore(refresh?: (name: string) => Promise<McpGrant | undefined>) {
+function borrowedStore(
+  refresh?: (name: string, binding: McpServerBinding) => Promise<McpGrant | undefined>,
+  scope: InheritedMcpScope = {},
+) {
   const loads = { count: 0 };
 
   const store = new BorrowedMcpStore(
@@ -751,7 +756,7 @@ function borrowedStore(refresh?: (name: string) => Promise<McpGrant | undefined>
       loads.count += 1;
 
       return await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
-        readBorrowedMcp(state.storage),
+        readBorrowedMcp(state.storage, scope),
       );
     },
     refresh ?? (async () => undefined),
@@ -845,9 +850,9 @@ it("re-borrows after owner could not refresh the grant, instead of reusing the c
   });
 
   // The refresh is `owner`'s: the borrowed store only asks, and gets the fresh grant or nothing.
-  const { store, loads } = borrowedStore((name) =>
+  const { store, loads } = borrowedStore((name, binding) =>
     runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
-      new McpConnections(state.storage).refreshBorrowed(name),
+      new McpConnections(state.storage).refreshBorrowed(name, binding),
     ),
   );
 
@@ -866,6 +871,77 @@ it("re-borrows after owner could not refresh the grant, instead of reusing the c
   // costs one more borrow, and each re-borrowed copy is read again, not held.
   expect(loads.count).toBeGreaterThan(1);
   expect(mcpCalls.every((call) => call.authorization !== "Bearer stale-borrowed-token")).toBe(true);
+});
+
+it("never answers a refresh for a server replaced under the same name", async () => {
+  // `owner` holds `linear` at one URL, with a grant that is close to expiry.
+  await saveOwnerMcp({
+    servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer borrowed-key") },
+    auth: {
+      serverId: "linear-1",
+      epoch: 0,
+      serverUrl: `${LINEAR}/mcp`,
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${LINEAR}/authorize`, token: `${LINEAR}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: {
+          accessToken: "old-host-token",
+          refreshToken: "old-refresh-token",
+          expiresAt: Date.now() - 60_000,
+        },
+        updatedAt: new Date(Date.now() - 3_660_000).toISOString(),
+      },
+    },
+  });
+
+  const reload = () =>
+    runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      new McpConnections(state.storage).refreshBorrowed(
+        "linear",
+        // The server the caller borrowed, before `owner` replaced it.
+        { serverId: "linear-1", epoch: 0, serverUrl: `${LINEAR}/mcp` },
+      ),
+    );
+
+  // `owner` removes that server and adds another at a new URL under the same name, with a grant
+  // that is already fresh: a refresh asked for the old one must not hand that token back.
+  await saveOwnerMcp({
+    servers: { linear: keyedServer("linear-2", "https://new.example/mcp", "Bearer other-key") },
+    auth: {
+      serverId: "linear-2",
+      epoch: 0,
+      serverUrl: "https://new.example/mcp",
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: "https://new.example/authorize", token: "https://new.example/token" },
+      clientId: "dolly-client-2",
+      shared: { tokens: { accessToken: "new-host-token" }, updatedAt: new Date().toISOString() },
+    },
+  });
+
+  expect(await reload()).toBeUndefined();
+
+  // The borrowed store makes the same check on its own copy, and drops it rather than merge.
+  const { store, loads } = borrowedStore((name, binding) =>
+    runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      new McpConnections(state.storage).refreshBorrowed(name, binding),
+    ),
+  );
+
+  await store.read();
+
+  expect(
+    await store.refreshGrant("linear", {
+      serverId: "linear-1",
+      epoch: 0,
+      serverUrl: `${LINEAR}/mcp`,
+    }),
+  ).toBeUndefined();
+
+  // The copy was dropped, so the next read borrows the server that is there now.
+  await store.read();
+
+  expect(loads.count).toBe(2);
 });
 
 it("offers and accepts token connect only on the provider's own origin", async () => {

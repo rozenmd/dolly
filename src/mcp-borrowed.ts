@@ -27,9 +27,12 @@ import {
   MCP_SERVERS_KEY,
   mcpAuthKey,
   mcpKeyName,
+  type InheritedMcpScope,
   type McpGrant,
   type McpServerAuth,
+  type McpServerBinding,
   type McpServerEntry,
+  sameServer,
   type ToolList,
 } from "./mcp";
 
@@ -56,10 +59,16 @@ export interface McpStore {
    */
   readonly writable?: boolean;
   /**
-   * Refresh one server's grant close to expiry, in `owner`, and answer with the fresh grant. Present
-   * only on a borrowed store: `owner` runs its own refresh in-process (`McpConnections`).
+   * Refresh one server's grant close to expiry, in `owner`, and answer with the fresh grant — but
+   * only for the very server `binding` names, never for one that took its place. Present only on a
+   * borrowed store: `owner` runs its own refresh in-process (`McpConnections`).
    */
-  refreshGrant?(name: string): Promise<McpGrant | undefined>;
+  refreshGrant?(name: string, binding: McpServerBinding): Promise<McpGrant | undefined>;
+  /**
+   * What this object may use of the owner's MCP servers, as `owner` answered it: a session object
+   * asks when it builds its prompt and when the tool runs, so the two can never disagree.
+   */
+  scope?(): Promise<InheritedMcpScope>;
   /**
    * Forget what was borrowed so the next read asks `owner` again: a refused request, or a refresh
    * that produced nothing, means the copy may no longer be the owner's.
@@ -73,11 +82,19 @@ export interface McpStore {
   secrets?(): Promise<string[]>;
 }
 
-/** `owner`'s answer to one borrow: every saved server, and each usable server's reduced record. */
+/**
+ * `owner`'s answer to one borrow: what this session may use of the owner's servers (`scope`, `false`
+ * when it may use none), the servers it may reach, and each one's reduced record. `owner` applies
+ * the allowlist, so a server this session may not use is not on this side of the wire at all.
+ */
 export type BorrowedMcpState = {
+  scope: InheritedMcpScope;
   servers: Record<string, McpServerEntry>;
   auth: Record<string, McpServerAuth>;
 };
+
+/** An answer with nothing in it: a session that may use no server, or one not adopted yet. */
+export const NOTHING_BORROWED: BorrowedMcpState = { scope: false, servers: {}, auth: {} };
 
 /**
  * What `owner` lends a session object: every saved server with its static header values, and each
@@ -85,8 +102,20 @@ export type BorrowedMcpState = {
  * storage read however many servers there are. A record left by a removed or replaced server is
  * left out, as `owner`'s own reads ignore it.
  */
-export async function readBorrowedMcp(storage: DurableObjectStorage): Promise<BorrowedMcpState> {
-  const servers = (await storage.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY)) ?? {};
+export async function readBorrowedMcp(
+  storage: DurableObjectStorage,
+  scope: InheritedMcpScope,
+): Promise<BorrowedMcpState> {
+  if (scope === false) return NOTHING_BORROWED;
+
+  const stored = (await storage.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY)) ?? {};
+
+  const servers = scope.allow
+    ? Object.fromEntries(
+        Object.entries(stored).filter(([name]) => scope.allow?.includes(name) ?? false),
+      )
+    : stored;
+
   const names = Object.keys(servers);
 
   const records = names.length
@@ -107,7 +136,7 @@ export async function readBorrowedMcp(storage: DurableObjectStorage): Promise<Bo
     };
   }
 
-  return { servers, auth };
+  return { scope, servers, auth };
 }
 
 /** Header values shorter than this are not treated as secrets, as `owner`'s own list does not. */
@@ -132,7 +161,10 @@ export class BorrowedMcpStore implements McpStore {
 
   constructor(
     private readonly load: () => Promise<BorrowedMcpState>,
-    private readonly refreshInOwner: (name: string) => Promise<McpGrant | undefined>,
+    private readonly refreshInOwner: (
+      name: string,
+      binding: McpServerBinding,
+    ) => Promise<McpGrant | undefined>,
     // Read at every call, so a test can move the clock across the borrow window.
     private readonly now: () => number = () => Date.now(),
   ) {}
@@ -204,8 +236,18 @@ export class BorrowedMcpStore implements McpStore {
   }
 
   /** One owner RPC: `owner` refreshes under its own lock and answers with the fresh access token. */
-  async refreshGrant(name: string): Promise<McpGrant | undefined> {
-    const grant = await this.refreshInOwner(name);
+  async refreshGrant(name: string, binding: McpServerBinding): Promise<McpGrant | undefined> {
+    const borrowed = this.cached?.state.auth[name];
+
+    // The copy no longer holds the server the caller borrowed: ask `owner` again rather than
+    // attach a grant to a record that is not the one in hand.
+    if (borrowed === undefined || !sameServer(borrowed, binding)) {
+      this.invalidate();
+
+      return undefined;
+    }
+
+    const grant = await this.refreshInOwner(name, binding);
 
     // A failed or empty refresh means `owner` could not produce a token (removed, disconnected, or
     // the token endpoint refused): drop the copy, so the next call re-borrows instead of re-sending
@@ -216,17 +258,28 @@ export class BorrowedMcpStore implements McpStore {
       return undefined;
     }
 
-    const cached = this.cached;
+    const cached = this.cached?.state.auth[name];
 
-    if (cached !== undefined) {
-      const auth = cached.state.auth[name];
+    // `owner` answered for another server (it was replaced while this copy was alive): drop the
+    // copy, so that grant is never sent to the server this object borrowed.
+    if (cached === undefined || !sameServer(cached, binding)) {
+      this.invalidate();
 
-      if (auth !== undefined) cached.state.auth[name] = { ...auth, shared: grant };
+      return undefined;
     }
+
+    const state = this.cached?.state;
+
+    if (state !== undefined) state.auth[name] = { ...cached, shared: grant };
 
     this.remember(grant);
 
     return grant;
+  }
+
+  /** What `owner` allows this session, from the copy it holds (a load if it has none yet). */
+  async scope(): Promise<InheritedMcpScope> {
+    return (await this.read()).scope;
   }
 
   /** The values this object must keep out of anything it writes or serves, from memory only. */
@@ -268,8 +321,11 @@ export class BorrowedMcpStore implements McpStore {
   }
 
   private remember(grant: McpGrant) {
-    this.rememberValue(grant.tokens.accessToken);
-    this.rememberValue(grant.tokens.refreshToken);
+    // A token is a secret whatever its length; the length floor only keeps one-character header
+    // values from masking ordinary text.
+    this.seen.add(grant.tokens.accessToken);
+
+    if (grant.tokens.refreshToken !== undefined) this.seen.add(grant.tokens.refreshToken);
   }
 
   private rememberValue(value: string | undefined) {

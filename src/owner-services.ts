@@ -4,7 +4,7 @@ import type { ClaudeTransport } from "./claude-code";
 import type { GitIdentity } from "./git-identity";
 import type { GitHubAppState } from "./github-borrowed";
 import type { BorrowedMcpState } from "./mcp-borrowed";
-import type { McpGrant } from "./mcp";
+import type { McpGrant, McpServerBinding } from "./mcp";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
@@ -55,17 +55,24 @@ export interface OwnerServices {
    */
   github(): Promise<GitHubAppState>;
   /**
-   * The MCP servers and grants `owner` holds, reduced for a session object (mcp-borrowed.ts): every
-   * server with its static headers, and each grant with its access token but never its refresh
-   * token or OAuth registration. Kept in memory for a short window, never stored.
+   * The MCP servers and grants `owner` holds, reduced for the session object `publicId` (mcp-borrowed.ts):
+   * only the servers that session may use, each with its static headers, and each grant with its
+   * access token but never its refresh token or OAuth registration. Kept in memory for a short
+   * window, never stored.
    */
-  mcp(): Promise<BorrowedMcpState>;
+  mcp(publicId: string): Promise<BorrowedMcpState>;
   /**
-   * Refresh one server's grant close to expiry in `owner` — the only object that holds the refresh
-   * token, where the refresh runs under its existing per-server lock — and return the fresh grant
-   * without that token. Undefined when there is nothing usable left to answer with.
+   * Refresh the grant of the very server `binding` names, for session `publicId`, close to expiry,
+   * in `owner` — the only object that holds the refresh token, where the refresh runs under its
+   * existing per-server lock — and return the fresh grant without that token. Undefined when there
+   * is nothing usable to answer with, including a server outside that session's scope and one that
+   * was removed or replaced under the same name.
    */
-  mcpRefresh(name: string): Promise<McpGrant | undefined>;
+  mcpRefresh(
+    publicId: string,
+    name: string,
+    binding: McpServerBinding,
+  ): Promise<McpGrant | undefined>;
   /**
    * The signed-in owner's public commit identity (git-identity.ts `githubNoreplyIdentity`), so a
    * session object credits the same person on its commits. Null before anyone has signed in.
