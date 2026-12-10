@@ -1,8 +1,15 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env";
-import type { WorkspaceConfig } from "./workspace";
+import { READ_ONLY_REFUSAL, pushScanScript, type WorkspaceConfig } from "./workspace";
 import { dependencyCache } from "./dependency-cache";
 import { BROWSER_HOST, browserRoute, SandboxOutbound } from "./browser-workspace";
+import {
+  privateMentions,
+  privateNames,
+  privacyRefusal,
+  type KnownRepository,
+} from "./repository-privacy";
+import { exceptionDetails } from "./diagnostics";
 
 /**
  * Reachable from every sandbox. Besides package registries, raw.githubusercontent.com serves
@@ -49,6 +56,71 @@ function readOnlyDestination(method: string, url: URL) {
     (entry) => entry.host === host && (!entry.path || url.pathname.startsWith(entry.path)),
   );
 }
+
+/** What a git request asks the session's object for: one repository, read or write. */
+export type GitGrantRequest = { repository: string; write: boolean };
+
+/** What a guard asks for: the checkout's own repository, which the sandbox pins. */
+export type GitFactsRequest = { repository: string };
+
+/**
+ * The one thing a burst of git requests reuses: the installation token for this checkout's
+ * repository, scoped to whether the burst may write. Nothing else is cached, because every guard
+ * fact (the default branch, the destination's visibility, the inventory) is read where it is used.
+ */
+export type GitGrant = { token: string };
+
+/** The default branch the ref rule refuses, read for every receive-pack POST. */
+export type GitFacts = { defaultBranch: string };
+
+/**
+ * The public-write guard's policy, as `GitHub.publicWriteContext` answers it: whether the
+ * repository is public, and when it is, every repository the App can reach with its visibility.
+ * Read only for a POST that carries ref updates: nothing else is published.
+ */
+export type GitPolicy = { public: false } | { public: true; repositories: KnownRepository[] };
+
+/**
+ * A guard fact the object asked could not answer. `not_connected` means it holds no GitHub App
+ * state: a session object holds none of its own, and borrows the owner's. Either way the sandbox
+ * asks `owner` next, which holds the App (see Sandbox.gitGrant).
+ */
+export type GitRefusal = { ok: false; code: "not_connected" | "failed" };
+
+export type GitGrantResult = { ok: true; grant: GitGrant } | GitRefusal;
+
+export type GitFactsResult = { ok: true; facts: GitFacts } | GitRefusal;
+
+export type GitPolicyResult = { ok: true; policy: GitPolicy } | GitRefusal;
+
+/** The Worker code beside the sandbox that a git request borrows: neither is the control plane. */
+export type GitDeps = {
+  /** A token from the checkout's own sandbox, which holds it for one git operation. */
+  grant(request: GitGrantRequest): Promise<GitGrantResult>;
+  /** The default branch as it is now, for the POST whose refs are validated against it. */
+  facts(request: GitFactsRequest): Promise<GitFactsResult>;
+  /** The destination's visibility and the inventory, for a POST with ref updates to scan. */
+  policy(request: GitFactsRequest): Promise<GitPolicyResult>;
+  /** Run the push scan in the sandbox that pushes (see pushScanScript). */
+  scanPush(script: string): Promise<{ exitCode: number; stdout: string }>;
+};
+
+/**
+ * How long one token serves consecutive git requests from one sandbox: a clone, fetch or push is a
+ * burst of two or three HTTP requests, and the sandbox reuses the token for the rest of the burst.
+ * Fifteen seconds of silence ends the operation, so a revoked account stops git within that window
+ * of the sandbox's last git request and a new operation always asks again.
+ */
+export const GIT_GRANT_IDLE_MS = 15_000;
+
+/**
+ * The longest one token is reused, however busy git is: a session that pushes continuously still
+ * re-reads the App's allowlist every two minutes. Both the object that mints a grant and the one
+ * that borrows its App state read that state fresh when they answer (Sandbox.gitGrant,
+ * Agent.gitGrant), so the windows never stack: a revocation is seen within fifteen seconds of the
+ * sandbox's last git request, and never later than two minutes.
+ */
+export const GIT_GRANT_MAX_MS = 2 * 60_000;
 
 /** A checked receive-pack request: forward `body`, or refuse it with `pushRefusal`. */
 export type CheckedPush =
@@ -220,11 +292,187 @@ export function pushRefusal(reason: string, sideband: boolean) {
   });
 }
 
+/**
+ * Why a push to a public repository is refused (see repository-privacy.ts): the commits it points
+ * branches at name a repository the App can reach that isn't public, in their messages or the lines
+ * they add. The pushing sandbox scans its own repository, so every push is checked, from workspace
+ * push or git in the shell, in any worktree. It fails closed: a push that can't be scanned is
+ * refused.
+ */
+export async function publicPushRefusal(
+  policy: GitPolicy,
+  repository: string,
+  scanPush: GitDeps["scanPush"],
+  updates: readonly string[],
+) {
+  if (!policy.public || !updates.length) return undefined;
+
+  const names = privateNames(repository, policy.repositories).flatMap((item) => item.names);
+
+  if (!names.length) return undefined;
+
+  const scan = await scanPush(pushScanScript(names, updates));
+
+  if (scan.exitCode !== 0)
+    return `Nothing was pushed: ${repository} is public, and Dolly couldn't check this push's commits for names of repositories that aren't public. Push fewer commits at a time, or try again.`;
+
+  const found = privateMentions(scan.stdout, repository, policy.repositories);
+
+  return found.length
+    ? privacyRefusal(
+        repository,
+        "push's commit messages or added lines",
+        found,
+        "then amend or rebase those commits (or remove the lines) and try again",
+      )
+    : undefined;
+}
+
+/**
+ * One git HTTP request: the route and the push guards run here, in Worker code beside the sandbox,
+ * and the request then goes to github.com directly — no Durable Object is on the byte path.
+ *
+ * Only the installation token is reused across a git operation (the sandbox holds it for the
+ * burst). Every guard fact is read where the guard uses it: the default branch for each
+ * receive-pack POST, and the destination's visibility with the inventory for the POST that carries
+ * ref updates — so a repository that became public, or a branch that became the default, since the
+ * token was minted is judged on what it is now, exactly as when the request went through `owner`.
+ */
+export async function gitTransport(
+  request: Request,
+  workspace: WorkspaceConfig,
+  deps: GitDeps,
+): Promise<Response> {
+  const route = gitRoute(request, workspace.repository);
+
+  if (!route) return new Response("Git route denied", { status: 403 });
+
+  if (route.write && workspace.readOnly) return new Response(READ_ONLY_REFUSAL, { status: 403 });
+
+  let body: ReadableStream<Uint8Array> | null = null;
+  let secrets: string[] = [];
+
+  const failure = (cause?: unknown) => {
+    const details = cause === undefined ? {} : exceptionDetails(cause, secrets);
+
+    console.error("git_transport_failed", details, {
+      repository: workspace.repository,
+      write: route.write,
+    });
+
+    return new Response("Git transport failed; check Worker logs", { status: 502 });
+  };
+
+  try {
+    const granted = await deps
+      .grant({ repository: workspace.repository, write: route.write })
+      .catch((error) => {
+        console.error("git_grant_unavailable", exceptionDetails(error));
+
+        return { ok: false, code: "failed" } as const;
+      });
+
+    if (!granted.ok) return failure();
+
+    if (request.method === "POST" && route.write) {
+      // The refs a POST carries are judged against the default branch as it is now, not one a
+      // cached grant named: a branch that became the default since must still be refused.
+      const read = await deps.facts({ repository: workspace.repository });
+
+      if (!read.ok) return failure();
+      const checked = await checkedPush(request.body, read.facts.defaultBranch);
+
+      if (!checked.accepted)
+        return pushRefusal(
+          `Pushes may update any branch except the default branch (${read.facts.defaultBranch}), and may not delete branches or push tags`,
+          checked.sideband,
+        );
+
+      body = checked.body;
+
+      // The publication check runs only for a POST with ref updates, on the destination's
+      // visibility as it is now: discovery and git's `0000` probe publish nothing and load no
+      // inventory. A policy that cannot be read refuses the push (fail closed).
+      if (checked.updates.length) {
+        const policy = await deps.policy({ repository: workspace.repository });
+
+        if (!policy.ok) return failure();
+
+        const refusal = await publicPushRefusal(
+          policy.policy,
+          workspace.repository,
+          deps.scanPush,
+          checked.updates,
+        );
+
+        if (refusal) {
+          await body.cancel().catch(() => {});
+          body = null;
+
+          return pushRefusal(refusal, checked.sideband);
+        }
+      }
+    } else body = request.body;
+
+    const headers = new Headers();
+
+    for (const name of ["Content-Type", "Accept", "Git-Protocol", "Content-Encoding"]) {
+      const value = request.headers.get(name);
+
+      if (value) headers.set(name, value);
+    }
+
+    const authorization = `Basic ${btoa(`x-access-token:${granted.grant.token}`)}`;
+
+    headers.set("Authorization", authorization);
+    secrets = [granted.grant.token, authorization];
+
+    const response = await fetch(`https://github.com${route.path}`, {
+      method: request.method,
+      body,
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(120_000),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+
+      return new Response("Git redirects are forbidden", { status: 502 });
+    }
+
+    return response;
+  } catch (error) {
+    return failure(error);
+  } finally {
+    // The response owns the body once github.com accepted it; a request that never got there, or
+    // that was refused here, leaves the container's stream unread, so release it.
+    if (body && !body.locked) await body.cancel().catch(() => {});
+  }
+}
+
 /** Only a Sandbox can mint this per-conversation capability through ctx.exports. */
 export class WorkspaceOutbound extends WorkerEntrypoint<
   Env,
   WorkspaceConfig & { dependencyCacheToken?: string; sandbox?: string }
 > {
+  /**
+   * The Durable Object that owns this checkout: it holds the git grant cache and runs the push
+   * scan, and it is the sandbox that minted this entrypoint. Undefined only for props no Sandbox
+   * writes, which then answer as a failed grant rather than reaching another checkout's object.
+   */
+  private checkout() {
+    const id = this.ctx.props.sandbox;
+
+    if (!id) return undefined;
+
+    try {
+      return this.env.SANDBOX.get(this.env.SANDBOX.idFromString(id));
+    } catch {
+      return undefined;
+    }
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -237,7 +485,19 @@ export class WorkspaceOutbound extends WorkerEntrypoint<
       );
 
     if (url.hostname === "github.workspace" && url.protocol === "http:")
-      return this.env.AGENT.getByName("owner").gitTransport(request, this.ctx.props);
+      return gitTransport(request, this.ctx.props, {
+        grant: (input) =>
+          this.checkout()?.gitGrant(input) ??
+          Promise.resolve({ ok: false as const, code: "failed" as const }),
+        facts: (input) =>
+          this.checkout()?.gitFacts(input) ??
+          Promise.resolve({ ok: false as const, code: "failed" as const }),
+        policy: (input) =>
+          this.checkout()?.gitPolicy(input) ??
+          Promise.resolve({ ok: false as const, code: "failed" as const }),
+        scanPush: (script) =>
+          this.checkout()?.scanPush(script) ?? Promise.resolve({ exitCode: -1, stdout: "" }),
+      });
 
     if (url.hostname === BROWSER_HOST)
       return browserRoute(
