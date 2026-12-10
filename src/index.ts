@@ -15,7 +15,13 @@ import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
-import { SESSION_NOT_HOME, agentFor, routedStream, sessionHasHome } from "./session-home";
+import {
+  SESSION_NOT_HOME,
+  agentFor,
+  homeRecorded,
+  routedStream,
+  sessionHasHome,
+} from "./session-home";
 import { SESSION_OBJECT_PARENTS_MAX, SessionObjectsSettingBody } from "./session-remote";
 import { ChildRequest, DefaultModelSetting, NewSession, SessionSettings } from "./models";
 import { OperationError } from "./operations";
@@ -685,6 +691,10 @@ app.get("/api/debug/rows/all", (c) =>
  * what the session objects cost: `GET /api/debug/rows` reads `owner`, this reads a session's own
  * meter, which never leaves that object. A session is named by its public id, its only unique
  * name; an id with no recorded home answers 404, and `owner` is never asked for its own report here.
+ *
+ * The existence check is `owner`'s recorded home (`homeRecorded`), not the routing gate: routing
+ * answers a 16-character id from its shape alone, and every object can report a row meter, so the
+ * shape would answer a report for an id no spawn ever minted.
  */
 app.get("/api/debug/rows/:id", (c) =>
   handle(
@@ -695,7 +705,7 @@ app.get("/api/debug/rows/:id", (c) =>
       if ("error" in window) return c.json(window, 400);
 
       const id = c.req.param("id");
-      const homed = yield* rpc("debug.rows.session.home", () => sessionHasHome(c.env, id));
+      const homed = yield* rpc("debug.rows.session.home", () => homeRecorded(c.env, id));
 
       if (!homed) return c.json({ error: "Session not found" }, 404);
 

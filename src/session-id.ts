@@ -12,8 +12,9 @@
  *   all-digit string is a local conversation id everywhere). Its length says where the session it
  *   names lives: a 12-character id is minted for a session hosted in `owner` (`mintPublicId`), a
  *   16-character id for one hosted in its own object (`mintObjectSessionId`). Length is the only
- *   mark — `isObjectSessionId` answers it from the shape alone — and nothing routes, authorises or
- *   looks up a home from it yet;
+ *   mark — `isObjectSessionId` answers it from the shape alone — and the Worker's routing
+ *   (`destination` in session-home.ts) answers a 16-character id with its own object without asking
+ *   `owner` anything; authorisation never reads it;
  * - a session created before the NanoID rule has a UUID public id: legacy links and stored aliases
  *   are still accepted, normalised to lower case, and nothing stored is rewritten (`isLegacyUuid`
  *   tells the two forms apart). Every id of that cohort, and every 12-character one, names a
@@ -108,9 +109,12 @@ export function isLegacyUuid(id: PublicSessionId): boolean {
  * session's name for good, so no later change can mint the same shape for anything else or reuse it
  * for the 12-character form. A build from before the 16-character form cannot parse such an id.
  *
- * Nothing routes, authorises or looks up a home from this yet: `homeOf` and the `home:` key are
- * still what say where a session lives, and moving any caller to the shape alone is a change of its
- * own, reviewed on its own.
+ * `destination` (session-home.ts) is the one caller that routes on this: for this shape it answers
+ * `session-<id>` without asking `owner`'s `hasHomes` gate or its `homeOf` record, because `owner`
+ * mints this length only in `createRemoteChild`, which records `home:<id>` as `session-<id>` in the
+ * same write that creates the object, so the shape and the record cannot disagree. Authorisation
+ * never reads it: Cloudflare Access and the signed-in owner are checked before any route asks where
+ * a session lives. `homeOf` and the `home:` key stay the record for every other shape.
  */
 export function isObjectSessionId(text: string): boolean {
   return OBJECT_ID.test(text) && !ALL_DIGITS.test(text);
