@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto";
 import { env } from "cloudflare:workers";
 import {
   reset,
@@ -27,6 +28,59 @@ const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.
 
 /** An OpenAI catalogue model, so the fake provider's Responses request is used. */
 const MODEL = "gpt-6-luna";
+
+/** The repository the fake GitHub App is installed on. */
+const repository = "example/project";
+
+/** The ingress URL `owner` stores, which preview WebSocket tickets are routed through. */
+const ingress = "https://ingress.example/hooks/github";
+
+/** The App's webhook secret: `owner` keeps it, and a session object may only read it. */
+const WEBHOOK_SECRET = "private-webhook-secret-at-least-32-characters";
+
+const appKeys = await crypto.subtle.generateKey(
+  {
+    name: "RSASSA-PKCS1-v1_5",
+    modulusLength: 2048,
+    publicExponent: new Uint8Array([1, 0, 1]),
+    hash: "SHA-256",
+  },
+  true,
+  ["sign", "verify"],
+);
+
+if (!("privateKey" in appKeys)) throw new Error("Expected an RSA key pair");
+
+const exportedKey = await crypto.subtle.exportKey("pkcs8", appKeys.privateKey);
+
+if (!(exportedKey instanceof ArrayBuffer)) throw new Error("Expected PKCS8 bytes");
+
+const pkcs8 = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...new Uint8Array(exportedKey)))}\n-----END PRIVATE KEY-----`;
+
+/** The GitHub App `owner` would have saved: the key signs the JWTs a session object now mints. */
+const app = {
+  id: 42,
+  slug: "dolly-test",
+  pem: createPrivateKey(pkcs8).export({ type: "pkcs1", format: "pem" }).toString(),
+  client_id: "client-id",
+  webhook_secret: WEBHOOK_SECRET,
+  owner: { login: "example" },
+};
+
+/** Write the App state `owner` holds after its connect flow, for the session object to borrow. */
+function connectOwnerApp() {
+  return runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "github:connected": { app },
+      "github:accounts": ["example"],
+      "github:webhook": { secret: WEBHOOK_SECRET, senders: ["reviewer"] },
+      "github:ingress": ingress,
+      "github:repositories": [
+        { fullName: repository, defaultBranch: "main", private: false, description: "Example" },
+      ],
+    }),
+  );
+}
 
 /** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
@@ -915,4 +969,387 @@ it("gives two objects colliding conversation IDs, so only the public ID names a 
   // The session object's own view does see the conversation and its prompt.
   expect(await transcriptOf(stub, publicId)).toContain("Start a run");
   expect(await conversations(name)).toHaveLength(1);
+});
+
+it("reads the owner's GitHub App from a session object, and talks to GitHub itself", async () => {
+  await connectOwnerApp();
+
+  const requested: string[] = [];
+
+  mockFetch(async (input) => {
+    const url = new URL(String(input));
+
+    requested.push(url.pathname);
+
+    if (url.pathname === "/app/installations")
+      return Response.json([{ id: 7, account: { login: "example" } }]);
+
+    if (url.pathname === "/app/installations/7/access_tokens")
+      return Response.json({
+        token: "installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (url.pathname === "/installation/repositories")
+      return Response.json({
+        repositories: [
+          {
+            full_name: repository,
+            default_branch: "main",
+            private: false,
+            visibility: "public",
+            description: "Example",
+          },
+        ],
+      });
+
+    throw new Error(`unexpected GitHub request ${url.pathname}`);
+  });
+
+  const { name, stub } = spawned();
+
+  // Capture the snapshot the session object actually receives from `owner`.
+  let borrowed: unknown;
+
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    const services = agent["ownerServices"];
+    const github = services.github.bind(services);
+
+    services.github = async () => {
+      const state = await github();
+
+      borrowed = state;
+
+      return state;
+    };
+  });
+
+  // The repository listing is GitHub's: the session object signs the App JWT with the borrowed key
+  // and calls the API itself, rather than asking `owner` for every answer. Before the App was
+  // borrowed this answered `{ error: "Connect a GitHub App first" }`, though `owner` had one.
+  expect(await stub.githubRepositories(true)).toEqual({
+    repositories: [
+      {
+        fullName: repository,
+        defaultBranch: "main",
+        private: false,
+        description: "Example",
+        registered: true,
+      },
+    ],
+  });
+
+  // `owner` holds the App; the session object answers with the same configuration, not a copy.
+  expect(await stub.githubStatus()).toEqual({
+    connected: true,
+    owner: "example",
+    appSlug: "dolly-test",
+    installUrl: "https://github.com/apps/dolly-test/installations/new",
+    settingsUrl: "https://github.com/settings/apps/dolly-test",
+    ingress,
+    senders: ["reviewer"],
+  });
+  expect(requested).toEqual(
+    expect.arrayContaining([
+      "/app/installations",
+      "/app/installations/7/access_tokens",
+      "/installation/repositories",
+    ]),
+  );
+
+  // Borrowing is not copying: no App state, key or secret reaches the session object's storage.
+  const kept = await runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).entries(),
+  ]);
+
+  expect(kept.map(([key]) => key).filter((key) => key.startsWith("github:"))).toEqual([]);
+  expect(JSON.stringify(kept)).not.toContain(WEBHOOK_SECRET);
+  expect(JSON.stringify(kept)).not.toContain("BEGIN RSA PRIVATE KEY");
+
+  // The borrowed snapshot is reduced: the App's private key signs its JWTs, but neither the
+  // webhook signing secret nor the App's client id leaves `owner`.
+  const snapshot = JSON.stringify(borrowed);
+
+  expect(snapshot).not.toContain(WEBHOOK_SECRET);
+  expect(snapshot).not.toContain("webhook_secret");
+  expect(snapshot).not.toContain("client-id");
+  expect(snapshot).not.toContain("client_id");
+  expect(snapshot).toContain("BEGIN RSA PRIVATE KEY");
+  expect(borrowed).toMatchObject({ "github:webhook": { senders: ["reviewer"] } });
+});
+
+it("asks owner for the borrowed GitHub App once per cache window", async () => {
+  await connectOwnerApp();
+
+  const { name, stub } = spawned();
+
+  // Count the cache misses on the session object's side: `BorrowedGitHubState` calls this only
+  // when its in-memory copy has expired, so this is the RPC count too.
+  let lent = 0;
+
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    const services = agent["ownerServices"];
+    const github = services.github.bind(services);
+
+    services.github = () => {
+      lent += 1;
+
+      return github();
+    };
+  });
+
+  // `status` reads connected, ingress and the webhook; the enrolled list reads accounts, connected
+  // and the repository cache. The in-memory snapshot serves all six reads after one RPC.
+  expect(await stub.githubStatus()).toMatchObject({ connected: true });
+  expect(await stub.githubRepositories(false)).toEqual({
+    repositories: [
+      { fullName: repository, defaultBranch: "main", private: false, description: "Example" },
+    ],
+  });
+  expect(lent).toBe(1);
+});
+
+it("refuses every GitHub App change from a session object, leaving owner's App alone", async () => {
+  await connectOwnerApp();
+
+  const github = mockFetch(async () => {
+    throw new Error("a refused GitHub change must not reach GitHub");
+  });
+
+  const { stub } = spawned();
+
+  // Connect, account changes and the ingress URL are `owner`'s; a session object is told so
+  // before it can read a pending setup or patch the App on GitHub.
+  for (const call of [
+    () =>
+      stub.githubStart(
+        { owner: "example", ownerType: "organization", ingress, repositories: [repository] },
+        "https://dolly.example",
+      ),
+    () => stub.githubComplete("state", "code"),
+    () => stub.githubConfigureAccounts({ accounts: ["intruder"] }),
+    () => stub.githubConfigureIngress("https://other.example/hooks/github"),
+    () => stub.githubConfigureWebhook({ senders: [] }),
+    () => stub.githubEnrollRepository(repository, true),
+  ])
+    expect(await refusal(call())).toContain("owner only");
+
+  // Nothing reached GitHub, and `owner`'s App state is exactly what it was.
+  expect(github).not.toHaveBeenCalled();
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get("github:accounts")),
+  ).toEqual(["example"]);
+  expect(await runInDurableObject(owner(), (_, state) => state.storage.get("github:ingress"))).toBe(
+    ingress,
+  );
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get("github:repositories")),
+  ).toEqual([
+    { fullName: repository, defaultBranch: "main", private: false, description: "Example" },
+  ]);
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get("github:connected")),
+  ).toEqual({ app });
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get("github:webhook")),
+  ).toEqual({ secret: WEBHOOK_SECRET, senders: ["reviewer"] });
+});
+
+it("credits the owner on a session object's commits, without keeping the sign-in", async () => {
+  await connectOwnerApp();
+
+  // The browser sign-in state is `owner`'s; the public commit identity it carries is what a
+  // session object's commits must credit.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("auth:owner", { id: 42, login: "example" }),
+  );
+
+  const requests: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+
+    // The App's bot user, for the author identity both objects resolve through the borrowed App.
+    if (url.pathname.startsWith("/users/")) return Response.json({ id: 99 });
+
+    requests.push(await new Response(init?.body).text());
+
+    return answer("Committed");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Commit the change", crypto.randomUUID());
+
+  await expect.poll(() => requests.length, { timeout: 8000 }).toBeGreaterThan(0);
+
+  // The prompt's commit-trailer instruction names the signed-in owner, read through OwnerServices.
+  expect(
+    requests.some((body) =>
+      body.includes("Co-authored-by: example <42+example@users.noreply.github.com>"),
+    ),
+  ).toBe(true);
+
+  // The sandbox commit environment (bot author plus DOLLY_GIT_COAUTHOR) is exactly `owner`'s.
+  const [ownerGit, sessionGit] = await Promise.all([
+    runInDurableObject(owner(), (agent) => agent["agentGitEnv"]()),
+    runInDurableObject(env.AGENT.getByName(name), (agent) => agent["agentGitEnv"]()),
+  ]);
+
+  expect(sessionGit).toEqual(ownerGit);
+  expect(sessionGit).toMatchObject({
+    GIT_AUTHOR_NAME: "dolly-test[bot]",
+    DOLLY_GIT_COAUTHOR: "example <42+example@users.noreply.github.com>",
+  });
+
+  // Borrowing the identity does not copy the browser sign-in: no `auth:owner` is stored here.
+  expect((await keys(name)).filter((key) => key.startsWith("auth:"))).toEqual([]);
+});
+
+it("does not leave a session object waking for the owner's draft sweep", async () => {
+  const { publicId, name, stub } = spawned();
+  const adopted = await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  if (!("conversationId" in adopted)) throw new Error("the session object adopted nothing");
+
+  const after = await runInDurableObject(env.AGENT.getByName(name), async (agent, state) => {
+    // A successful open_pull_request without GitHub: the bookkeeping after the reply is the path
+    // that used to leave a deadline this object could never advance.
+    Object.assign(agent, {
+      githubExecute: async () => ({
+        ok: true as const,
+        result: {
+          kind: "pull_request" as const,
+          number: 8,
+          url: "https://github.com/example/project/pull/8",
+        },
+      }),
+    });
+
+    // SAFETY: `adopt` answers this object's own numeric conversation id as a string.
+    const conversation = Number(adopted.conversationId) as ConversationId;
+
+    const reply = await agent["githubForSession"](
+      conversation,
+      {
+        operation: {
+          action: "open_pull_request",
+          repository,
+          branch: "dolly/work",
+          base: "main",
+          title: "A change",
+          body: "Details",
+        },
+      },
+      {},
+    );
+
+    return {
+      reply,
+      // SAFETY: the field is always a number; the test reads it to prove it stays Infinity.
+      draftWatchAt: agent["draftWatchAt"] as number,
+      stored: await state.storage.get("draft-watch:next"),
+      alarm: await state.storage.getAlarm(),
+    };
+  });
+
+  expect(after.reply).toMatchObject({ ok: true, result: { kind: "pull_request", number: 8 } });
+
+  // Draft watching is `owner`'s: no deadline is stored, none is kept in memory, and no alarm is
+  // left at one this object would wake for again and again.
+  expect(after.stored).toBeUndefined();
+  expect(after.draftWatchAt).toBe(Infinity);
+
+  if (after.alarm !== null) expect(after.alarm).toBeGreaterThan(Date.now());
+});
+
+it("stops serving a private conversation's cursor pages once its account is revoked", async () => {
+  await connectOwnerApp();
+
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+
+    if (url.pathname === "/app/installations") return Response.json([{ id: 7 }]);
+
+    if (url.pathname === "/app/installations/7/access_tokens")
+      return Response.json({
+        token: "installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (url.pathname === `/repos/${repository}` && method === "GET")
+      return Response.json({ private: true });
+
+    if (url.pathname === `/repos/${repository}/installation`) return Response.json({ id: 7 });
+
+    if (url.pathname === `/repos/${repository}/issues/8/comments`)
+      return Response.json([
+        {
+          id: 1,
+          user: { login: "someone" },
+          created_at: "2026-12-10T00:00:00Z",
+          html_url: "https://github.com/example/project/issues/8#issuecomment-1",
+          body: "private detail ".repeat(4_000),
+        },
+      ]);
+
+    if (url.pathname === `/repos/${repository}/pulls/8/comments`) return Response.json([]);
+
+    if (url.pathname === `/repos/${repository}/pulls/8/reviews`) return Response.json([]);
+
+    if (url.pathname === "/graphql")
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        },
+      });
+
+    throw new Error(`unexpected GitHub request ${method} ${url.pathname}`);
+  });
+
+  const { name } = spawned();
+
+  const first = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent.githubExecute({
+      operation: { action: "list_pull_request_comments", repository, number: 8 },
+    }),
+  );
+
+  if (!("result" in first) || first.result.kind !== "pull_request_comments")
+    throw new Error(`the first read returned ${JSON.stringify(first)}`);
+
+  // SAFETY: the comments reply's `data` is its cursor envelope; the assertions below check it.
+  const data = first.result.data as { cursor: string; next_page: number | null };
+
+  expect(data.next_page).toBe(2);
+
+  const cursor = data.cursor;
+
+  // `owner` revokes the account the pages were read under. The pages are already in the session
+  // object's memory; the next cursor read must not serve them.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("github:accounts", ["another-owner"]),
+  );
+
+  const second = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent.githubExecute({
+      operation: {
+        action: "list_pull_request_comments",
+        repository,
+        number: 8,
+        cursor,
+        page: 2,
+      },
+    }),
+  );
+
+  expect(second.ok).toBe(false);
+
+  if (!second.ok) expect(second.message).toContain("GitHub repository owner is not allowed");
 });
