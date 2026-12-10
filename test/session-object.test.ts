@@ -783,6 +783,9 @@ it("refuses the mcp and connections tools plainly, so nothing of the owner's is 
   // Each refused call is recorded (twice: the call and its result), and both tools refused.
   expect(transcript.match(new RegExp(NOT_IN_A_SESSION, "g"))!.length).toBeGreaterThanOrEqual(2);
 
+  // The prompt says so too: the worker is not told about an empty MCP setup of its own.
+  expect(requests[0]).toContain(NOT_IN_A_SESSION);
+
   // No server entry was saved here, and no MCP table of its own was written.
   expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
 }, 20_000);

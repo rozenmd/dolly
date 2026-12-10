@@ -4165,6 +4165,10 @@ export class Agent extends DurableObject<Env> {
             : JSON.stringify({ repository: active.config.repository, ...skills });
         }),
         section("chief", async ({ conversationId }) => {
+          // The chief of staff is `owner`'s record: a session object has no chief, and reads no
+          // owner-only key on every prompt to find out.
+          if (this.role === "session") return undefined;
+
           const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
           if (chief?.conversation !== conversationId) return undefined;
@@ -4183,6 +4187,10 @@ export class Agent extends DurableObject<Env> {
         ),
         section("papercuts", () => papercutsPrompt),
         section("mcp-servers", async ({ read, conversationId }, context) => {
+          // MCP servers and their tokens are `owner`'s; a session object neither reads its own
+          // empty copy nor tells the model about servers it will refuse to call.
+          if (this.role === "session") return NOT_IN_A_SESSION;
+
           // Snapshots only: a section cannot commit. The tool itself runs the full check.
           const [workspace, github, slack, automation] = await Promise.all([
             read.snapshot(ConversationWorkspace, conversationId, context),
