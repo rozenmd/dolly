@@ -4,6 +4,7 @@ import {
   driftFields,
   resolveWorkspaces,
   type BuiltSessionRow,
+  type SessionLineage,
   type SessionListCounts,
 } from "./session-list";
 import type { SavedSession, SessionScope } from "./session-contracts";
@@ -90,8 +91,7 @@ const LAST_TASK_PREFIX = "last-";
 /** What a served scope needs: the row JSON in order, the lineage walk's inputs and the counts. */
 export type ServedList = {
   entries: ServedEntry[];
-  /** This call's own lineage map, so a remote row's edges can be added without copying it. */
-  lineage: Map<string, { parentId?: string; workspaceId?: string }>;
+  lineage: SessionLineage;
   counts: SessionListCounts;
   /** When a stored row's cached readiness expires, for the conditional read's freshness. */
   expiry: number;
@@ -691,24 +691,38 @@ export class SessionListStore {
         text: row.row,
       }));
 
-    const served = {
+    const lineage = this.lineage();
+
+    const served: ServedList = {
       entries,
-      lineage: this.lineage(),
+      lineage,
       counts: this.counts(),
       expiry: this.expiry(),
     };
 
     if (remote === undefined || remote.facts.length === 0) return served;
 
-    const merged = remoteRows(remote, { scope, exclude: new Set(entries.map(({ id }) => id)) });
+    // A stored row's parent that is not a stored row may be a session object's: the workspace walk
+    // needs that session's edge even when its own row is out of the scope being served.
+    const locals = new Set(lineage.keys());
+    const ancestors = new Set<string>();
 
-    if (merged.rows.length === 0) return served;
+    for (const edge of lineage.values())
+      if (edge.parentId !== undefined && !locals.has(edge.parentId)) ancestors.add(edge.parentId);
+
+    const merged = remoteRows(remote, {
+      scope,
+      exclude: new Set(entries.map(({ id }) => id)),
+      ancestors,
+    });
 
     // A remote row's parent is `owner`'s own record (`child-parent:`), so the workspace walk that
-    // nests stored rows nests it too, and its workspace is its parent's. The served lineage is
-    // this call's own map, so the edges go in directly: only the shown rows' and their remote
-    // ancestors' edges are added, not one per remote session the factory has ever created.
-    for (const [id, edge] of merged.lineage) served.lineage.set(id, edge);
+    // nests stored rows nests it too, and its workspace is its parent's. The lineage is this
+    // call's own map, so the edges go in directly: only the shown rows', their remote ancestors'
+    // and the anchors' edges are added, not one per remote session the factory has ever created.
+    for (const [id, edge] of merged.lineage) lineage.set(id, edge);
+
+    if (merged.rows.length === 0) return served;
 
     return { ...served, remote: merged.rows };
   }
@@ -1147,23 +1161,23 @@ function assembleStored(served: ServedList, chief?: string): SavedSession[] {
  *
  * With no remote row this is exactly the stored path: entries only, and only the rows whose
  * workspace moved are copied. With remote rows the walk additionally sees their edges, so a local
- * row whose nearest served ancestor is a remote one would be resolved through it; the parse and
- * the copy stay per stored row as they were, and the merge of the two ordered lists is linear.
+ * row whose nearest served ancestor is a remote one is resolved through it (`serve` keeps the
+ * remote ancestry of any stored row whose parent is not a stored row too); the parse and the copy
+ * stay per stored row as they were, and the merge of the two ordered lists is linear.
  */
 function assembleRows(
   served: ServedList,
   chief: string | undefined,
   remote: readonly SavedSession[] | undefined,
 ): SavedSession[] {
+  const nodes = served.entries.map((entry) => ({
+    id: entry.id,
+    parentId: entry.parentId,
+    workspaceId: entry.workspaceId,
+  }));
+
   const resolved = resolveWorkspaces(
-    [
-      ...served.entries.map((entry) => ({
-        id: entry.id,
-        parentId: entry.parentId,
-        workspaceId: entry.workspaceId,
-      })),
-      ...(remote ?? []),
-    ],
+    remote === undefined || remote.length === 0 ? nodes : [...nodes, ...remote],
     chief,
     served.lineage,
   );

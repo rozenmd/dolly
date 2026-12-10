@@ -167,6 +167,12 @@ export type RemoteRowOptions = {
   only?: string | undefined;
   /** Public ids the caller already holds a row for: a remote row for one of them is left out. */
   exclude?: ReadonlySet<string> | undefined;
+  /**
+   * Ids a served local row's chain needs an edge for even though no remote row is shown for them:
+   * a stored row's parent that is not a stored row itself, so it may be a session object's. The
+   * caller takes them from its own lineage (session-list-store `serve`, session-list `listSessions`).
+   */
+  ancestors?: Iterable<string> | undefined;
 };
 
 export type MergeRemoteRowsOptions = RemoteRowOptions & {
@@ -224,22 +230,25 @@ function removeRow(rows: SessionFacts[], fact: SessionFacts) {
   if (rows[index]?.publicId === fact.publicId) rows.splice(index, 1);
 }
 
-/** The ordered rows one scope shows, and the one row a deep link asked for. */
-type ScopeRows = (
-  scope: SessionScope | undefined,
-  only: string | undefined,
-) => readonly SessionFacts[];
+/** What one generation answers about itself: its ordered rows per scope, and its members. */
+type ScopeAnswer = {
+  /** The rows the scope shows and the one row a deep link asked for. */
+  rows: (scope: SessionScope | undefined, only: string | undefined) => readonly SessionFacts[];
+  /** Whether this generation holds the session, shown or not. */
+  has: (publicId: string) => boolean;
+};
 
 /**
  * The per-scope rows a `RemoteFacts` view answers, keyed by the facts array `view()` handed out.
  *
  * The Agent builds `{ facts: view.facts, parents }` per list build, so that array is the one object
  * a build keeps by reference. Carrying the selector here lets `serve`/`listSessions` ask for their
- * own scope's ordered rows instead of walking every remote session the factory has ever created.
+ * own scope's ordered rows instead of walking every remote session the factory has ever created,
+ * and ask whether an ancestor is one of the generation's sessions at all.
  * A plain array (a test's view, a caller with its own facts) has no entry and is filtered the
  * direct way.
  */
-const scopeRows = new WeakMap<readonly SessionFacts[], ScopeRows>();
+const scopeRows = new WeakMap<readonly SessionFacts[], ScopeAnswer>();
 
 /** The facts a build must look at: a `RemoteFacts` view's rows for the scope, or all of a plain list. */
 function factsFor(
@@ -247,7 +256,16 @@ function factsFor(
   scope: SessionScope | undefined,
   only: string | undefined,
 ): readonly SessionFacts[] {
-  return scopeRows.get(facts)?.(scope, only) ?? facts;
+  return scopeRows.get(facts)?.rows(scope, only) ?? facts;
+}
+
+/** Whether a session belongs to the generation a build is reading, shown in its scope or not. */
+function isRemoteFact(facts: readonly SessionFacts[], publicId: string): boolean {
+  const answer = scopeRows.get(facts);
+
+  return answer === undefined
+    ? facts.some((fact) => fact.publicId === publicId)
+    : answer.has(publicId);
 }
 
 /** One scope's rows of a generation, ordered as the sidebar shows them. */
@@ -304,8 +322,12 @@ export function remoteRows(
     return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
 
   const facts = factsFor(remote.facts, options.scope, options.only);
+  const anchors = [...(options.ancestors ?? [])];
 
-  if (facts.length === 0) return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
+  // No shown row and no anchor means nothing to resolve; an anchor alone still needs its edges,
+  // because a stored row in this scope hangs below a session object the scope leaves out.
+  if (facts.length === 0 && anchors.length === 0)
+    return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
 
   const added: SavedSession[] = [];
 
@@ -322,18 +344,20 @@ export function remoteRows(
     added.push(row);
   }
 
-  if (added.length === 0) return { rows: NO_ROWS, lineage: NO_REMOTE_LINEAGE };
-
   // A `RemoteFacts` view hands out its scope's rows already ordered; a plain array is ordered here.
   if (facts === remote.facts) added.sort(byUpdatedAt);
 
   const lineage = new Map<string, { parentId?: string; workspaceId?: string }>();
 
-  for (const row of added) {
-    // This row's edge and every remote ancestor above it, so `withWorkspaces` climbs to the
-    // workspace and the nearest served parent without every other remote session in the map.
+  /**
+   * One row's edge and every remote ancestor above it, so `withWorkspaces` climbs to the workspace
+   * and the nearest served parent without every other remote session in the map. A remote session
+   * with no recorded parent still gets an empty edge: it is a workspace root, exactly as the full
+   * lineage showed it before this narrowed one.
+   */
+  const walk = (start: string) => {
     const seen = new Set<string>();
-    let id: string | undefined = row.id;
+    let id: string | undefined = start;
 
     while (id !== undefined && !seen.has(id)) {
       seen.add(id);
@@ -341,14 +365,22 @@ export function remoteRows(
       const parentId = remote.parents.get(id);
 
       if (parentId !== undefined) lineage.set(id, { parentId });
+      else if (isRemoteFact(remote.facts, id)) lineage.set(id, {});
 
-      // A recorded parent names the next remote session up; one with no record is a local row
-      // (its edge is already in the served lineage) or unknown, and the walk stops there.
-      id = parentId !== undefined && remote.parents.has(parentId) ? parentId : undefined;
+      // A recorded parent names the next remote session up; an id that is not one of this
+      // generation's sessions is a stored row (its edge is in the served lineage) or unknown,
+      // and the walk stops there.
+      id = parentId !== undefined && isRemoteFact(remote.facts, parentId) ? parentId : undefined;
     }
-  }
+  };
 
-  return { rows: added, lineage };
+  for (const row of added) walk(row.id);
+
+  // A stored row whose parent is not a stored row may hang under a session object the scope does
+  // not show: its edge is what keeps that row in its real workspace and under its real parent.
+  for (const id of anchors) if (isRemoteFact(remote.facts, id)) walk(id);
+
+  return { rows: added.length === 0 ? NO_ROWS : added, lineage };
 }
 
 /**
@@ -374,7 +406,8 @@ export function mergeRemoteRows(
     exclude: new Set(local.map((row) => row.id)),
   });
 
-  if (added.rows.length === 0) return { rows: local, lineage: NO_REMOTE_LINEAGE };
+  // Even with no shown row the lineage can hold an anchor's edge, which the caller's walk needs.
+  if (added.rows.length === 0) return { rows: local, lineage: added.lineage };
 
   const rows = [...local, ...added.rows].sort(byUpdatedAt);
 
@@ -421,7 +454,7 @@ export class RemoteFacts {
   /** Every fact, in the order first seen: the array `view()` hands out (not the list's order). */
   private all: SessionFacts[] | undefined;
   /** Public id → its slot in `all`, so a push replaces one fact instead of rebuilding the array. */
-  private readonly slots = new Map<string, number>();
+  private slots = new Map<string, number>();
   /** One ordered list per scope, built on its first build and updated in place by every push. */
   private scopes = new Map<SessionScope, SessionFacts[]>();
   /**
@@ -513,6 +546,10 @@ export class RemoteFacts {
 
   /** Tests only: start from a cold cache, as a fresh isolate does. */
   resetForTests() {
+    // Invalidate the generation a held view still points at: after a reset it must answer nothing,
+    // not serve the rows this instance held before.
+    if (this.all !== undefined) scopeRows.set(this.all, { rows: () => NO_FACTS, has: () => false });
+
     this.facts.clear();
     this.parents.clear();
     this.checked.clear();
@@ -520,7 +557,7 @@ export class RemoteFacts {
     this.loaded = false;
     this.loading = undefined;
     this.all = undefined;
-    this.slots.clear();
+    this.slots = new Map();
     this.pending.clear();
     this.scopes = new Map();
   }
@@ -566,27 +603,58 @@ export class RemoteFacts {
 
   /** Fold the first pushes held since the last generation into a new one, once. */
   private rebuild() {
-    this.install([...this.facts.values()]);
+    const added: SessionFacts[] = [];
+
+    for (const id of this.pending) {
+      const facts = this.facts.get(id);
+
+      if (facts !== undefined) added.push(facts);
+    }
+
+    this.install([...this.facts.values()], added);
   }
 
   /**
    * One generation: the facts array a view hands out and the ordered rows of every scope already
    * served. A generation is replaced, never mutated, when a first push joins; the arrays an older
    * in-flight build holds keep their own rows (and its copied parents still match them).
+   *
+   * `added` is the first pushes that pulled the new generation in. A scope one of them belongs to
+   * gets a copy of its ordered array with the new rows inserted by binary search; every other warm
+   * scope keeps its array, because nothing in it changed: a spawn never re-filters or re-sorts the
+   * history of a scope it is not even in.
    */
-  private install(all: SessionFacts[]) {
+  private install(all: SessionFacts[], added: readonly SessionFacts[] = []) {
     const scopes = new Map<SessionScope, SessionFacts[]>();
 
-    for (const scope of this.scopes.keys()) scopes.set(scope, orderScope(all, scope));
+    for (const [scope, rows] of this.scopes) {
+      const touched = added.filter((facts) => inScope(facts.row, scope));
+
+      if (touched.length === 0) {
+        scopes.set(scope, rows);
+        continue;
+      }
+
+      const next = [...rows];
+
+      for (const facts of touched) insertRow(next, facts);
+
+      scopes.set(scope, next);
+    }
+
+    const slots = new Map<string, number>();
+
+    for (const [index, facts] of all.entries()) slots.set(facts.publicId, index);
 
     this.all = all;
     this.scopes = scopes;
+    this.slots = slots;
     this.pending.clear();
-    this.slots.clear();
 
-    for (const [index, facts] of all.entries()) this.slots.set(facts.publicId, index);
-
-    scopeRows.set(all, (scope, only) => selectScope(all, scopes, scope, only));
+    scopeRows.set(all, {
+      rows: (scope, only) => selectScope(all, scopes, scope, only),
+      has: (publicId) => slots.has(publicId),
+    });
   }
 
   /**

@@ -933,3 +933,111 @@ it("matches the merge it replaced across scopes, deep links and push rounds", as
     check("archived review");
   });
 });
+
+it("reuses the scope lists a new session does not change", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const archived = remoteFacts(1_000).map((fact) => ({
+      ...fact,
+      row: { ...fact.row, archived: true, automation: undefined },
+    }));
+
+    const active = facts("active-worker", 1, { updatedAt: 9_999 });
+
+    await seedRemote(state.storage, [...archived, active]);
+
+    const remote = new RemoteFacts(state.storage);
+    const view = await remote.view(true);
+
+    // The scopes a served sidebar has warm.
+    agent["sessionList"].serve("all", view);
+    agent["sessionList"].serve("active", view);
+    agent["sessionList"].serve("archived", view);
+
+    const warmActive = remote["scopes"].get("active");
+    const warmArchived = remote["scopes"].get("archived");
+
+    expect(warmArchived).toHaveLength(1_000);
+
+    // A new worker's first push starts a generation. `archived` cannot show it: the array a build
+    // already holds is reused, and only the scopes that show the new row are copied and inserted.
+    remote.remember(facts("spawned", 1, { updatedAt: 10_000 }));
+
+    const next = await remote.view(true);
+
+    expect(remote["scopes"].get("archived")).toBe(warmArchived);
+    expect(remote["scopes"].get("active")).not.toBe(warmActive);
+    expect(remote["scopes"].get("active")?.map(({ publicId }) => publicId)).toEqual([
+      "spawned",
+      "active-worker",
+    ]);
+    expect(remoteRows(next, { scope: "archived" }).rows).toHaveLength(1_000);
+    expect(remoteRows(next, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "spawned",
+      "active-worker",
+    ]);
+  });
+});
+
+it("keeps a parentless remote ancestor as the workspace root it always was", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    // The remote parent has no `child-parent:` record (only a corrupt or hand-made home would),
+    // so the old full lineage gave it an empty edge and made it the child's workspace root.
+    await state.storage.put({
+      [remoteFactsKey("parent")]: facts("parent", 1, { updatedAt: 20 }),
+      [remoteFactsKey("child")]: facts("child", 1, { updatedAt: 10 }),
+      [remoteParentKey("child")]: "parent",
+    });
+
+    const remote = new RemoteFacts(state.storage);
+    const view = await remote.view(true);
+    const rows = assembleServed(agent["sessionList"].serve("all", view));
+    const child = rows.find(({ id }) => id === "child");
+
+    expect(child?.parentId).toBe("parent");
+    expect(child?.workspaceId).toBe("parent");
+
+    const parent = rows.find(({ id }) => id === "parent");
+
+    // The parent itself is a root of its own id, as before.
+    expect(parent?.workspaceId).toBe("parent");
+  });
+});
+
+it("keeps the remote edge a stored row's out-of-scope parent needs", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    // A stored row whose parent is a remote session that is archived (so its row is not in the
+    // active scope): the walk still needs that parent's edge, or the row loses its workspace.
+    const globals = await agent["listGlobals"]();
+
+    agent["sessionList"].adopt(globals.redaction);
+    agent["sessionList"].putAll(
+      [
+        {
+          conversationId: "7",
+          row: { ...row("local-child"), updatedAt: 30, parentId: "remote-parent" },
+          review: false,
+          pinned: false,
+        },
+      ],
+      agent["sessionsVersion"],
+      globals.redaction,
+    );
+    agent["sessionList"].setFilled();
+
+    await state.storage.put({
+      [remoteFactsKey("remote-parent")]: facts("remote-parent", 1, {
+        updatedAt: 20,
+        row: { archived: true, workspaceId: "unused" },
+      }),
+    });
+
+    const remote = new RemoteFacts(state.storage);
+    const view = await remote.view(true);
+    const rows = assembleServed(agent["sessionList"].serve("active", view));
+    const child = rows.find(({ id }) => id === "local-child");
+
+    expect(child?.parentId).toBe("remote-parent");
+    expect(child?.workspaceId).toBe("remote-parent");
+    expect(rows.map(({ id }) => id)).toEqual(["local-child"]);
+  });
+});
