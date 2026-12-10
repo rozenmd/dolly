@@ -53,11 +53,38 @@ const Parents = Schema.optional(
   Schema.Array(ParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
 );
 
-/** The value `settings:session-objects` stores, and the PUT body that writes it. */
-const StoredSessionObjectsSetting = Schema.Struct({ enabled: Schema.Boolean, parents: Parents });
+/**
+ * How the stored value carries a kind switch: whatever a build wrote. It is read with `=== true`
+ * (see `storedSessionObjects`), so a value of the wrong type — a string, a number, anything but
+ * true — means that switch is off and never makes the rest of the setting (workers included) read
+ * as off. A stored value is only read, never validated for a write by this schema.
+ */
+const StoredKindSwitch = Schema.optional(Schema.Unknown);
 
-/** The PUT body: exactly the stored value, with canonical, validated parent ids. */
-export const SessionObjectsSettingBody = StoredSessionObjectsSetting;
+/** The same field in a PUT body: a boolean and nothing else, so `web: "yes"` is a 400. */
+const PutKindSwitch = Schema.optional(Schema.Boolean);
+
+/**
+ * The value `settings:session-objects` stores. `web` and `orchestrator` are the per-kind switches
+ * (`SessionObjectSwitchKind`): independent of `enabled`, which stays the worker switch.
+ */
+const StoredSessionObjectsSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: Parents,
+  web: StoredKindSwitch,
+  orchestrator: StoredKindSwitch,
+});
+
+/**
+ * The PUT body: the stored value's shape, with canonical, validated parent ids and a boolean in
+ * each kind switch. Stricter than the stored value on purpose: a typo is refused, not stored.
+ */
+export const SessionObjectsSettingBody = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: Parents,
+  web: PutKindSwitch,
+  orchestrator: PutKindSwitch,
+});
 
 /**
  * Canonicalise and validate allowlist entries the way the PUT does: trimmed, lower-case UUIDs,
@@ -71,20 +98,60 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 }
 
 /**
- * The stored `settings:session-objects` setting. `enabled` turns session-object spawns on; when
- * `parents` is present it limits them to the parent sessions it names, and an empty list allows
- * none. A setting stored before the list existed is a plain boolean, which reads as `{ enabled }`:
- * no list, so every spawn.
+ * A switch on the setting, one per kind of session it can send to its own object besides a spawned
+ * worker: `web` is a session the owner starts from the web app that is not an orchestrator, and
+ * `orchestrator` is a session started as an orchestrator. Each is a separate switch, off unless
+ * stored as true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory
+ * record's object-hosted kind: that is what a session is, this is a switch about what to create.
+ */
+export type SessionObjectSwitchKind = "web" | "orchestrator";
+
+/**
+ * The stored `settings:session-objects` setting.
+ *
+ * `enabled` turns session-object spawns of workers on; when `parents` is present it limits them to
+ * the parent sessions it names, and an empty list allows none. A setting stored before the list
+ * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
+ *
+ * `web` and `orchestrator` are the per-kind switches and mean exactly what
+ * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
+ * other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators
+ * start in their own object, workers do not. Absent (or false) is off. A setting stored before they
+ * existed has neither, so both read as off. A stored switch of any other type is off too, and never
+ * affects `enabled` or `parents`.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
   parents?: readonly string[];
+  /** A session started from the web app that is not an orchestrator. */
+  web?: boolean;
+  /** A session started as an orchestrator. */
+  orchestrator?: boolean;
 };
+
+/**
+ * Whether `setting` switches `kind` on, read from that kind's own field and nothing else. Pure, so
+ * a caller that already holds the setting (`owner` caches it per instance) pays no storage read or
+ * request to ask. `enabled` is the worker switch and does not gate another kind, and neither kind
+ * gates the other; absent and false are both off.
+ */
+export function sessionObjectKindEnabled(
+  setting: SessionObjectsSetting,
+  kind: SessionObjectSwitchKind,
+): boolean {
+  return setting[kind] === true;
+}
 
 /**
  * Read `settings:session-objects`: a boolean written before the allowlist existed is a setting
  * with no list, and a stored value that does not decode as the expected value (a string in
  * `parents`, a null) reads as off rather than being spread into a malformed list.
+ *
+ * Decoding ignores a field this build does not know, so a value written by a later build (say one
+ * with `web: true`) reads here as the setting it already knew, with the fields it knows exactly as
+ * stored: nothing falls back to off because of an extra field. A kind switch this build knows is
+ * read with `=== true`, so a value of the wrong type in one reads as that switch off — never as the
+ * whole setting (workers included) off. The value is only read, never rewritten.
  */
 export async function storedSessionObjects(
   storage: Pick<DurableObjectStorage, "get">,
@@ -102,6 +169,10 @@ export async function storedSessionObjects(
   return {
     enabled: decoded.value.enabled,
     ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
   };
 }
 
