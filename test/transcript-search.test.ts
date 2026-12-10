@@ -3,6 +3,7 @@ import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:tes
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -578,9 +579,12 @@ it("withholds a snippet whose text holds a secret configured after it was indexe
   const notes = await session();
   await run(notes, "The passphrase is violet meadow seven", "Stored the passphrase");
 
-  // Now that value becomes a known secret (an API key the owner connects).
-  await runInDurableObject(agent(), (_, state) =>
-    state.storage.put("credential:anthropic", { type: "api_key", key: "violet meadow seven" }),
+  // Now that value becomes a known secret (an API key the owner connects, through the writer
+  // that drops owner's in-memory redaction list).
+  await runInDurableObject(agent(), (instance) =>
+    Effect.runPromise(
+      instance["credentials"].put("anthropic", { type: "api_key", key: "violet meadow seven" }),
+    ),
   );
 
   const reader = await session();

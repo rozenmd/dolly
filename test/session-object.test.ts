@@ -1399,9 +1399,11 @@ it("redacts what it stores from a worker with its own current secrets, not the w
 
   await runInDurableObject(session, (agent) => agent["pollingTitleSecrets"]());
 
-  // `owner` gains a secret the worker's borrow cannot know about until the minute is up.
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put("credential:anthropic", { type: "api_key", key: secret }),
+  // `owner` gains a secret the worker's borrow cannot know about until the minute is up. Stored
+  // through the credential writer, as every sign-in stores one: that is what drops `owner`'s
+  // in-memory redaction list (redaction-secrets.ts).
+  await runInDurableObject(owner(), (agent) =>
+    Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key: secret })),
   );
 
   // A message the worker failed to redact, forwarded as a papercut: `owner` stores it redacted.
@@ -1656,16 +1658,17 @@ it("redacts the owner's MCP header values in a worker's title and in the row own
   // header, so the row it builds below still carries it.
   await runInDurableObject(session, (agent) => agent["pollingTitleSecrets"]());
 
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put("mcp:servers", {
-      linear: {
-        type: "http",
-        id: "server-1",
+  // The server is added through the connections writer, as Settings > Connections adds one: that
+  // is what drops `owner`'s in-memory redaction list (redaction-secrets.ts).
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      agent["mcp"].add({
+        name: "linear",
         url: "https://mcp.example.com/mcp",
         headers: { authorization: header },
-      },
-    }),
-  );
+      }),
+    ),
+  ).toEqual({ ok: true });
 
   // A title saved by the worker itself uses a fresh list from owner, which now includes it.
   const saved = await runInDurableObject(session, (agent) =>
