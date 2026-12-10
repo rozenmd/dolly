@@ -1,9 +1,21 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import type { ClaudeTransport } from "./claude-code";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
+import type { StoredGoModels } from "./opencode-go";
 
 /** What a session object asks `owner` for and gets no answer to yet. */
 export const NOT_IN_A_SESSION = "Not available in a session object yet";
+
+/** The owner's model settings a session object runs on, in one answer (`Agent.ownerDefaults`). */
+export type OwnerDefaults = {
+  /** The owner's model defaults (model-defaults.ts `readDefaults`). */
+  defaults: StoredDefaults;
+  /** The account's Go model list as `owner` stored it (opencode-go.ts `readGoModels`). */
+  goModels: StoredGoModels | undefined;
+  /** How Claude requests go out (claude-code.ts `CLAUDE_TRANSPORT_KEY`). */
+  claudeTransport: ClaudeTransport;
+};
 
 /**
  * The little a session object borrows from `owner` to run a model: the credentials, the model
@@ -14,17 +26,24 @@ export const NOT_IN_A_SESSION = "Not available in a session object yet";
 export interface OwnerServices {
   /** The credential Pi sends with a model request for `providerId`, as its store keeps it. */
   credential(providerId: string): Promise<Credential | undefined>;
+  /**
+   * Pi's `CredentialStore.modify` refresh, run in `owner` (credential-refresh.ts) and returned
+   * fresh: a token close to expiry is refreshed there, never written into a session object.
+   */
+  refresh(providerId: string): Promise<Credential | undefined>;
   /** Which subscriptions are connected: model access refuses a model that cannot run. */
   connected(): Promise<Connected>;
-  /** The owner's model defaults (model-defaults.ts `readDefaults`). */
-  defaults(): Promise<StoredDefaults>;
+  /** The owner's model defaults, its Go model list and its Claude transport. */
+  defaults(): Promise<OwnerDefaults>;
   /** Secrets to keep out of transcripts and session tails (credentials.ts `Credentials.secrets`). */
   secrets(): Promise<readonly string[]>;
 }
 
 /**
- * Pi's credential store over `OwnerServices`: reads come from the owner, and everything that would
- * write has no home in a session object yet. A token refresh is the first thing that needs one.
+ * Pi's credential store over `OwnerServices`: reads come from the owner, and the one write Pi
+ * makes on its own — refreshing a stored OAuth token close to expiry — happens in `owner` and
+ * comes back as the fresh credential. Nothing is written to a session object's storage; logging
+ * out stays in Settings, where `owner` performs it.
  */
 export class BorrowedCredentials implements CredentialStore {
   constructor(private readonly services: OwnerServices) {}
@@ -34,9 +53,8 @@ export class BorrowedCredentials implements CredentialStore {
   /** Display and status only; the session object's own views are served by `owner`. */
   list = async (): Promise<readonly CredentialInfo[]> => [];
 
-  modify = async (): Promise<Credential | undefined> => {
-    throw new Error(NOT_IN_A_SESSION);
-  };
+  /** Pi's refresh: `owner` runs it and returns the credential after it, as `modify` resolves. */
+  modify = (providerId: string) => this.services.refresh(providerId);
 
   delete = async (): Promise<void> => {
     throw new Error(NOT_IN_A_SESSION);

@@ -12,6 +12,7 @@ import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
 import { mockFetch } from "./titles";
 import { sessionObjectName } from "../src/session-home";
+import { NOT_IN_A_SESSION } from "../src/owner-services";
 import type { Agent } from "../src/agent";
 
 /**
@@ -291,6 +292,18 @@ it("starts a session object with none of the control plane's global work", async
   expect(await refusal(stub.homeOf(publicId))).toContain("owner only");
   // The debug route asks `owner` about the control plane's rows; a session object is not it.
   expect(await refusal(stub.rowsReport(1))).toContain("owner only");
+  // The RPCs a session object sends `owner` (credentials, defaults, secrets, papercut writes)
+  // refuse here in turn: only the control plane holds them.
+  expect(await refusal(stub.ownerRefreshCredential("openai"))).toContain("owner only");
+  expect(await refusal(stub.ownerSecrets())).toContain("owner only");
+  expect(
+    await refusal(
+      stub.ownerPapercut({
+        action: "log",
+        input: { kind: "error", source: "agent", message: "not here" },
+      }),
+    ),
+  ).toContain("owner only");
 });
 
 it("adopts exactly one conversation, idempotent on its spawn key", async () => {
@@ -639,3 +652,230 @@ it("gives two objects colliding conversation IDs, so only the public ID names a 
   expect(await transcriptOf(stub, publicId)).toContain("Start a run");
   expect(await conversations(name)).toHaveLength(1);
 });
+
+it("refreshes a near-expiry OAuth credential in owner, keeping none in the session object", async () => {
+  const fresh = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_998 }))}.signature`;
+  const refreshes: string[] = [];
+  const modelHeaders: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+
+    // Pi refreshes a stored OAuth token inside its five-minute window, through the credential store.
+    if (url === "https://auth.openai.com/api/accounts/oauth/token") {
+      refreshes.push(await new Response(init?.body).text());
+
+      return Response.json({
+        access_token: fresh,
+        refresh_token: "rotated-refresh",
+        expires_in: 3600,
+      });
+    }
+
+    modelHeaders.push(
+      JSON.stringify([
+        ...new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)),
+      ]),
+    );
+
+    return answer("Refreshed and answered");
+  });
+
+  // The owner's credential is inside Pi's refresh window: any model request must refresh it first.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: "expired-access",
+      refresh: "old-refresh",
+      expires: Date.now() + 60_000,
+      clientId: "app_dolly_registered",
+      scopes: ["chatgpt.tokens.use.direct"],
+    }),
+  );
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Say hello", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Refreshed and answered");
+
+  // The refresh ran in `owner`, under its credential lock, with the stored grant.
+  expect(refreshes).toHaveLength(1);
+  expect(Object.fromEntries(new URLSearchParams(refreshes[0]))).toMatchObject({
+    grant_type: "refresh_token",
+    client_id: "app_dolly_registered",
+    refresh_token: "old-refresh",
+  });
+
+  // The model request carried the fresh token, never the expired one.
+  expect(modelHeaders.some((headers) => headers.includes(fresh))).toBe(true);
+  expect(modelHeaders.some((headers) => headers.includes("expired-access"))).toBe(false);
+
+  // Rotated where the credential lives; the session object holds no credential to write.
+  await runInDurableObject(owner(), async (_, state) => {
+    expect(await state.storage.get("credential:openai")).toMatchObject({
+      access: fresh,
+      refresh: "rotated-refresh",
+    });
+  });
+  expect((await keys(name)).filter((key) => key.startsWith("credential:"))).toEqual([]);
+}, 20_000);
+
+it("borrows the owner's Claude transport and Go model list, and keeps neither", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "settings:claude-transport": "claude-code",
+      "opencode-go:models": {
+        ids: ["deepseek-v4.1-flash", "minimax-m3"],
+        fetchedAt: Date.now(),
+      },
+    }),
+  );
+
+  const { name } = spawned();
+
+  // Starting the session object reads the owner's settings; model access reads the Go list.
+  const borrowed = await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const access = await Effect.runPromise(agent["modelAccess"]);
+
+    return { transport: agent["claudeTransport"], goModels: access.goModels };
+  });
+
+  expect(borrowed).toEqual({
+    transport: "claude-code",
+    goModels: ["opencode-go/deepseek-v4.1-flash", "opencode-go/minimax-m3"],
+  });
+
+  // Borrowed, not copied: the object stores neither setting.
+  const kept = await keys(name);
+
+  expect(kept).not.toContain("settings:claude-transport");
+  expect(kept).not.toContain("opencode-go:models");
+}, 20_000);
+
+it("refuses the mcp and connections tools plainly, so nothing of the owner's is used or saved", async () => {
+  const requests: string[] = [];
+
+  mockFetch(async (_, init) => {
+    requests.push(await new Response(init?.body).text());
+
+    if (requests.length === 1) return toolCall("mcp", { code: "return 1" });
+    if (requests.length === 2) return toolCall("connections", { action: "list" });
+
+    return answer("Both refused");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Try both tools", crypto.randomUUID());
+
+  await expect.poll(() => transcriptOf(stub, publicId), { timeout: 8000 }).toContain("Both refused");
+
+  const transcript = await transcriptOf(stub, publicId);
+
+  // Each refused call is recorded (twice: the call and its result), and both tools refused.
+  expect(transcript.match(new RegExp(NOT_IN_A_SESSION, "g"))!.length).toBeGreaterThanOrEqual(2);
+
+  // No server entry was saved here, and no MCP table of its own was written.
+  expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
+}, 20_000);
+
+it("forwards its papercuts to the owner's one log, and refuses the log's read actions", async () => {
+  const requests: string[] = [];
+
+  mockFetch(async (_, init) => {
+    requests.push(await new Response(init?.body).text());
+
+    if (requests.length === 1)
+      return toolCall("papercuts", { action: "log", message: "A worker papercut" });
+    if (requests.length === 2) return toolCall("papercuts", { action: "list" });
+
+    return answer("Logged and listed");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "Log a papercut", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Logged and listed");
+
+  // The entry is in the owner's shared log; the session object wrote none of its own.
+  expect(
+    await row("owner", "SELECT COUNT(*) AS n FROM app_papercuts WHERE message = 'A worker papercut'"),
+  ).toEqual({ n: 1 });
+  expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
+
+  // Listing here refuses rather than serving an empty local copy.
+  expect(await transcriptOf(stub, publicId)).toContain(NOT_IN_A_SESSION);
+
+  // An automatic `system:` capture forwards too, from a real capture path.
+  await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["capturePapercut"]("system:session-object-test", "captured in the worker"),
+  );
+
+  expect(
+    await row(
+      "owner",
+      "SELECT COUNT(*) AS n FROM app_papercuts WHERE source = 'system:session-object-test'",
+    ),
+  ).toEqual({ n: 1 });
+  expect(await row(name, "SELECT COUNT(*) AS n FROM app_papercuts")).toEqual({ n: 0 });
+}, 20_000);
+
+it("reuses the owner's redaction secrets in memory, and reads them again after the minute", async () => {
+  mockFetch(async () => answer("The token is test-refresh, as stored."));
+
+  const { publicId, name, stub } = spawned();
+
+  // Count the borrows on the session object's own seam: the RPC the facts push and the activity
+  // check used to send every two seconds.
+  type Counted = Agent & { testSecretReads?: number };
+
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    const services = agent["ownerServices"];
+    const original = services.secrets.bind(services);
+
+    Object.assign(agent, { testSecretReads: 0 });
+    services.secrets = async () => {
+      const counted = agent as Counted;
+
+      counted.testSecretReads = (counted.testSecretReads ?? 0) + 1;
+
+      return original();
+    };
+  });
+
+  const reads = () =>
+    runInDurableObject(env.AGENT.getByName(name), (agent) => (agent as Counted).testSecretReads ?? 0);
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await stub.prompt(publicId, "What is the token?", crypto.randomUUID());
+
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("as stored");
+
+  // One borrow covers the whole run: the facts push and the activity check reuse it.
+  expect(await reads()).toBe(1);
+
+  // Still cached: redacting again does not ask `owner`.
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["titleSecrets"]());
+  expect(await reads()).toBe(1);
+
+  // Past the minute the next read borrows once more: up to a minute of staleness, then fresh.
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    agent["borrowedSecrets"] = {
+      at: Date.now() - 61_000,
+      value: agent["borrowedSecrets"]!.value,
+    };
+  });
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["titleSecrets"]());
+  expect(await reads()).toBe(2);
+}, 20_000);

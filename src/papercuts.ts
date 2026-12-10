@@ -989,6 +989,15 @@ export class Papercuts {
   }
 }
 
+/**
+ * One papercut write, as a session object forwards it to `owner`, which keeps the one shared log:
+ * a worker's entries and failed-tool counts must not land in its own, unseen table.
+ */
+export type PapercutWrite =
+  | { action: "log"; input: Parameters<Papercuts["log"]>[0] }
+  | { action: "logOnce"; key: string; input: Parameters<Papercuts["log"]>[0] }
+  | { action: "recordToolFailure"; input: Parameters<Papercuts["recordToolFailure"]>[0] };
+
 function summary(row: Papercut): PapercutSummary {
   const { message, resolved_at, resolution_reason, resolution_note, area, last_seen_at, ...rest } =
     row;
