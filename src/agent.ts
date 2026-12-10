@@ -235,6 +235,7 @@ import {
   DEFAULT_CLAUDE_TRANSPORT,
 } from "./claude-code";
 import { Account, Credentials } from "./credentials";
+import { RedactionSecrets } from "./redaction-secrets";
 import {
   recordUsageHeaders,
   rememberUsage,
@@ -898,6 +899,12 @@ export class Agent extends DurableObject<Env> {
   private adopted: AdoptedSession | undefined;
   /** Credentials, settings and secrets: `owner`'s own, or a session object's RPC to it. */
   private readonly ownerServices: OwnerServices;
+  /**
+   * `owner`'s redaction list, kept in memory between the writes that change it
+   * (redaction-secrets.ts). Absent in a session object: it has no writers and borrows the list
+   * from `owner` at the moment of use.
+   */
+  private readonly redaction: RedactionSecrets | undefined;
   /** `owner`'s GitHub App state, borrowed and cached in memory (role `session` only). */
   private readonly borrowedGitHub: BorrowedGitHubState | undefined;
   private harness!: Harness;
@@ -1296,7 +1303,9 @@ export class Agent extends DurableObject<Env> {
     // The object's name is its role (see `role`): `session-<public id>`, or the control plane.
     this.role =
       ctx.id.name !== undefined && publicIdOf(ctx.id.name) !== undefined ? "session" : "owner";
-    this.credentials = new Credentials(ctx.storage);
+    this.credentials = new Credentials(ctx.storage, () => this.redaction?.invalidate());
+    this.redaction =
+      this.role === "owner" ? new RedactionSecrets(() => this.readTitleSecrets()) : undefined;
     this.ownerServices =
       this.role === "owner" ? this.localOwnerServices() : this.remoteOwnerServices();
     this.borrowedGitHub =
@@ -1319,7 +1328,12 @@ export class Agent extends DurableObject<Env> {
       conversations: (cursor, limit) => this.conversationIds(cursor, limit),
       now: Date.now,
     });
-    this.mcp = new McpConnections(ctx.storage);
+    this.mcp = new McpConnections(
+      ctx.storage,
+      undefined,
+      undefined,
+      () => this.redaction?.invalidate(),
+    );
     this.sessionsFeed = new SessionsFeed(
       ctx,
       () => this.harness,
@@ -5390,10 +5404,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * What every session title is redacted against: model credentials, read fresh, and the stored
-   * MCP secrets `owner` has.
+   * What every session title is redacted against: model credentials and the stored MCP secrets
+   * `owner` has. In `owner` the list is `owner`'s own, loaded once and kept in memory until one of
+   * its writers changes a secret (redaction-secrets.ts); a session object has no writers and
+   * borrows it from `owner` at the moment of use.
    */
   private async titleSecrets() {
+    return this.redaction === undefined ? this.readTitleSecrets() : this.redaction.current();
+  }
+
+  /** The title-secret list as `owner`'s storage holds it: what its in-memory copy reloads. */
+  private async readTitleSecrets() {
     return this.withMcpSecrets(await Effect.runPromise(this.secrets()));
   }
 
