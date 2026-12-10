@@ -369,6 +369,16 @@ it("tells a remote child's parent its run failed once, however often the notice 
 
   expect(transcript).toContain("ended in error without reporting back");
   expect(transcript).toContain("Incorrect API key provided");
+
+  // Its own object also says how the turn stopped, which is what a wake on it reports: the state
+  // alone would say only "idle", and a parent would read a failed worker as a finished one.
+  const view = await runInDurableObject(owner(), (agent) =>
+    agent["remoteSessions"]().status(publicId, 5),
+  );
+
+  expect(view.stopped).toBe("error");
+  expect(view.errorMessage).toContain("Incorrect API key");
+  expect(view.title).toContain("Do the thing");
 }, 60_000);
 
 it("reads past a first page of answered notices, so none of them can hide a pending one", async () => {

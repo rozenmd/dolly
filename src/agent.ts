@@ -576,7 +576,8 @@ const REMOTE_LIVE_STATUSES: ReadonlySet<string> = new Set(["running", "waiting",
 /**
  * A remote child's status as plain data. The value a Durable Object RPC hands back carries a
  * disposer symbol, and a wait stores what it read inside a task's input, which must be strict JSON:
- * only the four fields of `RemoteStatus` cross that boundary.
+ * only `RemoteStatus`'s own fields cross that boundary, and every optional one is carried so a
+ * wake can still say how the child's turn ended.
  */
 function plainStatus(status: RemoteStatus): RemoteStatus {
   return {
@@ -584,6 +585,9 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     tail: [...status.tail],
     ...(status.lastAssistant !== undefined && { lastAssistant: status.lastAssistant }),
     ...(status.evidence !== undefined && { evidence: status.evidence }),
+    ...(status.title !== undefined && { title: status.title }),
+    ...(status.stopped !== undefined && { stopped: status.stopped }),
+    ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
   };
 }
 
@@ -2302,8 +2306,30 @@ export class Agent extends DurableObject<Env> {
         const reply = lastReply(entries);
         const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50))).split("\n");
 
+        // How its last turn stopped, and what it said: what a parent's wake needs to say "failed" or
+        // "cancelled" rather than "finished". A local wake reads the same two fields off its own
+        // transcript; this object is the only one that can read them here.
+        const last = entries
+          .flatMap((entry) => entry.model ?? [])
+          .findLast((message) => message.role === "assistant");
+
+        const stopReason = last?.role === "assistant" ? last.stopReason : undefined;
+
+        const stopped = stopReason === "error" || stopReason === "aborted" ? stopReason : undefined;
+
+        const errorMessage =
+          stopped === "error" && last?.role === "assistant" ? last.errorMessage : undefined;
+
+        // Its title, as the session set it: a wake's headline names it as a local child's does.
+        const metadata = yield* attempt("session.status.metadata", () =>
+          this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(adopted.conversation)),
+        );
+
         return {
           state,
+          ...(metadata?.title !== undefined && { title: metadata.title }),
+          ...(stopped !== undefined && { stopped }),
+          ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
           ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
           tail: tailLines.map((line) => redact(line, secrets)),
           evidence: redact(evidence, secrets),
