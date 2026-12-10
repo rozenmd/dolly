@@ -789,6 +789,8 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   const ids = { hosted: "", other: "" };
   // One message far bigger than the answer it may produce: it must be cut where it is read.
   const oversized = `Oversized answer ${"x".repeat(1_200_000)}`;
+  // What one message loses at the default maxChars (2 000): the count the answer must report.
+  const omitted = oversized.length - 2_000;
 
   model([
     () => answer(oversized),
@@ -837,7 +839,9 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 
   expect(bounded).toMatchObject({ ok: true, session: { id: hosted } });
   expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
-  expect(JSON.stringify(bounded)).toContain("more characters]");
+  // The count the object cut by, not the few characters of its own marker a second pass would eat.
+  expect(JSON.stringify(bounded)).toContain(`[${omitted} more characters]`);
+  expect(JSON.stringify(bounded).match(/more characters\]/g)).toHaveLength(1);
 
   // A recorded home that names another session's object is never read through: the answer stays
   // what `owner` holds, rather than serving the other session's transcript.

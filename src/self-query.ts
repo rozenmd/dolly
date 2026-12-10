@@ -212,6 +212,13 @@ export type TailWindow = {
   more: boolean;
   /** Newer messages exist after the last. */
   newer: boolean;
+  /**
+   * Already bounded by `boundWindow`, where the transcript was read. A session object bounds a
+   * window before it crosses to `owner`, and bounding it a second time here would clip the first
+   * pass's own truncation marker as if it were transcript text — reporting a substantially
+   * incomplete read as a nearly complete one.
+   */
+  bounded?: true;
 };
 
 export type SessionTail = TailWindow & { session: SavedSession };
@@ -443,9 +450,10 @@ const HOSTED_PAGE_NOTE =
  * (`after`) keeps the oldest; `around` keeps its anchor and drops the farther edge first; otherwise
  * the newest are the most useful.
  *
- * A session object applies this before a window crosses to `owner` (`readTranscriptTail`), so a
- * cross-object read carries what its answer will show instead of a whole transcript, and `owner`
- * applying it again is a no-op.
+ * Exactly once per read: a session object applies this before a window crosses to `owner`
+ * (`readTranscriptTail`) and the answer keeps the result as it is (`bounded`), because clipping an
+ * already clipped message would eat its truncation marker and report the wrong count. A local read
+ * is bounded here, before it is formatted.
  */
 export function boundWindow(
   tail: TailWindow,
@@ -456,6 +464,9 @@ export function boundWindow(
     after?: number | undefined;
   },
 ): TailWindow {
+  // Bounded where it was read (`readTranscriptTail`): its markers already count what is missing.
+  if (tail.bounded) return tail;
+
   const messages = tail.messages.map((message) => clipMessage(message, limits.maxChars));
 
   let droppedOlder = false;
@@ -495,7 +506,12 @@ export function boundWindow(
     messages.splice(0, messages.length, ...messages.map((message) => clipMessage(message, share)));
   }
 
-  return { messages, more: tail.more || droppedOlder, newer: tail.newer || droppedNewer };
+  return {
+    messages,
+    more: tail.more || droppedOlder,
+    newer: tail.newer || droppedNewer,
+    bounded: true,
+  };
 }
 
 async function readSession(
