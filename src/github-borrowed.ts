@@ -1,3 +1,5 @@
+import type * as Schema from "effect/Schema";
+
 /**
  * The GitHub App state a session object borrows from `owner`.
  *
@@ -21,7 +23,7 @@ export const GITHUB_APP_KEYS = [
 export type GitHubAppKey = (typeof GITHUB_APP_KEYS)[number];
 
 /** One snapshot of `owner`'s App state: the values under the keys `owner` keeps them at. */
-export type GitHubAppState = Readonly<Partial<Record<GitHubAppKey, unknown>>>;
+export type GitHubAppState = Readonly<Partial<Record<GitHubAppKey, Schema.Json>>>;
 
 /** What a session object is told when it tries to change the App it only borrows. */
 export const GITHUB_APP_READ_ONLY = "The GitHub App is read-only in a session object";
@@ -36,11 +38,11 @@ export const BORROWED_GITHUB_TTL_MS = 30_000;
 const APP_KEYS: ReadonlySet<string> = new Set(GITHUB_APP_KEYS);
 
 /** The App state `owner` holds, read in one batched storage call for the RPC that lends it. */
-export async function readGitHubAppState(
-  storage: DurableObjectStorage,
-): Promise<GitHubAppState> {
-  const values = await storage.get<unknown>([...GITHUB_APP_KEYS]);
-  const state: Record<string, unknown> = {};
+export async function readGitHubAppState(storage: DurableObjectStorage): Promise<GitHubAppState> {
+  // Stored App state is JSON (the connect flow writes plain objects and strings); `github.ts`
+  // decodes each value with its own schema before use, so this read only carries it.
+  const values = await storage.get<Schema.Json>([...GITHUB_APP_KEYS]);
+  const state: Partial<Record<GitHubAppKey, Schema.Json>> = {};
 
   for (const key of GITHUB_APP_KEYS) {
     const value = values.get(key);
@@ -70,7 +72,8 @@ export class BorrowedGitHubState {
   async read(): Promise<GitHubAppState> {
     const cached = this.cached;
 
-    if (cached !== undefined && this.now() - cached.at < BORROWED_GITHUB_TTL_MS) return cached.state;
+    if (cached !== undefined && this.now() - cached.at < BORROWED_GITHUB_TTL_MS)
+      return cached.state;
 
     // Concurrent reads of one object share the request in flight; a failed one is not cached, so
     // the next read asks `owner` again rather than serving a stale or empty App.
@@ -114,7 +117,16 @@ class BorrowedGitHubStore implements GitHubStore {
   ) {}
 
   async get<T = unknown>(key: string): Promise<T | undefined> {
-    if (APP_KEYS.has(key)) return (await this.state.read())[key as GitHubAppKey] as T | undefined;
+    if (APP_KEYS.has(key)) {
+      const state = await this.state.read();
+
+      // SAFETY: `APP_KEYS` is built from `GITHUB_APP_KEYS`, so only those members reach here.
+      const borrowed = state[key as GitHubAppKey];
+
+      // SAFETY: `github.ts` decodes each borrowed value with the schema for its key; this store
+      // carries the stored value to that decode and never interprets it itself.
+      return borrowed as T | undefined;
+    }
 
     return this.storage.get<T>(key);
   }

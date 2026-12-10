@@ -30,8 +30,10 @@ const MODEL = "gpt-6-luna";
 
 /** The repository the fake GitHub App is installed on. */
 const repository = "example/project";
+
 /** The ingress URL `owner` stores, which preview WebSocket tickets are routed through. */
 const ingress = "https://ingress.example/hooks/github";
+
 /** The App's webhook secret: `owner` keeps it, and a session object may only read it. */
 const WEBHOOK_SECRET = "private-webhook-secret-at-least-32-characters";
 
