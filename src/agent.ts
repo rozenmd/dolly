@@ -329,6 +329,7 @@ import {
   AddMcpServer,
   McpConnections,
   McpToolInput,
+  MCP_NAME,
   MCP_TOOL_NAME,
   mcpToolDescription,
   MCP_REFUSAL,
@@ -466,6 +467,7 @@ import {
 } from "./owner-services";
 import { refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
+import { BorrowedMcpStore, readBorrowedMcp } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey, publicIdOf, sessionObjectName } from "./session-home";
 import {
   RemoteFacts,
@@ -1319,7 +1321,17 @@ export class Agent extends DurableObject<Env> {
       conversations: (cursor, limit) => this.conversationIds(cursor, limit),
       now: Date.now,
     });
-    this.mcp = new McpConnections(ctx.storage);
+    // MCP servers and their tokens live in `owner`; a session object works over a borrowed,
+    // memory-only copy of that state (mcp-borrowed.ts), and never writes one.
+    this.mcp =
+      this.role === "owner"
+        ? new McpConnections(ctx.storage)
+        : new McpConnections(
+            new BorrowedMcpStore(
+              () => this.ownerServices.mcp(),
+              (name) => this.ownerServices.mcpRefresh(name),
+            ),
+          );
     this.sessionsFeed = new SessionsFeed(
       ctx,
       () => this.harness,
@@ -1408,18 +1420,15 @@ export class Agent extends DurableObject<Env> {
 
     // One adopted conversation still reports to the parent that spawned it; the rest of the child
     // tools (CHILD_TOOLS) would link a second local conversation by an ID that names `owner`'s
-    // session of the same number, so it is offered none of them. The MCP and connections tools
-    // act on `owner`'s storage and credentials: a worker is offered neither rather than a tool
-    // that always refuses.
+    // session of the same number, so it is offered none of them. The MCP tool works here on the
+    // state this object borrows from `owner` (mcp-borrowed.ts); the connections tool writes
+    // `owner`'s servers and signs in, so a worker is still offered none of it.
     const report = this.sessionReportTool;
 
     return [
       ...tools.filter(
         (tool) =>
-          tool !== report &&
-          !CHILD_TOOLS.has(tool.name) &&
-          tool.name !== MCP_TOOL_NAME &&
-          tool.name !== CONNECTIONS_TOOL_NAME,
+          tool !== report && !CHILD_TOOLS.has(tool.name) && tool.name !== CONNECTIONS_TOOL_NAME,
       ),
       ...(report === undefined ? [] : [report]),
     ];
@@ -1553,6 +1562,8 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
+      mcp: () => readBorrowedMcp(this.ctx.storage),
+      mcpRefresh: (name) => this.mcp.refreshBorrowed(name),
       coauthor: () =>
         Effect.runPromise(
           Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
@@ -1612,6 +1623,8 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
+      mcp: () => owner().ownerMcp(),
+      mcpRefresh: (name) => owner().ownerMcpRefresh(name),
       coauthor: () => owner().ownerCoauthor(),
     };
   }
@@ -3395,6 +3408,30 @@ export class Agent extends DurableObject<Env> {
     return this.localOwnerServices().github();
   }
 
+  /**
+   * `OwnerServices.mcp` for a session object: every saved server, and each server's grant without
+   * its refresh token or its OAuth registration (mcp-borrowed.ts). One batched read; the copy is
+   * the worker's to keep in memory for its borrow window and nowhere else.
+   */
+  ownerMcp() {
+    this.ownerOnly();
+    this.rows.count("ownerServices.mcp");
+
+    return this.localOwnerServices().mcp();
+  }
+
+  /**
+   * `OwnerServices.mcpRefresh` for a session object: the one place a grant's OAuth refresh runs,
+   * under the per-server lock `owner` already holds, answered with the fresh token and nothing
+   * else. A name that could not be a server never reaches storage.
+   */
+  ownerMcpRefresh(name: string) {
+    this.ownerOnly();
+    this.rows.count("ownerServices.mcpRefresh");
+
+    return MCP_NAME.test(name) ? this.localOwnerServices().mcpRefresh(name) : undefined;
+  }
+
   /** `OwnerServices.coauthor` for a session object: the owner's public commit identity, nothing else. */
   ownerCoauthor() {
     this.ownerOnly();
@@ -4118,16 +4155,9 @@ export class Agent extends DurableObject<Env> {
       execute: async (input: typeof McpToolInput.Type, api) => {
         const { code } = Schema.decodeUnknownSync(McpToolInput)(input);
 
-        // MCP servers and their tokens are `owner`'s storage; whether a worker may borrow them is
-        // the owner's decision, so a session object neither uses nor copies them.
-        if (this.role === "session")
-          throw new OperationError({
-            operation: "mcp.refused",
-            message: NOT_IN_A_SESSION,
-            details: null,
-          });
-
         // The owner's credentials, so only sessions only the owner can steer and read may use them.
+        // A session object reads the same servers through the state it borrows from `owner`
+        // (mcp-borrowed.ts): same catalogue, same calls, no token of its own.
         const scope = await this.mcpScope(api.conversationId);
 
         if (!scope)
@@ -4659,10 +4689,8 @@ export class Agent extends DurableObject<Env> {
         ),
         section("papercuts", () => papercutsPrompt),
         section("mcp-servers", async ({ read, conversationId }, context) => {
-          // MCP servers and their tokens are `owner`'s. A worker is offered neither the `mcp` tool
-          // nor the `connections` tool (toolsHere), so its prompt says nothing about them.
-          if (this.role === "session") return undefined;
-
+          // The same section in either object: a session object reads the servers it borrows from
+          // `owner` (mcp-borrowed.ts), so the text and the tool list match a session in `owner`.
           // Snapshots only: a section cannot commit. The tool itself runs the full check.
           const [workspace, github, slack, automation] = await Promise.all([
             read.snapshot(ConversationWorkspace, conversationId, context),
@@ -5406,12 +5434,14 @@ export class Agent extends DurableObject<Env> {
     return this.withMcpSecrets(await Effect.runPromise(this.pollingSecrets()));
   }
 
+  /**
+   * The owner's list, plus the MCP header values and tokens this object holds: `owner` reads them
+   * from its storage, and a session object from the copy it borrowed — memory only, and including
+   * a token `owner` refreshed for it a moment ago, so that token is masked at once rather than
+   * after the polling borrow's window.
+   */
   private async withMcpSecrets(secrets: readonly string[]) {
-    return [
-      ...secrets,
-      // MCP servers are `owner`'s: a session object has none, and reads none of its own storage.
-      ...(this.role === "owner" ? await this.mcp.secrets() : []),
-    ];
+    return [...secrets, ...(await this.mcp.secrets())];
   }
 
   /**
