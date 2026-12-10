@@ -657,6 +657,27 @@ const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
 /**
+ * A remote row as `owner` stores and serves it. A local chief delegation carries no `automation:
+ * "review"` marker (`buildSessionRow` skips it when the row's parent is the chief); a remote row
+ * must match it, because the web hides the standalone workspace of a row that looks automated
+ * unless it is pinned or selected. The child's own object cannot see its owner edge (`child-parent:`
+ * is `owner`'s record), so the exception is applied where that edge is known, on the one value that
+ * is both stored and published. Nothing else about the row changes: an ordinary read-only worker
+ * keeps the marker its own object built.
+ */
+function chiefChildFacts(
+  facts: SessionFacts,
+  parentId: string | undefined,
+  chief: string | undefined,
+): SessionFacts {
+  if (chief === undefined || parentId !== chief || facts.row.automation === undefined) return facts;
+
+  const { automation: _automation, ...row } = facts.row;
+
+  return { ...facts, row };
+}
+
+/**
  * The stored setting behind session-object spawns (`settings:session-objects`): with it on,
  * `spawn_task` creates a worker in its own `session-<public id>` object. It DEFAULTS TO OFF and
  * nothing on a request path reads it, so with nothing saved every request is served exactly as
@@ -1554,17 +1575,27 @@ export class Agent extends DurableObject<Env> {
     if (facts === undefined) return { stored: false };
     const publicId = facts.publicId;
 
-    // One batched read: the parent is the authorization (a home with no recorded parent was never
-    // spawned here), and the home proves the id names this exact object rather than another one.
-    const recorded = await this.ctx.storage.get<string>([
+    // One batched read, three keys: the parent is the authorization (a home with no recorded parent
+    // was never spawned here), the home proves the id names this exact object rather than another
+    // one, and the chief record is what a chief-spawned row is compared against (see below).
+    const recorded = await this.ctx.storage.get<string | ChiefRecord>([
       remoteParentKey(publicId),
       homeKey(publicId),
+      CHIEF_KEY,
     ]);
 
-    const parent = recorded.get(remoteParentKey(publicId));
-    const home = recorded.get(homeKey(publicId));
+    // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
+    const parent = recorded.get(remoteParentKey(publicId)) as string | undefined;
+    // SAFETY: `homeKey` holds the session object's name, a string.
+    const home = recorded.get(homeKey(publicId)) as string | undefined;
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
+    const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
 
     if (parent === undefined || home !== sessionObjectName(publicId)) return { stored: false };
+
+    // The row id the parent is listed under: the delta carries it, and it is how the chief-child
+    // exception is decided. Cached per parent in `owner`, so a repeat push reads nothing.
+    const parentId = await this.sidebarParentOf(parent);
 
     // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
     // the publication is a membership change (a version-only invalidation) rather than a row delta
@@ -1573,7 +1604,11 @@ export class Agent extends DurableObject<Env> {
 
     // One value, stored and published: the row `owner` keeps must be the row it patches a warm
     // sidebar with, or every push would look like a change to `advanceScopes`.
-    const pushed: SessionFacts = { ...facts, publicId, row: { ...facts.row, id: publicId } };
+    const pushed = chiefChildFacts(
+      { ...facts, publicId, row: { ...facts.row, id: publicId } },
+      parentId,
+      chief?.session,
+    );
 
     const saved = await this.remoteFacts.save(pushed);
 
@@ -1593,7 +1628,7 @@ export class Agent extends DurableObject<Env> {
         "writer:remote_facts",
         [publicId],
         [remoteActivity(pushed)],
-        [remoteProjection(pushed, await this.sidebarParentOf(parent), this.cachedListCounts())],
+        [remoteProjection(pushed, parentId, this.cachedListCounts())],
       );
     }
 

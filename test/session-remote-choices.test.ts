@@ -389,6 +389,84 @@ it("validates a remote session's model against the owner's OpenCode Go list", as
     .toBe("opencode-go/glm-5.3");
 }, 60_000);
 
+/** Give a session the repository its workspace is checked out from, as a code session has one. */
+async function withRepository(id: string) {
+  const conversation = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<ConversationId>(`session:${id}`),
+  );
+
+  if (conversation === undefined) throw new Error(`no conversation for ${id}`);
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(ConversationWorkspace, conversation)).config = workspaceConfig(
+        { repository: "octo/app", ref: "HEAD" },
+        String(conversation),
+      );
+    }, BACKGROUND_CONTEXT);
+  });
+}
+
+it("applies the chief-child exception to a remote ask task, and only to a chief's child", async () => {
+  mockFetch(async () => answer("Investigated"));
+
+  await owner().setSessionObjects(true);
+
+  // A repository-backed `ask` task: its workspace is read-only, so its row carries `automation:
+  // "review"`. Spawned by the chief, it is a delegation — and a local chief delegation's row has no
+  // marker (`buildSessionRow` skips it for the chief's children), so the sidebar keeps its
+  // workspace visible. A child in its own object cannot see that owner edge (`child-parent:` is
+  // `owner`'s record), so `owner` applies the same exception when it receives the push.
+  const chief = await runInDurableObject(owner(), (agent) => agent["ensureChief"]());
+
+  if (chief === undefined) throw new Error("owner could not create the chief");
+
+  // The same repository as the parent's: no GitHub lookup, and the child's checkout is read-only.
+  await withRepository(chief.session);
+
+  const investigate = await owner().spawnChild(chief.session, {
+    content: "Investigate the flaky check",
+    requestId: crypto.randomUUID(),
+    mode: "ask",
+    repo: "octo/app",
+  });
+
+  if (investigate === undefined || "error" in investigate)
+    throw new Error(`spawn refused: ${JSON.stringify(investigate)}`);
+
+  // Stored, served and deep-linked: one row, with no marker.
+  expect((await factsOf(investigate.id)).row.automation).toBeUndefined();
+
+  const listed = (await page("active")).rows.find(({ id }) => id === investigate.id);
+
+  expect(listed).toMatchObject({ id: investigate.id, parentId: chief.session });
+  expect(listed?.automation).toBeUndefined();
+  expect((await page("reviews")).rows.map(({ id }) => id)).not.toContain(investigate.id);
+
+  const deep = await SELF.fetch(`https://worker/api/sessions/${investigate.id}/row`, { headers });
+
+  expect(deep.status).toBe(200);
+  expect(await deep.json()).toMatchObject({ id: investigate.id, parentId: chief.session });
+
+  // The same read-only workspace spawned by an ordinary session keeps its marker: the exception is
+  // the chief's child, not a read-only worker.
+  const parent = await createSession();
+
+  await withRepository(parent);
+
+  const ordinary = await owner().spawnChild(parent, {
+    content: "Investigate the same check",
+    requestId: crypto.randomUUID(),
+    mode: "ask",
+    repo: "octo/app",
+  });
+
+  if (ordinary === undefined || "error" in ordinary)
+    throw new Error(`spawn refused: ${JSON.stringify(ordinary)}`);
+
+  expect((await factsOf(ordinary.id)).row.automation).toBe("review");
+}, 120_000);
+
 it("builds a read-only spawned worker's row as its workspace gives it, marker and kept alike", async () => {
   const parent = await createSession();
 
