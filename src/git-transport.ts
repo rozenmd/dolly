@@ -333,6 +333,9 @@ export async function gitTransport(
 
   if (route.write && workspace.readOnly) return new Response(READ_ONLY_REFUSAL, { status: 403 });
 
+  let body: ReadableStream<Uint8Array> | null = null;
+  let secrets: string[] = [];
+
   const failure = (cause?: unknown) => {
     const details = cause === undefined ? {} : exceptionDetails(cause, secrets);
 
@@ -344,21 +347,19 @@ export async function gitTransport(
     return new Response("Git transport failed; check Worker logs", { status: 502 });
   };
 
-  const granted = await deps
-    .grant({ repository: workspace.repository, write: route.write })
-    .catch((error) => {
-      console.error("git_grant_unavailable", exceptionDetails(error));
-
-      return { ok: false, code: "failed" } as const;
-    });
-
-  if (!granted.ok) return failure();
-  const { grant } = granted;
-
-  let body: ReadableStream<Uint8Array> | null = null;
-  let secrets: string[] = [];
-
   try {
+    const granted = await deps
+      .grant({ repository: workspace.repository, write: route.write })
+      .catch((error) => {
+        console.error("git_grant_unavailable", exceptionDetails(error));
+
+        return { ok: false, code: "failed" } as const;
+      });
+
+    if (!granted.ok) return failure();
+
+    const { grant } = granted;
+
     const checked =
       request.method === "POST" && route.write
         ? await checkedPush(request.body, grant.defaultBranch)

@@ -1444,9 +1444,12 @@ export class Sandbox extends DurableObject<Env> {
    * grant is only ever for the repository the container's git remote names.
    */
   async gitGrant(input: GitGrantRequest): Promise<GitGrantResult> {
-    const repository = (await this.storedCheckout()).repository;
+    const checkout = await this.storedCheckout();
 
-    if (!repository || input.repository.toLowerCase() !== repository.toLowerCase())
+    if (
+      !checkout.repository ||
+      input.repository.toLowerCase() !== checkout.repository.toLowerCase()
+    )
       return { ok: false, code: "failed" };
 
     const scope = input.write ? "write" : "read";
@@ -1463,7 +1466,7 @@ export class Sandbox extends DurableObject<Env> {
       return { ok: true, grant: cached.grant };
     }
 
-    const host = (await this.storedCheckout()).agent;
+    const host = checkout.agent;
     let granted = await this.mintGrant(host, input);
 
     // A session object holds no GitHub App state until it borrows the owner's, so it answers
