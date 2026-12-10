@@ -12,7 +12,9 @@ import { SlackThreads } from "../src/slack-inbox";
 import { GitHubThreads } from "../src/github-inbox";
 import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { homeKey, sessionObjectName } from "../src/session-home";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
+import { boundWindow } from "../src/self-query";
 
 const claudeToken = `sk-ant-oat01-${"a".repeat(40)}`;
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -176,6 +178,16 @@ async function spawn(parent: string, content: string, mode?: string) {
 }
 
 const Reply = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
+
+/** The part of a read_session answer a window is checked on: its messages' entry ids and cursors. */
+const ReadWindow = Schema.Struct({
+  messages: Schema.Array(Schema.Struct({ entry: Schema.Number, role: Schema.String })),
+  nextBefore: Schema.optional(Schema.Number),
+  nextAfter: Schema.optional(Schema.Number),
+});
+
+const entriesOf = (read: typeof Reply.Type) =>
+  Schema.decodeUnknownSync(ReadWindow)(read).messages.map((message) => message.entry);
 
 /** The `dolly` tool results of a session, in order. */
 async function dollyResults(id: string) {
@@ -608,6 +620,454 @@ it("lists where each session's latest run left it, redacted, and what it waits o
   expect(JSON.stringify(listed)).not.toContain(access.slice(0, 20));
 });
 
+it("reads a hosted worker's transcript through its own object, and answers its own dolly calls", async () => {
+  const publicRepo = "example-org/open-site";
+  // A stored MCP header value: `owner`'s redaction list is its credentials *and* its MCP secrets
+  // (`titleSecrets`), and a session object borrows that list over RPC rather than reading any MCP
+  // storage of its own.
+  const mcpSecret = "mcp-header-secret-123456";
+
+  const ids = { parent: "", hosted: "", other: "" };
+  // The worker's own object numbers its entries; only its transcript can say which id is which.
+  const at = { first: 0, second: 0, last: 0 };
+
+  model([
+    // Its first run comes back with the credential and the MCP header secret, so a transcript
+    // served from its object has to be redacted on the way out as a local one is.
+    () => answer(`Hosted child finished with token ${access} and ${mcpSecret}`),
+    () => answer("Hosted child two done"),
+    // Its second run asks the `dolly` tool, which is `owner`'s to answer: itself, the list, a
+    // session that lives in `owner`, and another session hosted in its own object.
+    dolly(() => ({ action: "read_session", session: ids.hosted })),
+    dolly(() => ({ action: "list_sessions" })),
+    dolly(() => ({ action: "read_session", session: ids.parent })),
+    dolly(() => ({ action: "read_session", session: ids.other })),
+    () => answer("Read them"),
+    // A reader in the same public repository reads the hosted transcript five ways: the whole of
+    // it, the newest entry, a window before an entry, one after an entry, and around an entry.
+    dolly(() => ({ action: "read_session", session: ids.hosted, full: true, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: ids.hosted, limit: 1 })),
+    dolly(() => ({ action: "read_session", session: ids.hosted, before: at.second, limit: 5 })),
+    dolly(() => ({ action: "read_session", session: ids.hosted, after: at.first, limit: 1 })),
+    dolly(() => ({
+      action: "read_session",
+      session: ids.hosted,
+      around: at.first,
+      limit: 3,
+      maxChars: 100,
+    })),
+    // A local session reads as it always did: the same page note, no unavailable transcript.
+    dolly(() => ({ action: "read_session", session: ids.parent })),
+    () => answer("Read the hosted transcript"),
+  ]);
+
+  // GitHub is not contacted: the reader works in a public repository and `repositoryVisibilities`
+  // answers for it, so the private note is decided from what `owner` actually holds.
+  await visibilities({ [publicRepo]: "public" });
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("mcp:servers", {
+      plain: {
+        type: "http",
+        id: "plain-1",
+        url: "http://plain.example/mcp",
+        headers: { Authorization: mcpSecret },
+      },
+    });
+  });
+
+  const parent = await session(publicRepo);
+
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  const hosted = await spawn(parent, "Do the hosted thing");
+  const other = await spawn(parent, "Do the other hosted thing");
+
+  ids.parent = parent;
+  ids.hosted = hosted;
+  ids.other = other;
+  await settled(hosted);
+  await settled(other);
+
+  // `owner` finds a session it does not host through the row it pushes: wait for it, as the list
+  // path does.
+  for (const id of [hosted, other])
+    await expect
+      .poll(async () => (await owner().remoteFact(id))?.publicId, { timeout: 15_000 })
+      .toBe(id);
+
+  await run(hosted, "Look at your own transcript");
+
+  const entries = (await snapshot(hosted)).entries;
+
+  at.first = Number(entries[0].id);
+  at.second = Number(entries[1].id);
+  at.last = Number(entries.at(-1)!.id);
+
+  const reader = await session(publicRepo);
+  await run(reader, "What did the hosted worker say?");
+
+  const [selfRead, listed, parentRead, hostedRead] = await dollyResults(hosted);
+
+  // A session object cannot answer this itself: `owner` answered it, and the read of its own
+  // transcript came back from its own object through that same answer.
+  expect(selfRead).toMatchObject({
+    ok: true,
+    session: { id: hosted },
+    messages: expect.arrayContaining([
+      expect.objectContaining({
+        role: "user",
+        text: expect.stringContaining("Do the hosted thing"),
+      }),
+    ]),
+  });
+  // Its transcript is redacted on the way out of its own object. Its title is the row it pushed,
+  // served as `list_sessions` already serves it; this read adds nothing to that row.
+  expect(JSON.stringify(selfRead.messages)).not.toContain(access.slice(0, 20));
+  expect(listed).toMatchObject({
+    ok: true,
+    sessions: expect.arrayContaining([expect.objectContaining({ id: hosted })]),
+  });
+  // A session in `owner` is served from `owner`, for a caller hosted elsewhere.
+  expect(parentRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
+  // A hosted session reading another hosted session: `owner` finds it by its pushed row and reads
+  // its transcript from the object that hosts it.
+  expect(hostedRead).toMatchObject({
+    ok: true,
+    session: { id: other },
+    messages: expect.arrayContaining([
+      expect.objectContaining({ role: "assistant", text: "Hosted child two done" }),
+    ]),
+  });
+
+  const [whole, newest, before, after, around, local] = await dollyResults(reader);
+
+  // The whole transcript, from the object hosting it: the pushed row is its metadata, the user's
+  // prompt carries only a redacted credential, and `full` brings the tool calls' arguments.
+  expect(whole).toMatchObject({
+    ok: true,
+    session: { id: hosted, repository: publicRepo },
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+    notes: expect.arrayContaining([expect.stringContaining("numbers its entries itself")]),
+    messages: expect.arrayContaining([
+      expect.objectContaining({
+        role: "user",
+        text: expect.stringContaining("Do the hosted thing"),
+      }),
+      expect.objectContaining({
+        role: "assistant",
+        text: "Hosted child finished with token [redacted] and [redacted]",
+      }),
+      expect.objectContaining({
+        toolCalls: expect.arrayContaining([
+          expect.objectContaining({
+            tool: "dolly",
+            arguments: expect.stringContaining("read_session"),
+          }),
+        ]),
+      }),
+    ]),
+  });
+  expect(whole).not.toHaveProperty("transcriptUnavailable");
+  expect(JSON.stringify(whole.messages)).not.toContain(access.slice(0, 20));
+  // `owner`'s stored MCP secret is in the list a session object borrows: it is redacted there too.
+  expect(JSON.stringify(whole.messages)).not.toContain(mcpSecret);
+
+  // limit: the newest entry alone, and where the older ones pick up.
+  expect(newest).toMatchObject({ ok: true, olderMessagesOmitted: true, nextBefore: at.last });
+  expect(entriesOf(newest)).toEqual([at.last]);
+
+  // before: everything older than that entry, and the cursor back to what came next.
+  expect(entriesOf(before).every((entry) => entry < at.second)).toBe(true);
+  expect(entriesOf(before).length).toBeGreaterThan(0);
+  expect(before).toMatchObject({ nextAfter: entriesOf(before).at(-1) });
+
+  // after: the next message the window can show after the entry named, and nothing before it.
+  expect(entriesOf(after)).toHaveLength(1);
+  expect(entriesOf(after)[0]).toBeGreaterThan(at.first);
+  expect(after).toMatchObject({ nextAfter: entriesOf(after)[0] });
+
+  // around: the anchor is in the window, and maxChars clips its text rather than dropping it.
+  expect(entriesOf(around)).toContain(at.first);
+  expect(JSON.stringify(around)).toContain("more characters]");
+
+  // A session that lives in `owner` still reads exactly as it did: its own page note
+  // (`around` from search_sessions) and no unavailable transcript.
+  expect(local).toMatchObject({
+    ok: true,
+    session: { id: parent },
+    notes: expect.arrayContaining([
+      expect.stringContaining("around: an entry id (from search_sessions)"),
+    ]),
+  });
+  expect(local).not.toHaveProperty("transcriptUnavailable");
+}, 90_000);
+
+it("bounds what a hosted read crosses, and refuses a home that names another object", async () => {
+  const ids = { hosted: "", other: "" };
+  // One message far bigger than the answer it may produce: it must be cut where it is read.
+  const oversized = `Oversized answer ${"x".repeat(1_200_000)}`;
+  // What one message loses at the default maxChars (2 000): the count the answer must report.
+  const omitted = oversized.length - 2_000;
+
+  model([
+    () => answer(oversized),
+    () => answer("Other hosted answer"),
+    dolly(() => ({ action: "read_session", session: ids.hosted, limit: 1, full: true })),
+    () => answer("Read it"),
+    dolly(() => ({ action: "read_session", session: ids.hosted, limit: 1, full: true })),
+    () => answer("Read it again"),
+  ]);
+
+  const parent = await session();
+
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  const hosted = await spawn(parent, "Do the hosted thing");
+  const other = await spawn(parent, "Do the other hosted thing");
+
+  ids.hosted = hosted;
+  ids.other = other;
+  await settled(hosted);
+  await settled(other);
+
+  for (const id of [hosted, other])
+    await expect
+      .poll(async () => (await owner().remoteFact(id))?.publicId, { timeout: 15_000 })
+      .toBe(id);
+
+  // What crosses the RPC: the window, clipped here to what an answer can show (`maxChars` per
+  // message, `maxTotalChars` in all), not the 1.2 MB message the transcript holds.
+  const wire = JSON.stringify(
+    await env.AGENT.getByName(sessionObjectName(hosted)).readTranscriptTail({
+      limit: 50,
+      full: true,
+      maxChars: 2_000,
+      maxTotalChars: 40_000,
+    }),
+  );
+
+  expect(wire.length).toBeLessThan(45_000);
+  expect(wire.length).toBeLessThan(oversized.length / 20);
+  expect(wire).toContain("more characters]");
+
+  // A caller that names no limits gets the answer's own defaults: the object bounds itself.
+  const unlimited = JSON.stringify(
+    await env.AGENT.getByName(sessionObjectName(hosted)).readTranscriptTail({
+      limit: 50,
+      full: true,
+    }),
+  );
+
+  expect(unlimited.length).toBeLessThan(45_000);
+  expect(unlimited).toContain(`[${omitted} more characters]`);
+
+  const reader = await session();
+  await run(reader, "Read the huge one");
+  const [bounded] = await dollyResults(reader);
+
+  expect(bounded).toMatchObject({ ok: true, session: { id: hosted } });
+  expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
+  // The count the object cut by, not the few characters of its own marker a second pass would eat.
+  expect(JSON.stringify(bounded)).toContain(`[${omitted} more characters]`);
+  expect(JSON.stringify(bounded).match(/more characters\]/g)).toHaveLength(1);
+
+  // A recorded home that names another session's object is never read through: the answer stays
+  // what `owner` holds, rather than serving the other session's transcript.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(homeKey(hosted), sessionObjectName(other));
+  });
+
+  await run(reader, "Read the huge one again");
+  const [, unavailable] = await dollyResults(reader);
+
+  expect(unavailable).toMatchObject({
+    ok: true,
+    session: { id: hosted },
+    messages: [],
+    transcriptUnavailable: expect.stringContaining("did not answer"),
+  });
+  expect(JSON.stringify(unavailable)).not.toContain("Other hosted answer");
+}, 90_000);
+
+it("fits one large entry in the window, escaped size and all", async () => {
+  // Two tool calls whose arguments are CSV with line breaks: serializing them escapes every
+  // newline, so an even share of the 40 KB budget still overflows it. An entry that overflows here
+  // would be clipped a second time downstream, and its own marker would be cut.
+  const csv = `id,name\n${"1,example\n".repeat(1_995)}`;
+  const limits = { maxChars: 20_000, maxTotalChars: 40_000, around: undefined, after: undefined };
+
+  const bounded = boundWindow(
+    {
+      messages: [
+        {
+          entry: 7,
+          role: "assistant",
+          toolCalls: [
+            { tool: "write_file", arguments: csv },
+            { tool: "write_file", arguments: csv },
+          ],
+        },
+      ],
+      more: false,
+      newer: false,
+    },
+    limits,
+  );
+
+  const serialized = JSON.stringify(bounded.messages);
+
+  // It fits, because the fit was measured on the serialized window rather than estimated.
+  expect(serialized.length).toBeLessThanOrEqual(40_000);
+  expect(bounded.bounded).toBe(true);
+
+  // Each argument carries exactly one marker, counting what it actually lost.
+  const marker = /\u2026 \[(\d+) more characters\]$/;
+
+  for (const call of bounded.messages[0].toolCalls ?? []) {
+    const found = call.arguments.match(marker);
+
+    expect(call.arguments.match(/more characters\]/g)).toHaveLength(1);
+    expect(Number(found?.[1])).toBe(
+      csv.length - (call.arguments.length - (found?.[0].length ?? 0)),
+    );
+  }
+
+  // And the answer's own pass leaves it alone: the same window, not a re-clipped one.
+  expect(boundWindow(bounded, limits)).toBe(bounded);
+});
+
+it("bounds a window that claims to be bounded but is not", async () => {
+  // What a peer that sets the flag without doing the work would return. `owner` measures the
+  // messages before trusting it, so the answer is still bounded, and the marker is counted once.
+  const oversized = "y".repeat(200_000);
+
+  const bounded = boundWindow(
+    {
+      messages: [{ entry: 1, role: "assistant", text: oversized }],
+      more: false,
+      newer: false,
+      bounded: true,
+    },
+    { maxChars: 2_000, maxTotalChars: 40_000, around: undefined, after: undefined },
+  );
+
+  expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
+  expect(JSON.stringify(bounded.messages)).toContain(
+    `[${oversized.length - 2_000} more characters]`,
+  );
+});
+
+it("warns a hosted worker that reads private text from a public checkout", async () => {
+  const publicRepo = "example-org/open-site";
+  const privateRepo = "example-org/secret-app";
+
+  const ids = { other: "" };
+
+  model([
+    // The session it reads first says something of its own.
+    () => answer("Private work done"),
+    () => answer("Hosted child done"),
+    // The worker reads a session in the private repository while its own checkout is that private
+    // repository: nothing to warn about.
+    dolly(() => ({ action: "read_session", session: ids.other })),
+    () => answer("Read the private session"),
+    // The same read after it switched to an attached public checkout: the warning is the caller's
+    // *active* checkout, not the primary one its sidebar row carries.
+    dolly(() => ({ action: "read_session", session: ids.other })),
+    () => answer("Read it again"),
+  ]);
+
+  await visibilities({ [publicRepo]: "public", [privateRepo]: "private" });
+
+  // A session in the private repository with something to read.
+  const other = await session(privateRepo);
+  ids.other = other;
+  await run(other, "Do the private work");
+
+  const parent = await session(privateRepo);
+
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  // It shares its parent's private checkout, so its primary repository is the private one.
+  const hosted = await spawn(parent, "Do the hosted thing");
+
+  await settled(hosted);
+  await expect
+    .poll(async () => (await owner().remoteFact(hosted))?.row.repository, { timeout: 15_000 })
+    .toBe(privateRepo);
+
+  await run(hosted, "Read the private session");
+  const [quiet] = await dollyResults(hosted);
+
+  expect(quiet).toMatchObject({ ok: true, session: { id: other } });
+  expect(quiet).not.toHaveProperty("privateSession");
+
+  // Its own object switches to an attached public checkout, as the workspace tool does. The row it
+  // pushed still names the private primary: only its own object knows where its work lands.
+  await runInDurableObject(env.AGENT.getByName(sessionObjectName(hosted)), async (agent, state) => {
+    const adopted = (await state.storage.get<{ conversation: ConversationId }>(
+      "session-home:adopted",
+    ))!;
+
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, adopted.conversation);
+
+      workspace.attached = [
+        workspaceConfig({ repository: publicRepo, ref: "main" }, String(adopted.conversation)),
+      ];
+      workspace.activeRepository = publicRepo;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await run(hosted, "Read the private session again");
+  const [, switched] = await dollyResults(hosted);
+
+  expect(switched).toMatchObject({
+    ok: true,
+    session: { id: other },
+    privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
+  });
+}, 90_000);
+
+it("refuses a hosted worker whose parent started in a Slack thread", async () => {
+  const ids = { parent: "" };
+
+  model([
+    () => answer("Hosted child done"),
+    // Its second run asks the tool. Its parent's root is a Slack intake thread, so it inherits the
+    // refusal a session in `owner` gets: `owner` reads its origin from its own records, never from
+    // the caller.
+    dolly(() => ({ action: "list_sessions" })),
+    dolly(() => ({ action: "read_session", session: ids.parent })),
+    () => answer("Tried"),
+  ]);
+
+  const parent = await session();
+
+  ids.parent = parent;
+  await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
+
+  const hosted = await spawn(parent, "Do the hosted thing");
+
+  await settled(hosted);
+
+  // Mark the parent's conversation as a Slack intake thread, as slack-inbox.ts does on creation.
+  await runInDurableObject(owner(), async (agent, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${parent}`))!;
+
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(SlackThreads)).threads["C1:1.0"] = { id: conversationId, events: {} };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await run(hosted, "List my sessions");
+  const [listed, read] = await dollyResults(hosted);
+
+  expect(listed).toMatchObject({ ok: false, error: expect.stringContaining("Slack") });
+  expect(read).toMatchObject({ ok: false, error: expect.stringContaining("Slack") });
+}, 90_000);
+
 it("reads a session hosted in its own object from its pushed facts, never as a number", async () => {
   // GitHub is not contacted: the reader is in a public repository and `repositoryVisibilities`
   // answers for it, so the privacy note is decided from what `owner` actually holds.
@@ -624,8 +1084,8 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
 
   model([
     () => answer("Local child done"),
-    // The hosted worker's own `dolly` call: a session object lists no sessions, so a read of an
-    // unknown id must answer "No session" rather than turn the list call into an error.
+    // The hosted worker's own `dolly` call, which `owner` answers: a read of an unknown id must
+    // answer "No session" rather than turn the call into an error.
     dolly(() => ({ action: "read_session", session: ids.missing })),
     () => answer("Hosted child in the public repository done"),
     () => answer("Hosted child with no repository done"),
@@ -731,27 +1191,35 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   expect(aliasRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
   expect(aliasRead).not.toHaveProperty("transcriptUnavailable");
 
-  // A session hosted in its own object: its pushed row, and plainly no transcript to read.
-  // Its primary repository is public, but a private attachment can reach it through its parent's
-  // checkout and the pushed row does not carry that attachment, so it reads as private here.
+  // A session hosted in its own object: its transcript, read from the object hosting it, with its
+  // pushed row as the metadata. Its primary repository is public, but a private attachment can
+  // reach it through its parent's checkout and the pushed row does not carry that attachment, so
+  // it still reads as private here.
   expect(hostedRead).toMatchObject({
     ok: true,
     session: { id: hostedPublic, repository: publicRepo },
-    messages: [],
-    transcriptUnavailable: expect.stringContaining("not available"),
+    messages: expect.arrayContaining([
+      expect.objectContaining({
+        role: "assistant",
+        text: "Hosted child in the public repository done",
+      }),
+    ]),
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
+  expect(hostedRead).not.toHaveProperty("transcriptUnavailable");
   // A hosted session whose row names no repository is unknown too, so private.
   expect(hostedEmptyRead).toMatchObject({
     ok: true,
     session: { id: hostedNothing, repository: null },
-    messages: [],
-    transcriptUnavailable: expect.stringContaining("not available"),
+    messages: expect.arrayContaining([
+      expect.objectContaining({ role: "assistant", text: "Hosted child with no repository done" }),
+    ]),
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
+  expect(hostedEmptyRead).not.toHaveProperty("transcriptUnavailable");
 
-  // The hosted worker's own read of an unknown UUID stays "No session", as it was before this
-  // change: a session object lists nothing, so the fallback must not turn it into an error.
+  // The hosted worker's own read of an unknown UUID stays "No session": its request is answered
+  // by `owner`, and an id nothing knows is still no session.
   expect(await dollyResults(hostedPublic)).toMatchObject([
     { ok: false, error: expect.stringContaining(ids.missing) },
   ]);
