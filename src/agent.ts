@@ -98,7 +98,6 @@ import {
   WorkspaceRequest,
   WorkspaceToolInput,
   shellQuote,
-  pushScanScript,
   type WorkspaceConfig,
   type WorkspaceState,
 } from "./workspace";
@@ -107,9 +106,8 @@ import {
   type Visibility,
   privacyRefusal,
   privateMentions,
-  privateNames,
 } from "./repository-privacy";
-import { gitRoute, checkedPush, pushRefusal } from "./git-transport";
+import type { GitGrantResult } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import { pullRequestChanges, WebhookProfile, WebhookSetup } from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
@@ -6589,6 +6587,7 @@ export class Agent extends DurableObject<Env> {
       rpc("workspace.prepare", async () => {
         const settled = await this.env.SANDBOX.getByName(active.sandboxId).prepareSettled(
           active.config,
+          this.objectName,
         );
 
         // Expected failures cross the RPC as values (see Sandbox.prepareSettled).
@@ -6673,47 +6672,6 @@ export class Agent extends DurableObject<Env> {
     const names = privateMentions(message, repository, context.repositories);
 
     return names.length ? privacyRefusal(repository, "commit message", names) : undefined;
-  }
-
-  /**
-   * Why a push to a public repository is refused (see repository-privacy.ts): the commits it
-   * points branches at name a repository the App can reach that isn't public, in their messages
-   * or the lines they add. The pushing sandbox scans its own repository, so every push is checked,
-   * from workspace push or git in the shell, in any worktree. It fails closed: a push that can't be
-   * scanned is refused.
-   */
-  private async publicPushRefusal(
-    repository: string,
-    sandbox: string | undefined,
-    updates: readonly string[],
-  ) {
-    if (!updates.length) return undefined;
-    const context = await this.publicWriteContext(repository);
-
-    if (!context.public) return undefined;
-    const names = privateNames(repository, context.repositories).flatMap((item) => item.names);
-
-    if (!names.length) return undefined;
-
-    const scan = sandbox
-      ? await this.env.SANDBOX.get(this.env.SANDBOX.idFromString(sandbox)).scanPush(
-          pushScanScript(names, updates),
-        )
-      : { exitCode: -1, stdout: "" };
-
-    if (scan.exitCode !== 0)
-      return `Nothing was pushed: ${repository} is public, and Dolly couldn't check this push's commits for names of repositories that aren't public. Push fewer commits at a time, or try again.`;
-
-    const found = privateMentions(scan.stdout, repository, context.repositories);
-
-    return found.length
-      ? privacyRefusal(
-          repository,
-          "push's commit messages or added lines",
-          found,
-          "then amend or rebase those commits (or remove the lines) and try again",
-        )
-      : undefined;
   }
 
   private async runWorkspace(id: ConversationId, input: typeof WorkspaceRequest.Type) {
@@ -6877,101 +6835,56 @@ export class Agent extends DurableObject<Env> {
     this.browserLeases.delete(lease);
   }
 
-  gitTransport(request: Request, workspace: WorkspaceConfig & { sandbox?: string }) {
+  /**
+   * The name this object answers to: `owner` or `session-<public id>` when addressed by name, which
+   * is how Dolly addresses it. A sandbox records it (Sandbox.prepare) and asks this object for git
+   * grants; an object addressed by a raw id, which only tests do, keeps the control plane's name.
+   */
+  private get objectName() {
+    return this.ctx.id.name ?? "owner";
+  }
+
+  /**
+   * The grant a sandbox's git request needs (git-transport.ts): a repository-scoped installation
+   * token, the default branch the push guard refuses, and — for a push — the facts the public-write
+   * guard reads. The sandbox asks at most once per git operation, so no pack byte and no per-request
+   * work reaches this object: the request itself is handled by the outbound beside the container and
+   * goes straight to github.com with the token it was given.
+   *
+   * `not_connected` says this object holds no GitHub App state, which a session object does not
+   * until it borrows the owner's; the sandbox then asks `owner`, which holds it (Sandbox.gitGrant).
+   */
+  gitGrant(input: { repository: string; write: boolean }): Promise<GitGrantResult> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        const route = gitRoute(request, workspace.repository);
-
-        if (!route) return new Response("Git route denied", { status: 403 });
-
-        if (route.write && workspace.readOnly)
-          return new Response(READ_ONLY_REFUSAL, { status: 403 });
-
         const authorized = yield* Effect.flatMap(GitHub, (github) =>
-          github.authorize(workspace.repository, route.write),
+          github.authorize(input.repository, input.write),
         );
 
-        const checked =
-          request.method === "POST" && route.write
-            ? yield* attempt("git.push.validate", () =>
-                checkedPush(request.body, authorized.defaultBranch),
-              )
-            : { accepted: true as const, body: request.body, updates: [], sideband: false };
+        const policy = input.write
+          ? yield* Effect.flatMap(GitHub, (github) =>
+              github.publicWriteContext(input.repository),
+            )
+          : null;
 
-        if (!checked.accepted)
-          return pushRefusal(
-            `Pushes may update any branch except the default branch (${authorized.defaultBranch}), and may not delete branches or push tags`,
-            checked.sideband,
-          );
-
-        const refusal = yield* attempt("git.push.privacy", () =>
-          this.publicPushRefusal(workspace.repository, workspace.sandbox, checked.updates),
-        );
-
-        if (refusal) return pushRefusal(refusal, checked.sideband);
-        const body = checked.body;
-        const headers = new Headers();
-
-        for (const name of ["Content-Type", "Accept", "Git-Protocol", "Content-Encoding"]) {
-          const value = request.headers.get(name);
-
-          if (value) headers.set(name, value);
-        }
-
-        headers.set("Authorization", `Basic ${btoa(`x-access-token:${authorized.token}`)}`);
-
-        const response = yield* Effect.tryPromise({
-          try: () =>
-            fetch(`https://github.com${route.path}`, {
-              method: request.method,
-              body,
-              headers,
-              redirect: "manual",
-              signal: AbortSignal.timeout(120_000),
-            }),
-          catch: (cause) =>
-            new OperationError({
-              operation: "git.transport",
-              message: "Git transport failed",
-              details: exceptionDetails(cause, [
-                authorized.token,
-                headers.get("Authorization") ?? "",
-              ]),
-            }),
-        }).pipe(
-          Effect.ensuring(
-            attempt("git.request.cancel", async () => {
-              if (body && !body.locked) await body.cancel();
-            }).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning({
-                  event: "git_request_cleanup_failed",
-                  error: exceptionDetails(error),
-                }),
-              ),
-            ),
-          ),
-        );
-
-        if (response.status >= 300 && response.status < 400) {
-          yield* attempt("git.redirect.cancel", async () => {
-            await response.body?.cancel();
-          });
-
-          return new Response("Git redirects are forbidden", { status: 502 });
-        }
-
-        return response;
+        return {
+          ok: true as const,
+          grant: { token: authorized.token, defaultBranch: authorized.defaultBranch, policy },
+        };
       }).pipe(
         Effect.provide(this.services),
-        Effect.catchTag("OperationError", (error) =>
-          Effect.logError({
-            event: "git_transport_failed",
-            error: exceptionDetails(error),
-            details: error.details,
-          }).pipe(
-            Effect.as(new Response("Git transport failed; check Worker logs", { status: 502 })),
-          ),
+        Effect.catch((error) =>
+          Effect.sync((): GitGrantResult => {
+            console.error("git_grant_failed", {
+              operation: error.operation,
+              ...exceptionDetails(error),
+            });
+
+            return {
+              ok: false,
+              code: error.operation === "github.setup" ? "not_connected" : "failed",
+            };
+          }),
         ),
       ),
     );
@@ -8458,6 +8371,7 @@ export class Agent extends DurableObject<Env> {
               rpc("workspace.prewarm", () =>
                 this.env.SANDBOX.getByName(this.publicIdFor(conversation.id)).warm(
                   workspaceConfig(workspace, this.publicIdFor(conversation.id)),
+                  this.objectName,
                 ),
               ).pipe(
                 Effect.asVoid,

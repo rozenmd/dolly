@@ -5,7 +5,14 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
-import { WorkspaceOutbound } from "./git-transport";
+import {
+  GIT_GRANT_IDLE_MS,
+  GIT_GRANT_MAX_MS,
+  WorkspaceOutbound,
+  type GitGrant,
+  type GitGrantRequest,
+  type GitGrantResult,
+} from "./git-transport";
 import {
   CHECKPOINT_TIMEOUT_MS,
   checkoutScript,
@@ -519,6 +526,23 @@ export class Sandbox extends DurableObject<Env> {
   private lastActivity = 0;
   /** How long a turn-end snapshot may take; tests shorten it. */
   private checkpointTimeoutMs = CHECKPOINT_TIMEOUT_MS;
+  /**
+   * Git grants by scope, in memory only and never stored: a token minted for this checkout's one
+   * repository, reused for the rest of the git operation (see GIT_GRANT_IDLE_MS).
+   */
+  private readonly gitGrants = new Map<
+    "read" | "write",
+    { grant: GitGrant; mintedAt: number; usedAt: number }
+  >();
+  /** How long a grant serves consecutive git requests; tests shorten it. */
+  private gitGrantIdleMs = GIT_GRANT_IDLE_MS;
+  /**
+   * What a git grant needs from this object's own storage, read once per object: the Agent object
+   * that hosts the session (`workspace:agent`, written by `prepare`) and the checkout's repository.
+   */
+  private gitCheckout: { agent: string; repository: string | undefined } | undefined;
+  /** The name `prepare` recorded, so `workspace:agent` is written once per sandbox object. */
+  private rememberedAgent: string | undefined;
   private setupAbort: AbortController | undefined;
   private setupOperations = 0;
   /** In-progress `run` calls by execution ID, for `cancel`. */
@@ -1255,7 +1279,8 @@ export class Sandbox extends DurableObject<Env> {
   }
 
   /** Persist intent before returning; tools join the same serialized prepare. */
-  async warm(config: WorkspaceConfig) {
+  async warm(config: WorkspaceConfig, agent?: string) {
+    await this.rememberAgent(agent);
     const existing = await this.ctx.storage.get<WorkspaceConfig>("workspace");
 
     if (existing && JSON.stringify(existing) !== JSON.stringify(config))
@@ -1381,7 +1406,8 @@ export class Sandbox extends DurableObject<Env> {
    * Prepare for a repository tool. If a container replacement discarded unsaved
    * changes since the previous tool, the notice is returned exactly once.
    */
-  async prepare(config: WorkspaceConfig) {
+  async prepare(config: WorkspaceConfig, agent?: string) {
+    await this.rememberAgent(agent);
     const prepared = await this.prepareSerialized(config);
 
     const restored = await this.ctx.storage.transaction(async (tx) => {
@@ -1395,13 +1421,105 @@ export class Sandbox extends DurableObject<Env> {
     return { ...prepared, restored: restored ? restoreNotice(restored) : undefined };
   }
 
+
+  /**
+   * Keep the name of the Agent object that hosts this checkout's session, so the sandbox can ask it
+   * for git grants. One small put per sandbox object (and again after an eviction, or if the host
+   * ever changed); the value is an object name and nothing else.
+   */
+  private async rememberAgent(agent: string | undefined) {
+    if (!agent || this.rememberedAgent === agent) return;
+
+    this.rememberedAgent = agent;
+    this.gitCheckout = { agent, repository: this.gitCheckout?.repository };
+    await this.ctx.storage.put("workspace:agent", agent);
+  }
+
+  /**
+   * The one grant a git request needs (see git-transport.ts): the installation token for this
+   * checkout's repository and the policy facts the push guard reads. Answered from memory for the
+   * rest of the git operation, so a clone, fetch or push costs the hosting object one call rather
+   * than one per HTTP request, and no pack byte passes through any Durable Object.
+   *
+   * The repository always comes from this object's own stored checkout, never from the caller: a
+   * grant is only ever for the repository the container's git remote names.
+   */
+  async gitGrant(input: GitGrantRequest): Promise<GitGrantResult> {
+    const repository = (await this.storedCheckout()).repository;
+
+    if (!repository || input.repository.toLowerCase() !== repository.toLowerCase())
+      return { ok: false, code: "failed" };
+
+    const scope = input.write ? "write" : "read";
+    const now = Date.now();
+    const cached = this.gitGrants.get(scope);
+
+    if (
+      cached &&
+      now - cached.usedAt <= this.gitGrantIdleMs &&
+      now - cached.mintedAt <= GIT_GRANT_MAX_MS
+    ) {
+      cached.usedAt = now;
+
+      return { ok: true, grant: cached.grant };
+    }
+
+    const host = (await this.storedCheckout()).agent;
+    let granted = await this.mintGrant(host, input);
+
+    // A session object holds no GitHub App state until it borrows the owner's, so it answers
+    // `not_connected` and the control plane — which holds the App — answers instead. Only the grant
+    // is asked of it; the token still goes straight from here to the outbound.
+    if (!granted.ok && granted.code === "not_connected" && host !== "owner")
+      granted = await this.mintGrant("owner", input);
+
+    if (!granted.ok) return granted;
+
+    this.gitGrants.set(scope, { grant: granted.grant, mintedAt: now, usedAt: now });
+
+    return granted;
+  }
+
+  /** One grant RPC to `agent`: the object that owns the App state, and nothing else. */
+  private async mintGrant(agent: string, input: GitGrantRequest): Promise<GitGrantResult> {
+    try {
+      // SAFETY: Agent.gitGrant answers GitGrantResult in either role (git-transport.ts).
+      return await this.env.AGENT.getByName(agent).gitGrant(input);
+    } catch (error) {
+      console.error("git_grant_failed", { host: agent, ...exceptionDetails(error) });
+
+      return { ok: false, code: "failed" };
+    }
+  }
+
+  /**
+   * The host object's name and this checkout's repository, from this object's own storage, read
+   * once per sandbox object (a grant is then answered from memory). `owner` when nothing was
+   * recorded, which is every checkout made before git grants existed: today's behaviour exactly.
+   */
+  private async storedCheckout() {
+    if (this.gitCheckout?.repository !== undefined) return this.gitCheckout;
+
+    const [agent, workspace] = await Promise.all([
+      this.ctx.storage.get<string>("workspace:agent"),
+      this.ctx.storage.get<WorkspaceConfig>("workspace"),
+    ]);
+
+    this.gitCheckout = {
+      agent: agent ?? "owner",
+      repository: this.gitCheckout?.repository ?? workspace?.repository,
+    };
+
+    return this.gitCheckout;
+  }
+
   /**
    * {@link prepare} for the Agent's tools: an {@link OperationError} (a checkout that failed, another
    * workspace, no Container) resolves as `{ failure }` rather than rejecting, because workerd logs
    * every rejected Durable Object RPC as an uncaught exception. The Agent rethrows it as the tool's
    * error. Anything else, such as a timeout, still rejects.
    */
-  async prepareSettled(config: WorkspaceConfig): Promise<
+  async prepareSettled(config: WorkspaceConfig, agent?: string): Promise<
     | { readonly prepared: Awaited<ReturnType<Sandbox["prepare"]>> }
     | {
         readonly failure: {
@@ -1412,7 +1530,7 @@ export class Sandbox extends DurableObject<Env> {
       }
   > {
     try {
-      return { prepared: await this.prepare(config) };
+      return { prepared: await this.prepare(config, agent) };
     } catch (error) {
       if (!(error instanceof OperationError)) throw error;
 
