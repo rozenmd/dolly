@@ -754,6 +754,66 @@ it("refuses a relayed call about a child the caller did not spawn", async () => 
   expect(failed).toMatchObject({ ok: false, error: expect.stringContaining("not one this one") });
 }, 90_000);
 
+it("begins a remote child with a title redacted from the parent's secrets", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  // A secret only `owner` holds, as an MCP header value is: the spawning session borrows the list
+  // (#306) and `Coordination` redacts the title with it before the child is begun (#318).
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("mcp:servers", {
+      linear: { id: "linear", url: "https://mcp.example/mcp", headers: { "X-Api-Key": SECRET } },
+    });
+  });
+
+  const worker = await remoteWorker();
+  const spawned = await worker.stub.spawnChild(worker.publicId, {
+    content: `The key is ${SECRET} and the rest of the task`,
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  // The title the child's own object recorded when it began the session.
+  const title = await runInDurableObject(home(spawned.id), async (agent, state) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the child adopted no conversation");
+
+    return (await state.storage.get<{ title?: string }>(`session-meta:${adopted.conversation}`))
+      ?.title;
+  });
+
+  expect(title).toContain("[redacted]");
+  expect(title).not.toContain(SECRET);
+
+  // And the copy the parent's own registry holds.
+  expect(JSON.stringify(await registryOf(sessionObjectNameOf(worker.publicId)))).not.toContain(
+    SECRET,
+  );
+}, 60_000);
+
+it("walks a grandchild's dolly origin through the edges it was spawned under", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const worker = await remoteWorker();
+  const grand = await grandchild(worker, "Read the sessions");
+
+  // The grandchild's parent is a session in an object of its own, so `owner` follows two
+  // `child-parent:` records — the worker's and the worker's own — to reach the root session, which
+  // is what the local rule reads the origin from. Without the walk the answer is an unknown origin.
+  const allowed = await owner().selfQueryFor({
+    caller: grand.id,
+    request: { action: "list_sessions" },
+  });
+
+  expect(allowed).toMatchObject({ ok: true });
+
+  // An id `owner` never spawned has no edge and no origin, and is refused as it always was.
+  expect(
+    await owner().selfQueryFor({ caller: "zzzzzzzzzzzz", request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+}, 60_000);
+
 it("refuses a spawn from a running session object once the setting is off", async () => {
   mockFetch(async () => answer("Noted"));
 
