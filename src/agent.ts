@@ -111,7 +111,7 @@ import {
 } from "./repository-privacy";
 import { gitRoute, checkedPush, pushRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
-import { pullRequestChanges, WebhookProfile, WebhookSetup } from "./github-webhook";
+import { pullRequestChanges, WebhookProfile, WebhookSetup, type CiEvent } from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
 import {
   copyInboxItem,
@@ -176,7 +176,7 @@ import {
   slackPromptText,
   verifySlackSignature,
 } from "./slack-events";
-import { GitHub, pullOwnerKey, type ExecuteOptions } from "./github";
+import { GitHub, PullOwner, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
   GitHubAccounts,
@@ -613,6 +613,52 @@ const DEPTH_KEY = "session-home:depth";
 const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
+/** A recorded parent, as an ID: a conversation ID when it names one here, else its public ID. */
+const conversationIdOf = (id: string): PullOwner => (/^\d+$/.test(id) ? Number(id) : id);
+
+/**
+ * What a session object owes `owner` about a pull request it opened: `session-pull-owned:<repo>#<n>`
+ * is written before the registration is sent, so an eviction between the two reads it back
+ * (`recoverPullOwned`) and resends the same claim — `owner` keeps the first owner it recorded, so a
+ * repeat changes nothing. `answeredAt` marks the ones `owner` has answered for; nothing deletes them.
+ */
+const PULL_OWNED_PREFIX = "session-pull-owned:";
+
+const pullOwnedKey = (repository: string, number: number) =>
+  `${PULL_OWNED_PREFIX}${repository.toLowerCase()}#${number}`;
+
+/** The most pull-request registrations a start reads back: a session opens a handful of PRs. */
+const PULL_OWNED_PAGE = 100;
+
+/** How many times a registration `owner` could not write is retried before it is given up. */
+const PULL_OWNED_ATTEMPTS = 5;
+
+/** A registration given up on is dropped; said once per isolate, as a dropped failed-run notice is. */
+let pullOwnedDropWarned = false;
+
+/** The RPC boundary of a registration: what a session object sends, parsed before `owner` stores it. */
+const PullOwnedClaim = Schema.Struct({
+  sessionPublicId: Schema.Trim.check(Schema.isMinLength(1)),
+  repository: Schema.Trim.check(Schema.isMinLength(3)),
+  number: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+
+/** A registration `owner` answered (recorded, or refused outright); a restart does not resend it. */
+type PullOwnedRecord = {
+  repository: string;
+  number: number;
+  at: number;
+  answeredAt?: number;
+  attempts?: number;
+};
+
+/**
+ * What `owner` answers a session object's registration: `ok` ends its retries (the claim was
+ * recorded, or this pull request already had an owner), `retry` asks for another attempt from its
+ * alarm. A refusal that can never converge (an ID with no home recorded here) is terminal.
+ */
+type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string };
+
 /**
  * The stored setting behind session-object spawns (`settings:session-objects`): with it on,
  * `spawn_task` creates a worker in its own `session-<public id>` object. It DEFAULTS TO OFF and
@@ -855,6 +901,9 @@ export class Agent extends DurableObject<Env> {
           github.pullReview(review.repository, review.number),
         ).pipe(Effect.provide(this.services)),
       owner: (review) => this.pullOwner(review.repository, review.number),
+      // A session in its own object has no conversation here: its findings go over
+      // `RemoteSessions.deliver`, which admits one input per request id.
+      remote: (publicId, message) => this.deliverToRemote(publicId, message),
       slackNotice: this.slackNoticeTask,
       comment: (review, body) =>
         Effect.flatMap(GitHub, (github) =>
@@ -1000,6 +1049,16 @@ export class Agent extends DurableObject<Env> {
   /** The records already read back on this instance: a start reads the prefix once. */
   private failedRecovered = false;
   /**
+   * Pull requests this session object owes `owner` its owner for, by key (role `session` only):
+   * sent once, retried from the object's alarm, and read back from storage when the object starts
+   * so an eviction between opening a pull request and the registration loses nothing.
+   */
+  private readonly pullOwnedClaims = new Map<string, PullOwnedRecord>();
+  private pullOwnedSending = false;
+  private pullOwnedRetryAt: number | undefined;
+  /** The registrations already read back on this instance: a start reads the prefix once. */
+  private pullOwnedRecovered = false;
+  /**
    * The one child tool an adopted session keeps (`send_to_session`, reporting to its parent):
    * built only in role `session`, and kept in its conversation's tool list by `toolsHere`.
    */
@@ -1030,6 +1089,31 @@ export class Agent extends DurableObject<Env> {
         return (await this.ciWaiter.watchingPull(id, pull.repository, pull.number))
           ? "busy"
           : "available";
+      },
+      {
+        // A pull request a session object opened is swept here and asked there: this object holds
+        // no conversation for it, so its state and its messages cross by RPC.
+        parent: async (publicId) => {
+          const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+
+          // A session object cannot spawn, so its parent is one of this object's conversations;
+          // anything else has nobody here to escalate to, and the watch goes to the owner.
+          if (parent === undefined || !/^\d+$/.test(parent)) return undefined;
+
+          // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
+          return Number(parent) as ConversationId;
+        },
+        available: async (publicId) => {
+          try {
+            const status = await this.remoteStatus(publicId, 1, { stateOnly: true });
+
+            return status.state === "running" ? "busy" : "available";
+          } catch {
+            // No home for it, or its object could not answer: nobody there can take the message.
+            return "unavailable";
+          }
+        },
+        deliver: async (publicId, message) => (await this.deliverToRemote(publicId, message)).ok,
       },
     );
   }
@@ -2016,6 +2100,76 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * A session object saying which pull request it opened. Everything that acts on one runs here —
+   * the review hand-off (`pullOwner`), the draft sweep and its escalation, and the draft-state
+   * gate its parent and the chief read — and a session object's own `pr-owner:` key is invisible to
+   * this object, so the public ID is recorded under the same key a local conversation ID would be.
+   *
+   * Idempotent by repository and number: the first writer keeps it, so a resent claim, or a claim
+   * for a pull request something else already owns, changes nothing and still answers `ok`. The
+   * guard is the recorded home, as `sessionFacts` uses it: the ID must name a session this object
+   * spawned and the object hosting it. The pull request is then swept for its draft state like one
+   * opened here (the sweep adopts `pr-owner:` keys too, so a crash between the two writes costs a
+   * sweep interval rather than the watch).
+   */
+  async pullOwned(input: {
+    sessionPublicId: string;
+    repository: string;
+    number: number;
+  }): Promise<PullOwnedAnswer> {
+    this.ownerOnly();
+
+    const claim = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwnedClaim)(input));
+
+    if (claim === undefined || !claim.repository.includes("/"))
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: "A pull request's owner needs a session public id, a repository and its number.",
+      };
+
+    const publicId = claim.sessionPublicId;
+    const repository = claim.repository.toLowerCase();
+    const number = claim.number;
+
+    const home = await this.ctx.storage.get<string>(homeKey(publicId));
+
+    if (home !== sessionObjectName(publicId))
+      return {
+        ok: false as const,
+        retry: false as const,
+        error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
+      };
+
+    const key = pullOwnerKey(repository, number);
+
+    if ((await this.ctx.storage.get<unknown>(key)) !== undefined) return { ok: true as const };
+
+    await this.ctx.storage.put(key, publicId);
+
+    // The same arm the local path does: the sweep evaluates it on its next pass.
+    this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+    await this.ctx.storage.put("draft-watch:next", this.draftWatchAt);
+    await Effect.runPromise(this.arm(this.harness.wake()));
+    await this.draftWatch().opened({ repository, number, opener: publicId });
+
+    return { ok: true as const };
+  }
+
+  /**
+   * A CI event this object's webhook verified, forwarded for a pull request a session object
+   * opened: its `pr_checks` wait lives in that object's own index, which this one cannot read, so
+   * its next poll is pulled forward there (the same `nudge`, idempotent on the wait's own state).
+   */
+  async nudgeCi(event: CiEvent) {
+    this.sessionOnly();
+
+    await this.ciWaiter.nudge(event);
+
+    return { ok: true as const };
+  }
+
+  /**
    * Host one session in this object, the first time it is asked: `owner` mints the public ID, tells
    * this object which model the spawn runs on, and records the home in its own storage. The record
    * under `ADOPTED_KEY` is this object's own, written before the conversation exists and completed
@@ -2415,6 +2569,9 @@ export class Agent extends DurableObject<Env> {
     // and resent once per instance, with the run key it was queued under.
     void this.recoverRunFailures().catch(() => undefined);
 
+    // So does a pull request this session opened before an eviction: `owner` is told who owns it.
+    void this.recoverPullOwned().catch(() => undefined);
+
     if (this.factsGraph !== undefined) return;
 
     const adopted = this.adopted;
@@ -2720,6 +2877,157 @@ export class Agent extends DurableObject<Env> {
     if (this.failedRuns.size > 0) await this.flushRunFailures();
   }
 
+  // ── A pull request this session opened, registered with `owner` ──
+
+  /**
+   * Tell `owner` a pull request is this session's. Everything that acts on one runs there — the
+   * review hand-off, the draft sweep and its escalation, the draft-state gate its parent and the
+   * chief read — and this object's own keys are invisible to it. Queued in storage before the send,
+   * so a restart between opening the pull request and `owner`'s answer reads the record back
+   * (`recoverPullOwned`) and resends the same claim, which `owner` records idempotently.
+   */
+  private async recordPullOwned(repository: string, number: number) {
+    if (this.role !== "session" || this.adopted === undefined) return;
+
+    const key = pullOwnedKey(repository, number);
+    const record: PullOwnedRecord = { repository, number, at: Date.now() };
+
+    this.pullOwnedClaims.set(key, record);
+
+    try {
+      await this.ctx.storage.put(key, record);
+    } catch {
+      // A storage failure still lets this instance send it; only a restart loses it.
+    }
+
+    await this.flushPullOwned();
+  }
+
+  /**
+   * Send the queued registrations, one at a time, and mark each one `owner` answered for. A failed
+   * RPC keeps the registration queued and arms the alarm for a retry, and so does `owner` saying it
+   * could not record it, up to PULL_OWNED_ATTEMPTS; a refusal with nothing to converge on (an ID
+   * `owner` never spawned) is an answer. No record is ever deleted, and none retries forever.
+   */
+  private async flushPullOwned() {
+    if (this.pullOwnedSending || this.pullOwnedClaims.size === 0) return;
+
+    const adopted = this.adopted;
+
+    if (this.role !== "session" || adopted === undefined) return;
+
+    this.pullOwnedSending = true;
+
+    let retry = false;
+
+    try {
+      for (const [key, record] of Array.from(this.pullOwnedClaims)) {
+        const attempts = (record.attempts ?? 0) + 1;
+
+        const answer = await this.sendPullOwned(adopted.publicId, record);
+
+        if (!answer.ok && answer.retry && attempts < PULL_OWNED_ATTEMPTS) {
+          this.pullOwnedClaims.set(key, { ...record, attempts });
+          // Counted in storage too, so an eviction between attempts does not start the count over.
+          await this.ctx.storage
+            .put(key, { ...record, attempts } satisfies PullOwnedRecord)
+            .catch(() => undefined);
+
+          retry = true;
+
+          continue;
+        }
+
+        // Given up on: `owner` never hears who opened this pull request, so say it once per
+        // isolate rather than drop it in silence.
+        if (!answer.ok && answer.retry && !pullOwnedDropWarned) {
+          pullOwnedDropWarned = true;
+          console.warn("remote_pull_owned_notice_dropped", {
+            event: "remote_pull_owned_notice_dropped",
+            session: adopted.publicId,
+            pull: `${record.repository}#${record.number}`,
+            attempts,
+            error: answer.error.slice(0, 300),
+          });
+        }
+
+        // Answered, or given up on: this instance and a restart both stop asking.
+        this.pullOwnedClaims.delete(key);
+        await this.ctx.storage
+          .put(key, { ...record, answeredAt: Date.now() } satisfies PullOwnedRecord)
+          .catch(() => undefined);
+      }
+    } finally {
+      this.pullOwnedSending = false;
+
+      if (retry) {
+        this.pullOwnedRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+      } else if (this.pullOwnedClaims.size > 0) {
+        // A pull request opened while this flush was sending: take the trailing edge, as a facts
+        // push does, rather than leaving it for the next change.
+        void this.flushPullOwned();
+      }
+    }
+  }
+
+  /** The one RPC a registration sends. Its own method so the retry path is exercised without one. */
+  private async sendPullOwned(
+    sessionPublicId: string,
+    record: PullOwnedRecord,
+  ): Promise<{ ok: boolean; retry: boolean; error: string }> {
+    try {
+      const answer: PullOwnedAnswer = await this.env.AGENT.getByName("owner").pullOwned({
+        sessionPublicId,
+        repository: record.repository,
+        number: record.number,
+      });
+
+      return {
+        ok: answer.ok,
+        retry: answer.ok ? false : answer.retry,
+        error: answer.ok ? "" : answer.error,
+      };
+    } catch (error) {
+      // A rejected RPC is not a refusal: `owner` may have recorded it already or not, and the
+      // record is idempotent by repository and number.
+      return { ok: false, retry: true, error: String(error) };
+    }
+  }
+
+  /**
+   * Read back the registrations a previous instance wrote but did not get an answer for. Once per
+   * instance, at start (or adoption), every page of the prefix: an answered record is kept and can
+   * sort before a pending one, and a first page and no more would hide that one on every restart.
+   */
+  private async recoverPullOwned() {
+    if (this.role !== "session" || this.adopted === undefined || this.pullOwnedRecovered) return;
+
+    try {
+      let start: string | undefined;
+
+      do {
+        const page = await this.ctx.storage.list<PullOwnedRecord>({
+          prefix: PULL_OWNED_PREFIX,
+          startAfter: start,
+          limit: PULL_OWNED_PAGE,
+        });
+
+        for (const [key, record] of page)
+          if (record.answeredAt === undefined) this.pullOwnedClaims.set(key, record);
+
+        start = page.size === PULL_OWNED_PAGE ? [...page.keys()].at(-1) : undefined;
+      } while (start);
+    } catch {
+      // A failed read leaves the flag clear: the next start (or adoption) asks once more.
+      return;
+    }
+
+    this.pullOwnedRecovered = true;
+
+    if (this.pullOwnedClaims.size > 0) await this.flushPullOwned();
+  }
+
   /** This session's own row, built by the same builder as a local one, with its public id. */
   private async buildRemoteFacts(
     adopted: AdoptedSession,
@@ -2937,8 +3245,9 @@ export class Agent extends DurableObject<Env> {
     // arming, so an evicted object still returns a session on time. Start-up reads the index only,
     // never the sessions' metadata.
     yield* Effect.promise(() => this.resumeFallbackReturns());
-    // The draft sweep is `owner`'s: it watches the pull requests the whole instance opened, and a
-    // session object opens none of its own.
+    // The draft sweep is `owner`'s: it watches every pull request a session opened, including the
+    // ones a session object opened and registered here (`pullOwned`), so a session object never
+    // arms its own alarm slot for it.
     this.draftWatchAt =
       this.role === "owner"
         ? yield* Effect.promise(
@@ -5214,6 +5523,10 @@ export class Agent extends DurableObject<Env> {
         // A failed run's notice retries in the same slot, for the same reason.
         const failedAt = this.role === "session" ? (this.failedRetryAt ?? Infinity) : Infinity;
 
+        // A pull request owner `owner` could not record retries in the same slot.
+        const pullOwnedAt =
+          this.role === "session" ? (this.pullOwnedRetryAt ?? Infinity) : Infinity;
+
         const at = Math.min(
           harnessAt ?? Infinity,
           automationAt,
@@ -5221,6 +5534,7 @@ export class Agent extends DurableObject<Env> {
           fallbackAt,
           factsAt,
           failedAt,
+          pullOwnedAt,
           this.draftWatchAt,
         );
 
@@ -5273,8 +5587,21 @@ export class Agent extends DurableObject<Env> {
             );
           }
 
+          // And so does a pull request's owner, for the same reason.
+          if (
+            this.role === "session" &&
+            this.pullOwnedRetryAt !== undefined &&
+            this.pullOwnedRetryAt <= now
+          ) {
+            this.pullOwnedRetryAt = undefined;
+            yield* Effect.promise(() =>
+              this.rows.scope("alarm:pull_owned", () => this.flushPullOwned()),
+            );
+          }
+
           // Everything below is `owner`'s: automations fire once for the whole instance, the list
-          // table has one home, and the draft sweep watches pull requests no session object owns.
+          // table has one home, and the draft sweep watches every pull request a session opened —
+          // in this object or in one of its own (`pullOwned`).
           if (this.role === "owner") {
             yield* Effect.promise(() =>
               this.rows.scope("alarm:automations", () => Effect.runPromise(this.fireAutomations())),
@@ -5647,15 +5974,16 @@ export class Agent extends DurableObject<Env> {
         if (published.ok && input.operation.action === "create_review") {
           const { repository, number, commit_id } = input.operation;
 
-          await this.ciWaiter
-            .nudge({
-              installationId: 0,
-              repository: repository.toLowerCase(),
-              shas: [commit_id.toLowerCase()],
-              pulls: [number],
-              review: true,
-            })
-            .catch(() => 0);
+          const ci: CiEvent = {
+            installationId: 0,
+            repository: repository.toLowerCase(),
+            shas: [commit_id.toLowerCase()],
+            pulls: [number],
+            review: true,
+          };
+
+          await this.ciWaiter.nudge(ci).catch(() => 0);
+          await this.forwardCiNudge(ci).catch(() => undefined);
         }
 
         return published;
@@ -5676,32 +6004,39 @@ export class Agent extends DurableObject<Env> {
       reply.ok &&
       reply.result.kind === "pull_request"
     ) {
+      const repository = input.operation.repository;
+      const number = reply.result.number;
+
       // Record before returning: workspace RPCs need not produce transcript entries,
       // and a long conversation may outlive the historical transcript scan window.
       await this.ctx.storage.put({
         [`session-created-pr:${id}`]: {
-          repository: input.operation.repository,
-          number: reply.result.number,
+          repository,
+          number,
           url: reply.result.url,
         },
-        // The other direction, for handing the PR's review findings back to this session.
-        [pullOwnerKey(input.operation.repository, reply.result.number)]: id,
-        "draft-watch:next": Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL),
-      });
-      this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
-      await Effect.runPromise(this.arm(this.harness.wake()));
-      await this.draftWatch().opened({
-        repository: input.operation.repository,
-        number: reply.result.number,
-        opener: String(id),
+        // The other direction, for handing the PR's review findings back to this session. In a
+        // session object this names its own conversation; `owner`'s copy names the public ID (below).
+        [pullOwnerKey(repository, number)]: id,
+        // The draft sweep is `owner`'s: only its own alarm slot is armed for it.
+        ...(this.role === "owner" && {
+          "draft-watch:next": Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL),
+        }),
       });
 
+      if (this.role === "owner") {
+        this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
+        await Effect.runPromise(this.arm(this.harness.wake()));
+        await this.draftWatch().opened({ repository, number, opener: String(id) });
+      } else {
+        // Everything that acts on a pull request — the review hand-off, the draft sweep, its
+        // parent being allowed to mark it ready — runs in `owner`, so it is told who opened this
+        // one. Persisted first, and retried from the alarm, so an eviction loses nothing.
+        await this.recordPullOwned(repository, number);
+      }
+
       // Subscribe the session to its own PR's checks, so failing CI comes back here unasked.
-      const ciWait = await this.ciWaiter.watchOpenedPull(
-        id,
-        input.operation.repository,
-        reply.result.number,
-      );
+      const ciWait = await this.ciWaiter.watchOpenedPull(id, repository, number);
 
       // A newly registered wait already projected both the PR and its waitingOn.
       if (ciWait) return { ...reply, ciWait };
@@ -5714,8 +6049,17 @@ export class Agent extends DurableObject<Env> {
   /**
    * A session's parent session, from the harness's ownership edge: a spawned session is owned
    * through the anchor task its parent created, so its record names the parent conversation.
+   *
+   * A session hosted in its own object has no conversation here: `owner` recorded who spawned it
+   * (`child-parent:<public id>`), and that parent is one of this object's sessions — a session
+   * object cannot spawn — so its public ID is that parent's conversation ID.
    */
-  private sessionParent(session: number) {
+  private sessionParent(session: PullOwner): Promise<PullOwner | undefined> {
+    if (Schema.is(Schema.String)(session))
+      return this.ctx.storage
+        .get<string>(remoteParentKey(session))
+        .then((parent) => (parent === undefined ? undefined : conversationIdOf(parent)));
+
     return this.harness
       .commit(
         async (tx) =>
@@ -5765,6 +6109,43 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  /**
+   * Forward a CI event to the session objects that own the pull requests it names: one batched
+   * `pr-owner:` read for the event's pull numbers (no scan), and one RPC to each owner hosted
+   * elsewhere. A session here owns its own pull requests, and the wait index above already covers
+   * it, so this costs nothing while nothing is homed — and nothing at all for an event that names
+   * no pull request (`status`, `workflow_job`), whose wait still finds the change at its next poll.
+   */
+  private async forwardCiNudge(event: CiEvent) {
+    if (this.homesRecorded !== true) return;
+
+    const pulls = [...new Set(event.pulls)];
+
+    if (!pulls.length) return;
+
+    // One read for the whole event: the owner of each pull request it names, or nothing.
+    const recorded = await this.ctx.storage.get<unknown>(
+      pulls.map((number) => pullOwnerKey(event.repository, number)),
+    );
+
+    const remotes = new Set<string>();
+
+    for (const value of recorded.values()) {
+      const owner = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(value));
+
+      if (owner !== undefined && Schema.is(Schema.String)(owner)) remotes.add(owner);
+    }
+
+    await Promise.all(
+      [...remotes].map(async (publicId) => {
+        const stub = await this.homeStub(publicId);
+
+        // Best effort, and idempotent: a wait that already woke ignores it.
+        if (stub) await stub.nudgeCi(event).catch(() => undefined);
+      }),
+    );
+  }
+
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
     return this.rows.scope("webhook:github", () =>
       this.verifyGithubWebhook(body, signature, event),
@@ -5811,6 +6192,9 @@ export class Agent extends DurableObject<Env> {
           const ci = verified.ci;
           yield* this.arm({ active: true });
           yield* attempt("ci-wait.nudge", () => this.ciWaiter.nudge(ci));
+          // A wait for a pull request a session object opened lives in that object: the event is
+          // forwarded there, so it wakes at once instead of at its next poll.
+          yield* attempt("ci-wait.nudge.remote", () => this.forwardCiNudge(ci));
 
           return { status: 202 as const };
         }
@@ -10546,24 +10930,42 @@ export class Agent extends DurableObject<Env> {
    * attached later. A session started from Slack answers in its thread; one started from the web
    * app or GitHub shows the turn in its transcript, and its fixes land on the PR either way.
    * "unavailable" when a session opened the PR but can't take findings now.
+   *
+   * A pull request a session object opened is recorded by its public ID (`pullOwned`): this object
+   * holds no conversation for it, so its findings go over `RemoteSessions.deliver`, deduped by
+   * request id there. Everything a session here opened reads exactly as before.
    */
   private async pullOwner(
     repository: string,
     number: number,
   ): Promise<HandoffOwner | "unavailable" | undefined> {
-    const id = await this.ctx.storage.get<ConversationId>(pullOwnerKey(repository, number));
+    const stored = await this.ctx.storage.get<unknown>(pullOwnerKey(repository, number));
+    const id = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(stored));
 
     if (id === undefined) return undefined;
 
-    const meta = await this.ctx.storage.get<{ archived?: boolean }>(`session-meta:${id}`);
+    if (Schema.is(Schema.String)(id)) {
+      // The recorded home is the claim's proof, as it is for every write a session object makes
+      // here: a public ID this object never spawned has no session to hand anything to.
+      const home = await this.ctx.storage.get<string>(homeKey(id));
+
+      return home === sessionObjectName(id) ? { kind: "remote", publicId: id } : "unavailable";
+    }
+
+    // SAFETY: a `pr-owner:` value that is not a public ID is the conversation ID it was written
+    // with — the shape every pull request a session here opened has always had.
+    const conversation = id as ConversationId;
+    const meta = await this.ctx.storage.get<{ archived?: boolean }>(`session-meta:${conversation}`);
 
     if (meta?.archived) return "unavailable";
 
-    const origin = await this.sessionOrigin(id);
+    const origin = await this.sessionOrigin(conversation);
 
-    if (!origin || (await this.isReadOnly(id))) return "unavailable";
+    if (!origin || (await this.isReadOnly(conversation))) return "unavailable";
 
-    return origin.kind === "slack" ? { id, slack: origin.thread } : { id };
+    return origin.kind === "slack"
+      ? { kind: "conversation", id: conversation, slack: origin.thread }
+      : { kind: "conversation", id: conversation };
   }
 
   /** What started a session's root conversation; undefined for a conversation that no longer exists. */

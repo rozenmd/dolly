@@ -68,6 +68,12 @@ export type PullWatchRecord = {
   pausedForQuestion?: boolean;
   /** The message already delivered at a rung, and whether its run has ended since. */
   submission?: SubmissionId;
+  /**
+   * The message this watch delivered to a session hosted in its own object, and the rung it was
+   * sent for: that object's conversation is not readable here, so its `submission` receipt is not
+   * either, and what the rung waits for is the session's own state (see `askRemote`).
+   */
+  remote?: { stage: PullWatchStage; head?: string; at: number };
 };
 
 /** Live watches and the resume point for the bounded scan of existing ownership keys. */
@@ -93,7 +99,28 @@ type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener">;
 
 type Read = { head: string; problems: string[]; awaitingReview: boolean };
 
+/**
+ * A session that lives in its own object: no conversation of this object's to submit to, read a
+ * receipt from or check for a question, so a rung is one message (idempotent on its request id)
+ * and then the session's own state, asked of the object hosting it.
+ */
+export type RemoteWatch = {
+  /** The opener's parent session in this object, when it is hosted here; undefined if not. */
+  parent(publicId: string): Promise<ConversationId | undefined>;
+  /** Whether the opener can take the message now, read from its own object. */
+  available(publicId: string): Promise<"available" | "busy" | "unavailable">;
+  /** Deliver the rung's message there; false when its object could not take it. */
+  deliver(publicId: string, message: { requestId: string; content: string }): Promise<boolean>;
+};
+
 export const DRAFT_WATCH_INTERVAL = 120_000;
+
+/** A watch's opener is a public ID when it names a session hosted outside this object. */
+const isRemoteOpener = (opener: string) => !/^\d+$/.test(opener);
+
+/** What the watch asks the session at `stage`, in the words it has always used. */
+const rungMessage = (key: string, stage: PullWatchStage) =>
+  `[Draft pull request watch] ${key} is still a draft. ${stage === "parent" ? "The session that opened it could not finish; you are its parent." : "This session opened it."} Read the current PR, checks and trusted review findings. Finish the requested change and verify it before marking it ready with github mark_pull_request_ready. If blocked on an owner decision, raise the specific blocker.`;
 
 /** GitHub reads happen outside Pi transactions. Admission of an input and the receipt for
  * that rung commit together, so a restart never loses or duplicates a delivery. */
@@ -106,6 +133,8 @@ export class DraftWatch {
       id: ConversationId,
       pull: Pull,
     ) => Promise<"available" | "busy" | "question" | "unavailable">,
+    /** Absent in an object that hosts no sessions of its own (a session object never sweeps). */
+    private readonly remote?: RemoteWatch,
   ) {}
 
   async opened(pull: Pull) {
@@ -232,6 +261,7 @@ export class DraftWatch {
         delete watch.stuckSince;
         delete watch.submission;
         delete watch.pausedForQuestion;
+        delete watch.remote;
       }
 
       watch.head = read.head;
@@ -249,6 +279,24 @@ export class DraftWatch {
     }, BACKGROUND_CONTEXT);
 
     if (!stage || stage === "owner") return;
+
+    // A session hosted in its own object is asked through that object; from the parent rung on the
+    // recipient is a conversation here, as it is for any opener (a session object cannot spawn, so
+    // its parent is hosted here).
+    if (this.remote && isRemoteOpener(pull.opener)) {
+      if (stage === "session") return this.askRemote(key, pull, now);
+
+      const parent = await this.remote.parent(pull.opener);
+
+      if (parent === undefined) {
+        await this.advance(key, stage, now);
+
+        return;
+      }
+
+      return this.askLocal(key, pull, stage, parent, now);
+    }
+
     // SAFETY: opener comes from the durable pr-owner key, written with the conversation id.
     const opener = Number(pull.opener) as ConversationId;
 
@@ -260,6 +308,21 @@ export class DraftWatch {
             BACKGROUND_CONTEXT,
           );
 
+    return this.askLocal(key, pull, stage, target, now);
+  }
+
+  /**
+   * One rung for a session of this object: the message is admitted in the transaction that records
+   * its receipt, so a restart neither loses nor duplicates it, and the rung moves up once that run
+   * has ended with the same signature.
+   */
+  private async askLocal(
+    key: string,
+    pull: Pull,
+    stage: PullWatchStage,
+    target: ConversationId | undefined,
+    now: number,
+  ) {
     const conversation = target && (await this.harness.conversation(target, BACKGROUND_CONTEXT));
     const available = conversation ? await this.availability(conversation.id, pull) : "unavailable";
 
@@ -287,7 +350,7 @@ export class DraftWatch {
         if (!watch.submission) {
           watch.submission = await conversation.submit(tx, {
             type: "input",
-            content: `[Draft pull request watch] ${key} is still a draft. ${stage === "parent" ? "The session that opened it could not finish; you are its parent." : "This session opened it."} Read the current PR, checks and trusted review findings. Finish the requested change and verify it before marking it ready with github mark_pull_request_ready. If blocked on an owner decision, raise the specific blocker.`,
+            content: rungMessage(key, stage),
           });
 
           return;
@@ -299,6 +362,70 @@ export class DraftWatch {
       }
 
       delete watch.submission;
+      watch.stage = stage === "session" ? "parent" : "owner";
+
+      if (watch.stage === "owner") watch.stuckSince = now;
+    }, BACKGROUND_CONTEXT);
+  }
+
+  /**
+   * One rung for a session hosted in its own object: its conversation, its live run and its receipt
+   * are not readable here, so the rung is one message (deduped by its request id there) and then the
+   * session's own state. A run that ended — or an object that is gone — moves the rung up, exactly
+   * as a receipt that is no longer queued does for a session of this object.
+   */
+  private async askRemote(key: string, pull: Pull, now: number) {
+    const remote = this.remote;
+
+    if (!remote) return;
+
+    const state = await this.harness.snapshot(PullWatches, BACKGROUND_CONTEXT);
+    const watch = state?.watches[key];
+
+    if (!watch || watch.stage !== "session" || watch.evaluatedAt !== now) return;
+
+    const available = await remote.available(pull.opener);
+
+    // Asked once inside one run of the rung: wait for what it does with it.
+    if (available === "busy") return;
+
+    if (available === "available" && watch.remote === undefined) {
+      const delivered = await remote.deliver(pull.opener, {
+        requestId: `draft-watch:${key}:session:${watch.head ?? "none"}`,
+        content: rungMessage(key, "session"),
+      });
+
+      // Its object could not take it: leave the watch unasked, so the next pass tries again.
+      if (!delivered) return;
+
+      await this.harness.commit(async (tx) => {
+        const current = (await tx.doc(PullWatches)).watches[key];
+
+        if (!current || current.stage !== "session" || current.evaluatedAt !== now) return;
+
+        current.remote = {
+          stage: "session",
+          ...(current.head !== undefined && { head: current.head }),
+          at: now,
+        };
+      }, BACKGROUND_CONTEXT);
+
+      return;
+    }
+
+    await this.advance(key, "session", now);
+  }
+
+  /** Move a watch up one rung, unless a newer evaluation or another rung got there first. */
+  private advance(key: string, stage: PullWatchStage, now: number) {
+    return this.harness.commit(async (tx) => {
+      const watch = (await tx.doc(PullWatches)).watches[key];
+
+      if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
+
+      delete watch.remote;
+      delete watch.submission;
+      delete watch.pausedForQuestion;
       watch.stage = stage === "session" ? "parent" : "owner";
 
       if (watch.stage === "owner") watch.stuckSince = now;

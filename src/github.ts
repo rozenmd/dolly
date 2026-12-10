@@ -1264,7 +1264,7 @@ export type ExecuteOptions = {
   /** The session running the tool; absent for a request that isn't a session's. */
   caller?: number;
   /** A session's parent session, or undefined for a top-level one. */
-  parentOf?: (session: number) => Promise<number | undefined>;
+  parentOf?: ParentOf;
   canViewImages?: boolean;
   secrets?: readonly string[];
 };
@@ -1341,10 +1341,32 @@ export function draftUnsupported(error: OperationError) {
  * session opens one, and the link a pull request's review findings are handed back through
  * (review-handoff.ts). The draft-state operations read it to find the sessions allowed to change
  * whether a pull request is a draft, and absent means a person opened it.
+ *
+ * `owner` is the only object that tells another session's pull request from its own, so a session
+ * object writes its own copy for its own reads and registers the pull request with `owner`
+ * (`pullOwned`), which is the copy every other reader uses.
  */
 export function pullOwnerKey(repository: string, number: number) {
   return `pr-owner:${repository.toLowerCase()}#${number}`;
 }
+
+/**
+ * The value a `pr-owner:` key holds: the conversation ID of the session that opened the pull
+ * request when that session lives in the object holding the key, or the public ID of one that
+ * lives in its own object. An existing value — always a conversation ID — keeps reading as one.
+ *
+ * A schema as well as a type: every read of the key parses it at that boundary, so a value written
+ * in either shape reads as what it is rather than as whichever half the caller expected.
+ */
+export const PullOwner = Schema.Union([Schema.Number, Schema.String]);
+
+export type PullOwner = typeof PullOwner.Type;
+
+/**
+ * A session's parent session, for the draft-state gate: a conversation ID in the object that
+ * holds the pull request's owner, or that parent's public ID when it too lives elsewhere.
+ */
+export type ParentOf = (session: PullOwner) => Promise<PullOwner | undefined>;
 
 function makeGitHub(
   storage: GitHubStore,
@@ -2904,16 +2926,22 @@ function makeGitHub(
    * may: the session that opened it (pr-owner:*), that session's parent session (the orchestrator
    * that spawned it, from the harness's ownership edge) and the chief of staff. A pull request no
    * session opened is a person's, and no session may change it.
+   *
+   * The owner is a conversation ID here, or — for a session hosted in its own object — its public
+   * ID (`PullOwner`): the session asking is always one of this object's conversations, so a public
+   * ID never equals `caller`, and only the parent lookup has to cross that boundary.
    */
   const draftAuthorityRefusal = Effect.fn("GitHub.draftAuthority")(function* (
     repository: string,
     number: number,
     caller: number | undefined,
-    parentOf: ((session: number) => Promise<number | undefined>) | undefined,
+    parentOf: ParentOf | undefined,
   ) {
-    const opener = yield* attempt("github.pull_owner.read", () =>
-      storage.get<number>(pullOwnerKey(repository, number)),
+    const stored = yield* attempt("github.pull_owner.read", () =>
+      storage.get<unknown>(pullOwnerKey(repository, number)),
     );
+
+    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(stored));
 
     if (opener === undefined)
       return `No Dolly session opened ${repository}#${number}, so no session may change whether it is a draft: it was opened on GitHub itself. Change it there.`;
@@ -2931,7 +2959,9 @@ function makeGitHub(
       ? yield* attempt("github.parent.read", () => parentOf(opener))
       : undefined;
 
-    if (parent === caller) return undefined;
+    // A conversation ID and a session object's public ID never name the same session, and the
+    // caller is always a conversation ID, so the two are compared as text.
+    if (parent !== undefined && String(parent) === String(caller)) return undefined;
 
     return `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
   });
