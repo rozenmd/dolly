@@ -170,6 +170,9 @@ async function start(body: Partial<typeof NewSession.Type> = {}) {
   return { status: response.status, body: answer };
 }
 
+/** The session object that hosts `publicId`. */
+const objectFor = (publicId: PublicSessionId) => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
 /** The conversation a session object adopted. */
 function adoptedConversation(name: string): Promise<number> {
   return runInDurableObject(env.AGENT.getByName(name), (agent) => {
@@ -446,6 +449,52 @@ it("keeps the owner's worker settings on the session in either home", async () =
     ...worker,
   });
   expect(localId).toHaveLength(12);
+}, 60_000);
+
+it("writes the claim before it answers, then the workspace record, and nothing conversation-keyed", async () => {
+  await switchWeb(true);
+
+  const requestId = crypto.randomUUID();
+
+  // The object's first push is held at the RPC it sends, so everything below is what the start
+  // itself does: a push that landed mid-request would write `owner`'s facts for the session.
+  const held = vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  const spies = await countStorage();
+
+  const answered = await start({ requestId, workspace: { repository: "octo/app" } });
+  const id = started(answered);
+  const workspaceId = createdSession(answered).workspaceId;
+
+  // One claim put before the answer — the creation's own, five keys — and then the workspace record
+  // this start wrote for a workspace it created. No `session:`, `session-alias:`, `session-meta:`,
+  // directory record or `workspace:` names the session or its conversation.
+  expect(writesOf(spies)).toEqual([
+    [
+      `create:${requestId}`,
+      `create-open:${id}`,
+      homeKey(id),
+      "homes:any",
+      sessionOriginKey(id),
+    ].sort(),
+    [`workspace-source:${workspaceId}`],
+  ]);
+
+  // Nothing is visible yet: no facts, no directory record, no row.
+  expect(await owner().remoteFact(id)).toBeUndefined();
+  expect(await stored("owner", sessionDirKey(id))).toBeUndefined();
+  expect((await owner().sessions()).find((row) => row.id === id)).toBeUndefined();
+
+  held.mockRestore();
+
+  // The object's own push makes it a row, and its directory record rides that write.
+  await runInDurableObject(objectFor(id), (agent) => agent["flushRemoteFacts"]());
+
+  await expect.poll(() => owner().remoteFact(id), { timeout: 20_000, interval: 100 }).toBeDefined();
+
+  expect(await stored("owner", sessionDirKey(id))).toMatchObject({
+    kind: "web",
+    home: objectFor(id).name,
+  });
 }, 60_000);
 
 it("routes a web-started session's page work through its own object", async () => {
