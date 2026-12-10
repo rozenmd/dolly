@@ -1222,7 +1222,7 @@ const ownerRoute = (path: string) =>
 const routeFor = (path: string, id: string) => {
   const concrete = path
     .replace(":id", id)
-    .replace(":childId", `session-${S90003}`)
+    .replace(":childId", S90003)
     .replace(":submissionId", "1")
     .replace(":scheduleId", "future");
 
@@ -1449,7 +1449,7 @@ describe("a 16-character id names its own object", () => {
     expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
   });
 
-  it("keeps a 12-character, UUID, decimal and legacy id on exactly today's path", async () => {
+  it("keeps a 12-character, UUID and decimal id on exactly today's path", async () => {
     // No home yet: one gate answer for the isolate and no per-session lookup, however many ids.
     const cold = new Homes();
     const { env } = fakeAgent(cold);

@@ -411,8 +411,9 @@ export async function routedStream(
  * so nothing needs a refusal any more — `refusedRoutes` in index.ts is empty and keeps this gate
  * only as the seam that test walks. What still asks is the one row route `owner` serves for a homed
  * session from the facts it pushed (api.ts's `sessionRow`), which needs the same answer to choose
- * between its own row and those facts. It costs no request while nothing is homed (the gate answers
- * false), and otherwise reuses `agentFor`'s per-session cache.
+ * between its own row and those facts, and `/api/debug/rows/:id` (index.ts). A 16-character id is
+ * answered from its shape with no request at all; every other shape costs no request while nothing
+ * is homed (the gate answers false), and otherwise reuses `agentFor`'s per-session cache.
  */
 export async function sessionHasHome(env: Env, sessionId: string) {
   return (await destination(env, sessionId, {})).homed;
