@@ -8,6 +8,7 @@ import {
   type SessionListCounts,
 } from "./session-list";
 import type { SavedSession, SessionScope } from "./session-contracts";
+import { byUpdatedAt, remoteRows, type RemoteSessionsView } from "./session-facts";
 
 /**
  * The owner's session list, stored: one row per session in the Agent's SQLite, so serving a
@@ -94,6 +95,12 @@ export type ServedList = {
   counts: SessionListCounts;
   /** When a stored row's cached readiness expires, for the conditional read's freshness. */
   expiry: number;
+  /**
+   * The rows of sessions that run in their own Durable Object, which the table cannot hold (their
+   * ids name no conversation here). Merged after the stored rows when the scope is assembled; empty
+   * or absent while nothing is homed.
+   */
+  remote?: readonly SavedSession[];
 };
 
 export type ServedEntry = {
@@ -655,8 +662,14 @@ export class SessionListStore {
     );
   }
 
-  /** One scope's rows, in the order the sidebar shows them, with what assembling them needs. */
-  serve(scope: SessionScope): ServedList {
+  /**
+   * One scope's rows, in the order the sidebar shows them, with what assembling them needs.
+   *
+   * `remote` is the sessions that run in their own Durable Object (session-facts.ts): their rows are
+   * merged here, by public id, because the table only holds conversations of this object. Absent
+   * while nothing is homed, and then this is the same single SELECT as before session objects.
+   */
+  serve(scope: SessionScope, remote?: RemoteSessionsView): ServedList {
     const entries = this.sql
       .exec<{
         public_id: string;
@@ -678,7 +691,26 @@ export class SessionListStore {
         text: row.row,
       }));
 
-    return { entries, lineage: this.lineage(), counts: this.counts(), expiry: this.expiry() };
+    const served = {
+      entries,
+      lineage: this.lineage(),
+      counts: this.counts(),
+      expiry: this.expiry(),
+    };
+
+    if (remote === undefined || remote.facts.length === 0) return served;
+
+    const merged = remoteRows(remote, { scope, exclude: new Set(entries.map(({ id }) => id)) });
+
+    if (merged.rows.length === 0) return served;
+
+    // A remote row's parent is `owner`'s own record (`child-parent:`), so the workspace walk that
+    // nests stored rows nests it too, and its workspace is its parent's.
+    const lineage = new Map(served.lineage);
+
+    for (const [id, edge] of merged.lineage) lineage.set(id, edge);
+
+    return { ...served, lineage, remote: merged.rows };
   }
 
   /** The IDs least recently checked by the sweep: the rotating drift sweep's next batch. */
@@ -1086,8 +1118,43 @@ export class SessionListStore {
  * stored without (`withWorkspaces`), and nothing else. Serving reads no session: the scope is one
  * SQLite read and one JSON.parse per row (a row already in its scope's workspace, needing no
  * sidebar parent, keeps its own object rather than being copied).
+ *
+ * `only` is a deep link's single row: it narrows the remote rows the same way `serve` narrowed the
+ * stored ones, so one remote session's page shows its row and no other.
  */
-export function assembleServed(served: ServedList, chief?: string): SavedSession[] {
+export function assembleServed(served: ServedList, chief?: string, only?: string): SavedSession[] {
+  const remote =
+    only === undefined ? served.remote : served.remote?.filter((row) => row.id === only);
+
+  if (remote === undefined || remote.length === 0) return assembleStored(served, chief);
+
+  // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+  const local = served.entries.map((entry) => JSON.parse(entry.text) as SavedSession);
+
+  const resolved = resolveWorkspaces([...local, ...remote], chief, served.lineage);
+
+  return [...local, ...remote]
+    .map((row) => {
+      const workspace = resolved.get(row.id);
+
+      if (!workspace) return row;
+
+      const sidebar =
+        workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== row.parentId
+          ? workspace.sidebarParentId
+          : undefined;
+
+      return {
+        ...row,
+        workspaceId: workspace.workspaceId,
+        ...(sidebar !== undefined && { sidebarParentId: sidebar }),
+      };
+    })
+    .sort(byUpdatedAt);
+}
+
+/** Today's path: a scope with no remote rows, resolved from the stored entries and nothing else. */
+function assembleStored(served: ServedList, chief?: string): SavedSession[] {
   const resolved = resolveWorkspaces(
     served.entries.map((entry) => ({
       id: entry.id,
@@ -1126,5 +1193,5 @@ export function assembleServed(served: ServedList, chief?: string): SavedSession
         ...(sidebar !== undefined && { sidebarParentId: sidebar }),
       };
     })
-    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    .sort(byUpdatedAt);
 }

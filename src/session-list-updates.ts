@@ -97,16 +97,21 @@ export function advanceScopes(
       if (update) {
         unseen.delete(before.id);
         const row = update.row;
+        // A row pushed by a session object carries no workspace: which workspace a scope groups it
+        // in, and which ancestor it nests under, are the serving path's to decide (session-facts.ts
+        // remoteRow). Inheriting the cached row's keeps that grouping, so a running dot or an
+        // activity line is an in-place update, not a reason to throw every scope away.
+        const workspaceId = row.workspaceId ?? before.workspaceId;
 
         if (
           before.parentId !== row.parentId ||
-          before.workspaceId !== row.workspaceId ||
+          before.workspaceId !== workspaceId ||
           before.automation !== row.automation ||
           Boolean(before.archived) !== Boolean(row.archived)
         )
           return "invalidate";
         // Nearest included ancestor is scoped. Don't take it from a single-row build.
-        after = { ...row, sidebarParentId: before.sidebarParentId };
+        after = { ...row, workspaceId, sidebarParentId: before.sidebarParentId };
         expiresAt = Math.min(expiresAt, update.expiresAt);
       }
 

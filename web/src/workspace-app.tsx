@@ -41,6 +41,7 @@ import {
   isListVersion,
   sessionRow,
   request,
+  SESSION_UNAVAILABLE,
   sessionsPage,
   RequestError,
   SavedSession,
@@ -1688,6 +1689,11 @@ export function WorkspaceApp() {
   const showListRetry = !feed && sessions.length === 0 && listFailure?.retrying;
   const sessionError = showListRetry ? "" : listFailure?.message;
   const feedback = error || streamError || sessionError || notice;
+  // The one answer that is a missing feature, not a failure: a route a session hosted by its own
+  // object does not serve yet (src/session-home.ts). It reads as a plain status — the transcript
+  // above it works — so the owner is not told to retry something that cannot succeed.
+  const unavailableFeedback = error === SESSION_UNAVAILABLE && !streamError && !sessionError;
+  const alertFeedback = Boolean((error || streamError || sessionError) && !unavailableFeedback);
 
   if (!auth?.user)
     return (
@@ -1905,8 +1911,8 @@ export function WorkspaceApp() {
               )}
               {feedback && (
                 <p
-                  className={`feedback ${error || streamError || sessionError ? "error-text" : ""}`}
-                  role={error || streamError || sessionError ? "alert" : "status"}
+                  className={`feedback ${alertFeedback ? "error-text" : ""}`}
+                  role={alertFeedback ? "alert" : "status"}
                 >
                   {feedback}
                 </p>
