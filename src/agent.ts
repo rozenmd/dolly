@@ -64,9 +64,14 @@ import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./chil
 import { workerReportMessage } from "./child-report-message";
 import {
   resolveRemoteIds,
+  SESSION_OBJECT_PARENTS_MAX,
+  SESSION_OBJECTS_KEY,
+  sessionObjectParents,
+  storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
+  type SessionObjectsSetting,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -657,14 +662,6 @@ const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
 /**
- * The stored setting behind session-object spawns (`settings:session-objects`): with it on,
- * `spawn_task` creates a worker in its own `session-<public id>` object. It DEFAULTS TO OFF and
- * nothing on a request path reads it, so with nothing saved every request is served exactly as
- * before session objects existed. It gates NEW spawns only (see `sessionObjects`).
- */
-const SESSION_OBJECTS_KEY = "settings:session-objects";
-
-/**
  * Written once, in the same storage put as the first `home:<public id>`, and never cleared:
  * `hasHomes()` answers the routing gate from it. Flagged separately from the `home:` keys so the
  * answer costs one read rather than a scan, and kept when the setting above is turned off, so every
@@ -1003,7 +1000,7 @@ export class Agent extends DurableObject<Env> {
   /** `hasHomes()`'s answer for this instance: the flag is only ever set, so a miss is re-read. */
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
-  private sessionObjectsOn: boolean | undefined;
+  private sessionObjectsCache: SessionObjectsSetting | undefined;
   /** `owner`'s stored remote facts, cached in memory (session-facts.ts). Unused in a session object. */
   private readonly remoteFacts: RemoteFacts;
   /**
@@ -1460,10 +1457,12 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether `spawn_task` creates a worker in its own session object: the stored setting, off unless
-   * the owner turned it on. It gates NEW spawns only. A session object whose home is recorded stays
-   * reachable through `homeOf` (and through the session object's own tools) whatever it says, so
-   * turning it off later strands nothing and moves no stored data.
+   * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
+   * creates a worker in its own session object, and the parent sessions it is limited to when it
+   * carries an allowlist. Off unless the owner turned it on. It gates NEW spawns only. A session
+   * object whose home is recorded stays reachable through `homeOf` (and through the session
+   * object's own tools) whatever it says, so turning it off later strands nothing and moves no
+   * stored data.
    */
   sessionObjects() {
     this.ownerOnly();
@@ -1472,24 +1471,71 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Turn session-object spawns on or off. Recorded, so it survives an eviction; no session, home or
-   * conversation is written, moved or deleted by flipping it either way.
+   * Store the session-objects setting. `parents` limits new remote spawns to those parent public
+   * ids; omitting it lifts the limit, and an empty list allows none. Recorded, so it survives an
+   * eviction; no session, home or conversation is written, moved or deleted by changing it either
+   * way, and a value stored before the list existed is only replaced by the next call.
    */
-  async setSessionObjects(on: boolean) {
+  async setSessionObjects(enabled: boolean, parents?: readonly string[]) {
     this.ownerOnly();
 
-    const value = on === true;
+    // The route decodes and refuses a bad list with a 400; this is the owner-only method's own
+    // guard, storing the same canonical form (trimmed, lower-case UUIDs).
+    const checked = parents === undefined ? undefined : sessionObjectParents(parents);
+
+    if (parents !== undefined && checked === undefined)
+      throw new Error(
+        `A session-objects allowlist names at most ${SESSION_OBJECT_PARENTS_MAX} session ids, each a NanoID, a UUID or a decimal id without leading zeros`,
+      );
+
+    const value: SessionObjectsSetting = {
+      enabled: enabled === true,
+      ...(checked !== undefined && { parents: checked }),
+    };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
-    this.sessionObjectsOn = value;
+    this.sessionObjectsCache = value;
 
-    return { sessionObjects: value };
+    return value;
   }
 
-  private async sessionObjectsSetting() {
-    this.sessionObjectsOn ??= (await this.ctx.storage.get<boolean>(SESSION_OBJECTS_KEY)) === true;
+  private async sessionObjectsSetting(): Promise<SessionObjectsSetting> {
+    this.sessionObjectsCache ??= await storedSessionObjects(this.ctx.storage);
 
-    return this.sessionObjectsOn;
+    return this.sessionObjectsCache;
+  }
+
+  /**
+   * Whether a spawn from `parentPublicId` runs in its own session object: the stored setting, and
+   * its allowlist when it has one. The parent's public id is only resolved (the thunk is only
+   * called) when the setting is on AND names a list, so off, or on for every spawn, costs the one
+   * in-memory answer it did before the allowlist existed. With a list it is resolved once, and at
+   * most one alias read follows when the direct match misses.
+   */
+  private async sessionObjectsEnabled(parentPublicId: () => Promise<string>) {
+    const setting = await this.sessionObjectsSetting();
+
+    if (!setting.enabled) return false;
+
+    // No allowlist (including every setting stored before it existed): every spawn is remote.
+    if (setting.parents === undefined) return true;
+
+    const publicId = await parentPublicId();
+
+    if (setting.parents.includes(publicId)) return true;
+
+    // A session created in the web app is addressed by the UUID alias `createSession` wrote for
+    // its conversation, while a locally spawned session has no alias and its URL id is `publicId`
+    // itself. Both an old and a new URL alias have the forward `session:<UUID>` key, so one
+    // batched read of just the allowlist's UUID entries resolves it: bounded by the 20-entry cap,
+    // never a scan of every alias, and skipped when the list names only conversation ids.
+    const urls = setting.parents.filter((parent) => !/^\d+$/.test(parent));
+
+    if (urls.length === 0) return false;
+
+    const linked = await this.ctx.storage.get<ConversationId>(urls.map((url) => `session:${url}`));
+
+    return [...linked.values()].some((conversation) => String(conversation) === publicId);
   }
 
   /**
@@ -1700,7 +1746,7 @@ export class Agent extends DurableObject<Env> {
     ): Promise<RemoteStatus>;
   } {
     return {
-      enabled: () => this.sessionObjectsSetting(),
+      enabled: (parentPublicId) => this.sessionObjectsEnabled(parentPublicId),
       create: (input) => this.createRemoteSession(input),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
       // `{ stateOnly: true }` is the children list's cheap read: state and nothing else.
