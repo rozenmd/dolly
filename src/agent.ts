@@ -524,6 +524,14 @@ type AdoptedSession = {
   spawnKey: string;
   conversation: ConversationId;
   parentPublicId?: string;
+  /**
+   * `owner` committed this session into its parent's children registry and sent `published`, so it
+   * may show its sidebar row. Absent on an object that adopted or began but was never recorded (a
+   * spawn that died before that commit): such an object pushes no facts, so `owner` never lists a
+   * session it cannot cancel or archive. A retried spawn publishes it; a begun session's restart
+   * reads it back.
+   */
+  begun?: boolean;
 };
 
 /** What `owner` asks a session object to host. Its model comes from the spawn, not from settings. */
@@ -562,6 +570,16 @@ export type BeginInput = {
  */
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
 
+/**
+ * `owner`'s answer to a facts push. `stored` keeps its meaning (the push was kept, so a resend of
+ * the same `seq` is not). `woke` is the wake step a `running: false` push owes its parent's
+ * `session_turn` wait: absent when no such step ran (a running push, a stale one or a refused
+ * one, all definitive), `false` when it did not complete and the session object must resend the
+ * exact same push, and `true` once it ran. It says the step ran on `owner`, not that a waiter was
+ * woken: a stop with no wait registered still answers `woke: true`.
+ */
+type SessionFactsAnswer = { stored: boolean; woke?: boolean };
+
 /** The RPC boundary of a push: a session object's facts, parsed before `owner` stores them. */
 const SessionFactsInput = Schema.Struct({
   publicId: Schema.String,
@@ -585,6 +603,14 @@ const REMOTE_TAIL_DEADLINE_MS = 15_000;
 
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
+
+/**
+ * How many attempts a stopped push gets (the first send and its resends, same seq and same wake)
+ * before the newer state it holds back is let through: a wake `owner` never confirms must not
+ * wedge the sidebar row on an old stop. The fresh push that follows shows what the session is
+ * doing now, and if it is still stopped it is a new push that wakes again.
+ */
+const REMOTE_FACTS_WAKE_ATTEMPTS = 5;
 
 /** Activity is read at most this often while the session runs (as owner's feed does). */
 const REMOTE_ACTIVITY_THROTTLE_MS = 2_000;
@@ -1216,11 +1242,21 @@ export class Agent extends DurableObject<Env> {
   private factsTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsSending = false;
   private factsPending = false;
+  /**
+   * The exact push that said the session stopped running, kept until `owner` confirms the wake
+   * its parent's `session_turn` wait is owed (`woke: true`). A resend carries the same `seq`, so
+   * `owner` stores nothing again; any newer change waits behind it.
+   */
+  private factsWakePending: SessionFacts | undefined;
+  /** Resends of `factsWakePending` so far; bounded so a wake that never lands frees the row. */
+  private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
   private factsRetryAt: number | undefined;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
   private factsGraph?: AbortController | undefined;
   private factsRunning: boolean | undefined;
+  /** One self-publication check in flight for a session `owner` never confirmed publishing. */
+  private healingPublication: Promise<void> | undefined;
   /** Its own live-doc watch: a step change while running is an activity change. */
   private factsActivityStop?: (() => void) | undefined;
   private factsActivityTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -1984,6 +2020,35 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * `owner` committed this session into its parent's children registry: only from here may it show
+   * its sidebar row. Idempotent: the adopted record is marked begun once and the push starts
+   * once; a retried spawn (or a later publish) calls it again harmlessly. `owner` calls it only.
+   */
+  published() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.sessionOnly();
+
+        const adopted = this.adopted;
+
+        if (adopted === undefined) return { error: "This object hosts no session yet" };
+
+        if (adopted.begun !== true) {
+          const begun: AdoptedSession = { ...adopted, begun: true };
+
+          yield* attempt("session.published.mark", () => this.ctx.storage.put(ADOPTED_KEY, begun));
+
+          this.adopted = begun;
+        }
+
+        this.startRemoteFacts();
+
+        return { ok: true as const, publicId: adopted.publicId };
+      }),
+    );
+  }
+
+  /**
    * One session object's facts, pushed by the object that hosts it (a session object calls this
    * on its own coalesced schedule). `owner` is the only writer of the sidebar, but it has no
    * conversation for a remote session, so the object sends the row it built from its own
@@ -1996,8 +2061,14 @@ export class Agent extends DurableObject<Env> {
    * and feed exactly as a local row change does, with the row projection the sidebar can apply
    * without a rebuild. Nothing here moves or deletes stored data: a refused push writes nothing,
    * and no path removes a fact.
+   *
+   * A push that says the child stopped running also owes its parent's `session_turn` wait a wake,
+   * and answers whether that step ran (`woke`). A resend of the same `seq` is not stored again and
+   * bumps nothing, but it runs the wake step again: the previous instance may have been cut off
+   * between the write and the wake. The waiter's commit requires the exact task that was waiting,
+   * so a wait woken by the first attempt cannot be woken or committed twice.
    */
-  async sessionFacts(input: SessionFacts): Promise<{ stored: boolean }> {
+  async sessionFacts(input: SessionFacts): Promise<SessionFactsAnswer> {
     this.ownerOnly();
     // A push is key-value work only: one batched get, one put. Counted by name here, not by SQL.
     this.rows.count("sessionFacts");
@@ -2042,12 +2113,31 @@ export class Agent extends DurableObject<Env> {
     const secrets = await this.titleSecrets();
     const facts = this.redactFacts(pushed, secrets);
 
+    // What a replay of this stopped push may wake, recorded in the same value and the same put
+    // (no extra I/O): the conversations with a wait on the child now (a registration still reading
+    // its children included), captured before the `owner`-clock instant it is stored at, and that
+    // instant. A wait registered later belongs to a later turn and is not completed by a replay
+    // of this one. Both are `owner`'s bookkeeping, never sent by the session object.
+    let wake: { wakeAt: number; wakeConversations: readonly string[] } | undefined;
+
+    if (facts.running !== true) {
+      const wakeConversations = await this.ciWaiter.remoteWaitConversations(publicId);
+
+      wake = { wakeAt: Date.now(), wakeConversations };
+    }
+
     // One facts value, in the canonical form, from the redacted push: the stored row and the deltas
     // published from it must name the same row, or a warm list would advance its version without
     // replacing the row. A chief-spawned worker's row is the delegation's, marker and all (see
-    // `chiefChildFacts`), applied to this one value so nothing can disagree with it.
+    // `chiefChildFacts`), applied to this one value so nothing can disagree with it. A stopped push
+    // also carries what a replay of it may wake.
     const canonical = chiefChildFacts(
-      { ...facts, publicId, row: { ...facts.row, id: publicId } },
+      {
+        ...facts,
+        publicId,
+        row: { ...facts.row, id: publicId },
+        ...(wake !== undefined && wake),
+      },
       parentId,
       chief?.session,
     );
@@ -2059,36 +2149,49 @@ export class Agent extends DurableObject<Env> {
 
     const saved = await this.remoteFacts.save(canonical);
 
-    if (!saved.stored) return { stored: false };
+    if (saved.stored) {
+      // The push itself proves a home exists: the list merge may trust the in-memory answer now,
+      // even on an instance that had not asked the routing gate yet.
+      this.homesRecorded = true;
 
-    // The push itself proves a home exists: the list merge may trust the in-memory answer now,
-    // even on an instance that had not asked the routing gate yet.
-    this.homesRecorded = true;
-
-    // A first push, or one that moved a badge (an archive, a pin): a warm sidebar has no row to
-    // replace, or its cached counts are no longer what a rebuild would give, so it is told to
-    // rebuild. Every other push is a row delta it can apply without refetching.
-    if (known === undefined || saved.counted) {
-      this.sessionsVersionBump("writer:remote_facts", [publicId]);
-    } else {
-      this.sessionsVersionBump(
-        "writer:remote_facts",
-        [publicId],
-        [remoteActivity(canonical)],
-        [remoteProjection(canonical, parentId, this.cachedListCounts())],
-      );
+      // A first push, or one that moved a badge (an archive, a pin): a warm sidebar has no row to
+      // replace, or its cached counts are no longer what a rebuild would give, so it is told to
+      // rebuild. Every other push is a row delta it can apply without refetching.
+      if (known === undefined || saved.counted) {
+        this.sessionsVersionBump("writer:remote_facts", [publicId]);
+      } else {
+        this.sessionsVersionBump(
+          "writer:remote_facts",
+          [publicId],
+          [remoteActivity(canonical)],
+          [remoteProjection(canonical, parentId, this.cachedListCounts())],
+        );
+      }
     }
 
     // A push that says the child stopped running is the one signal `owner` ever gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
-    // wakes. Every stored push that says so is handed over, whatever the last one said: a start and
-    // an end can be coalesced into one push, and a wait registered between two of them must still
-    // wake. The check is in memory: with no wait registered on the id nothing is read, written or
-    // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
-    // not fail the push: the facts are already stored.
-    if (!canonical.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
+    // wakes. Every push that says so is handed over, whatever the last one said: a start and an
+    // end can be coalesced into one push, and a wait registered between two of them must still
+    // wake. A resend (same seq, not stored again) hands it over too, because the previous attempt
+    // may have been cut off here; a stale push (a newer seq already stored) wakes nothing, since
+    // its stop has been superseded. With no wait registered on the id the check is in memory and
+    // nothing is read, written or sent. The wake is reported, never left to fail the push: the
+    // facts are already stored, and the session object resends this exact push until it is done.
+    // On a resend the cutoff and the eligible conversations are the ones stored with the push,
+    // not fresh ones: a wait registered since is watching a later turn and must keep waiting.
+    const current = saved.stored ? canonical : known;
 
-    return { stored: true };
+    if (facts.running || current === undefined || current.seq !== facts.seq)
+      return { stored: saved.stored };
+
+    try {
+      await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeConversations);
+
+      return { stored: saved.stored, woke: true };
+    } catch {
+      return { stored: saved.stored, woke: false };
+    }
   }
 
   /**
@@ -2154,26 +2257,34 @@ export class Agent extends DurableObject<Env> {
   /**
    * Wake the `session_turn` waits a parent registered on a remote child, if any, reading the
    * child's final state from the object hosting it (`read` is only asked when a wait exists). The
-   * waiter carries the wake in its own durable task; nothing here is stored.
+   * waiter carries the wake in its own durable task; nothing here is stored. A step that does not
+   * complete throws, so the caller can report it and the session object can resend the push; a
+   * step that completes with nothing to wake (no wait names the child, or the wait already moved
+   * on) returns normally.
+   *
+   * `cutoff` and `only` are what the stopped push was stored with: a wait registered after it,
+   * or a conversation that was not among the waits it named, belongs to a later turn and is left
+   * alone, so replaying the stop cannot complete the next turn's wait. Absent (a push stored
+   * before they existed) wakes whoever waits now, as it always did.
    *
    * A woken wait is a task this object has to run: `resume` starts it now, and the alarm is the
    * backstop if this instance goes away first (Pi's own task record is what makes it durable).
    */
-  private async wakeRemoteTurn(publicId: string) {
+  private async wakeRemoteTurn(publicId: string, cutoff?: number, only?: readonly string[]) {
     const woken = await this.ciWaiter.remoteTurnEnded({
       child: publicId,
       read: () => this.remoteStatus(publicId, 1).then(plainStatus),
+      ...(cutoff !== undefined && { cutoff }),
+      ...(only !== undefined && { only }),
     });
 
-    if (!woken) return false;
+    if (!woken) return;
 
     // A wake that found a wait: a status read of the child plus the waiter's commit, per wake.
     this.rows.count("remoteTurnEnded");
 
     this.harness.resume();
     await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
-
-    return true;
   }
 
   /**
@@ -2270,7 +2381,78 @@ export class Agent extends DurableObject<Env> {
       status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
         this.remoteStatus(publicId, lines, options),
       stop: (publicId) => this.stopRemote(publicId),
+      publish: (publicId) => this.publishRemote(publicId),
     };
+  }
+
+  /**
+   * Tell a session object its parent's children registry now holds it, so it may publish its
+   * sidebar row. `Coordination` calls this right after that commit (and a retried spawn whose
+   * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
+   * the sidebar.
+   *
+   * A rejection is the spawn's to report, never swallowed here: the child may have restarted
+   * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
+   * good. The retried spawn finds the recorded entry and publishes again, with the first prompt
+   * still admitted once under its request id. A missing home is the one case with nothing to tell:
+   * the recorded id names no object, so there is no row to publish.
+   *
+   * A child that is recorded but still unpublished also repairs itself: it asks `recordsChild` at
+   * its start and when its first run ends, so a parent that never retries is not left watching a
+   * session whose facts never arrive.
+   */
+  async publishRemote(publicId: string) {
+    this.ownerOnly();
+
+    // The registry hands back the id it recorded; only its canonical form names a home key.
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return;
+
+    const stub = await this.homeStub(id);
+
+    if (!stub) return;
+
+    const answer = await stub.published();
+
+    if ("error" in answer) throw new Error(answer.error);
+  }
+
+  /**
+   * Whether `owner`'s record of the parent's children registry holds `publicId`: the commit that
+   * makes a row a child `owner` can cancel or archive. A session object asks before publishing
+   * itself, so a publication that failed after that commit is repaired without a spawn retry,
+   * while a child that was never recorded stays hidden.
+   *
+   * It takes no caller identity and answers a boolean only: it is not a permission check, grants
+   * nothing, and never says who is asking. Its cost is one `Children` snapshot on `owner`, paid
+   * only on the repair path (an unpublished session at its start, on a status read, or at the end
+   * of a run) — never per push, and never by a published session. One recorded-parent read too.
+   */
+  async recordsChild(publicId: string) {
+    this.ownerOnly();
+
+    // Compared in the canonical form, so the id a link or an older record carries names the same
+    // registry entry as the one the spawn minted.
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return false;
+
+    const parentPublicId = await this.ctx.storage.get<string>(remoteParentKey(id));
+
+    if (parentPublicId === undefined) return false;
+
+    const parent = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(parentPublicId)),
+    );
+
+    if (parent === undefined) return false;
+
+    const state = await this.harness.snapshot(Children, parent.id, BACKGROUND_CONTEXT);
+
+    return Object.values(state?.children ?? {}).some(
+      (child) => canonicalSessionId(String(child.id)) === id,
+    );
   }
 
   /**
@@ -2931,7 +3113,6 @@ export class Agent extends DurableObject<Env> {
 
           if (recorded) {
             this.adopted = recorded;
-            this.startRemoteFacts();
 
             // The control plane retried the spawn: the same answer, and no second conversation.
             return recorded.spawnKey === input.spawnKey
@@ -3015,8 +3196,9 @@ export class Agent extends DurableObject<Env> {
             }),
           );
 
+          // Nothing is pushed from here: `owner` publishes the session after its parent's
+          // children registry holds it, so an object that only adopts cannot show a row.
           this.adopted = record;
-          this.startRemoteFacts();
 
           return { publicId: record.publicId, conversationId: String(conversation.id) };
         }),
@@ -3032,6 +3214,11 @@ export class Agent extends DurableObject<Env> {
    * first prompt's request id: a retried create rewrites the same workspace, tools and record and
    * the library admits the prompt once, so a spawn interrupted between any two steps converges on
    * one child with one first turn.
+   *
+   * It does not publish anything: `owner` calls `published` after the parent's children registry
+   * holds this session, and only then does the facts push start. A spawn that dies before that
+   * commit never pushes a row, so the sidebar cannot show a session the control plane has no child
+   * for; a retried spawn reaches this step with the same key and converges.
    */
   begin(input: BeginInput) {
     return Effect.runPromise(
@@ -3102,6 +3289,10 @@ export class Agent extends DurableObject<Env> {
             });
           }, BACKGROUND_CONTEXT),
         );
+
+        // Watch this session's runs from the first prompt, before `owner` publishes: a publication
+        // that failed after the registry commit is repaired when this first turn ends.
+        this.watchOwnRunsOnce();
 
         return { ok: true, publicId: adopted.publicId };
       }),
@@ -3206,6 +3397,10 @@ export class Agent extends DurableObject<Env> {
         const adopted = this.adopted;
 
         if (!adopted) throw new Error("This object hosts no session");
+
+        // A parent asking about a session it recorded but never saw publish gets it listed first:
+        // the registry commit precedes the publication, so `owner` can confirm the record here.
+        yield* attempt("session.status.heal", () => this.healPublication());
 
         const working = yield* attempt("session.status.working", () =>
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
@@ -3365,13 +3560,33 @@ export class Agent extends DurableObject<Env> {
   // ── A session object's facts for `owner`'s sidebar ──
 
   /**
-   * Start telling `owner` this session's facts: once, when the object starts (or adopts), and
-   * again from `remoteFactsChanged` at every point `owner` would bump its own list. Role `session`
-   * only: `owner` never pushes to itself, and a session object exists only once the setting has
-   * been used, so nothing here runs on an ordinary deployment.
+   * Start telling `owner` this session's facts: once, when it is published (or when a published
+   * object starts), and again from `remoteFactsChanged` at every point `owner` would bump its own
+   * list. Role `session` only: `owner` never pushes to itself, and a session object exists only
+   * once the setting has been used, so nothing here runs on an ordinary deployment.
    */
   private startRemoteFacts() {
     if (this.role !== "session" || this.adopted === undefined) return;
+
+    // A pull request this session opened before an eviction owes `owner` its claim, and `owner`
+    // keeps the first owner it recorded, so a repeat changes nothing. This runs on every start,
+    // before the publication gate: an object that restarted unpublished still resends it, as it
+    // did on main (a claim is not a sidebar fact and needs no `begun`).
+    void this.recoverPullOwned().catch(() => undefined);
+
+    // Until `owner` publishes it, this session has no row: the spawn died before the parent's
+    // children registry held it, so there is no child to cancel or archive, and a row here would
+    // be a ghost. `published` and a published object's restart are what start the push.
+    //
+    // A publication that failed after the registry commit is repaired here instead of waiting
+    // for a spawn retry the parent may never make: the run watcher below notices the first turn
+    // ending, and `healPublication` asks `owner` whether that commit happened.
+    if (this.adopted.begun !== true) {
+      this.watchOwnRunsOnce();
+      void this.healPublication();
+
+      return;
+    }
 
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
     // builds the facts now and only a newer `seq` is stored at the other end.
@@ -3381,12 +3596,15 @@ export class Agent extends DurableObject<Env> {
     // and resent once per instance, with the run key it was queued under.
     void this.recoverRunFailures().catch(() => undefined);
 
-    // So does a pull request this session opened before an eviction: `owner` is told who owns it.
-    void this.recoverPullOwned().catch(() => undefined);
+    this.watchOwnRunsOnce();
+  }
 
-    if (this.factsGraph !== undefined) return;
-
+  /** One task-graph watch per instance, whether or not this session has published yet. */
+  private watchOwnRunsOnce() {
     const adopted = this.adopted;
+
+    if (adopted === undefined || this.factsGraph !== undefined) return;
+
     const graph = (this.factsGraph = new AbortController());
 
     void this.watchOwnRuns(adopted.conversation, graph)
@@ -3394,6 +3612,49 @@ export class Agent extends DurableObject<Env> {
       .finally(() => {
         if (this.factsGraph === graph) this.factsGraph = undefined;
       });
+  }
+
+  /**
+   * Repair a publication `owner` never confirmed (its `published` RPC failed after the registry
+   * commit, or this object restarted before writing the mark): ask `owner` whether the parent's
+   * children registry holds this session, and publish it here if so. Never runs once begun, and at
+   * most one check is in flight. The cost is one small RPC and one parent-registry read, paid only
+   * by an unpublished session when it starts and when its first run ends; a failed check is retried
+   * at the next of those, and nothing is stored unless the record is there.
+   */
+  private healPublication(): Promise<void> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.begun === true) return Promise.resolve();
+
+    this.healingPublication ??= (async () => {
+      try {
+        if (!(await this.env.AGENT.getByName("owner").recordsChild(adopted.publicId))) return;
+
+        const current = this.adopted;
+
+        // A concurrent `published` won: it marked the record and started the push.
+        if (
+          current === undefined ||
+          current.publicId !== adopted.publicId ||
+          current.begun === true
+        )
+          return;
+
+        const begun: AdoptedSession = { ...current, begun: true };
+
+        await this.ctx.storage.put(ADOPTED_KEY, begun);
+
+        this.adopted = begun;
+        this.startRemoteFacts();
+      } catch {
+        // A check that could not be made is retried at the next start or run end.
+      } finally {
+        this.healingPublication = undefined;
+      }
+    })();
+
+    return this.healingPublication;
   }
 
   /**
@@ -3436,17 +3697,28 @@ export class Agent extends DurableObject<Env> {
   private setRemoteRunning(id: ConversationId, running: boolean) {
     if (this.factsRunning === running) return;
 
+    const ended = this.factsRunning === true;
     this.factsRunning = running;
 
     if (running) this.watchOwnActivity(id);
-    else this.stopOwnActivity();
+    else {
+      this.stopOwnActivity();
+
+      // A run that actually ended without this session having published: the registry commit
+      // precedes the publication, so `owner` can say by now whether the spawn's record landed.
+      // The watcher's first reading of an idle graph is not an end and asks nothing.
+      if (ended) void this.healPublication();
+    }
 
     this.remoteFactsChanged();
   }
 
   /** A change to the row, running state or activity: fold it into the next push. */
   private remoteFactsChanged() {
-    if (this.role !== "session" || this.adopted === undefined) return;
+    // Every row change in a session object comes through here, including the session metadata
+    // `begin` writes before its first prompt: none of it may publish a row before `owner` has
+    // recorded the session as a child. `published` starts the push once it has.
+    if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
 
@@ -3467,20 +3739,60 @@ export class Agent extends DurableObject<Env> {
    * Send one coalesced push: the row, the running state and the activity, latest build wins. A
    * push that fails leaves the facts pending and arms the object's alarm; a definitive refusal
    * (no home recorded for it) is not retried, because there is nothing to converge on.
+   *
+   * A push that says the session stopped running is only done once `owner` answers `woke: true`:
+   * `owner` may be evicted or fail between storing the facts and waking the parent's
+   * `session_turn` wait, and that wait would then sleep to its timeout. The exact push is kept and
+   * resent with the same `seq` from the alarm — `owner` stores no second row for it and wakes the
+   * one waiting task at most once — until it is confirmed or definitively refused. A newer change
+   * waits behind it, so the resend never overtakes the state it is confirming.
    */
   private async flushRemoteFacts() {
-    if (this.factsSending || !this.factsPending) return;
+    const resend = this.factsWakePending;
+
+    if (this.factsSending || (resend === undefined && !this.factsPending)) return;
 
     const adopted = this.adopted;
 
-    if (this.role !== "session" || adopted === undefined) return;
+    if (this.role !== "session" || adopted === undefined || adopted.begun !== true) return;
 
-    this.factsPending = false;
+    // A fresh build supersedes the pending flag; a resend leaves it for the change it is holding
+    // back to take the trailing edge once the wake is confirmed.
+    if (resend === undefined) this.factsPending = false;
+
     this.factsSending = true;
 
     let retry = false;
 
     try {
+      if (resend !== undefined) {
+        const answer = await this.sendRemoteFacts(resend);
+
+        // `woke` is absent only for a definitive answer (no home, or newer facts already stored):
+        // there is nothing to converge on. `false` is owner not having completed the wake.
+        if (answer.woke !== false) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+
+          return;
+        }
+
+        this.factsWakeAttempts += 1;
+
+        // Bounded: a wake `owner` never confirms must not hold the row on an old stop for ever.
+        // The fresh push after this window shows what the session is doing now, and a stopped
+        // one is a new push that wakes again.
+        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+          this.factsPending = true;
+        }
+
+        retry = true;
+
+        return;
+      }
+
       // A cold object has no sequence yet; a restart must not reuse one owner already dropped.
       this.factsSeq ??= (await this.ctx.storage.get<number>(REMOTE_FACTS_SEQ_KEY)) ?? 0;
 
@@ -3495,22 +3807,60 @@ export class Agent extends DurableObject<Env> {
       await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
       this.factsSeq = seq;
 
-      const result = await this.sendRemoteFacts({ ...facts, seq });
+      const pushed = { ...facts, seq };
+
+      // A stop's wake is owed from the moment the push is sent: `owner` may store it and then be
+      // evicted before answering, which rejects this RPC. Keeping the push before the await is
+      // what makes the retry replay the stop (and its wake) instead of a newer running state.
+      if (!pushed.running) {
+        this.factsWakePending = pushed;
+        this.factsWakeAttempts = 1;
+      }
+
+      const answer = await this.sendRemoteFacts(pushed);
 
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
       // lost push, so it is not retried.
-      if (result !== undefined && result.stored === false) return;
+      if (answer.stored === false) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
+
+        return;
+      }
+
+      if (pushed.running) return;
+
+      // The row is stored; a stop is done only once its wake is confirmed. Keep this exact push,
+      // same seq, so the resend cannot store a second row or bump the list again.
+      if (answer.woke === true) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
+      } else retry = true;
     } catch {
       retry = true;
       this.factsPending = true;
-      this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
-      await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+
+      // A rejected send is one attempt too: an unreachable `owner` must not hold the row for ever.
+      if (this.factsWakePending !== undefined) {
+        this.factsWakeAttempts += 1;
+
+        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+          this.factsWakePending = undefined;
+          this.factsWakeAttempts = 0;
+        }
+      }
     } finally {
       this.factsSending = false;
 
-      // A change that arrived while this push was building or sending goes out next. A failed
-      // push waits for the alarm instead of spinning.
-      if (this.factsPending && !retry) this.remoteFactsChanged();
+      if (retry) {
+        // The same alarm window a failed push already uses, coalesced behind any newer change.
+        this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+      } else if (this.factsPending) {
+        // A change that arrived while this push was building or sending goes out next. A failed
+        // push waits for the alarm instead of spinning.
+        this.remoteFactsChanged();
+      }
     }
   }
 
@@ -3518,7 +3868,7 @@ export class Agent extends DurableObject<Env> {
    * The one RPC a session object sends: its facts to `owner`. Its own method so the retry path
    * can be exercised without pretending the control plane is down through the RPC receiver.
    */
-  private sendRemoteFacts(facts: SessionFacts): Promise<{ stored: boolean }> {
+  private sendRemoteFacts(facts: SessionFacts): Promise<SessionFactsAnswer> {
     return this.env.AGENT.getByName("owner").sessionFacts(facts);
   }
 
@@ -6000,7 +6350,8 @@ export class Agent extends DurableObject<Env> {
     this.rows.scope("run", () => this.harness.resume());
 
     // A session object's one job beyond its own conversation: tell `owner` the row, running state
-    // and activity it cannot see. A no-op in `owner` and before an adoption.
+    // and activity it cannot see. A no-op in `owner`, before an adoption and before `owner`
+    // publishes the session (a published session's restart reads its record and starts it here).
     this.startRemoteFacts();
   });
 
