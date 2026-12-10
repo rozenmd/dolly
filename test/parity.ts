@@ -11,6 +11,7 @@ import { sessionObjectNameOf } from "./session-id";
 import { Snapshot } from "../src/transcript";
 import type { Agent } from "../src/agent";
 import { SavedSession } from "../src/session-contracts";
+import { NewSession } from "../src/models";
 import { headers, signIn } from "./session";
 import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
@@ -182,45 +183,94 @@ export class Home {
   }
 
   /**
-   * Start a session the way the web app does — `owner` mints it, either in `owner` itself (the
-   * session `POST /api/sessions` creates today) or, with the `web` switch on, in an object of its
-   * own (`createWebSession`) — then send a first message and wait for the run to end.
+   * Start a session the way the web app's composer does, then send the owner's first message.
    *
-   * `start` above spawns a worker, which the automations tool refuses by design; this is the other
-   * kind of session, the only one the owner types in, which the tool may act for.
+   * The local home runs it with the `web` switch off, so `owner` hosts the session; the object home
+   * turns that switch on, so the same call creates the session in an object of its own. The switch
+   * is `owner`'s own setting either way — a scenario cannot ask for a home.
+   *
+   * This branch creates the session through the creator the composer's route will call
+   * (`createSession`, or `createWebSession` for the object home): `POST /api/sessions` still hosts
+   * every session in `owner`. The signature and what a scenario sees are the route's, so a later
+   * change that wires the route to `createWebSession` replaces this body and nothing else.
+   *
+   * The first prompt is the owner's own words, not a spawn's briefing, so a web session has no
+   * parent: `parent` stays empty and nothing nests its row.
    */
-  async startWeb(content: string, options: { answer?: string } = {}): Promise<void> {
+  async startWeb(
+    content: string,
+    options: { body?: { readonly [key: string]: Schema.Json }; answer?: string } = {},
+  ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
+    // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
+    // one, which `prepare` left off — a scenario cannot choose a home any other way.
+    if (this.home === "session-object")
+      await this.owner.setSessionObjects(true, undefined, { web: true });
+
+    const body = Schema.decodeUnknownSync(NewSession)(options.body ?? {});
+
     if (this.home === "owner") {
-      const created = await this.owner.createSession({});
+      const created = await this.owner.createSession(body);
 
       if (!("id" in created))
         throw new Error(`owner refused to create a session: ${created.error}`);
 
       this.publicId = created.id;
-      // In `owner` the public id is also the conversation id `prompt` resolves.
-      this.localId = created.id;
       this.hosting = this.owner;
     } else {
+      // `createWebSession` takes the start's own fields and no workspace to join or worker
+      // settings: the route that will reach it resolves those itself, and a parity scenario starts
+      // a session with the owner's model unless it names one.
+      if (
+        body.workspaceId !== undefined ||
+        body.workerModel !== undefined ||
+        body.workerThinkingLevel !== undefined ||
+        body.workerSpeed !== undefined ||
+        body.workerAutoFallback !== undefined ||
+        body.workerFallbackModel !== undefined ||
+        body.workerFallbackThinkingLevel !== undefined ||
+        body.workerFallbackSpeed !== undefined
+      )
+        throw new Error("startWeb creates a web session from only its own model and workspace");
+
       const created = await this.owner.createWebSession({
         requestId: crypto.randomUUID(),
-        model: WEB_SESSION_MODEL,
+        model: body.model ?? WEB_SESSION_MODEL,
+        ...(body.thinkingLevel !== undefined && { thinkingLevel: body.thinkingLevel }),
+        ...(body.speed !== undefined && { speed: body.speed }),
+        ...(body.autoFallback !== undefined && { autoFallback: body.autoFallback }),
+        ...(body.workspace !== undefined && { workspace: body.workspace }),
       });
 
       if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
 
       this.publicId = created.publicId;
       this.hosting = env.AGENT.getByName(sessionObjectNameOf(created.publicId));
-      this.localId = String(
-        await runInDurableObject(
-          this.hosting,
-          // SAFETY: as in `start`: a session object's adoption record is its own `AdoptedSession`,
-          // and the conversation it names is a Pi conversation id.
-          (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
-        ),
-      );
     }
 
-    await this.prompt(content, options);
+    this.localId =
+      this.home === "owner"
+        ? String(
+            await runInDurableObject(this.owner, async (_, state) => {
+              const conversation = await state.storage.get(`session:${this.publicId}`);
+
+              if (conversation === undefined)
+                throw new Error(`owner holds no conversation for ${this.publicId}`);
+
+              return conversation;
+            }),
+          )
+        : String(
+            await runInDurableObject(
+              this.hosting,
+              // SAFETY: as in `start`: a session object's adoption record is its own `AdoptedSession`,
+              // and the conversation it names is a Pi conversation id.
+              (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
+            ),
+          );
+
+    await this.prompt(content, { answer: options.answer });
+
+    return { status: 201, body: { id: this.publicId } };
   }
 
   /** Send one more message to the session, through the object that hosts it. */
@@ -653,14 +703,10 @@ export async function prepare(home: ParityHome): Promise<void> {
     }),
   );
 
-  // The session-object home gets both creation paths this harness knows: worker spawns (`start`)
-  // and the web creation `startWeb` runs. A worker spawn needs no `web` switch, and the owner home
-  // keeps the setting off, as `POST /api/sessions` does today.
-  await ownerStub().setSessionObjects(
-    home === "session-object",
-    undefined,
-    home === "session-object" ? { web: true } : {},
-  );
+  // The session-object home keeps the worker spawns `start` runs on; `startWeb` turns the web
+  // creation's own switch on when a scenario starts one, so the owner home, and a scenario that
+  // only spawns, stay as `prepare` left them.
+  await ownerStub().setSessionObjects(home === "session-object");
 }
 
 /** The URL of a model request, or undefined for any other fetch (GitHub, MCP, an OAuth refresh). */
