@@ -434,7 +434,7 @@ it("with the setting off, a local child's failed run still tells its parent, and
   const parent = await createSession();
   const spawned = await spawnChild(parent, "A local child");
 
-  expect(await owner().sessionObjects()).toBe(false);
+  expect(await owner().sessionObjects()).toEqual({ enabled: false });
   expect(await owner().hasHomes()).toBe(false);
 
   await expect

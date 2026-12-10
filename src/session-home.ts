@@ -12,8 +12,9 @@ import {
  * and a session that has a home is served by its own object instead.
  *
  * `owner.hasHomes()` (agent.ts) is the programme's gate: false until something records a home, and
- * true for the rest of the object's life once one exists. Recording is behind a stored setting that
- * defaults to off (`sessionObjects()` / `setSessionObjects()` on `owner`, exposed as
+ * true for the rest of the object's life once one exists. Recording is behind the stored
+ * `settings:session-objects` setting, which defaults to off and may name an allowlist of parent
+ * sessions (`sessionObjects()` / `setSessionObjects()` on `owner`, exposed as
  * `GET|PUT /api/settings/session-objects` in index.ts); turning it off again only stops new homes,
  * so existing ones keep routing here.
  */
