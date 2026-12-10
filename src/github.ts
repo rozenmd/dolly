@@ -4324,7 +4324,9 @@ function makeGitHub(
               ref: Schema.String,
               repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
             }),
-            user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
+            // Optional: a caller that only needs the head (a review's currency check) must not
+            // start failing on a response that does not name the opener.
+            user: Schema.optional(Schema.NullOr(Schema.Struct({ login: Schema.String }))),
           }),
         ),
       ),
