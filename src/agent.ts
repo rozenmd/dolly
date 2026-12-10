@@ -486,7 +486,12 @@ import {
   readBorrowedMcp,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
-import { sessionDirKey, sessionDirRecord } from "./session-directory";
+import {
+  sessionDirKey,
+  sessionDirRecord,
+  type SessionDirRecord,
+  type SessionObjectHome,
+} from "./session-directory";
 import {
   canonicalSessionId,
   isLocalConversationId,
@@ -544,6 +549,13 @@ type AdoptedSession = {
   /** The control plane's idempotency key for the spawn: one key, one conversation. */
   spawnKey: string;
   conversation: ConversationId;
+  /**
+   * What kind of session this is, as the creation path that made it decided it (`SessionCreation`):
+   * recorded with the adoption, so a restart still knows it, and stated in every facts push so
+   * `owner` writes its directory record from this session's own answer (session-directory.ts). Absent
+   * on an object adopted before the kind travelled: a worker, the only kind there was.
+   */
+  kind?: SessionObjectKind;
   parentPublicId?: string;
   /**
    * `owner` committed this session into its parent's children registry and sent `published`, so it
@@ -561,6 +573,16 @@ export type AdoptInput = {
   spawnKey: string;
   model: string;
   thinkingLevel?: Effort;
+  /**
+   * What kind of session `owner` is creating here, as its creation path decided it
+   * (`SessionCreation`): recorded with the adoption and stated in the facts this object pushes, which
+   * is where the session's directory record takes its `kind` from (session-directory.ts).
+   *
+   * Optional for the rolling deploy, not for a parentless kind: an `owner` built before the kind
+   * travelled can call a newer object over this same RPC with no `kind`, and that object must still
+   * adopt. Such a session is a worker, the only kind there was when that `owner` was built.
+   */
+  kind?: SessionObjectKind;
   parentPublicId?: string;
   /**
    * How many spawn hops the parent is from a session the owner started, so this object's session is
@@ -609,6 +631,13 @@ const SessionFactsInput = Schema.Struct({
   running: Schema.Boolean,
   activity: Schema.optional(Schema.String),
   at: Schema.Number,
+  /**
+   * The kind the session states for itself, decoded leniently (`Unknown`): a value of any type, or a
+   * kind this build does not know, must not cost the push its row. `owner` decides below what it may
+   * keep of it (`statedSessionKind`), and stores nothing that does not narrow to a kind this build
+   * knows. Absent from an object that predates the field.
+   */
+  kind: Schema.optional(Schema.Unknown),
 });
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
@@ -625,6 +654,100 @@ type CreateChild = {
   requestId: string;
   workspace: RemoteChildConfig;
   mode: string;
+  depth: number;
+};
+
+/**
+ * What a worker's creation supplies to the one creator (`createSessionObject`): the spawn claim
+ * `owner` has written for a session object since they existed, the parent it spawns from, and the
+ * briefing `Coordination` built. The same shape a session object sends (session-remote.ts's `create`
+ * and `CreateChild` above); `createRemoteSession` turns it into a `SessionCreation`.
+ */
+type CreateRemoteSession = {
+  spawnKey: string;
+  parentPublicId: string;
+  model: string;
+  thinkingLevel?: string;
+  prompt: string;
+  /** The parent's task text hashed: what the durable claim compares (see `SessionCreation`). */
+  contentDigest?: string;
+  requestId: string;
+  workspace: RemoteChildConfig;
+  mode: string;
+  depth: number;
+};
+
+/**
+ * What a creation's claim must say, for the creator: the id it minted and the creator's task digest,
+ * which a retry with the same key is matched on. A kind stores whatever else its own retry needs
+ * beside those two.
+ */
+type SessionClaim = { publicId: string; contentDigest?: string };
+
+/**
+ * One session being created in an object of its own: the parts of that job the creator cannot
+ * derive, named by the creation path that knows them. Everything else — the public id it mints (or
+ * finds in its claim), the token in the config and the prompt that becomes that id, the branches its
+ * checkout may use, the adoption, the first turn — is the creator's.
+ *
+ * A new kind of session is a new value here, and the differences that matter are exactly these
+ * fields: what it is (`kind`), how its creation is claimed (`claimKey`, `claim`), the parent it is
+ * created for (`parent`), and what it is told and given (`prompt`, `config`). Its own PR widens
+ * `SessionObjectKind` (with the record's own union) and adds the creation path that builds the value;
+ * the creator, `owner`'s writes and the publication step do not learn about it.
+ */
+type SessionCreation = {
+  /**
+   * What kind of session this is, as session-directory.ts's record names it: recorded with its
+   * adoption, and stated by the object in its facts pushes, which is where its directory record
+   * takes the kind from. `owner` never assumes one.
+   */
+  kind: SessionObjectKind;
+  /** The idempotency key `adopt` and `begin` are deduplicated on: one key, one conversation. */
+  spawnKey: string;
+  /**
+   * The durable claim this creation is: read before it is written, so the same key from the same
+   * creator is the same session. It is also what the creator serialises on, so two concurrent
+   * creates for one key mint one session and the loser answers it.
+   */
+  claimKey: string;
+  /**
+   * What that claim stores, once `owner` knows the id: the record a retried create finds its session
+   * in. It must carry the id it minted, and the digest when the kind has one; a kind's own fields
+   * travel with them and are read back only by its own path.
+   */
+  claim: (publicId: PublicSessionId) => SessionClaim;
+  /**
+   * The parent this session reports to, recorded under `child-parent:<public id>`. Required: a
+   * session in its own object is created for a parent today, and a creation with no parent cannot
+   * work — `owner.sessionFacts` refuses a push whose id has no recorded `child-parent:`, so such a
+   * session would never get a row. The creation path that adds the first parentless kind makes this
+   * optional together with that facts path (and publishes the session itself: it is recorded in no
+   * parent's registry, so it has no registry commit to wait for — session-remote.ts's `publish`).
+   */
+  parent: string;
+  /**
+   * The first prompt this session is given, with REMOTE_CHILD_TOKEN where its own id goes: the
+   * creator resolves it with the id it minted (session-remote.ts's `resolveRemoteIds`).
+   */
+  prompt: string;
+  /** The model it runs on: configured on its conversation by the adoption. */
+  model: string;
+  thinkingLevel?: string;
+  /** The first prompt's idempotency key: the library admits one input per request id. */
+  requestId: string;
+  /** What the object writes into the new conversation and its workspace (`begin`). */
+  config: RemoteChildConfig;
+  /**
+   * The creator's own task text hashed, when the kind has one: the claim compares this, not the
+   * resolved briefing, so a retry with the same key and different content is refused.
+   */
+  contentDigest?: string;
+  /**
+   * The PARENT's spawn depth, so this session is one hop further out (`adopt` records the depth it
+   * starts from). Required for the same reason `parent` is: a creation always has a parent to count
+   * the hops from, and a parentless kind would bring its own answer with it.
+   */
   depth: number;
 };
 
@@ -990,21 +1113,105 @@ function chiefChildFacts(
 }
 
 /**
- * The directory record a session object's first facts push writes: its home from its public id, the
- * parent `owner` recorded in `child-parent:` when that is a public id, and `owner`'s instant at that
- * push — when the object first reported, not when the spawn was claimed (session-directory.ts).
+ * What a session in an object of its own can be, as its own record says it: the object-hosted half
+ * of `SessionDirRecord`'s `kind`, so a kind added to the record widens this with it. `web` is not
+ * one — a session `owner` hosts lives in `owner`.
  */
-function firstFactsDirectory(publicId: PublicSessionId, parent: string) {
+type SessionObjectKind = Extract<SessionDirRecord, { home: SessionObjectHome }>["kind"];
+
+/**
+ * The object-hosted kinds this build can write into a record, one entry per member of
+ * `SessionObjectKind`: the `satisfies` means a kind added to the record without an entry here fails
+ * to compile, instead of the new kind being silently recorded as the wrong one.
+ */
+const SESSION_OBJECT_KINDS = {
+  worker: true,
+} as const satisfies Readonly<Record<SessionObjectKind, true>>;
+
+/**
+ * The kind a session object's push states, when this build knows it, and undefined otherwise.
+ *
+ * A push is unauthenticated (Durable Object RPC carries no caller identity), so this is the one
+ * decision about what `owner` may keep from it: a kind this build knows is returned, and everything
+ * else — no kind at all (an object built before the field existed), a kind this build does not know
+ * (an object built for a kind this build predates), or a value that never parsed as a string — is
+ * undefined. The caller drops that from the value it stores and records the session as a worker, so
+ * no string an unauthenticated push chose is ever stored, and the row is kept either way.
+ *
+ * The value is already parsed as a string at the RPC boundary (`sessionFacts`); `Object.hasOwn`
+ * rather than `in` is what keeps a name like `toString` from being mistaken for a kind this build has.
+ */
+function statedSessionKind(kind: string | undefined): SessionObjectKind | undefined {
+  if (kind === undefined || !Object.hasOwn(SESSION_OBJECT_KINDS, kind)) return undefined;
+
+  // SAFETY: `Object.hasOwn` proves `kind` is one of this object's own keys, and the `satisfies` above
+  // makes those keys exactly `SessionObjectKind`'s members.
+  return kind as SessionObjectKind;
+}
+
+/**
+ * The directory record a session object's first facts push writes: its home from its public id, the
+ * kind that push stated when this build knows it (a worker otherwise, the only kind that can be
+ * silent about it), the parent `owner` recorded in `child-parent:` when that is a public id, and
+ * `owner`'s instant at that push — when the object first reported, not when the spawn was claimed
+ * (session-directory.ts).
+ */
+function firstFactsDirectory(
+  publicId: PublicSessionId,
+  parent: string,
+  kind: SessionObjectKind | undefined,
+) {
   const parentPublicId = parsePublicId(parent);
 
   return {
     publicId,
     record: sessionDirRecord({
       publicId,
-      kind: "worker",
+      kind: kind ?? "worker",
       ...(parentPublicId !== undefined && { parent: parentPublicId }),
       createdAt: Date.now(),
     }),
+  };
+}
+
+/**
+ * What a worker's claim stores, beside the two fields the creator reads back: the parent it spawned
+ * from, the model, and when it was claimed — the value this path has written since session objects
+ * existed, `spawn:<parent>:<key>` → this.
+ */
+type WorkerClaim = SessionClaim & {
+  parentPublicId: string;
+  model: string;
+  createdAt: number;
+};
+
+/**
+ * One worker's creation, as the one creator (`createSessionObject`) takes it: the claim `owner` has
+ * written for a spawn since session objects existed (`spawn:<parent>:<key>` → the id it minted, the
+ * parent's task digest and the model), the parent it spawns from, and the briefing `Coordination`
+ * built for it. The claim is the retry's record of the id it minted, so it is the same value this
+ * path has always written there.
+ */
+function workerCreation(input: CreateRemoteSession): SessionCreation {
+  return {
+    kind: "worker",
+    spawnKey: input.spawnKey,
+    claimKey: spawnKeyFor(input.parentPublicId, input.spawnKey),
+    claim: (publicId): WorkerClaim => ({
+      publicId,
+      ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
+      parentPublicId: input.parentPublicId,
+      model: input.model,
+      createdAt: Date.now(),
+    }),
+    parent: input.parentPublicId,
+    prompt: input.prompt,
+    model: input.model,
+    ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+    requestId: input.requestId,
+    config: input.workspace,
+    ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
+    depth: input.depth,
   };
 }
 
@@ -2362,7 +2569,29 @@ export class Agent extends DurableObject<Env> {
     // the object that persists the row, so it re-redacts every string with its current secrets
     // here rather than trusting the sender's list. Only a push that passed the home check costs it.
     const secrets = await this.titleSecrets();
-    const facts = this.redactFacts(pushed, secrets);
+
+    // The kind this build knows, if the push stated one: anything else is dropped from the value
+    // stored, so `owner` never keeps a string an unauthenticated push chose. That is also what keeps
+    // `redactFacts`' contract — every string a session object put in the push is masked — true for
+    // this field without masking it: the only value that can reach the stored facts is a kind this
+    // build knows ("worker" today), and no kind's name is secret text.
+    const { kind: stated, ...rest } = pushed;
+
+    // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
+    // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
+    // a string here is that boundary's second half — a kind that is not a string is no kind at all —
+    // and only a kind this build knows survives the narrowing after it.
+    const kind = statedSessionKind(
+      Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(stated)),
+    );
+
+    const facts = this.redactFacts(
+      {
+        ...rest,
+        ...(kind !== undefined && { kind }),
+      },
+      secrets,
+    );
 
     // What a replay of this stopped push may wake, recorded in the same value and the same put
     // (no extra I/O): the conversations with a wait on the child now (a registration still reading
@@ -2400,8 +2629,9 @@ export class Agent extends DurableObject<Env> {
 
     // The session's directory record, built only for the session's first push: a later push compares
     // `known` and does nothing else here. It rides the put that stores those facts, so a record never
-    // precedes the session it describes (session-directory.ts).
-    const directory = known === undefined ? firstFactsDirectory(publicId, parent) : undefined;
+    // precedes the session it describes, and its kind is the one this session stated for itself —
+    // narrowed above, so a kind this build cannot record is a worker (session-directory.ts).
+    const directory = known === undefined ? firstFactsDirectory(publicId, parent, kind) : undefined;
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
@@ -2852,6 +3082,12 @@ export class Agent extends DurableObject<Env> {
    * entry already exists calls it again), which is what keeps a begun-but-unrecorded child out of
    * the sidebar.
    *
+   * This is the parented creation path's publication step: every session in its own object is created
+   * with a parent (`SessionCreation.parent`), that parent recorded it, and this is how it is told. A
+   * session with no parent cannot be created today, which is why the registry check below is
+   * unconditional; the creation path that adds one changes that first, then publishes the session
+   * itself and makes `parent` optional (session-remote.ts's `publish`).
+   *
    * A rejection is the spawn's to report, never swallowed here: the child may have restarted
    * before writing its `begun` mark, and a spawn that returned success would leave it unlisted for
    * good. The retried spawn finds the recorded entry and publishes again, with the first prompt
@@ -2957,27 +3193,17 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Create a worker in its own session object: mint its public id, record its home and parent, adopt
-   * the conversation there, write its workspace and config, and deliver its first prompt.
-   *
-   * Idempotent on `spawnKey`, step by step, so a tool call retried after an eviction between any two
-   * of them converges on one child with one first turn: the spawn record and the home are one
-   * storage write, `adopt` and `begin` are idempotent on the same key, and the first prompt carries
-   * one request id. A permanently failed create leaves at most an empty session object and a home
-   * key behind (nothing is deleted, and they are what a retry repairs); the spawn record stays as
-   * the failure's own trace.
+   * The permit for one creation (its claim's key), plus the release its holder owes: the entry (and
+   * the map slot) is gone once no create for that key is in flight. Acquiring and releasing are
+   * synchronous, so a create starting after the last release gets a fresh permit rather than a
+   * deleted one.
    */
-  /**
-   * The permit for one spawn key, plus the release its holder owes: the entry (and the map slot) is
-   * gone once no create for that key is in flight. Acquiring and releasing are synchronous, so a
-   * create starting after the last release gets a fresh permit rather than a deleted one.
-   */
-  private remoteCreatePermit(spawnKey: string) {
-    let entry = this.remoteCreatePermits.get(spawnKey);
+  private remoteCreatePermit(claimKey: string) {
+    let entry = this.remoteCreatePermits.get(claimKey);
 
     if (entry === undefined) {
       entry = { permit: Semaphore.makeUnsafe(1), users: 0 };
-      this.remoteCreatePermits.set(spawnKey, entry);
+      this.remoteCreatePermits.set(claimKey, entry);
     }
 
     const held = entry;
@@ -2989,60 +3215,66 @@ export class Agent extends DurableObject<Env> {
       done: () => {
         held.users -= 1;
 
-        if (held.users === 0) this.remoteCreatePermits.delete(spawnKey);
+        if (held.users === 0) this.remoteCreatePermits.delete(claimKey);
       },
     };
   }
 
-  private createRemoteSession(input: {
-    spawnKey: string;
-    parentPublicId: string;
-    model: string;
-    thinkingLevel?: string;
-    prompt: string;
-    /** The parent's task text hashed: what the durable claim compares (see createRemoteChild). */
-    contentDigest?: string;
-    requestId: string;
-    workspace: RemoteChildConfig;
-    mode: string;
-    depth: number;
-  }): Promise<{ publicId: string } | { error: string }> {
+  /**
+   * The one creator for a session that lives in an object of its own, whatever created it: mint
+   * its public id (or find the one its claim already minted), write the claim with the home, the
+   * parent and the branches in one put, adopt the conversation in its object, and give it its first
+   * prompt. What differs between kinds is the `SessionCreation` handed in, and nothing else.
+   *
+   * The contract, in order, and what a crash between any two steps leaves:
+   *
+   * 1. one storage read of the claim. A create that already ran finds the id it minted and carries on
+   *    with that same session; a claim whose content digest disagrees with this create is refused and
+   *    writes nothing;
+   * 2. one storage put of the claim, `home:<public id>`, `child-parent:<public id>` (only for a
+   *    creation that has a parent), `child-branch:<public id>` and `homes:any`. This is the only
+   *    write that makes the session exist for `owner`, and it comes before anything in the session's
+   *    own object, so a crash after it leaves a session with no conversation and a home key: the
+   *    object `session-<public id>` is empty and a retry adopts into it;
+   * 3. `adopt` on that object: one conversation and one adoption record (which carries the kind),
+   *    idempotent on the spawn key. A crash after it leaves an adopted but begun-not session with no
+   *    first prompt: a retry finds the record and begins it;
+   * 4. `begin` on that object: the workspace, the tools, the title, the start record and the first
+   *    prompt, idempotent on the spawn key and the request id. A crash after it leaves a session with
+   *    one first turn and no parent registry entry, which pushes no row at all (`published` is the
+   *    step after that commit); a retry records it and publishes it without a second first turn.
+   *
+   * Nothing here publishes the session, and nothing is ever deleted on a failure: it becomes visible
+   * only when a parented kind's caller commits it into the parent's children registry and then calls
+   * `publishRemote`, which is what tells its object it may show its row. A create that dies at any
+   * step therefore leaves a session no sidebar lists.
+   */
+  private createSessionObject(
+    creation: SessionCreation,
+  ): Promise<{ publicId: string } | { error: string }> {
     this.ownerOnly();
 
-    // Serialised per spawn key: the key is read before it is written, so concurrent creates for one
-    // key would mint two children. The second waits, then finds the record and answers it. Creates
-    // for other keys run in parallel, so one slow child object delays only its own spawn.
-    const { permit, done } = this.remoteCreatePermit(
-      spawnKeyFor(input.parentPublicId, input.spawnKey),
-    );
+    // Serialised per claim: the key is read before it is written, so concurrent creates for one key
+    // would mint two sessions. The second waits, then finds the claim and answers it. Creates for
+    // other keys run in parallel, so one slow child object delays only its own creation.
+    const { permit, done } = this.remoteCreatePermit(creation.claimKey);
 
     return Effect.runPromise(
-      permit.withPermit(Effect.promise(() => this.createRemoteChild(input))),
+      permit.withPermit(Effect.promise(() => this.createSessionObjectNow(creation))),
     ).finally(done);
   }
 
-  private async createRemoteChild(input: {
-    spawnKey: string;
-    parentPublicId: string;
-    model: string;
-    thinkingLevel?: string;
-    prompt: string;
-    /** The parent's task text hashed: what the durable claim compares (see createRemoteChild). */
-    contentDigest?: string;
-    requestId: string;
-    workspace: RemoteChildConfig;
-    mode: string;
-    depth: number;
-  }): Promise<{ publicId: string } | { error: string }> {
-    const key = spawnKeyFor(input.parentPublicId, input.spawnKey);
-    const recorded = await this.ctx.storage.get<{ publicId: string; contentDigest?: string }>(key);
+  private async createSessionObjectNow(
+    creation: SessionCreation,
+  ): Promise<{ publicId: string } | { error: string }> {
+    const recorded = await this.ctx.storage.get<SessionClaim>(creation.claimKey);
 
     // A retried create keeps the id it minted, whatever its length: the home and the object's name
     // are already that id. The record is this object's own write of a minted id, so a value that is
-    // not a public id is not a stale id to replace: it is a record this spawn cannot be resumed
+    // not a public id is not a stale id to replace: it is a record this creation cannot be resumed
     // from.
     //
-    // A worker created in its own object is minted the 16-character form (`mintObjectSessionId`):
+    // A session created in its own object is minted the 16-character form (`mintObjectSessionId`):
     // its length alone says where it lives, so a later change can route without asking `owner` which
     // session it is. A 12-character id keeps meaning "minted for a session in `owner`".
     const publicId =
@@ -3050,15 +3282,16 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined) return { error: "The recorded spawn has no public session id" };
 
-    // The child's own id is only known now: the config and the briefing carry a token where their
-    // branch name goes (session-remote.ts), so both are resolved before the object reads them.
-    const config = resolveRemoteIds(input.workspace, publicId);
-    const prompt = resolveRemoteIds(input.prompt, publicId);
+    // The session's own id is only known now: the config and the first prompt carry a token where
+    // their branch name goes (session-remote.ts), so both are resolved before the object reads them.
+    const config = resolveRemoteIds(creation.config, publicId);
+    const prompt = resolveRemoteIds(creation.prompt, publicId);
 
-    // The branches this spawn handed the child: its own, its primary checkout's (its own, its
+    // The branches `owner` handed the session: its own, its primary checkout's (its own, its
     // parent's when the checkout is shared, or the one the spawn named), and every repository it
-    // inherits attached to that checkout, each of which has a branch of its own. Recorded with the
-    // home, so a claim is checked against what `owner` gave it rather than a name it supplies.
+    // inherits attached to that checkout, each of which has a branch of its own. The derivation is
+    // the same for every kind that is given a checkout, and it is recorded with the home, so a claim
+    // is checked against what `owner` gave it rather than a name it supplies.
     const assigned = [
       ...new Set(
         [
@@ -3069,32 +3302,26 @@ export class Agent extends DurableObject<Env> {
       ),
     ];
 
-    // The claim lives as long as the spawn does, while the parent's registry entry for the child can
-    // be pruned: a create that reuses the key for different content is the same conflict the
-    // registry answers, not a second child. It compares the parent's task text, not the briefing
+    // The claim lives as long as the session does, while the parent's registry entry for the child
+    // can be pruned: a create that reuses the key for different content is the same conflict the
+    // registry answers, not a second session. It compares the creator's task text, not the briefing
     // above: the briefing changes when the parent's checkout does, and replaying an unchanged
-    // request must still find its worker. A claim or a caller without a digest matches, as a
+    // request must still find its session. A claim or a caller without a digest matches, as a
     // registry entry without one does.
     if (
       recorded?.contentDigest !== undefined &&
-      input.contentDigest !== undefined &&
-      recorded.contentDigest !== input.contentDigest
+      creation.contentDigest !== undefined &&
+      recorded.contentDigest !== creation.contentDigest
     )
       return { error: "requestId already used with different content or model" };
 
-    // One write: which spawn this is, where the session lives, who its parent is, and the flag the
-    // routing gate reads. Everything after this point is idempotent, so a failure here leaves
-    // nothing an object can't be retried into.
+    // One write: which creation this is, where the session lives, who its parent is, the branches it
+    // was handed and the flag the routing gate reads. Everything after this point is idempotent, so
+    // a failure here leaves nothing an object can't be retried into.
     await this.ctx.storage.put({
-      [key]: {
-        publicId,
-        ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
-        parentPublicId: input.parentPublicId,
-        model: input.model,
-        createdAt: Date.now(),
-      },
+      [creation.claimKey]: creation.claim(publicId),
       [homeKey(publicId)]: sessionObjectName(publicId),
-      [remoteParentKey(publicId)]: input.parentPublicId,
+      [remoteParentKey(publicId)]: creation.parent,
       [childBranchKey(publicId)]: assigned,
       [HOMES_KEY]: true,
     });
@@ -3105,21 +3332,22 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = await stub.adopt({
       publicId,
-      spawnKey: input.spawnKey,
-      model: input.model,
-      ...(input.thinkingLevel !== undefined && {
-        thinkingLevel: normalizeEffort(input.model, input.thinkingLevel),
+      spawnKey: creation.spawnKey,
+      model: creation.model,
+      ...(creation.thinkingLevel !== undefined && {
+        thinkingLevel: normalizeEffort(creation.model, creation.thinkingLevel),
       }),
-      parentPublicId: input.parentPublicId,
-      parentDepth: input.depth,
+      kind: creation.kind,
+      parentPublicId: creation.parent,
+      parentDepth: creation.depth,
     });
 
     if ("error" in adopted)
       return { error: adopted.error ?? "The session object refused the adoption" };
 
     const begun = await stub.begin({
-      spawnKey: input.spawnKey,
-      requestId: input.requestId,
+      spawnKey: creation.spawnKey,
+      requestId: creation.requestId,
       prompt,
       config,
     });
@@ -3128,6 +3356,19 @@ export class Agent extends DurableObject<Env> {
       return { error: begun.error ?? "The session object refused its first prompt" };
 
     return { publicId };
+  }
+
+  /**
+   * Create a worker in its own session object: the one creation path this pull request has, as the
+   * `SessionCreation` the creator above runs. Its claim is the spawn record `owner` has written since
+   * session objects existed (`spawn:<parent>:<key>` → the id it minted, the parent's task digest and
+   * the model), and its parent is the session that spawned it, whose children registry must hold it
+   * before it may publish (session-remote.ts's `publish`).
+   */
+  private createRemoteSession(
+    input: CreateRemoteSession,
+  ): Promise<{ publicId: string } | { error: string }> {
+    return this.createSessionObject(workerCreation(input));
   }
 
   /** The home object serving a recorded public id, or undefined when no spawn minted one. */
@@ -3857,7 +4098,11 @@ export class Agent extends DurableObject<Env> {
           if (recorded) {
             this.adopted = recorded;
 
-            // The control plane retried the spawn: the same answer, and no second conversation.
+            // The control plane retried the spawn: the same answer, and no second conversation. The
+            // kind is whatever the FIRST adoption recorded and never changes here: this record holds
+            // it for good, so a retry cannot rename what the session is. An object first adopted by
+            // a build that predates the field has none, and it is a worker — the only kind there was
+            // (session-directory.ts).
             return recorded.spawnKey === input.spawnKey
               ? { publicId: recorded.publicId, conversationId: String(recorded.conversation) }
               : { error: `This object already hosts ${recorded.publicId}` };
@@ -3923,6 +4168,7 @@ export class Agent extends DurableObject<Env> {
             publicId,
             spawnKey: input.spawnKey,
             conversation: conversation.id,
+            ...(input.kind !== undefined && { kind: input.kind }),
             ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
           };
 
@@ -5039,6 +5285,11 @@ export class Agent extends DurableObject<Env> {
       row: built.row,
       running: built.row.running === true,
       at: Date.now(),
+      // What this session is, as its creation decided it: one field of the value the push already
+      // stores, so `owner` writes the directory record from this session's own answer and the push
+      // costs no storage operation more than it did (session-directory.ts). An object that adopted
+      // before the kind travelled states none, and `owner` reads that as the worker it is.
+      ...(adopted.kind !== undefined && { kind: adopted.kind }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)

@@ -229,6 +229,12 @@ export interface RemoteSessions {
    * this is the separate second half): the session may publish its sidebar row. Called right after
    * the commit, and again by a retried spawn whose registry entry already exists, so a child that
    * began but was never recorded never appears and a recorded one converges. Idempotent.
+   *
+   * This is the parented creation path's step, and it is why `owner` refuses to publish a session no
+   * parent's registry holds (agent.ts's `publishRemote`). A session with no parent cannot be created
+   * today — `owner.sessionFacts` refuses a push whose id has no recorded `child-parent:`, so it would
+   * never get a row — and the creation path that adds one changes that path first, publishes the
+   * session itself, and only then makes `SessionCreation.parent` optional.
    */
   publish(publicId: string): Promise<void>;
 }

@@ -1471,7 +1471,7 @@ describe("Worker routes through a real Agent object", () => {
   /**
    * Record a remote session's home and its first facts, as a spawn does: the home, the parent it
    * reports to and the gate's flag in one write, then the push its object makes from its own
-   * conversation (agent.ts's `createRemoteChild` and `sessionFacts`). Used by the row test, which
+   * conversation (agent.ts's `createSessionObject` and `sessionFacts`). Used by the row test, which
    * reads what that push stored.
    */
   const recordHome = async (
