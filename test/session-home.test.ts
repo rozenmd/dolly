@@ -128,6 +128,29 @@ function answers(name: string, homes: Homes, served: Served[]) {
 
       return { aborted: id };
     },
+    // The child registry is the parent's own document, so these answer in whichever object hosts
+    // the parent: a homed session's routes reach its home, and a session without one reaches
+    // `owner`, exactly as before.
+    children: async () => {
+      record("children");
+
+      return { children: [], total: 0, running: 0 };
+    },
+    spawnChild: async () => {
+      record("spawnChild");
+
+      return { id: "90003", model: "openai/gpt", url: "/session/90003" };
+    },
+    sendChild: async () => {
+      record("sendChild");
+
+      return { id: "90003", status: "sent" };
+    },
+    childStatus: async () => {
+      record("childStatus");
+
+      return { id: "90003", state: "done", title: "A child", text: "…" };
+    },
     // Left on `owner`: these need state a session object doesn't serve yet, and the routes refuse a
     // homed session before reaching them. For a session without a home they answer as today.
     updateSession: async () => {
@@ -138,18 +161,6 @@ function answers(name: string, homes: Homes, served: Served[]) {
     },
     configureSession: async () => {
       record("configureSession");
-    },
-    children: async () => {
-      record("children");
-    },
-    spawnChild: async () => {
-      record("spawnChild");
-    },
-    sendChild: async () => {
-      record("sendChild");
-    },
-    childStatus: async () => {
-      record("childStatus");
     },
     sessionRow: async () => {
       record("sessionRow");
@@ -844,15 +855,6 @@ const refusedRoutes = [
   ["PUT", "/api/sessions/:id/title", { title: "Renamed" }, 404],
   ["PUT", "/api/sessions/:id/settings", { speed: "fast" }, 404],
   ["POST", "/api/sessions/:id/workspace", { action: "status" }, 409],
-  ["GET", "/api/sessions/:id/children", undefined, 404],
-  ["POST", "/api/sessions/:id/children", { content: "hello", requestId: crypto.randomUUID() }, 404],
-  [
-    "POST",
-    "/api/sessions/:id/children/:childId/messages",
-    { content: "hello", requestId: crypto.randomUUID() },
-    404,
-  ],
-  ["GET", "/api/sessions/:id/children/:childId", undefined, 404],
   ["POST", "/api/sessions/:id/queue/:submissionId/steer", undefined, 404],
   ["POST", "/api/sessions/:id/queue/:submissionId/interrupt", undefined, 404],
   ["DELETE", "/api/sessions/:id/queue/:submissionId", undefined, 404],
@@ -878,6 +880,10 @@ const servedRoutes = [
   ["POST", "/api/sessions/:id/messages"],
   ["POST", "/api/sessions/:id/abort"],
   ["GET", "/api/sessions/:id/events"],
+  ["GET", "/api/sessions/:id/children"],
+  ["POST", "/api/sessions/:id/children"],
+  ["POST", "/api/sessions/:id/children/:childId/messages"],
+  ["GET", "/api/sessions/:id/children/:childId"],
 ] as const;
 
 /**
@@ -985,6 +991,55 @@ describe("routes that still live on owner", () => {
     }
 
     // A homed session was never confused with these: `owner` answered each of its own routes.
+    expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
+  });
+});
+
+describe("the child registry is served where the parent lives", () => {
+  beforeEach(() => resetSessionHomesForTests());
+
+  const spawn = () => ({
+    method: "POST",
+    body: JSON.stringify({ content: "hello", requestId: crypto.randomUUID() }),
+    headers: { "Content-Type": "application/json" },
+  });
+
+  it("serves a homed session's children from its own object", async () => {
+    const { env, served } = fakeAgent(new Homes().record("90001"));
+
+    expect((await call(env, "/api/sessions/90001/children")).status).toBe(200);
+    expect((await call(env, "/api/sessions/90001/children", spawn())).status).toBe(202);
+    expect((await call(env, "/api/sessions/90001/children/90003/messages", spawn())).status).toBe(
+      202,
+    );
+    expect((await call(env, "/api/sessions/90001/children/90003")).status).toBe(200);
+
+    // The parent's registry is its own document: every one of them reached the object that hosts
+    // the parent, never `owner`'s colliding local conversation.
+    expect(served.map(({ object }) => object)).toEqual([
+      "session-90001",
+      "session-90001",
+      "session-90001",
+      "session-90001",
+    ]);
+    expect(served.map(({ operation }) => operation)).toEqual([
+      "children",
+      "spawnChild",
+      "sendChild",
+      "childStatus",
+    ]);
+  });
+
+  it("serves them from owner, unchanged, for a session without a home", async () => {
+    const { env, served } = fakeAgent(new Homes());
+
+    expect((await call(env, "/api/sessions/90001/children")).status).toBe(200);
+    expect((await call(env, "/api/sessions/90001/children", spawn())).status).toBe(202);
+    expect((await call(env, "/api/sessions/90001/children/90003/messages", spawn())).status).toBe(
+      202,
+    );
+    expect((await call(env, "/api/sessions/90001/children/90003")).status).toBe(200);
+
     expect(new Set(served.map(({ object }) => object))).toEqual(new Set(["owner"]));
   });
 });

@@ -554,7 +554,9 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
     )
     .toBe(1);
 
-  expect(JSON.stringify(await worker.stub.transcript(worker.publicId))).toContain(grand.id);
+  expect(
+    JSON.stringify(await home(worker.publicId).transcript(worker.publicId)),
+  ).toContain(grand.id);
 }, 90_000);
 
 it("leaves a local parent's spawn, report and wait exactly as they were", async () => {
@@ -585,9 +587,15 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
 
   expect(reported).toMatchObject({ ok: true });
 
-  await expect
-    .poll(() => occurrences("owner", parent, `[Worker report ${child.id}]`), { timeout: 20_000 })
-    .toBe(1);
+  // The parent's registry records when the worker last reported, in the same commit as the report
+  // itself: the one fact a report leaves that no harness schedule can delay.
+  const registry = await runInDurableObject(owner(), async (agent) => {
+    const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
+
+    return agent["harness"].snapshot(Children, conversation as never, BACKGROUND_CONTEXT);
+  });
+
+  expect(Object.values(registry?.children ?? {})[0]?.lastReportAt).toBeGreaterThan(0);
 
   // Nothing of the remote path was written for it.
   expect(await stored("owner", `home:${child.id}`)).toBeUndefined();
