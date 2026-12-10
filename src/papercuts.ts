@@ -177,10 +177,8 @@ const reportWords = (message: string) => new Set(message.toLowerCase().match(/\p
 /**
  * The version of {@link papercutSignature}. Raising it recomputes the signatures of open entries
  * once, at the next start, so groups made by an older algorithm merge or split as the new one says.
- * 5: a token of a minted public-id length (12 or 16 characters, session-id.ts) is `<id>` whether or
- * not it carries a digit.
  */
-export const SIGNATURE_VERSION = 5;
+export const SIGNATURE_VERSION = 4;
 
 /**
  * A page's serialized budget. Tool results past 50 KiB are cut, which would drop `more` and
@@ -1786,60 +1784,24 @@ function program(command: string) {
   return word === undefined ? "" : (word.replace(/["'`]/g, "").split("/").at(-1) ?? "");
 }
 
-/**
- * A token of exactly one of the lengths a public session id is minted at (session-id.ts): 12
- * characters for a session hosted in `owner`, 16 for one hosted in its own object, over `0-9a-z`.
- * All digits is not a public id (an all-digit string is a conversation id everywhere), so a
- * digit-only token of a minted length is left to the `<n>` rule below.
- */
-const MINTED_ID_TOKEN = /\b(?=[0-9a-z]*[a-z])[0-9a-z]{12}\b|\b(?=[0-9a-z]*[a-z])[0-9a-z]{16}\b/g;
-
-/**
- * Whether a token of a minted length reads as a word rather than as a random id: all letters, three
- * vowels or more, and no four consonants in a row — the shape English words have and a NanoID almost
- * never does. A failure line says what failed in words, and a real one already carries a 12-letter
- * word in this repository's own fixture (`... missing clientid or clientsecret`), so a token that
- * reads as a word is left alone while one with a digit in it is an id whatever else it looks like.
- * The cost falls on the other side: an all-letter id that happens to read like a word stays literal,
- * so its repeats count as separate entries — visible and recoverable — where swallowing a word
- * would merge unrelated failures for good.
- */
-function wordlike(token: string): boolean {
-  if (!/^[a-z]+$/.test(token)) return false;
-
-  const vowels = token.match(/[aeiou]/g)?.length ?? 0;
-
-  return vowels >= 3 && !/[bcdfghjklmnpqrstvwxz]{4}/.test(token);
-}
-
 /** Strip what varies between repeats of the same failure: times, ids, hashes, paths, numbers. */
 export function normalizeSignatureLine(line: string) {
-  return (
-    line
-      .toLowerCase()
-      .replace(
-        /\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?/g,
-        "<time>",
-      )
-      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g, "<time>")
-      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/g, "<url>")
-      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<id>")
-      .replace(/(?:~|\.{1,2})?(?:\/[\w@.+-]+){2,}\/?|\b[\w@.+-]+(?:\/[\w@.+-]+)+\/?/g, "<path>")
-      // A public session id of either minted length is `<id>`, digit or not, so an all-letter NanoID
-      // normalises too. Two limits keep this from emptying ordinary words out of the line: the token
-      // has to be exactly 12 or 16 characters (the lengths a session id is minted at, rather than
-      // "eight or more mixed characters"), and one that reads as a word is left to the words. An
-      // exact minted length is also a stronger signal than "some characters are hex", so a
-      // 12-character abbreviated commit reads `<id>` rather than `<hash>`; neither name is read back
-      // and both collapse the token, so that only decides which entries group.
-      .replace(MINTED_ID_TOKEN, (token) => (wordlike(token) ? token : "<id>"))
-      .replace(/\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, "<hash>")
-      .replace(/\b(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}\b/g, "<id>")
-      .replace(/\d+(?:\.\d+)*/g, "<n>")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 160)
-  );
+  return line
+    .toLowerCase()
+    .replace(
+      /\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?/g,
+      "<time>",
+    )
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g, "<time>")
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/g, "<url>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<id>")
+    .replace(/(?:~|\.{1,2})?(?:\/[\w@.+-]+){2,}\/?|\b[\w@.+-]+(?:\/[\w@.+-]+)+\/?/g, "<path>")
+    .replace(/\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, "<hash>")
+    .replace(/\b(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}\b/g, "<id>")
+    .replace(/\d+(?:\.\d+)*/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
 }
 
 /**
