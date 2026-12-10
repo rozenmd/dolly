@@ -297,6 +297,8 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
 
         const current = yield* owner;
 
+        // Write-once: the first sign-in claims the owner, and every later one must match it. A
+        // session object's memoized commit identity relies on the claim never changing.
         if (Option.isNone(current))
           yield* attempt("auth.owner.save", () =>
             storage.put("auth:owner", { id: user.id, login: user.login }),

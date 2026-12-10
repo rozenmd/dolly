@@ -9,7 +9,9 @@ import {
   type RowsReport,
   type RowsTotals,
 } from "../src/rows-meter";
-import { resetSessionHomesForTests, sessionObjectName } from "../src/session-home";
+import { resetSessionHomesForTests } from "../src/session-home";
+import type { PublicSessionId } from "../src/session-id";
+import { sessionObjectNameOf } from "./session-id";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 import { headers, signIn } from "./session";
 
@@ -25,13 +27,13 @@ import { headers, signIn } from "./session";
 
 const owner = () => env.AGENT.getByName("owner");
 
-const sessionObject = (publicId: string) => env.AGENT.getByName(sessionObjectName(publicId));
+const sessionObject = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
 
 /** Record a home for `publicId`, as `owner`'s spawn does, and turn the gate's flag on. */
 async function recordHome(publicId: string, parent = "90001") {
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
-      [`home:${publicId}`]: sessionObjectName(publicId),
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
       [remoteParentKey(publicId)]: parent,
       "homes:any": true,
     }),
@@ -182,7 +184,7 @@ it("totals owner and its session objects, newest first, with each failure listed
   await runInDurableObject(owner(), async (agent) => {
     const answer = agent["sessionRows"].bind(agent);
 
-    agent["sessionRows"] = async (id: string, hours: number, at: number) =>
+    agent["sessionRows"] = async (id: PublicSessionId, hours: number, at: number) =>
       id === failed ? { id, error: "the object did not answer" } : answer(id, hours, at);
   });
 
@@ -239,7 +241,7 @@ it("lists a session object that never answers, instead of waiting for it for eve
   await runInDurableObject(owner(), async (agent) => {
     const totals = agent["sessionTotals"].bind(agent);
 
-    agent["sessionTotals"] = (id: string, hours: number, at: number) =>
+    agent["sessionTotals"] = (id: PublicSessionId, hours: number, at: number) =>
       id === hung ? new Promise(() => {}) : totals(id, hours, at);
   });
 
@@ -331,6 +333,8 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
   await owner().sessionFacts(pushed);
   await owner().sessionFacts(pushed);
   await owner().ownerSecrets();
+  await owner().ownerGitHub();
+  await owner().ownerCoauthor();
   await owner().ownerRefreshCredential("openai");
   await owner().ownerClaudeTransport();
   await owner().ownerPapercut({ action: "toolFailures", options: {} });
@@ -346,6 +350,8 @@ it("counts the key-value and RPC work a session object costs owner", async () =>
   // The two refused pushes and every owner-services RPC, in the same report as the rows.
   expect(calls["sessionFacts"]).toBe(2);
   expect(calls["ownerServices.secrets"]).toBe(1);
+  expect(calls["ownerServices.github"]).toBe(1);
+  expect(calls["ownerServices.coauthor"]).toBe(1);
   expect(calls["ownerServices.refresh"]).toBe(1);
   expect(calls["ownerServices.claudeTransport"]).toBe(1);
   expect(calls["ownerServices.papercut"]).toBe(1);
@@ -457,7 +463,7 @@ it("reads one UTC hour across every object in the aggregate", async () => {
     const seen: number[] = [];
     const answer = agent["sessionRows"].bind(agent);
 
-    agent["sessionRows"] = async (id: string, hours: number, at: number) => {
+    agent["sessionRows"] = async (id: PublicSessionId, hours: number, at: number) => {
       seen.push(at);
 
       return answer(id, hours, at);

@@ -12,7 +12,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
 import { mockFetch } from "./titles";
-import { homeKey, sessionObjectName } from "../src/session-home";
+import { mintPublicId, sessionObjectName, type PublicSessionId } from "../src/session-id";
+import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { NOT_IN_A_SESSION } from "../src/owner-services";
 import { sessionMetadataKey } from "../src/model-defaults";
@@ -236,7 +237,7 @@ const CHILD_TOOLS: ReadonlySet<string> = new Set([
 const owner = () => env.AGENT.getByName("owner");
 
 /** A session object whose public ID this test minted, as `owner` would. */
-function spawned(publicId: string = crypto.randomUUID()) {
+function spawned(publicId: PublicSessionId = mintPublicId()) {
   const name = sessionObjectName(publicId);
 
   return { publicId, name, stub: env.AGENT.getByName(name) };
@@ -420,6 +421,20 @@ it("adopts exactly one conversation, idempotent on its spawn key", async () => {
   expect(
     await refusal(owner().adopt({ publicId: crypto.randomUUID(), spawnKey, model: MODEL })),
   ).toContain("session object only");
+}, 20_000);
+
+it("resolves its own public ID in any case, and only that one", async () => {
+  const { publicId, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const lower = await stub.transcript(publicId);
+
+  expect(lower).toBeDefined();
+  // The same conversation, however the id was written: every comparison and stored key is canonical.
+  expect(await stub.transcript(publicId.toUpperCase())).toBe(lower);
+  // Anything that is not this session's id still names nothing here.
+  expect(await stub.transcript(mintPublicId())).toBeUndefined();
 }, 20_000);
 
 it("runs a prompt to a final answer on the owner's credential, keeping no secret of its own", async () => {
@@ -656,7 +671,7 @@ it("redacts a transcript it serves against the owner's secrets", async () => {
 });
 
 it("answers which object hosts a public session ID, and nothing else", async () => {
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
 
   expect(await owner().homeOf(publicId)).toBeUndefined();
 
@@ -1326,7 +1341,7 @@ it("redacts the owner's MCP header values in a worker's title and in the row own
 
 it("redacts every free-text field of a session row owner stores", async () => {
   const secret = "field-secret-value";
-  const publicId = crypto.randomUUID();
+  const publicId = mintPublicId();
   const now = Date.now();
 
   await runInDurableObject(owner(), (_, state) =>
@@ -1747,4 +1762,142 @@ it("stops serving a private conversation's cursor pages once its account is revo
   expect(second.ok).toBe(false);
 
   if (!second.ok) expect(second.message).toContain("GitHub repository owner is not allowed");
+});
+
+it("borrows the commit identity once for repeated shell environments", async () => {
+  await connectOwnerApp();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("auth:owner", { id: 42, login: "example" }),
+  );
+
+  mockFetch(async (input) => {
+    if (new URL(String(input)).pathname.startsWith("/users/")) return Response.json({ id: 99 });
+
+    throw new Error("a shell environment needs no model request");
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  const first = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["agentGitEnv"](),
+  );
+
+  const second = await runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["agentGitEnv"](),
+  );
+
+  expect(second).toEqual(first);
+
+  const calls = await runInDurableObject(owner(), (agent) => agent["rows"].snapshot().calls);
+
+  // The App snapshot is cached and the identity is memoized: two shell environments, one of each
+  // RPC, not one per command.
+  expect(calls["ownerServices.github"]).toBe(1);
+  expect(calls["ownerServices.coauthor"]).toBe(1);
+});
+
+it("drops a borrowed App key it cannot reduce", async () => {
+  // A stored App that no longer decodes must not be lent with its secrets intact.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "github:connected": {
+        app: { id: "not-a-number", pem: "unreduced", webhook_secret: WEBHOOK_SECRET },
+      },
+      "github:webhook": { secret: WEBHOOK_SECRET },
+    }),
+  );
+
+  const { stub } = spawned();
+  const lent = await owner().ownerGitHub();
+
+  expect(lent).not.toHaveProperty("github:connected");
+  expect(lent).not.toHaveProperty("github:webhook");
+  expect(JSON.stringify(lent)).not.toContain(WEBHOOK_SECRET);
+  expect(await stub.githubStatus()).toEqual({ connected: false });
+});
+
+it("keeps a revoked account's private names in the session object's guard", async () => {
+  await connectOwnerApp();
+  await owner().githubConfigureAccounts({ accounts: ["example", "another-owner"] });
+
+  const posted: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const token = new Headers(init?.headers).get("authorization");
+
+    if (path === "/app/installations")
+      return Response.json([
+        { id: 7, account: { login: "example" } },
+        { id: 8, account: { login: "another-owner" } },
+      ]);
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: path.includes("/7/") ? "example-token" : "another-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    // Each installation lists only its own account's repositories, as GitHub does.
+    if (path === "/installation/repositories")
+      return Response.json({
+        repositories: token?.includes("another-token")
+          ? [{ full_name: "another-owner/handbook", private: true, visibility: "internal" }]
+          : [{ full_name: repository, private: false, visibility: "public" }],
+      });
+
+    if (path === `/repos/${repository}`)
+      return Response.json({ default_branch: "main", private: false });
+
+    if (init?.method === "POST") {
+      posted.push(path);
+
+      return Response.json(
+        { number: 49, html_url: "https://github.com/example/project/pull/49" },
+        { status: 201 },
+      );
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // Warm the session object's visibility list while another-owner is still allowed.
+  const available = await stub.githubRepositories(true);
+
+  if (!("repositories" in available)) throw new Error(`listing failed: ${available.error}`);
+
+  expect(available.repositories.map((entry) => entry.fullName)).toContain("another-owner/handbook");
+
+  await owner().githubConfigureAccounts({ accounts: ["example"] });
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const borrowed = agent["borrowedGitHub"];
+
+    if (borrowed === undefined) throw new Error("a session object borrows the App state");
+
+    await borrowed.refresh();
+  });
+
+  // Revoking the account must not make its internal repository safe to name in a public PR.
+  const refused = await stub.githubExecute({
+    operation: {
+      action: "open_pull_request",
+      repository,
+      branch: "dolly/session-1",
+      base: "main",
+      title: "Speed up checkouts",
+      body: "Copied from another-owner/handbook.",
+    },
+  });
+
+  expect(refused).toMatchObject({ ok: false, code: "names_private_repository" });
+  expect(posted).toEqual([]);
 });
