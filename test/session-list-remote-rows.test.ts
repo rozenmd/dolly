@@ -623,12 +623,17 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     // The facts array is one object per view: the per-scope lists hang off it, not off a rebuild.
     const factsArray = view?.facts;
 
-    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["active"]);
+    // The row carrying `automation: "review"` is listed as the work session it is: a remote row
+    // is never a review (`inScope`), only its own object's read-only workspace marker.
+    expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+      "active",
+      "review",
+    ]);
 
-    // The edge of the shown row and of no remote session the scope leaves out.
-    expect([...remoteRows(view, { scope: "active" }).lineage.keys()]).toEqual(["active"]);
+    // The edge of the shown rows and of no remote session the scope leaves out.
+    expect([...remoteRows(view, { scope: "active" }).lineage.keys()]).toEqual(["active", "review"]);
     expect(remoteRows(view, { scope: "archived" }).rows.map(({ id }) => id)).toEqual(["paused"]);
-    expect(remoteRows(view, { scope: "reviews" }).rows.map(({ id }) => id)).toEqual(["review"]);
+    expect(remoteRows(view, { scope: "reviews" }).rows).toEqual([]);
 
     // A push moves a row between scopes in place: no view is rebuilt for the next build.
     remote.remember({ ...paused, seq: 2, row: { ...paused.row, archived: false } });
@@ -637,6 +642,7 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
       "paused",
       "active",
+      "review",
     ]);
     expect(remoteRows(view, { scope: "archived" }).rows).toEqual([]);
 
@@ -646,6 +652,7 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
       "paused",
       "active",
+      "review",
     ]);
 
     // A session's first push waits for the next build: a build that already took its view has
@@ -664,6 +671,7 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
     expect(remoteRows(view, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
       "paused",
       "active",
+      "review",
     ]);
     expect(view?.facts).toBe(factsArray);
 
@@ -680,6 +688,7 @@ it("builds only the rows the scope shows and folds a push in place", async () =>
       "late",
       "paused",
       "active",
+      "review",
     ]);
   });
 });
@@ -747,19 +756,19 @@ it("serves the stored list with remote rows exactly as a live build does", async
 function legacyScope(row: SavedSession, scope: SessionScope | undefined) {
   if (scope === undefined || scope === "all") return true;
 
+  // A remote row is never a review, whatever marker its read-only workspace put on the row
+  // (`session-facts.ts` `inScope`): only Active and Archived can show one. A local copy, so the
+  // oracle keeps checking the merge, not the code it merges with.
   const archived = row.archived === true;
-  const review = row.automation === "review";
-  const pinned = row.pinnedAt !== undefined;
 
   switch (scope) {
     case "active":
-      return !archived && !review;
+      return !archived;
     case "archived":
-      return archived && !review;
+      return archived;
     case "reviews":
-      return review;
     case "pinned":
-      return review && !archived && pinned;
+      return false;
   }
 }
 
