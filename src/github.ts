@@ -1399,6 +1399,7 @@ function makeGitHub(
         commentSnapshots.clear();
         lastComments.clear();
         known = undefined;
+        mergedKnown = undefined;
       }
 
       allowedAccounts = next;
@@ -1426,6 +1427,7 @@ function makeGitHub(
           commentSnapshots.clear();
           lastComments.clear();
           known = undefined;
+          mergedKnown = undefined;
 
           return { accounts: allowed };
         }),
@@ -1625,6 +1627,8 @@ function makeGitHub(
             if (entry.private) guardInventory.set(key, entry);
             else guardInventory.delete(key);
 
+            mergedKnown = undefined;
+
             if (yield* accountAllowed(repository.full_name.split("/")[0]))
               found.set(key, {
                 fullName: repository.full_name,
@@ -1642,6 +1646,7 @@ function makeGitHub(
     }
 
     known = { repositories: [...seen.values()], expires: Date.now() + KNOWN_REPOSITORIES_MS };
+    mergedKnown = undefined;
 
     return [...found.values()].sort((a, b) => a.fullName.localeCompare(b.fullName));
   });
@@ -1649,8 +1654,15 @@ function makeGitHub(
   /** Every repository the App can reach and its visibility, listed at most every few minutes. */
   let known: { repositories: KnownRepository[]; expires: number } | undefined;
 
+  /** The list `knownRepositories()` last merged (`known` plus the guard inventory), until either moves. */
+  let mergedKnown: KnownRepository[] | undefined;
+
   const knownRepositories = Effect.fn("GitHub.knownRepositories")(function* () {
     if (!known || known.expires <= Date.now()) yield* repositories();
+
+    // The guard runs on every prompt and public write: build the merged list once, until a
+    // rebuild or an inventory change says it moved.
+    if (mergedKnown !== undefined) return mergedKnown;
 
     const listed = new Map<string, KnownRepository>();
 
@@ -1661,7 +1673,9 @@ function makeGitHub(
     for (const [key, repository] of guardInventory)
       if (!listed.has(key)) listed.set(key, repository);
 
-    return [...listed.values()];
+    mergedKnown = [...listed.values()];
+
+    return mergedKnown;
   });
 
   /** A repository's visibility as GitHub reports it now. */

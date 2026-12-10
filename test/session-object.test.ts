@@ -1800,3 +1800,86 @@ it("drops a borrowed App key it cannot reduce", async () => {
   expect(JSON.stringify(lent)).not.toContain(WEBHOOK_SECRET);
   expect(await stub.githubStatus()).toEqual({ connected: false });
 });
+
+it("keeps a revoked account's private names in the session object's guard", async () => {
+  await connectOwnerApp();
+  await owner().githubConfigureAccounts({ accounts: ["example", "another-owner"] });
+
+  const posted: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const token = new Headers(init?.headers).get("authorization");
+
+    if (path === "/app/installations")
+      return Response.json([
+        { id: 7, account: { login: "example" } },
+        { id: 8, account: { login: "another-owner" } },
+      ]);
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: path.includes("/7/") ? "example-token" : "another-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    // Each installation lists only its own account's repositories, as GitHub does.
+    if (path === "/installation/repositories")
+      return Response.json({
+        repositories: token?.includes("another-token")
+          ? [{ full_name: "another-owner/handbook", private: true, visibility: "internal" }]
+          : [{ full_name: repository, private: false, visibility: "public" }],
+      });
+
+    if (path === `/repos/${repository}`)
+      return Response.json({ default_branch: "main", private: false });
+
+    if (init?.method === "POST") {
+      posted.push(path);
+
+      return Response.json(
+        { number: 49, html_url: "https://github.com/example/project/pull/49" },
+        { status: 201 },
+      );
+    }
+
+    throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
+  });
+
+  const { publicId, name, stub } = spawned();
+
+  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  // Warm the session object's visibility list while another-owner is still allowed.
+  const available = await stub.githubRepositories(true);
+
+  if (!("repositories" in available)) throw new Error(`listing failed: ${available.error}`);
+
+  expect(available.repositories.map((entry) => entry.fullName)).toContain("another-owner/handbook");
+
+  await owner().githubConfigureAccounts({ accounts: ["example"] });
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const borrowed = agent["borrowedGitHub"];
+
+    if (borrowed === undefined) throw new Error("a session object borrows the App state");
+
+    await borrowed.refresh();
+  });
+
+  // Revoking the account must not make its internal repository safe to name in a public PR.
+  const refused = await stub.githubExecute({
+    operation: {
+      action: "open_pull_request",
+      repository,
+      branch: "dolly/session-1",
+      base: "main",
+      title: "Speed up checkouts",
+      body: "Copied from another-owner/handbook.",
+    },
+  });
+
+  expect(refused).toMatchObject({ ok: false, code: "names_private_repository" });
+  expect(posted).toEqual([]);
+});
