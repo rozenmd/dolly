@@ -203,6 +203,103 @@ it("wakes a session_turn wait on a remote child when its turn ends", async () =>
   expect(transcript).toContain("idle");
 }, 40_000);
 
+it("resends a stopped push owner did not wake for, and wakes the wait exactly once", async () => {
+  let calls = 0;
+  let release!: () => void;
+
+  const holding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  mockFetch(async () => {
+    calls += 1;
+
+    // The child's first turn is held, so the wait is registered while it is still running.
+    if (calls === 1) {
+      await holding;
+
+      return answer("Finished after a lost wake");
+    }
+
+    return answer("Noted");
+  });
+
+  const { parent, publicId, home } = await remoteChild();
+  const child = env.AGENT.getByName(home);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
+    .toBe(true);
+
+  const waited = await waitForTurn(parent, publicId);
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  expect(await occurrences(parent, "[Session wait ")).toBe(0);
+
+  // `owner` is cut off between storing the stopped facts and waking the wait: the wake step
+  // throws once, exactly as an eviction between the two would end that RPC.
+  let failing = true;
+
+  restore = await runInDurableObject(owner(), (agent) => {
+    const original = agent["wakeRemoteTurn"].bind(agent);
+
+    agent["wakeRemoteTurn"] = async (childPublicId: string) => {
+      if (failing) {
+        failing = false;
+
+        throw new Error("owner restarted between the store and the wake");
+      }
+
+      return original(childPublicId);
+    };
+
+    return () => {
+      agent["wakeRemoteTurn"] = original;
+    };
+  });
+
+  release();
+
+  // The stop is stored, but its push is kept: owner answered `woke: false`, so the child holds
+  // the exact push (same seq) and waits for the alarm rather than believing the wait was woken.
+  await expect
+    .poll(() => runInDurableObject(child, (agent) => agent["factsWakePending"]?.seq), {
+      timeout: 20_000,
+    })
+    .toBeGreaterThan(0);
+
+  const stopped = await owner().remoteFact(publicId);
+
+  if (stopped === undefined) throw new Error("owner stored no stopped facts");
+
+  const pending = await runInDurableObject(child, (agent) => ({
+    seq: agent["factsWakePending"]?.seq,
+    retryAt: agent["factsRetryAt"],
+  }));
+
+  expect(pending.seq).toBe(stopped.seq);
+  expect(pending.retryAt).toBeGreaterThan(0);
+  expect(await occurrences(parent, "[Session wait ")).toBe(0);
+
+  // The alarm resends the same push: owner writes nothing new and wakes the one waiting task.
+  await runInDurableObject(child, (agent) => {
+    agent["factsRetryAt"] = Date.now() - 1;
+  });
+
+  expect(await runDurableObjectAlarm(child)).toBe(true);
+
+  await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
+  expect(await transcriptOf(owner(), parent)).toContain("Finished after a lost wake");
+  expect((await owner().remoteFact(publicId))?.seq).toBe(stopped.seq);
+  expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
+
+  // A duplicate delivery of the same stopped push (the resend arriving twice) is idempotent:
+  // nothing is stored again, and the wait it already woke is not woken or committed twice.
+  expect(await owner().sessionFacts(stopped)).toMatchObject({ stored: false, woke: true });
+  expect(await occurrences(parent, "[Session wait ")).toBe(1);
+}, 60_000);
+
 it("wakes a wait registered on a remote child that is already idle, at once", async () => {
   mockFetch(async () => answer("Nothing left to do"));
 

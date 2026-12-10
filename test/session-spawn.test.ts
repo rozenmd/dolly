@@ -7,7 +7,7 @@ import { sessionObjectName } from "../src/session-home";
 import { childPromptDigest, Children } from "../src/coordination";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
-import type { Agent } from "../src/agent";
+import { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -396,6 +396,60 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
   // The parent's own transcript never received the child's prompt or answer.
   expect(await transcriptOf(owner(), parent)).not.toContain("Hello from the remote worker");
 }, 30_000);
+
+it("pushes no row from a session that adopted and never began, until a retried spawn begins it", async () => {
+  mockFetch(async () => answer("Done after the retry"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const input = await remoteInput(parent, "Do it once");
+
+  // The spawn dies between `adopt` and `begin`, as an eviction there would leave it: the object
+  // hosts a conversation, but `owner` never got as far as handing it its first prompt.
+  const begin = vi
+    .spyOn(Agent.prototype, "begin")
+    .mockResolvedValueOnce({ error: "evicted before begin" });
+
+  expect(await create(input)).toEqual({ error: "evicted before begin" });
+
+  begin.mockRestore();
+
+  const recorded = (await keys("owner")).find((key) => key.startsWith("home:"));
+  const publicId = recorded?.slice("home:".length) ?? "";
+
+  expect(publicId).not.toBe("");
+
+  const home = sessionObjectName(publicId);
+
+  expect(await stored(home, "session-home:adopted")).toMatchObject({ publicId });
+
+  // The window the bug lived in: adoption alone must not appear as a sidebar row. A row pushed
+  // here would be one nobody can cancel or archive, because the parent has no child for it.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
+  expect(await userTurns(home)).toEqual([]);
+
+  // The retried spawn converges on the child adoption recorded, runs its one first prompt, and
+  // only now does its begun session push the one row the sidebar should show.
+  expect(await create(input)).toEqual({ publicId });
+  expect(await conversations(home)).toHaveLength(1);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  await expect
+    .poll(() => transcriptOf(env.AGENT.getByName(home), publicId), { timeout: 10_000 })
+    .toContain("Done after the retry");
+
+  expect(await userTurns(home)).toEqual(["Do it once"]);
+  expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([
+    `remote-facts:${publicId}`,
+  ]);
+}, 40_000);
 
 it("converges on one child and one first prompt when a create is retried after an eviction", async () => {
   mockFetch(async () => answer("Only once"));
