@@ -1250,13 +1250,14 @@ it("gives a shared-checkout worker its parent's sandbox, not one named by its ow
   expect(childWorkspace?.config?.branch).toBe(`dolly/session-${parentConversation}`);
 
   // What the child's own shell/file tools compute for their sandbox: activeWorkspace over the
-  // child's workspace and `publicIdFor` of its conversation (the name every tool uses).
+  // child's workspace and `workspaceNameOf` of its conversation (the name every tool uses).
   const childSandbox = await runInDurableObject(env.AGENT.getByName(home), async (agent) => {
     const adopted = agent["adopted"];
 
     if (adopted === undefined) throw new Error("the session object adopted no conversation");
 
-    return activeWorkspace(childWorkspace, agent["publicIdFor"](adopted.conversation))?.sandboxId;
+    return activeWorkspace(childWorkspace, agent["workspaceNameOf"](adopted.conversation))
+      ?.sandboxId;
   });
 
   const parentState = await workspaceOf("owner", Number(parentConversation));
@@ -1265,7 +1266,7 @@ it("gives a shared-checkout worker its parent's sandbox, not one named by its ow
     owner(),
     // SAFETY: the alias resolved above holds a conversation id, the brand Pi's ids are.
     async (agent) =>
-      activeWorkspace(parentState, agent["publicIdFor"](Number(parentConversation) as never))
+      activeWorkspace(parentState, agent["workspaceNameOf"](Number(parentConversation) as never))
         ?.sandboxId,
   );
 
@@ -1274,6 +1275,121 @@ it("gives a shared-checkout worker its parent's sandbox, not one named by its ow
   expect(childSandbox).toBe(parentSandbox);
   expect(childSandbox).toBe(parentConversation);
 }, 30_000);
+
+it("gives a grandchild the worker's own sandbox when it shares the worker's checkout", async () => {
+  mockFetch(async () => answer("Working in the worker's checkout"));
+
+  await owner().setSessionObjects(true);
+
+  // A parent with a repository checkout, and a worker with a checkout of its own: isolation is what
+  // makes the grandchild's parent checkout the worker's rather than the grandparent's.
+  const created = await owner().createSession({ workspace: { repository: "rozenmd/dolly" } });
+
+  if (!("id" in created)) throw new Error("owner could not create a session");
+
+  const worker = await owner().spawnChild(created.id, {
+    content: "Work in a checkout of your own",
+    requestId: crypto.randomUUID(),
+    isolatedWorktree: true,
+  });
+
+  if (!worker || "error" in worker) throw new Error(`spawn refused: ${JSON.stringify(worker)}`);
+
+  const workerHome = sessionObjectNameOf(worker.id);
+  const workerWorkspace = await workspaceOf(workerHome, await adoptedConversationOf(workerHome));
+
+  // The worker's own checkout, on a branch named after the public id it adopted.
+  expect(workerWorkspace?.sharedWith).toBeUndefined();
+  expect(workerWorkspace?.config?.branch).toBe(`dolly/session-${worker.id}`);
+
+  /** The sandbox a session's own shell and file tools compute, from its workspace and name. */
+  const sandboxOf = (state: Awaited<ReturnType<typeof workspaceOf>>, name: string) =>
+    runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error(`${name} adopted no conversation`);
+
+      return activeWorkspace(state, agent["workspaceNameOf"](adopted.conversation))?.sandboxId;
+    });
+
+  const workerSandbox = await sandboxOf(workerWorkspace, workerHome);
+
+  expect(workerSandbox).toBe(worker.id);
+
+  // A child of the worker that shares its checkout: `sharedWith` is the PARENT'S sandbox name — the
+  // worker's — not the grandchild's own id, and not the integer the worker's object hosts it as.
+  const grand = await env.AGENT.getByName(workerHome).spawnChild(worker.id, {
+    content: "Work in the worker's checkout",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!grand || "error" in grand) throw new Error(`spawn refused: ${JSON.stringify(grand)}`);
+
+  const grandHome = sessionObjectNameOf(grand.id);
+  const grandWorkspace = await workspaceOf(grandHome, await adoptedConversationOf(grandHome));
+
+  expect(grandWorkspace?.sharedWith).toBe(workerSandbox);
+  expect(grandWorkspace?.config?.branch).toBe(`dolly/session-${worker.id}`);
+
+  const grandSandbox = await sandboxOf(grandWorkspace, grandHome);
+
+  // One sandbox, named by the parent: the grandchild sees the worker's uncommitted work.
+  expect(grandSandbox).toBe(workerSandbox);
+  expect(grandSandbox).not.toBe(grand.id);
+}, 60_000);
+
+it("records a remote worker's parent by its address, in either home", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  await owner().setSessionObjects(true);
+
+  // A parent that lives in `owner`: its address is its conversation id, the one name `owner` has.
+  const parent = await createSession();
+  const parentConversation = await conversationOf(parent);
+  const worker = await spawnChild(parent, "Do the worker's thing");
+
+  // What `owner` records as the worker's parent is that address, and `addressOf` is where it comes
+  // from: `child-parent:` never holds a name a session could be reached by only from here.
+  expect(await stored("owner", `child-parent:${worker.id}`)).toBe(parentConversation);
+
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      // SAFETY: the alias resolved above holds a conversation id, the brand Pi's ids are.
+      agent["addressOf"](Number(parentConversation) as never),
+    ),
+  ).toBe(parentConversation);
+
+  // A parent that lives in its own object: its address is the public id it adopted, because its own
+  // conversation id is a small integer that names another object's session.
+  const workerHome = sessionObjectNameOf(worker.id);
+
+  expect(await adoptedConversationOf(workerHome)).not.toBe(Number(worker.id));
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName(workerHome), (agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("the session object adopted no conversation");
+
+      return {
+        address: agent["addressOf"](adopted.conversation),
+        workspaceName: agent["workspaceNameOf"](adopted.conversation),
+      };
+    }),
+  ).toEqual({ address: worker.id, workspaceName: worker.id });
+
+  // A child of its own records that same address as its parent, in `owner`'s directory and in the
+  // parent's own object: an address in either home, never the integer an object hosts a session by.
+  const grand = await env.AGENT.getByName(workerHome).spawnChild(worker.id, {
+    content: "Do the grandchild's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!grand || "error" in grand) throw new Error(`spawn refused: ${JSON.stringify(grand)}`);
+
+  expect(await stored("owner", `child-parent:${grand.id}`)).toBe(worker.id);
+  expect(await stored(workerHome, `child-parent:${grand.id}`)).toBe(worker.id);
+}, 60_000);
 
 it("creates one child when two creates race on one spawn key", async () => {
   mockFetch(async () => answer("Only one of me"));

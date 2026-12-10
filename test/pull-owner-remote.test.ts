@@ -373,7 +373,7 @@ async function remoteChild(
       await agent["harness"].commit(async (tx) => {
         (await tx.doc(ConversationWorkspace, id)).config = workspaceConfig(
           { repository, ref: "main" },
-          agent["publicIdFor"](id),
+          agent["workspaceNameOf"](id),
         );
       }, BACKGROUND_CONTEXT);
     });

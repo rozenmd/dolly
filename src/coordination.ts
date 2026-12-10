@@ -820,12 +820,21 @@ export type CoordinationDeps = {
    */
   started?: (id: ConversationId, start: ChildStart) => Promise<void>;
   /**
-   * The name a session is known by outside this object (Agent.publicIdFor): its public id. In
-   * `owner` the conversation id is already that name, so this defaults to `String(id)`; a session
-   * object passes the id it adopted, or a remote child would be told its parent is a number that
-   * names another object's session.
+   * The name a session's checkouts are named by outside this object (Agent.workspaceNameOf): the
+   * sandbox that holds one and the branch it pushes, which a child that shares its parent's
+   * checkout records as `sharedWith`. In `owner` the conversation id is already that name, so this
+   * defaults to `String(id)`; a session object passes the id it adopted, or a shared child would
+   * land in a sandbox named by a number that names another object's session.
    */
-  publicId?: (id: ConversationId) => Promise<string>;
+  workspaceName?: (id: ConversationId) => Promise<string>;
+  /**
+   * The address another session or `owner` reaches a session by (Agent.addressOf): what a remote
+   * child records in `child-parent:` as its parent, what the session-objects allowlist names a
+   * parent by, and the `from` a delivery carries. The same string as `workspaceName` today in both
+   * homes, and defaulted the same way; asked separately so an address of its own never has to
+   * rename a sandbox or a branch.
+   */
+  address?: (id: ConversationId) => Promise<string>;
   /**
    * Sessions that can be hosted in their own object (src/session-remote.ts, Agent). Absent, every
    * spawn creates a local conversation exactly as before; present, a spawn reads the stored
@@ -1090,7 +1099,8 @@ export class Coordination {
 
       if (parent === undefined) return undefined;
 
-      const callerName = this.deps.publicId ? await this.deps.publicId(caller) : String(caller);
+      // The recorded parent is an address, so the caller is named the same way.
+      const callerName = this.deps.address ? await this.deps.address(caller) : String(caller);
 
       // Only the parent that spawned it may address it, as for a local child.
       if (parent !== callerName) return undefined;
@@ -1368,7 +1378,7 @@ export class Coordination {
 
     // The stored setting (off by default) gates new spawns only, and is read once per spawn. Off,
     // this call takes exactly the path it took before remote children existed. Its allowlist, when
-    // it has one, names parents by public id: that is resolved only then, so the gate costs one
+    // it has one, names parents by their address: that is resolved only then, so the gate costs one
     // in-memory answer while the setting is off or on for every spawn.
     const remote = this.deps.remote;
 
@@ -1376,7 +1386,7 @@ export class Coordination {
       remote !== undefined &&
       (yield* attempt("child.remote", () =>
         remote.enabled(() =>
-          this.deps.publicId ? this.deps.publicId(parent) : Promise.resolve(String(parent)),
+          this.deps.address ? this.deps.address(parent) : Promise.resolve(String(parent)),
         ),
       ));
 
@@ -1576,10 +1586,21 @@ export class Coordination {
       childTitle,
     } = params;
 
-    // What the parent is called outside this object: the child addresses it by this id, and its
-    // own checkout is named after it. In `owner` the conversation id is already that name.
-    const parentPublicId = yield* attempt("parent.public_id", () =>
-      this.deps.publicId ? this.deps.publicId(parent) : Promise.resolve(String(parent)),
+    // What the parent is called outside this object — two questions, one string today.
+    //
+    // Its ADDRESS is what the child records as its parent (`child-parent:`) and what its briefing
+    // tells it to reach: the parent's public address, never this object's conversation number.
+    const parentAddress = yield* attempt("parent.address", () =>
+      this.deps.address ? this.deps.address(parent) : Promise.resolve(String(parent)),
+    );
+
+    // Its WORKSPACE NAME is what the child's own checkout is named by when it shares the parent's
+    // (`childWorkspace`'s `parentId` becomes the child's `sharedWith`, and `workspace.ts`'s
+    // `sandboxFor` names the shared sandbox after it). An address of its own must never rename a
+    // branch or move a child out of its parent's sandbox, so the workspace name is asked for here
+    // rather than reused from the address.
+    const parentWorkspaceName = yield* attempt("parent.workspace_name", () =>
+      this.deps.workspaceName ? this.deps.workspaceName(parent) : Promise.resolve(String(parent)),
     );
 
     // The parent's own depth, read before the plan's commit: a session object records it (its
@@ -1632,7 +1653,8 @@ export class Coordination {
 
     const { workspace, checkout } = childWorkspace({
       parent: parentWorkspace,
-      parentId: parentPublicId,
+      // The parent's workspace name: a shared checkout is named after it, and so is the sandbox.
+      parentId: parentWorkspaceName,
       // The child's own branch is named after its public id, which `create` mints: the config and
       // the briefing carry REMOTE_CHILD_TOKEN where it goes, and its object resolves it with the
       // id it minted (session-remote.ts, resolveRemoteIds). A shared checkout names the parent's,
@@ -1659,12 +1681,13 @@ export class Coordination {
     const created = yield* attempt("child.remote_create", () =>
       remote.create({
         spawnKey: input.requestId,
-        parentPublicId,
+        parentPublicId: parentAddress,
         model,
         ...(thinkingLevel !== undefined && { thinkingLevel }),
         prompt: buildChildSessionPrompt({
           prompt: input.prompt,
-          parentSessionId: parentPublicId,
+          // The child addresses its parent by its address, which is what `send_to_session` takes.
+          parentSessionId: parentAddress,
           checkout,
         }),
         // The same value this object's registry compares, so the durable claim can refuse a
@@ -1801,9 +1824,9 @@ export class Coordination {
           error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
         };
 
-      // The child sees who sent it by the name it can reply to: its parent's public id.
-      const from = yield* attempt("parent.public_id", () =>
-        this.deps.publicId ? this.deps.publicId(caller) : Promise.resolve(String(caller)),
+      // The child sees who sent it by the address it can reply to: its parent's address.
+      const from = yield* attempt("parent.address", () =>
+        this.deps.address ? this.deps.address(caller) : Promise.resolve(String(caller)),
       );
 
       const delivered = yield* attempt("target.remote_deliver", () =>

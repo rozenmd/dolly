@@ -159,7 +159,7 @@ describe("mergeRemoteRows", () => {
   });
 
   it("nests under the parent's row id, not the name owner recorded for it", () => {
-    // owner stores `child-parent:` as `publicIdFor` names the parent (its conversation id, "42"),
+    // owner stores `child-parent:` as `addressOf` names the parent (its conversation id, "42"),
     // while the sidebar lists that parent by its `session:` alias. Merging must be given the row id
     // the caller resolved, and must never treat the raw value as one.
     const parent = row("uuid-parent", 100, { workspaceId: "parent-workspace" });
@@ -352,7 +352,7 @@ describe("RemoteFacts", () => {
         [remoteFactsKey("a")]: first,
         [remoteFactsKey("b")]: second,
         [remoteFactsKey("c")]: third,
-        // The recorded value is `publicIdFor`'s name for the parent, not the id its row is listed by.
+        // The recorded value is `addressOf`'s name for the parent, not the id its row is listed by.
         [remoteParentKey("a")]: "42",
       });
 

@@ -189,7 +189,7 @@ forEachHome(
     };
   },
   {
-    // No gap: every sandbox name in agent.ts comes through `publicIdFor`, so an adopted session
+    // No gap: every sandbox name in agent.ts comes through `workspaceNameOf`, so an adopted session
     // writes into the sandbox named by its public id, never the integer its own object happens to
     // share with the parent. The scenario fails if that stops holding.
     baseline: (observation) => {
