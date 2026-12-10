@@ -3,6 +3,7 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { configure, type ConversationId } from "@earendil-works/pi-durable";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
@@ -273,16 +274,20 @@ it("lists and reads other web sessions, redacting credentials", async () => {
 
   const alpha = await session();
   await run(alpha, `Alpha migration, token ${access} and ${retiredCodex}`);
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:openai-codex", {
-      type: "oauth",
-      access: retiredCodex,
-      refresh: "retired-codex-refresh",
-      expires: Date.now() + 3_600_000,
-      signIn: "codex",
-      accountId: "acct-retired-codex",
-    });
-  });
+  // Through the credential writer, as the reverted sign-in stored it: that is what drops
+  // owner's in-memory redaction list (redaction-secrets.ts).
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    Effect.runPromise(
+      agent["credentials"].put("openai-codex", {
+        type: "oauth",
+        access: retiredCodex,
+        refresh: "retired-codex-refresh",
+        expires: Date.now() + 3_600_000,
+        signIn: "codex",
+        accountId: "acct-retired-codex",
+      }),
+    ),
+  );
   const reader = await session();
   await run(reader, "Summarize the migration work");
   const [listed, read, missing] = await dollyResults(reader);
