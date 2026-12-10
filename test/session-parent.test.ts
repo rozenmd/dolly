@@ -454,10 +454,16 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     .toBe(1);
 
   for (const worker of [reports, failures]) {
-    const transcript = JSON.stringify(await worker.stub.transcript(worker.publicId));
+    // The stored entry, read raw: `transcript()` redacts on read, so asking it would pass even if
+    // nothing had been masked on the way in.
+    const stored = await runInDurableObject(home(worker.publicId), (_, state) =>
+      [...state.storage.sql.exec("SELECT record FROM entries WHERE record LIKE '%Worker report%'")]
+        .map((row) => String(row.record))
+        .join("\n"),
+    );
 
-    expect(transcript).toContain("[redacted]");
-    expect(transcript).not.toContain(SECRET);
+    expect(stored).toContain("[redacted]");
+    expect(stored).not.toContain(SECRET);
   }
 }, 90_000);
 
