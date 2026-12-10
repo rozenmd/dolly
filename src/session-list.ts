@@ -394,7 +394,9 @@ export type RowPreload = {
   /**
    * The row is a spawned session whose owner edge is recorded outside the object building it (a
    * session object's worker: `owner` holds `child-parent:` and builds the row's `parentId`). The
-   * one field that needs it is `kept`, which only means anything for a spawned session.
+   * one field that needs it is `kept`, which only means anything for a spawned session. The row's
+   * `automation` marker is left exactly as its workspace gives it: the web reads it, so a remote
+   * row must carry what a local one would.
    */
   spawned?: boolean | undefined;
   /** The saved transcript summary: `null` proves there is none. */
@@ -605,12 +607,9 @@ export async function buildSessionRow(
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
     // Automatic reviews (github-inbox.ts admitGitHub) are the read-only sessions that no
     // automation run started; read-only automation runs stay in the sidebar, and so do
-    // the chief's read-only (ask) delegations, which start workspaces of their own. A spawned
-    // session in its own object (`spawned`) is never one: a review is a GitHub thread `owner`
-    // holds, and its row is classified by that thread, not by a read-only workspace.
+    // the chief's read-only (ask) delegations, which start workspaces of their own.
     ...(isReadOnly(workspace) &&
       !run &&
-      !preload.spawned &&
       !(parentId && parentId === ctx.chief) && { automation: "review" as const }),
     running: live,
     ...(activity && { activity }),
@@ -851,12 +850,28 @@ export async function listSessions(
     state.mutated = true;
   }
 
+  // A stored row's parent that is not a stored row may be a session object's: keep that session's
+  // edge for the workspace walk even when its own row is outside the scope (a remote session can
+  // be a parent, so the walk must not lose it). With nothing homed there is no remote row to keep
+  // an edge for, and the live build does no extra scan.
+  const ancestors = new Set<string>();
+
+  if (remote !== undefined) {
+    const locals = new Set(lineage.keys());
+
+    for (const edge of lineage.values())
+      if (edge.parentId !== undefined && !locals.has(edge.parentId)) ancestors.add(edge.parentId);
+  }
+
   // A session object's session is not a conversation here: its row, running dot and activity are
   // merged in by public id, with the parent `owner` recorded beside its home.
   const merged = mergeRemoteRows(
     built.map(({ row }) => row),
     remote,
-    only === undefined ? { scope } : { scope, only },
+    {
+      ...(only === undefined ? { scope } : { scope, only }),
+      ancestors,
+    },
   );
 
   for (const [id, edge] of merged.lineage) lineage.set(id, edge);

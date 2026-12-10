@@ -8,6 +8,7 @@ import { mockFetch } from "./titles";
 import { resetSessionHomesForTests } from "../src/session-home";
 import type { SessionFacts } from "../src/session-facts";
 import { buildSessionRow, type SessionListCounts, type RowPreload } from "../src/session-list";
+import { sessionMetadataKey } from "../src/model-defaults";
 import type { SavedSession } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 
@@ -388,11 +389,13 @@ it("validates a remote session's model against the owner's OpenCode Go list", as
     .toBe("opencode-go/glm-5.3");
 }, 60_000);
 
-it("builds a read-only spawned worker's row as work, not as an automatic review", async () => {
+it("builds a read-only spawned worker's row as its workspace gives it, marker and kept alike", async () => {
   const parent = await createSession();
 
-  // A repository-backed ask-mode worker: its workspace is read-only, which is what used to put
-  // `automation: "review"` on its row (`buildSessionRow`) — a review is a GitHub thread in `owner`.
+  // A repository-backed ask-mode worker: its workspace is read-only, so `buildSessionRow` puts
+  // `automation: "review"` on its row — the marker the web reads to decide what is automated. A
+  // remote row must carry exactly what a local one would (the sidebar's own classification, which
+  // never takes it as a review, is `session-facts.ts`'s `inScope`, tested there).
   const cid = await runInDurableObject(owner(), async (agent) => {
     const created = await agent["harness"].commit(async (tx) => {
       const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -412,6 +415,10 @@ it("builds a read-only spawned worker's row as work, not as an automatic review"
       return made;
     }, BACKGROUND_CONTEXT);
 
+    // The worker's own sidebar choice: "keep in sidebar" only means anything for a spawned
+    // session, and its owner edge lives in `owner` (`child-parent:`), not in this object.
+    await agent["ctx"].storage.put(sessionMetadataKey(created.id), { kept: true });
+
     return created.id;
   });
 
@@ -423,14 +430,19 @@ it("builds a read-only spawned worker's row as work, not as an automatic review"
     });
 
   // The session object's row: its owner edge is `owner`'s record, so it says `spawned`.
-  expect((await built({ parent: undefined, spawned: true }))?.automation).toBeUndefined();
+  const remote = await built({ parent: undefined, spawned: true });
 
-  // A local child keeps today's row, which the sidebar hides as automated: this change is about
-  // what a remote row is, not about re-classifying `owner`'s own children. Its owner edge is the
-  // conversation id `owner` minted, which is what a local row's parent is.
+  expect(remote?.automation).toBe("review");
+  expect(remote?.kept).toBe(true);
+
+  // A local child keeps today's row: its owner edge is the conversation id `owner` minted, which
+  // is what a local row's parent is.
   const parentConversation = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<ConversationId>(`session:${parent}`),
   );
 
-  expect((await built({ parent: parentConversation }))?.automation).toBe("review");
+  const local = await built({ parent: parentConversation });
+
+  expect(local?.automation).toBe("review");
+  expect(local?.kept).toBe(true);
 }, 60_000);

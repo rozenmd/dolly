@@ -386,8 +386,9 @@ describe("RemoteFacts", () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put({
         // Two active workers and one archived one, plus the `all` total the badges also show. A
-        // third row claims `automation: "review"` and a pin, which a remote row is never: Reviews
-        // and Pinned stay at zero and it counts as the work session it is (see `spawnedFacts`).
+        // third row carries `automation: "review"` and a pin, which classification never takes as
+        // a review for a remote row (`inScope`): Reviews and Pinned stay at zero and it counts as
+        // the work session it is, while the row keeps the marker the web reads.
         [remoteFactsKey("active")]: facts("active", 1, { updatedAt: 10 }),
         [remoteFactsKey("archived")]: facts("archived", 1, {
           updatedAt: 20,
@@ -432,6 +433,39 @@ describe("RemoteFacts", () => {
     });
   });
 
+  it("moves a badge on a session's first push, before its row joins the next generation", async () => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(remoteFactsKey("held"), facts("held", 1, { updatedAt: 10 }));
+
+      const remote = new RemoteFacts(state.storage);
+      const held = await remote.view(true);
+
+      expect(remoteRows(held, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["held"]);
+      expect(held?.counts).toEqual({ active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 });
+
+      // A first push for a new session: its row waits for the next generation (a build in flight
+      // copied the parents it resolves and cannot hold a new row's edge), but the badge a rebuild
+      // would show moves now, so the counts a cached scope compares against never lag the row.
+      const saved = await remote.save(facts("new", 1, { updatedAt: 20 }));
+
+      expect(saved).toEqual({ stored: true, counted: true });
+      expect(remote.counts()).toEqual({ active: 2, archived: 0, reviews: 0, all: 2, pinned: 0 });
+
+      // The view taken before the push is untouched: it still lists exactly the row it was given.
+      expect(remoteRows(held, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["held"]);
+
+      // The next view lists it, and its counts are exactly what it lists: nothing a rebuild would
+      // not give, so no cached scope can hold a badge the rows contradict.
+      const next = await remote.view(true);
+
+      expect(remoteRows(next, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
+        "new",
+        "held",
+      ]);
+      expect(next?.counts).toEqual(remote.counts());
+    });
+  });
+
   it("counts nothing while nothing is homed", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put(remoteFactsKey("a"), facts("a", 1));
@@ -446,9 +480,10 @@ describe("RemoteFacts", () => {
 
   it("reads a spawned worker's facts as work, never as an automatic review", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      // A read-only `ask` worker's own row carries `automation: "review"` (it is how the sidebar
-      // hides an automated session), but a review is a GitHub thread in `owner`: facts already
-      // stored with that marker are read — not rewritten — as the work session they are.
+      // A read-only `ask` worker's own row carries `automation: "review"`: that is what its
+      // workspace is, and the web reads the marker to decide what is automated, so it stays. A
+      // review, though, is a GitHub thread `owner` holds, and a remote id never has one — so the
+      // row is classified, listed and counted as the work session it is.
       await state.storage.put(
         remoteFactsKey("ask"),
         facts("ask", 1, { updatedAt: 10, row: { automation: "review" } }),
@@ -457,7 +492,7 @@ describe("RemoteFacts", () => {
       const remote = new RemoteFacts(state.storage);
       const listed = await remote.view(true);
 
-      expect(listed?.facts[0]?.row.automation).toBeUndefined();
+      expect(listed?.facts[0]?.row.automation).toBe("review");
       expect(remoteRows(listed, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["ask"]);
       expect(remoteRows(listed, { scope: "reviews" }).rows).toEqual([]);
       expect(listed?.counts).toEqual({ active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 });

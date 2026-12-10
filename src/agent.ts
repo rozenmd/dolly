@@ -1539,11 +1539,11 @@ export class Agent extends DurableObject<Env> {
     // that `advanceScopes` would silently skip for an id absent from its cached scope.
     const known = await this.remoteFacts.one(publicId, true);
 
-    const saved = await this.remoteFacts.save({
-      ...facts,
-      publicId,
-      row: { ...facts.row, id: publicId },
-    });
+    // One value, stored and published: the row `owner` keeps must be the row it patches a warm
+    // sidebar with, or every push would look like a change to `advanceScopes`.
+    const pushed: SessionFacts = { ...facts, publicId, row: { ...facts.row, id: publicId } };
+
+    const saved = await this.remoteFacts.save(pushed);
 
     if (!saved.stored) return { stored: false };
 
@@ -1560,8 +1560,8 @@ export class Agent extends DurableObject<Env> {
       this.sessionsVersionBump(
         "writer:remote_facts",
         [publicId],
-        [remoteActivity(facts)],
-        [remoteProjection(facts, await this.sidebarParentOf(parent), this.cachedListCounts())],
+        [remoteActivity(pushed)],
+        [remoteProjection(pushed, await this.sidebarParentOf(parent), this.cachedListCounts())],
       );
     }
 
@@ -1572,7 +1572,7 @@ export class Agent extends DurableObject<Env> {
     // wake. The check is in memory: with no wait registered on the id nothing is read, written or
     // sent, and a wait whose push was lost still wakes from its own timeout. A wake that fails must
     // not fail the push: the facts are already stored.
-    if (!facts.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
+    if (!pushed.running) await this.wakeRemoteTurn(publicId).catch(() => undefined);
 
     return { stored: true };
   }
