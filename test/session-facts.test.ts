@@ -207,6 +207,53 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
   expect(idsOf(result.next.body)).toContain(publicId);
 }, 40_000);
 
+it("reports what may wake a worker, so a schedule moves the row owner serves", async () => {
+  mockFetch(async () => answer("Done"));
+
+  const { publicId, home } = await remoteChild();
+  const stub = env.AGENT.getByName(home);
+
+  // The worker's first run ended, so it has a status line for the sidebar: nothing but the owner
+  // would wake it.
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.row.status, { timeout: 15_000 })
+    .toBeDefined();
+  expect((await factsOf(publicId)).row.status?.waitingOn).toBe("owner");
+
+  // A schedule lives in the worker's own object; what the worker pushes is what `owner`'s row can
+  // say about it. The row the sidebar serves moves to the schedule, not staying on the owner.
+  const at = new Date(Date.now() + 90 * 60_000).toISOString();
+
+  const created = await stub.schedulePrompt(publicId, {
+    content: "Check back later",
+    at,
+    requestId: crypto.randomUUID(),
+  });
+
+  const scheduleId = created !== undefined && "id" in created ? created.id : undefined;
+
+  if (scheduleId === undefined)
+    throw new Error(`scheduling was refused: ${JSON.stringify(created)}`);
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.row.status?.waitingOn, {
+      timeout: 15_000,
+    })
+    .toBe("schedule");
+
+  // Cancelling it puts the row back where it was, again by the worker's own facts.
+  expect(await stub.cancelScheduledPrompt(publicId, scheduleId)).toEqual({
+    id: scheduleId,
+    state: "cancelled",
+  });
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId))?.row.status?.waitingOn, {
+      timeout: 15_000,
+    })
+    .toBe("owner");
+}, 40_000);
+
 it("publishes a push in another case as the delta for the row the list holds", async () => {
   mockFetch(async () => answer("Done"));
 

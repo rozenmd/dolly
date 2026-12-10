@@ -3277,8 +3277,10 @@ export class Agent extends DurableObject<Env> {
       running: running ? new Set([adopted.conversation]) : new Set(),
       reviews: new Map(),
       backfill: false,
-      // A remote worker has no waits or schedule of its own; its parent is `owner`'s record.
-      pending: async () => ({ scheduled: 0 }),
+      // What may wake this session by itself: its own CI wait and its own scheduled prompts, read
+      // here exactly as `owner` reads them for a local row. Without this the sidebar would claim a
+      // worker waits on the owner whatever it is really waiting for.
+      pending: (id) => this.pendingWork(id),
       state: { mutated: false },
     };
 
@@ -6141,8 +6143,13 @@ export class Agent extends DurableObject<Env> {
     return this.ownerServices.coauthor();
   }
 
-  /** Bot author and committer plus the owner co-author, for sandbox commands that may commit. */
-  private async agentGitEnv() {
+  /**
+   * Bot author and committer plus the owner co-author, for sandbox commands that may commit. Both
+   * halves are `owner`'s, and a session object reads them through OwnerServices: the App state it
+   * borrows (github-borrowed.ts) for the bot, and the lent owner identity for the co-author, so the
+   * same environment is built in either role (owner-services.ts).
+   */
+  private async agentGitEnv(): Promise<Record<string, string>> {
     const bot = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.botIdentity).pipe(
         Effect.orElseSucceed(() => null),
@@ -7488,6 +7495,17 @@ export class Agent extends DurableObject<Env> {
     if (input.action === "diagnostics" || input.action === "restart") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
       const active = activeWorkspace(state, this.publicIdFor(id));
+
+      // A worker that shares its parent's checkout works in the parent's sandbox
+      // (`workspace.ts`'s sandboxFor): restarting it would destroy a container, and discard the
+      // unsaved work, of a session that did not ask. A caller resetting the shared checkout can
+      // target the session that owns it.
+      if (input.action === "restart" && this.role === "session" && state?.sharedWith !== undefined)
+        return {
+          error:
+            "This session works in another session's checkout; restart that session's workspace instead",
+        };
+
       const sandbox = this.env.SANDBOX.getByName(active?.sandboxId ?? this.publicIdFor(id));
 
       if (input.action === "diagnostics") return sandbox.diagnostics();
@@ -7502,6 +7520,8 @@ export class Agent extends DurableObject<Env> {
 
     if (input.action === "repositories") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+      // A session object reads the same enrolment from the App state `owner` lends it
+      // (github-borrowed.ts), so this is one call in both roles.
       const enrolled = await this.githubRepositories(false);
 
       return {
@@ -7540,7 +7560,7 @@ export class Agent extends DurableObject<Env> {
     // Checked before the sandbox is prepared: the message alone decides it.
     if (input.action === "commit") {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-      const active = activeWorkspace(state, String(id));
+      const active = activeWorkspace(state, this.publicIdFor(id));
 
       const refusal =
         active && (await this.publicCommitRefusal(active.config.repository, input.message));
@@ -7617,6 +7637,17 @@ export class Agent extends DurableObject<Env> {
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return { error: "Session not found" };
+
+    // A route-only refusal: opening a pull request publishes the branch in its first half and opens
+    // the pull request in its second, and nothing exercises both halves over this route from a
+    // session object. The `workspace` tool calls `runWorkspace` directly, and its open works in a
+    // session object with the App state `owner` lends it, so refusing here leaves that action as it
+    // is rather than taking it away. `push` and the `github` tool are the two halves separately.
+    if (this.role === "session" && input.action === "open_pull_request")
+      return {
+        error:
+          "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
+      };
 
     return this.runWorkspace(conversation.value.id, input);
   }
