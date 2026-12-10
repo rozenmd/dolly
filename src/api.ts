@@ -2,8 +2,9 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { rpc } from "./operations";
-import { agentFor, routedRead, sessionHasHome } from "./session-home";
+import { agentFor, routedRead, routedWrite, sessionHasHome } from "./session-home";
 import type { ChildRequest, ChildMessage, NewSession, SessionSettings } from "./models";
+import type { SessionUpdate } from "./session-contracts";
 import type { PromptDocument } from "./documents";
 import type { PromptFile } from "./files";
 import type { PromptImage } from "./images";
@@ -15,16 +16,18 @@ function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
 
   // Only what a session object can serve from its own storage is routed to the object that serves
-  // that session (session-home.ts): its transcript, history, prompts, a new message and abort, the
-  // queue and its order, the scheduler, the CI wait and the workspace. The reads retry once on the
-  // home when a stale cached "no homes" made `owner` answer not-found. A message, an abort and
-  // every queue, schedule, wait and workspace change are writes: they must reach the object that
-  // hosts the session, so they never trust the per-session "no home". `sessionRow` is the exception
-  // that stays on `owner`: a homed session's row is the one its own object pushed there, so `owner`
+  // that session (session-home.ts): its transcript, history, prompts, a new message and abort; the
+  // sidebar choices it owns (archive, "keep in sidebar", pin, seen, a title, its model settings),
+  // which it writes to its own metadata and pushes back as fresh facts; and the queue and its order,
+  // the scheduler, the CI wait and the workspace. The reads retry once on the home when a stale
+  // cached "no homes" made `owner` answer not-found. A message, an abort, those setters and every
+  // queue, schedule, wait and workspace change are writes: they must reach the object that hosts
+  // the session, so they never trust the per-session "no home". `sessionRow` is the exception that
+  // stays on `owner`: a homed session's row is the one its own object pushed there, so `owner`
   // answers it from those facts instead of its own records (see `sessionRow` below). Everything
-  // else below stays on `owner`, which owes the session-side state it needs first:
-  // `session-meta:<id>` (rename, archive, settings) and the child registry. Those routes refuse a
-  // session that has a home rather than answer about `owner`'s own copy (index.ts).
+  // else below stays on `owner`, which owes the session-side state it needs first: the child
+  // registry. Those routes refuse a session that has a home rather than answer about `owner`'s own
+  // copy (index.ts).
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -35,9 +38,29 @@ function makeAgentApi(env: Env) {
     createSession: Effect.fn("AgentApi.createSession")((input: typeof NewSession.Type) =>
       rpc("agent.session.create", async () => await agent.createSession(input)),
     ),
+    // The sidebar's per-session choices (archive, "keep in sidebar", pin, seen) and a rename are
+    // the session's own metadata: the object that hosts it writes them and pushes fresh facts, so a
+    // homed session's choice is applied where its row is built, never in a second copy here. Each is
+    // a setter, so a retry after a stale "no homes" is safe (session-home.ts `routedWrite`).
+    updateSession: Effect.fn("AgentApi.updateSession")(
+      (id: string, input: typeof SessionUpdate.Type) =>
+        rpc(
+          "agent.sessions.update",
+          async () => await routedWrite(env, id, (agent) => agent.updateSession(id, input)),
+        ),
+    ),
+    renameSession: Effect.fn("AgentApi.renameSession")((id: string, title: string) =>
+      rpc(
+        "agent.sessions.rename",
+        async () => await routedWrite(env, id, (agent) => agent.renameSession(id, title)),
+      ),
+    ),
     configureSession: Effect.fn("AgentApi.configureSession")(
       (id: string, settings: typeof SessionSettings.Type) =>
-        rpc("agent.session.configure", async () => await agent.configureSession(id, settings)),
+        rpc(
+          "agent.session.configure",
+          async () => await routedWrite(env, id, (agent) => agent.configureSession(id, settings)),
+        ),
     ),
     children: Effect.fn("AgentApi.children")((id: string) =>
       rpc("agent.children", async () => await agent.children(id)),

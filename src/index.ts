@@ -706,24 +706,21 @@ app.get("/api/debug/rows/:id", (c) =>
 );
 
 /**
- * The per-session routes that still read and write `owner`'s copy of a session: its list row and
- * `session-meta:<id>` (rename, archive, kept, pinned, model settings), and the child registry. Each
- * would answer about a different, colliding local conversation (or 404) for a session hosted by its
- * own object, so each refuses a homed session instead (see `refuseHomedSession`). Registered before
- * the routes so a refusal never parses a body or reaches the control plane; while nothing is homed
- * a route costs at most one tiny `hasHomes` request a minute and no per-session lookup.
+ * The per-session routes that still read and write `owner`'s copy of a session: the child registry.
+ * It would answer about a different, colliding local conversation (or 404) for a session hosted by
+ * its own object, so each refuses a homed session instead (see `refuseHomedSession`). Registered
+ * before the routes so a refusal never parses a body or reaches the control plane; while nothing is
+ * homed a route costs at most one tiny `hasHomes` request a minute and no per-session lookup.
  *
- * The queue, the scheduler, the CI wait, the workspace and the routes `owner` answers from the
- * facts a homed session pushed to it are served by the object that hosts the session (api.ts routes
- * them through `agentFor`/`routedRead`), so they are not here.
+ * Everything else is served elsewhere: the sidebar's own choices (a rename, archive, "keep in
+ * sidebar", a pin, a seen mark, the model settings) by the object that hosts the session, so do the
+ * queue and its order, the scheduler, the CI wait and the workspace (api.ts), and the list row comes
+ * from the facts a homed session pushed here (`factsRoutes`).
  *
  * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
  * this list, `factsRoutes` and the routes a session object serves itself.
  */
 export const refusedRoutes = [
-  ["PUT", "/api/sessions/:id"],
-  ["PUT", "/api/sessions/:id/title"],
-  ["PUT", "/api/sessions/:id/settings"],
   ["GET", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children"],
   ["POST", "/api/sessions/:id/children/:childId/messages"],
@@ -810,10 +807,11 @@ app.put("/api/sessions/:id", (c) =>
         ),
       );
 
-      // Archived, kept and pinned live in the owner's list row and `session-meta:<id>`.
-      const result = yield* rpc("sessions.update", async () =>
-        owner(c).updateSession(c.req.param("id"), input),
-      );
+      // Archive, "keep in sidebar", pin and seen are the session's own metadata (`session-meta:<id>`
+      // in the object that hosts it), so the object that hosts it applies them and pushes the fresh
+      // row: `owner` keeps no second copy of a choice about a conversation it does not have.
+      const agent = yield* AgentApi;
+      const result = yield* agent.updateSession(c.req.param("id"), input);
 
       if (!result) return c.json({ error: "Session not found" }, 404);
 
@@ -831,10 +829,10 @@ app.put("/api/sessions/:id/title", (c) =>
         Effect.mapError(() => new InvalidInput({ message: "Expected a title string" })),
       );
 
-      // A title is the owner's list row too, so renaming stays a control-plane call for now.
-      const result = yield* rpc("sessions.rename", async () =>
-        owner(c).renameSession(c.req.param("id"), input.title),
-      );
+      // A title is the session's own metadata too, written (and redacted) by the object that hosts
+      // it, which then pushes the row that shows it.
+      const agent = yield* AgentApi;
+      const result = yield* agent.renameSession(c.req.param("id"), input.title);
 
       if (!result) return c.json({ error: "Session not found" }, 404);
 

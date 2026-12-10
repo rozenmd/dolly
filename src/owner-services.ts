@@ -26,6 +26,11 @@ export type OwnerDefaults = {
  * role `owner` by the calls today's code already makes, and in role `session` by RPC to
  * `env.AGENT.getByName("owner")`. Secrets and App state are read through this seam at the moment of
  * use and never copied into a session object's own storage.
+ *
+ * Everything a session object cannot read for itself belongs here: `owner` is the only object that
+ * holds the credentials, the account-wide OpenCode Go allowlist and the connections' static headers
+ * and OAuth tokens, so a title, a row or a model choice made in a session object is checked against
+ * `owner`'s answer rather than against storage the session object never writes.
  */
 export interface OwnerServices {
   /** The credential Pi sends with a model request for `providerId`, as its store keeps it. */
