@@ -1236,6 +1236,9 @@ export class Agent extends DurableObject<Env> {
       return `${base?.replace(/\/+$/, "") ?? ""}/session/${encodeURIComponent(id)}`;
     },
     title: (id) => this.sessionTitle(id),
+    // The list every session title is redacted against, read once per spawn: a child's stored
+    // title is redacted before it is cut, so it never holds half a secret.
+    titleSecrets: () => this.titleSecrets(),
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     childrenAskOwner: async (id) =>
       (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
