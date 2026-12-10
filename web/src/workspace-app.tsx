@@ -61,6 +61,7 @@ import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
 import { attachmentsBody, type Attachment } from "./lib/images";
 import { pendingSends, type Sending } from "./lib/pending-sends";
+import { canonicalSessionId } from "./lib/session-id";
 import { sessionList } from "./lib/session-list";
 import {
   mergeStartupList,
@@ -153,7 +154,9 @@ export function WorkspaceApp() {
   const startupPrompted = useRef(false);
   // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
   const params = useParams({ strict: false });
-  const routed = params.sessionId ?? "";
+  // A deep link typed in another case is the same session: normalise before it becomes selection
+  // state, so the sidebar row, the API and the address all agree on one id.
+  const routed = canonicalSessionId(params.sessionId ?? "");
   // Undefined leaves the root undecided; an explicit choice (including nothing) wins over cache.
   const [chosen, setChosen] = useState<string | undefined>(routed || undefined);
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
