@@ -489,8 +489,8 @@ import { HOME_KEY_PREFIX, homeKey } from "./session-home";
 import {
   sessionDirKey,
   sessionDirRecord,
-  statedSessionKind,
-  type SessionObjectKind,
+  type SessionDirRecord,
+  type SessionObjectHome,
 } from "./session-directory";
 import {
   canonicalSessionId,
@@ -1104,6 +1104,33 @@ function chiefChildFacts(
   const { automation: _automation, ...row } = facts.row;
 
   return { ...facts, row };
+}
+
+/**
+ * What a session in an object of its own can be, as its own record says it: the object-hosted half
+ * of `SessionDirRecord`'s `kind`, so a kind added to the record widens this with it. `web` is not
+ * one — a session `owner` hosts lives in `owner`.
+ */
+type SessionObjectKind = Extract<SessionDirRecord, { home: SessionObjectHome }>["kind"];
+
+/**
+ * The object-hosted kinds this build can write into a record: the union above, so a widened kind is
+ * a widened list rather than a second place to edit.
+ */
+const SESSION_OBJECT_KINDS: readonly SessionObjectKind[] = ["worker"];
+
+/**
+ * The kind a session object's push states, as this build records it.
+ *
+ * A push that states none comes from an object built before the kind travelled, and every session
+ * object that could send one was a worker. A kind this build does not know (an object built for a
+ * kind this build predates) is that same worker rather than a refusal: a push names a session
+ * `owner` already minted a home for, its row is stored whatever it says here, and the record is
+ * written once and read by nothing — so the only answer a reader of this build can be given is one
+ * its own record type holds.
+ */
+function statedSessionKind(kind: string | undefined): SessionObjectKind {
+  return SESSION_OBJECT_KINDS.find((known) => known === kind) ?? "worker";
 }
 
 /**
