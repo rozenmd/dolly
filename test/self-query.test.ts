@@ -14,6 +14,7 @@ import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { homeKey, sessionObjectName } from "../src/session-home";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
+import { boundWindow } from "../src/self-query";
 
 const claudeToken = `sk-ant-oat01-${"a".repeat(40)}`;
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -833,6 +834,17 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   expect(wire.length).toBeLessThan(oversized.length / 20);
   expect(wire).toContain("more characters]");
 
+  // A caller that names no limits gets the answer's own defaults: the object bounds itself.
+  const unlimited = JSON.stringify(
+    await env.AGENT.getByName(sessionObjectName(hosted)).readTranscriptTail({
+      limit: 50,
+      full: true,
+    }),
+  );
+
+  expect(unlimited.length).toBeLessThan(45_000);
+  expect(unlimited).toContain(`[${omitted} more characters]`);
+
   const reader = await session();
   await run(reader, "Read the huge one");
   const [bounded] = await dollyResults(reader);
@@ -860,6 +872,27 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   });
   expect(JSON.stringify(unavailable)).not.toContain("Other hosted answer");
 }, 90_000);
+
+it("bounds a window that claims to be bounded but is not", async () => {
+  // What a peer that sets the flag without doing the work would return. `owner` measures the
+  // messages before trusting it, so the answer is still bounded, and the marker is counted once.
+  const oversized = "y".repeat(200_000);
+
+  const bounded = boundWindow(
+    {
+      messages: [{ entry: 1, role: "assistant", text: oversized }],
+      more: false,
+      newer: false,
+      bounded: true,
+    },
+    { maxChars: 2_000, maxTotalChars: 40_000, around: undefined, after: undefined },
+  );
+
+  expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
+  expect(JSON.stringify(bounded.messages)).toContain(
+    `[${oversized.length - 2_000} more characters]`,
+  );
+});
 
 it("warns a hosted worker that reads private text from a public checkout", async () => {
   const publicRepo = "example-org/open-site";

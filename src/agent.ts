@@ -403,6 +403,8 @@ import { previewSocketOrigin } from "./preview-socket";
 import { workspaceCheckpoint } from "./workspace-checkpoint";
 import {
   boundWindow,
+  MAX_MESSAGE_CHARS,
+  MAX_RESPONSE_CHARS,
   selfQuery,
   selfQueryDescription,
   SelfQueryRequest,
@@ -2558,9 +2560,11 @@ export class Agent extends DurableObject<Env> {
           this.tailWindow(conversation, window, secrets),
         );
 
+        // Bounded whatever the caller sent: an absent limit means the answer's own default, so
+        // this object never hands an unbounded window to a caller.
         return boundWindow(tail, {
-          maxChars: window.maxChars,
-          maxTotalChars: window.maxTotalChars,
+          maxChars: window.maxChars ?? MAX_MESSAGE_CHARS,
+          maxTotalChars: window.maxTotalChars ?? MAX_RESPONSE_CHARS,
           around: window.around,
           after: window.after,
         });

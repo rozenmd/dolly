@@ -32,9 +32,9 @@ const MAX_MESSAGES = 50;
 const DEFAULT_MESSAGES = 20;
 
 /** Per-message text cap in read_session (maxChars raises it); the whole response is also capped. */
-const MAX_MESSAGE_CHARS = 2_000;
+export const MAX_MESSAGE_CHARS = 2_000;
 const MAX_MESSAGE_CHARS_LIMIT = 20_000;
-const MAX_RESPONSE_CHARS = 40_000;
+export const MAX_RESPONSE_CHARS = 40_000;
 
 const MAX_HITS = 25;
 const DEFAULT_HITS = 10;
@@ -193,11 +193,15 @@ export type TranscriptWindow = {
   /**
    * The most one message's text (or tool-call arguments, or tool-result text) may carry. A read
    * that crosses objects clips to this before it is sent, so a huge message is cut where it is
-   * read rather than after it has crossed.
+   * read rather than after it has crossed. Absent means the default (MAX_MESSAGE_CHARS), so a
+   * session object bounds itself whatever a caller sends.
    */
-  maxChars: number;
-  /** What the window's messages may serialize to: the answer's own cap, applied before sending. */
-  maxTotalChars: number;
+  maxChars?: number | undefined;
+  /**
+   * What the window's messages may serialize to: the answer's own cap, applied before sending.
+   * Absent means the default (MAX_RESPONSE_CHARS).
+   */
+  maxTotalChars?: number | undefined;
 };
 
 /**
@@ -465,7 +469,8 @@ export function boundWindow(
   },
 ): TailWindow {
   // Bounded where it was read (`readTranscriptTail`): its markers already count what is missing.
-  if (tail.bounded) return tail;
+  // Measured rather than taken on trust, so a peer that claims it and is wrong is bounded here.
+  if (tail.bounded && JSON.stringify(tail.messages).length <= limits.maxTotalChars) return tail;
 
   const messages = tail.messages.map((message) => clipMessage(message, limits.maxChars));
 
