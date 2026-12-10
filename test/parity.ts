@@ -6,7 +6,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Papercuts } from "../src/papercuts";
 import { remoteRow, type SessionFacts } from "../src/session-facts";
-import { resetSessionHomesForTests, sessionObjectName } from "../src/session-home";
+import { resetSessionHomesForTests } from "../src/session-home";
+import { sessionObjectNameOf } from "./session-id";
 import { Snapshot } from "../src/transcript";
 import type { Agent } from "../src/agent";
 import { SavedSession } from "../src/session-contracts";
@@ -158,7 +159,7 @@ export class Home {
 
     this.publicId = spawned.id;
     this.hosting =
-      this.home === "owner" ? this.owner : env.AGENT.getByName(sessionObjectName(spawned.id));
+      this.home === "owner" ? this.owner : env.AGENT.getByName(sessionObjectNameOf(spawned.id));
     this.localId =
       this.home === "owner"
         ? this.publicId
