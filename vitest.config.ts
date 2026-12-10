@@ -28,6 +28,7 @@ export default defineConfig({
         r2Buckets: ["SCREENSHOTS", "PR_SCREENSHOTS", "DEPENDENCY_CACHE"],
         durableObjects: {
           AGENT: { className: "Agent", useSQLite: true },
+          AUTH: { className: "Auth", useSQLite: true },
           SANDBOX: { className: "Sandbox", useSQLite: true },
           CLAUDE_CODE: { className: "ClaudeCode", useSQLite: true },
         },

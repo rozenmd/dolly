@@ -7,9 +7,6 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { attempt, OperationError } from "./operations";
 
-/** How long a browser stays signed in before GitHub sign-in is needed again. */
-const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
-
 export const DEVICE_FLOW_DISABLED =
   'Device flow is turned off for this GitHub App, so nobody can sign in. Tick "Enable Device Flow" in the app\'s settings on GitHub, then try again.';
 
@@ -52,7 +49,12 @@ export type SignInStatus =
     }
   | { readonly state: "expired" }
   | { readonly state: "denied"; readonly message: string }
-  | { readonly state: "signed_in"; readonly login: string; readonly session: string };
+  | {
+      readonly state: "signed_in";
+      readonly login: string;
+      readonly ownerId: number;
+      readonly session: string;
+    };
 
 function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes))
@@ -190,17 +192,12 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
     return { flow, status: awaiting(device, now) };
   });
 
-  const createSession = Effect.fn("GitHubAuth.session.create")(function* (ownerId: number) {
-    const token = base64url(crypto.getRandomValues(new Uint8Array(32)));
-    const now = yield* Clock.currentTimeMillis;
-    const key = `auth:session:${yield* hash(token)}`;
-
-    yield* attempt("auth.session.save", () =>
-      storage.put(key, { ownerId, expires: now + SESSION_MS }),
-    );
-
-    return token;
-  });
+  /**
+   * A renewal credential: opaque, unguessable, and never stored here. The `auth` object keeps its
+   * record (hashed) and everything that reads it; `owner` keeps only pre-existing legacy records,
+   * which `session` below still reads so a browser signed in before the change stays signed in.
+   */
+  const createSession = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 
   const poll = Effect.fn("GitHubAuth.poll")(function* (clientId: string, flow: string) {
     return yield* permit.withPermit(
@@ -309,12 +306,21 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
             message: `You signed in as @${user.login}, but this dolly belongs to @${current.value.login}.`,
           };
 
-        return { state: "signed_in", login: user.login, session: yield* createSession(user.id) };
+        return {
+          state: "signed_in",
+          login: user.login,
+          ownerId: user.id,
+          session: createSession(),
+        };
       }),
     );
   });
 
-  /** The owner's login when the session is valid and still belongs to the owner. */
+  /**
+   * A legacy session record: what a browser signed in before the `auth` object existed presents.
+   * The auth object asks for this once per pre-existing sign-in and copies it; it is not the check
+   * for any request. The owner id and expiry travel with the login so that copy is complete.
+   */
   const session = Effect.fn("GitHubAuth.session")(function* (token: string) {
     if (!token) return null;
 
@@ -338,7 +344,11 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
       return null;
     }
 
-    return { login: current.value.login };
+    return {
+      login: current.value.login,
+      ownerId: current.value.id,
+      expires: value.value.expires,
+    };
   });
 
   const signOut = Effect.fn("GitHubAuth.signOut")(function* (token: string) {
