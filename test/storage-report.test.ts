@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { HOUR_KEY_PREFIX } from "../src/rows-meter";
 import { KV_KEYS_PER_REQUEST, type StorageReport } from "../src/storage-report";
 import { headers, signIn } from "./session";
 
@@ -200,4 +201,55 @@ it("runs only reads: no statement that writes, no key-value write, for any form 
     put.mockRestore();
     remove.mockRestore();
   }
+});
+
+it("does not flush the rows meter, even when its window is already due", async () => {
+  // The test above starts with a fresh meter, so a statement cannot be due yet. This one starts with
+  // a window that is more than a minute old: without `rows.withoutFlush` the report's own
+  // `PRAGMA table_list` would close it, write the hour's aggregate and prune old hours, making a
+  // read-only route the write.
+  await signIn();
+
+  const held = await runInDurableObject(owner(), async (agent, state) => {
+    const meter = agent["rows"];
+
+    // One statement of its own in the window, then a minute past the window's start.
+    meter.sql.exec("SELECT 1 AS one").toArray();
+
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+
+    try {
+      await agent.storageReport({ table: "app_transcript_text" });
+
+      // Time for a queued flush to land, were one queued.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      return {
+        hours: (await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size,
+        // Counted, not flushed: the statement from before the report is still in the window beside
+        // the report's own count. A flush would have emptied the window first.
+        selects: meter.snapshot().keys.find((key) => key.statement === "select")?.statements ?? 0,
+      };
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  expect(held.hours).toBe(0);
+  expect(held.selects).toBe(2);
+
+  // Outside the scope the same window flushes as it always did: the counts were held, not lost.
+  const written = await runInDurableObject(owner(), async (agent, state) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+
+    try {
+      await agent["rows"].flushIfDue();
+
+      return (await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size;
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  expect(written).toBe(1);
 });

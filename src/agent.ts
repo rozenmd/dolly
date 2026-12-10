@@ -16231,6 +16231,10 @@ export class Agent extends DurableObject<Env> {
    *
    * Nothing here runs unless the route is called: no timer, no alarm, nothing stored and nothing
    * written. One table or one key prefix per request keeps the answer bounded to what was asked.
+   *
+   * Its statements run inside `rows.withoutFlush`, so they are counted like any other but never
+   * close the meter's window: on an otherwise idle object a diagnostic read would otherwise be the
+   * write that persists the hour's aggregate (rows-meter.ts), and a read-only route must not write.
    */
   async storageReport(ask: StorageAsk): Promise<StorageReport | undefined> {
     this.ownerOnly();
@@ -16238,13 +16242,20 @@ export class Agent extends DurableObject<Env> {
     const now = new Date().toISOString();
     const sql = this.rows.sql;
     const databaseSize = sql.databaseSize;
-    const tables = listTables(sql);
+    const tables = this.rows.withoutFlush(() => listTables(sql));
 
     if (ask.table !== undefined) {
-      // Only a table this object actually holds: a name from the request never reaches SQL first.
-      if (!tables.some((table) => table.name === ask.table)) return undefined;
+      const name = ask.table;
 
-      return { now, databaseSize, tables, table: measureTable(sql, ask.table, ask.bytes === true) };
+      // Only a table this object actually holds: a name from the request never reaches SQL first.
+      if (!tables.some((table) => table.name === name)) return undefined;
+
+      return {
+        now,
+        databaseSize,
+        tables,
+        table: this.rows.withoutFlush(() => measureTable(sql, name, ask.bytes === true)),
+      };
     }
 
     if (ask.kv !== undefined)

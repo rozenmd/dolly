@@ -347,6 +347,8 @@ export class RowsMeter {
   private readonly queued: PendingWindow[] = [];
   /** Wrapped storage transactions open right now: no key-value write may run inside one. */
   private openTransactions = 0;
+  /** Depth of `withoutFlush` scopes: while one is open, no statement flushes the window. */
+  private held = 0;
   /** Serialises hour writes so two flushes never lose each other's merge. */
   private writing: Promise<void> = Promise.resolve();
 
@@ -384,6 +386,26 @@ export class RowsMeter {
       keys: [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts })),
       calls: Object.fromEntries(this.calls),
     };
+  }
+
+  /**
+   * Run statements that must not be what writes the window: while `run` is open, its statements are
+   * still counted, but neither the one-a-minute flush nor an hour boundary writes the hour's
+   * aggregate or prunes old ones. A diagnostic read route (the storage report) uses this: on an
+   * otherwise idle object it would otherwise be the write, and a read-only route must stay read-only.
+   * The counts are not lost — the next statement outside the scope, or the alarm, flushes them.
+   *
+   * `run` must be synchronous: the scope closes when it returns, so an awaited call inside it would
+   * run partly outside the scope.
+   */
+  withoutFlush<T>(run: () => T): T {
+    this.held += 1;
+
+    try {
+      return run();
+    } finally {
+      this.held = Math.max(0, this.held - 1);
+    }
   }
 
   /**
@@ -735,6 +757,9 @@ export class RowsMeter {
   }
 
   private maybeFlush(): void {
+    // A statement inside `withoutFlush` counts, but never closes the window: the flush is a write.
+    if (this.held > 0) return;
+
     if (Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return;
 
     void this.flush();
@@ -743,11 +768,17 @@ export class RowsMeter {
   /**
    * Start a new window when the UTC hour moved, so a window never spans a boundary and every count
    * is stored under the hour it was counted in. Statements and counted calls both call this.
+   *
+   * Inside `withoutFlush` a window that has counts is left open rather than flushed: the flush is
+   * what writes. It closes at the next statement outside the scope, and `store` files its counts
+   * under the hour the window started in, so nothing lands in the wrong hour.
    */
   private closeHour(): void {
     const at = Date.now();
 
     if (hourStart(at) === hourStart(this.windowStart)) return;
+
+    if (this.held > 0) return;
 
     if (this.counts.size || this.calls.size) void this.flush();
     else this.windowStart = at;
