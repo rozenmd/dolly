@@ -288,13 +288,36 @@ it("flags an orchestrator and the chief of staff beside kind web, not as separat
   });
   expect(Object.keys(record ?? {}).sort()).toEqual(["chief", "createdAt", "home", "kind"]);
 
-  // The chief's flag rides the create's own put, exactly as an ordinary session's record does: no
-  // second write to add it after `createSession` returned.
-  const writes = spies.put.mock.calls.map(putKeys);
+  // The create writes an ordinary web-app record; the flag is added in the put that appoints the
+  // chief (`chief:session`), keeping the instant the create wrote. Two keys in that put, not a
+  // third write, and never a session flagged chief without being it.
+  const writes = spies.put.mock.calls;
+  const recordKey = sessionDirKey(id);
 
-  expect(writes.filter((keys) => keys.includes(`session:${id}`))).toEqual([
-    [`session:${id}`, `session-alias:${chief.conversation}`, sessionDirKey(id)],
+  expect(writes.map(putKeys).filter((keys) => keys.includes(recordKey))).toEqual([
+    [`session:${id}`, `session-alias:${chief.conversation}`, recordKey],
+    [CHIEF_KEY, recordKey],
   ]);
+
+  const created = writtenRecord(
+    writes.find((call) => putKeys(call).includes(`session:${id}`))!,
+    recordKey,
+  );
+
+  const appointed = writtenRecord(
+    writes.find((call) => putKeys(call).includes(CHIEF_KEY))!,
+    recordKey,
+  );
+
+  if (created === undefined || appointed === undefined) throw new Error("no record was written");
+
+  // Between the two puts the session is an ordinary web-app session: only the appointment makes it
+  // the chief, so a create that never finishes cannot leave one flagged.
+  expect(created).toEqual({ home: "owner", kind: "web", createdAt: expect.any(Number) });
+  expect(appointed).toEqual({ ...created, chief: true });
+
+  // The appointment reads the conversation and the record in one batched get: no extra operation.
+  expect(spies.get.mock.calls.map(getKeys)).toContainEqual([`session:${id}`, recordKey]);
 });
 
 it("writes a spawned worker's record in the put that records its home, with its parent", async () => {
