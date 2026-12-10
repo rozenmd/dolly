@@ -1,15 +1,20 @@
-import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
 import { expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import { homeKey } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
+import { mintPublicId } from "../src/session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { reportTotals, type RowsReport } from "../src/rows-meter";
 import { SavedSession } from "../src/session-contracts";
 import { HistoryPage, PromptIndex, Snapshot } from "../src/transcript";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { headers } from "./session";
 import {
   forEachHome,
   Home,
@@ -214,6 +219,20 @@ it("serves a homed session's row from its own object, field for field what owner
       .poll(() => ownerStub().remoteFact(home.publicId), { timeout: 30_000, interval: 100 })
       .toBeDefined();
 
+    // The counters `owner` keeps for exactly this (rows-meter.ts), around the reads only: the spawn
+    // and its titles read the list too, and none of that is this route's cost.
+    const counted = async () => {
+      await runInDurableObject(ownerStub(), (agent) => agent["rows"].flush());
+
+      const report = await home.route("GET", "/api/debug/rows?hours=1");
+
+      expect(report.status).toBe(200);
+
+      // SAFETY: the body is the debug route's own `RowsReport` (rows-meter.ts).
+      return reportTotals((await report.json()) as RowsReport).calls;
+    };
+
+    const before = await counted();
     const bodies: string[] = [];
 
     for (let read = 0; read < 3; read++) {
@@ -226,19 +245,14 @@ it("serves a homed session's row from its own object, field for field what owner
     // One row, whoever asked and however often: the object answers from its own state.
     expect(new Set(bodies).size).toBe(1);
 
-    // The cost, in the counters `owner` keeps for exactly this (rows-meter.ts): `owner` answered no
-    // row for any of the three reads, and it was asked for the object's row origin once.
-    await runInDurableObject(ownerStub(), (agent) => agent["rows"].flush());
+    const after = await counted();
+    const delta = (key: string) => (after[key] ?? 0) - (before[key] ?? 0);
 
-    const report = await home.route("GET", "/api/debug/rows?hours=1");
-
-    expect(report.status).toBe(200);
-
-    // SAFETY: the body is the debug route's own `RowsReport` (rows-meter.ts).
-    const calls = reportTotals((await report.json()) as RowsReport).calls;
-
-    expect(calls["remoteSessionRow"]).toBeUndefined();
-    expect(calls["ownerServices.rowOrigin"]).toBe(1);
+    // `owner` answered no row for any of the three reads, was asked for the object's row origin once,
+    // and each read masked with one fresh list, and no second, borrowed one.
+    expect(delta("remoteSessionRow")).toBe(0);
+    expect(delta("ownerServices.rowOrigin")).toBe(1);
+    expect(delta("ownerServices.secrets")).toBe(3);
 
     // What `owner` answers for the same session, serialised the way the route serialises its own.
     const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
@@ -316,6 +330,72 @@ it("masks the row fields only owner's facts sanitizer masks", async () => {
 }, 60_000);
 
 /**
+ * The cost of one row request on an object that has been idle: its borrow is cold (this route is not
+ * polled, so the request usually arrives long after the last push), and the row is masked with a
+ * fresh list read once. The builder must use that list rather than taking its own borrow, or the
+ * request would pay two `ownerServices.secrets` calls on `owner`.
+ *
+ * The object is adopted directly and never `published`, so no facts push runs at all and every
+ * counted call belongs to the request.
+ */
+it("reads owner's secret list once per row request on an idle object", async () => {
+  await prepare("session-object");
+
+  const publicId = mintPublicId();
+  const name = `session-${publicId}`;
+
+  // The records a spawn writes, and nothing else: no push loop runs for this object.
+  await runInDurableObject(ownerStub(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: name,
+      [remoteParentKey(publicId)]: "parent-session",
+      "homes:any": true,
+    }),
+  );
+
+  await env.AGENT.getByName(name).adopt({
+    publicId,
+    spawnKey: crypto.randomUUID(),
+    model: "gpt-6-luna",
+  });
+
+  // The borrow was never taken: nothing warm could hide a second read.
+  const borrowed = await runInDurableObject(env.AGENT.getByName(name), (agent) => ({
+    borrow: agent["borrowedSecrets"],
+  }));
+
+  expect(borrowed.borrow).toBeUndefined();
+
+  const counts = async () => {
+    await runInDurableObject(ownerStub(), (agent) => agent["rows"].flush());
+
+    const response = await SELF.fetch("https://worker/api/debug/rows?hours=1", { headers });
+
+    expect(response.status).toBe(200);
+
+    // SAFETY: the body is the debug route's own `RowsReport` (rows-meter.ts).
+    return reportTotals((await response.json()) as RowsReport).calls;
+  };
+
+  const before = await counts();
+
+  const row = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(row.status).toBe(200);
+  expect(await row.json()).toMatchObject({ id: publicId });
+
+  const after = await counts();
+  const delta = (key: string) => (after[key] ?? 0) - (before[key] ?? 0);
+
+  // One fresh list for the request: the build does not borrow a second time.
+  expect(delta("ownerServices.secrets")).toBe(1);
+  // And the origin is still asked once per object instance, never per request.
+  expect(delta("ownerServices.rowOrigin")).toBe(1);
+  // The stored-facts answer is not consulted.
+  expect(delta("remoteSessionRow")).toBe(0);
+}, 60_000);
+
+/**
  * What the route answers when it cannot read the secret list, which is the one thing that must never
  * be served stale *and* unmasked: it fails closed. `titleSecrets` in a session object is a read from
  * `owner` (`ownerServices.secrets`), so a broken control plane fails the row read rather than serving
@@ -332,12 +412,13 @@ it("fails closed when owner's secret list cannot be read", async () => {
 
     await home.start("Say hello", { answer: "Hello from the worker" });
 
-    // The object's secret list is a read from `owner` (`ownerServices.secrets`), so this is the
-    // failure the route has to survive: an unavailable control plane, not a missing key.
-    await runInDurableObject(ownerStub(), async (agent) => {
-      agent["ownerSecrets"] = () => {
-        throw new Error("owner is unavailable");
-      };
+    // A secrets read that rejects, at the seam the object reads it through (`ownerServices.secrets`,
+    // an RPC to `owner` in production): the failure the route has to survive, as opposed to a missing
+    // method or a missing key.
+    await runInDurableObject(home.stub, async (agent) => {
+      Object.assign(agent["ownerServices"], {
+        secrets: () => Promise.reject(new Error("owner is unavailable")),
+      });
     });
 
     const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);

@@ -5051,13 +5051,21 @@ export class Agent extends DurableObject<Env> {
   /** This session's own row, built by the same builder as a local one, with its public id. */
   private async buildRemoteFacts(
     adopted: AdoptedSession,
+    /**
+     * The list to mask the row with, when the caller already read one. Absent for the push loop,
+     * which uses the once-a-minute borrow: a row served over HTTP passes the fresh list it read for
+     * the response, so an idle object pays one `ownerSecrets` for that request instead of that plus
+     * a cold borrow.
+     */
+    fresh?: readonly string[],
   ): Promise<Omit<SessionFacts, "seq"> | undefined> {
     const running =
       this.factsRunning ??
       (await this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT));
 
-    // The sidebar's live row: redacted from the once-a-minute borrow, not a fresh RPC per push.
-    const secrets = await this.pollingTitleSecrets();
+    // The sidebar's live row: redacted with the caller's list, or the once-a-minute borrow, which
+    // is not a fresh RPC per push.
+    const secrets = fresh ?? (await this.pollingTitleSecrets());
 
     const context: SessionRowContext = {
       harness: this.harness,
@@ -12250,13 +12258,17 @@ export class Agent extends DurableObject<Env> {
 
     if (id !== adopted.publicId && id !== String(adopted.conversation)) return undefined;
 
-    const facts = await this.buildRemoteFacts(adopted);
+    // One read of the list, used for the build and for the final masking: the builder would otherwise
+    // take its own borrow as well, and an idle object's borrow is cold (this route is not polled, so
+    // the request is often the first thing after a minute of quiet).
+    const secrets = await this.titleSecrets();
+    const facts = await this.buildRemoteFacts(adopted, secrets);
 
     if (facts === undefined) return undefined;
 
     const origin = await this.ownRowOrigin(adopted.publicId);
 
-    return remoteRowAtOrigin(this.redactRowFacts(facts, await this.titleSecrets()), origin);
+    return remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
   }
 
   /**
