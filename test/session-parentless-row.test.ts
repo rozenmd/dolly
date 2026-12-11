@@ -3,13 +3,13 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { abortAllDurableObjects, reset, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
-import { sessionObjectNameOf } from "./session-id";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
-import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
+import type { Agent } from "../src/agent";
 import { headers, signIn } from "./session";
 
 /**
@@ -21,16 +21,16 @@ import { headers, signIn } from "./session";
  * the first starts the workspace its row states, while a row with no parent and no origin record is
  * the workspace root it has always been. These tests prove both, through the production paths and
  * real Durable Objects: the creation path `Agent.createWebSession` (#331), the facts push, the list
- * (live and stored), the row route, and the pin route — each answered by the object that really
- * holds the state.
+ * (live and stored), the row route, the spawns it makes and the pin route — each answered by the
+ * object that really holds the state.
  *
  * The web session's own workspace id is read from its meta, written by the creation path; nothing
  * here writes a workspace record to `owner`, because a parentless session's workspace lives in
  * `owner` only as the id its row states.
  *
- * Real Durable Objects and real storage throughout. No test prompts a session, so no model is
- * called: the fake provider is installed and unused, and no test runs a shell command or a git
- * operation.
+ * Real Durable Objects and real storage throughout: the two spawns below run through the production
+ * spawn path (`Agent.spawnChild` → `Coordination.spawn` → `owner.createChildForSessionObject`), and
+ * the fake model provider answers their runs. No test runs a shell command or a git operation.
  */
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -39,6 +39,56 @@ const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.
 const MODEL = "gpt-6-luna";
 
 const owner = () => env.AGENT.getByName("owner");
+
+/** A Codex Responses SSE stream answering `text`, as the fake provider answers a spawn's run. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_parentless",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_parentless", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_parentless",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A child spawned through an object's own spawn boundary (`Agent.spawnChild`). */
+async function spawnFrom(object: DurableObjectStub<Agent>, parent: string, content: string) {
+  const spawned = await object.spawnChild(parent, { content, requestId: crypto.randomUUID() });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return asPublicId(spawned.id);
+}
+
+/**
+ * A session object's recorded spawn depth (`session-home:depth`, agent.ts): absent for the session
+ * `owner` created itself with no parent, and one hop further out for each spawn below it.
+ */
+function depthOf(name: string) {
+  return stored<number>(name, "session-home:depth");
+}
 
 /** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
@@ -159,9 +209,9 @@ beforeEach(async () => {
   await connectOpenAI();
   await switchWebOn();
 
-  // No test prompts a session, so nothing calls the provider; the fake is in place so an object
-  // that decides to (a title, a cheap one-shot) answers the same way in every run.
-  mockFetch(async () => new Response("{}", { headers: { "Content-Type": "application/json" } }));
+  // The two spawns below run a worker's first turn, which the fake provider answers; the other
+  // tests prompt nothing, so for them the fake is in place and unused.
+  mockFetch(async () => answer("Noted"));
 });
 
 afterEach(async () => {
@@ -223,62 +273,36 @@ it("keeps a parentless web session's own workspace on every row it serves", asyn
   expect(route).toEqual(JSON.parse(JSON.stringify(fromOwner)));
 }, 40_000);
 
-it("groups a worker of a parentless session in its workspace, and ignores the worker's own push", async () => {
+it("groups a worker of a parentless session in its workspace, and answers its route the same row", async () => {
   const parent = await createWebSession();
   const parentFacts = await pushed(parent);
   const workspace = parentFacts?.row.workspaceId;
 
   expect(workspace).toEqual(expect.any(String));
 
-  // The edge a spawn from the parent would write: a home and a `child-parent:` naming it, and
-  // nothing else (a worker has no origin record). The records are written directly because a spawn
-  // *from* a session `owner` created itself does not work yet: its object adopts with no parent
-  // depth, so `createChildForSessionObject` refuses the `depth: 0` a spawn from it sends
-  // (agent.ts). The merge is what this test is about — the path that produces the edge once it can
-  // is a later change — and the push below goes through the real facts boundary.
-  const worker = mintObjectSessionId();
-
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put({
-      [homeKey(worker)]: sessionObjectNameOf(worker),
-      [remoteParentKey(worker)]: parent,
-      "homes:any": true,
-    }),
+  // A real spawn from the parentless session: its own object runs it, `owner` mints the worker's
+  // id, records its home and its `child-parent:` edge, and the worker's own object adopts it. The
+  // parent records no depth, so it spawns as the top of its own tree (agent.ts).
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "A worker",
   );
 
   // Its own object states a workspace of its own: a worker's push cannot decide that, and `owner`
-  // drops it exactly as it always has.
-  expect(
-    await owner().sessionFacts({
-      publicId: worker,
-      seq: 1,
-      row: {
-        id: worker,
-        model: MODEL,
-        title: "A worker",
-        repository: "",
-        updatedAt: Date.now(),
-        workspaceId: "unused",
-      },
-      running: false,
-      at: Date.now(),
-    }),
-  ).toEqual({ stored: true, woke: true });
+  // drops it exactly as it always has. What it pushes states no parentless flag either — only
+  // `owner`'s origin record sets that, and a spawn writes none.
+  const pushedWorker = await pushed(worker);
 
-  const storedWorker = await stored<SessionFacts>("owner", remoteFactsKey(worker));
+  expect(Object.hasOwn(pushedWorker ?? {}, "ownWorkspace")).toBe(false);
+  expect(pushedWorker?.row.workspaceId).not.toBe(workspace);
 
-  // What was stored is the push, field for field — the pushed workspace id included — and no
-  // parentless flag: only `owner`'s origin record sets that, and a spawn writes none.
-  expect(storedWorker?.row.workspaceId).toBe("unused");
-  expect(Object.hasOwn(storedWorker ?? {}, "ownWorkspace")).toBe(false);
-  expect(await owner().remoteFact(worker)).toEqual(storedWorker);
-
-  // Served, it joins the parentless parent's workspace rather than the pushed one, and nests under
-  // it: a root in that workspace, and its workers follow it there.
+  // Served, it joins the parentless parent's workspace rather than its own, and nests under it: a
+  // root in that workspace, and its workers follow it there.
   const live = await listed(worker);
 
   expect(live).toMatchObject({ id: worker, parentId: parent, workspaceId: workspace });
-  expect(live?.workspaceId).not.toBe("unused");
+  expect(live?.workspaceId).not.toBe(pushedWorker?.row.workspaceId);
 
   const active = await page("active");
 
@@ -287,7 +311,55 @@ it("groups a worker of a parentless session in its workspace, and ignores the wo
     workspaceId: workspace,
   });
   expect(active.rows.find((row) => row.id === parent)?.workspaceId).toBe(workspace);
-}, 40_000);
+
+  // The row route answers the same row, workspace included: the one the list shows for this worker
+  // (its parentless parent's workspace), never the worker's own id — which is what the route
+  // answered for a worker under a parentless parent before this change. `owner`'s reference row for
+  // the same session is the third answer, and is the same one.
+  const route = await routeRow(worker);
+  const fromOwner = await owner().remoteSessionRow(worker);
+
+  expect(route.workspaceId).toBe(workspace);
+  expect(route.parentId).toBe(parent);
+  expect(fromOwner).toMatchObject({ id: worker, parentId: parent, workspaceId: workspace });
+  expect(route).toEqual(JSON.parse(JSON.stringify(fromOwner)));
+}, 60_000);
+
+it("spawns a worker from a parentless session, lets it spawn one, and refuses the next", async () => {
+  const parent = await createWebSession();
+
+  await pushed(parent);
+
+  // A session `owner` created itself with no parent records no spawn depth: it is the top of its
+  // own tree, and spawns as a session at the top does.
+  expect(await depthOf(sessionObjectNameOf(parent))).toBeUndefined();
+
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "One level down",
+  );
+
+  // One hop out from the top, recorded by its own adoption.
+  expect(await depthOf(sessionObjectNameOf(worker))).toBe(1);
+
+  const grandchild = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(worker)),
+    worker,
+    "Two levels down",
+  );
+
+  expect(await depthOf(sessionObjectNameOf(grandchild))).toBe(2);
+
+  // Two hops from the session `owner` created is the whole depth a spawn chain may have, exactly as
+  // it is for a tree `owner` hosts: the grandchild may not delegate further.
+  const refused = await env.AGENT.getByName(sessionObjectNameOf(grandchild)).spawnChild(
+    grandchild,
+    { content: "One level too far", requestId: crypto.randomUUID() },
+  );
+
+  expect(refused).toMatchObject({ error: expect.stringContaining("2 spawn hops") });
+}, 60_000);
 
 it("ignores a pushed workspace id for a row with no parent and no origin record", async () => {
   const id = mintObjectSessionId();

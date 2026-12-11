@@ -526,6 +526,7 @@ import {
   NO_ROW_ORIGIN,
   RemoteFacts,
   remoteActivity,
+  remoteFactsKey,
   remoteParentKey,
   remoteProjection,
   remotePullKeys,
@@ -3585,9 +3586,16 @@ export class Agent extends DurableObject<Env> {
 
     if (chiefChild) return { parentId, chiefChild };
 
-    // The workspace a local child joins: its root's, read from the parent's metadata as the list's
+    // The workspace a child joins: its root's, read from the parent's metadata as the list's
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id, which
     // `remoteRowAtOrigin` falls back to.
+    //
+    // A parent recorded by a public id is a session in an object of its own, which has no metadata
+    // record here: the workspace it starts is the one its own push stated, kept in `owner` under its
+    // facts key (`SessionFacts.ownWorkspace`). One read, only for a child of such a parent — the
+    // list's lineage answers these children from the same facts, so the route and the list agree.
+    // One hop: a parent that is itself a worker under a parentless root still answers with its own
+    // id here, exactly as it did before this read existed.
     // SAFETY: the guard proves `recordedParent` is a decimal conversation id, the type Pi's ids are.
     const parentConversation = isLocalConversationId(recordedParent)
       ? (Number(recordedParent) as ConversationId)
@@ -3595,7 +3603,7 @@ export class Agent extends DurableObject<Env> {
 
     const parentWorkspace =
       parentConversation === undefined
-        ? undefined
+        ? await this.remoteOwnWorkspace(recordedParent)
         : (await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(parentConversation)))
             ?.workspaceId;
 
@@ -3604,6 +3612,24 @@ export class Agent extends DurableObject<Env> {
       chiefChild,
       ...(parentWorkspace !== undefined && { parentWorkspaceId: parentWorkspace }),
     };
+  }
+
+  /**
+   * The workspace a session in an object of its own starts, from the facts it pushed, or undefined
+   * for every session `owner` did not record as parentless: a spawned worker's push carries no
+   * `ownWorkspace`, and an id that names no session object has no facts at all.
+   *
+   * One key read of `owner`'s own storage, and only for a recorded parent that is a public id (a
+   * session object); an id in any other shape costs nothing, and returns nothing.
+   */
+  private async remoteOwnWorkspace(publicId: string): Promise<string | undefined> {
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return undefined;
+
+    const facts = await this.ctx.storage.get<SessionFacts>(remoteFactsKey(id));
+
+    return facts?.ownWorkspace === true ? facts.row.workspaceId : undefined;
   }
 
   /** Tests and diagnostics only: the facts this isolate holds for one remote session. */
@@ -3755,8 +3781,14 @@ export class Agent extends DurableObject<Env> {
    * itself, which has none. Durable Object RPC carries no caller identity, so this is the whole of
    * the check: any session object could claim any homed session's id, and what it could do with it
    * is create a worker that reports to that session, which is inside the parent/child pair it names.
-   * The spawn also has to be allowed: the setting gates it here, so a tree that is already running
-   * stops minting objects the moment it is switched off.
+   * What it cannot do is decide whether the spawn is allowed, or at what depth: both come from
+   * `owner`'s own records for the claimed parent (below), never from the caller.
+   *
+   * The setting is NOT read here, deliberately: it decides where sessions that start in `owner` go
+   * (`Coordination.spawn`'s `remote.enabled`), so it gates a spawn *from* `owner`. A session already
+   * in an object of its own exists because that gate allowed it, and switching the setting off later
+   * must not strand it: it keeps spawning, and its children keep being created in objects of their
+   * own, whatever the stored setting says now.
    *
    * The gate is structural only, and this is its blast radius: a worker created under a claimed
    * parent is, for `owner`, that session's child — it reports there, and it inherits that session's
@@ -3775,25 +3807,39 @@ export class Agent extends DurableObject<Env> {
 
     if (decoded === undefined) return { error: "A spawn needs a task, a parent and a model" };
 
-    // The off switch, read here rather than in the spawning session: a session object answers the
-    // gate true (it has no local path), so turning the setting off has to stop a running tree here.
-    // One setting read per spawn from a session object, on this object and only on the spawn path.
-    const setting = await this.sessionObjectsSetting();
-
-    if (!setting.enabled)
-      return {
-        error: "Session objects are switched off, so this spawn cannot create one.",
-      };
-
     const claimed = decoded.parentPublicId;
     // The parent as the directory names it: a canonical public id, or nothing. A decimal id is a
     // conversation inside some object and names no session of its own (session-id.ts).
     const parentPublicId = parsePublicId(claimed);
 
-    const home =
+    // Everything `owner` decides about the claimed parent, in the one batched read: where it lives
+    // (the record every remote spawn writes), who spawned it, and whether `owner` created it itself
+    // with no parent (session-origin.ts). Three keys, one `storage.get` — the read this boundary
+    // already paid for the home alone, so the parentless evidence below costs no operation.
+    const keys =
       parentPublicId === undefined
         ? undefined
-        : await this.ctx.storage.get<string>(homeKey(parentPublicId));
+        : {
+            home: homeKey(parentPublicId),
+            parent: remoteParentKey(parentPublicId),
+            origin: sessionOriginKey(parentPublicId),
+          };
+
+    const records =
+      keys === undefined
+        ? undefined
+        : await this.ctx.storage.get<string | SessionOriginRecord>([
+            keys.home,
+            keys.parent,
+            keys.origin,
+          ]);
+
+    // SAFETY: `homeKey` holds the session object's name, a string (session-home.ts).
+    const home = keys === undefined ? undefined : records?.get(keys.home);
+    // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
+    const recordedParent = keys === undefined ? undefined : records?.get(keys.parent);
+    // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
+    const origin = keys === undefined ? undefined : records?.get(keys.origin);
 
     // The fact that matters: `owner` recorded an object of its own for the claimed parent. A session
     // `owner` hosts itself has no home, so nothing can spawn under its name from a session object.
@@ -3802,10 +3848,25 @@ export class Agent extends DurableObject<Env> {
         error: `\`${claimed}\` does not live in an object of its own, so it cannot spawn from there.`,
       };
 
-    // A session object is at least one hop from a human-created session, so its child's create says
-    // at least one. A smaller (or missing) depth is not a session object's, and must not read as 0.
-    if (!(decoded.depth >= 1))
-      return { error: "A session in its own object spawns from at least one hop out." };
+    // The parent's depth, as `owner`'s own records tell it, not as the caller says:
+    //
+    // - a spawned session records one (`session-home:depth`, written by its adoption) and is at
+    //   least one hop from the session that started the tree, so its child's create says >= 1;
+    // - a session `owner` created itself with no parent (`session-origin:` and no `child-parent:`)
+    //   is at the top of a tree of its own. Its object records no depth, so it spawns as 0 — the
+    //   same 0 a top-level session `owner` hosts sends — and only these two records together make
+    //   that a session at the top rather than a missing or forged depth.
+    //
+    // Anything else is refused: a smaller (or missing) depth is not a session object's and must not
+    // read as 0. The child's own object records one hop more than what this allows (`adopt`), so the
+    // depth limit for the tree is unchanged (`MAX_SPAWN_DEPTH`).
+    const parentless = recordedParent === undefined && origin !== undefined;
+
+    if (!(decoded.depth >= 1) && !(decoded.depth === 0 && parentless))
+      return {
+        error:
+          "A session in its own object spawns from at least one hop out, or from the top of a tree `owner` created itself.",
+      };
 
     // SAFETY: the parent's own `Coordination` built the workspace document it sent; `Schema.Unknown`
     // keeps this boundary from re-deriving a shape it would then have to own.

@@ -10,8 +10,10 @@ import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
-import { mintPublicId } from "../src/session-id";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 import { Children, isWorking } from "../src/coordination";
+import { homeKey } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
 
 /**
@@ -75,6 +77,20 @@ const home = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publi
 
 function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
+}
+
+/** The runtime's key-value calls on `owner`'s storage, from here until the spies are restored. */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const prototype = Object.getPrototypeOf(state.storage);
+
+    return {
+      get: vi.spyOn(prototype, "get"),
+      put: vi.spyOn(prototype, "put"),
+      list: vi.spyOn(prototype, "list"),
+      delete: vi.spyOn(prototype, "delete"),
+    };
+  });
 }
 
 /** How many times a session's transcript carries `needle`, read through a fresh stub each time. */
@@ -168,8 +184,12 @@ function registryOf(name: string) {
   });
 }
 
-/** A remote child's report, through the same call its `send_to_session` tool makes. */
-function reportFrom(name: string, parentPublicId: string, message: string, deliveryId: string) {
+/** A remote child's report, through the same call its `send_to_session` tool makes. */ function reportFrom(
+  name: string,
+  parentPublicId: string,
+  message: string,
+  deliveryId: string,
+) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
 
@@ -984,32 +1004,81 @@ it("refuses a dolly origin whose chain is broken or longer than the walk", async
   ).toMatchObject({ ok: false });
 }, 90_000);
 
-it("refuses a spawn from a running session object once the setting is off", async () => {
+it("keeps spawning from a session object that is already in one once the setting is off", async () => {
   mockFetch(async () => answer("Noted"));
 
   const worker = await remoteWorker();
 
-  // The gate is answered in `owner` on the spawn path — one in-memory answer after its first read —
-  // so switching it off stops a tree that is already running from minting new objects.
+  // The setting decides where sessions that start in `owner` go. This worker already lives in an
+  // object of its own, and `owner`'s records say so, so switching the setting off strands nothing:
+  // the tree it is in keeps working and keeps spawning.
   expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
 
-  const refused = await worker.stub.spawnChild(worker.publicId, {
-    content: "Not allowed any more",
+  const child = await worker.stub.spawnChild(worker.publicId, {
+    content: "Still allowed",
     requestId: crypto.randomUUID(),
   });
 
-  expect(refused).toMatchObject({ error: expect.stringContaining("switched off") });
+  if (!child || "error" in child) throw new Error(`spawn refused: ${JSON.stringify(child)}`);
 
-  // Nothing was created, and the worker's own registry still lists nothing.
-  const claims = await runInDurableObject(owner(), async (_, state) => [
-    ...(await state.storage.list({ prefix: `spawn:${worker.publicId}:` })).keys(),
-  ]);
+  // Its child is created in an object of its own too, whatever the setting says now.
+  expect(await stored("owner", homeKey(child.id))).toBe(sessionObjectNameOf(child.id));
 
-  expect(claims).toEqual([]);
-  expect(await worker.stub.children(worker.publicId)).toMatchObject({ total: 0 });
+  // Recorded where the spawn put it: the edge in the parent's own object, the registry entry the
+  // parent's list reads, and the row the child published to `owner`.
+  expect(await stored(sessionObjectNameOf(worker.publicId), remoteParentKey(child.id))).toBe(
+    worker.publicId,
+  );
+  expect(await worker.stub.children(worker.publicId)).toMatchObject({
+    total: 1,
+    children: [expect.objectContaining({ id: child.id, title: "Still allowed" })],
+  });
+  await expect
+    .poll(async () => (await owner().remoteFact(child.id)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // And `owner`'s list nests it under the parent that spawned it.
+  const listed = (await owner().sessions()).find((row) => row.id === child.id);
+
+  expect(listed).toMatchObject({ id: child.id, parentId: worker.publicId });
 }, 60_000);
 
-it("refuses a claimed depth that is not a session object's, and a parent with no home", async () => {
+it("adds no storage operation to a spawn from a session owner hosts", async () => {
+  // A model call that never answers: the child's first turn stops at its request, so nothing after
+  // that point writes and the counts below are the spawn's own operations.
+  mockFetch(() => new Promise<Response>(() => {}));
+
+  // Warm `owner` first: the model catalogue, the worker settings and the spawning session's own
+  // records are read once, and this test is about the spawn path alone.
+  const parent = await createSession();
+
+  expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
+
+  await spawnFrom(owner(), parent, "Warm up");
+
+  const spies = await countStorage();
+
+  const spawned = await spawnFrom(owner(), parent, "Counted spawn");
+
+  // Measured on main (0a1d360) with this same warm-up and the same stalled model call: 25 gets,
+  // 3 puts, 0 lists and 0 deletes. A spawn from a session `owner` hosts is the local path it always
+  // was — this change reads and writes nothing on it (the setting is still consulted here, and only
+  // here).
+  expect({
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+    delete: spies.delete.mock.calls.length,
+  }).toEqual({ get: 25, put: 3, list: 0, delete: 0 });
+
+  // And the spawn is the ordinary local one: a conversation in `owner`, with no home and no spawn
+  // claim naming it — the setting decides where a session that starts here goes, and nothing about
+  // a session already in an object of its own reaches this path.
+  expect(await stored("owner", homeKey(spawned.id))).toBeUndefined();
+  expect(await stored("owner", `child-parent:${spawned.id}`)).toBeUndefined();
+}, 60_000);
+
+it("refuses a top-of-tree claim for a session with no origin record, and a parent with no home", async () => {
   mockFetch(async () => answer("Noted"));
 
   const worker = await remoteWorker();
@@ -1030,9 +1099,27 @@ it("refuses a claimed depth that is not a session object's, and a parent with no
     depth: 0,
   };
 
+  // A spawned worker records a parent (`child-parent:`) and no origin, so a `depth: 0` naming it is
+  // a session object claiming to be a top of a tree it is not.
   expect(await owner().createChildForSessionObject(input)).toMatchObject({
     error: expect.stringContaining("at least one hop"),
   });
+
+  // The same for a homed id `owner` has neither record for: a home alone is not evidence of a
+  // session at the top, only a session object's address.
+  const orphan = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({ [homeKey(orphan)]: sessionObjectNameOf(orphan), "homes:any": true }),
+  );
+
+  expect(
+    await owner().createChildForSessionObject({
+      ...input,
+      parentPublicId: orphan,
+      spawnKey: crypto.randomUUID(),
+    }),
+  ).toMatchObject({ error: expect.stringContaining("at least one hop") });
 
   // A session `owner` hosts itself has no home, so nothing can spawn under its name from a session
   // object — even when a create carries a plausible depth.
