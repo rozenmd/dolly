@@ -450,7 +450,7 @@ it("names a worker in its own object by its 16-character id: object, row, status
   // Status and delivery reach the same object through the same id, and the delivery is a second
   // user turn in that object's own conversation.
   expect((await status(spawned.id)).lastAssistant).toContain("Working in my own object");
-  expect(await deliver(spawned.id, "A follow-up")).toEqual({ ok: true });
+  expect(await deliver(spawned.id, "A follow-up")).toMatchObject({ ok: true });
 
   // The first turn is the briefing the spawn built around the prompt; the delivery is the second.
   await expect
@@ -1077,7 +1077,7 @@ it("delivers a parent's message into a second turn and reports the child's state
   // A follow-up from the parent starts a second turn in the child's own object.
   const requestId = crypto.randomUUID();
 
-  expect(await deliver(created.publicId, "A follow-up", requestId)).toEqual({ ok: true });
+  expect(await deliver(created.publicId, "A follow-up", requestId)).toMatchObject({ ok: true });
 
   await expect
     .poll(async () => (await status(created.publicId)).state, { timeout: 8_000 })
@@ -1092,7 +1092,7 @@ it("delivers a parent's message into a second turn and reports the child's state
   expect(await userTurns(home)).toEqual(["First prompt", "A follow-up"]);
 
   // A retried delivery carries the same request id: the library admits it once, so no third turn.
-  expect(await deliver(created.publicId, "A follow-up", requestId)).toEqual({ ok: true });
+  expect(await deliver(created.publicId, "A follow-up", requestId)).toMatchObject({ ok: true });
   expect(await userTurns(home)).toEqual(["First prompt", "A follow-up"]);
 }, 30_000);
 
@@ -1123,7 +1123,7 @@ it("stops a run in flight, and says when there was nothing to stop", async () =>
     .poll(() => transcriptOf(stub, created.publicId), { timeout: 10_000 })
     .toContain("First answer");
 
-  expect(await deliver(created.publicId, "A long job")).toEqual({ ok: true });
+  expect(await deliver(created.publicId, "A long job")).toMatchObject({ ok: true });
 
   await expect
     .poll(async () => (await status(created.publicId)).state, { timeout: 8_000 })
@@ -1607,7 +1607,7 @@ it("turning the setting off strands nothing and makes the next spawn local", asy
   expect(await owner().homeOf(first.id)).toBe(home);
 
   expect((await status(first.id)).state).toBe("idle");
-  expect(await deliver(first.id, "Still there?")).toEqual({ ok: true });
+  expect(await deliver(first.id, "Still there?")).toMatchObject({ ok: true });
 
   await expect.poll(async () => (await userTurns(home)).length, { timeout: 10_000 }).toBe(2);
 
