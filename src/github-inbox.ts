@@ -52,42 +52,49 @@ import { parsePublicId, type PublicSessionId } from "./session-id";
 const GITHUB_PR_NOTE =
   "To change this PR, read it with github read_pull_request. If it is open and head.repository is this repository, commit to its head branch and push with git push origin HEAD:<head.ref> (force-push only when you rewrote history). If it is closed, merged or from a fork, push to this session's branch and open a new PR instead.";
 
-export const GitHubThreads = defineDoc<{
-  threads: Record<
-    string,
-    {
+/** One GitHub thread's record in `owner` (`GitHubThreads.threads[key]`). */
+export type GitHubThreadRecord = {
+  /**
       /**
        * The conversation in `owner` this thread's session is, for a thread hosted here. Absent for a
        * thread whose session lives in an object of its own: `publicId` names it, and a thread has
        * one or the other, never both.
        */
-      id?: ConversationId;
-      /**
-       * The public id of the session this thread runs in, when it lives in an object of its own
-       * (`agent.ts`'s `createGitHubSession`, behind the setting's `github` switch). The one field
-       * this shape adds: `id` stays for a thread hosted in `owner`, and a record has one or the
-       * other, never both.
-       */
-      publicId?: string;
-      events: Record<string, TaskId<null>>;
-      /** For a review: the same PR's previous review task, which this one runs after. */
-      after?: TaskId<null>;
-      /**
-       * When this thread's session was admitted (`Date.now()`), for a review whose session lives in
-       * an object of its own: the thread record is the only order `owner` has over the reviews of a
-       * pull request, and the next review's join reads the newest one older than itself. Absent for a
-       * thread hosted here, whose order is `latestReview` and its own task.
-       */
-      at?: number;
-      /**
-       * For a review whose session lives in an object of its own: the thread key of the same pull
-       * request's previous review, whose own object `owner` asks whether that review is still live
-       * (`githubDeliveryLive`). Set only when the previous review lives in an object too: a previous
-       * review hosted here is `after`, its task.
-       */
-      previous?: string;
-    }
-  >;
+  id?: ConversationId;
+  /**
+   * The public id of the session this thread runs in, when it lives in an object of its own
+   * (`agent.ts`'s `createGitHubSession`, behind the setting's `github` switch). The one field
+   * this shape adds: `id` stays for a thread hosted in `owner`, and a record has one or the
+   * other, never both.
+   */
+  publicId?: string;
+  events: Record<string, TaskId<null>>;
+  /** For a review: the same PR's previous review task, which this one runs after. */
+  after?: TaskId<null>;
+  /**
+   * When this thread's session was admitted (`Date.now()`), for a review whose session lives in
+   * an object of its own: the thread record is the only order `owner` has over the reviews of a
+   * pull request, and the next review's join reads the newest one older than itself. Absent for a
+   * thread hosted here, whose order is `latestReview` and its own task.
+   */
+  at?: number;
+  /**
+   * For a review whose session lives in an object of its own: the thread key of the same pull
+   * request's previous review, whose own object `owner` asks whether that review is still live
+   * (`githubDeliveryLive`). Set only when the previous review lives in an object too: a previous
+   * review hosted here is `after`, its task.
+   */
+  previous?: string;
+  /**
+   * A delivery that arrived while the session was not adopted yet (the creation window): the event
+   * itself, waiting for the repair that finishes that creation to deliver it, once, and then clear
+   * it. Only a thread whose session lives in an object of its own ever has one.
+   */
+  pending?: GitHubDelivery;
+};
+
+export const GitHubThreads = defineDoc<{
+  threads: Record<string, GitHubThreadRecord>;
   /** Each PR's newest review task, by `repository#number`. */
   latestReview?: Record<string, TaskId<null>>;
 }>({
@@ -168,6 +175,27 @@ type Review = typeof GitHubReview.Type;
 /** Each reviewed head gets a session of its own. */
 const reviewThreadKey = (review: Pick<Review, "repository" | "number" | "sha">) =>
   `review:${review.repository}#${review.number}@${review.sha}`;
+
+/** A review thread key's parts: one reviewed head of one pull request. */
+const REVIEW_THREAD_KEY = /^review:([\w.-]+\/[\w.-]+)#(\d+)@([0-9a-f]{40})$/i;
+
+/**
+ * The pull request a review thread key names (`review:<repo>#<n>@<sha>`), `repository#number`, or
+ * undefined for a key that is not one: a thread whose session this object hosts, or a legacy
+ * `review:<pull>`.
+ */
+export function reviewThreadPull(key: string): string | undefined {
+  const match = REVIEW_THREAD_KEY.exec(key);
+
+  return match === null ? undefined : `${match[1]}#${match[2]}`;
+}
+
+/** The delivery key (a review's own idempotency key) a review thread key names, or undefined. */
+export function reviewThreadDeliveryKey(key: string): string | undefined {
+  const match = REVIEW_THREAD_KEY.exec(key);
+
+  return match === null ? undefined : `review:${match[3]}`;
+}
 
 /**
  * A delivery as an RPC receives it: the two shapes a webhook admission makes. Decoded at every
@@ -1293,14 +1321,14 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       const created = thread === undefined;
       const receipt = thread?.events[deliveryKey(event)];
 
-      // A thread whose session lives in an object of its own has no conversation here to queue a
-      // task in: its deliveries go to that object (`githubDeliver`, the next stage of this branch).
-      // Nothing reaches this yet — the admission path creates such a session only after the switch
-      // was on, and that path is not wired to this function in this stage — so the refusal names the
-      // reason rather than pretending the delivery was taken.
+      // A thread whose session lives in an object of its own has no conversation here to queue a task
+      // in: its deliveries go to that object (`Agent.admitGitHubObject` → `githubDeliver`), which the
+      // admission path takes before this function. This is the one race it cannot close — the
+      // thread's record written by that path between the caller's read and this commit — and a
+      // refusal is the safe answer: GitHub redelivers, and the next attempt finds the record.
       if (thread !== undefined && thread.id === undefined)
         throw new Error(
-          `The GitHub thread \`${key}\` lives in a session object of its own, which this owner cannot deliver to yet`,
+          `The GitHub thread \`${key}\` lives in a session object of its own: this delivery was not taken here`,
         );
 
       if (receipt && thread !== undefined)

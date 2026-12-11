@@ -175,6 +175,11 @@ import {
   GitHubDeliverySchema,
   GitHubDeliveries,
   GitHubThreads,
+  readGitHubDeliverAnswer,
+  readGitHubDeliveryLiveAnswer,
+  reviewThreadDeliveryKey,
+  reviewThreadPull,
+  type GitHubThreadRecord,
   GITHUB_DELIVERY_KEYS_MAX,
   readGitHubHandoffAnswer,
   readGitHubPromptAnswer,
@@ -1096,6 +1101,20 @@ type SearchCurrentRead = { n: number } | { unreadable: true };
  * record's own union) and adds the creation path that builds the value; the creator, `owner`'s
  * writes and the publication step learn nothing about it beyond the shape it fills in.
  */
+/**
+ * What an admission answered for a thread whose session lives in an object of its own: no
+ * conversation, because the session has none here, and the object's own task id as the receipt.
+ */
+export type GitHubObjectAdmission = {
+  status: 202;
+  id: PublicSessionId;
+  /** The object's own task id, absent while the delivery waits for the repair (creation window). */
+  taskId?: string;
+  duplicate: boolean;
+  created: boolean;
+  conversation?: undefined;
+};
+
 export type SessionCreation = SessionCreationJob &
   (
     | {
@@ -5259,6 +5278,9 @@ export class Agent extends DurableObject<Env> {
       const answered = await this.createSessionObject(claimedGitHubCreation(marker, claim));
 
       if ("error" in answered) this.webCycleOpen += 1;
+      // A delivery that arrived while this creation was unfinished waits on the thread record
+      // (`pending`): the session it needs exists now, so it is delivered — once, and cleared.
+      else await this.deliverPendingGitHub(githubThreadKey(claim.delivery));
     } catch (error) {
       this.webCycleOpen += 1;
 
@@ -5267,6 +5289,28 @@ export class Agent extends DurableObject<Env> {
         ...exceptionDetails(error),
       });
     }
+  }
+
+  /**
+   * Deliver the one event a thread left waiting for its session: a delivery that arrived in the
+   * creation window, recorded on the thread record as `pending` because the object had not adopted
+   * its session yet. It goes through the same `githubDeliver` every other delivery takes, so the
+   * object's own record answers a repeat; a successful delivery is what clears `pending`.
+   */
+  private async deliverPendingGitHub(key: string) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    const thread = threads?.threads[key];
+
+    const pending = thread?.pending;
+
+    if (pending === undefined) return;
+
+    const publicId = parsePublicId(thread?.publicId ?? "");
+
+    if (publicId === undefined) return;
+
+    await this.deliverGitHubObject(pending, publicId, false);
   }
 
   /**
@@ -13780,6 +13824,174 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * A GitHub admission with the setting's `github` switch on: a thread that has no session yet is
+   * created in an object of its own (`createGitHubSession`) and delivered to it, and a thread whose
+   * session already lives in one is delivered to it. A thread hosted in `owner` answers undefined
+   * and the caller takes today's path, unchanged.
+   *
+   * Everything that names the session — the thread's record, `publicId`, the `at`/`previous` a
+   * review's join reads — is written here, in `owner`; the delivery itself goes to the object
+   * (`githubDeliver`), and its own task id is what the thread's record keeps as the event's receipt.
+   *
+   * A delivery that arrives while the session is not adopted yet (the creation window) is recorded
+   * on the thread as `pending` and answered 202: the repair that finishes that creation delivers it,
+   * once, as soon as the object takes it.
+   */
+  private async admitGitHubObject(
+    event: GitHubDelivery,
+    agent: IntakeAgent,
+    create: boolean,
+  ): Promise<GitHubObjectAdmission | { error: string } | undefined> {
+    const key = githubThreadKey(event);
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    const thread = threads?.threads[key];
+
+    // A thread this object hosts: today's path, and nothing written here.
+    if (thread?.id !== undefined) return undefined;
+
+    // A thread whose session lives in an object keeps going to it even when the switch is turned
+    // off again: the switch decides where a NEW thread's session starts, never where an existing
+    // one answers. A thread with no session at all takes today's path while the switch is off.
+    if (thread?.publicId === undefined && !create) return undefined;
+
+    const created = thread?.publicId === undefined;
+
+    const publicId =
+      thread?.publicId === undefined
+        ? await this.createGitHubSession(event, agent)
+        : { publicId: parsePublicId(thread.publicId), finished: false };
+
+    if ("error" in publicId) return { error: publicId.error };
+
+    const id = publicId.publicId;
+
+    if (id === undefined)
+      return {
+        error: `The thread records \`${thread?.publicId}\`, which is not a public session id`,
+      };
+
+    return await this.deliverGitHubObject(event, id, created);
+  }
+
+  /**
+   * Deliver one event to the session object that hosts its thread (`githubDeliver`), and record it
+   * in `owner`'s own thread record: `publicId`, the event's receipt (the object's task id), and —
+   * for a review — when it was admitted and which earlier review of the pull request it follows.
+   *
+   * `duplicate` is a receipt that is already there: the delivery was taken before, and the object is
+   * not asked again. `pending` is the creation window: the object has not adopted its session, so
+   * the event is recorded for the repair to deliver.
+   */
+  private async deliverGitHubObject(
+    event: GitHubDelivery,
+    publicId: PublicSessionId,
+    created: boolean,
+  ): Promise<GitHubObjectAdmission | { error: string }> {
+    const key = githubThreadKey(event);
+    const delivery = deliveryKey(event);
+    const review = "kind" in event;
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    const thread = threads?.threads[key];
+    const receipt = thread?.events[delivery];
+
+    if (receipt !== undefined)
+      return {
+        status: 202 as const,
+        id: publicId,
+        taskId: String(receipt),
+        duplicate: true,
+        created: false,
+      };
+
+    const answer = readGitHubDeliverAnswer(
+      await this.env.AGENT.getByName(sessionObjectName(publicId)).githubDeliver(event),
+    );
+
+    if (answer === undefined)
+      return { error: "The session object answered a delivery this build cannot read." };
+
+    if ("error" in answer) return { error: answer.error };
+
+    if ("notYet" in answer) {
+      // The creation window: the thread's record exists, the object has not adopted its session.
+      // The event waits here, and the repair that finishes that creation delivers it once.
+      await this.harness.commit(async (tx) => {
+        const state = await tx.doc(GitHubThreads);
+        const current = state.threads[key];
+
+        state.threads[key] = {
+          ...current,
+          publicId,
+          events: current?.events ?? {},
+          pending: event,
+        };
+      }, BACKGROUND_CONTEXT);
+
+      return { status: 202 as const, id: publicId, duplicate: false, created };
+    }
+
+    // SAFETY: `githubDeliver` answers the id of the task it created in this object, serialised as a
+    // string; a task id is a number, and this record is only ever read back by `owner` as a receipt.
+    const task = Number(answer.task) as TaskId<null>;
+
+    await this.harness.commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+      const current = state.threads[key];
+      // Reviews of one pull request run one after another: the newest review admitted before this
+      // one is the review this one follows, and where that review runs decides what the join reads
+      // (`after` for one hosted here, `previous` for one in an object).
+      const previous = review ? await this.previousReviewOf(state.threads, event) : undefined;
+
+      // `pending` is the event this delivery may itself be: recorded as a receipt, it is done.
+      const { pending: _waiting, ...rest } = current ?? { events: {} };
+
+      state.threads[key] = {
+        ...rest,
+        publicId,
+        events: { ...rest.events, [delivery]: task },
+        ...(review && { at: Date.now() }),
+        ...(previous?.after !== undefined && { after: previous.after }),
+        ...(previous?.previous !== undefined && { previous: previous.previous }),
+      };
+    }, BACKGROUND_CONTEXT);
+
+    return { status: 202 as const, id: publicId, taskId: answer.task, duplicate: false, created };
+  }
+
+  /**
+   * The review of this pull request that ran before `event`: its thread's `after` (a task `owner`
+   * hosts) or its thread key (a review in an object of its own, which `owner` asks). The newest
+   * admitted review of the pull request, by the `at` its admission wrote.
+   */
+  private async previousReviewOf(
+    threads: Readonly<Record<string, GitHubThreadRecord>>,
+    event: typeof GitHubReview.Type,
+  ): Promise<{ after?: TaskId<null>; previous?: string }> {
+    const pull = `${event.repository}#${event.number}`;
+
+    const reviews = Object.entries(threads)
+      .filter(([key]) => reviewThreadPull(key) === pull)
+      .filter(([, thread]) => thread.at !== undefined)
+      .sort(([, left], [, right]) => (right.at ?? 0) - (left.at ?? 0));
+
+    const newest = reviews[0];
+
+    if (newest === undefined) return {};
+
+    const [key, thread] = newest;
+
+    const last = Object.values(thread.events).at(-1);
+
+    return thread.id !== undefined
+      ? { ...(last !== undefined && { after: last }) }
+      : { previous: key };
+  }
+
+  /**
    * A GitHub delivery to the session this object hosts (`githubDeliver`): the task that runs it
    * here, created in the same commit as the record that answers a redelivery with that same task.
    *
@@ -13909,10 +14121,19 @@ export class Agent extends DurableObject<Env> {
 
     const review = delivery;
 
-    // The join: "not yet" while the previous review of this pull request is live in `owner`.
+    // The join: "not yet" while the previous review of this pull request is still live. Where that
+    // review runs — `owner`'s own task, or an object of its own — is `owner`'s record of the thread.
     const previous = await this.previousReviewTask(review);
 
     if (previous !== undefined && (await this.taskLive(previous))) return { notYet: true };
+
+    const inObject = await this.previousReviewObject(review);
+
+    if (
+      inObject !== undefined &&
+      (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) !== false
+    )
+      return { notYet: true };
 
     return await Effect.runPromise(
       reviewDelivery(
@@ -14034,6 +14255,62 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The previous review of this pull request when it lives in an object of its own: the thread record
+   * names it (`previous`), and the review's delivery key comes from that thread key. A record that
+   * names a thread whose session is hosted here, or none at all, answers undefined: that case is
+   * `after`, `owner`'s own task.
+   */
+  private async previousReviewObject(review: typeof GitHubReview.Type) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    const key = threads?.threads[githubThreadKey(review)]?.previous;
+
+    if (key === undefined) return undefined;
+
+    const recorded = threads?.threads[key]?.publicId;
+
+    if (recorded === undefined) return undefined;
+
+    const publicId = parsePublicId(recorded);
+
+    const delivery = reviewThreadDeliveryKey(key);
+
+    return publicId === undefined || delivery === undefined
+      ? undefined
+      : { publicId, deliveryKey: delivery };
+  }
+
+  /**
+   * Whether the object hosting a review still runs its delivery (`githubDeliveryLive`), asked of the
+   * object itself because its task is its own and `owner` cannot read it.
+   *
+   * `true` when it is live, `false` when its task ended or it has no record of it, and `undefined`
+   * when the object could not answer at all (unreachable, or a build without the method): the caller
+   * treats that as "not yet" and asks again, which is the only safe answer — a review that has not
+   * run must not be overtaken, and asking again never runs anything twice.
+   */
+  private async remoteDeliveryLive(
+    publicId: PublicSessionId,
+    key: string,
+  ): Promise<boolean | undefined> {
+    try {
+      const answer = await this.env.AGENT.getByName(sessionObjectName(publicId)).githubDeliveryLive(
+        key,
+      );
+
+      return readGitHubDeliveryLiveAnswer(answer)?.live;
+    } catch (error) {
+      console.warn("github_delivery_live_failed", {
+        event: "github_delivery_live_failed",
+        session: publicId,
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+  }
+
+  /**
    * Whether one of `owner`'s own tasks is still live: pending, running, waiting, sleeping or
    * completing. A task this build never wrote (an id from another object, or a record pruned long
    * after it finished) reads as finished, so a review never waits on a task that cannot end.
@@ -14132,24 +14409,41 @@ export class Agent extends DurableObject<Env> {
             ? { ...verified.review, ...(automation && { automation: automation.id }) }
             : verified.event;
 
-        // Each review is a run of the review automation, recorded in the commit that queues it.
-        const admitted = yield* admitGitHub(
-          this.harness,
-          this.githubTask,
-          delivery,
-          agent,
-          review &&
-            automation &&
-            ((tx, conversationId, taskId) =>
-              recordEventRun(tx, automation.id, {
-                key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
-                trigger: "pull_request",
-                at: Date.now(),
-                summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
-                conversationId,
-                taskId,
-              })),
+        // With the setting's `github` switch on, a thread that has no session yet starts one in an
+        // object of its own, and every delivery to such a thread goes to that object. A thread
+        // hosted here is answered undefined, and the admission below is unchanged.
+        const objectHosted = sessionObjectKindEnabled(
+          yield* attempt("github.switch", () => this.sessionObjectsSetting()),
+          "github",
         );
+
+        const viaObject = yield* attempt("github.admit.object", () =>
+          this.admitGitHubObject(delivery, agent, objectHosted),
+        );
+
+        if (viaObject !== undefined && "error" in viaObject) return { status: 503 as const };
+
+        // Each review is a run of the review automation, recorded in the commit that queues it.
+        const admitted =
+          viaObject !== undefined
+            ? viaObject
+            : yield* admitGitHub(
+                this.harness,
+                this.githubTask,
+                delivery,
+                agent,
+                review &&
+                  automation &&
+                  ((tx, conversationId, taskId) =>
+                    recordEventRun(tx, automation.id, {
+                      key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
+                      trigger: "pull_request",
+                      at: Date.now(),
+                      summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
+                      conversationId,
+                      taskId,
+                    })),
+              );
 
         // A new review/work session is a new row (and an existing row's latest delivery moves).
         if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);

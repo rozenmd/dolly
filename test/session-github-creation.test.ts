@@ -16,6 +16,7 @@ import { sessionMetadataKey } from "../src/model-defaults";
 import { ConversationWorkspace, READ_ONLY_TOOLS } from "../src/workspace";
 import {
   GITHUB_CLAIM_PREFIX,
+  GitHubDeliveries,
   GitHubThreads,
   githubClaimKey,
   githubThreadKey,
@@ -546,10 +547,88 @@ it("drops the keys a creation minted when the thread already names another sessi
   expect(await stored("owner", markerKey(delivery))).toBeUndefined();
   expect(await removed("owner", homeKey(loser))).toBe(true);
   expect(await removed("owner", sessionOriginKey(loser))).toBe(true);
+
+  // Nothing was begun for the session that lost the thread, and the routing flag is still the one
+  // every other session's home needs: dropping a claim never touches it.
   expect(await conversationsOf(sessionObjectNameOf(loser))).toHaveLength(0);
+  expect(
+    await runInDurableObject(
+      env.AGENT.getByName(sessionObjectNameOf(loser)),
+      (agent) => agent["adopted"],
+    ),
+  ).toBeUndefined();
+  expect(await stored("owner", "homes:any")).toBe(true);
 
   // And the thread still names the session that claimed it.
   expect(await create(delivery)).toEqual({ publicId: winner, finished: false });
+}, 60_000);
+
+it("delivers a delivery that arrived in the creation window, once, from the repair", async () => {
+  await switchGitHubOn();
+
+  const delivery = comment(11);
+  const publicId = mintObjectSessionId();
+
+  // The window: `owner` has the thread's record and the creation's marker, and this event arrived
+  // before the session object adopted its session, so it waits on the thread (`pending`).
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [markerKey(delivery)]: {
+        publicId,
+        delivery,
+        model: MODEL,
+        review: false,
+        at: Date.now(),
+      },
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: sessionOriginRecord({
+        kind: "github",
+        review: false,
+        at: Date.now(),
+      }),
+      "homes:any": true,
+    });
+  });
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(delivery)] = { publicId, events: {}, pending: delivery };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // Before the creation: the object has no session to deliver to, and writes nothing.
+  expect(await env.AGENT.getByName(sessionObjectNameOf(publicId)).githubDeliver(delivery)).toEqual({
+    notYet: true,
+  });
+
+  // The repair finishes the creation and delivers the waiting event.
+  await repair();
+
+  const taken = () =>
+    runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(publicId)), (agent) =>
+      agent["harness"]
+        .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+        .then((state) => Object.keys(state?.deliveries ?? {})),
+    );
+
+  expect(await taken()).toEqual(["11"]);
+
+  // A second pass takes nothing new: the delivery's own record answers it.
+  await repair();
+
+  expect(await taken()).toEqual(["11"]);
+
+  // The thread no longer waits, and holds the receipt of the task that took it.
+  const thread = await runInDurableObject(owner(), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads[githubThreadKey(delivery)]),
+  );
+
+  expect(thread?.pending).toBeUndefined();
+  expect(Object.keys(thread?.events ?? {})).toEqual(["11"]);
 }, 60_000);
 
 it("reads a marker a build cannot decode as a creation it does not run", async () => {

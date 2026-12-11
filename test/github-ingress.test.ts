@@ -1378,6 +1378,139 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   ).toBe(202);
 }, 30_000);
 
+it("starts a /dolly command's session in an object of its own, and delivers it once", async () => {
+  // The switch on: the thread's first delivery creates a session in an object of its own, `owner`
+  // writes the thread's record, and the delivery runs in that object. The same delivery again — a
+  // GitHub redelivery — is the same task, and the same one answer.
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+    await state.storage.put("github:connected", {
+      app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
+      repositories: ["example/project"],
+    });
+    await state.storage.put("github:repositories", [
+      { fullName: "example/project", defaultBranch: "main", private: true, description: null },
+    ]);
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, { github: true }),
+  );
+
+  const posted: string[] = [];
+  const reactions: string[] = [];
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.openai.com") {
+      const item = {
+        type: "message",
+        id: "msg_object",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "Read it.", annotations: [] }],
+      };
+
+      const events = [
+        {
+          type: "response.created",
+          response: { id: "resp_object", status: "in_progress", output: [] },
+        },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_object",
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
+
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+
+    if (parsed.pathname === "/app")
+      return Response.json({
+        id: 42,
+        slug: "dolly-test",
+        permissions: { issues: "write", pull_requests: "write", contents: "read" },
+        events: ["issue_comment", "pull_request"],
+      });
+
+    if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
+    if (parsed.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/3")
+      return Response.json({ head: { sha, ref: "feature" }, state: "open", base: { ref: "main" } });
+
+    if (parsed.pathname.endsWith("/reactions")) {
+      reactions.push(`${JSON.parse(String(init?.body)).content}:${parsed.pathname}`);
+
+      return Response.json({ id: 1 }, { status: 201 });
+    }
+
+    if (parsed.pathname === "/repos/example/project/issues/3/comments") {
+      if (init?.method === "GET") return Response.json([]);
+
+      posted.push(JSON.parse(String(init?.body)).body);
+
+      return Response.json({ id: 1 });
+    }
+
+    throw new Error(`Unexpected request to ${String(url)}`);
+  });
+
+  expect((await hook(payload)).status).toBe(202);
+
+  // The answer is posted once, from the session's own object.
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(1);
+  expect(posted[0]).toContain("Read it.");
+
+  // The session lives in an object of its own: its id is the 16-character form, `owner` keeps the
+  // thread's record with no conversation of its own, and the delivery it took is recorded once.
+  const thread = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(thread?.publicId).toHaveLength(16);
+  expect(thread?.id).toBeUndefined();
+  expect(Object.keys(thread?.events ?? {})).toEqual(["123"]);
+
+  // A redelivery of the same comment: no second turn, no second answer.
+  expect((await hook(payload)).status).toBe(202);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(posted).toHaveLength(1);
+
+  // One acknowledgement ("eyes") and one "done" ("rocket"), and never a second of either: the
+  // redelivery started no second turn.
+  expect(reactions.filter((reaction) => reaction.startsWith("eyes:"))).toHaveLength(1);
+  expect(reactions.filter((reaction) => reaction.startsWith("rocket:"))).toHaveLength(1);
+}, 60_000);
+
 it("keeps one pull request automation, and makes the old Settings > GitHub switch into it", async () => {
   let events = ["issue_comment"];
 
