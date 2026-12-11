@@ -412,12 +412,7 @@ export class DraftWatch {
    * message is for, and `publicId` the session it goes to: the opener at the session rung, and the
    * parent at the parent rung, whether that parent is this session's or another object's.
    */
-  private async askRemote(
-    key: string,
-    now: number,
-    stage: "session" | "parent",
-    publicId: string,
-  ) {
+  private async askRemote(key: string, now: number, stage: "session" | "parent", publicId: string) {
     const remote = this.remote;
 
     if (!remote) return;

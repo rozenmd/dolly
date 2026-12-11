@@ -1310,7 +1310,9 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
   // per id, so the worker runs once, and only then is the rung recorded as asked.
   lose = false;
 
-  await expect.poll(() => worker.stub.status(0, true).then((view) => view.state), { timeout: 20_000 }).toBe("idle");
+  await expect
+    .poll(() => worker.stub.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
 
   await expect
     .poll(
