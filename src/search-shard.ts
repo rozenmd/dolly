@@ -259,7 +259,11 @@ export type SearchPush = {
    * STALENESS. Nothing here is a live fact. A repository attached later reaches the shard with the
    * next push that carries metadata — the feed signs every push with the session's current list, so
    * that is the push which carries the text written in it — and until then the shard holds the older
-   * list. A repository made private later keeps a `public: true` pushed before it until a later
+   * list. The metadata has no sequence of its own: the LAST push that carried it wins, whatever
+   * order its parts are in, so a sender that delivers a stale list late overwrites a fresher one. The
+   * feed sends one push at a time, settling its cursor before the next, so its own order is delivery
+   * order; a caller that pushes out of order, or for a session it does not host, is the case this
+   * cannot detect, and the next in-order push is what puts it right. A repository made private later keeps a `public: true` pushed before it until a later
    * metadata push says otherwise; the correction is to push the metadata again, including
    * `public: false` (an omitted flag leaves the stored one alone). The caller's re-check of every
    * name against the current visibility is what covers the gap in between; this list can only make
