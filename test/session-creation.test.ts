@@ -18,7 +18,8 @@ import { asPublicId, sessionObjectNameOf } from "./session-id";
  * The first test records what `owner` really does for one worker spawn — its own key-value puts and
  * the RPCs it makes into the child's object, in call order — and compares that with the sequence
  * measured on main (ddefc66) with the same probe: one put of five keys, `adopt`, `begin`,
- * `published`, and nothing else. The storage spies are installed on `owner`'s own storage instance,
+ * `published`, and nothing else (this build adds one key to that put — the session's search object —
+ * and no operation). The storage spies are installed on `owner`'s own storage instance,
  * so only `owner`'s writes are recorded: the child object's writes are its own and are covered by
  * test/session-object.test.ts.
  *
@@ -149,6 +150,8 @@ type ClaimRecord = {
   parentPublicId: string;
   model: string;
   createdAt: number;
+  /** The search object this session's feed pushes to, in the claim's own copy (search-assignment.ts). */
+  searchShard?: string;
 };
 
 /** The keys one `put` call wrote: the entries object it was handed, or the single key. */
@@ -237,14 +240,20 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
     published.mockClear();
   };
 
-  /** The sequence `main` (ddefc66) produced, measured with this same probe, with the ids filled in. */
+  /**
+   * The sequence `main` (ddefc66) produced, measured with this same probe, with the ids filled in —
+   * plus the one key the search assignment added to the same put (search-assignment.ts): the session's
+   * search object, written with its claim rather than beside it.
+   */
   const sequenceOf = (parent: number, requestId: string, publicId: string) => [
-    // One put: the spawn claim, the home, the parent, the branches and the routing gate's flag.
+    // One put: the spawn claim, the home, the parent, the branches, the search object and the routing
+    // gate's flag.
     `put ${[
       `spawn:${parent}:${requestId}`,
       homeKey(publicId),
       remoteParentKey(publicId),
       `child-branch:${publicId}`,
+      `search-shard:${publicId}`,
       "homes:any",
     ].join(",")}`,
     `adopt ${publicId}`,
@@ -278,7 +287,11 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
       parentPublicId: String(conversation),
       model: MODEL,
       createdAt: expect.any(Number),
+      // Its parent is a session `owner` hosts, so there is no tree record to inherit: the child takes
+      // the current object, and records it in its claim and beside it.
+      searchShard: "search-1",
     });
+    expect(await stored("owner", `search-shard:${publicId}`)).toBe("search-1");
     expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
     expect(await stored("owner", remoteParentKey(publicId))).toBe(String(conversation));
     expect(await stored("owner", `child-branch:${publicId}`)).toEqual([branchFor(publicId)]);
