@@ -1,0 +1,1095 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { projectObjectName, Projects } from "../src/projects";
+import { projectView, ProjectAnswer, RenameAnswer } from "../src/projects-routes";
+import { headers, signIn } from "./session";
+
+/**
+ * The issue tracker's write API and its switch routes (src/projects-routes.ts), driven through the
+ * Worker entry the way the web app calls it: real Durable Objects and real SQLite storage, the
+ * directory named `projects`, one object per project, and the switch in that directory's own `meta`
+ * table.
+ *
+ * Off, every write answers what an unknown path answers, after exactly one read-only call on the
+ * directory and none on a project object; the two `/api/settings/projects` routes are the exception,
+ * because they are how the tracker is turned on. On, each write is one transaction in the object it
+ * names, keyed by the caller's `requestId`, and its answer is the record in the read routes' own
+ * shape. Calls are counted on the class prototype, the way test/auth.test.ts counts `Auth` calls:
+ * these tests share the Worker's isolate, so a spy sees the call an object makes.
+ */
+
+const NOW = 1_700_000_000_000;
+
+/** What a route answers when an object cannot answer it. */
+const UNAVAILABLE = "The issue tracker is unavailable right now";
+
+const uuid = () => crypto.randomUUID();
+
+const directory = () => env.PROJECTS.getByName("projects");
+
+const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
+
+/** One synchronous read or write inside an object, through its own SQLite handle. */
+function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
+  return runInDurableObject(env.PROJECTS.getByName(name), (_instance, state) =>
+    run(state.storage.sql),
+  );
+}
+
+function count(sql: SqlStorage, table: string) {
+  return sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count;
+}
+
+/** The tables an object's database holds: a `Projects` method creates them on its first call. */
+function tables(name: string) {
+  return inObject(name, (sql) =>
+    sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .toArray()
+      .map((row) => row.name),
+  );
+}
+
+/** Turn the tracker on the way the object's setter does, for tests that are not about the route. */
+async function trackerOn() {
+  await directory().setSettings({ enabled: true });
+}
+
+async function newProject(code: string, title = `${code} work`) {
+  return (await directory().createProject(NOW, { code, title, requestId: uuid() })).project;
+}
+
+async function newIssue(code: string, title: string) {
+  return (await projectObject(code).createIssue(NOW, { title, author: "owner", requestId: uuid() }))
+    .issue;
+}
+
+/** A JSON body as a test spells it: the fields a route reads, and ones it must ignore. */
+type SentBody = { readonly [field: string]: string | number | boolean | null | undefined };
+
+/** One tracker request, signed in as the owner, with a JSON body when it carries one. */
+function request(
+  method: string,
+  path: string,
+  body?: SentBody,
+  extra: Record<string, string> = {},
+) {
+  if (body === undefined)
+    return SELF.fetch(`https://worker${path}`, { method, headers: { ...headers, ...extra } });
+
+  return SELF.fetch(`https://worker${path}`, {
+    method,
+    headers: { ...headers, ...extra, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** What a route answers, as the fields these tests read. */
+type Body = {
+  error?: string;
+  enabled?: boolean;
+  projects?: { code: string; title: string; description: string | null; archived: boolean }[];
+  project?: {
+    code: string;
+    title: string;
+    description: string | null;
+    archived: boolean;
+    createdAt: number;
+  };
+  code?: string;
+  issues?: { number: number; code: string; key: string; status: string }[];
+  issue?: {
+    number: number;
+    code: string;
+    key: string;
+    epicNumber: number | null;
+    title: string;
+    description: string | null;
+    status: string;
+    statusBy: string | null;
+    author: string;
+    doneAt: number | null;
+  };
+  comment?: {
+    id: number;
+    itemKind: string;
+    itemNumber: number;
+    body: string;
+    author: string;
+    createdAt: number;
+  } | null;
+  comments?: { id: number; body: string; author: string }[];
+};
+
+async function call(
+  method: string,
+  path: string,
+  body?: SentBody,
+  extra: Record<string, string> = {},
+): Promise<{ status: number; body: Body }> {
+  const response = await request(method, path, body, extra);
+
+  // SAFETY: every field `Body` names is one the route's own answer schema carries (the schemas in
+  // src/projects-routes.ts); a response that is not that shape fails the assertions below rather
+  // than passing silently.
+  return { status: response.status, body: (await response.json()) as Body };
+}
+
+/** Every `Projects` method these routes can reach, so a test can say which ones a request moved. */
+const TRACKER_METHODS = [
+  "settings",
+  "setSettings",
+  "ensureGeneralProject",
+  "listProjects",
+  "resolve",
+  "createProject",
+  "updateProject",
+  "archiveProject",
+  "unarchiveProject",
+  "renameProjectCode",
+  "setCode",
+  "createIssue",
+  "updateIssue",
+  "addComment",
+  "listIssues",
+  "getIssue",
+] as const;
+
+type TrackerMethod = (typeof TRACKER_METHODS)[number];
+
+/** No call at all: what a request that never reaches the tracker leaves behind. */
+const NONE: Record<TrackerMethod, number> = {
+  settings: 0,
+  setSettings: 0,
+  ensureGeneralProject: 0,
+  listProjects: 0,
+  resolve: 0,
+  createProject: 0,
+  updateProject: 0,
+  archiveProject: 0,
+  unarchiveProject: 0,
+  renameProjectCode: 0,
+  setCode: 0,
+  createIssue: 0,
+  updateIssue: 0,
+  addComment: 0,
+  listIssues: 0,
+  getIssue: 0,
+};
+
+/** The calls every `Projects` method got, counted on the class prototype. */
+function trackerCalls() {
+  const spies = {
+    settings: vi.spyOn(Projects.prototype, "settings"),
+    setSettings: vi.spyOn(Projects.prototype, "setSettings"),
+    ensureGeneralProject: vi.spyOn(Projects.prototype, "ensureGeneralProject"),
+    listProjects: vi.spyOn(Projects.prototype, "listProjects"),
+    resolve: vi.spyOn(Projects.prototype, "resolve"),
+    createProject: vi.spyOn(Projects.prototype, "createProject"),
+    updateProject: vi.spyOn(Projects.prototype, "updateProject"),
+    archiveProject: vi.spyOn(Projects.prototype, "archiveProject"),
+    unarchiveProject: vi.spyOn(Projects.prototype, "unarchiveProject"),
+    renameProjectCode: vi.spyOn(Projects.prototype, "renameProjectCode"),
+    setCode: vi.spyOn(Projects.prototype, "setCode"),
+    createIssue: vi.spyOn(Projects.prototype, "createIssue"),
+    updateIssue: vi.spyOn(Projects.prototype, "updateIssue"),
+    addComment: vi.spyOn(Projects.prototype, "addComment"),
+    listIssues: vi.spyOn(Projects.prototype, "listIssues"),
+    getIssue: vi.spyOn(Projects.prototype, "getIssue"),
+  };
+
+  return {
+    clear: () => {
+      for (const spy of Object.values(spies)) spy.mockClear();
+    },
+    calls: () => {
+      const counted: Record<TrackerMethod, number> = { ...NONE };
+
+      for (const method of TRACKER_METHODS) counted[method] = spies[method].mock.calls.length;
+
+      return counted;
+    },
+  };
+}
+
+beforeEach(signIn);
+
+// The spies below patch a class prototype in the isolate the whole worker shares: leave nothing
+// installed for the next test.
+afterEach(() => vi.restoreAllMocks());
+
+it("requires the owner's sign-in on every new route", async () => {
+  const routes: [string, string][] = [
+    ["GET", "/api/settings/projects"],
+    ["PUT", "/api/settings/projects"],
+    ["POST", "/api/projects"],
+    ["PATCH", "/api/projects/ACME"],
+    ["POST", "/api/projects/ACME/archive"],
+    ["POST", "/api/projects/ACME/unarchive"],
+    ["POST", "/api/projects/ACME/rename"],
+    ["POST", "/api/projects/ACME/issues"],
+    ["PATCH", "/api/projects/ACME/issues/1"],
+    ["POST", "/api/projects/ACME/issues/1/comments"],
+  ];
+
+  for (const [method, path] of routes) {
+    const response = await SELF.fetch(`https://worker${path}`, { method });
+
+    expect(response.status, path).toBe(401);
+    expect(await response.json(), path).toEqual({ error: "Sign in with GitHub" });
+  }
+});
+
+it("refuses a cross-origin write before any tracker object is asked", async () => {
+  const { calls } = trackerCalls();
+
+  const crossOrigin = { Origin: "https://evil.example" };
+
+  for (const response of [
+    await request("PUT", "/api/settings/projects", { enabled: true }, crossOrigin),
+    await request(
+      "POST",
+      "/api/projects",
+      { code: "ACME", title: "Acme work", requestId: uuid() },
+      crossOrigin,
+    ),
+    await request(
+      "PATCH",
+      "/api/projects/ACME",
+      { title: "Acme work", requestId: uuid() },
+      crossOrigin,
+    ),
+    await request("POST", "/api/projects/ACME/archive", { requestId: uuid() }, crossOrigin),
+    await request(
+      "POST",
+      "/api/projects/ACME/issues",
+      { title: "An issue", requestId: uuid() },
+      crossOrigin,
+    ),
+    await request(
+      "PATCH",
+      "/api/projects/ACME/issues/1",
+      { title: "An issue", requestId: uuid() },
+      crossOrigin,
+    ),
+    await request(
+      "POST",
+      "/api/projects/ACME/issues/1/comments",
+      { text: "A comment", requestId: uuid() },
+      crossOrigin,
+    ),
+  ]) {
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-origin request refused" });
+  }
+
+  expect(calls()).toEqual(NONE);
+});
+
+it("keeps every tracker write answering the unmatched path while the switch is off", async () => {
+  // What a path the Worker does not know answers: the off answer has to be that, byte for byte, so
+  // nothing about the tracker can be probed while it is off (a bad body included).
+  const unmatched = await SELF.fetch("https://worker/api/no-such-route", { headers });
+  const unmatchedBody = await unmatched.text();
+  const { calls, clear } = trackerCalls();
+
+  const writes: [string, string, SentBody][] = [
+    ["POST", "/api/projects", { code: "ACME", title: "Acme work", requestId: uuid() }],
+    ["PATCH", "/api/projects/ACME", { title: "Acme work", requestId: uuid() }],
+    ["POST", "/api/projects/ACME/archive", { requestId: uuid() }],
+    ["POST", "/api/projects/ACME/unarchive", { requestId: uuid() }],
+    ["POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }],
+    ["POST", "/api/projects/ACME/issues", { title: "An issue", requestId: uuid() }],
+    ["PATCH", "/api/projects/ACME/issues/1", { title: "An issue", requestId: uuid() }],
+    ["POST", "/api/projects/ACME/issues/1/comments", { text: "A comment", requestId: uuid() }],
+    // A bad body is not an error while off either: what does not exist parses nothing.
+    ["POST", "/api/projects", {}],
+    ["PATCH", "/api/projects/ab", {}],
+  ];
+
+  for (const [method, path, body] of writes) {
+    clear();
+
+    const response = await request(method, path, body);
+
+    expect(response.status, path).toBe(unmatched.status);
+    expect(response.statusText, path).toBe(unmatched.statusText);
+    expect(response.headers.get("content-type"), path).toBe(unmatched.headers.get("content-type"));
+    expect(response.headers.get("cache-control"), path).toBe(
+      unmatched.headers.get("cache-control"),
+    );
+    expect(await response.text(), path).toBe(unmatchedBody);
+
+    // Exactly one read-only call on the directory (the switch), and nothing else at all.
+    expect(calls(), path).toEqual({ ...NONE, settings: 1 });
+  }
+
+  // No project object was reached: its database holds no tables at all.
+  expect(await tables(projectObjectName("ACME"))).toEqual([]);
+
+  // Nothing above changed the switch, and a read of it wrote nothing: the settings PUT is the only
+  // way to change it.
+  expect((await call("GET", "/api/settings/projects")).body).toEqual({ enabled: false });
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
+});
+
+it("answers and changes the switch while the tracker is off, filing GEN once", async () => {
+  const { calls, clear } = trackerCalls();
+
+  expect(await call("GET", "/api/settings/projects")).toEqual({
+    status: 200,
+    body: { enabled: false },
+  });
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
+
+  // Off: the tracker's own routes do not exist.
+  expect(
+    (
+      await request("POST", "/api/projects", {
+        code: "ACME",
+        title: "Acme work",
+        requestId: uuid(),
+      })
+    ).status,
+  ).toBe(404);
+
+  clear();
+
+  const on = await call("PUT", "/api/settings/projects", { enabled: true });
+
+  expect(on).toEqual({ status: 200, body: { enabled: true } });
+  expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
+
+  // Turning it on filed the general project, once, so the first screen is never empty.
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
+  ).toEqual(["GEN"]);
+
+  // A second PUT that turns on what is already on changes nothing and mints nothing.
+  clear();
+
+  expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual(on);
+  expect(calls()).toEqual({ ...NONE, settings: 1, setSettings: 1 });
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+
+  // Off again. `GEN` is a project, not part of the switch: turning the tracker off keeps it.
+  expect(await call("PUT", "/api/settings/projects", { enabled: false })).toEqual({
+    status: 200,
+    body: { enabled: false },
+  });
+  expect(await call("GET", "/api/settings/projects")).toEqual({
+    status: 200,
+    body: { enabled: false },
+  });
+  expect((await request("GET", "/api/projects")).status).toBe(404);
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+
+  // The body is strict: a misspelt field is refused, never read as "off".
+  for (const body of [{}, { enabled: "true" }, { enable: true }, { enabled: true, extra: true }]) {
+    expect(await call("PUT", "/api/settings/projects", body)).toEqual({
+      status: 400,
+      body: { error: "Expected { enabled: boolean }" },
+    });
+  }
+});
+
+it("creates, renames, updates, archives and unarchives a project", async () => {
+  await trackerOn();
+
+  const created = await call("POST", "/api/projects", {
+    code: "acme",
+    title: "Acme work",
+    description: "The launch",
+    requestId: uuid(),
+  });
+
+  expect(created).toEqual({
+    status: 201,
+    body: {
+      project: {
+        code: "ACME",
+        title: "Acme work",
+        description: "The launch",
+        archived: false,
+        createdAt: expect.any(Number),
+      },
+    },
+  });
+
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
+  ).toEqual(["ACME"]);
+
+  // A rename answers the new code, and the route makes the second call that tells the project
+  // object, so its own answers name it too.
+  const renamed = await call("POST", "/api/projects/ACME/rename", {
+    newCode: "ZENO",
+    requestId: uuid(),
+  });
+
+  expect(renamed.status).toBe(200);
+  expect(renamed.body.project).toMatchObject({ code: "ZENO", title: "Acme work" });
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({
+    code: "ZENO",
+    codeRevision: 1,
+  });
+
+  // A write through the retired code answers under the current one.
+  const patched = await call("PATCH", "/api/projects/ACME", {
+    title: "Zeno work",
+    description: null,
+    requestId: uuid(),
+  });
+
+  expect(patched).toEqual({
+    status: 200,
+    body: {
+      project: {
+        code: "ZENO",
+        title: "Zeno work",
+        description: null,
+        archived: false,
+        createdAt: expect.any(Number),
+      },
+    },
+  });
+
+  const archived = await call("POST", "/api/projects/ACME/archive", { requestId: uuid() });
+
+  expect(archived.status).toBe(200);
+  expect(archived.body.project).toMatchObject({ code: "ZENO", archived: true });
+  expect((await call("GET", "/api/projects")).body.projects).toEqual([]);
+  expect(
+    (await call("GET", "/api/projects?archived=1")).body.projects?.map((project) => project.code),
+  ).toEqual(["ZENO"]);
+
+  // Archiving hides a project from the tray; it does not close its tracker, so its issues and its
+  // title are still writable.
+  const issue = await call("POST", "/api/projects/ZENO/issues", {
+    title: "Still here",
+    requestId: uuid(),
+  });
+
+  expect(issue.status).toBe(201);
+  expect(issue.body.issue).toMatchObject({ key: "ZENO-1", author: "owner" });
+  expect(
+    (await call("PATCH", "/api/projects/ZENO", { title: "Zeno, archived", requestId: uuid() })).body
+      .project,
+  ).toMatchObject({ title: "Zeno, archived", archived: true });
+
+  // Archiving twice is the object's idempotent answer, and unarchiving puts it back.
+  const again = await call("POST", "/api/projects/ZENO/archive", { requestId: uuid() });
+
+  expect(again.body.project).toMatchObject({ archived: true });
+  expect(
+    (await call("POST", "/api/projects/ZENO/unarchive", { requestId: uuid() })).body.project,
+  ).toMatchObject({ archived: false });
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
+  ).toEqual(["ZENO"]);
+});
+
+it("opens an issue, moves it and comments on it with the owner as author", async () => {
+  await trackerOn();
+  await newProject("ACME");
+
+  // An epic is a later step's row: it is seeded here the way that step will write it.
+  await projectObject("ACME").describe();
+  await inObject(projectObjectName("ACME"), (sql) =>
+    sql.exec(
+      `INSERT INTO epic (number, title, author, created_at, updated_at)
+       VALUES (99, 'An epic', 'owner', ?, ?)`,
+      NOW,
+      NOW,
+    ),
+  );
+
+  const created = await call("POST", "/api/projects/ACME/issues", {
+    title: "The export drops the last row",
+    description: "Reproduced twice.",
+    status: "done",
+    epic: 99,
+    // The author is the server's, never a field of the body.
+    author: "someone-else",
+    requestId: uuid(),
+  });
+
+  expect(created.status).toBe(201);
+  expect(created.body.code).toBe("ACME");
+  expect(created.body.issue).toMatchObject({
+    number: 1,
+    code: "ACME",
+    key: "ACME-1",
+    epicNumber: 99,
+    title: "The export drops the last row",
+    description: "Reproduced twice.",
+    status: "done",
+    statusBy: null,
+    author: "owner",
+    doneAt: expect.any(Number),
+  });
+
+  // A second issue lands under the code the directory uses now, and the server still authors it.
+  const second = await call("POST", "/api/projects/ACME/issues", {
+    title: "A second issue",
+    requestId: uuid(),
+  });
+
+  expect(second.body.issue).toMatchObject({ key: "ACME-2", status: "in review", author: "owner" });
+
+  const moved = await call("PATCH", "/api/projects/ACME/issues/1", {
+    status: "needs you",
+    comment: "Which column order do you want?",
+    requestId: uuid(),
+  });
+
+  expect(moved.status).toBe(200);
+  expect(moved.body.code).toBe("ACME");
+  expect(moved.body.issue).toMatchObject({ key: "ACME-1", status: "needs you", statusBy: "owner" });
+  expect(moved.body.comment).toMatchObject({
+    itemKind: "issue",
+    itemNumber: 1,
+    body: "Which column order do you want?",
+    author: "owner",
+  });
+
+  const commented = await call("POST", "/api/projects/ACME/issues/1/comments", {
+    text: "Still looking.",
+    requestId: uuid(),
+  });
+
+  expect(commented.status).toBe(201);
+  expect(commented.body).toMatchObject({
+    code: "ACME",
+    comment: { itemKind: "issue", itemNumber: 1, body: "Still looking.", author: "owner" },
+  });
+
+  // The read routes answer the same records, with the comment the move wrote in the thread.
+  const thread = await call("GET", "/api/projects/ACME/issues/1");
+
+  expect(thread.body.code).toBe("ACME");
+  expect(thread.body.issue).toMatchObject({ key: "ACME-1", status: "needs you" });
+  expect(thread.body.comments?.map((comment) => comment.body)).toEqual([
+    "Which column order do you want?",
+    "Still looking.",
+  ]);
+});
+
+it("answers a repeated requestId with one project, one issue and one comment", async () => {
+  await trackerOn();
+
+  // Concurrently, and then again with the body spelled differently: one project, one answer.
+  const projectBody = { code: "ACME", title: "Acme work", requestId: uuid() };
+
+  const [projectFirst, projectSecond] = await Promise.all([
+    call("POST", "/api/projects", projectBody),
+    call("POST", "/api/projects", projectBody),
+  ]);
+
+  expect(projectFirst).toEqual(projectSecond);
+  expect(projectFirst.status).toBe(201);
+  expect(await call("POST", "/api/projects", { ...projectBody, title: "Ignored" })).toEqual(
+    projectFirst,
+  );
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
+
+  const issueBody = { title: "One issue", requestId: uuid() };
+
+  const [issueFirst, issueSecond] = await Promise.all([
+    call("POST", "/api/projects/ACME/issues", issueBody),
+    call("POST", "/api/projects/ACME/issues", issueBody),
+  ]);
+
+  expect(issueFirst).toEqual(issueSecond);
+  expect(
+    await call("POST", "/api/projects/ACME/issues", { ...issueBody, title: "Ignored" }),
+  ).toEqual(issueFirst);
+  expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "issue"))).toBe(1);
+
+  const commentBody = { text: "One comment", requestId: uuid() };
+
+  const [commentFirst, commentSecond] = await Promise.all([
+    call("POST", "/api/projects/ACME/issues/1/comments", commentBody),
+    call("POST", "/api/projects/ACME/issues/1/comments", commentBody),
+  ]);
+
+  expect(commentFirst).toEqual(commentSecond);
+  expect(
+    await call("POST", "/api/projects/ACME/issues/1/comments", {
+      ...commentBody,
+      text: "Ignored",
+    }),
+  ).toEqual(commentFirst);
+  expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "comment"))).toBe(1);
+});
+
+it("refuses bad input with a 400, a missing project or issue with a 404 and a conflict with a 409", async () => {
+  await trackerOn();
+  await newProject("ACME");
+  await newProject("BETA");
+
+  const first = await newIssue("ACME", "Only issue");
+
+  // 400: the route's own shape rules, decided before an object is asked.
+  const refused: [string, string, SentBody | undefined][] = [
+    ["POST", "/api/projects", undefined],
+    ["POST", "/api/projects", { title: "No code", requestId: uuid() }],
+    ["POST", "/api/projects", { code: "ACME", title: "No request id" }],
+    ["POST", "/api/projects", { code: "ACME", title: "Not a UUID", requestId: "nope" }],
+    ["PATCH", "/api/projects/AB", { title: "Bad code", requestId: uuid() }],
+    ["PATCH", "/api/projects/ACME", { title: 42, requestId: uuid() }],
+    ["POST", "/api/projects/ACME/archive", {}],
+    ["POST", "/api/projects/ACME/rename", { newCode: 42, requestId: uuid() }],
+    [
+      "POST",
+      "/api/projects/ACME/issues",
+      { title: "Bad status", status: "blocked", requestId: uuid() },
+    ],
+    ["POST", "/api/projects/ACME/issues", { title: "Bad epic", epic: 0, requestId: uuid() }],
+    ["PATCH", "/api/projects/ACME/issues/0", { title: "Bad number", requestId: uuid() }],
+    ["PATCH", "/api/projects/ACME/issues/abc", { title: "Bad number", requestId: uuid() }],
+    ["POST", "/api/projects/ACME/issues/1/comments", { text: "No request id" }],
+  ];
+
+  for (const [method, path, body] of refused) {
+    const answer = await call(method, path, body);
+
+    expect(answer.status, path).toBe(400);
+    expect(Object.keys(answer.body), path).toEqual(["error"]);
+  }
+
+  // 400: the rules the object owns, answered in its own words.
+  expect(
+    (
+      await call("POST", "/api/projects", {
+        code: "AB",
+        title: "Too short",
+        requestId: uuid(),
+      })
+    ).body.error,
+  ).toMatch(/failed: code/);
+  expect(
+    (
+      await call("POST", "/api/projects", {
+        code: "API",
+        title: "Reserved",
+        requestId: uuid(),
+      })
+    ).body.error,
+  ).toBe("`API` is a reserved project code");
+  expect(
+    (
+      await call("POST", "/api/projects", {
+        code: "GOLF",
+        title: "x".repeat(201),
+        requestId: uuid(),
+      })
+    ).body.error,
+  ).toMatch(/failed: title/);
+  expect(
+    (
+      await call("POST", "/api/projects/ACME/issues", {
+        title: "x".repeat(201),
+        requestId: uuid(),
+      })
+    ).body.error,
+  ).toMatch(/failed: title/);
+  expect(
+    (
+      await call("POST", "/api/projects/ACME/issues/1/comments", {
+        text: "   ",
+        requestId: uuid(),
+      })
+    ).body.error,
+  ).toMatch(/failed: body/);
+
+  // The move to `needs you` needs a comment, and the object is the one that says so.
+  const noComment = await call("PATCH", `/api/projects/ACME/issues/${first.number}`, {
+    status: "needs you",
+    requestId: uuid(),
+  });
+
+  expect(noComment.status).toBe(400);
+  expect(noComment.body.error).toContain(
+    "(failed: comment): moving an issue to `needs you` needs a comment",
+  );
+
+  // A refusal writes nothing: the issue is where it was and no comment exists.
+  expect((await call("GET", `/api/projects/ACME/issues/${first.number}`)).body.issue).toMatchObject(
+    { status: "in review", statusBy: null },
+  );
+  expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "comment"))).toBe(0);
+
+  // 404: a well-formed code that names nothing is the route's own words.
+  const missing: { method: string; path: string; body: SentBody }[] = [
+    { method: "PATCH", path: "/api/projects/GONE", body: { title: "Gone", requestId: uuid() } },
+    { method: "POST", path: "/api/projects/GONE/archive", body: { requestId: uuid() } },
+    { method: "POST", path: "/api/projects/GONE/unarchive", body: { requestId: uuid() } },
+    {
+      method: "POST",
+      path: "/api/projects/GONE/rename",
+      body: { newCode: "ZENO", requestId: uuid() },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/GONE/issues",
+      body: { title: "Gone", requestId: uuid() },
+    },
+  ];
+
+  for (const { method, path, body } of missing) {
+    expect(await call(method, path, body), path).toEqual({
+      status: 404,
+      body: { error: "Project not found" },
+    });
+  }
+
+  expect(
+    await call("POST", "/api/projects/ACME/issues", {
+      title: "Missing epic",
+      epic: 99,
+      requestId: uuid(),
+    }),
+  ).toEqual({ status: 404, body: { error: "Epic not found" } });
+  expect(
+    await call("PATCH", "/api/projects/ACME/issues/99", { title: "Missing", requestId: uuid() }),
+  ).toEqual({ status: 404, body: { error: "Issue not found" } });
+  expect(
+    await call("POST", "/api/projects/ACME/issues/99/comments", {
+      text: "Missing",
+      requestId: uuid(),
+    }),
+  ).toEqual({ status: 404, body: { error: "Issue not found" } });
+
+  // 409: a code, or a request id, that already belongs to something else.
+  expect(
+    await call("POST", "/api/projects", { code: "acme", title: "Again", requestId: uuid() }),
+  ).toEqual({ status: 409, body: { error: "Project `ACME` already exists" } });
+  expect(
+    await call("POST", "/api/projects/ACME/rename", { newCode: "BETA", requestId: uuid() }),
+  ).toEqual({ status: 409, body: { error: "Project `BETA` already exists" } });
+
+  // A retired code is never handed out again, by a create or by another project's rename.
+  await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() });
+
+  expect(
+    await call("POST", "/api/projects", { code: "ACME", title: "Reuse", requestId: uuid() }),
+  ).toEqual({
+    status: 409,
+    body: { error: "Project code `ACME` was retired and cannot be reused" },
+  });
+  expect(
+    await call("POST", "/api/projects/BETA/rename", { newCode: "ACME", requestId: uuid() }),
+  ).toEqual({
+    status: 409,
+    body: { error: "Project code `ACME` was retired by another project" },
+  });
+
+  // A request id answers one kind of call: spending it on another is a conflict, not a second write.
+  const spent = uuid();
+
+  await call("POST", "/api/projects/ZENO/issues", { title: "One", requestId: spent });
+
+  expect(
+    await call("POST", "/api/projects/ZENO/issues/1/comments", {
+      text: "Another kind",
+      requestId: spent,
+    }),
+  ).toEqual({
+    status: 409,
+    body: { error: `The request \`${spent}\` already answered a \`create-issue\`` },
+  });
+});
+
+it("reads an older answer as the shape it is, refuses one it cannot, and answers 503 without the method", async () => {
+  // A step-1 project answer carries no `objectName`, which no route here reads: a create or an
+  // update answered that way still decodes, so a directory that never renamed is not an error.
+  const olderProject = {
+    code: "ACME",
+    title: "Acme work",
+    description: null,
+    archivedAt: null,
+    createdAt: NOW,
+  };
+
+  const decoded = Schema.decodeUnknownOption(ProjectAnswer)({ project: olderProject });
+
+  expect(Option.isSome(decoded) && projectView(decoded.value.project)).toEqual({
+    code: "ACME",
+    title: "Acme work",
+    description: null,
+    archived: false,
+    createdAt: NOW,
+  });
+
+  // A rename's answer without the revision the sync carries is not one this build can use.
+  expect(Option.isNone(Schema.decodeUnknownOption(RenameAnswer)({ project: olderProject }))).toBe(
+    true,
+  );
+  expect(
+    Option.isNone(
+      Schema.decodeUnknownOption(RenameAnswer)({
+        project: { ...olderProject, objectName: "project-ACME" },
+      }),
+    ),
+  ).toBe(true);
+
+  await trackerOn();
+  await newProject("ACME");
+
+  // A rename answer naming something that is not a project object never reaches an object: the
+  // route answers the app's 503 instead of reading another project's data.
+  vi.spyOn(Projects.prototype, "renameProjectCode").mockResolvedValueOnce({
+    project: {
+      code: "ZENO",
+      title: "Acme work",
+      description: null,
+      ownerSession: null,
+      createdAt: NOW,
+      archivedAt: null,
+      objectName: "nonsense",
+    },
+    codeRevision: 1,
+  });
+
+  expect(
+    await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }),
+  ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
+
+  // The same for an answer written before a rename carried its revision at all.
+  vi.restoreAllMocks();
+
+  // SAFETY: the answer a build before renames carried a revision is a project and no `codeRevision`
+  // at all; the route must refuse it rather than sync with a revision it does not have.
+  const olderRename = {
+    project: {
+      code: "ZENO",
+      title: "Acme work",
+      description: null,
+      ownerSession: null,
+      createdAt: NOW,
+      archivedAt: null,
+      objectName: "project-ACME",
+    },
+  } as never;
+
+  vi.spyOn(Projects.prototype, "renameProjectCode").mockResolvedValueOnce(olderRename);
+
+  expect(
+    await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }),
+  ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
+
+  // A directory object from before `settings` existed: the switch routes say they cannot tell
+  // (503), and the tracker's own routes read as off (the unmatched 404), exactly as the read routes
+  // do. Nothing here leaves the tracker on.
+  vi.restoreAllMocks();
+  vi.spyOn(Projects.prototype, "settings").mockRejectedValue(
+    new Error('The RPC receiver does not implement "settings".'),
+  );
+
+  expect(await call("GET", "/api/settings/projects")).toEqual({
+    status: 503,
+    body: { error: UNAVAILABLE },
+  });
+  expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual({
+    status: 503,
+    body: { error: UNAVAILABLE },
+  });
+  expect(
+    (
+      await request("POST", "/api/projects", {
+        code: "BETA",
+        title: "Beta work",
+        requestId: uuid(),
+      })
+    ).status,
+  ).toBe(404);
+
+  // A project object from before the issue writes: a clean 503, never a 500 or a stack.
+  vi.restoreAllMocks();
+  await trackerOn();
+  await newProject("BETA");
+  vi.spyOn(Projects.prototype, "createIssue").mockRejectedValue(
+    new Error('The RPC receiver does not implement "createIssue".'),
+  );
+
+  expect(
+    await call("POST", "/api/projects/BETA/issues", { title: "An issue", requestId: uuid() }),
+  ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
+
+  // A storage failure takes the same path, and its message never reaches the caller.
+  vi.restoreAllMocks();
+  vi.spyOn(Projects.prototype, "updateProject").mockRejectedValue(
+    new Error("storage gone for ACME: internal detail"),
+  );
+
+  expect(await call("PATCH", "/api/projects/BETA", { title: "Hidden", requestId: uuid() })).toEqual(
+    { status: 503, body: { error: UNAVAILABLE } },
+  );
+});
+
+it("refuses a body past the app's cap before any tracker object is asked", async () => {
+  await trackerOn();
+
+  const { calls } = trackerCalls();
+
+  const response = await SELF.fetch("https://worker/api/projects/ACME/issues", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({
+      title: "A big one",
+      description: "x".repeat(70_000),
+      requestId: uuid(),
+    }),
+  });
+
+  // The app's own `/api/*` cap (65,536 bytes, src/index.ts) refuses it, so the route never runs.
+  expect(response.status).toBe(413);
+  expect(await response.json()).toEqual({ error: "Body exceeds 64 KiB" });
+  expect(calls()).toEqual(NONE);
+});
+
+it("calls the directory and the project object exactly as many times as the contract says", async () => {
+  const { calls, clear } = trackerCalls();
+
+  // The switch starts off, so this PUT is the one that turns it on: it also files GEN.
+  clear();
+
+  expect((await call("PUT", "/api/settings/projects", { enabled: true })).status).toBe(200);
+  expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
+
+  const cases: {
+    readonly name: string;
+    readonly method: string;
+    readonly path: string;
+    readonly body?: SentBody;
+    readonly status: number;
+    readonly calls: Partial<Record<TrackerMethod, number>>;
+  }[] = [
+    {
+      name: "the switch, read",
+      method: "GET",
+      path: "/api/settings/projects",
+      status: 200,
+      calls: { settings: 1 },
+    },
+    {
+      name: "the switch, already on",
+      method: "PUT",
+      path: "/api/settings/projects",
+      body: { enabled: true },
+      status: 200,
+      calls: { settings: 1, setSettings: 1 },
+    },
+    {
+      name: "a project",
+      method: "POST",
+      path: "/api/projects",
+      body: { code: "ACME", title: "Acme work", requestId: uuid() },
+      status: 201,
+      calls: { settings: 1, createProject: 1 },
+    },
+    {
+      name: "a project update",
+      method: "PATCH",
+      path: "/api/projects/ACME",
+      body: { title: "Acme product", requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, updateProject: 1 },
+    },
+    {
+      name: "an issue",
+      method: "POST",
+      path: "/api/projects/ACME/issues",
+      body: { title: "An issue", requestId: uuid() },
+      status: 201,
+      calls: { settings: 1, resolve: 1, createIssue: 1 },
+    },
+    {
+      name: "an issue update",
+      method: "PATCH",
+      path: "/api/projects/ACME/issues/1",
+      body: { title: "An issue, retitled", requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, resolve: 1, updateIssue: 1 },
+    },
+    {
+      name: "a comment",
+      method: "POST",
+      path: "/api/projects/ACME/issues/1/comments",
+      body: { text: "A comment", requestId: uuid() },
+      status: 201,
+      calls: { settings: 1, resolve: 1, addComment: 1 },
+    },
+    {
+      name: "an archive",
+      method: "POST",
+      path: "/api/projects/ACME/archive",
+      body: { requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, archiveProject: 1 },
+    },
+    {
+      name: "an unarchive",
+      method: "POST",
+      path: "/api/projects/ACME/unarchive",
+      body: { requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, unarchiveProject: 1 },
+    },
+    {
+      name: "a rename, with its sync",
+      method: "POST",
+      path: "/api/projects/ACME/rename",
+      body: { newCode: "ZENO", requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, renameProjectCode: 1, setCode: 1 },
+    },
+    {
+      name: "a body the route refuses",
+      method: "POST",
+      path: "/api/projects",
+      body: { code: "ACME" },
+      status: 400,
+      calls: { settings: 1 },
+    },
+    {
+      name: "a code the object refuses",
+      method: "POST",
+      path: "/api/projects",
+      body: { code: "AB", title: "Short", requestId: uuid() },
+      status: 400,
+      calls: { settings: 1, createProject: 1 },
+    },
+    {
+      name: "a write while off",
+      method: "PUT",
+      path: "/api/settings/projects",
+      body: { enabled: false },
+      status: 200,
+      calls: { settings: 1, setSettings: 1 },
+    },
+    {
+      name: "a tracker route while off",
+      method: "POST",
+      path: "/api/projects/ZENO/issues",
+      body: { title: "Gone", requestId: uuid() },
+      status: 404,
+      calls: { settings: 1 },
+    },
+  ];
+
+  for (const one of cases) {
+    clear();
+
+    const response = await request(one.method, one.path, one.body);
+
+    expect(response.status, one.name).toBe(one.status);
+    expect(calls(), one.name).toEqual({ ...NONE, ...one.calls });
+  }
+});
