@@ -2,10 +2,12 @@ import { env } from "cloudflare:workers";
 import { reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { isLocalConversationId, isObjectSessionId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import { childPromptDigest, Children } from "../src/coordination";
+import { GitHubThreads } from "../src/github-inbox";
 import { selfQuery } from "../src/self-query";
 import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
@@ -1147,6 +1149,18 @@ it("delivers a worker's report to its parent once, and refuses any other session
   // The name the worker is told to report to: `owner`'s name for the parent, which is the name its
   // own sandboxes and branch use, not the alias its URL carries.
   const parentName = await conversationOf(parent);
+
+  // The worker's root is a GitHub thread, not the composer: it keeps main's family-only reach, so
+  // a session that neither spawned it nor was spawned by it stays refused, exactly as it was.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const threads = await tx.doc(GitHubThreads);
+
+      // SAFETY: `conversationOf` reads the `session:<public id>` alias, which `owner` writes as a
+      // conversation id, so the string is one.
+      threads.threads["octo/app#1"] = { id: Number(parentName) as ConversationId, events: {} };
+    }, BACKGROUND_CONTEXT);
+  });
 
   let childCalls = 0;
 

@@ -14,16 +14,18 @@
  * session and no record, and a retried create finds its claim and writes nothing twice.
  *
  * It is written by the one creation path that makes such a session: `owner.createWebSession` →
- * `createSessionObjectNow` (agent.ts), in the same put as the home. Nothing calls that path yet —
- * the web app's `POST /api/sessions` still goes through `startSession`, which hosts its session in
- * `owner` — so a value here is written by that path or by a test, and by nothing else.
+ * `createSessionObjectNow` (agent.ts), in the same put as the home. `POST /api/sessions` reaches
+ * that path through `startSession` when `owner`'s own switch for the start's kind is on — `web` for
+ * a plain start, `orchestrator` for one started as an orchestrator — and a start whose kind's
+ * switch is off is hosted in `owner` and writes no such record.
  *
  * It is read by four `owner` checks, and by nothing else:
  *
  * - the facts push (`Agent.sessionFacts`): a push is accepted when its id has a `home:` naming its
  *   own object and either a recorded parent or this record; and this record is what tells the push
  *   that the session has no parent, so the workspace its row states is its own
- *   (`SessionFacts.ownWorkspace`);
+ *   (`SessionFacts.ownWorkspace`) — and, when it says `orchestrator: true`, that the row is listed
+ *   as an orchestrator (with the `area` it states), which no push can decide for itself;
  * - the publication step (`Agent.publishRemote`): a parentless session is published by its creator,
  *   because no parent's registry holds it;
  * - the origin walk (`Agent.hostedFrom`): a parentless session's origin is the one recorded here;
