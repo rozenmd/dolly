@@ -985,6 +985,23 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
 
   expect(reader).toHaveLength(12);
 
+  // The model menu an orchestrator's control writes (its workers' settings): the object that hosts
+  // the session applies it, and its next push carries it to the row `owner` serves.
+  const settings = await SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ workerModel: MODEL, workerThinkingLevel: "high" }),
+  });
+
+  expect(settings.status).toBe(200);
+  await expect
+    .poll(
+      async () =>
+        (await owner().sessions()).find((candidate) => candidate.id === id)?.workerThinkingLevel,
+      { timeout: 20_000, interval: 200 },
+    )
+    .toBe("high");
+
   const listed = Schema.decodeUnknownSync(
     Schema.Struct({
       ok: Schema.Boolean,
