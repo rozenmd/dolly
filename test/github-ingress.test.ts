@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
+import { ReviewHandoffs } from "../src/review-handoff";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 import type { SavedSession } from "../src/session-contracts";
@@ -1509,6 +1510,221 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   // redelivery started no second turn.
   expect(reactions.filter((reaction) => reaction.startsWith("eyes:"))).toHaveLength(1);
   expect(reactions.filter((reaction) => reaction.startsWith("rocket:"))).toHaveLength(1);
+}, 60_000);
+
+it("reviews a pull request from a session in its own object, prompt and hand-off in owner", async () => {
+  // A reviewed head whose session lives in an object of its own: `owner` decides the prompt
+  // (`githubPrompt`) and runs the hand-off (`githubHandoff`); the object pins its own checkout,
+  // submits, waits, and posts the review. The review is posted once, and its round is recorded in
+  // `owner` exactly where a thread `owner` hosts records it.
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+    await state.storage.put("github:connected", {
+      app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
+      repositories: ["example/project"],
+    });
+    await state.storage.put("github:repositories", [
+      { fullName: "example/project", defaultBranch: "main", private: true, description: null },
+    ]);
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, { github: true }),
+  );
+
+  const prompts: string[] = [];
+  const reviews: { number: number; body: { commit_id: string; body: string } }[] = [];
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.openai.com") {
+      prompts.push(String(init?.body));
+
+      const item = {
+        type: "message",
+        id: "msg_object_review",
+        role: "assistant",
+        status: "completed",
+        content: [
+          {
+            type: "output_text",
+            text: "Looks good to me\n\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5",
+            annotations: [],
+          },
+        ],
+      };
+
+      const events = [
+        {
+          type: "response.created",
+          response: { id: "resp_object_review", status: "in_progress", output: [] },
+        },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_object_review",
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
+
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+
+    if (parsed.pathname === "/app")
+      return Response.json({
+        id: 42,
+        slug: "dolly-test",
+        permissions: { issues: "write", pull_requests: "write", contents: "read" },
+        events: ["issue_comment", "pull_request"],
+      });
+
+    if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
+    if (parsed.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/8")
+      return Response.json({
+        state: "open",
+        head: { sha, ref: "feature", repo: { full_name: "example/project" } },
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/8/files")
+      return Response.json([
+        { filename: "src/flag.ts", status: "added", additions: 1, deletions: 0, patch: "+x" },
+      ]);
+
+    // What the posting code reads before a review goes up: a ready pull request, so the reviewer's
+    // own verdict stands.
+    if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              isDraft: false,
+              title: "Feature",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              headRefOid: sha,
+              mergeable: "MERGEABLE",
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          checkRunCountsByState: [{ state: "SUCCESS", count: 1 }],
+                          statusContextCountsByState: [],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+              reviews: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        },
+      });
+
+    // What a review reads besides the diff: the PR's description, conversation and threads.
+    if (parsed.pathname === "/graphql")
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              title: "Feature",
+              body: "Adds the feature flag",
+              baseRefName: "main",
+              author: { login: "trusted", __typename: "User" },
+              comments: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              reviews: { nodes: [] },
+            },
+          },
+        },
+      });
+
+    const pull = parsed.pathname.match(/^\/repos\/example\/project\/pulls\/(\d+)\/reviews$/);
+
+    if (pull) {
+      if (init?.method === "GET") return Response.json([]);
+
+      reviews.push({ number: Number(pull[1]), body: JSON.parse(String(init?.body)) });
+
+      return Response.json({ id: 1 });
+    }
+
+    if (parsed.pathname.endsWith("/reactions")) return Response.json({ id: 1 }, { status: 201 });
+
+    throw new Error(`Unexpected request to ${String(url)}`);
+  });
+
+  const created = await automationApi("", "POST", {
+    name: "Review pull requests",
+    prompt: REVIEW_INSTRUCTIONS,
+    event: "pull_request",
+  });
+
+  expect(created.status).toBe(201);
+  expect((await hook(pullRequest, "pull_request")).status).toBe(202);
+
+  await expect.poll(() => reviews, { timeout: 30_000 }).toHaveLength(1);
+
+  // A review of the head that was queued, with the verdict line stripped from what people read.
+  expect(reviews[0]).toEqual({
+    number: 8,
+    body: {
+      commit_id: sha,
+      body: expect.stringContaining("Looks good to me"),
+      event: "COMMENT",
+      comments: [],
+    },
+  });
+  expect(reviews[0].body.body).not.toContain("VERDICT");
+
+  // The prompt was `owner`'s: the review automation's instructions, the diff and the review rules.
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("rigorous, codebase-aware review");
+
+  // And the review's own round is recorded where `owner` records every review's, with the verdict
+  // the session ended on: the hand-off ran there, from the session's own object.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+          agent["harness"]
+            .snapshot(ReviewHandoffs, BACKGROUND_CONTEXT)
+            .then((state) => state?.pulls["example/project#8"]?.lastReview),
+        ),
+      { timeout: 15_000 },
+    )
+    .toMatchObject({ blocking: 0, findings: 0, confidence: 5, sha });
 }, 60_000);
 
 it("keeps one pull request automation, and makes the old Settings > GitHub switch into it", async () => {
