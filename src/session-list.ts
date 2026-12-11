@@ -9,7 +9,7 @@ import {
   type Harness,
 } from "@earendil-works/pi-durable";
 import { sessionAttention } from "./attention";
-import { ConversationWorkspace, isReadOnly } from "./workspace";
+import { ConversationWorkspace, isReadOnly, type WorkspaceState } from "./workspace";
 import { redact } from "./diagnostics";
 import type { PullRequestState, SavedSession, SessionScope } from "./session-contracts";
 import { SessionIndex } from "./coordination";
@@ -33,6 +33,20 @@ type PullRequestRef = { repository: string; number: number; url: string };
 const REVIEW_THREAD = /^review:([\w.-]+\/[\w.-]+)#(\d+)(?:@([0-9a-f]+))?$/i;
 
 /**
+ * The title one automatic review's row carries, from the review its session pinned: the same words
+ * `reviewTitles` builds for a review `owner` hosts, so a review reads the same wherever its session
+ * runs. A session object has no `GitHubThreads` record to build it from, and its own row is built
+ * here (`buildSessionRow`) before `owner` ever merges it.
+ */
+function reviewTitleOf(workspace: WorkspaceState | null | undefined) {
+  const target = workspace?.reviewTarget;
+
+  return target === undefined
+    ? undefined
+    : `Review ${target.repository}#${target.number} at ${target.sha.slice(0, 7)}`;
+}
+
+/**
  * Titles for automatic pull request reviews, from the GitHub thread that started each one. Their
  * first prompt is the shared review instructions, so without this every review reads the same.
  */
@@ -44,7 +58,8 @@ export function reviewTitles(threads: Readonly<Record<string, { id?: Conversatio
 
     if (!match) continue;
 
-    // A thread whose session lives in an object of its own has no conversation here to title.
+    // A thread whose session lives in an object of its own has no conversation here to title: its
+    // own object titles it from the review it pinned (`buildSessionRow`'s `reviewTitleOf`).
     if (thread.id === undefined) continue;
     const [, repository, number, sha] = match;
     titles.set(
@@ -606,6 +621,7 @@ export async function buildSessionRow(
     title:
       (metadata?.title && redact(metadata.title, secrets)) ||
       ctx.reviews.get(String(conversationId)) ||
+      reviewTitleOf(workspace) ||
       transcript?.title ||
       "Untitled session",
     repository: workspace?.config?.repository ?? "",

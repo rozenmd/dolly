@@ -7419,10 +7419,18 @@ export class Agent extends DurableObject<Env> {
     // there before it asks (`Coordination.send`), because no answer here could stand for it.
     const readOnly = web && (await this.senderReadOnly(from));
 
-    if ((!web || readOnly) && !related) return { ok: false, error: noSuchSession(String(toId)) };
-
     // A conversation `owner` hosts, named by its public id, its alias, or its conversation id.
     const target = await this.conversationOf(to);
+
+    // A sender that may not message it is refused in `send`'s own words: `reach`'s sentence for a
+    // session that exists here, and "no such session" only for a name nothing holds — the answer a
+    // GitHub or Slack thread gets whether its session lives in `owner` or in an object (`statusFrom`
+    // makes the same two answers for the same two cases).
+    if ((!web || readOnly) && !related)
+      return {
+        ok: false,
+        error: target === undefined ? noSuchSession(String(toId)) : notOwnTask(String(toId)),
+      };
 
     if (target !== undefined) return await this.deliverLocallyTo(target, String(toId), decoded);
 
@@ -7453,8 +7461,19 @@ export class Agent extends DurableObject<Env> {
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
 
-    if (home !== sessionObjectName(publicId) || (!created && !edge))
+    if (home !== sessionObjectName(publicId))
       return { ok: false, error: noSuchSession(String(toId)) };
+
+    // The records name its object, so the session exists: a sender that may not reach it is refused
+    // in `send`'s words, and a name whose records are all absent is no session at all.
+    if (!created && !edge)
+      return {
+        ok: false,
+        error:
+          origin !== undefined || parent !== undefined
+            ? notOwnTask(String(toId))
+            : noSuchSession(String(toId)),
+      };
 
     const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
       requestId: decoded.requestId,
