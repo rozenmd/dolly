@@ -146,7 +146,9 @@ async function sessionRows(name = "search-0") {
 /** Ask FTS5 whether the index still agrees with the table it indexes. */
 async function integrityCheck(name = "search-0") {
   await runInDurableObject(shard(name), (_, state) => {
-    state.storage.sql.exec(`INSERT INTO app_search_fts (app_search_fts) VALUES ('integrity-check')`);
+    state.storage.sql.exec(
+      `INSERT INTO app_search_fts (app_search_fts) VALUES ('integrity-check')`,
+    );
   });
 }
 
@@ -259,9 +261,9 @@ it("accepts search- names only, and refuses every method on any other", async ()
     const stub = shard(name);
 
     expect(await refusal(stub.stats())).toMatch(/Not a search object/);
-    expect(
-      await refusal(stub.push({ session: alpha, after: 0, parts: [part(1, "x")] })),
-    ).toMatch(/Not a search object/);
+    expect(await refusal(stub.push({ session: alpha, after: 0, parts: [part(1, "x")] }))).toMatch(
+      /Not a search object/,
+    );
     expect(await refusal(stub.query({ match: "x", limit: 1, offset: 0 }))).toMatch(
       /Not a search object/,
     );
@@ -356,7 +358,12 @@ it("stores a push's parts and advances the watermark", async () => {
   expect((await search("nests")).hits).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ session: alpha, entry: 5, role: "assistant", time: AT + 1 }),
-      expect.objectContaining({ session: alpha, entry: 4, role: "toolCall", tool: "schedule_prompt" }),
+      expect.objectContaining({
+        session: alpha,
+        entry: 4,
+        role: "toolCall",
+        tool: "schedule_prompt",
+      }),
     ]),
   );
 });
@@ -419,7 +426,9 @@ it("refuses more parts or more text than one push may carry", async () => {
 
   // Exactly 64 KiB of text fits; one more byte does not, and multi-byte text is measured in
   // UTF-8 bytes rather than characters.
-  expect(await push({ session: beta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES))] })).toEqual({
+  expect(
+    await push({ session: beta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES))] }),
+  ).toEqual({
     watermark: 1,
     stored: 1,
   });
@@ -507,9 +516,9 @@ it("filters by session, repository, role, time range and public", async () => {
   expect((await search("pangolin", { repository: "example-org/bird-survey" })).total).toBe(0);
 
   // `tool` is tool calls *and* their results; `assistant` is its text alone; compaction is a role.
-  expect(
-    (await search("pelican", { roles: ["tool"] })).hits.map((hit) => hit.role).sort(),
-  ).toEqual(["toolCall", "toolResult"]);
+  expect((await search("pelican", { roles: ["tool"] })).hits.map((hit) => hit.role).sort()).toEqual(
+    ["toolCall", "toolResult"],
+  );
   expect((await search("pelican", { roles: ["compaction"] })).total).toBe(1);
   expect((await search("albatross", { roles: ["assistant"] })).total).toBe(2);
 
