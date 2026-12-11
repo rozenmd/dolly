@@ -78,15 +78,23 @@ export function watchProjects(onOpen: () => void, onEvent: (event: ProjectsEvent
  * Collect a burst of tracker events into one trailing refresh.
  *
  * `add` takes a frame's codes (undefined means "everything"); `onFlush` runs once, 250 ms after the
- * first code that has no later flush, with the union. An "everything" in the burst wins over named
- * codes. `clear` drops a pending burst, for a reconnect whose open reread covers it.
+ * first code that has no later flush, with the union — or after `maxWait` even if frames never
+ * stop, so a sustained stream cannot postpone the refresh for ever. An "everything" in the burst
+ * wins over named codes. `clear` drops a pending burst, for a reconnect whose open reread covers it.
  */
-export function coalesceProjectEvents(onFlush: (codes?: readonly string[]) => void, delay = 250) {
+export function coalesceProjectEvents(
+  onFlush: (codes?: readonly string[]) => void,
+  delay = 250,
+  maxWait = 1_000,
+) {
   let pending: Set<string> | "all" | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let ceiling: ReturnType<typeof setTimeout> | undefined;
 
   const flush = () => {
     timer = undefined;
+    clearTimeout(ceiling);
+    ceiling = undefined;
 
     const codes = pending;
 
@@ -108,10 +116,13 @@ export function coalesceProjectEvents(onFlush: (codes?: readonly string[]) => vo
 
       clearTimeout(timer);
       timer = setTimeout(flush, delay);
+      ceiling ??= setTimeout(flush, maxWait);
     },
     clear() {
       clearTimeout(timer);
+      clearTimeout(ceiling);
       timer = undefined;
+      ceiling = undefined;
       pending = null;
     },
   };

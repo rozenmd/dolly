@@ -724,6 +724,11 @@ export type ApiBody = {
   text?: string;
   /** A linked pull request's number. */
   number?: number;
+  /** A project's code, and a rename's new code. */
+  code?: string;
+  newCode?: string;
+  /** The epic an issue belongs to; null takes it out of one. */
+  epic?: number | null;
   /**
    * A message's own idempotency key, and on `POST /sessions` the start's: a retried request that
    * carries the same one is the same turn, or the same session, never a second one.

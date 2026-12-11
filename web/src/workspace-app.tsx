@@ -13,7 +13,9 @@ import {
 } from "@heroicons/react/24/outline";
 import { PinIcon, Sidebar } from "./components/sidebar";
 import { IssueProjectPicker, IssuesView, useIssueTracker } from "./components/issues";
+import { parseEpicKey } from "./lib/issues";
 import { IssueDetail } from "./components/issue-detail";
+import { EpicDetail } from "./components/epic-detail";
 import { Composer, Conversation } from "./components/conversation";
 import { IconButton, Input, Modal, RepoBadge } from "./components/ui";
 import { TitleEditor, useTitleEdit } from "./components/title-editor";
@@ -1983,24 +1985,43 @@ export function WorkspaceApp() {
                   refreshKey={issuesRefresh}
                   detail={
                     issueOpen && tracker.enabled === true ? (
-                      <IssueDetail
-                        issueKey={issueKey}
-                        live={tracker.live}
-                        onChanged={() => {
-                          // The live feed rereads the badge and list after a write; only a page
-                          // without a connection needs the explicit refresh.
-                          if (tracker.live) return;
+                      parseEpicKey(issueKey) ? (
+                        <EpicDetail
+                          epicKey={issueKey}
+                          live={tracker.live}
+                          onChanged={() => {
+                            if (tracker.live) return;
 
-                          setIssuesRefresh((held) => held + 1);
-                          tracker.reload();
-                        }}
-                        onClose={() =>
-                          void navigate({
-                            to: "/issues",
-                            search: issuesProject ? { project: issuesProject } : {},
-                          })
-                        }
-                      />
+                            setIssuesRefresh((held) => held + 1);
+                            tracker.reload();
+                          }}
+                          onClose={() =>
+                            void navigate({
+                              to: "/issues",
+                              search: issuesProject ? { project: issuesProject } : {},
+                            })
+                          }
+                        />
+                      ) : (
+                        <IssueDetail
+                          issueKey={issueKey}
+                          live={tracker.live}
+                          onChanged={() => {
+                            // The live feed rereads the badge and list after a write; only a page
+                            // without a connection needs the explicit refresh.
+                            if (tracker.live) return;
+
+                            setIssuesRefresh((held) => held + 1);
+                            tracker.reload();
+                          }}
+                          onClose={() =>
+                            void navigate({
+                              to: "/issues",
+                              search: issuesProject ? { project: issuesProject } : {},
+                            })
+                          }
+                        />
+                      )
                     ) : undefined
                   }
                   onRetry={tracker.reload}

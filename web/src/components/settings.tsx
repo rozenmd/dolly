@@ -252,7 +252,9 @@ function IssueTrackerSetting() {
       <label className="connection-row">
         <span className="connection-label">
           Issue tracker
-          <span className="muted">Projects and issues inside Dolly. Off by default.</span>
+          <span className="muted">
+            Projects and issues inside Dolly. On by default; turn it off here.
+          </span>
         </span>
         <input
           id="issue-tracker"

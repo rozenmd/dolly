@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon } from "@heroicons/react/16/solid";
 import {
   ISSUE_STATUSES,
@@ -13,7 +13,10 @@ import {
   readIssuePage,
   readNeedsYou,
   readProjects,
+  epicDisplayKey,
   sectionFromPages,
+  statusClass,
+  statusTitle,
   type Epic,
   type Issue,
   type IssueStatus,
@@ -23,6 +26,7 @@ import {
 import { ago } from "../lib/time";
 import { coalesceProjectEvents, watchProjects } from "../lib/project-events";
 import { Picker } from "./picker";
+import { IssueFormModal, type IssueForm, type IssueFormResult } from "./issue-forms";
 
 /** One page of issues per section, and per project when "All projects" is selected. */
 const PAGE = 50;
@@ -76,6 +80,8 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
   const loads = useRef(0);
   const liveSequence = useRef(0);
+  const offRetries = useRef(0);
+  const lastLoadAt = useRef(0);
 
   useEffect(() => {
     if (!connected) return;
@@ -92,6 +98,7 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         if (seq !== loads.current || controller.signal.aborted) return;
 
         if (!listed.enabled) {
+          lastLoadAt.current = Date.now();
           setState({ enabled: false, projects: [], count: 0, error: "", loading: false });
 
           return;
@@ -129,6 +136,7 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
         if (seq !== loads.current || controller.signal.aborted) return;
 
+        lastLoadAt.current = Date.now();
         setState({ enabled: true, projects: listed.projects, count, error, loading: false });
       } catch (cause) {
         if (seq !== loads.current || controller.signal.aborted) return;
@@ -149,6 +157,27 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   const reloadRef = useRef(reload);
 
   reloadRef.current = reload;
+
+  // A just-deployed directory may answer the old build's off for a few minutes. Do not cache an
+  // off answer for the page's life: reread a few times (3s, 10s, 30s) so the link appears.
+  useEffect(() => {
+    if (!connected || state.enabled !== false) {
+      offRetries.current = 0;
+
+      return;
+    }
+
+    if (offRetries.current >= 3) return;
+
+    const delay = [3_000, 10_000, 30_000][offRetries.current] ?? 30_000;
+
+    const timer = setTimeout(() => {
+      offRetries.current += 1;
+      reloadRef.current();
+    }, delay);
+
+    return () => clearTimeout(timer);
+  }, [connected, state.enabled, version]);
 
   useEffect(() => {
     if (!connected) return;
@@ -177,11 +206,12 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
     const stop = watchProjects(
       () => {
-        // The initial page load covers the first open; a reconnect has a gap to close.
+        // The page's own load covers a handshake right after it; a delayed handshake (or a
+        // reconnect) has a gap to close, so do not skip the first open unconditionally.
         if (!opened) {
           opened = true;
 
-          return;
+          if (Date.now() - lastLoadAt.current < 1_000) return;
         }
 
         burst.clear();
@@ -294,10 +324,13 @@ export function IssuesView({
   const [epics, setEpics] = useState<readonly Epic[]>([]);
   const [epicKey, setEpicKey] = useState("");
   const [search, setSearch] = useState("");
+  const [form, setForm] = useState<IssueForm | null>(null);
+  const navigate = useNavigate();
   const [reloadVersion, setReloadVersion] = useState(0);
   const loads = useRef(0);
   const live = useRef(true);
   const rowsLoaded = useRef(false);
+  const lastLoadAt = useRef(0);
   // The selection whose rows are on screen; refreshing the same one keeps them rather than
   // flashing the skeleton between a write and its answer.
   const shown = useRef("");
@@ -314,10 +347,6 @@ export function IssuesView({
     setEpicKey("");
     setSearch("");
   }, [effective]);
-
-  useEffect(() => {
-    if (epicKey && !epics.some((epic) => epic.key === epicKey)) setEpicKey("");
-  }, [epicKey, epics]);
 
   useEffect(
     () => () => {
@@ -355,22 +384,27 @@ export function IssuesView({
 
         if (seq !== loads.current || signal.aborted || !live.current) return;
 
-        // Epics are a toolbar, not the list's data: a project that cannot answer them still shows
-        // its issues.
-        const epicLists = await Promise.all(
-          chosen.map((project) => readEpics(project.code, signal).catch(() => [])),
-        );
-
-        if (seq !== loads.current || signal.aborted || !live.current) return;
-
-        setEpics(epicLists.flat());
-
         const sections = emptySections();
 
         for (const [status, section] of loaded) sections[status] = section;
 
+        // Rows paint first. Epics are a toolbar for the selected project only, so choosing All
+        // projects never pays for one request per project and no epic read delays the list.
         rowsLoaded.current = true;
+        lastLoadAt.current = Date.now();
         setView({ phase: "ready", sections });
+
+        if (!effective) {
+          setEpics([]);
+
+          return;
+        }
+
+        const epicList = await readEpics(effective, signal).catch(() => undefined);
+
+        if (seq !== loads.current || signal.aborted || !live.current || !epicList) return;
+
+        setEpics(epicList);
       } catch (cause) {
         if (seq !== loads.current || signal.aborted || !live.current) return;
 
@@ -396,9 +430,14 @@ export function IssuesView({
 
   useEffect(() => {
     if (liveSequence === 0) return;
-    // The first open is covered by the load already on its way; a later open has a gap to close.
 
-    if (liveKind === "open" && !rowsLoaded.current) return;
+    if (liveKind === "open") {
+      // Nothing is on screen yet: the load already on its way covers this open. A load that just
+      // finished is fresher than the handshake, but a delayed one has a gap to close.
+      if (!rowsLoaded.current) return;
+
+      if (Date.now() - lastLoadAt.current < 1_000) return;
+    }
 
     if (liveCodes && effective && !liveCodes.split(",").includes(effective)) return;
 
@@ -499,6 +538,54 @@ export function IssuesView({
     </div>
   );
 
+  const saved = (result: IssueFormResult) => {
+    setForm(null);
+    tracker.reload();
+
+    if (result.kind === "issue") {
+      setReloadVersion((held) => held + 1);
+      void navigate({
+        to: "/issues/$key",
+        params: { key: result.key },
+        search: { project: result.code },
+      });
+
+      return;
+    }
+
+    if (result.kind === "issue-updated") {
+      setReloadVersion((held) => held + 1);
+
+      return;
+    }
+
+    if (result.kind === "epic") {
+      setReloadVersion((held) => held + 1);
+      setEpicKey(result.key);
+
+      return;
+    }
+
+    if (result.kind === "project-archived") {
+      void navigate({ to: "/issues", search: {} });
+
+      return;
+    }
+
+    void navigate({ to: "/issues", search: { project: result.code } });
+  };
+
+  const formModal = form ? (
+    <IssueFormModal
+      key={JSON.stringify(form)}
+      form={form}
+      projects={projects}
+      epics={epics}
+      onClose={() => setForm(null)}
+      onSaved={saved}
+    />
+  ) : null;
+
   if (tracker.enabled === false)
     return layout(
       <div className="empty-state">
@@ -523,12 +610,62 @@ export function IssuesView({
 
   const total = ISSUE_STATUSES.reduce((count, status) => count + view.sections[status].count, 0);
 
-  if (total === 0)
+  if (total === 0) {
+    const emptyProject = projects.find((entry) => entry.code === effective);
+
     return layout(
-      <div className="empty-state">
-        <p>No issues yet</p>
-      </div>,
+      <>
+        <div className="issues-inner">
+          <div className="issues-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={projects.length === 0}
+              onClick={() => setForm({ kind: "issue-create", project: effective })}
+            >
+              New issue
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => setForm({ kind: "project-create" })}
+            >
+              New project
+            </button>
+            {emptyProject && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setForm({ kind: "epic-create", code: emptyProject.code })}
+              >
+                New epic
+              </button>
+            )}
+            {emptyProject && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() =>
+                  setForm({
+                    kind: "project-manage",
+                    code: emptyProject.code,
+                    title: emptyProject.title,
+                    description: emptyProject.description ?? "",
+                  })
+                }
+              >
+                Manage project
+              </button>
+            )}
+          </div>
+          <div className="empty-state">
+            <p>No issues yet</p>
+          </div>
+        </div>
+        {formModal}
+      </>,
     );
+  }
 
   const now = Date.now();
 
@@ -549,6 +686,14 @@ export function IssuesView({
 
   const countFor = (status: IssueStatus) =>
     filtering ? filtered(status).length : view.sections[status].count;
+
+  const shownTotal = ISSUE_STATUSES.reduce((count, status) => count + filtered(status).length, 0);
+
+  const loadedAll = ISSUE_STATUSES.every((status) => {
+    const section = view.sections[status];
+
+    return Object.keys(section.cursors).length === 0 && section.issues.length >= section.count;
+  });
 
   const rows = (status: IssueStatus) => (
     <ul
@@ -636,6 +781,8 @@ export function IssuesView({
     );
   };
 
+  const project = projects.find((entry) => entry.code === effective);
+
   const toolbar = (
     <div className="issues-toolbar">
       <input
@@ -667,6 +814,9 @@ export function IssuesView({
             >
               <span className="issue-epic-key">{epic.key}</span>
               <span className="issue-epic-title">{epic.title}</span>
+              <span className={`issue-epic-status ${statusClass(epic.status)}`}>
+                {statusTitle(epic.status)}
+              </span>
               <span className="issue-epic-count">
                 {epic.counts.done}/{epic.counts.issues}
               </span>
@@ -674,15 +824,103 @@ export function IssuesView({
           ))}
         </div>
       )}
-      {filtering && <p className="issues-filter-note">Showing loaded matches.</p>}
+      {filtering && !loadedAll && <p className="issues-filter-note">Showing loaded matches.</p>}
+      {activeEpic && (
+        <Link
+          className="issue-epic-open"
+          to="/issues/$key"
+          params={{ key: epicDisplayKey(activeEpic) }}
+          search={{ project: activeEpic.code }}
+        >
+          Open {epicDisplayKey(activeEpic)}
+        </Link>
+      )}
+      <div className="issues-actions">
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={projects.length === 0}
+          onClick={() => setForm({ kind: "issue-create", project: effective })}
+        >
+          New issue
+        </button>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => setForm({ kind: "project-create" })}
+        >
+          New project
+        </button>
+        {project && (
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setForm({ kind: "epic-create", code: project.code })}
+          >
+            New epic
+          </button>
+        )}
+        {project && (
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() =>
+              setForm({
+                kind: "project-manage",
+                code: project.code,
+                title: project.title,
+                description: project.description ?? "",
+              })
+            }
+          >
+            Manage project
+          </button>
+        )}
+        {activeEpic && (
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() =>
+              setForm({
+                kind: "epic-edit",
+                code: activeEpic.code,
+                number: activeEpic.number,
+                title: activeEpic.title,
+                description: activeEpic.description ?? "",
+              })
+            }
+          >
+            Edit epic
+          </button>
+        )}
+      </div>
     </div>
   );
 
   return layout(
-    <div className="issues-inner">
-      {toolbar}
-      {ISSUE_STATUSES.map(section)}
-    </div>,
+    <>
+      <div className="issues-inner">
+        {toolbar}
+        {filtering && shownTotal === 0 ? (
+          <div className="empty-state">
+            <p>No matching issues</p>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setSearch("");
+                setEpicKey("");
+              }}
+            >
+              Clear search and epic
+            </button>
+          </div>
+        ) : (
+          ISSUE_STATUSES.map(section)
+        )}
+      </div>
+      {formModal}
+    </>,
   );
 }
 

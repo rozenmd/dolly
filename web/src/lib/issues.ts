@@ -71,6 +71,8 @@ const IssueRecord = Schema.Struct({
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
   doneAt: Schema.NullOr(Schema.Finite),
+  /** The worker session spawned for this issue; absent from older objects. */
+  sessionId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 export type Issue = typeof IssueRecord.Type;
@@ -380,6 +382,23 @@ export async function changeIssueStatus(
   );
 }
 
+/** Move an issue into an epic, or (`null`) take it out of one. */
+export async function changeIssueEpic(
+  code: string,
+  number: number,
+  epic: number | null,
+  requestId: string = crypto.randomUUID(),
+): Promise<IssueUpdate> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssueUpdateAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/issues/${number}`,
+      { epic, requestId },
+      undefined,
+      "PATCH",
+    ),
+  );
+}
+
 /** `POST /api/projects/:code/issues/:number/comments`, answering the issue and its thread. */
 export async function addIssueComment(
   code: string,
@@ -426,6 +445,14 @@ export function applyStatus(thread: IssueThread, update: IssueUpdate): IssueThre
 /** Append a comment to the thread as it is now, after any status answer that landed first. */
 export function applyComment(thread: IssueThread, comment: IssueComment): IssueThread {
   return { ...thread, comments: insertComment(thread.comments, comment) };
+}
+
+/** Keep an epic choice over a live reread until its write answers; `undefined` is no pending. */
+export function withPendingEpic(
+  thread: IssueThread,
+  epicNumber: number | null | undefined,
+): IssueThread {
+  return epicNumber === undefined ? thread : { ...thread, issue: { ...thread.issue, epicNumber } };
 }
 
 /** Keep a move's optimistic status over a live reread until its write answers. */
@@ -509,4 +536,216 @@ export async function unlinkIssuePull(
       requestId,
     }),
   ).pulls;
+}
+
+/** A project write's answer, with the same project shape the list reads. */
+const ProjectAnswer = Schema.Struct({ project: ProjectRecord });
+
+/** `POST /api/projects`: claim a code. */
+export async function createProject(
+  fields: { readonly code: string; readonly title: string; readonly description?: string },
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request("/projects", { ...fields, requestId }),
+  ).project;
+}
+
+/** `PATCH /api/projects/:code`: change a project's title or description. */
+export async function updateProject(
+  code: string,
+  fields: { readonly title?: string; readonly description?: string | null },
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}`,
+      { ...fields, requestId },
+      undefined,
+      "PATCH",
+    ),
+  ).project;
+}
+
+/** `POST /api/projects/:code/rename`: give a project a new code. */
+export async function renameProject(
+  code: string,
+  newCode: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/rename`,
+      { newCode, requestId },
+      undefined,
+      "POST",
+    ),
+  ).project;
+}
+
+/** `POST /api/projects/:code/archive`: hide a project, keeping its data. */
+export async function archiveProject(
+  code: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/archive`, { requestId }),
+  ).project;
+}
+
+const CreatedIssueAnswer = Schema.Struct({ issue: IssueRecord });
+
+/** `POST /api/projects/:code/issues`: open an issue. */
+export async function createIssue(
+  code: string,
+  fields: {
+    readonly title: string;
+    readonly description?: string;
+    readonly status?: IssueStatus;
+    readonly epic?: number;
+  },
+  requestId: string = crypto.randomUUID(),
+): Promise<Issue> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues`, { ...fields, requestId }),
+  ).issue;
+}
+
+/** `PATCH /api/projects/:code/issues/:number`: change an issue's title, description or epic. */
+export async function updateIssue(
+  code: string,
+  number: number,
+  fields: {
+    readonly title?: string;
+    readonly description?: string | null;
+    readonly epic?: number | null;
+  },
+  requestId: string = crypto.randomUUID(),
+): Promise<IssueUpdate> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssueUpdateAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/issues/${number}`,
+      { ...fields, requestId },
+      undefined,
+      "PATCH",
+    ),
+  );
+}
+
+const EpicAnswer = Schema.Struct({ epic: EpicRecord });
+
+/** `POST /api/projects/:code/epics`: open an epic. */
+export async function createEpic(
+  code: string,
+  fields: { readonly title: string; readonly description?: string },
+  requestId: string = crypto.randomUUID(),
+): Promise<Epic> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/epics`, { ...fields, requestId }),
+  ).epic;
+}
+
+const EpicUpdateAnswer = Schema.Struct({ epic: EpicRecord, comment: Schema.NullOr(CommentRecord) });
+
+/** `PATCH /api/projects/:code/epics/:number`: change an epic's title or description. */
+export async function updateEpic(
+  code: string,
+  number: number,
+  fields: { readonly title?: string; readonly description?: string | null },
+  requestId: string = crypto.randomUUID(),
+): Promise<Epic> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicUpdateAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/epics/${number}`,
+      { ...fields, requestId },
+      undefined,
+      "PATCH",
+    ),
+  ).epic;
+}
+
+const EpicThreadAnswer = Schema.Struct({
+  code: Schema.String,
+  epic: EpicRecord,
+  comments: Schema.Array(CommentRecord),
+  nextCommentId: Schema.NullOr(Schema.Finite),
+});
+
+/** One epic, its derived status and counts, and its first page of comments. */
+export type EpicThread = typeof EpicThreadAnswer.Type;
+
+/** `GET /api/projects/:code/epics/:number`: one epic and its comments. */
+export async function readEpicThread(
+  code: string,
+  number: number,
+  signal?: AbortSignal,
+): Promise<EpicThread> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicThreadAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/epics/${number}`, undefined, signal),
+  );
+}
+
+const EpicCommentAnswer = Schema.Struct({ code: Schema.String, comment: CommentRecord });
+
+/** `POST /api/projects/:code/epics/:number/comments`: say something on an epic. */
+export async function addEpicComment(
+  code: string,
+  number: number,
+  text: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<IssueComment> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicCommentAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/epics/${number}/comments`, {
+      text,
+      requestId,
+    }),
+  ).comment;
+}
+
+/** The project and number an `/issues/CODE-E12` address names. */
+export function parseEpicKey(
+  key: string,
+): { readonly code: string; readonly number: number } | null {
+  const match = /^([A-Z]{3,6})-E([1-9][0-9]*)$/.exec(key);
+
+  if (!match) return null;
+
+  return { code: match[1], number: Number(match[2]) };
+}
+
+/** The display key for an epic: the issue route's `E` form, so it opens the epic panel. */
+export function epicDisplayKey(epic: { readonly code: string; readonly number: number }) {
+  return `${epic.code}-E${epic.number}`;
+}
+
+/** A visible title for a status the server answered as a plain string. */
+export function statusTitle(value: string) {
+  const status = ISSUE_STATUSES.find((entry) => entry === value);
+
+  return status ? STATUS_TITLES[status] : value;
+}
+
+/** A class-safe spelling of a status for colour, e.g. `needs-you`. */
+export function statusClass(value: string) {
+  return `status-${value.replaceAll(" ", "-")}`;
+}
+
+/** At most 20 pull requests can be linked to one issue. */
+export const PULL_LIMIT = 20;
+
+/**
+ * A pasted pull request reference: `owner/repo#41`, `owner/repo/pull/41` or a GitHub URL of that
+ * shape. Lower-cased like the server stores it; `null` when it is not one.
+ */
+export function parsePullReference(
+  text: string,
+): { readonly repository: string; readonly number: number } | null {
+  const match =
+    /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:#|\/pull\/)([1-9][0-9]*)\/?$/.exec(
+      text.trim(),
+    );
+
+  if (!match) return null;
+
+  return { repository: match[1]!.toLowerCase(), number: Number(match[2]) };
 }
