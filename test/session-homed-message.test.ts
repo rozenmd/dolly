@@ -716,7 +716,7 @@ it("keeps a remote child's transport failure a typed failure", async () => {
   ).rejects.toThrow('The RPC receiver does not implement the method "deliver".');
 }, 60_000);
 
-it("keeps task_status, wait_for and cancel_task refusing a homed target", async () => {
+it("keeps wait_for and cancel_task refusing a homed target, and reads it with task_status", async () => {
   const sender = await webSessionInOwner();
   const target = await webSessionInObject();
 
@@ -730,9 +730,12 @@ it("keeps task_status, wait_for and cancel_task refusing a homed target", async 
     ] as const;
   });
 
-  // A message is what this change reaches: reading, waiting on and cancelling such a session keep the
-  // answer `main` gives them (`No task/session`, and cancel_task's own sentence).
-  expect(status).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
+  // A message is what this change reaches: waiting on and cancelling such a session keep the answer
+  // `main` gives them (`No task/session`, and cancel_task's own sentence), while task_status now
+  // reads it from `owner`'s own records, as if both sessions were hosted there.
+  if (!status.ok) throw new Error(`the status was refused: ${status.error}`);
+
+  expect(status.text).toContain(`Task \`${target}\` — *done* (idle)`);
   expect(watchable).toEqual({ error: `No task/session with id \`${target}\`.` });
   expect(cancelled).toBe(
     `\`${target}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`,
