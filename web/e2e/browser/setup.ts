@@ -13,13 +13,13 @@
  * to the local Worker. Set E2E_BASE_URL to reuse a running server; otherwise the kernel
  * assigns the test Worker its own port, independently of any running dev preview.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserWebSocket } from "./cdp";
-import { createBuilder, preview } from "vite";
+import { preview } from "vite";
 
 /** Report a fine pointer that can hover, as on a desktop; headless Chrome otherwise matches (hover: none). */
 export const HOVER_FLAG =
@@ -70,16 +70,29 @@ async function perRunState() {
  * signed-out one. The test config bakes the local sign-in fixture in only while this variable is set
  * when the config loads, so the harness builds the tree a spec asks for instead of depending on the
  * command that ran before it.
+ *
+ * The build runs through the CLI, not the programmatic builder: inside the test process a build
+ * resolves `debug`'s Node entry into the server bundle, and every page then server-renders with a
+ * `require` for `tty` and falls back to client rendering — the CLI build of the same config does not.
  */
 async function buildTestWorker(signedIn: boolean, state?: string) {
   await withEnv(SIGNED_IN, signedIn ? "1" : undefined, () =>
     withEnv(STATE, state, async () => {
-      const builder = await createBuilder({
-        root,
-        configFile: join(root, "test/worker/vite.config.ts"),
-      });
+      const built = spawnSync(
+        process.execPath,
+        [
+          join(root, "node_modules/vite-plus/bin/vp"),
+          "-C",
+          root,
+          "build",
+          "--config",
+          "test/worker/vite.config.ts",
+        ],
+        { cwd: root, encoding: "utf8", env: { ...process.env, NODE_ENV: "production" } },
+      );
 
-      await builder.buildApp();
+      if (built.status !== 0)
+        throw new Error(`The test Worker did not build:\n${built.stdout}\n${built.stderr}`);
     }),
   );
 }
