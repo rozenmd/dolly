@@ -46,7 +46,8 @@ function count(sql: SqlStorage, table: string) {
 type DirectoryAnswer =
   | Awaited<ReturnType<Projects["listProjects"]>>
   | Awaited<ReturnType<Projects["resolve"]>>
-  | Awaited<ReturnType<Projects["archiveProject"]>>;
+  | Awaited<ReturnType<Projects["archiveProject"]>>
+  | Awaited<ReturnType<Projects["settings"]>>;
 
 /** The fields a create call can be given on top of its title, author and request id. */
 type Extra = {
@@ -1120,9 +1121,10 @@ it("hides an archived project from the list and unarchives it back", async () =>
 
   // The list hides it by default — the same answer version 1 gave for every project it could
   // create, since nothing in version 1 could archive one — and shows it when asked.
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
   await expect(directory().listProjects({ includeArchived: true })).resolves.toEqual({
     projects: [archived.project],
+    enabled: false,
   });
 
   // Archiving an archived project keeps the moment it happened.
@@ -1139,7 +1141,10 @@ it("hides an archived project from the list and unarchives it back", async () =>
   });
 
   expect(restored.project.archivedAt).toBeNull();
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [restored.project] });
+  await expect(directory().listProjects()).resolves.toEqual({
+    projects: [restored.project],
+    enabled: false,
+  });
 
   // Unarchiving a project that is not archived is a no-op answer, not an error.
   await expect(
@@ -1448,6 +1453,8 @@ it("refuses every new method on an object whose role does not serve it", async (
     (object: Projects) =>
       object.renameProjectCode(NOW, { code: "ACME", newCode: "ZENO", requestId: uuid() }),
     (object: Projects) => object.resolve({ code: "ACME" }),
+    (object: Projects) => object.settings(),
+    (object: Projects) => object.setSettings({ enabled: true }),
   ];
 
   for (const run of directoryCalls)
