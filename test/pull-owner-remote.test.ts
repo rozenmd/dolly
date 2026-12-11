@@ -1351,15 +1351,28 @@ it("skips the parent rung when owner's records name no reachable parent", async 
     .poll(() => ownerStored(`pr-owner:${repository}#${secondNumber}`), { timeout: 20_000 })
     .toBe(second.publicId);
 
-  // One opener's `child-parent:` says nothing; the other's names a public id whose `home:` record
-  // names a different object. Neither is a parent `owner` can reach, so neither rung is asked.
+  const third = await remoteGrandchild(worker);
+  const thirdNumber = pull.number + 3;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${thirdNumber}`), { timeout: 20_000 })
+    .toBe(third.publicId);
+
+  // One opener's `child-parent:` says nothing; the next names a public id whose `home:` record
+  // points at the worker's own object, which really hosts a session — so a missing `home:` check
+  // would deliver this nudge to the worker; the last names text that is not a public id at all.
+  // None is a parent `owner` can reach, so none of the rungs is asked.
   const forged = mintObjectSessionId();
 
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.delete(`child-parent:${first.publicId}`);
     await state.storage.put({
       [`child-parent:${second.publicId}`]: forged,
-      [`home:${forged}`]: sessionObjectNameOf(mintObjectSessionId()),
+      [`home:${forged}`]: sessionObjectNameOf(worker.publicId),
+      [`child-parent:${third.publicId}`]: "not-a-session-id",
+      // A `home:` for that text too: without the public-id parse, that value would look like a
+      // session whose home is the worker's object, and the nudge would land there.
+      [`home:not-a-session-id`]: sessionObjectNameOf(worker.publicId),
     });
   });
 
@@ -1369,37 +1382,159 @@ it("skips the parent rung when owner's records name no reachable parent", async 
   let tick = 0;
   const next = () => Date.now() + 300_000 + ++tick * 10_000;
 
-  // Both go up their ladder: session rung, then the parent rung is skipped and the watch stops at
-  // the owner, exactly as a missing local parent's does.
+  // All three go up their ladder: session rung, then the parent rung is skipped and the watch
+  // stops at the owner, exactly as a missing local parent's does.
   await expect
     .poll(
       async () => {
         await sweep(next());
 
-        const [one, two] = await Promise.all([watchOf(firstNumber), watchOf(secondNumber)]);
+        const watched = await Promise.all(
+          [firstNumber, secondNumber, thirdNumber].map((number) => watchOf(number)),
+        );
 
-        return [one?.stage, two?.stage];
+        return watched.map((watch) => watch?.stage);
       },
-      { timeout: 60_000, interval: 1_000 },
+      { timeout: 90_000, interval: 1_000 },
+    )
+    .toEqual(["owner", "owner", "owner"]);
+
+  for (const number of [firstNumber, secondNumber, thirdNumber]) {
+    expect(await watchOf(number)).toMatchObject({ stuckSince: expect.any(Number) });
+
+    // The worker was never asked for a grandchild's draft.
+    expect(
+      await occurrences(
+        worker.stub,
+        worker.publicId,
+        `[Draft pull request watch] ${repository}#${number}`,
+      ),
+    ).toBe(0);
+  }
+}, 90_000);
+
+it("moves the parent rung to the owner when the parent refuses automation", async () => {
+  // Two parents in their own objects, one archived and one read-only: the two states for which a
+  // session object refuses automation, and what the draft nudge is sent as.
+  const archived = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(archived.publicId);
+
+  const first = await remoteGrandchild(archived);
+  const firstNumber = pull.number + 1;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${firstNumber}`), { timeout: 20_000 })
+    .toBe(first.publicId);
+
+  const readOnly = await remoteChild();
+  const secondNumber = pull.number + 2;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${secondNumber}`), { timeout: 20_000 })
+    .toBe(readOnly.publicId);
+
+  const second = await remoteGrandchild(readOnly);
+  const thirdNumber = pull.number + 3;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${thirdNumber}`), { timeout: 20_000 })
+    .toBe(second.publicId);
+
+  const conversationOf = (stub: DurableObjectStub<Agent>) =>
+    runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
+
+  // What archiving a remote session writes: its own object's metadata, read before each delivery.
+  const archivedConversation = await conversationOf(archived.stub);
+
+  if (archivedConversation === undefined) throw new Error("the worker adopted no conversation");
+
+  await runInDurableObject(archived.stub, async (_, state) => {
+    const key = `session-meta:${archivedConversation}`;
+    const meta = (await state.storage.get<{ archived?: boolean }>(key)) ?? {};
+
+    await state.storage.put(key, { ...meta, archived: true });
+  });
+
+  // What a read-only (`ask`) worker's workspace document holds: the state `deliver` reads.
+  const readOnlyConversation = await conversationOf(readOnly.stub);
+
+  if (readOnlyConversation === undefined) throw new Error("the worker adopted no conversation");
+
+  await runInDurableObject(readOnly.stub, async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, readOnlyConversation);
+      const current = workspace.config;
+
+      if (!current) throw new Error("the session has no workspace");
+
+      workspace.config = { ...current, readOnly: true };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // One refused delivery per parent rung, then the watch moves on: an object that will never take
+  // the nudge must not keep the rung (or throw).
+  const attempts: { publicId: string; content: string }[] = [];
+
+  await runInDurableObject(owner(), (agent) => {
+    const original = agent["deliverToRemote"].bind(agent);
+
+    agent["deliverToRemote"] = async (publicId, message) => {
+      if (message.content.includes("[Draft pull request watch]"))
+        attempts.push({ publicId, content: message.content });
+
+      return original(publicId, message);
+    };
+  });
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
+  let tick = 0;
+  const next = () => Date.now() + 300_000 + ++tick * 10_000;
+
+  await expect
+    .poll(
+      async () => {
+        await sweep(next());
+
+        const watched = await Promise.all([watchOf(firstNumber), watchOf(thirdNumber)]);
+
+        return watched.map((watch) => watch?.stage);
+      },
+      { timeout: 90_000, interval: 1_000 },
     )
     .toEqual(["owner", "owner"]);
 
   expect(await watchOf(firstNumber)).toMatchObject({ stuckSince: expect.any(Number) });
-  expect(await watchOf(secondNumber)).toMatchObject({ stuckSince: expect.any(Number) });
+  expect(await watchOf(thirdNumber)).toMatchObject({ stuckSince: expect.any(Number) });
 
-  // The worker was never asked for either grandchild's draft.
+  expect(
+    attempts.filter(
+      (attempt) =>
+        attempt.publicId === archived.publicId && attempt.content.includes(`#${firstNumber}`),
+    ),
+  ).toHaveLength(1);
+  expect(
+    attempts.filter(
+      (attempt) =>
+        attempt.publicId === readOnly.publicId && attempt.content.includes(`#${thirdNumber}`),
+    ),
+  ).toHaveLength(1);
+
+  // Neither parent ran a turn for the nudge it refused.
   expect(
     await occurrences(
-      worker.stub,
-      worker.publicId,
+      archived.stub,
+      archived.publicId,
       `[Draft pull request watch] ${repository}#${firstNumber}`,
     ),
   ).toBe(0);
   expect(
     await occurrences(
-      worker.stub,
-      worker.publicId,
-      `[Draft pull request watch] ${repository}#${secondNumber}`,
+      readOnly.stub,
+      readOnly.publicId,
+      `[Draft pull request watch] ${repository}#${thirdNumber}`,
     ),
   ).toBe(0);
-}, 90_000);
+}, 120_000);

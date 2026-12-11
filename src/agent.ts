@@ -2289,18 +2289,12 @@ export class Agent extends DurableObject<Env> {
           }
 
           // A session object in this programme can spawn, so the parent it recorded is the public
-          // id of a session in an object of its own. The `home:` record — the one `owner` wrote
-          // when it minted that id — is what says the object exists and hosts it; without a match
-          // the rung is skipped, exactly as it is for a missing local parent.
-          const id = parsePublicId(parent);
+          // id of a session in an object of its own: the same `home:` check `remoteParentStub`
+          // makes, from `owner`'s own record. Without a match the rung is skipped, exactly as it
+          // is for a missing local parent.
+          const id = await this.remoteParentName(parent);
 
-          if (id === undefined) return undefined;
-
-          const home = await this.ctx.storage.get<string>(homeKey(id));
-
-          return home === sessionObjectName(id)
-            ? { kind: "remote" as const, publicId: id }
-            : undefined;
+          return id === undefined ? undefined : { kind: "remote" as const, publicId: id };
         },
         available: async (publicId) => {
           const stub = await this.homeStub(publicId);
@@ -4152,15 +4146,26 @@ export class Agent extends DurableObject<Env> {
    * its home — the record the spawn that created the parent wrote — so one key read settles it.
    */
   private async remoteParentStub(parent: string): Promise<DurableObjectStub<Agent> | undefined> {
-    // A decimal value is a conversation in this object, and anything that is not a public id names
-    // no session object at all (session-id.ts), so neither costs the home read.
+    // A decimal value is a conversation in this object, so it names no session object here.
+    const id = await this.remoteParentName(parent);
+
+    return id === undefined ? undefined : this.env.AGENT.getByName(sessionObjectName(id));
+  }
+
+  /**
+   * The session object a recorded parent names, when `owner` recorded that object as its home:
+   * a value that is not a public id names no object (session-id.ts), and a `home:` record naming
+   * any other object is not that session's. One key read, for both the draft watch's parent rung
+   * and `remoteParentStub`.
+   */
+  private async remoteParentName(parent: string): Promise<PublicSessionId | undefined> {
     const id = parsePublicId(parent);
 
     if (id === undefined) return undefined;
 
     const home = await this.ctx.storage.get<string>(homeKey(id));
 
-    return home === sessionObjectName(id) ? this.env.AGENT.getByName(home) : undefined;
+    return home === sessionObjectName(id) ? id : undefined;
   }
 
   /**

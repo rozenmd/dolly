@@ -612,6 +612,10 @@ export function githubDelivery({
                 // before any delivery. Tell the PR once, in the same words the local case uses and
                 // on the same record, then stop: the loop is over for a reason a human should see.
                 if (sent.permanent === true) {
+                  // `pull` is the read the hand-off already made before it sent the message. A
+                  // pull request's hand-offs run one after another (each review task waits for
+                  // the previous one), so no other review could have changed the discussion
+                  // between that read and this comment.
                   if (
                     !recorded?.unavailableAnnounced &&
                     message.plan.kind === "fix" &&

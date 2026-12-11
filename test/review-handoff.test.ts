@@ -2372,12 +2372,23 @@ it("tells the PR once when a session in its own object was archived, and sends i
     ).status,
   ).toBe(200);
 
-  verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
+  const fix = "Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1";
 
+  // GitHub is down when the PR should hear that nobody takes its findings: nothing is recorded, and
+  // the next review says it once.
+  failCommentPosts = 1;
+  verdicts.push(fix);
   expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(1);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  expect(github.comments).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
 
-  // The object refuses automation permanently, and the PR hears the same one line a session this
-  // object hosts gets for the same state: archived, made read-only or deleted.
+  // The next head says it, once, in the same line a session this object hosts gets for the same
+  // state: archived, made read-only or deleted.
+  github.heads["8"] = "b".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "b".repeat(40))).toBe(202);
   await expect
     .poll(() => github.comments, { timeout: 20_000 })
     .toEqual([{ number: 8, body: expect.stringContaining("can no longer take review findings") }]);
@@ -2388,12 +2399,10 @@ it("tells the PR once when a session in its own object was archived, and sends i
   });
 
   // A later head is refused the same way: the PR is not told twice, and no round is recorded.
-  github.heads["8"] = "b".repeat(40);
-  verdicts.push(
-    "Still broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1",
-  );
-  expect(await pullRequestHook("synchronize", 8, "b".repeat(40))).toBe(202);
-  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(2);
+  github.heads["8"] = "c".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "c".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(3);
   await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
   expect(github.comments).toHaveLength(1);
 
@@ -2405,12 +2414,10 @@ it("tells the PR once when a session in its own object was archived, and sends i
     }, BACKGROUND_CONTEXT);
   });
 
-  github.heads["8"] = "c".repeat(40);
-  verdicts.push(
-    "Still broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1",
-  );
-  expect(await pullRequestHook("synchronize", 8, "c".repeat(40))).toBe(202);
-  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(3);
+  github.heads["8"] = "d".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "d".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(4);
   await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
   await expect
     .poll(async () => (await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced, {
@@ -2419,7 +2426,27 @@ it("tells the PR once when a session in its own object was archived, and sends i
     .toBe(true);
   expect(github.comments).toHaveLength(1);
   expect(handoffs).toEqual([]);
-}, 60_000);
+
+  // The session can take findings again: the next head is handed to it, not just announced, and
+  // the PR is not told anything new.
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${publicId}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ archived: false }),
+      })
+    ).status,
+  ).toBe(200);
+
+  github.heads["8"] = "e".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "e".repeat(40))).toBe(202);
+  await expect.poll(() => handoffs, { timeout: 20_000 }).toHaveLength(1);
+  expect(handoffs[0]).toContain(`[Review handoff] This session's PR ${repository}#8`);
+  expect(github.comments).toHaveLength(1);
+  expect((await handoffState())?.pulls[`${repository}#8`]).toMatchObject({ rounds: 1 });
+}, 90_000);
 
 it("tells the PR once when a session in its own object is read-only, and sends it nothing", async () => {
   const { child } = await remoteOpener();
