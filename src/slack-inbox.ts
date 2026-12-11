@@ -824,8 +824,8 @@ export const MAX_SLACK_TEXT = 16_384;
  * member list, no token and no secret reaches the object, and one event is one call.
  *
  * The event is the shape `owner`'s own intake admits, and the object bounds it again at the
- * boundary (`slackDeliver`): text to `MAX_SLACK_TEXT`, the slice that intake takes, and at most
- * `MAX_SLACK_FILES` files. Anything beyond is refused before a task exists.
+ * boundary (`slackDeliver`): the text is cut to `MAX_SLACK_TEXT`, the slice that intake takes, and
+ * the files to the first `MAX_SLACK_FILES` — before a task exists.
  */
 export const SlackDeliverInput = Schema.Struct({
   event: SlackDelivery,

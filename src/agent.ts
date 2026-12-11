@@ -14340,10 +14340,15 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.hostsChief(adopted.conversation)))
       return { status: "unavailable", reason: "not_chief" };
 
-    // The rest of the intake's own bounds, at the boundary: text beyond the slice `owner` takes and
-    // an event carrying more files than main's intake names. Nothing is written for either.
-    if (parsed.event.text.length > MAX_SLACK_TEXT || parsed.event.files.length > MAX_SLACK_FILES)
-      return { status: "refused", reason: "too_large" };
+    // The intake's own bounds, at the boundary: the text is cut to the slice `owner`'s intake takes
+    // (a caller that skipped that cut cannot make this object hold more), and a message is delivered
+    // with the first `MAX_SLACK_FILES` of its files rather than dropped for naming too many — main's
+    // intake names every file an event carries, and a message is never lost over its attachments.
+    const delivery: SlackDelivery = {
+      ...parsed.event,
+      text: parsed.event.text.slice(0, MAX_SLACK_TEXT),
+      files: parsed.event.files.slice(0, MAX_SLACK_FILES),
+    };
 
     const threads = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
 
@@ -14365,13 +14370,7 @@ export class Agent extends DurableObject<Env> {
     await Effect.runPromise(this.arm({ active: true }));
 
     const admitted = await Effect.runPromise(
-      admitSlack(
-        this.harness,
-        this.slackTask,
-        this.slackReplyTask,
-        adopted.conversation,
-        parsed.event,
-      ),
+      admitSlack(this.harness, this.slackTask, this.slackReplyTask, adopted.conversation, delivery),
     );
 
     return { status: admitted.status };
