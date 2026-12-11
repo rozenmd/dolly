@@ -33,8 +33,34 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 /** The test Worker's local sign-in fixture (`src/dev-seed.ts`), read when the test config loads. */
 const SIGNED_IN = "DOLLY_DEV_SIGNED_IN";
 
+/** The store a signed-in preview keeps (`test/worker/vite.config.ts`): a run's own, never a dev's. */
+const STATE = "DOLLY_E2E_STATE";
+
 /** The sign-in mode this run was started with: a spec's own override is put back to this. */
 const suiteSignedIn = process.env[SIGNED_IN] === "1";
+
+/** Run `task` with `name` set to `value`, then put back what the environment held before. */
+async function withEnv<T>(name: string, value: string | undefined, task: () => Promise<T>) {
+  const previous = process.env[name];
+
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+
+  try {
+    return await task();
+  } finally {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  }
+}
+
+/**
+ * A store this run owns and deletes. A signed-in preview must never read or write the store
+ * `DOLLY_DEV_SIGNED_IN=1 pnpm dev:sandbox` keeps, which is the same directory the test config names.
+ */
+async function perRunState() {
+  return mkdtemp(join(tmpdir(), "dolly-e2e-state-"));
+}
 
 /**
  * Build the test Worker `preview` serves, in the sign-in mode `signedIn` asks for.
@@ -45,23 +71,17 @@ const suiteSignedIn = process.env[SIGNED_IN] === "1";
  * when the config loads, so the harness builds the tree a spec asks for instead of depending on the
  * command that ran before it.
  */
-async function buildTestWorker(signedIn: boolean) {
-  const previous = process.env[SIGNED_IN];
+async function buildTestWorker(signedIn: boolean, state?: string) {
+  await withEnv(SIGNED_IN, signedIn ? "1" : undefined, () =>
+    withEnv(STATE, state, async () => {
+      const builder = await createBuilder({
+        root,
+        configFile: join(root, "test/worker/vite.config.ts"),
+      });
 
-  if (signedIn) process.env[SIGNED_IN] = "1";
-  else delete process.env[SIGNED_IN];
-
-  try {
-    const builder = await createBuilder({
-      root,
-      configFile: join(root, "test/worker/vite.config.ts"),
-    });
-
-    await builder.buildApp();
-  } finally {
-    if (previous === undefined) delete process.env[SIGNED_IN];
-    else process.env[SIGNED_IN] = previous;
-  }
+      await builder.buildApp();
+    }),
+  );
 }
 
 /**
@@ -69,23 +89,30 @@ async function buildTestWorker(signedIn: boolean) {
  *
  * A spec that sets `DOLLY_DEV_SIGNED_IN=1` around this call gets a Worker built with the local
  * sign-in fixture, and the tree the other specs share is built back when it stops: the seeded owner
- * (a connected App and one session) is that spec's, not every spec's.
+ * (a connected App and one session) is that spec's, not every spec's. A signed-in Worker also gets a
+ * store of its own, deleted when it stops, so no spec reads or writes the developer's seeded store.
  */
 export async function startTestWorker() {
   const wanted = process.env[SIGNED_IN] === "1";
+  const state = wanted ? await perRunState() : undefined;
 
-  if (wanted !== suiteSignedIn) await buildTestWorker(wanted);
+  if (wanted !== suiteSignedIn) await buildTestWorker(wanted, state);
 
-  const server = await preview({
-    root,
-    configFile: join(root, "test/worker/vite.config.ts"),
-    preview: { host: "127.0.0.1", port: 0 },
-  });
+  const server = await withEnv(STATE, state, () =>
+    preview({
+      root,
+      configFile: join(root, "test/worker/vite.config.ts"),
+      preview: { host: "127.0.0.1", port: 0 },
+    }),
+  );
 
   const url = server.resolvedUrls?.local[0];
 
   if (!url) {
     await server.close();
+
+    if (state !== undefined) await rm(state, { recursive: true, force: true });
+
     throw new Error("Vite did not report a local URL for the test Worker");
   }
 
@@ -95,6 +122,8 @@ export async function startTestWorker() {
       await server.close();
 
       if (wanted !== suiteSignedIn) await buildTestWorker(suiteSignedIn);
+
+      if (state !== undefined) await rm(state, { recursive: true, force: true });
     },
   };
 }

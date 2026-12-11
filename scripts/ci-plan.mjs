@@ -49,7 +49,7 @@ function add(suite, count, needed, mode = "full") {
 
 // Worker/DO entrypoints and built browser bundles are not ordinary test imports.
 // Backend source changes therefore run ALL backend/container and bundled tests.
-add("root", 2, backend || touches("test/"), backend ? "full" : "changed");
+add("root", 3, backend || touches("test/"), backend ? "full" : "changed");
 
 add("web", 1, backend || touches("web/src/"), "changed");
 
