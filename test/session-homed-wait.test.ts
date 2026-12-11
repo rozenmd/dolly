@@ -234,16 +234,38 @@ async function startHostedTurn(publicId: string, content: string) {
     throw new Error(`owner refused the prompt: ${JSON.stringify(started)}`);
 }
 
-/**
- * The state a session object's own status read answers for a target `owner` hosts: the same rung
+/** The whole answer a session object's own status read gives for a target `owner` hosts. */
+async function hostedRead(waiter: string, caller: ConversationId, target: string) {
+  return runInDurableObject(home(waiter), (agent) =>
+    Effect.runPromise(agent["coordination"].status(caller, target)),
+  );
+}
+
+/** The state a session object's own status read answers for a target `owner` hosts: the same rung
  * the wait's registration and its naps use, so a test can see what the wait will see.
  */
 async function hostedState(waiter: string, caller: ConversationId, target: string) {
-  const read = await runInDurableObject(home(waiter), (agent) =>
-    Effect.runPromise(agent["coordination"].status(caller, target)),
-  );
+  const read = await hostedRead(waiter, caller, target);
 
   return read.ok ? read.state : `refused: ${read.error}`;
+}
+
+/** `Coordination.cancel`, the call `cancel_task`'s execute makes, in the object hosting `caller`. */
+function cancelIn(name: string, caller: ConversationId, id: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    Effect.runPromise(agent["coordination"].cancel(caller, id)),
+  );
+}
+
+/**
+ * `owner`'s record that `parentPublicId` spawned the session `childPublicId`, as a spawn from a
+ * session in an object of its own records it. No creation path of this build puts a session `owner`
+ * hosts under such a parent, so a test that needs that pairing writes the one record the rule reads.
+ */
+async function recordSpawnedBy(parentPublicId: string, childPublicId: string) {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`child-parent:${childPublicId}`, parentPublicId),
+  );
 }
 
 /** The storage operations those spies recorded, as the counts a change is measured by. */
@@ -728,6 +750,114 @@ it("times a wait on a session owner hosts out, in the wake the timeout always wr
   );
 }, 150_000);
 
+it("wakes a waiter on a hosted turn the owner stopped as cancelled", async () => {
+  // A model call that streams part of an answer and then never ends: stopping the turn is what ends
+  // it, so the harness saves the partial answer with `stopReason: "aborted"` — the transcript
+  // `remoteTurnWake` must read as a cancellation, not a finished turn.
+  mockFetch(async (_, init) => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        controller = stream;
+
+        const send = (event: string, data: unknown) =>
+          stream.enqueue(
+            new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+          );
+
+        send("response.created", {
+          type: "response.created",
+          response: { id: "resp_stalled", status: "in_progress", output: [] },
+        });
+        send("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: {
+            type: "message",
+            id: "msg_stalled",
+            role: "assistant",
+            status: "in_progress",
+            content: [],
+          },
+        });
+        send("response.output_text.delta", {
+          type: "response.output_text.delta",
+          item_id: "msg_stalled",
+          output_index: 0,
+          content_index: 0,
+          delta: "The first half of the answer",
+        });
+      },
+    });
+
+    init?.signal?.addEventListener(
+      "abort",
+      () => controller.error(new DOMException("Aborted", "AbortError")),
+      { once: true },
+    );
+
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  });
+
+  const caller = await webSessionInObject();
+  const conversation = await adoptedConversation(caller);
+  const target = await webSessionInOwner();
+
+  // `owner`'s own record names the caller as the target's parent, so it may wait on it and stop it.
+  await recordSpawnedBy(caller, target.publicId);
+  await startHostedTurn(target.publicId, "A turn that will be stopped");
+
+  await expect
+    .poll(() => hostedState(caller, conversation, target.publicId), { timeout: 30_000 })
+    .toBe("running");
+
+  const waited = await waitIn(sessionObjectNameOf(caller), conversation, {
+    session_id: target.publicId,
+    timeout_minutes: 5,
+  });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  // The harness commits a streaming answer's partial every `progress.partialIntervalMs` (100 ms) and
+  // turns it into the `stopReason: "aborted"` entry only once one has landed: give the throttle a
+  // few windows before stopping the turn, as a real turn spends far longer streaming than this.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  // The stop itself, through the same call `cancel_task` makes for a task this session spawned.
+  expect(await cancelIn(sessionObjectNameOf(caller), conversation, target.publicId)).toBe(
+    `Cancelled task \`${target.publicId}\`.`,
+  );
+
+  // The answer `owner` hands a session object now carries how the turn ended, from the same stop
+  // reason its own object would report: without it a cancelled turn reads as a finished one.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(owner(), (agent) =>
+          Effect.runPromise(
+            agent["coordination"].hostedStatus(target.conversation, target.publicId, 12),
+          ),
+        ),
+      { timeout: 30_000 },
+    )
+    .toMatchObject({ stopped: "aborted" });
+
+  // No push completes this wait: its own nap reads the target and reports what the transcript says —
+  // a cancelled turn — in the words every other cancelled turn gets.
+  await expect
+    .poll(() => occurrences(sessionObjectNameOf(caller), caller, WAKE), { timeout: 90_000 })
+    .toBe(1);
+
+  const transcript = JSON.stringify(await home(caller).transcript(caller));
+
+  // The words every cancelled turn gets, and the partial answer it stopped at: a local wake prints
+  // the last assistant message whatever the outcome, so this one does too.
+  expect(transcript).toContain(`Session \`${target.publicId}\` is cancelled.`);
+  expect(transcript).toContain("The first half of the answer");
+  expect(transcript).not.toContain("idle (turn finished)");
+}, 180_000);
+
 it("refuses a wait on a session owner hosts exactly where task_status refuses it", async () => {
   mockFetch(async () => answer("Noted"));
 
@@ -937,7 +1067,6 @@ it("waits on a session owner hosts when owner's answer predates `registered`", a
     "Finished without a registration answer",
   );
 }, 180_000);
-
 it("refuses cleanly against an owner and a target one deploy behind", async () => {
   mockFetch(async () => answer("Noted"));
 

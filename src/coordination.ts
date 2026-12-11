@@ -655,28 +655,40 @@ const blockText = (content: readonly { type: string; text?: string }[]) =>
   content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join(" ");
 
 /** The newest `lines` transcript items, one per line: who, whether it failed, and its text. */
-export function transcriptTail(entries: readonly EntryRecord[], lines: number) {
+export function transcriptTail(
+  entries: readonly EntryRecord[],
+  lines: number,
+  /**
+   * Applied to each item's WHOLE text, before `oneLine` clips it: text a status carries to another
+   * object is masked first and cut second, because a secret cut at the limit no longer matches the
+   * stored value and its fragment would be served (session-list.ts and `statusText` order it the
+   * same way). Absent, the line is rendered as written — the local read, which never leaves this
+   * object.
+   */
+  mask?: (text: string) => string,
+) {
+  const clip = (text: string) => oneLine(mask === undefined ? text : mask(text));
   const items: string[] = [];
 
   for (const message of entries.flatMap((entry) => entry.model ?? [])) {
     if (message.role === "user")
       items.push(
-        `• user: ${oneLine(Schema.is(Schema.String)(message.content) ? message.content : blockText(message.content))}`,
+        `• user: ${clip(Schema.is(Schema.String)(message.content) ? message.content : blockText(message.content))}`,
       );
 
     if (message.role === "assistant")
       for (const block of message.content) {
         if (block.type === "text" && block.text.trim())
-          items.push(`• assistant: ${oneLine(block.text)}`);
+          items.push(`• assistant: ${clip(block.text)}`);
 
         if (block.type === "toolCall")
-          items.push(`• tool:${block.name}: ${oneLine(JSON.stringify(block.arguments))}`);
+          items.push(`• tool:${block.name}: ${clip(JSON.stringify(block.arguments))}`);
       }
 
     // An errored tool call rendering identically to a successful one is misleading in a status view.
     if (message.role === "toolResult")
       items.push(
-        `• tool_result${message.isError ? " ✗" : ""}: ${oneLine(blockText(message.content))}`,
+        `• tool_result${message.isError ? " ✗" : ""}: ${clip(blockText(message.content))}`,
       );
   }
 
@@ -2513,36 +2525,65 @@ export class Coordination {
     const state = working ? ("running" as const) : failed ? ("error" as const) : ("idle" as const);
     const evidenceState: EvidenceState = working ? "running" : failed ? "error" : "done";
     const config = workspace?.config;
+    const masked = (text: string) => redact(text, secrets);
 
     // The same block a local read renders and a session object computes for itself, so a poll of
     // either host tells the same story. It is named by the target's PUBLIC id: a session in its own
     // object is told no `owner`-side conversation number, which names a conversation of this
     // object's own and nothing the caller ever holds.
-    const evidence = formatHandoffEvidence({
-      sessionId: publicId,
-      state: evidenceState,
-      files: facts.files,
-      failures: facts.failures,
-      commands: facts.commands,
-      git: facts.git,
-      turns: facts.turns,
-      ...(facts.pr !== undefined && { pr: facts.pr }),
-      ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
-      ...(config && { branch: config.branch, repository: config.repository }),
-      ...(workspace?.sharedWith !== undefined && { shared: true }),
-    });
+    //
+    // Its strings are masked BEFORE they are formatted, and the block is masked again after: the
+    // formatter clips a long run error and each status line clips its text, so masking last would
+    // serve the fragment of a secret that crossed a cutoff (`redact` matches the whole stored value,
+    // not a fragment). The second call is a belt for text the formatter adds around them.
+    const evidence = redact(
+      formatHandoffEvidence({
+        sessionId: publicId,
+        state: evidenceState,
+        files: facts.files.map(masked),
+        failures: facts.failures.map((failure) => ({
+          tool: masked(failure.tool),
+          what: masked(failure.what),
+          errorTail: masked(failure.errorTail),
+          laterPassed: failure.laterPassed,
+        })),
+        commands: facts.commands.map(masked),
+        git: facts.git.map(masked),
+        turns: facts.turns,
+        ...(facts.pr !== undefined && { pr: masked(facts.pr) }),
+        ...(facts.lastRunError !== undefined && { lastRunError: masked(facts.lastRunError) }),
+        ...(config && { branch: masked(config.branch), repository: masked(config.repository) }),
+        ...(workspace?.sharedWith !== undefined && { shared: true }),
+      }),
+      secrets,
+    );
 
     const reply = lastReply(entries);
     const named = redact(title ?? "", secrets).trim();
 
+    // The newest assistant entry's stop reason, as `Agent.status` reads it: a turn the owner stopped
+    // after it committed output is `aborted`, and a waiter's wake must say "cancelled" rather than
+    // "finished" for it.
+    const last = entries
+      .flatMap((entry) => entry.model ?? [])
+      .findLast((message) => message.role === "assistant");
+
+    const stopReason = last?.role === "assistant" ? last.stopReason : undefined;
+    const stopped = stopReason === "error" || stopReason === "aborted" ? stopReason : undefined;
+    const errorMessage =
+      stopped === "error" && last?.role === "assistant" ? last.errorMessage : undefined;
+
     return {
       state,
       ...(named.length > 0 && { title: named }),
-      ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
-      tail: transcriptTail(entries, lines)
-        .split("\n")
-        .map((line) => redact(line, secrets)),
-      evidence: redact(evidence, secrets),
+      ...(stopped !== undefined && { stopped }),
+      ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
+      // Masked before the reply is clipped: a secret at the 600-character cutoff would otherwise be
+      // served as a fragment.
+      ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
+      // The tail masks each item's whole text before `oneLine` clips it, for the same reason.
+      tail: transcriptTail(entries, lines, (text) => redact(text, secrets)).split("\n"),
+      evidence,
     } satisfies RemoteStatus;
   });
 

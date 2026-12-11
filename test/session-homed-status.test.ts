@@ -603,7 +603,16 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
   // what "parity" is measured against.
   const hosted = await webSessionInOwner();
 
-  await startHostedTurn(target.publicId, `Remember ${SECRET}`);
+  // A prompt and an answer carrying the same secret exactly across the two cutoffs this answer
+  // clips at: a transcript line stops at 280 characters (12 of them the `• user: ` prefix, so the
+  // secret starts at 263 of the prompt) and the last answer keeps its last 600 (so the secret starts
+  // 5 characters before that window). Masking AFTER the clip would serve the fragment of the stored
+  // value that crossed either one, and `redact` matches whole values only.
+  const reply = `${"y".repeat(263)}${SECRET}${"z".repeat(568)}`;
+
+  mockFetch(async () => answer(reply));
+
+  await startHostedTurn(target.publicId, `${"x".repeat(275)}${SECRET}`);
 
   await expect
     .poll(() => hostedState(hosted.conversation, target.publicId), { timeout: 60_000 })
@@ -649,7 +658,7 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
   expect(read.text).toContain(`Task \`${target.publicId}\` — *done* (idle)`);
   expect(read.text).toContain(`*Remember [redacted]*`);
   expect(read.text).toContain("*Recent transcript:*");
-  expect(read.text).toContain("• user: Remember [redacted]");
+  expect(read.text).toContain(`• user: ${"x".repeat(200)}`);
   // The evidence block, named by the target's PUBLIC id (never `owner`'s conversation number for
   // it), with the facts it carries masked too.
   expect(read.text).toContain(`evidence for \`${target.publicId}\``);
@@ -657,8 +666,11 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
   expect(read.text).not.toContain(`evidence for \`${target.conversation}\``);
 
   // The secret `owner` stores never leaves this object: title, tail and evidence are masked with the
-  // list it keeps, exactly as the target's own object masks its answer.
+  // list it keeps, exactly as the target's own object masks its answer. The mask lands before each
+  // clip, so not even the opening of the value — the part a clip that ran first would keep — is in
+  // the answer.
   expect(read.text).not.toContain(SECRET);
+  expect(read.text).not.toContain(SECRET.slice(0, 8));
   expect(read.text).toContain("[redacted]");
 
   // The lines only a caller `owner` hosts or a target's parent gets are absent (see the PR's Limits):
