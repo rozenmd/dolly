@@ -7027,10 +7027,24 @@ export class Agent extends DurableObject<Env> {
    * was admitted is published and kept rather than released and started again. Answers from the
    * adoption record this object already holds; no write.
    */
-  async sessionBegun(): Promise<boolean> {
+  async sessionBegun(requestId: string): Promise<boolean> {
     this.sessionOnly();
 
-    return this.adopted?.begun === true;
+    const conversation = this.adopted?.conversation;
+    const request = canonicalSessionId(requestId.trim());
+
+    if (conversation === undefined || request.length === 0 || request.length > 200) return false;
+
+    // The committed submission itself: `begin` submits the run's first prompt under
+    // `automation:<automationId>:<runKey>`, and the library keeps one record per request id, so this
+    // says exactly "the prompt is in the conversation" — not "the publication ran" (which is what
+    // the adoption record's `begun` says, and which is false in the very window `owner` asks about).
+    const submission = await this.harness.commit(
+      async (tx) => await tx.submissionByRequest(conversation, request),
+      BACKGROUND_CONTEXT,
+    );
+
+    return submission !== undefined;
   }
 
   async automationRunServers(): Promise<readonly string[] | undefined> {
@@ -10119,9 +10133,12 @@ export class Agent extends DurableObject<Env> {
    * object cannot say (a previous build without the answer, an RPC fault). An unknown is never read
    * as "not begun": nothing is released on it.
    */
-  private async runSessionBegun(publicId: PublicSessionId): Promise<boolean | undefined> {
+  private async runSessionBegun(
+    publicId: PublicSessionId,
+    requestId: string,
+  ): Promise<boolean | undefined> {
     try {
-      return await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun();
+      return await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId);
     } catch {
       return undefined;
     }
@@ -16541,7 +16558,7 @@ export class Agent extends DurableObject<Env> {
       return "released";
     }
 
-    const begun = await this.runSessionBegun(publicId);
+    const begun = await this.runSessionBegun(publicId, `automation:${automationId}:${runKey}`);
 
     if (begun === undefined) return "unknown";
 
@@ -16950,7 +16967,10 @@ export class Agent extends DurableObject<Env> {
     // A creation whose session recorded that `owner` committed it admitted its first prompt: it is
     // published and kept, and the marker goes, so a sender's retry is a duplicate and submits
     // nothing. An object that cannot answer leaves the marker for the next pass and releases nothing.
-    const begun = await this.runSessionBegun(answered);
+    const begun = await this.runSessionBegun(
+      answered,
+      `automation:${run.automationId}:${run.runKey}`,
+    );
 
     if (begun === undefined) return;
 
