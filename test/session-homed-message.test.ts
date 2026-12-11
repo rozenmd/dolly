@@ -128,10 +128,10 @@ function answer(text: string) {
  * A session the web app starts while the `web` switch is off: `owner` hosts it, as it does on main,
  * and its root conversation is what makes it a session started from the web app.
  */
-async function webSessionInOwner() {
+async function webSessionInOwner(workspace?: { repository: string }) {
   await owner().setSessionObjects(false);
 
-  const created = await owner().createSession({});
+  const created = await owner().createSession(workspace === undefined ? {} : { workspace });
 
   if (!("id" in created)) throw new Error(`owner refused the start: ${JSON.stringify(created)}`);
 
@@ -282,8 +282,26 @@ it("keeps two senders' identical delivery ids apart, so neither message is dropp
   expect(await occurrences(name, target, fromSecond)).toBe(1);
 }, 60_000);
 
-it("refuses a sender the existing rule does not let reach every session", async () => {
+it("still reaches a web session in its own object after the web switch is turned off", async () => {
   const sender = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  // The setting gates what `owner` creates, as it does for a remote child: the home and origin
+  // records stay, so a session made while it was on stays reachable when it is off.
+  await owner().setSessionObjects(false);
+
+  const message = "Delivered after the switch went off";
+
+  expect(
+    await send(sender.conversation, { id: target, message, deliveryId: "tool:switch-off" }),
+  ).toMatchObject({ ok: true, status: "sent" });
+
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
+}, 60_000);
+
+it("refuses a sender the existing rule does not let reach every session", async () => {
+  // A checkout of its own, so the workspace has a config a read-only flag can be set on.
+  const sender = await webSessionInOwner({ repository: "octo/app" });
   const target = await webSessionInObject();
   const refusal = `No task/session with id \`${target}\`.`;
   const message = "This should never arrive";
@@ -315,7 +333,12 @@ it("refuses a sender the existing rule does not let reach every session", async 
 
       delete threads.threads["octo/app#1"];
 
-      if (workspace.config) workspace.config.readOnly = true;
+      const config = workspace.config;
+
+      if (config === undefined || config === null)
+        throw new Error("the sender has no checkout config to make read-only");
+
+      config.readOnly = true;
     }, BACKGROUND_CONTEXT);
   });
 
@@ -520,10 +543,11 @@ it("refuses cleanly when the target object does not take the path", async () => 
   const message = "Version skew";
   const name = sessionObjectNameOf(target);
 
-  // An object one deploy behind that has no such path: Durable Object RPC rejects the call.
-  const missing = vi
-    .spyOn(Agent.prototype, "deliver")
-    .mockRejectedValueOnce(new Error('The RPC receiver does not implement the method "deliver".'));
+  // An object one deploy behind that has no such path: Durable Object RPC rejects the call. (The
+  // runtime logs that rejection on the object side; what the sender is told is the assertion.)
+  const missing = vi.spyOn(Agent.prototype, "deliver").mockImplementationOnce(async () => {
+    throw new Error('The RPC receiver does not implement the method "deliver".');
+  });
 
   const failed = await countStorage();
 
