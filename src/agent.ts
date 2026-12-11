@@ -48,6 +48,7 @@ import {
   isWorking,
   messageNotTaken,
   noSuchSession,
+  notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
@@ -1329,8 +1330,9 @@ type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string
  * refusing automation), so a caller with an unavailable path takes it instead of retrying.
  *
  * `status` is optional and additive: whether the message joined a running turn (`steered`) or
- * started one (`started`), which `owner`'s `deliverFrom` passes to the sender as its receipt. An
- * object one deploy behind answers `{ ok: true }` without it, and that is still a delivery.
+ * started one (`started`), which `owner`'s `deliverFrom` passes to the sender as its receipt. It is
+ * read only when the caller asks (`receipt`), because it costs a live-task read; an object one
+ * deploy behind answers `{ ok: true }` without it, and that is still a delivery.
  */
 type DeliverAnswer =
   | { ok: true; status?: "steered" | "started" }
@@ -5126,17 +5128,28 @@ export class Agent extends DurableObject<Env> {
    *
    * Allowed: a sender whose root origin `owner` recorded as the web app's — the same walk a hosted
    * session's reach takes (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
-   * child (`child-parent:`, in either direction), which keeps a pruned children document from
-   * losing an edge `owner` still holds. Any other root (a GitHub or Slack thread, an automation
-   * run) keeps `main`'s family-only reach.
+   * child (`child-parent:`, in either direction). That edge is `owner`'s own record and needs no
+   * children document: once `pruneChildren` forgets an entry, main's `hostedChild` stops answering
+   * it, while this rung still reaches the child the record names. Any other root (a GitHub or
+   * Slack thread) keeps `main`'s family-only reach. A root that carries an automation run reads
+   * web here, exactly as `startedFromWeb` reads it for a session `owner` hosts: that walk never
+   * consults the run.
+   *
+   * The sender names itself as on every call a session object makes (`this.callerName()`). The
+   * boundary does not authenticate that id — Durable Object RPC carries no caller identity, so any
+   * object could name another — and this rung follows the rule every such call does: `owner`
+   * trusts only its own records about the id it is handed. `test/session-identity.test.ts` and
+   * `scripts/session-identity.test.mjs` pin that the only call site passes the object's own stored
+   * identity and never tool input.
    *
    * The target is a conversation `owner` hosts — delivered here in one commit, exactly as
    * `Coordination.send` delivers to a local target, with the sender's own notice text — or a
    * session in an object of its own: one `owner` created itself and no one spawned (`homedTarget`'s
    * rule), or one of the two edges above. An unknown id, an id whose records do not name its own
-   * object, and a target still being created are all refused in `send`'s own words. No write of
-   * any kind is made here: the delivery is the target conversation's one commit, or the target
-   * object's own `deliver`.
+   * object, and a target still being created are all refused in `send`'s own words. A session
+   * naming itself is refused as `reach` refuses it for a session `owner` hosts — the
+   * `String(target) !== String(caller)` leg — before any read. No write of any kind is made here:
+   * the delivery is the target conversation's one commit, or the target object's own `deliver`.
    */
   async deliverFrom(
     fromPublicId: string,
@@ -5148,9 +5161,16 @@ export class Agent extends DurableObject<Env> {
     const from = canonicalSessionId(String(fromPublicId ?? "").trim());
     const to = canonicalSessionId(String(toId ?? "").trim());
 
+    if (from.length === 0 || to.length === 0)
+      return { ok: false, error: noSuchSession(String(toId)) };
+
+    // A session may not message itself: `reach` refuses that for a session `owner` hosts, and this
+    // rung must not widen it. Two ids the caller already handed over, and no read before the answer.
+    if (to === from) return { ok: false, error: notOwnTask(String(toId)) };
+
     const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(DeliverFromMessage)(message));
 
-    if (from.length === 0 || to.length === 0 || decoded === undefined || !decoded.content.trim())
+    if (decoded === undefined || !decoded.content.trim())
       return { ok: false, error: messageNotTaken(String(toId)) };
 
     // The sender's root origin, from `owner`'s records only: one key read for a session `owner`
@@ -5167,15 +5187,10 @@ export class Agent extends DurableObject<Env> {
     const related = targetParent === from || senderParent === to;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
-    // session here, and any session `owner` created itself in an object of its own. A root that
-    // carries an automation run is not a session the owner typed in — the distinction `workerScope`
-    // makes — so it keeps main's family-only reach rather than a web root's.
-    const run =
-      sender !== undefined && "parent" in sender
-        ? (await this.harness.snapshot(AutomationRunDoc, sender.parent, BACKGROUND_CONTEXT))?.run
-        : undefined;
-
-    const web = sender?.origin?.kind === "web" && run == null;
+    // session here, and any session `owner` created itself in an object of its own. An automation
+    // run under a web root changes nothing: `startedFromWeb` never reads the run, so a session
+    // `owner` hosts under one reaches every session, and so does this one.
+    const web = sender?.origin?.kind === "web";
 
     // A read-only session stays within its own family, as `reach`'s rule says. `owner` can read the
     // workspace of a session it hosts; a session in an object of its own keeps its own, and narrows
@@ -5221,6 +5236,9 @@ export class Agent extends DurableObject<Env> {
       content: decoded.content,
       ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
       ...(decoded.automated === true && { automated: true as const }),
+      // Only this rung asks: the status is one live-task read in the target, and no existing
+      // delivery pays for it.
+      receipt: true,
     });
 
     // The answer crossed an object boundary: a build this one does not know is refused in this
@@ -6269,6 +6287,12 @@ export class Agent extends DurableObject<Env> {
      * act on it, while ordinary messages are what a read-only (`ask`) worker is for.
      */
     automated?: true;
+    /**
+     * Answer whether the message joined a running turn (`steered`) or started one (`started`):
+     * `owner`'s `deliverFrom` asks for it, and it costs one live-task read here. Every delivery
+     * that predates this answer leaves it out and pays nothing.
+     */
+    receipt?: true;
   }): Promise<DeliverAnswer> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -6339,12 +6363,13 @@ export class Agent extends DurableObject<Env> {
           if (unavailable) return { ok: false as const, error: unavailable };
         }
 
-        // Whether the message joined a turn already running, for the receipt `owner`'s
-        // `deliverFrom` hands a session object's sender: a task read, inside the commit this
-        // delivery already makes, so a delivery costs no storage operation more than it did.
+        // Only a receipt reads the status, and it is up to ten live-task scans (`isWorking`) inside
+        // the commit this delivery already makes. A delivery that does not ask — every one that
+        // existed before this answer — reads nothing for it.
         const status = yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
-            const busy = await isWorking(tx, adopted.conversation);
+            const busy =
+              input.receipt === true ? await isWorking(tx, adopted.conversation) : undefined;
 
             await conversation.submit(tx, {
               type: "input",
@@ -6353,11 +6378,11 @@ export class Agent extends DurableObject<Env> {
               whenBusy: input.whenBusy ?? "steer",
             });
 
-            return busy ? ("steered" as const) : ("started" as const);
+            return busy === undefined ? undefined : busy ? ("steered" as const) : ("started" as const);
           }, BACKGROUND_CONTEXT),
         );
 
-        return { ok: true as const, status };
+        return status === undefined ? { ok: true as const } : { ok: true as const, status };
       }),
     );
   }

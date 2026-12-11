@@ -273,6 +273,10 @@ export function messageNotTaken(id: string) {
  */
 export const noSuchSession = (id: string) => `No task/session with id \`${id}\`.`;
 
+/** What a sender is told about a name outside its own family: `reach`'s refusal. */
+export const notOwnTask = (id: string) =>
+  `\`${id}\` is not a task this session spawned or its parent.`;
+
 /** What a delivery did: handed to another object, folded into a running turn, or started one. */
 export type DeliveryStatus = "sent" | "steered" | "started";
 
@@ -1236,7 +1240,7 @@ export class Coordination {
 
     return {
       ok: false as const,
-      error: `\`${id}\` is not a task this session spawned or its parent.`,
+      error: notOwnTask(id),
     };
   }
 

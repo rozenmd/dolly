@@ -663,7 +663,7 @@ it("leaves an automated delivery on its existing path when the model cannot run"
       content: message,
       automated: true,
     }),
-  ).toEqual({ ok: true, status: "started" });
+  ).toEqual({ ok: true });
 
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
 }, 60_000);

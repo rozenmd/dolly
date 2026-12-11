@@ -14,6 +14,7 @@ import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace } from "../src/workspace";
+import { Coordination } from "../src/coordination";
 import { Agent } from "../src/agent";
 
 /**
@@ -185,6 +186,43 @@ function countStorage() {
     for (const spy of Object.values(spies)) spy.mockClear();
 
     return spies;
+  });
+}
+
+/**
+ * Count the live-task scans (`isWorking`) one session object makes: its harness hands out a
+ * conversation whose every commit counts `scanTasks` calls, whichever path opened it.
+ */
+function countTaskScans(publicId: string) {
+  return runInDurableObject(object(publicId), (agent) => {
+    const harness = agent["harness"];
+    const counts = { scans: 0 };
+    const original = harness.conversation.bind(harness);
+
+    harness.conversation = (async (id: ConversationId, context) => {
+      const conversation = await original(id, context);
+
+      if (conversation === undefined) return conversation;
+
+      const commit = conversation.commit.bind(conversation);
+
+      conversation.commit = (fn, commitContext) =>
+        commit(async (tx) => {
+          const scan = tx.scanTasks.bind(tx);
+
+          (tx as { scanTasks: typeof scan }).scanTasks = (...args: Parameters<typeof scan>) => {
+            counts.scans += 1;
+
+            return scan(...args);
+          };
+
+          return fn(tx);
+        }, commitContext);
+
+      return conversation;
+    }) as typeof harness.conversation;
+
+    return { scans: () => counts.scans };
   });
 }
 
@@ -397,12 +435,15 @@ it("refuses a sender whose root is a GitHub or Slack thread, as main did", async
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
 }, 60_000);
 
-it("refuses a sender whose root carries an automation run, as main did", async () => {
+it("lets a web-rooted worker under an automation run reach a session, as here", async () => {
   const parent = await webSessionInOwner();
   const worker = await workerInObject(parent.publicId);
   const target = await webSessionInObject();
-  const message = "An automation run is not the owner typing";
+  const message = "A run does not narrow a web root's reach";
 
+  // The run `owner` records on the root conversation. Main's messaging gate never reads it —
+  // `startedFromWeb` is `sessionOrigin(root).kind === "web"` — so an `owner`-hosted worker under
+  // this root may message any session, and the worker in its own object must reach the same ones.
   await runInDurableObject(owner(), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       (await tx.doc(AutomationRunDoc, parent.conversation)).run = {
@@ -414,12 +455,18 @@ it("refuses a sender whose root carries an automation run, as main did", async (
     }, BACKGROUND_CONTEXT);
   });
 
+  expect(
+    await runInDurableObject(owner(), (agent) => startedFromWeb(agent, parent.conversation)),
+  ).toBe(true);
+
   expect(await send(worker, { id: target, message, deliveryId: "tool:automation" })).toEqual({
-    ok: false,
-    error: REFUSAL(target),
+    ok: true,
+    deliveryId: "tool:automation",
+    status: "started",
+    message: "It was idle, so the message started a new turn.",
   });
 
-  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
 }, 60_000);
 
 it("refuses a read-only sender outside its own family, before it asks owner", async () => {
@@ -454,6 +501,54 @@ it("refuses a read-only sender outside its own family, before it asks owner", as
   // Nothing was asked: the refusal is the sender's own, and `owner` never saw the message.
   expect(deliverFrom).not.toHaveBeenCalled();
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("refuses a session that names itself, as main does", async () => {
+  const sender = await webSessionInObject();
+  const message = "A message to myself";
+
+  // Its own id twice: the canonical spelling and an upper-case one, which names the same session
+  // (`canonicalSessionId` lower-cases a public id). Neither reaches `owner`'s records at all.
+  for (const id of [sender, sender.toUpperCase()])
+    expect(await send(sender, { id, message, deliveryId: `tool:self-${id}` })).toEqual({
+      ok: false,
+      error: `\`${id}\` is not a task this session spawned or its parent.`,
+    });
+
+  // A worker in its own object naming itself: the same refusal, from the two ids alone.
+  const parent = await webSessionInOwner();
+  const worker = await workerInObject(parent.publicId);
+
+  expect(await send(worker, { id: worker, message, deliveryId: "tool:self-worker" })).toEqual({
+    ok: false,
+    error: `\`${worker}\` is not a task this session spawned or its parent.`,
+  });
+
+  expect(await occurrences(sessionObjectNameOf(sender), sender, message)).toBe(0);
+}, 60_000);
+
+it("keeps refusing a self-send from a session owner hosts", async () => {
+  const session = await webSessionInOwner();
+  const message = "Owner-hosted, to itself";
+
+  // Main's own answer for a session hosted in `owner`: `reach` refuses the self-send, and the
+  // session-object rung must not have widened that for the sessions it adds.
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      Effect.runPromise(
+        agent["coordination"].send(session.conversation, {
+          id: session.publicId,
+          message,
+          deliveryId: "tool:self-owner-hosted",
+        }),
+      ),
+    ),
+  ).toEqual({
+    ok: false,
+    error: `\`${session.publicId}\` is not a task this session spawned or its parent.`,
+  });
+
+  expect(await occurrences("owner", String(session.conversation), message)).toBe(0);
 }, 60_000);
 
 it("refuses unknown ids, ids whose records do not match, and another session's worker", async () => {
@@ -605,18 +700,48 @@ it("refuses cleanly when owner is one deploy behind and has no deliverFrom", asy
   const sender = await webSessionInObject();
   const target = await webSessionInOwner();
   const message = "Version skew, owner side";
+  const conversation = await adoptedConversation(sender);
 
-  // An `owner` one deploy behind has no such method: Durable Object RPC rejects the call. The
-  // sender catches it and answers the refusal main gave, never a thrown tool call.
-  vi.spyOn(Agent.prototype, "deliverFrom").mockImplementationOnce(async () => {
-    throw new Error('The RPC receiver does not implement the method "deliverFrom".');
+  // An `owner` one deploy behind has no such method: Durable Object RPC rejects the call, and the
+  // sender catches the rejection and answers the refusal main gave, never a thrown tool call. The
+  // rejection is driven through a `Coordination` wired as the sender's own, so the test asserts the
+  // catch without workerd logging an escaped RPC error on the owner's side.
+  const refusal = await runInDurableObject(object(sender), (agent) =>
+    Effect.runPromise(
+      new Coordination(() => agent["harness"], {
+        address: async (id) => String(id),
+        deliverFrom: async () => {
+          throw new Error('The RPC receiver does not implement the method "deliverFrom".');
+        },
+      }).send(conversation, { id: target.publicId, message, deliveryId: "tool:old-owner" }),
+    ),
+  );
+
+  expect(refusal).toEqual({ ok: false, error: REFUSAL(target.publicId) });
+  expect(await occurrences("owner", String(target.conversation), message)).toBe(0);
+}, 60_000);
+
+it("adds no task scan to an existing delivery, and ten to one that asks for the receipt", async () => {
+  const plain = await webSessionInObject();
+  const receipt = await webSessionInObject();
+
+  const plainScans = await countTaskScans(plain);
+
+  // A delivery that predates the receipt — every existing one — answers exactly as it did, and
+  // reads no live task for a status.
+  expect(await object(plain).deliver({ requestId: "plain", content: "No receipt" })).toEqual({
+    ok: true,
   });
+  expect(plainScans.scans()).toBe(0);
+
+  // The rung asks for the receipt: `isWorking` is five statuses with two queries each, so ten
+  // scans on an idle target. This is the whole added cost, and it is the target object's.
+  const receiptScans = await countTaskScans(receipt);
 
   expect(
-    await send(sender, { id: target.publicId, message, deliveryId: "tool:old-owner" }),
-  ).toEqual({ ok: false, error: REFUSAL(target.publicId) });
-
-  expect(await occurrences("owner", String(target.conversation), message)).toBe(0);
+    await object(receipt).deliver({ requestId: "receipt", content: "Receipt", receipt: true }),
+  ).toEqual({ ok: true, status: "started" });
+  expect(receiptScans.scans()).toBe(10);
 }, 60_000);
 
 it("accepts a target object's answer with no status, and uses one when it is there", async () => {

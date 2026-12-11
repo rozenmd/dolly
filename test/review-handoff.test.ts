@@ -2317,6 +2317,6 @@ it("hands an automatic review's findings to a session in its own object, exactly
       requestId: `review-handoff:${repository}#8:${first}`,
       content: "[Review handoff] delivered twice",
     }),
-  ).toMatchObject({ ok: true });
+  ).toEqual({ ok: true });
   expect(await occurrences(child, spawned.id, "[Review handoff] delivered twice")).toBe(0);
 }, 60_000);

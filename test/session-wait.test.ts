@@ -552,7 +552,7 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
 
   // A follow-up starts turn B, and the wait registered now is for that later turn: the replay
   // of turn A's stop must not complete it.
-  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toMatchObject({
+  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
     ok: true,
   });
   await expect.poll(state, { timeout: 10_000 }).toBe("running");
@@ -694,7 +694,7 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
 
   // A follow-up starts turn B before the retry: rebuilding from the current state would send a
   // running push and lose turn A's wake. The replay must send the stopped push instead.
-  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toMatchObject({
+  expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
     ok: true,
   });
   await expect.poll(state, { timeout: 10_000 }).toBe("running");
