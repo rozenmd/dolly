@@ -1281,12 +1281,19 @@ it("finishes a chief creation that died after its claim, from its alarm", async 
       Promise.resolve({ error: "the session object could not be reached" }),
     );
 
-  expect(await ensureChief()).toBeUndefined();
+  // A creation that failed after its claim is answered by its record, not by `undefined`: a caller
+  // that can retry (Slack's intake) must see the chief exists and take the path it takes for one,
+  // and `owner`'s repair finishes it from the alarm.
+  const announced = await ensureChief();
+
+  expect(announced).toMatchObject({ session: expect.any(String) });
+  expect(await ensureChief()).toEqual(announced);
 
   died.mockRestore();
 
   const claimed = await stored<ChiefRecord>("owner", CHIEF_KEY);
 
+  expect(claimed).toEqual(announced);
   expect(claimed?.conversation).toBeUndefined();
 
   const id = asPublicId(claimed!.session);
@@ -1326,7 +1333,9 @@ it("finishes a chief creation that died before `begin`, from its alarm", async (
     .spyOn(Agent.prototype, "begin")
     .mockImplementationOnce(() => Promise.resolve({ error: "the session object is not ready" }));
 
-  expect(await ensureChief()).toBeUndefined();
+  // The claim is answered (see the test above): the object adopted, the creation is open, and the
+  // alarm's repair begins and publishes it.
+  expect(await ensureChief()).toMatchObject({ session: expect.any(String) });
 
   stuck.mockRestore();
 
@@ -1637,7 +1646,9 @@ it("creates nothing beside a record an older owner wrote, and nothing when a ses
     return { ok: true as const, publicId: adopted?.publicId ?? "" };
   });
 
-  expect(await ensureChief()).toBeUndefined();
+  // The claim is answered, so Slack's intake takes the chief-in-an-object path and is told to retry
+  // (503); the creation stays open until the object answers as this build does.
+  expect(await ensureChief()).toMatchObject({ session: expect.any(String) });
 
   older.mockRestore();
 

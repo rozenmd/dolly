@@ -17375,7 +17375,14 @@ export class Agent extends DurableObject<Env> {
           this.startSession({}, "chief"),
         );
 
-        if ("error" in created) return undefined;
+        if ("error" in created) {
+          // A creation that failed after its claim was written left the record behind: answer it, so
+          // the caller that can retry takes the path it takes for an existing chief — Slack's intake
+          // then reaches the object and is answered the retryable error until `owner`'s repair has
+          // published it, instead of posting "no model" and losing the message. With no claim nothing
+          // was written and the caller keeps the behaviour it had.
+          return await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+        }
 
         return { session: created.id } satisfies ChiefRecord;
       }

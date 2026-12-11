@@ -661,6 +661,42 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
   ).toBeUndefined();
 }, 90_000);
 
+it("answers the DM that triggered a failed chief creation with 503, and delivers it once repaired", async () => {
+  await switchChiefOn();
+
+  // The DM itself triggers the creation, and the session object refuses to record the flag this
+  // build needs (the first minutes after a deploy): the claim is written, the creation refuses, and
+  // `owner`'s repair finishes it later.
+  const older = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (
+    this: Agent,
+  ) {
+    const adopted = this["adopted"];
+
+    return { ok: true as const, publicId: adopted?.publicId ?? "" };
+  });
+
+  const { bodies } = fake([text("Repaired after the DM.")]);
+
+  await dm("17.1", "hello", {}, 503);
+
+  older.mockRestore();
+
+  // The record exists and is open, and the message was not admitted.
+  const { id, home } = await chief();
+
+  expect(await threadState(home)).toBeUndefined();
+  expect(bodies).toEqual([]);
+
+  await repairNow();
+
+  // Slack's retry of the same message now delivers it, exactly once.
+  await dm("17.1", "hello");
+
+  await chiefAnswered(id, home, "Repaired after the DM.");
+
+  expect(bodies).toHaveLength(1);
+}, 90_000);
+
 it("never sends the Slack token to a host a message names", async () => {
   await switchChiefOn();
 
