@@ -1,6 +1,7 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
 import type { ClaudeTransport } from "./claude-code";
+import { OAUTH_MINIMUM_VALIDITY_MS } from "./credential-refresh";
 import type { GitIdentity } from "./git-identity";
 import type { GitHubAppState } from "./github-borrowed";
 import type { BorrowedMcpState } from "./mcp-borrowed";
@@ -95,21 +96,109 @@ export interface OwnerServices {
 }
 
 /**
+ * How long a session object reuses one borrow of `owner`'s credential for a provider. Pi reads the
+ * credential through this store once per model request, and `owner` is CPU-bound, so this is the
+ * call worth keeping off the hot path: an ordinary turn reads it once per request, and one read a
+ * minute serves the turn, its tool rounds and its title. A cached OAuth credential is never served
+ * into the window Pi refreshes it in ({@link OAUTH_MINIMUM_VALIDITY_MS}), so that margin caps the
+ * minute; an API key has no expiry, so the minute alone caps it.
+ *
+ * This is a serving bound: a credential is returned from memory for at most this long, and an
+ * entry past it is dropped when it is next read. A credential `owner` replaces or removes is
+ * served here for up to this long — the accepted trade-off for removing the call — and is dropped
+ * at once when the provider rejects it (a 401, `BorrowedCredentials.forget`) or a refresh replaces
+ * it. Nothing is written to a session object's storage: it is a plain field, so an eviction drops
+ * it.
+ */
+const BORROWED_CREDENTIAL_MS = 60_000;
+
+/** One provider's borrowed credential, and the instant it stops being served. */
+type BorrowedCredential = { readonly until: number; readonly value: Credential };
+
+/**
  * Pi's credential store over `OwnerServices`: reads come from the owner, and the one write Pi
  * makes on its own — refreshing a stored OAuth token close to expiry — happens in `owner` and
  * comes back as the fresh credential. Nothing is written to a session object's storage; logging
  * out stays in Settings, where `owner` performs it.
+ *
+ * A credential read is served from memory for at most {@link BORROWED_CREDENTIAL_MS} per provider,
+ * so a turn's model requests do not each send `ownerCredential` to `owner`; a credential inside
+ * Pi's refresh window is returned for the request that asked for it but never kept.
  */
 export class BorrowedCredentials implements CredentialStore {
+  /** Per provider, in memory only: never written to a session object's storage. */
+  private readonly borrowed = new Map<string, BorrowedCredential>();
+
+  /**
+   * The borrow in flight per provider, with the version it answers for: callers in one window
+   * share one RPC, but a read that arrives *after* an invalidation must not join the RPC the
+   * invalidation was about — it would be handed the credential that was just dropped.
+   */
+  private readonly borrowing = new Map<
+    string,
+    { readonly version: number; readonly promise: Promise<Credential | undefined> }
+  >();
+
+  /**
+   * Bumped by every invalidation. A borrow only fills this store when nothing invalidated it
+   * while the RPC ran: a refresh writes `owner`'s new credential while an earlier read may still
+   * be in the air, and that read's older answer must not be kept after it.
+   */
+  private version = 0;
+
   constructor(private readonly services: OwnerServices) {}
 
-  read = (providerId: string) => this.services.credential(providerId);
+  /**
+   * The provider's credential: from memory while it is fresh, otherwise from `owner`. A credential
+   * already due Pi's refresh is returned for the request that asked (Pi refreshes it right after)
+   * but not kept, so it can never be served again.
+   */
+  read = async (providerId: string): Promise<Credential | undefined> => {
+    const now = Date.now();
+    const cached = this.borrowed.get(providerId);
+
+    if (cached !== undefined) {
+      if (now < cached.until) return cached.value;
+
+      // Past its serving window: it is not served again, and not kept in memory either.
+      this.borrowed.delete(providerId);
+    }
+
+    const running = this.borrowing.get(providerId);
+
+    if (running !== undefined && running.version === this.version) return await running.promise;
+
+    const version = this.version;
+
+    const promise = this.services.credential(providerId).then((value) => {
+      if (this.version === version) this.remember(providerId, value);
+
+      return value;
+    });
+
+    const borrowing = { version, promise };
+
+    this.borrowing.set(providerId, borrowing);
+
+    try {
+      return await promise;
+    } finally {
+      // A later borrow may have replaced this one after an invalidation: only drop our own.
+      if (this.borrowing.get(providerId) === borrowing) this.borrowing.delete(providerId);
+    }
+  };
 
   /** Display and status only; the session object's own views are served by `owner`. */
   list = async (): Promise<readonly CredentialInfo[]> => [];
 
-  /** Pi's refresh: `owner` runs it and returns the credential after it, as `modify` resolves. */
+  /**
+   * Pi's refresh: `owner` runs it and returns the credential after it, as `modify` resolves. What
+   * this object held for the provider is dropped first — `owner` is about to store a different
+   * credential, and the answer is the only copy worth using — so the next read borrows again.
+   */
   modify = async (providerId: string) => {
+    this.forget(providerId);
+
     try {
       return await this.services.refresh(providerId);
     } catch (cause) {
@@ -131,4 +220,42 @@ export class BorrowedCredentials implements CredentialStore {
   delete = async (): Promise<void> => {
     throw new Error(NOT_IN_A_SESSION);
   };
+
+  /**
+   * Drop a provider's borrowed credential — every provider's when none is named — so the next
+   * read asks `owner` again. `Agent.rejectBorrowedCredential` (the provider-stream guard) calls
+   * this when the provider rejects the credential it was sent (a 401), and `modify` calls it for
+   * a refresh. A credential `owner` replaces or removes is seen when the serving bound (or its
+   * expiry cap) runs out.
+   */
+  forget(providerId?: string) {
+    this.version++;
+
+    if (providerId === undefined) {
+      this.borrowed.clear();
+      this.borrowing.clear();
+    } else {
+      this.borrowed.delete(providerId);
+      this.borrowing.delete(providerId);
+    }
+  }
+
+  /** Keep a borrowed credential until the minute or its expiry margin runs out, whichever is first. */
+  private remember(providerId: string, value: Credential | undefined) {
+    // Nothing borrowed is not a credential to reuse: a sign-in in `owner` is read at once.
+    if (value === undefined) return;
+
+    const now = Date.now();
+
+    const until = Math.min(
+      now + BORROWED_CREDENTIAL_MS,
+      value.type === "oauth" ? value.expires - OAUTH_MINIMUM_VALIDITY_MS : Number.POSITIVE_INFINITY,
+    );
+
+    // Never kept past its own bound: already due Pi's refresh, or an unreadable expiry (`NaN`).
+    // This answer is used for the request that asked; the next one asks `owner` again.
+    if (!(until > now)) return;
+
+    this.borrowed.set(providerId, { until, value });
+  }
 }

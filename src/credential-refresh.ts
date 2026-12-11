@@ -11,11 +11,11 @@ import { OperationError } from "./operations";
  * credential of its own to write, so `owner` — the only object that stores one — runs that refresh
  * here, under its credential lock, and hands the fresh credential back.
  */
-const REFRESH_WINDOW_MS = 5 * 60 * 1000;
+export const OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
 
 /** Whether `credential` is inside the window Pi refreshes in. */
 export const oauthDue = (credential: OAuthCredential, now = Date.now()) =>
-  now + REFRESH_WINDOW_MS >= credential.expires;
+  now + OAUTH_MINIMUM_VALIDITY_MS >= credential.expires;
 
 /**
  * The providers whose OAuth token Dolly can refresh in the Worker. Pi keeps the refresh hook on
@@ -57,3 +57,19 @@ export const refreshStoredCredential = (credentials: Credentials, providerId: st
 
     return refresh(current);
   });
+
+/**
+ * Whether a failed model response says the provider rejected the credential the request was
+ * signed with: an HTTP 401, or the wording the three providers use for a key that is invalid,
+ * revoked or expired. It is the one signal a session object gets that the credential it borrowed
+ * and cached is no longer good, so it drops its copy and the next request borrows again.
+ *
+ * A 403 is deliberately not matched: it is a permission (a model or project this credential may
+ * not use), not a credential that changed, and re-borrowing would send the same one.
+ */
+const REJECTED =
+  /(?<!\d)401(?!\d)|unauthori[sz]ed|authentication[_ ]error|invalid[_ ]?(?:x-)?api[-_ ]?key|incorrect api key|invalid[_ ]?(?:access[_ ]?)?token|token (?:has )?expired|expired token/;
+
+/** Whether `errorMessage` says the provider rejected the credential the request carried. */
+export const credentialRejected = (errorMessage: string) =>
+  REJECTED.test(errorMessage.toLowerCase());

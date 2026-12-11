@@ -442,7 +442,7 @@ import {
   type TranscriptWindow,
 } from "./self-query";
 import { SlackThreads } from "./slack-inbox";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, StreamFunction, StreamOptions } from "@earendil-works/pi-ai";
 import {
   fallbackEffort,
   modelError,
@@ -490,7 +490,7 @@ import {
   type OwnerDefaults,
   type OwnerServices,
 } from "./owner-services";
-import { refreshStoredCredential } from "./credential-refresh";
+import { credentialRejected, refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import {
   BORROWED_MCP_TTL_MS,
@@ -2631,6 +2631,13 @@ export class Agent extends DurableObject<Env> {
   /** A session object's in-memory copy of the owner's transport, and when it was read. */
   private borrowedTransport?: { at: number; value: ClaudeTransport };
 
+  /**
+   * The session object's borrowed-credential cache, held so the provider-stream guard can drop a
+   * credential the provider rejects (`guardBorrowedCredential` → `BorrowedCredentials.forget`,
+   * owner-services.ts). `owner` has none: its own paths read its storage directly.
+   */
+  private borrowedCredentials?: BorrowedCredentials;
+
   /** The transport borrow in flight, so request attempts in one window share an RPC. */
   private borrowingTransport?: Promise<ClaudeTransport>;
 
@@ -2660,6 +2667,48 @@ export class Agent extends DurableObject<Env> {
       });
 
     return this.borrowingTransport;
+  }
+
+  /**
+   * A provider's stream function, wrapped so a terminal response that says the credential was
+   * rejected drops this session object's borrowed copy (`rejectBorrowedCredential`). The wrappers
+   * around every provider are the one path every model call in this object goes through — a
+   * generation, a title (`generateTitle`), a compaction summary and an automation one-shot — so a
+   * 401 seen by any of them invalidates the borrow the next request would otherwise reuse. The
+   * stream is returned unchanged: its caller consumes the events and the result, not this wrapper.
+   * `owner` holds no borrowed copy, so there it is a pass-through.
+   */
+  private guardBorrowedCredential<TApi extends Api, TOptions extends StreamOptions>(
+    fn: StreamFunction<TApi, TOptions>,
+  ): StreamFunction<TApi, TOptions> {
+    return (model, context, options) => {
+      const stream = fn(model, context, options);
+
+      if (this.borrowedCredentials !== undefined)
+        void stream
+          .result()
+          .then((message) => this.rejectBorrowedCredential(message))
+          // The caller sees its own failure; watching for a rejection must not add an unhandled
+          // rejection of its own.
+          .catch(() => undefined);
+
+      return stream;
+    };
+  }
+
+  /**
+   * Drop a borrowed credential the provider rejected, under the provider the response names
+   * (`message.provider` is the credential's own provider id, whatever model id came back). A 403
+   * is not a rejection (`credentialRejected`), and a model or provider switch needs nothing: the
+   * cache is per provider, and a switch uses another provider's own entry.
+   */
+  private rejectBorrowedCredential(message: AssistantMessage) {
+    if (message.stopReason !== "error") return;
+
+    const error = message.errorMessage;
+
+    if (error !== undefined && credentialRejected(error))
+      this.borrowedCredentials?.forget(message.provider);
   }
 
   /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
@@ -6929,24 +6978,34 @@ export class Agent extends DurableObject<Env> {
 
     // Pi reads the credential for each model request from this store: `owner`'s own, or — in a
     // session object, which holds no secrets — the same credentials lent over RPC (owner-services.ts).
+    // The borrowed store keeps a credential in memory for at most a minute, so a turn's requests
+    // do not each ask `owner` for it.
+    const borrowedCredentials =
+      this.role === "owner" ? undefined : new BorrowedCredentials(this.ownerServices);
+
+    this.borrowedCredentials = borrowedCredentials;
+
     const models = createModels({
-      credentials:
-        this.role === "owner" ? this.credentials : new BorrowedCredentials(this.ownerServices),
+      credentials: borrowedCredentials ?? this.credentials,
     });
 
     this.models = models;
     models.setProvider(
-      chatgptProvider(this.usageObserver("openai"), (fn) => this.steerInterrupts.wrap(fn)),
+      chatgptProvider(this.usageObserver("openai"), (fn) =>
+        this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
+      ),
     );
     models.setProvider(
       claudeProvider(
         this.usageObserver("anthropic"),
-        (fn) => this.steerInterrupts.wrap(fn),
+        (fn) => this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
         this.claudeCode,
       ),
     );
     models.setProvider(
-      opencodeGoProvider(this.usageObserver(OPENCODE_GO), (fn) => this.steerInterrupts.wrap(fn)),
+      opencodeGoProvider(this.usageObserver(OPENCODE_GO), (fn) =>
+        this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
+      ),
     );
 
     const shellParameters = obj({
