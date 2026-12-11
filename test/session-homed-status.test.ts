@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -267,6 +268,21 @@ function cancelIn(name: string, caller: ConversationId, id: string) {
   );
 }
 
+/** `ciWaiter.waitFor`, the call `wait_for`'s execute makes, in the object hosting the waiter. */
+function waitIn(
+  name: string,
+  caller: ConversationId,
+  input: { session_id?: string; session_ids?: string[]; timeout_minutes?: number },
+) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["ciWaiter"].waitFor(
+      caller,
+      { kind: "session_turn" as const, ...input },
+      BACKGROUND_CONTEXT,
+    ),
+  );
+}
+
 /** Main's refusal for a name neither the caller's records nor `owner`'s place. */
 const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
 
@@ -330,6 +346,82 @@ function blockTurns() {
   );
 
   return () => aborted;
+}
+
+/**
+ * A turn that failed after it streamed, as the harness leaves it: the prompt, the shell call it made
+ * and its error result, then the error entry, which keeps the partial answer AND the message the run
+ * ended on. Every string carries the secret across one of the cutoffs the status answer clips at.
+ */
+function failedTurn(input: {
+  prompt: string;
+  command: string;
+  result: string;
+  reply: string;
+  error: string;
+}): { kind: string; model: Message[] }[] {
+  const usage = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+
+  const called: Message = {
+    role: "assistant",
+    content: [
+      { type: "toolCall", id: "call_failed", name: "shell", arguments: { command: input.command } },
+    ],
+    api: "openai-responses",
+    provider: "openai",
+    model: MODEL,
+    usage,
+    stopReason: "toolUse",
+    timestamp: 0,
+  };
+
+  const failed: Message = {
+    role: "assistant",
+    content: [{ type: "text", text: input.reply }],
+    api: "openai-responses",
+    provider: "openai",
+    model: MODEL,
+    usage,
+    stopReason: "error",
+    errorMessage: input.error,
+    timestamp: 1,
+  };
+
+  const result: ToolResultMessage = {
+    role: "toolResult",
+    toolCallId: "call_failed",
+    toolName: "shell",
+    content: [{ type: "text", text: input.result }],
+    isError: true,
+    timestamp: 0,
+  };
+
+  return [
+    { kind: "pi.user", model: [{ role: "user", content: input.prompt, timestamp: 0 }] },
+    { kind: "pi.assistant", model: [called] },
+    { kind: "pi.tool-result", model: [result] },
+    { kind: "pi.assistant", model: [failed] },
+  ];
+}
+
+/** Write those entries into `conversation` of the object named `name`. */
+async function seedEntries(
+  name: string,
+  conversation: ConversationId,
+  entries: { kind: string; model: Message[] }[],
+) {
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      for (const entry of entries) await tx.appendEntry(conversation, entry);
+    }, BACKGROUND_CONTEXT);
+  });
 }
 
 /**
@@ -1334,6 +1426,168 @@ it("adds no read and no call on any path when nothing is homed", async () => {
     error: unknownSession("not-a-session"),
   });
   expect(asked.mock.calls.length).toBe(localBefore);
+}, 180_000);
+
+it("masks its own answer before clipping it, as the hosted read does", async () => {
+  const SECRET = "the-owner-only-refresh-token";
+
+  // The credential a session object borrows from `owner` for its own redaction list.
+  await seedSecret(SECRET);
+
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(target);
+
+  // One failed turn whose prompt, command, error result, partial answer and run error each carry the
+  // secret across a different cutoff: the transcript line (280 including its `• user: ` prefix), the
+  // extraction's command head (60) and subject (200) and error head (200), the last answer's tail
+  // (600) and the evidence block's run error (300).
+  await seedEntries(
+    sessionObjectNameOf(target),
+    conversation,
+    failedTurn({
+      prompt: `${"x".repeat(268)}${SECRET}`,
+      command: `echo ${"c".repeat(50)}${SECRET}`,
+      result: `${"e".repeat(195)}${SECRET}${"f".repeat(500)}`,
+      reply: `${"y".repeat(590)}${SECRET}${"z".repeat(582)}`,
+      error: `${"g".repeat(295)}${SECRET}`,
+    }),
+  );
+
+  // The answer this object gives for its own session. It leaves the object — to `owner`, a caller's
+  // tool result, a wake, a failed-run notice — so every clip in it masks first.
+  const read = await runInDurableObject(object(target), (agent) => agent.status(12));
+
+  expect(read).toMatchObject({ state: "error", stopped: "error" });
+
+  if (!("errorMessage" in read)) throw new Error("no error message in the answer");
+
+  expect(read.errorMessage).toContain("[redacted]");
+
+  // Four characters of the secret would survive the extraction's subject clip, five its command head
+  // and error head, ten its last answer, and eleven the run error in the evidence block.
+  const answer = JSON.stringify(read);
+
+  expect(answer).not.toContain(SECRET);
+  expect(answer).not.toContain(SECRET.slice(0, 4));
+  expect(answer).not.toContain(SECRET.slice(-10));
+  expect(answer).toContain("[redacted]");
+}, 90_000);
+
+it("masks a legacy child's task line before cutting it to a title", async () => {
+  const SECRET = "the-owner-only-refresh-token";
+
+  await seedSecret(SECRET);
+
+  const parent = await webSessionInOwner();
+
+  const spawned = await owner().spawnChild(parent.publicId, {
+    content: "Legacy task",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  // An older record: no stored title, and a task line carrying the secret across the 80-character
+  // cut `titleOf` makes when it derives one. Truncating first would serve four characters of it.
+  const conversation = await runInDurableObject(owner(), async (agent) => {
+    const rewritten = await agent["harness"].commit(async (tx) => {
+      const doc = await tx.doc(Children, parent.conversation);
+
+      const record = Object.entries(doc.children).find(
+        ([, child]) => String(child.id) === String(spawned.id),
+      );
+
+      if (record === undefined) throw new Error("no child record to rewrite");
+
+      const [key, child] = record;
+      const { title: _title, ...older } = child;
+
+      doc.children[key] = { ...older, content: `${"t".repeat(76)}${SECRET}` };
+
+      return Schema.is(Schema.Number)(child.id) ? child.id : undefined;
+    }, BACKGROUND_CONTEXT);
+
+    return rewritten;
+  });
+
+  if (conversation === undefined) throw new Error("the record holds no conversation");
+
+  const title = await runInDurableObject(owner(), (agent) =>
+    agent["coordination"].childTitle(conversation),
+  );
+
+  expect(title).toContain("t".repeat(76));
+  expect(title).not.toContain(SECRET);
+  expect(title).not.toContain(SECRET.slice(0, 4));
+  // Masked first, then cut: the marker starts at 76 and the 80-character limit takes four of its
+  // characters, where truncating first would have kept four of the secret's.
+  expect(title).toContain("[red");
+}, 90_000);
+
+it("reports a hosted failed turn as failed, masking both the answer and its error", async () => {
+  const SECRET = "the-owner-only-refresh-token";
+
+  await seedSecret(SECRET);
+
+  const target = await webSessionInOwner();
+
+  // The same failed turn, hosted: the only path whose answer renders the last reply (`*Error:*`) and
+  // reports `stopped: "error"` with the run's message, so one fixture covers both.
+  await seedEntries(
+    "owner",
+    target.conversation,
+    failedTurn({
+      prompt: `${"x".repeat(268)}${SECRET}`,
+      command: `echo ${"c".repeat(50)}${SECRET}`,
+      result: `${"e".repeat(195)}${SECRET}${"f".repeat(500)}`,
+      reply: `${"y".repeat(590)}${SECRET}${"z".repeat(582)}`,
+      error: `${"g".repeat(295)}${SECRET}`,
+    }),
+  );
+
+  const answer = await runInDurableObject(owner(), (agent) =>
+    Effect.runPromise(agent["coordination"].hostedStatus(target.conversation, target.publicId, 12)),
+  );
+
+  expect(answer).toMatchObject({ state: "error", stopped: "error" });
+
+  if (!("errorMessage" in answer)) throw new Error("no error message in the hosted answer");
+
+  expect(answer.errorMessage).toContain("[redacted]");
+  expect(JSON.stringify(answer)).not.toContain(SECRET.slice(0, 4));
+  expect(JSON.stringify(answer)).not.toContain(SECRET.slice(-10));
+
+  // The rendered answer a session in an object of its own gets: the state line and the error line,
+  // which is the last answer after its 600-character tail.
+  const caller = await webSessionInObject();
+  const conversation = await adoptedConversation(caller);
+
+  await recordSpawnedBy(caller, target.publicId);
+
+  const read = await statusIn(sessionObjectNameOf(caller), conversation, target.publicId);
+
+  if (!read.ok) throw new Error(`the read was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${target.publicId}\` — *error* (error)`);
+  expect(read.text).toContain("*Error:* ");
+  expect(read.text).not.toContain(SECRET);
+  expect(read.text).not.toContain(SECRET.slice(0, 4));
+  expect(read.text).not.toContain(SECRET.slice(-10));
+
+  // The same caller's wait: the wake says the run failed and carries the masked message, in the
+  // words a local failed child's wake uses.
+
+  const waited = await waitIn(sessionObjectNameOf(caller), conversation, {
+    session_id: target.publicId,
+  });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  const transcript = JSON.stringify(await object(caller).transcript(caller));
+
+  expect(transcript).toContain("is failed (the run ended on an error).");
+  expect(transcript).toContain("Error: ");
+  expect(transcript).not.toContain(SECRET.slice(0, 4));
 }, 180_000);
 
 it("asks owner about a cancel only for an id it could host as a conversation", async () => {

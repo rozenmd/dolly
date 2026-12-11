@@ -404,9 +404,20 @@ const title = (content: string, secrets: readonly string[]) =>
 
 /**
  * A child's title, from its record of either shape. A record with none is an older one: its task
- * line, cut as titles always were, and redacted when it is served.
+ * line, masked with the list titles are stored against and only then cut, in the order {@link title}
+ * stores them. Cutting first would leave a fragment of a secret crossing the limit that nothing
+ * matches, and this line is served as a session's own title (`childTitle`), so it travels to
+ * `owner`'s status answer and to another object's tool result.
+ *
+ * `secrets` is read only for a record that has no title, so a modern child costs nothing here.
  */
-const titleOf = (child: Child) => child.title ?? firstLine(child.content ?? "").slice(0, 80);
+const titleOf = async (child: Child, secrets?: () => Promise<readonly string[]>) => {
+  if (child.title !== undefined) return child.title;
+
+  const line = firstLine(child.content ?? "");
+
+  return (secrets === undefined ? line : redact(line, await secrets())).slice(0, 80);
+};
 
 /**
  * A child's title when the secrets to redact it against could not be read: it names nothing of the
@@ -659,11 +670,11 @@ export function transcriptTail(
   entries: readonly EntryRecord[],
   lines: number,
   /**
-   * Applied to each item's WHOLE text, before `oneLine` clips it: text a status carries to another
-   * object is masked first and cut second, because a secret cut at the limit no longer matches the
-   * stored value and its fragment would be served (session-list.ts and `statusText` order it the
-   * same way). Absent, the line is rendered as written — the local read, which never leaves this
-   * object.
+   * Applied to each item's WHOLE text, before `oneLine` clips it: an answer that leaves this object
+   * is masked first and cut second, because a secret cut at the limit no longer matches the stored
+   * value and its fragment would be served (session-list.ts and `title` order it the same way).
+   * Passed by both readers whose answer leaves — `Agent.status` and `Coordination.hostedStatus` —
+   * and absent for the text a `task_status` renders inside this object.
    */
   mask?: (text: string) => string,
 ) {
@@ -1430,7 +1441,7 @@ export class Coordination {
 
     const record = findChild(await this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT), id);
 
-    return record ? titleOf(record) : undefined;
+    return record ? await titleOf(record, this.deps.titleSecrets) : undefined;
   };
 
   /**
@@ -2329,11 +2340,17 @@ export class Coordination {
       ),
     );
 
+    // A record written before titles were stored falls back to its task line, masked before it is
+    // cut (`titleOf`): read here, where the list is built, so a modern child costs no read.
+    const titles = yield* attempt("children.titles", () =>
+      Promise.all(shown.map((child) => titleOf(child, this.deps.titleSecrets))),
+    );
+
     return {
       children: shown.map((child, index) => ({
         id: refOf(child),
         model: current[index] ?? child.model,
-        title: titleOf(child),
+        title: titles[index] ?? UNTITLED_TASK,
         mode: child.mode ?? "code",
         state: stateOf(child),
       })),
@@ -2366,7 +2383,7 @@ export class Coordination {
 
       if ("error" in elsewhere) return { ok: false as const, error: elsewhere.error };
 
-      return this.remoteStatusText(id, elsewhere);
+      return yield* attempt("session.status_text", () => this.remoteStatusText(id, elsewhere));
     }
 
     // A child in its own session object: its transcript, its workspace and its runs are there, so
@@ -2384,7 +2401,9 @@ export class Coordination {
 
       const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
 
-      return this.remoteStatusText(target, status, reached.child);
+      return yield* attempt("session.status_text", () =>
+        this.remoteStatusText(target, status, reached.child),
+      );
     }
 
     const target = reached.target;
@@ -2402,7 +2421,7 @@ export class Coordination {
         this.subtreeWorking(target, context),
         this.harness.commit((tx) => parentOf(tx, target), context),
         conversation.agent(context),
-        reached.child ? Promise.resolve(titleOf(reached.child)) : this.deps.title?.(target),
+        reached.child ? titleOf(reached.child, this.deps.titleSecrets) : this.deps.title?.(target),
       ]),
     );
 
@@ -2445,9 +2464,11 @@ export class Coordination {
    * state, title, evidence and transcript tail — and nothing the answer never carried, so a status
    * read of a session hosted elsewhere is a clearly labelled subset of the local one.
    */
-  private remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
+  private async remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
     const state = REMOTE_STATES[status.state];
-    const named = child === undefined ? (status.title ?? "") : titleOf(child);
+
+    const named =
+      child === undefined ? (status.title ?? "") : await titleOf(child, this.deps.titleSecrets);
 
     const meta = [
       status.state,

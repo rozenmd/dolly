@@ -7932,7 +7932,14 @@ export class Agent extends DurableObject<Env> {
           this.harness.snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT),
         );
 
-        const facts = evidenceFromTranscript(entries);
+        // The list this object masks its own titles and transcripts with, read BEFORE anything is
+        // extracted or clipped: this answer leaves the object (to `owner`, another session's
+        // `task_status`, a wake, a failed-run notice), and a secret cut at one of the limits below
+        // no longer matches the stored value, so its fragment would be served.
+        const secrets = yield* this.secrets();
+        const masked = (text: string) => redact(text, secrets);
+
+        const facts = evidenceFromTranscript(entries, masked);
 
         const state = working
           ? ("running" as const)
@@ -7940,26 +7947,38 @@ export class Agent extends DurableObject<Env> {
             ? ("error" as const)
             : ("idle" as const);
 
-        const secrets = yield* this.secrets();
         const config = workspace?.config;
 
-        const evidence = formatHandoffEvidence({
-          sessionId: adopted.publicId,
-          // The evidence block's own states: a session that is not running and did not fail is done.
-          state: working ? "running" : facts.lastRunError ? "error" : "done",
-          files: facts.files,
-          failures: facts.failures,
-          commands: facts.commands,
-          git: facts.git,
-          turns: facts.turns,
-          ...(facts.pr !== undefined && { pr: facts.pr }),
-          ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
-          ...(config && { branch: config.branch, repository: config.repository }),
-          ...(workspace?.sharedWith !== undefined && { shared: true }),
-        });
+        // Masked before the formatter clips it, and again after, exactly as the hosted read does
+        // (Coordination.hostedStatus): `redact` matches whole values only.
+        const evidence = redact(
+          formatHandoffEvidence({
+            sessionId: adopted.publicId,
+            // The evidence block's own states: a session that is not running and did not fail is done.
+            state: working ? "running" : facts.lastRunError ? "error" : "done",
+            files: facts.files.map(masked),
+            failures: facts.failures.map((failure) => ({
+              tool: masked(failure.tool),
+              what: masked(failure.what),
+              errorTail: masked(failure.errorTail),
+              laterPassed: failure.laterPassed,
+            })),
+            commands: facts.commands.map(masked),
+            git: facts.git.map(masked),
+            turns: facts.turns,
+            ...(facts.pr !== undefined && { pr: masked(facts.pr) }),
+            ...(facts.lastRunError !== undefined && { lastRunError: masked(facts.lastRunError) }),
+            ...(config && { branch: masked(config.branch), repository: masked(config.repository) }),
+            ...(workspace?.sharedWith !== undefined && { shared: true }),
+          }),
+          secrets,
+        );
 
         const reply = lastReply(entries);
-        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50))).split("\n");
+
+        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50)), masked).split(
+          "\n",
+        );
 
         // How its last turn stopped, and what it said: what a parent's wake needs to say "failed" or
         // "cancelled" rather than "finished". A local wake reads the same two fields off its own
@@ -7987,9 +8006,11 @@ export class Agent extends DurableObject<Env> {
           ...(metadata?.title !== undefined && { title: metadata.title }),
           ...(stopped !== undefined && { stopped }),
           ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
-          ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
-          tail: tailLines.map((line) => redact(line, secrets)),
-          evidence: redact(evidence, secrets),
+          // Masked before the reply is clipped, as the tail is: a secret at the 600-character
+          // cutoff would otherwise be served as a fragment.
+          ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
+          tail: tailLines,
+          evidence,
         } satisfies RemoteStatus;
       }),
     );

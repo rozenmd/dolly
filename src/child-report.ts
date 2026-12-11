@@ -158,11 +158,13 @@ const unmasked = (text: string) => text;
  * The facts a transcript holds: failures the tools reported, commands run, files, git and PR.
  *
  * `mask` runs on every raw string BEFORE this extraction clips it — a command head's 60 characters,
- * a failure subject's 200, its error head and tail, a commit summary's 80 — because text a status
- * carries to another object is masked first and cut second: `redact` matches the whole stored
- * value, so a secret cut at a limit no longer matches and its fragment would be served. Passed by
- * the hosted read in coordination.ts; absent here, the transcript is read as written (the local
- * report and status paths, which never leave the object).
+ * a failure subject's 200, its error head and tail, a commit summary's 80 — because an answer that
+ * leaves this object is masked first and cut second: `redact` matches the whole stored value, so a
+ * secret cut at a limit no longer matches and its fragment would be served. Passed by both readers
+ * whose answer leaves: `Agent.status` (this object's own answer, which `owner` and the caller's
+ * tool result, wake and failed-run notice read) and `Coordination.hostedStatus`. Absent, the
+ * transcript is read as written — the text a `task_status` renders inside this object and the
+ * handoff block a parent here reads.
  */
 export function evidenceFromTranscript(
   entries: readonly EntryRecord[],
