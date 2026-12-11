@@ -251,25 +251,6 @@ export function readStatusFromAnswer(answer: StatusFromAnswer): StatusFromAnswer
 }
 
 /**
- * What `owner`'s `stopFrom` answers a session object: whether anything was running, or a refusal.
- * A refusal says nothing about which side refused: it names the target and no other object.
- */
-const StopFromAnswerSchema = Schema.Union([
-  Schema.Struct({ stopped: Schema.Boolean }),
-  Schema.Struct({ error: Schema.String }),
-]);
-
-export type StopFromAnswer = typeof StopFromAnswerSchema.Type;
-
-/** `answer` read as a `stopFrom` answer, or undefined: see {@link StopFromAnswer}. */
-export function readStopFromAnswer(answer: StopFromAnswer): StopFromAnswer | undefined {
-  // SAFETY: as above: another build's answer is decoded from unknown input, not trusted as declared.
-  const wire: unknown = answer;
-
-  return Option.getOrUndefined(Schema.decodeUnknownOption(StopFromAnswerSchema)(wire));
-}
-
-/**
  * The token a child's config and briefing carry where its own public id goes.
  *
  * A remote child's public id does not exist until `create` mints it, and the branch its own

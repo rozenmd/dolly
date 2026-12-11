@@ -314,8 +314,12 @@ it("reads another session's worker from a web-rooted caller, as main lets it rea
   expect(read.text).toContain(`Task \`${worker}\` — *done* (idle)`);
 
   // A stop is main's narrower rule: a session may only stop the tasks it spawned, so this is
-  // refused in main's words — for a worker of another session exactly as for a web session.
+  // refused in main's words — for a worker of another session exactly as for a web session, and
+  // for the caller itself.
   expect(await cancelIn("owner", sender.conversation, worker)).toBe(cannotCancel(worker));
+  expect(await cancelIn("owner", sender.conversation, sender.publicId)).toBe(
+    cannotCancel(sender.publicId),
+  );
 }, 120_000);
 
 it("refuses a reader who is not web-rooted, and a read-only one, exactly as main does", async () => {
@@ -390,14 +394,13 @@ it("reads and refuses from a session in its own object, through owner's records 
   expect(read.text).toContain(`Task \`${target}\` — *done* (idle)`);
   expect(asked).toHaveBeenCalledWith(sender, target, 12);
 
-  // A stop is main's narrower rule, and this session spawned nothing here: refused in its words,
-  // and the question went to `owner` rather than being answered in this object.
-  const askedToStop = vi.spyOn(Agent.prototype, "stopFrom");
-
+  // A stop needed no rung: `cancel_task` may only stop a task the caller spawned, `reach` answers
+  // for those, and a target it cannot place is one this session did not spawn — main's sentence,
+  // from this object, with nothing asked of `owner`.
   expect(await cancelIn(sessionObjectNameOf(sender), conversation, target)).toBe(
     cannotCancel(target),
   );
-  expect(askedToStop).toHaveBeenCalledWith(sender, target);
+  expect(asked).toHaveBeenCalledTimes(1);
 }, 120_000);
 
 it("refuses a session in its own object whose root is not the web app, or which is read-only", async () => {
@@ -458,11 +461,14 @@ it("stops its own child in its own object idempotently, and nothing it did not s
   expect(first).toBe(nothingToCancel(spawned.id));
   expect(second).toBe(first);
 
-  // A parentless web session in an object of its own is not its child: refused, and nothing moves.
+  // Nothing else is its to stop: a parentless web session in an object of its own, or itself.
   const stranger = await webSessionInObject();
 
   expect(await cancelIn(sessionObjectNameOf(sender), conversation, stranger)).toBe(
     cannotCancel(stranger),
+  );
+  expect(await cancelIn(sessionObjectNameOf(sender), conversation, sender)).toBe(
+    cannotCancel(sender),
   );
 }, 180_000);
 
@@ -555,7 +561,6 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   expect(await stored("owner", "homes:any")).toBeUndefined();
 
   const asked = vi.spyOn(Agent.prototype, "statusFrom");
-  const askedToStop = vi.spyOn(Agent.prototype, "stopFrom");
   const spies = await countStorage();
 
   expect(await statusIn("owner", sender.conversation, target)).toEqual({
@@ -574,7 +579,6 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   ]);
   expect(counted(spies)).toEqual({ get: 4, put: 0, list: 0, delete: 0 });
   expect(asked).not.toHaveBeenCalled();
-  expect(askedToStop).not.toHaveBeenCalled();
 
   // The same inside a session object, for an id that cannot name one of its own: no RPC to `owner`
   // either, because the shape gate answers in memory first.
@@ -594,13 +598,11 @@ it("refuses cleanly against an owner and objects one deploy behind", async () =>
   const sender = await webSessionInObject();
   const conversation = await adoptedConversation(sender);
 
-  // An `owner` one deploy behind has no such methods: Durable Object RPC rejects the call. The tool
-  // answers main's refusal instead of failing, and nothing is written anywhere.
+  // An `owner` one deploy behind has no `statusFrom`: Durable Object RPC rejects the call. The tool
+  // answers main's refusal instead of failing, and nothing is written anywhere. (`cancel_task` is
+  // unchanged by this PR and asks `owner` nothing here, so it is main's sentence in every version.)
   vi.spyOn(Agent.prototype, "statusFrom").mockImplementationOnce(async () => {
     throw new Error('The RPC receiver does not implement the method "statusFrom".');
-  });
-  vi.spyOn(Agent.prototype, "stopFrom").mockImplementationOnce(async () => {
-    throw new Error('The RPC receiver does not implement the method "stopFrom".');
   });
 
   expect(await statusIn(sessionObjectNameOf(sender), conversation, target)).toEqual({

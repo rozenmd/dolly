@@ -49,7 +49,6 @@ const CALLER_FIRST_ARGUMENT = {
   remoteChildStatus: "the claimed parent of a relayed status read",
   remoteChildStop: "the claimed parent of a relayed stop",
   statusFrom: "the claimed caller of a relayed status read",
-  stopFrom: "the claimed caller of a relayed stop",
 };
 
 /**

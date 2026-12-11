@@ -266,14 +266,6 @@ export function messageNotTaken(id: string) {
   return `\`${id}\` did not take the message.`;
 }
 
-/**
- * What `cancel_task` answers for a target this session may not stop: main's own sentence, and the
- * answer whether this object's records place the target or `owner`'s do.
- */
-function cancelRefusal(id: string) {
-  return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
-}
-
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
@@ -823,9 +815,9 @@ export type CoordinationDeps = {
   homedPossible?: (id: string) => boolean;
   /**
    * Whether `id` has the 16-character shape a public id `owner` creates in an object of its own has
-   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere`/`stopElsewhere`
-   * ask it before they ask `owner` anything, so an id that cannot name such a session costs no RPC
-   * and no read — including inside a session object, where `homedPossible` answers false by design.
+   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere` asks it before it
+   * asks `owner` anything, so an id that cannot name such a session costs no RPC and no read —
+   * including inside a session object, where `homedPossible` answers false by design.
    */
   homedId?: (id: string) => boolean;
   /**
@@ -841,16 +833,6 @@ export type CoordinationDeps = {
     id: string,
     lines: number,
   ) => Promise<RemoteStatus | { error: string } | undefined>;
-  /**
-   * `cancel_task` for a target in an object of its own, when `reach` did not place it: the same
-   * rung one tool over, and the same rule — `owner`'s records say whether `caller` spawned it, which
-   * is the only thing main lets `cancel_task` stop. Undefined or `{ error }` leaves `cancel`'s own
-   * sentence, which is `main`'s.
-   */
-  stopElsewhere?: (
-    caller: ConversationId,
-    id: string,
-  ) => Promise<{ stopped: boolean } | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -2384,26 +2366,6 @@ export class Coordination {
     }
   }
 
-  /**
-   * The `cancel_task` half of {@link statusElsewhere}: the target in an object of its own that
-   * `reach` did not place, asked of the rung that keeps the records. No read-only gate here, because
-   * main's cancel has none either: a read-only session may stop the tasks it spawned.
-   */
-  private async stopElsewhere(
-    caller: ConversationId,
-    id: string,
-  ): Promise<{ stopped: boolean } | { error: string } | undefined> {
-    const elsewhere = this.deps.stopElsewhere;
-
-    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
-
-    try {
-      return await elsewhere(caller, id);
-    } catch {
-      return undefined;
-    }
-  }
-
   cancel = Effect.fn("Coordination.cancel")(function* (
     this: Coordination,
     caller: ConversationId,
@@ -2412,20 +2374,8 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    // A target in an object of its own that this object's records do not place: `owner`'s records
-    // decide whether this caller may stop it, exactly as main's rule does — only a session the
-    // caller spawned — and the answer is main's sentence either way (see `stopElsewhere`).
-    if (!reached.ok) {
-      const stopped = yield* attempt("session.stop_elsewhere", () =>
-        this.stopElsewhere(caller, id),
-      );
-
-      return stopped !== undefined && "stopped" in stopped && stopped.stopped
-        ? `Cancelled task \`${id}\`.`
-        : cancelRefusal(id);
-    }
-
-    if (!reached.child) return cancelRefusal(id);
+    if (!reached.ok || !reached.child)
+      return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
 
     // A child in its own session object: its runs are that object's, so it stops them itself. It
     // answers whether anything was running; the sessions under it stop with it, as here.

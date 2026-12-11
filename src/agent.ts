@@ -76,7 +76,6 @@ import {
   sessionObjectParents,
   readStatusAnswer,
   readStatusFromAnswer,
-  readStopFromAnswer,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
@@ -84,7 +83,6 @@ import {
   type SessionObjectsSetting,
   type SessionObjectSwitchKind,
   type StatusFromAnswer,
-  type StopFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -2483,12 +2481,10 @@ export class Agent extends DurableObject<Env> {
     // The same gate's shape half alone, which a session object can answer too: an id that cannot
     // name a session in an object of its own must cost it no RPC to `owner` and no read.
     homedId: (id) => isHomedId(id),
-    // `task_status` and `cancel_task` for a target in an object of its own that `reach` did not
-    // place: `owner` decides from its own records, and a session object relays the question to
-    // `owner` — never answering it from its own `reachesAll`, which reads every adopted
-    // conversation as web-started.
+    // `task_status` for a target in an object of its own that `reach` did not place: `owner` decides
+    // from its own records, and a session object relays the question to `owner` — never answering it
+    // from its own `reachesAll`, which reads every adopted conversation as web-started.
     statusElsewhere: (caller, id, lines) => this.statusElsewhere(caller, id, lines),
-    stopElsewhere: (caller, id) => this.stopElsewhere(caller, id),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -5043,30 +5039,6 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * `Coordination.stopElsewhere` in either role: `cancel_task` on a target the caller's own `reach`
-   * did not place.
-   *
-   * `owner` answers nothing for a conversation it hosts: the only target `cancel_task` may stop is
-   * one the caller spawned, and `reach` already answered for those (its registry, or the
-   * `child-parent:` record), so one it could not place is one this session did not spawn. A session
-   * object asks `owner` (`stopFrom`), which applies `cancel_task`'s own rule from its record.
-   */
-  private async stopElsewhere(
-    caller: ConversationId,
-    id: string,
-  ): Promise<{ stopped: boolean } | { error: string } | undefined> {
-    if (this.role === "owner") return undefined;
-
-    try {
-      return readStopFromAnswer(
-        await this.env.AGENT.getByName("owner").stopFrom(this.callerName(), id),
-      );
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
    * Main's last leg of `Coordination.reach` for a conversation here, in its own order: the caller's
    * workspace is writable, and what started it — the root of its chain of parents — is the web app.
    * The same two legs `homed` applies before it reads a home for a message.
@@ -5239,39 +5211,6 @@ export class Agent extends DurableObject<Env> {
       lines,
       options ?? {},
     );
-  }
-
-  /**
-   * `cancel_task` for a session in an object of its own, asked by another one: the same relay, with
-   * `cancel_task`'s narrower rule. Main only ever lets a session stop a task it spawned
-   * (`Coordination.cancel`), so that is the whole of the authorisation here: the `child-parent:`
-   * record `owner` wrote when it minted the child's home, one batched read with the home itself. A
-   * target that spawned nothing here is refused, in the value, with nothing written.
-   *
-   * An answer this build does not know (an `owner` ahead of it) is read as undefined by the caller
-   * (`readStopFromAnswer`), and an `owner` behind it has no method at all: either way the tool
-   * answers main's own sentence rather than throwing.
-   */
-  async stopFrom(fromPublicId: string, toId: string): Promise<StopFromAnswer> {
-    this.ownerOnly();
-
-    const from = parsePublicId(fromPublicId);
-    const to = parsePublicId(toId);
-
-    if (from === undefined || to === undefined || !this.homedRecorded() || !isHomedId(toId))
-      return { error: unknownSession(toId) };
-
-    const records = await this.ctx.storage.get<string>([homeKey(to), remoteParentKey(to)]);
-
-    // A home that names the object its id names, as `homedTarget` requires: a record written for
-    // something else, or a create that never recorded one, names no session this object may stop.
-    if (records.get(homeKey(to)) !== sessionObjectName(to)) return { error: unknownSession(toId) };
-
-    if (records.get(remoteParentKey(to)) !== from) return { error: unreachableSession(toId) };
-
-    const stopped = await this.stopRemote(to);
-
-    return { stopped: stopped.ok };
   }
 
   /**
