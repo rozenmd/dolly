@@ -1144,7 +1144,6 @@ it("hides an archived project from the list and unarchives it back", async () =>
   await expect(directory().listProjects()).resolves.toEqual({
     enabled: false,
     projects: [restored.project],
-    enabled: false,
   });
 
   // Unarchiving a project that is not archived is a no-op answer, not an error.
