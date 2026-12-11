@@ -892,7 +892,7 @@ it("strips a pushed pr_ready badge and keeps every other attention reason", asyn
   });
 }, 60_000);
 
-it("answers the row route for the ref the live row names, never another one", async () => {
+it("answers the row route only for the ref its live row names, once owner claims it", async () => {
   opensPull = false;
 
   const { publicId, home } = await remoteChild("Investigate");
@@ -933,7 +933,10 @@ it("answers the row route for the ref the live row names, never another one", as
 
   const row = JSON.parse(await before.text());
 
-  expect(row.pullRequest).toEqual(live);
+  // #42 is not claimed yet: the route shows no pull request at all, exactly as the list does with
+  // an unclaimed ref. It never falls back to #41, and it does not keep a ref owner does not vouch
+  // for (a refused claim looks the same to `owner`: its record names no session).
+  expect(row).not.toHaveProperty("pullRequest");
   expect(row.attention).toBeUndefined();
 
   // Once the claim and a push naming #42 land, route and list agree. The push is the one the
@@ -959,6 +962,49 @@ it("answers the row route for the ref the live row names, never another one", as
   expect(after.status).toBe(200);
   expect(JSON.parse(await after.text())).toEqual(JSON.parse(JSON.stringify(listed)));
   expect(listed.pullRequest).toMatchObject({ repository, number: 42, state: "open" });
+}, 60_000);
+
+it("hides a live row's ref that owner's record gives to another session", async () => {
+  opensPull = false;
+
+  const { publicId, home } = await remoteChild("Investigate");
+
+  await expect.poll(async () => (await factsOf(publicId))?.seq, { timeout: 30_000 }).toBeDefined();
+
+  const facts = await factsOf(publicId);
+
+  if (facts === undefined) throw new Error("no facts pushed yet");
+
+  const ref = { repository, number: 66, url: `https://github.com/${repository}/pull/66` };
+  const conversation = await adoptedConversation(home);
+
+  // The object opened #66 and records it locally; `owner`'s record for that ref names another
+  // session, which is what a refused claim looks like from the list's side (`sessionFacts`).
+  await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
+    state.storage.put(`session-created-pr:${conversation}`, ref),
+  );
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(prOwnerKey(66), "another-session"),
+  );
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(response.status).toBe(200);
+
+  const body = JSON.parse(await response.text());
+
+  expect(body).not.toHaveProperty("pullRequest");
+  expect(body.attention).toBeUndefined();
+
+  // The push naming the same ref is stored without it, so the list shows it no more than the route.
+  await env.AGENT.getByName(home).refreshSidebarFacts();
+
+  await expect
+    .poll(async () => (await factsOf(publicId))?.seq, { timeout: 30_000, interval: 100 })
+    .toBeGreaterThan(facts.seq);
+
+  expect((await factsOf(publicId))?.row.pullRequest).toBeUndefined();
+  expect((await listRow(publicId))?.pullRequest).toBeUndefined();
 }, 60_000);
 
 it("masks a cached title with the secrets the push was masked with", async () => {

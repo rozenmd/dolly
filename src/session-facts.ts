@@ -258,7 +258,17 @@ export function remotePullRow(
   });
 
   return {
-    row: rowWithPull(row, fields, facts.seenAt ?? 0, secrets),
+    row: rowWithPull(
+      row,
+      {
+        // Only a stamped row reaches here (`pullClaimed`): `owner`'s own record already claimed it.
+        claimed: true,
+        ...(fields.summary !== undefined && { summary: fields.summary }),
+        ...(fields.readySince !== undefined && { readySince: fields.readySince }),
+      },
+      facts.seenAt ?? 0,
+      secrets,
+    ),
     expiresAt: fields.expiresAt ?? Infinity,
   };
 }

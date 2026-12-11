@@ -6667,10 +6667,12 @@ export class Agent extends DurableObject<Env> {
    * readiness expires, so the next request asks again rather than serving a badge past its window.
    *
    * The reference is the caller's, never the one its last push stored: a push may lag the row it
-   * shows, and answering from the stored facts would swap in a different pull request (or drop the
-   * one the row names). Only `owner`'s `pr-owner:` record for that exact reference can vouch for
-   * it — any object that knows an id can ask — and `created: true` follows from that record: a
-   * claimed ref is a pull request the session opened, the only one that can be `pr_ready`.
+   * shows, and answering from the stored facts would swap in a different pull request. Only
+   * `owner`'s `pr-owner:` record for that exact reference can vouch for it — any object that knows
+   * an id can ask — so an unclaimed one answers `claimed: false` and the object drops the reference
+   * from its row, which is what the list does with the same ref (`sessionFacts`). A claimed ref is
+   * a pull request the session opened, the only one that can be `pr_ready`, and it shows even
+   * before the push naming it lands.
    */
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
@@ -6681,7 +6683,7 @@ export class Agent extends DurableObject<Env> {
     // boundary because it crosses an RPC.
     const ref = Option.getOrUndefined(Schema.decodeUnknownOption(RowPullRefInput)(pull));
 
-    if (ref === undefined) return {};
+    if (ref === undefined) return { claimed: false };
 
     const id = canonicalSessionId(publicId);
     const claimKey = pullOwnerKey(ref.repository, ref.number);
@@ -6695,9 +6697,12 @@ export class Agent extends DurableObject<Env> {
 
     const claimed = recorded.get(claimKey);
 
-    // Only `owner`'s own record can vouch for the pairing: any object that knows an id can ask, so
-    // an unclaimed ref answers nothing and the route keeps its row without a summary or a badge.
-    if (claimed === undefined || canonicalSessionId(String(claimed)) !== id) return {};
+    // Only `owner`'s own record can vouch for the pairing: any object that knows an id can ask. An
+    // unclaimed ref answers `claimed: false`, and the object then drops it from the row exactly as
+    // the list drops it (`sessionFacts`), so a route never shows a pull request the list would not
+    // — a pending claim shows nothing, a refused one nothing, and both agree with the list.
+    if (claimed === undefined || canonicalSessionId(String(claimed)) !== id)
+      return { claimed: false };
 
     // SAFETY: the second key is a `pull-summary:` value `owner` itself stores (pull-summary.ts).
     const cached = recorded.get(pullSummaryKey(ref)) as CachedPullSummary | undefined;
@@ -6716,6 +6721,7 @@ export class Agent extends DurableObject<Env> {
     });
 
     return {
+      claimed: true,
       ...(fields.summary !== undefined && { summary: fields.summary }),
       ...(fields.readySince !== undefined && { readySince: fields.readySince }),
     };
@@ -13760,10 +13766,11 @@ export class Agent extends DurableObject<Env> {
     const row = remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
 
     // A row with no pull request is already the whole row: no RPC, no read (`0` calls for a
-    // session that opened none). When it names one, the two fields only `owner` can answer come
-    // from it — the cached GitHub read merged over the ref and whether a fresh read found it
-    // ready — asked once per request and never kept: a readiness expires, so an answer cached for
-    // the instance's life would outlive it, and the object has no `pull-summary:` of its own.
+    // session that opened none). When it names one, `owner` answers whether its own record claims
+    // that ref, and the cached GitHub read and readiness when it does; the route drops the ref when
+    // it does not, exactly as the list does. Asked once per request and never kept: a readiness
+    // expires, so an answer cached for the instance's life would outlive it, and the object has no
+    // `pull-summary:` of its own.
     if (row.pullRequest === undefined) return row;
 
     const live = row.pullRequest;

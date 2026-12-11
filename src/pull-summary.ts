@@ -114,12 +114,18 @@ export function pullRow(input: {
 export type RowPullRef = { repository: string; number: number };
 
 /**
- * What `owner` answers a session object's `OwnerServices.rowPull` (owner-services.ts): the cached
- * GitHub read's summary fields for the ref the route asked about, and the instant a fresh read
- * found it ready. The object applies the summary over the reference it already has — it never
- * replaces or drops that reference — and compares `readySince` with its own `seenAt`.
+ * What `owner` answers a session object's `OwnerServices.rowPull` (owner-services.ts): whether its
+ * own `pr-owner:` record claims the ref the route asked about, and, when it does, the cached GitHub
+ * read's summary fields and the instant a fresh read found it ready. The object compares
+ * `readySince` with its own `seenAt`.
+ *
+ * `claimed` is the ownership gate the list applies (`sessionFacts` drops a pushed ref no record
+ * claims): `false` means this session's row must not show the reference at all — no record yet, or
+ * another session's — exactly as the list would not. `true` keeps the reference the route built
+ * (never the stored facts' one) and merges the summary over it, so a claimed ref shows even before
+ * the facts push that names it lands.
  */
-export type RowPull = Pick<PullRow, "summary" | "readySince">;
+export type RowPull = { claimed: boolean } & Pick<PullRow, "summary" | "readySince">;
 
 /** The row's reference with a cached summary applied; the reference's own fields never move. */
 function withSummary(
@@ -141,10 +147,13 @@ function withSummary(
  * reference, and the `pr_ready` badge the answer earns when the owner has not seen it. A `failed`
  * or `question` badge the row already carries outranks it and is kept (attention.ts).
  *
- * The row's reference is never replaced, dropped or swapped: a row that names #42 keeps #42 even
- * when the cached read `owner` answered is about another pull request (it then adds nothing), and
- * a row that names none gains none. `secrets` masks the cached GitHub title the way the push that
- * carried the row was masked, so a secret in a PR title cannot reach the browser through the merge.
+ * The reference is always the row's own: never the stored facts' one, never another pull request's.
+ * An unclaimed reference (`pull.claimed` false) is dropped rather than shown without a summary,
+ * because the list drops it too (`sessionFacts`): a route must not show a pull request the list
+ * would not, or the two would disagree for exactly the refs `owner` refused. A claimed one keeps
+ * its own fields exactly — the summary only adds state/title/diff, it cannot replace, drop or swap
+ * them. `secrets` masks the cached GitHub title the way the push that carried the row was masked,
+ * so a secret in a PR title cannot reach the browser through the merge.
  */
 export function rowWithPull(
   row: SavedSession,
@@ -155,14 +164,16 @@ export function rowWithPull(
   const { attention: carried, pullRequest: live, ...rest } = row;
 
   const pullRequest =
-    live === undefined || pull.summary === undefined
-      ? live
-      : withSummary(live, {
-          ...pull.summary,
-          ...(pull.summary.title !== undefined && {
-            title: redact(pull.summary.title, secrets),
-          }),
-        });
+    live === undefined || !pull.claimed
+      ? undefined
+      : pull.summary === undefined
+        ? live
+        : withSummary(live, {
+            ...pull.summary,
+            ...(pull.summary.title !== undefined && {
+              title: redact(pull.summary.title, secrets),
+            }),
+          });
 
   // Only `pr_ready` is this function's to recompute: any other reason came from the session's own
   // state and stands as it was. A pushed `pr_ready` is stripped at intake (`Agent.sessionFacts`);

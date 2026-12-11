@@ -98,8 +98,9 @@ export interface OwnerServices {
    * the row it just built names: the cached GitHub read `owner` holds for that ref, and the instant
    * a fresh read found it ready. `owner` answers only when its own `pr-owner:` record names this
    * session for that ref, from one batched get of that record and that ref's cached read; an
-   * unclaimed ref answers nothing and the row keeps its reference without a summary or a badge,
-   * so a route can neither swap nor drop the ref it shows. Asked per row request, and only when
+   * unclaimed ref answers `claimed: false` and the row drops the reference, exactly as the list
+   * drops one, so a route never shows a pull request the list would not. Asked per row request,
+   * and only when
    * the row names a pull request — never for one that names none — and never kept: a readiness
    * expires (`READY_FRESH_MS`), so a copy held for the instance's life would outlive the badge it
    * decides. The session object applies the answer to the row it built from its own conversation,
