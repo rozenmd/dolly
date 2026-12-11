@@ -746,10 +746,7 @@ it("never calls a batch public when the primary is private, unknown or unreadabl
  * The dep's own contract with `search_sessions`: what each source says it applied, and a total that
  * is never overstated. Called directly, because that is the boundary the merge trusts.
  */
-async function sources(
-  filter: { query: string; repository?: string; publicOnly?: true },
-  caller: ConversationId,
-) {
+async function sources(filter: { query: string; repository?: string; publicOnly?: true }) {
   return runInDurableObject(owner(), async (agent) => {
     const rows = await agent["sessions"]();
 
@@ -776,10 +773,7 @@ it("echoes a filter only when the object proved it, and says so when it dropped 
   });
   reads.mockResolvedValue({ parts: [] });
 
-  const [echoed] = await sources(
-    { query: "needle", repository: "example-org/wanted" },
-    1 as ConversationId,
-  );
+  const [echoed] = await sources({ query: "needle", repository: "example-org/wanted" });
 
   // The row that disagreed is gone, the filter is echoed, and the total is a floor, not a claim.
   expect(echoed?.hits.map((hit) => hit.session)).toEqual([inside]);
@@ -792,10 +786,7 @@ it("echoes a filter only when the object proved it, and says so when it dropped 
     total: 2,
   });
 
-  const [unproved] = await sources(
-    { query: "needle", repository: "example-org/wanted" },
-    1 as ConversationId,
-  );
+  const [unproved] = await sources({ query: "needle", repository: "example-org/wanted" });
 
   expect(unproved?.hits.map((hit) => hit.session)).toEqual([inside]);
   expect(unproved?.applied).toBeUndefined();
