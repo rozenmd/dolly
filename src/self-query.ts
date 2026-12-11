@@ -290,8 +290,9 @@ export type HomedSearchFilter = {
   since?: number;
   until?: number;
   /**
-   * How many ranked hits each source is asked for: `min(offset + limit, 250)`, the same page this
-   * object's own index is asked for, from rank 1.
+   * How many ranked hits each source is asked for, from rank 1: the page this request ends at
+   * (`min(offset + limit, 250)`), or that whole 250-hit window when repository or kind is applied
+   * after the merge, so the window does not move as pages get deeper.
    */
   depth: number;
 };
@@ -976,11 +977,17 @@ async function searchSessions(
     request.visibility === undefined &&
     (wanted === undefined || homed !== undefined);
 
-  // Every source is asked for this many ranked hits, from rank 1: the page this request ends at. The
-  // deepest one may reach is a search object's own cap (MERGE_DEPTH); past it there is no merged
-  // page to answer, and this object's index answers as it did before.
-  const depth = Math.min(offset + limit, MERGE_DEPTH);
+  // The deepest page a merged answer can reach is a search object's own cap (MERGE_DEPTH): past it
+  // there is no merged page to answer, and this object's index answers as it did before.
   const merging = asksHomed && offset + limit <= MERGE_DEPTH;
+
+  // repository and kind are applied after the merge, so the window every source is asked for must
+  // not move as pages get deeper: filtering a window that grew with `offset` lets a hit that only
+  // enters it on a later page outrank one already served, which repeats and skips hits across
+  // pages. A post-filtered query therefore fuses the same fixed window (the whole reachable depth)
+  // on every page; a query that needs no post-filter needs only the page it ends at.
+  const filtered = repository !== undefined || kind !== "all";
+  const depth = merging && filtered ? MERGE_DEPTH : Math.min(offset + limit, MERGE_DEPTH);
 
   let scope: number[] | undefined;
 
@@ -1100,8 +1107,6 @@ async function searchSessions(
       (entry) => entry.time,
     );
 
-    const filtered = repository !== undefined || kind !== "all";
-
     // Every source's own total when nothing was filtered out here; otherwise only the merged hits
     // this request could check, which is a floor.
     total = filtered ? fused.length : result.total + sources.reduce((sum, s) => sum + s.total, 0);
@@ -1138,11 +1143,21 @@ async function searchSessions(
   const respond = (kept: SearchAnswerHit[]) => {
     const next = offset + kept.length;
 
+    // A caller that follows the cursor with the same limit has to stay inside the depth every source
+    // can be asked: past it the answer switches to this object's index alone, so a caller paging
+    // merged hits would silently be served local ones. The cursor is therefore offered only when the
+    // page after it also fits, and when that is what withholds it the answer says where merging stops.
+    const cursorCapped = merging && next < total && next + limit > MERGE_DEPTH;
+
     const more = merging
-      ? kept.length > 0 && depth < MERGE_DEPTH && (next < total || partial !== undefined)
+      ? kept.length > 0 && next + limit <= MERGE_DEPTH && (next < total || partial !== undefined)
       : next < total;
 
-    const partialNote = [...partialReasons, merging && trimmed ? CAP_NOTE : undefined]
+    const partialNote = [
+      ...partialReasons,
+      cursorCapped ? DEPTH_NOTE : undefined,
+      merging && trimmed ? CAP_NOTE : undefined,
+    ]
       .filter((reason) => reason !== undefined)
       .join(" ");
 
@@ -1157,7 +1172,9 @@ async function searchSessions(
       indexedThrough: iso(result.indexedThrough),
       backfillComplete: result.backfillComplete,
       hits: kept,
-      ...((partial !== undefined || (merging && trimmed)) && { partial: true as const }),
+      ...((partial !== undefined || cursorCapped || (merging && trimmed)) && {
+        partial: true as const,
+      }),
       ...(partialNote && { partialNote }),
       privateHits,
       notes,

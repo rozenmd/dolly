@@ -1621,6 +1621,93 @@ it("stops merging at 250 hits and answers from this object's index past it", asy
   expect(past.partialNote).toContain("250");
   expect(past.hits?.map((hit) => hit.session)).toEqual(Array(25).fill(LOCAL_ONE.id));
   expect(past.hits?.[0].entry).toBe(231);
+
+  // A cursor the same limit would follow past the cap is not offered: following it would answer from
+  // this object's index alone, silently skipping the merged hits in between. The answer says why.
+  const nearCap = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 220 }, deps),
+  );
+
+  expect(nearCap.hits).toHaveLength(25);
+  expect(nearCap.nextOffset).toBeUndefined();
+  expect(nearCap).toMatchObject({ partial: true });
+  expect(nearCap.partialNote).toContain("250");
+
+  // The last reachable page is still a merged one when the limit fits inside the cap: it continues
+  // the fused order (shard entry 1022 next), where the same offset with a 25-hit limit answers
+  // locally at entry 246.
+  const fitted = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", limit: 5, offset: 245 }, deps),
+  );
+
+  expect(fitted.hits?.map((hit) => hit.entry)).toEqual([1022, 124, 1023, 125, 1024]);
+  expect(fitted.nextOffset).toBeUndefined();
+
+  // Nothing merged is reachable past that depth while both totals say more matches exist, so the
+  // page says so too.
+  expect(fitted).toMatchObject({ partial: true });
+  expect(fitted.partialNote).toContain("250");
+
+  const explicit = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 245 }, deps),
+  );
+
+  expect(explicit.hits?.[0].entry).toBe(246);
+  expect(explicit).toMatchObject({ partial: true });
+  // Each merged page asked its sources for exactly the page it ended at; the two requests past the
+  // cap asked nothing at all.
+  expect(depths).toEqual([250, 245, 250]);
+});
+
+it("finds a post-filtered hit a later page would otherwise promote", async () => {
+  // Two local matches for the requested repository, and a search object whose first ten hits are
+  // from another repository and whose eleventh matches. Filtering a window that grew with `offset`
+  // let that eleventh hit enter the window on page two already ranked first in its list, above the
+  // local hit page one had served: the page then repeated it and sliced the shard hit away.
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 1, "local one notes"), localSearchHit(1, 2, "local two notes")],
+    homedSearch: async ({ depth }) => [
+      {
+        hits: [
+          ...Array.from({ length: 10 }, (_, index) =>
+            homedSearchHit(HOMED_TWO.id, 100 + index, `other ${index} notes`),
+          ),
+          homedSearchHit(HOMED_ONE.id, 11, "the match notes"),
+        ].slice(0, depth),
+        total: 11,
+      },
+    ],
+  });
+
+  const seen: string[] = [];
+  let offset = 0;
+
+  for (;;) {
+    const answer = searchAnswer(
+      await selfQuery(
+        {
+          action: "search_sessions",
+          query: "notes",
+          repository: "example-org/app",
+          limit: 1,
+          offset,
+        },
+        deps,
+      ),
+    );
+
+    seen.push(...(answer.hits ?? []).map((hit) => `${hit.session}:${hit.entry}`));
+
+    if (answer.nextOffset === undefined) break;
+
+    expect(answer.nextOffset).toBeGreaterThan(offset);
+    offset = answer.nextOffset;
+  }
+
+  // Every match once, in fused order: the shard hit is reached on the page after the first local
+  // one, not skipped because its own first page held no match for the filter.
+  expect(seen).toEqual([`${LOCAL_ONE.id}:1`, `${HOMED_ONE.id}:11`, `${LOCAL_ONE.id}:2`]);
 });
 
 it("marks a merged answer partial when a search object does not answer", async () => {
