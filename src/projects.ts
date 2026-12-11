@@ -1534,6 +1534,13 @@ export class Projects extends DurableObject<Env> {
    * error it can never clear). A lost sync costs only the display — the old code still resolves
    * through the directory's alias, this object still answers under the code its name gave it, and
    * repeating the call with the newest revision fixes the rest.
+   *
+   * The revision must therefore come from the directory's own rename answer, which is why the only
+   * caller is that rename path (a later step) reading the row the directory just wrote. A revision
+   * too HIGH is applied and cannot then be repaired by a later, correct sync — a lower revision is
+   * refused as old by design — so an invented revision strands this object on a display code the
+   * directory does not use until the project is next renamed. `describe` and `resolve` reporting the
+   * revision is how that is noticed.
    */
   async setCode(now: number, value: typeof SetCode.Type): Promise<CodeAnswer> {
     const project = this.project("setCode");
@@ -1546,6 +1553,11 @@ export class Projects extends DurableObject<Env> {
     const { requestId } = decoded.value;
     const code = decoded.value.code.toUpperCase();
     const revision = decoded.value.revision;
+
+    // A code the directory could never have handed out is a caller bug, not a sync: the directory
+    // never renames a project to a reserved code.
+    if (RESERVED.has(code))
+      throw new Error(`${SET_CODE_RULE} (failed: code): \`${code}\` is a reserved project code`);
 
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, requestId, SET_CODE);
@@ -1713,14 +1725,21 @@ export class Projects extends DurableObject<Env> {
    * cursor; a page asks for 20 by default and never gets more than 100.
    *
    * This is a LIVE activity list, not a snapshot, and the difference matters to a caller that pages
-   * through everything. An issue INSERTED between two pages is newer than anything paged already,
-   * so it lands above the cursor and no page repeats or skips it. An issue that gained activity — a
-   * comment, a status change — between two pages MOVES: if it was below the cursor it is now above
-   * it, so the rest of that traversal does not return it. Nothing is hidden for good: it is at the
-   * top of the list, which is where a screen that refreshes from the first page shows it, and a
-   * traversal that must see it either starts after the activity stops or reads page one again when
-   * it finishes. An order that never moves (by creation) would be a second order for a later step
-   * to add; it is not what this screen wants, and it would not show activity either.
+   * through everything. A write never lowers an issue's `updated_at` (see `updateIssue` and
+   * `addComment`), so what a traversal can do is exact:
+   *
+   * - NOTHING REPEATS. A row's position only moves up or stays put, so a row already returned (it
+   *   was at or above the cursor) can never come back below it on a later page.
+   * - A row is SKIPPED only by moving above the cursor, which means it was still unread (below the
+   *   cursor) and gained activity — a comment or a status change — between two pages. It is then at
+   *   the top of the list, so a screen that refreshes from page one shows it, and a traversal that
+   *   must see everything starts after the activity stops or reads page one again when it finishes.
+   * - An untouched row keeps its exact position (the `number` tie-break gives equal `updated_at`
+   *   values a fixed order), and a NEW issue is returned exactly once: above the cursor when it is
+   *   newer than the cursor's timestamp, below it otherwise.
+   *
+   * An order that never moves (by creation) would be a second order for a later step to add; it is
+   * not what this screen wants, and it would not show activity either.
    */
   async listIssues(value: typeof ListIssues.Type = {}): Promise<IssueListAnswer> {
     const project = this.project("listIssues");
@@ -1780,7 +1799,9 @@ export class Projects extends DurableObject<Env> {
    * claims its request id.
    *
    * A comment is activity on the issue, so it moves `updated_at` — the list is ordered by it — even
-   * when no field changed.
+   * when no field changed, and never below the value it already has (see `updatedAt` below). The
+   * comment's own `created_at` is the caller's instant as given: a thread is ordered by its ids, so
+   * it has no such hazard, and it is the moment the writer reported.
    */
   async updateIssue(now: number, value: typeof UpdateIssue.Type): Promise<IssueUpdateAnswer> {
     const project = this.project("updateIssue");
@@ -1837,6 +1858,11 @@ export class Projects extends DurableObject<Env> {
         return answer;
       }
 
+      // A write never lowers `updated_at`, even when the caller's clock is behind: the list is
+      // ordered by it, so a value that went backwards would move an issue below a cursor an open
+      // traversal has already passed and the same traversal would return it twice. `done_at` is
+      // NOT clamped: it says when the issue moved to `done`, nothing orders by it, and clamping it
+      // would report a moment the transition did not happen.
       const issue: IssueRecord = {
         ...current,
         title,
@@ -1844,7 +1870,7 @@ export class Projects extends DurableObject<Env> {
         status,
         statusBy: statusChanged ? input.by : current.statusBy,
         doneAt: status === "done" ? (current.doneAt ?? at) : null,
-        updatedAt: at,
+        updatedAt: Math.max(current.updatedAt, at),
       };
 
       project.sql.exec(
@@ -1869,9 +1895,10 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
-   * Say something on an issue, in a transaction that also moves the issue's `updated_at` (a comment
-   * is activity, and the list is ordered by it). Comments on epics arrive in a later step, with the
-   * epic calls they belong to; the table already accepts them.
+   * Say something on an issue, in a transaction that also moves the issue's `updated_at` forward (a
+   * comment is activity, and the list is ordered by it; a clock behind the current value leaves it
+   * where it is). Comments on epics arrive in a later step, with the epic calls they belong to; the
+   * table already accepts them.
    */
   async addComment(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
     const project = this.project("addComment");
@@ -1907,7 +1934,14 @@ export class Projects extends DurableObject<Env> {
         at,
       );
 
-      project.sql.exec("UPDATE issue SET updated_at = ? WHERE number = ?", at, input.itemNumber);
+      // MAX, never the argument: a comment written with a clock behind the issue's own activity
+      // must not move the issue below a cursor it has already been paged past. The comment's
+      // `created_at` stays as given — a thread is ordered by comment id, not by time.
+      project.sql.exec(
+        "UPDATE issue SET updated_at = MAX(updated_at, ?) WHERE number = ?",
+        at,
+        input.itemNumber,
+      );
 
       const answer = { comment };
 

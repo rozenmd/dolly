@@ -444,6 +444,90 @@ it("starts a page from its own cursor, a fractional timestamp included", async (
   ).resolves.toMatchObject({ issues: [], nextAfter: null });
 });
 
+it("keeps a fixed order for issues that share one updated_at, one page at a time", async () => {
+  // Two issues written at the same instant: the `number` tie-break is what gives them a fixed
+  // relative order, and the cursor has to carry it — without it a page boundary between two rows
+  // that share a timestamp loses one of them.
+  await newIssue("ACME", "Same instant, first", NOW);
+  await newIssue("ACME", "Same instant, second", NOW);
+
+  const first = await projectObject("ACME").listIssues({ limit: 1 });
+
+  expect(first.issues.map((issue) => issue.key)).toEqual(["ACME-2"]);
+  expect(first.nextAfter).toEqual({ updatedAt: NOW, number: 2 });
+
+  const second = await projectObject("ACME").listIssues({
+    after: first.nextAfter ?? undefined,
+    limit: 1,
+  });
+
+  expect(second.issues.map((issue) => issue.key)).toEqual(["ACME-1"]);
+  expect(second.nextAfter).toBeNull();
+
+  // Three sharing the instant: three pages of one, every issue exactly once.
+  await newIssue("ACME", "Same instant, third", NOW);
+
+  const pages: string[] = [];
+  let after: { updatedAt: number; number: number } | undefined;
+
+  for (;;) {
+    const page = await projectObject("ACME").listIssues(
+      after === undefined ? { limit: 1 } : { after, limit: 1 },
+    );
+
+    pages.push(...page.issues.map((issue) => issue.key));
+
+    if (page.nextAfter === null) break;
+
+    after = page.nextAfter;
+  }
+
+  expect(pages).toEqual(["ACME-3", "ACME-2", "ACME-1"]);
+});
+
+it("never moves an issue's updated_at backwards when a caller's clock is behind", async () => {
+  const first = await newIssue("ACME", "Written at 100", NOW + 100);
+  const second = await newIssue("ACME", "Written at 50", NOW + 50);
+
+  // Page one is read before the writes below, as a screen's traversal would be.
+  const page = await projectObject("ACME").listIssues({ limit: 1 });
+
+  expect(page.issues.map((issue) => issue.key)).toEqual([first.issue.key]);
+  expect(page.nextAfter).toEqual({ updatedAt: NOW + 100, number: first.issue.number });
+
+  // A caller whose clock is behind cannot pull the issue below the cursor it has already passed…
+  const updated = await projectObject("ACME").updateIssue(NOW + 10, {
+    number: first.issue.number,
+    title: "Retitled with a clock behind",
+    by: "owner",
+    requestId: uuid(),
+  });
+
+  expect(updated.issue).toMatchObject({
+    title: "Retitled with a clock behind",
+    updatedAt: NOW + 100,
+  });
+
+  // …and a comment from the same behind clock leaves the issue where it was, while the comment
+  // keeps the moment its writer reported: a thread is ordered by id, not by time.
+  await newComment("ACME", first.issue.number, "Behind", NOW + 5);
+
+  await expect(
+    projectObject("ACME").getIssue({ number: first.issue.number }),
+  ).resolves.toMatchObject({
+    issue: { updatedAt: NOW + 100 },
+    comments: [{ body: "Behind", createdAt: NOW + 5 }],
+  });
+
+  // The traversal in progress does not see the already-read issue again.
+  const rest = await projectObject("ACME").listIssues({
+    after: page.nextAfter ?? undefined,
+    limit: 10,
+  });
+
+  expect(rest.issues.map((issue) => issue.key)).toEqual([second.issue.key]);
+});
+
 it("orders a traversal by activity, so a commented issue moves above the cursor", async () => {
   // The list a screen reads is a LIVE activity list: an issue that gains a comment between two
   // pages moves to the top, so the rest of that traversal does not return it — it is above the
@@ -524,12 +608,26 @@ it("applies a rename's sync in revision order, so a delayed one cannot undo a ne
 
   expect((await newIssue("ACME", "After both renames", NOW + 5)).issue.key).toBe("NOVA-1");
 
-  // A sync naming a revision below 1, or no revision at all, is refused by field name.
+  // A sync naming a revision below 1, or no revision at all, is refused by field name; so is a
+  // code the directory could never have handed out.
   await expect(
     call(projectObjectName("ACME"), (object) =>
       object.setCode(NOW, { code: "ZENO", revision: 0, requestId: uuid() }),
     ),
   ).rejects.toThrow(/failed: revision/);
+
+  for (const code of ["GEN", "AB", "A1B"])
+    await expect(
+      call(projectObjectName("ACME"), (object) =>
+        object.setCode(NOW, { code, revision: 3, requestId: uuid() }),
+      ),
+    ).rejects.toThrow(/failed: code/);
+
+  // None of those refusals moved the code the object answers under, or its revision.
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({
+    code: "NOVA",
+    codeRevision: 2,
+  });
 
   // SAFETY: what the RPC receives is a JSON body, so a sync without a revision is a body a broken
   // caller can send.
