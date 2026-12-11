@@ -815,6 +815,17 @@ export type CoordinationDeps = {
   /** Whether a session may reach sessions outside its own family: those started from the web app. */
   reachesAll?: (id: ConversationId) => Promise<boolean>;
   /**
+   * Link the session a successful spawn named an issue for, or say why it could not. Called only
+   * after the child exists, and never allowed to fail the spawn: the issue is metadata on the
+   * child, and the answer says whether it was written.
+   */
+  issueLink?: (input: {
+    parent: ConversationId;
+    issue: string;
+    child: string;
+    requestId: string;
+  }) => Promise<{ linked: boolean; reason?: string }>;
+  /**
    * The session `id` names, when it is one `owner` created itself in an object of its own — a web
    * start, recorded by `home:` and `session-origin:` and no `child-parent:` — as the canonical
    * public id, or undefined. `send` asks it on a miss, so a sender that may reach every session can
@@ -1045,6 +1056,13 @@ const SPAWN_TASK_PARAMETERS = obj({
     oneOf(["ask", "code", "scratch"], {
       description:
         "'code' (default) can edit files and open PRs; 'ask' is read-only; 'scratch' has no repository.",
+    }),
+  ),
+  issue: opt(
+    str({
+      maxLength: 32,
+      description:
+        "Optional issue key (e.g. ACME-12) in this session's own project; the spawned session is linked to it when the tracker accepts it.",
     }),
   ),
 });
@@ -2761,8 +2779,32 @@ export class Coordination {
 
           if (!result.ok) return text(result.error);
 
+          const linked =
+            input.issue === undefined
+              ? undefined
+              : await this.deps
+                  .issueLink?.({
+                    parent: api.conversationId,
+                    issue: input.issue,
+                    child: result.taskId,
+                    // The spawn's own key is a session id, not a UUID; a fresh one is enough
+                    // because a second link to the same child is already the row's answer.
+                    requestId: crypto.randomUUID(),
+                  })
+                  .catch(() => ({
+                    linked: false,
+                    reason: "the issue tracker is unavailable right now",
+                  }));
+
+          const issueNote =
+            input.issue === undefined
+              ? ""
+              : linked?.linked === true
+                ? `\nIssue: \`${input.issue}\` is linked to this session.`
+                : `\nIssue: \`${input.issue}\` was not linked (${linked?.reason ?? "the issue tracker is unavailable right now"}); the task itself was created.`;
+
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.${issueNote}`,
           );
         },
       }),

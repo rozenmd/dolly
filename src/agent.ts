@@ -296,6 +296,7 @@ import {
 import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
   ISSUES_TOOL_NAME,
+  issueKeyParts,
   ISSUES_WRITE_ACTIONS,
   IssuesToolDescription,
   IssuesToolInput,
@@ -2831,6 +2832,9 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       ),
     reachesAll: (id) => this.startedFromWeb(id).catch(() => false),
+    // A spawn that names an issue links the new session to it after the child exists; a refusal
+    // or a tracker outage is answered in the tool result and never fails the spawn.
+    issueLink: (input) => this.linkSpawnIssue(input),
     // A session `owner` created itself in an object of its own (a web start): `send` asks this on a
     // miss, so a web-started session here can message one. Only `owner` keeps those records, and a
     // session object answers nothing — there `reachesAll` reads any adopted conversation as
@@ -18674,6 +18678,62 @@ export class Agent extends DurableObject<Env> {
     const aliases = await Promise.all(conversations.map((id) => this.sessionAlias(id)));
 
     return conversations.map((id, index) => aliases[index] ?? String(id));
+  }
+
+  /**
+   * Link a spawned session to the issue its `spawn_task` named. This is metadata on a task that
+   * already exists, so it returns a reason instead of throwing: the same access rule as the issues
+   * tool (the session gate, the read-only veto, one `issuesAccess`), and the key must name the
+   * session's own writable project. One `getIssue` proves the number exists, then one `linkSession`
+   * writes it; a replay uses the spawn's task id, so it links once.
+   */
+  private async linkSpawnIssue(input: {
+    parent: ConversationId;
+    issue: string;
+    child: string;
+    requestId: string;
+  }): Promise<{ linked: boolean; reason?: string }> {
+    const parts = issueKeyParts(input.issue);
+
+    if (parts === undefined) return { linked: false, reason: "expected an issue key like ACME-12" };
+
+    try {
+      const actor = await this.issuesActor(input.parent);
+
+      if (actor === undefined || !actor.canRead)
+        return { linked: false, reason: ISSUES_READ_REFUSAL };
+
+      if (await this.isReadOnly(input.parent))
+        return { linked: false, reason: ISSUES_READ_ONLY_REFUSAL };
+
+      const directory = this.env.PROJECTS.getByName(DIRECTORY);
+
+      const access = await directory.issuesAccess({
+        actor: actor.id,
+        ancestors: [...actor.ancestors],
+        write: true,
+      });
+
+      if (!access.enabled) return { linked: false, reason: ISSUES_OFF };
+
+      if (access.code !== parts.code)
+        return {
+          linked: false,
+          reason: `\`${parts.code}\` is not this session's project; writes go to \`${access.code}\``,
+        };
+
+      await this.env.PROJECTS.getByName(access.objectName).linkSession(Date.now(), {
+        number: parts.number,
+        session: input.child,
+        requestId: input.requestId,
+      });
+
+      return { linked: true };
+    } catch (cause) {
+      console.warn("issues_spawn_link_failed", exceptionDetails(cause).message);
+
+      return { linked: false, reason: ISSUES_UNAVAILABLE };
+    }
   }
 
   /**

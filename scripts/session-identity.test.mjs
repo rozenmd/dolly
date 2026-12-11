@@ -354,6 +354,7 @@ const TRACKER_NO_IDENTITY = {
   listIssues: "reads a page of issues",
   linkPull: "the link names a pull request, not a caller",
   unlinkPull: "the link names a pull request, not a caller",
+  linkSession: "the link names a child session, not the caller",
 };
 
 /** `actor.id` where `actor` is bound from `await this.issuesActor(` earlier in the same member. */

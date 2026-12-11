@@ -15,6 +15,18 @@ import * as Schema from "effect/Schema";
 
 export const ISSUES_TOOL_NAME = "issues";
 
+/** The key a spawn may name: a project code, a hyphen and one positive issue number. */
+const ISSUE_KEY = /^([A-Za-z]{3,6})-([1-9][0-9]*)$/;
+
+/** `ACME-12` as the code and number the tracker names, or undefined for anything else. */
+export function issueKeyParts(key: string): { code: string; number: number } | undefined {
+  const match = ISSUE_KEY.exec(key.trim());
+
+  if (match === null) return undefined;
+
+  return { code: match[1]!.toUpperCase(), number: parseInt(match[2]!, 10) };
+}
+
 export const IssuesToolDescription =
   "Read and update the built-in issue tracker: projects, issues, comments, epics and linked pull requests. Actions: projects, list, get, create, update, comment, link_pull, unlink_pull, epic_create, epic_update. Writes land in the session's own project (membership is resolved by the tracker, not by this tool) and need a UUID requestId; a retry with the same id returns the same answer. Text is redacted before it is stored.";
 
