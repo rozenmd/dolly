@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { NewSession } from "../src/models";
-import { mockFetch, titleResponse } from "./titles";
+import { mockFetch } from "./titles";
 import { scripted } from "./parity";
 import { headers, signIn } from "./session";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
@@ -1225,12 +1225,8 @@ it("starts the worker it spawns on the orchestrator's worker model, not its own"
       new Uint8Array(await new Response(init?.body).arrayBuffer()),
     );
 
-    // A session's own automatic title one-shot carries neither session's prompt, so it is counted
-    // here only if it is answered as what it is rather than falling through to the worker's branch.
-    const titled = await titleResponse(input, init);
-
-    if (titled !== undefined) return titled;
-
+    // `mockFetch` answers a session's automatic title one-shot before this callback, so a title
+    // request is never counted here: every request that reaches this point is one of the two runs.
     const model = /"model":"([^"]+)"/.exec(body)?.[1] ?? "no model in the request";
 
     if (!body.includes("You are an orchestrator")) {
