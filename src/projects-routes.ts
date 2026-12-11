@@ -8,21 +8,32 @@ import { DIRECTORY, isProjectCode, isProjectObjectName, type IssueStatus } from 
 import type { Env } from "./env";
 
 /**
- * The issue tracker's read API: `GET /api/projects…`, the first thing that calls the `Projects`
- * objects (src/projects.ts).
+ * The issue tracker's HTTP API: `GET /api/projects…` reads it and `POST`/`PATCH`/`PUT` writes it,
+ * the only callers of the `Projects` objects (src/projects.ts).
  *
- * Every route is read-only. It reads the directory object named `projects` and, through the
- * directory's `resolve`, one `project-<CODE>` object; nothing here creates, updates or archives a
- * project, an issue, a comment or a link. `owner` is not on the path at all: the switch that turns
- * these routes on lives in the directory's own `meta` table, so a tracker request costs `owner`
- * nothing, and `Projects` is called directly for everything a route answers.
+ * It reads the directory object named `projects` and, through the directory's `resolve`, one
+ * `project-<CODE>` object. `owner` is not on the path at all: the switch that turns the tracker's
+ * routes on lives in the directory's own `meta` table, so a tracker request costs `owner` nothing,
+ * and `Projects` is called directly for everything a route answers.
  *
  * Off, the tracker does not exist: every path under `/api/projects` answers exactly what a path the
  * Worker does not know answers, after one read-only call on the directory and none at all on a
- * `project-<CODE>` object. On, a bad code, number, cursor, status or limit is a 400 answered before
- * any object is asked, a missing project or issue is a 404, and an object that cannot answer (a
- * storage failure, or an object still running a previous version for a few minutes after a deploy)
- * is a 503 — never a 500, and never a stack.
+ * `project-<CODE>` object. The two `/api/settings/projects` routes are the exception — they answer
+ * whether the tracker is on or off while it is off, because they are how it gets turned on. On, a
+ * bad code, number, cursor, status, limit or body is a 400, a missing project or issue is a 404, a
+ * code or request id that already belongs to something else is a 409, and an object that cannot
+ * answer (a storage failure, or an object still running a previous version for a few minutes after
+ * a deploy) is a 503 — never a 500, and never a stack.
+ *
+ * Writes are idempotent: every one names a client-made `requestId`, which the object's own request
+ * log turns into one write and one answer however many times the request arrives, concurrently
+ * included. The author of a write (and the `by` of a status change) is never read from the body:
+ * these routes set it to `OWNER`, the one person the `/api/*` middleware lets in.
+ *
+ * A write body is bounded before it is read: the app's own `/api/*` cap (65,536 bytes, src/index.ts)
+ * refuses a bigger body with a 413 and this file never sees it. The caps on what is stored are the
+ * object's (title 200 characters, description and comment 20,000, project description 4,000), and a
+ * value past one is the object's 400 with its own message.
  *
  * Answers carry stored text exactly as it was stored: no masking, trimming or escaping here. No
  * issue text is logged, either.
@@ -64,6 +75,13 @@ const ARCHIVED_RULE = "Expected archived=1";
 
 /** What a route answers when an object could not answer: a 503, never a 500 with a stack. */
 const UNAVAILABLE = "The issue tracker is unavailable right now";
+
+/**
+ * The author — and the `by` of a status change — every write through these routes is attributed to:
+ * the owner, from the web app. The object keeps the value opaquely and never authenticates it, so
+ * the route is the only place that can say who wrote, and it never reads one from the body.
+ */
+const OWNER = "owner";
 
 /** The directory object: the one call every tracker request starts at. */
 const directory = (c: Context<{ Bindings: Env }>) => c.env.PROJECTS.getByName(DIRECTORY);
@@ -148,6 +166,90 @@ function unreadable(c: Context<{ Bindings: Env }>, operation: string) {
   return c.json({ error: UNAVAILABLE }, 503);
 }
 
+/**
+ * The refusals a write answers with: the object's own message for a 400 or a 409, this route's
+ * words for a 404, and the app's 503 for anything an object cannot answer.
+ */
+type Refused = {
+  readonly ok: false;
+  readonly status: 400 | 404 | 409 | 503;
+  readonly error: string;
+};
+
+/**
+ * The object's refusals for input it cannot use. Every one names the fields that failed, and the
+ * reserved-code refusals are the two that do not carry the `(failed: …)` suffix. The message is the
+ * route's 400: the rules (a code's spelling, a title's length, well-formed text, the three statuses,
+ * the comment a move to `needs you` requires) live in src/projects.ts, so this file never restates
+ * one and a caller reads the object's own words.
+ */
+const INVALID_INPUT = /\(failed: | is a reserved project code$/;
+
+/**
+ * The object's refusals that conflict with something that already exists — a code another project
+ * holds, a code a rename retired, a request id already spent on another kind of call — which the
+ * route answers as a 409, again in the object's words.
+ */
+const CONFLICT = /already exists$|was retired|already answered a `/;
+
+/**
+ * One write on a `Projects` object, classified. The classification is the one difference from
+ * `callProjects`: a write can be refused for its input (400) or for a conflict (409) as well as for
+ * a missing project or issue (404), and only a refusal this file cannot place is the 503 the app
+ * answers when an object is unreachable or still running a previous version.
+ *
+ * The log line names the call and the error, never a request's or an issue's text.
+ */
+async function callWrite<A>(
+  operation: string,
+  run: () => Promise<A>,
+  missing?: string,
+): Promise<{ readonly ok: true; readonly value: A } | Refused> {
+  try {
+    return { ok: true, value: await Effect.runPromise(rpc(operation, run)) };
+  } catch (cause) {
+    const { message } = exceptionDetails(cause);
+
+    // A "… was not found" refusal is the 404 of the route that knows which kind it asked for; a
+    // call with no such kind (the switch) cannot answer 404 at all.
+    if (missing !== undefined && MISSING.test(message))
+      return { ok: false, status: 404, error: missing };
+
+    if (CONFLICT.test(message)) return { ok: false, status: 409, error: message };
+
+    if (INVALID_INPUT.test(message)) return { ok: false, status: 400, error: message };
+
+    console.error("projects_write_failed", operation, message);
+
+    return { ok: false, status: 503, error: UNAVAILABLE };
+  }
+}
+
+/**
+ * A write's body, decoded through the schema that describes it: `none` when the body is empty, is
+ * not JSON at all, or is not the shape the schema names. So a body this file cannot use is the
+ * route's own 400, never a thrown parse and never a 500, and no handler ever sees an unparsed value.
+ * A body bigger than the app's `/api/*` cap never reaches this call (src/index.ts).
+ *
+ * `strict` refuses a field the schema does not name instead of stripping it: the settings body is
+ * the one where a misspelt field must not read as a value the caller did not send.
+ */
+async function readBody<A>(
+  c: Context<{ Bindings: Env }>,
+  schema: Schema.ConstraintDecoder<A>,
+  strict = false,
+): Promise<Option.Option<A>> {
+  try {
+    const decode = strict
+      ? Schema.decodeUnknownOption(schema, { onExcessProperty: "error" })
+      : Schema.decodeUnknownOption(schema);
+
+    return decode(await c.req.json<unknown>());
+  } catch {
+    return Option.none();
+  }
+}
+
 /** The cursor a page names: the object's own keyset position, carried opaquely to the client. */
 const Cursor = Schema.Struct({
   updatedAt: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -215,6 +317,27 @@ export type ProjectView = {
 };
 
 /**
+ * One project as these routes answer it: a row of the list, a created or updated project, and the
+ * record a rename or an archive answered. Its fields are what a `Projects` object stores for a
+ * project, so the same function reads a directory answer and a write's answer.
+ */
+export function projectView(project: {
+  readonly code: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly archivedAt: number | null;
+  readonly createdAt: number;
+}): ProjectView {
+  return {
+    code: project.code,
+    title: project.title,
+    description: project.description,
+    archived: project.archivedAt !== null,
+    createdAt: project.createdAt,
+  };
+}
+
+/**
  * The projects in a decoded list answer, with archived ones filtered out unless they were asked
  * for.
  *
@@ -228,13 +351,7 @@ export function projectViews(
 ): ProjectView[] {
   return answer.projects
     .filter((project) => includeArchived || project.archivedAt === null)
-    .map((project) => ({
-      code: project.code,
-      title: project.title,
-      description: project.description,
-      archived: project.archivedAt !== null,
-      createdAt: project.createdAt,
-    }));
+    .map(projectView);
 }
 
 /** The counts a project's header shows, as the project object answers them. */
@@ -443,6 +560,13 @@ function issuePageQuery(c: Context<{ Bindings: Env }>):
   };
 }
 
+/** The issue number a path names, or undefined when it is not one these routes accept. */
+function issueNumberParam(value: string): number | undefined {
+  const number = NUMBER_PARAM.test(value) ? Number(value) : Number.NaN;
+
+  return Number.isSafeInteger(number) && number >= 1 ? number : undefined;
+}
+
 /**
  * `GET /api/projects`: every project, and an archived one only when `?archived=1` asks for it.
  *
@@ -544,10 +668,9 @@ projectsRoutes.get("/api/projects/:code/issues/:number", async (c) => {
 
   if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
 
-  const issueNumber = NUMBER_PARAM.test(number) ? Number(number) : Number.NaN;
+  const issueNumber = issueNumberParam(number);
 
-  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1)
-    return c.json({ error: NUMBER_RULE }, 400);
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
 
   const project = await resolveProject(c, code);
 
@@ -575,4 +698,542 @@ projectsRoutes.get("/api/projects/:code/issues/:number", async (c) => {
     pulls: answered.pulls,
     nextCommentId: answered.nextCommentId,
   });
+});
+
+/** The tracker's switch as the directory holds it, and as its two routes answer it. */
+const SettingsAnswer = Schema.Struct({ enabled: Schema.Boolean });
+
+/** What `PUT /api/settings/projects` answers when its body is not exactly `{ enabled: boolean }`. */
+const SETTINGS_RULE = "Expected { enabled: boolean }";
+
+/** The settings body, read strictly, is the answer's own shape: exactly one field, `enabled`. */
+
+/** The switch from one directory call: its value, or the refusal the route answers. */
+async function currentSetting(
+  c: Context<{ Bindings: Env }>,
+): Promise<{ readonly ok: true; readonly enabled: boolean } | Refused> {
+  const read = await callWrite("projects.settings", () => directory(c).settings());
+
+  if (!read.ok) return read;
+
+  const decoded = Schema.decodeUnknownOption(SettingsAnswer)(read.value);
+
+  if (Option.isNone(decoded)) {
+    console.error("projects_answer_unreadable", "projects.settings");
+
+    return { ok: false, status: 503, error: UNAVAILABLE };
+  }
+
+  return { ok: true, enabled: decoded.value.enabled };
+}
+
+/**
+ * `GET /api/settings/projects`: whether the tracker is on, and the one answer that works while it is
+ * off — this and the PUT are how it gets turned on, so neither is gated by the switch the way every
+ * `/api/projects…` route is.
+ *
+ * One read-only call on the directory and none on a project object. An object that cannot answer (a
+ * storage failure, or one still running the previous version, which has no `settings` at all) is a
+ * clean 503: unlike the tracker's own routes, this one must not report "off" when it cannot tell.
+ */
+projectsRoutes.get("/api/settings/projects", async (c) => {
+  const setting = await currentSetting(c);
+
+  if (!setting.ok) return c.json({ error: setting.error }, setting.status);
+
+  return c.json({ enabled: setting.enabled });
+});
+
+/**
+ * `PUT /api/settings/projects`: turn the tracker's routes on or off, and the only way to change the
+ * switch.
+ *
+ * Turning it ON also creates the general project (`GEN`) once, so the first screen of a tracker
+ * nobody has written to yet is never empty. It is asked only on the transition from off to on: a
+ * repeated PUT answers the switch without claiming another request id, and `ensureGeneralProject`
+ * answers the project it finds rather than minting a second one. `GEN` is filed before the switch
+ * says on, so an ensure that fails leaves the tracker off and the request retryable.
+ *
+ * Calls: two on the directory (the switch, the write) and a third (`ensureGeneralProject`) only when
+ * this request turns it on; none on a project object.
+ */
+projectsRoutes.put("/api/settings/projects", async (c) => {
+  const wanted = await readBody(c, SettingsAnswer, true);
+
+  if (Option.isNone(wanted)) return c.json({ error: SETTINGS_RULE }, 400);
+
+  const setting = await currentSetting(c);
+
+  if (!setting.ok) return c.json({ error: setting.error }, setting.status);
+
+  if (wanted.value.enabled && !setting.enabled) {
+    const general = await callWrite("projects.ensureGeneral", () =>
+      directory(c).ensureGeneralProject(Date.now(), {
+        requestId: crypto.randomUUID(),
+        ownerSession: OWNER,
+      }),
+    );
+
+    if (!general.ok) return c.json({ error: general.error }, general.status);
+  }
+
+  const saved = await callWrite("projects.setSettings", () =>
+    directory(c).setSettings({ enabled: wanted.value.enabled }),
+  );
+
+  if (!saved.ok) return c.json({ error: saved.error }, saved.status);
+
+  const decoded = Schema.decodeUnknownOption(SettingsAnswer)(saved.value);
+
+  if (Option.isNone(decoded)) return unreadable(c, "projects.setSettings");
+
+  return c.json({ enabled: decoded.value.enabled });
+});
+
+/** A created or updated project, as the directory answers it. Exported so a test pins the skew cases. */
+export const ProjectAnswer = Schema.Struct({ project: AnsweredProject });
+
+/**
+ * A rename's answer: the project as the directory now holds it — with the object that holds its
+ * data, which the route needs for the second, idempotent `setCode` call — and the revision that call
+ * carries. Step 2's `renameProjectCode` answers both, so this decodes the deployed code's answer and
+ * refuses one it cannot use as the app's 503.
+ */
+export const RenameAnswer = Schema.Struct({
+  project: Schema.Struct({ ...AnsweredProject.fields, objectName: Schema.String }),
+  codeRevision: Schema.Finite,
+});
+
+const CREATE_PROJECT_RULE =
+  "Expected { code: string, title: string, description?: string, requestId: UUID }";
+
+/**
+ * A project create's body: the shape of it. What the code, title and description must BE (the
+ * code's spelling, a reserved code, the 200 and 4,000 character caps, well-formed text) is the
+ * object's, and its refusal is the route's 400.
+ */
+const CreateProjectBody = Schema.Struct({
+  code: Schema.String,
+  title: Schema.String,
+  description: Schema.optional(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const UPDATE_PROJECT_RULE =
+  "Expected { title?: string, description?: string or null (null clears it), requestId: UUID }";
+
+/** A project update: both fields optional, so a call that changes nothing is a no-op answer. */
+const UpdateProjectBody = Schema.Struct({
+  title: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const REQUEST_RULE = "Expected { requestId: UUID }";
+
+/** The body of a call that changes no field of a project: archive and unarchive. */
+const RequestBody = Schema.Struct({ requestId: Schema.String.check(Schema.isUUID()) });
+
+const RENAME_RULE = "Expected { newCode: string, requestId: UUID }";
+
+const RenameBody = Schema.Struct({
+  newCode: Schema.String,
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const CREATE_ISSUE_RULE =
+  "Expected { title: string, description?: string, status?: `needs you` | `in review` | `done`, epic?: positive integer, requestId: UUID }";
+
+/** An issue's create body; `epic` is the object's `epicNumber`. */
+const CreateIssueBody = Schema.Struct({
+  title: Schema.String,
+  description: Schema.optional(Schema.String),
+  /** The stored spelling a record answers with, not the query's `needs-you`. */
+  status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
+  epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const UPDATE_ISSUE_RULE =
+  "Expected { title?: string, description?: string or null (null clears it), status?: `needs you` | `in review` | `done`, comment?: string, requestId: UUID }";
+
+/**
+ * An issue update. A move to `needs you` needs a `comment` in the same call — the object's one
+ * transition that has to explain itself — and this route neither restates that rule nor writes one
+ * on the caller's behalf: the object refuses the move and its message is the 400.
+ */
+const UpdateIssueBody = Schema.Struct({
+  title: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
+  comment: Schema.optional(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const COMMENT_RULE = "Expected { text: string, requestId: UUID }";
+
+/** A comment's body: the API's `text` is the object's `body`. */
+const CommentBody = Schema.Struct({
+  text: Schema.String,
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+/** A created issue, an updated one with the comment it may have written, and one comment. */
+const IssueAnswer = Schema.Struct({ issue: AnsweredIssue });
+
+const IssueUpdateAnswer = Schema.Struct({
+  issue: AnsweredIssue,
+  comment: Schema.NullOr(AnsweredComment),
+});
+
+const CommentAnswer = Schema.Struct({ comment: AnsweredComment });
+
+/**
+ * `POST /api/projects`: claim a code for a new project.
+ *
+ * One write on the directory, after the switch: the row and the answer's request id are one
+ * transaction there, so a retried request — the same `requestId` whatever its body now says — gets
+ * the answer the first call wrote and never a second project. A code another project holds, or one
+ * a rename retired, is the object's 409; a code that is not 3 to 6 letters, or is reserved, is its
+ * 400. Nothing is created in the project's own object here: its tables are made by its first call.
+ *
+ * Calls: two on the directory (the switch, the create) and none on a project object.
+ */
+projectsRoutes.post("/api/projects", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const input = await readBody(c, CreateProjectBody);
+
+  if (Option.isNone(input)) return c.json({ error: CREATE_PROJECT_RULE }, 400);
+
+  const write = await callWrite("projects.create", () =>
+    directory(c).createProject(Date.now(), {
+      code: input.value.code,
+      title: input.value.title,
+      ...(input.value.description !== undefined && { description: input.value.description }),
+      requestId: input.value.requestId,
+    }),
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "projects.create");
+
+  return c.json({ project: projectView(answer.value.project) }, 201);
+});
+
+/**
+ * `PATCH /api/projects/:code`: change a project's title, its description (`null` clears it), or
+ * both. Its code is what `/rename` changes and the two are deliberately separate calls; a call that
+ * changes nothing is a no-op answer, not an error, and still claims its request id.
+ *
+ * The code may be one a rename retired: the directory resolves an alias, so an old URL keeps
+ * working and the answer names the code to use now.
+ *
+ * Calls: two on the directory (the switch, the update) and none on a project object.
+ */
+projectsRoutes.patch("/api/projects/:code", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, UpdateProjectBody);
+
+  if (Option.isNone(input)) return c.json({ error: UPDATE_PROJECT_RULE }, 400);
+
+  const write = await callWrite(
+    "projects.update",
+    () =>
+      directory(c).updateProject(Date.now(), {
+        code,
+        ...(input.value.title !== undefined && { title: input.value.title }),
+        ...(input.value.description !== undefined && { description: input.value.description }),
+        requestId: input.value.requestId,
+      }),
+    "Project not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "projects.update");
+
+  return c.json({ project: projectView(answer.value.project) });
+});
+
+/**
+ * `POST /api/projects/:code/archive` and `/unarchive`: hide a project from the tray, or show it
+ * again. Archiving hides a project; it does not close its tracker, so an archived project's issues
+ * stay readable and writable.
+ *
+ * Both are the directory's own idempotent write — archiving an archived project keeps the moment it
+ * happened, unarchiving a live one keeps it live — so each answers the row as it stands.
+ *
+ * Calls: two on the directory (the switch, the write) and none on a project object.
+ */
+async function setArchived(c: Context<{ Bindings: Env }>, archive: boolean) {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (code === undefined || !isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, RequestBody);
+
+  if (Option.isNone(input)) return c.json({ error: REQUEST_RULE }, 400);
+
+  const operation = archive ? "projects.archive" : "projects.unarchive";
+  const request = { code, requestId: input.value.requestId };
+
+  const write = await callWrite(
+    operation,
+    () =>
+      archive
+        ? directory(c).archiveProject(Date.now(), request)
+        : directory(c).unarchiveProject(Date.now(), request),
+    "Project not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, operation);
+
+  return c.json({ project: projectView(answer.value.project) });
+}
+
+projectsRoutes.post("/api/projects/:code/archive", (c) => setArchived(c, true));
+
+projectsRoutes.post("/api/projects/:code/unarchive", (c) => setArchived(c, false));
+
+/**
+ * `POST /api/projects/:code/rename`: give a project a new code without moving a byte of its data.
+ * Numbers, comments and links stay with the object; only the visible id moves, and every retired
+ * code keeps resolving to the project (`ACME-12` is `ZENO-12`).
+ *
+ * A rename is two calls in the objects: the directory's own, and the `setCode` that tells the
+ * project object which code it now answers under, carrying the revision the rename answered so a
+ * delayed sync cannot undo a newer rename. The project object's display code is not what this API
+ * answers with — every id here comes from the directory — but a lost sync would leave the object
+ * describing itself under the retired code, so the route makes it. A rename to the code the project
+ * already has answers revision 0 and has nothing to sync.
+ *
+ * Calls: two on the directory (the switch, the rename) and one on the project object (`setCode`)
+ * when the answer's revision is 1 or more; none when there is nothing to sync.
+ */
+projectsRoutes.post("/api/projects/:code/rename", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, RenameBody);
+
+  if (Option.isNone(input)) return c.json({ error: RENAME_RULE }, 400);
+
+  const write = await callWrite(
+    "projects.rename",
+    () =>
+      directory(c).renameProjectCode(Date.now(), {
+        code,
+        newCode: input.value.newCode,
+        requestId: input.value.requestId,
+      }),
+    "Project not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(RenameAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "projects.rename");
+
+  const renamed = answer.value.project;
+
+  if (answer.value.codeRevision >= 1) {
+    // An answer this build cannot use never reaches an object: a name that is not a project object
+    // would read some other project's data, and a code a sync could not carry is not one.
+    if (!isProjectCode(renamed.code) || !isProjectObjectName(renamed.objectName))
+      return unreadable(c, "projects.rename");
+
+    const synced = await callWrite("projects.setCode", () =>
+      c.env.PROJECTS.getByName(renamed.objectName).setCode(Date.now(), {
+        code: renamed.code,
+        revision: answer.value.codeRevision,
+        // The caller's own id: a retried rename replays in the directory and replays here too,
+        // rather than recording a second sync.
+        requestId: input.value.requestId,
+      }),
+    );
+
+    // The rename itself is done and would replay from the directory; a sync that failed is still
+    // an object that could not answer, so the route says so and a retry converges on both.
+    if (!synced.ok) return c.json({ error: synced.error }, synced.status);
+  }
+
+  return c.json({ project: projectView(renamed) });
+});
+
+/**
+ * `POST /api/projects/:code/issues`: open an issue in a project.
+ *
+ * The project is resolved through the directory first, so a retired code still finds its issues and
+ * every id in the answer is built from the code the directory uses now (never from the copy the
+ * project object keeps for display). The author is the route's `OWNER`, never a field of the body.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object (`createIssue`).
+ */
+projectsRoutes.post("/api/projects/:code/issues", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, CreateIssueBody);
+
+  if (Option.isNone(input)) return c.json({ error: CREATE_ISSUE_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.create",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).createIssue(Date.now(), {
+        title: input.value.title,
+        ...(input.value.description !== undefined && { description: input.value.description }),
+        ...(input.value.status !== undefined && { status: input.value.status }),
+        ...(input.value.epic !== undefined && { epicNumber: input.value.epic }),
+        author: OWNER,
+        requestId: input.value.requestId,
+      }),
+    "Epic not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(IssueAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.create");
+
+  return c.json(
+    { code: project.value.code, issue: issueView(answer.value.issue, project.value.code) },
+    201,
+  );
+});
+
+/**
+ * `PATCH /api/projects/:code/issues/:number`: change an issue's title, description (`null` clears
+ * it) or status, and say why in the same call when the new status is `needs you`.
+ *
+ * The `by` a status change records is the route's `OWNER`. The comment the move to `needs you`
+ * requires is the object's rule: this route passes `comment` through and answers the object's 400
+ * when it is missing, so the rule exists in one place. The answer carries the issue and the comment
+ * the call wrote, if it wrote one.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object (`updateIssue`).
+ */
+projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, UpdateIssueBody);
+
+  if (Option.isNone(input)) return c.json({ error: UPDATE_ISSUE_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.update",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).updateIssue(Date.now(), {
+        number: issueNumber,
+        ...(input.value.title !== undefined && { title: input.value.title }),
+        ...(input.value.description !== undefined && { description: input.value.description }),
+        ...(input.value.status !== undefined && { status: input.value.status }),
+        ...(input.value.comment !== undefined && { comment: input.value.comment }),
+        by: OWNER,
+        requestId: input.value.requestId,
+      }),
+    "Issue not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(IssueUpdateAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.update");
+
+  return c.json({
+    code: project.value.code,
+    issue: issueView(answer.value.issue, project.value.code),
+    comment: answer.value.comment,
+  });
+});
+
+/**
+ * `POST /api/projects/:code/issues/:number/comments`: say something on an issue, which also makes
+ * the issue the most recently active in its project.
+ *
+ * The API's `text` is the object's `body`, and the author is the route's `OWNER`.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object (`addComment`).
+ */
+projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, CommentBody);
+
+  if (Option.isNone(input)) return c.json({ error: COMMENT_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.comment",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).addComment(Date.now(), {
+        itemKind: "issue",
+        itemNumber: issueNumber,
+        body: input.value.text,
+        author: OWNER,
+        requestId: input.value.requestId,
+      }),
+    "Issue not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(CommentAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.comment");
+
+  return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
 });
