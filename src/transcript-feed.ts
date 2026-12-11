@@ -219,7 +219,13 @@ export function feedBatch(input: {
       role: row.role,
       kind: row.kind,
       text: row.text,
-      ...(row.tool !== undefined && { tool: row.tool }),
+      // A tool name only when the index has one to name. The OpenAI Completions adapter (OpenCode
+      // Go's path) defaults a streamed call's name to the empty string when its deltas supply none,
+      // and Pi can persist such a call as unavailable; `entryParts` still indexes it, with the
+      // arguments as its text. `SearchPushInput` requires `tool` to be absent or nonempty, so
+      // forwarding `""` would have the shard refuse the whole push — the same body on every retry
+      // and after every restart, stranding this part and every part after it for the session's life.
+      ...(row.tool !== undefined && row.tool !== "" && { tool: row.tool }),
       ...(row.at !== undefined && { at: row.at }),
     };
 

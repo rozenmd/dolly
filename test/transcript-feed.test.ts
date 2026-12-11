@@ -20,6 +20,7 @@ import {
   type FeedStuck,
 } from "../src/transcript-feed";
 import {
+  SearchPushInput,
   SearchQueryAnswerSchema,
   SearchStatsAnswerSchema,
   type SearchPushAnswer,
@@ -391,6 +392,28 @@ it("stops a push at the code-unit budget, and always carries one maximum part", 
 
   expect(maximum?.push.parts[0]?.text).toHaveLength(32_011);
 
+  // A tool name only when the index has one: the OpenAI Completions adapter can persist a streamed
+  // call with an empty name, and the shard's schema refuses a part whose `tool` is `""` — the whole
+  // push, on every retry and after every restart. So the part keeps its text and its sequence and
+  // drops the empty name, and the body the shard is asked to accept still decodes.
+  const unnamed = feedBatch({
+    session: "k3n8m2v7q5x1q2w3",
+    cursor: FEED_START,
+    rows: [row(1, '{"path":"src/agent.ts"}', { role: "assistant", kind: "toolCall", tool: "" })],
+  });
+
+  expect(unnamed?.push.parts[0]).toEqual({
+    seq: 1,
+    entry: 1,
+    role: "assistant",
+    kind: "toolCall",
+    text: '{"path":"src/agent.ts"}',
+  });
+  expect(unnamed?.push.parts[0]).not.toHaveProperty("tool");
+  expect(Schema.decodeUnknownSync(SearchPushInput)(unnamed?.push)).toMatchObject({
+    parts: [{ seq: 1, text: '{"path":"src/agent.ts"}' }],
+  });
+
   // And the first row of a push is taken whatever its size: a push that could carry nothing would
   // be refused for ever, so nothing the index could hold is ever stuck behind the budget.
   const single = feedBatch({
@@ -453,6 +476,33 @@ it("pushes a turn's indexed parts to the shard, where a query and the counters f
   });
   expect((await shardRows()).map((stored) => stored.seq)).toEqual([1, 2]);
 }, 40_000);
+
+it("pushes a row whose tool call has no name, instead of stranding the feed on it", async () => {
+  const { publicId, name, stub } = spawned();
+  const adopted = await adopt(stub, publicId, SHARD);
+
+  // The shape the Completions adapter can persist: a tool call whose streamed deltas carried no name,
+  // so the index holds the empty string and the arguments as the part's text.
+  await runInDurableObject(home(name), (_, state) => {
+    state.storage.sql.exec(
+      `INSERT INTO app_transcript_text (entry_id, seq, conversation_id, role, kind, tool, at, text)
+       VALUES (1, 1, ?, 'assistant', 'toolCall', '', NULL, '{"path":"src/agent.ts"}')`,
+      Number(adopted.conversationId),
+    );
+  });
+
+  const pushes = vi.spyOn(TranscriptSearch.prototype, "push");
+
+  await runInDurableObject(home(name), (agent) => agent["feedTranscript"]());
+
+  // The shard took it: the part is stored, no refusal, no give-up marker, and the feed's cursor moved
+  // past the row — so every part after it is reachable too.
+  expect(pushes).toHaveBeenCalledTimes(1);
+  expect(pushes.mock.calls[0]![0].parts[0]).not.toHaveProperty("tool");
+  expect(await shardRows()).toMatchObject([{ session: publicId, seq: 1, role: "assistant" }]);
+  expect(await stored(name, FEED_CURSOR_KEY)).toMatchObject({ pushed: 1 });
+  expect(await stored(name, FEED_STUCK_KEY)).toBeUndefined();
+}, 60_000);
 
 it("names the session by this object's own stored id, never by anything in the turn", async () => {
   mockFetch(async () => answer("Fine"));

@@ -2433,6 +2433,12 @@ export class Agent extends DurableObject<Env> {
   /** Refusals of the same position in a row, and the give-up record once there have been enough. */
   private feedRefusals = 0;
   private feedStuck: FeedStuck | undefined;
+  /**
+   * A turn's local index pass failed, so it wrote no rows: the alarm indexes again from the index's
+   * own watermark before it pushes (see `retryFeedIndex`). In memory on purpose — the next turn's own
+   * pass resumes from the same watermark, so an eviction costs a delay, not a part.
+   */
+  private feedIndexRetry = false;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
   private factsGraph?: AbortController | undefined;
   private factsRunning: boolean | undefined;
@@ -5027,9 +5033,13 @@ export class Agent extends DurableObject<Env> {
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: plan.parent,
       [childBranchKey(publicId)]: branchesOf(publicId, config),
-      // The same record the web creation writes, in the same put as this claim: written once when the
-      // session is created, and rewritten on a retry with the very name its claim stored.
-      ...(searchShard !== undefined && { [searchShardKey(publicId)]: searchShard }),
+      // The same record the web creation writes, in the same put as this claim, and only in the put
+      // that first claims the session: a retry re-finds its claim and rewrites the claim, its parent
+      // and its branches — never this record, whose name it keeps in the claim's own copy above.
+      ...(recorded === undefined &&
+        searchShard !== undefined && {
+          [searchShardKey(publicId)]: searchShard,
+        }),
       [HOMES_KEY]: true,
     });
 
@@ -7908,6 +7918,46 @@ export class Agent extends DurableObject<Env> {
     return local === undefined ? undefined : { local, pushed: watermark };
   }
 
+  /**
+   * A turn's local index pass failed — a secrets read that rejected, a storage fault — so it wrote no
+   * rows at all. For a session with a search object that is not "nothing new": the feed reads an empty
+   * backlog, arms nothing, and the turn's text would wait for another turn to be indexed. The failure
+   * is kept, and the alarm indexes again from the index's own watermark before it pushes; the same
+   * back-off a rejected push uses bounds it. Nothing is stored.
+   */
+  private async retryFeedIndex(cause: unknown) {
+    this.feedIndexRetry = true;
+
+    await this.retryFeed(cause);
+  }
+
+  /**
+   * The alarm's feed pass: first, a local index pass that failed is tried again from its own
+   * watermark — a pass that succeeds now writes the rows the failed one never wrote, and the feed
+   * below pushes them. A pass with no index retry pending is the feed's own pass, unchanged. A second
+   * failure stays pending and is retried at the next deadline rather than dropped.
+   */
+  private async feedRetry(): Promise<void> {
+    if (this.feedIndexRetry) {
+      const conversation = this.adopted?.conversation;
+
+      this.feedIndexRetry = false;
+
+      if (conversation !== undefined)
+        try {
+          await this.transcripts.index(conversation);
+        } catch (cause) {
+          this.feedIndexRetry = true;
+
+          await this.retryFeed(cause);
+
+          return;
+        }
+    }
+
+    await this.feedTranscript();
+  }
+
   /** A rejected push: the cursor stays, the failure backs off, and the alarm retries it. */
   private async retryFeed(cause?: unknown) {
     this.feedFailures += 1;
@@ -10027,16 +10077,20 @@ export class Agent extends DurableObject<Env> {
             // what it did before: with no shard the check below is one comparison on the adoption
             // record already in memory, and no storage read, no statement, no call and no alarm.
 
-            const indexed = this.transcripts
-              .index(api.conversationId)
-              .catch((error) => console.warn("transcripts.index", error));
+            const assigned = this.role === "session" && this.adopted?.shard !== undefined;
+            const indexed = this.transcripts.index(api.conversationId);
 
             this.ctx.waitUntil(
-              this.role === "session" && this.adopted?.shard !== undefined
+              assigned
                 ? indexed
+                    // A local pass that failed wrote no rows at all, so the feed would read an empty
+                    // backlog and arm nothing: this session's text would wait for another turn. For a
+                    // session with a search object the alarm indexes again from the index's own
+                    // watermark, then pushes, which is why the failure is kept rather than logged.
+                    .catch((error) => this.retryFeedIndex(error))
                     .then(() => this.feedTranscript())
                     .catch((error) => console.warn("transcript-feed", error))
-                : indexed,
+                : indexed.catch((error) => console.warn("transcripts.index", error)),
             );
 
             const sandboxes = workspaceSandboxes(state, this.workspaceNameOf(api.conversationId));
@@ -11630,7 +11684,7 @@ export class Agent extends DurableObject<Env> {
           ) {
             this.feedRetryAt = undefined;
             yield* Effect.promise(() =>
-              this.rows.scope("alarm:transcript_feed", () => this.feedTranscript()),
+              this.rows.scope("alarm:transcript_feed", () => this.feedRetry()),
             );
           }
 
