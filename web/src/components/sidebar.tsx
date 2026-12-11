@@ -659,14 +659,9 @@ export function Sidebar({
             <ListBulletIcon />
             <span>Issues</span>
             {issues.count > 0 && (
-              <span
-                className="workspace-worker-count"
-                style={{ marginLeft: "auto" }}
-                aria-label={`${issues.count} ${
-                  issues.count === 1 ? "issue needs" : "issues need"
-                } you`}
-              >
+              <span className="workspace-worker-count" style={{ marginLeft: "auto" }}>
                 {issues.count}
+                <span className="sr-only"> need you</span>
               </span>
             )}
           </Link>

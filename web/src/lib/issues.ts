@@ -231,9 +231,20 @@ export async function readNeedsYou(
   projects: readonly Project[],
   signal?: AbortSignal,
 ): Promise<number> {
-  const pages = await Promise.all(
-    projects.map((project) => readIssuePage(project.code, "needs you", undefined, signal, 1)),
-  );
+  const pages: IssuePage[] = [];
+
+  // Bounded concurrency: a large tracker must not open one request per project at once.
+  for (let index = 0; index < projects.length; index += 4) {
+    const batch = projects.slice(index, index + 4);
+
+    pages.push(
+      ...(await Promise.all(
+        batch.map((project) => readIssuePage(project.code, "needs you", undefined, signal, 1)),
+      )),
+    );
+
+    if (signal?.aborted) break;
+  }
 
   return needsYouTotal(pages);
 }

@@ -49,7 +49,7 @@ function message(cause: unknown, fallback: string) {
  * issue. It loads when the app is signed in and again when the Issues page is visited (the caller
  * does that), and never polls.
  */
-export function useIssueTracker(connected: boolean): IssueTracker {
+export function useIssueTracker(connected: boolean, countVisible: boolean): IssueTracker {
   const [state, setState] = useState<{
     enabled: boolean | undefined;
     projects: readonly Project[];
@@ -81,6 +81,22 @@ export function useIssueTracker(connected: boolean): IssueTracker {
           return;
         }
 
+        // The switch and projects answer first: the page and its picker can start while the
+        // badge's one page per project is still on its way.
+        setState((held) => ({
+          ...held,
+          enabled: true,
+          projects: listed.projects,
+          loading: true,
+          error: "",
+        }));
+
+        if (!countVisible) {
+          setState((held) => ({ ...held, loading: false }));
+
+          return;
+        }
+
         let count = 0;
         let error = "";
 
@@ -107,7 +123,7 @@ export function useIssueTracker(connected: boolean): IssueTracker {
     })();
 
     return () => controller.abort();
-  }, [connected, version]);
+  }, [connected, countVisible, version]);
 
   const reload = useCallback(() => setVersion((value) => value + 1), []);
 
@@ -186,18 +202,26 @@ function writeDoneOpen(open: boolean) {
 export function IssuesView({
   tracker,
   selected,
+  refreshKey = 0,
   onRetry,
 }: {
   tracker: IssueTracker;
   /** The project code the URL names, or "" for all projects. */
   selected: string;
+  /** A write elsewhere bumped this; the list refetches without a skeleton over the rows. */
+  refreshKey?: number;
   onRetry: () => void;
 }) {
   const [view, setView] = useState<View>({ phase: "loading" });
   const [doneOpen, setDoneOpen] = useState(readDoneOpen);
+  const [reloadVersion, setReloadVersion] = useState(0);
   const loads = useRef(0);
   const live = useRef(true);
   const projects = tracker.projects;
+  const projectsKey = projects.map((project) => project.code).join(",");
+  const projectsRef = useRef(projects);
+
+  projectsRef.current = projects;
 
   const effective =
     selected && projects.some((project) => project.code === selected) ? selected : "";
@@ -211,9 +235,8 @@ export function IssuesView({
 
   const load = useCallback(
     async (signal: AbortSignal) => {
-      const chosen = effective
-        ? projects.filter((project) => project.code === effective)
-        : projects;
+      const current = projectsRef.current;
+      const chosen = effective ? current.filter((project) => project.code === effective) : current;
 
       const seq = ++loads.current;
 
@@ -246,7 +269,7 @@ export function IssuesView({
         setView({ phase: "error", message: message(cause, "Could not load issues.") });
       }
     },
-    [effective, projects],
+    [effective, projectsKey, refreshKey],
   );
 
   useEffect(() => {
@@ -257,7 +280,7 @@ export function IssuesView({
     void load(controller.signal);
 
     return () => controller.abort();
-  }, [load, tracker.enabled]);
+  }, [load, tracker.enabled, reloadVersion]);
 
   async function showMore(status: IssueStatus) {
     if (view.phase !== "ready") return;
@@ -377,7 +400,7 @@ export function IssuesView({
   if (view.phase === "error")
     return (
       <div className="issues-view">
-        <IssueAlert message={view.message} onRetry={onRetry} />
+        <IssueAlert message={view.message} onRetry={() => setReloadVersion((held) => held + 1)} />
       </div>
     );
 

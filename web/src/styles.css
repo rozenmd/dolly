@@ -2223,9 +2223,12 @@ code.summary-label {
 .issues-time {
   grid-area: time;
   justify-self: end;
-  color: var(--faint);
+  width: 44px;
+  min-width: 44px;
+  color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
   white-space: nowrap;
 }
 .issues-more {
@@ -2236,7 +2239,11 @@ code.summary-label {
 }
 @media (max-width: 760px) {
   .issues-view {
-    padding: 12px 12px 24px;
+    padding: 24px;
+  }
+  /* The Done caption is the section's control, so it keeps a full-height tap target. */
+  .issues-collapse {
+    min-height: 44px;
   }
   /* Two lines: key and time first, then the title, with the whole row a 44px tap target. */
   .issues-row {
@@ -2246,7 +2253,7 @@ code.summary-label {
     grid-template-columns: auto minmax(0, 1fr) auto;
     height: auto;
     min-height: 44px;
-    padding: 9px 4px;
+    padding: 9px 8px;
     row-gap: 2px;
   }
   .issues-project {

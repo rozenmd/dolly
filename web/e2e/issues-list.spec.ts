@@ -214,7 +214,9 @@ test(
       const issuesLink = page.getByRole("link", { name: /Issues/ });
 
       await expect(issuesLink).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator('[aria-label="3 issues need you"]')).toBeVisible();
+      await expect(page.locator('a[href="/issues"] .workspace-worker-count')).toHaveText(
+        "3 need you",
+      );
 
       await issuesLink.click();
       await expect(page).toHaveURL(/\/issues$/);

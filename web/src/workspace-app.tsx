@@ -217,8 +217,10 @@ export function WorkspaceApp() {
   const indexing = useRef<string>(undefined);
   const before = snapshot?.before;
   const connected = Boolean(auth?.user);
+  // The drawer's badge is only visible once it is open; a closed phone sidebar costs no counts.
+  const phone = usePhone();
   // The tracker's switch, projects and `needs you` count: what the sidebar link and badge need.
-  const tracker = useIssueTracker(connected);
+  const tracker = useIssueTracker(connected, !phone || mobileOpen);
 
   const issuesProject =
     issuesSearch?.project &&
@@ -241,7 +243,6 @@ export function WorkspaceApp() {
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
   const summaryShown = Boolean(session && !feed && !issuesOpen && summary.open);
-  const phone = usePhone();
   // A thread opened beside the conversation, in the summary card, as { in: session, id: thread }.
   const [peek, setPeek] = useState<{ in: string; id: string }>();
   const peeking = summaryShown && !phone && peek?.in === selected ? peek.id : undefined;
