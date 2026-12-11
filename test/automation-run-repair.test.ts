@@ -865,9 +865,9 @@ function keysOfCall(args: readonly unknown[]): string[] {
 }
 
 /**
- * The runtime's own storage operations, counted from here on: key-value calls and SQL statements.
- * The storage prototype is shared by every object in this isolate, which is what makes one patch see
- * every operation the run makes, whichever object makes it.
+ * The key-value calls every object makes, counted from here on. The storage prototype is shared by
+ * every object in this isolate, which is what makes one patch see every call the run makes, wherever
+ * it is made.
  */
 function countStorage() {
   return runInDurableObject(owner(), (_, state) => {
