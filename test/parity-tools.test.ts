@@ -973,12 +973,11 @@ forEachHome(
 );
 
 /**
- * The one thing an orchestrator in its own object cannot do yet: another session reaching it. The
- * chief routes work to orchestrators with `send_to_session`, and a `session_turn` wait on one goes
- * through the same `Coordination.reach` (coordination.ts), which resolves a target only inside the
- * caller's own object: a public id with no home there is not a session it can name, so the send is
- * refused instead of silently going nowhere. The owner-side delivery for it is separate work, in
- * `reach`/`send` and next to `remoteChildDeliver` (agent.ts); until it lands this stays a gap.
+ * Another session handing work to an orchestrator in its own object. `send_to_session` reaches it in
+ * both homes: a homed target goes through the `send` rung (`coordination.ts`) to the object that
+ * hosts it. The two receipts differ by design — `owner` starts the turn itself, an object hands the
+ * message over and says so — so each run asserts its own wording and the observation parity
+ * compares is the delivery itself, which is the behaviour the feature promises.
  */
 forEachHome(
   "another session can hand work to an orchestrator",
@@ -1039,13 +1038,20 @@ forEachHome(
       )
       .not.toBe("not sent yet");
 
-    return { result };
+    // The receipt is each home's own, and asserted where it is decided: `owner` starts the turn,
+    // an object hands the message to the object hosting the target.
+    if (home.home === "session-object") expect(result).toContain("handed to the object hosting it");
+    else expect(result).toContain("It was idle, so the message started a new turn.");
+
+    return {
+      delivered: /^Delivery `tool:[^`]+` status=(?:started|sent):/.test(result),
+      refused: result.startsWith("No task/session with id"),
+    };
   },
   {
-    expectedGap: () => ({
-      reason:
-        "Coordination.reach resolves a target inside the caller's own object (coordination.ts), so another session cannot reach one that lives in its own object: send_to_session and the session_turn wait are the gap",
-      expect: { result: "No task/session with id `<self>`." },
-    }),
+    // Both homes deliver, so this cannot pass by two homes failing the same way.
+    baseline: (observation) => {
+      expect(observation).toEqual({ delivered: true, refused: false });
+    },
   },
 );
