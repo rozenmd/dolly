@@ -1577,7 +1577,22 @@ export class Projects extends DurableObject<Env> {
 
     this.init(this.role);
 
-    if (!enabledSetting(this.ctx.storage.sql)) return new Response("Not found", { status: 404 });
+    const sql = this.ctx.storage.sql;
+
+    if (!enabledSetting(sql)) return new Response("Not found", { status: 404 });
+
+    // On means a readable general project, the socket included: the first event request bootstraps
+    // it like the list does, and a failed write is a 503 the client retries rather than a socket
+    // opened for a tracker with no home.
+    if (findProject(sql, GENERAL_CODE) === undefined) {
+      try {
+        await this.ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST });
+      } catch (cause) {
+        console.error("projects_events_failed", exceptionDetails(cause).message);
+
+        return new Response("The issue tracker is unavailable right now", { status: 503 });
+      }
+    }
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });

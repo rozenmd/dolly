@@ -372,10 +372,11 @@ it("keeps sending to a hibernated socket, and a fresh socket receives later even
   const again = await openFeed();
 
   try {
-    await call("POST", "/api/projects/GEN/issues", { title: "no GEN yet", requestId: uuid() });
+    await call("POST", "/api/projects/GEN/issues", { title: "in GEN", requestId: uuid() });
     await call("POST", "/api/projects", { code: "HALO", title: "Halo", requestId: uuid() });
-    await expect.poll(() => again.events.length, { timeout: 3000 }).toBe(1);
-    expect(again.events[0]).toMatchObject({ codes: ["HALO"] });
+    await expect.poll(() => again.events.length, { timeout: 3000 }).toBe(2);
+    expect(again.events[0]).toMatchObject({ codes: ["GEN"] });
+    expect(again.events[1]).toMatchObject({ codes: ["HALO"] });
   } finally {
     again.close();
   }
