@@ -143,3 +143,21 @@ it("lets an everything frame cover named codes in the same burst and clears on r
   vi.advanceTimersByTime(250);
   expect(flushed).toEqual([undefined]);
 });
+
+it("flushes a sustained stream at the maximum wait", () => {
+  vi.useFakeTimers();
+  const flushed: (readonly string[] | undefined)[] = [];
+  const burst = coalesceProjectEvents((codes) => flushed.push(codes), 250, 1_000);
+
+  for (let index = 0; index < 10; index += 1) {
+    burst.add([`P${index}`]);
+    vi.advanceTimersByTime(100);
+  }
+
+  expect(flushed).toHaveLength(1);
+  expect(flushed[0]).toEqual(["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]);
+
+  burst.clear();
+  vi.advanceTimersByTime(2_000);
+  expect(flushed).toHaveLength(1);
+});

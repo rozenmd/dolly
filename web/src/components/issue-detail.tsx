@@ -1,24 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { XMarkIcon } from "@heroicons/react/16/solid";
+import { Link } from "@tanstack/react-router";
+import { PencilSquareIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   ISSUE_STATUSES,
   STATUS_TITLES,
+  PULL_LIMIT,
   addIssueComment,
   applyComment,
   applyStatus,
+  changeIssueEpic,
   changeIssueStatus,
+  epicDisplayKey,
   linkIssuePull,
   parseIssueKey,
+  parsePullReference,
+  readEpics,
   readIssueThread,
   stableRequest,
   unlinkIssuePull,
+  withPendingEpic,
   withPendingStatus,
+  type Epic,
   type IssuePull,
   type IssueStatus,
   type IssueThread,
 } from "../lib/issues";
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
+import { IssueFormModal } from "./issue-forms";
 import type { IssueTracker } from "./issues";
 
 function errorText(cause: unknown, fallback: string) {
@@ -50,17 +59,23 @@ export function IssueDetail({
   const [commentBusy, setCommentBusy] = useState(false);
   const [statusError, setStatusError] = useState("");
   const [commentError, setCommentError] = useState("");
-  const [pullRepo, setPullRepo] = useState("");
-  const [pullNumber, setPullNumber] = useState("");
+  const [pullRef, setPullRef] = useState("");
   const [pullBusy, setPullBusy] = useState("");
   const [pullError, setPullError] = useState("");
+  const [epics, setEpics] = useState<readonly Epic[]>([]);
+  const [epicBusy, setEpicBusy] = useState(false);
+  const [epicError, setEpicError] = useState("");
+  const epicRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const [editing, setEditing] = useState(false);
   const [reloadVersion, setReloadVersion] = useState(0);
   const loaded = useRef(false);
   const pendingStatus = useRef<IssueStatus | undefined>(undefined);
+  const pendingEpic = useRef<number | null | undefined>(undefined);
   const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const linkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const unlinkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const epicCode = thread?.code;
   const parsed = parseIssueKey(issueKey);
 
   const load = useCallback(
@@ -74,7 +89,9 @@ export function IssueDetail({
 
         if (!signal.aborted) {
           loaded.current = true;
-          setThread(withPendingStatus(next, pendingStatus.current));
+          setThread(
+            withPendingEpic(withPendingStatus(next, pendingStatus.current), pendingEpic.current),
+          );
         }
       } catch (cause) {
         if (!signal.aborted) setError(errorText(cause, "Could not read this issue."));
@@ -99,6 +116,18 @@ export function IssueDetail({
 
     return () => controller.abort();
   }, [load, reloadVersion, issueKey]);
+
+  useEffect(() => {
+    if (!epicCode) return;
+
+    const controller = new AbortController();
+
+    void readEpics(epicCode, controller.signal)
+      .then((list) => setEpics(list))
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [epicCode]);
 
   const liveSequence = live?.sequence ?? 0;
   const liveKind = live?.kind;
@@ -202,23 +231,62 @@ export function IssueDetail({
     }
   };
 
+  const changeEpic = async (next: string) => {
+    if (!thread || !parsed || epicBusy) return;
+
+    const epicNumber = next ? Number(next) : null;
+
+    if (epicNumber !== null && (!Number.isSafeInteger(epicNumber) || epicNumber < 1)) return;
+
+    const before = thread.issue.epicNumber;
+
+    const request = stableRequest(
+      epicRequest.current,
+      `${parsed.code}-${parsed.number}\u0000${epicNumber ?? "none"}`,
+      () => crypto.randomUUID(),
+    );
+
+    epicRequest.current = request;
+    setEpicBusy(true);
+    setEpicError("");
+    setThread((held) => (held ? { ...held, issue: { ...held.issue, epicNumber } } : held));
+
+    try {
+      const update = await changeIssueEpic(parsed.code, parsed.number, epicNumber, request.id);
+
+      epicRequest.current = undefined;
+      pendingEpic.current = undefined;
+      setThread((held) => (held ? { ...held, issue: update.issue } : held));
+      onChanged();
+    } catch (cause) {
+      pendingEpic.current = undefined;
+      setThread((held) =>
+        held ? { ...held, issue: { ...held.issue, epicNumber: before } } : held,
+      );
+      setEpicError(errorText(cause, "Could not change the epic."));
+    } finally {
+      setEpicBusy(false);
+    }
+  };
+
   const linkPull = async () => {
     if (!thread || !parsed) return;
 
-    const repository = pullRepo.trim();
-    const number = Number(pullNumber);
-
-    if (!/^[^/\s]+\/[^/\s]+$/.test(repository)) {
-      setPullError("Use owner/repo, like acme/web.");
+    if (thread.pulls.length >= PULL_LIMIT) {
+      setPullError(`An issue links at most ${PULL_LIMIT} pull requests.`);
 
       return;
     }
 
-    if (!Number.isSafeInteger(number) || number < 1) {
-      setPullError("The pull request number must be a positive integer.");
+    const reference = parsePullReference(pullRef);
+
+    if (!reference) {
+      setPullError("Paste a pull request as owner/repo#41 or a GitHub pull request URL.");
 
       return;
     }
+
+    const { repository, number } = reference;
 
     const request = stableRequest(
       linkRequest.current,
@@ -235,8 +303,7 @@ export function IssueDetail({
 
       linkRequest.current = undefined;
       setThread((held) => (held ? { ...held, pulls } : held));
-      setPullRepo("");
-      setPullNumber("");
+      setPullRef("");
       onChanged();
     } catch (cause) {
       setPullError(errorText(cause, "Could not link the pull request."));
@@ -294,192 +361,259 @@ export function IssueDetail({
   }
 
   return (
-    <aside className="issue-detail" aria-label={`Issue ${issueKey}`}>
-      <div className="issue-detail-header">
-        <div className="issue-detail-heading">
-          <span className="issue-key">{thread?.issue.key ?? issueKey}</span>
-          <h2>{thread?.issue.title ?? "Loading issue"}</h2>
-        </div>
-        <IconButton label="Close issue" onClick={onClose}>
-          <XMarkIcon />
-        </IconButton>
-      </div>
-
-      {error ? (
-        <div className="inline-alert" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => setReloadVersion((held) => held + 1)}
-          >
-            Retry
-          </button>
-        </div>
-      ) : !thread ? (
-        <div className="issue-detail-skeleton" role="status" aria-label="Loading issue">
-          <span />
-          <span />
-          <span />
-        </div>
-      ) : (
-        <>
-          {thread.issue.description && (
-            <p className="issue-description">{thread.issue.description}</p>
-          )}
-
-          {thread.issue.epicNumber && (
-            <p className="issue-epic-line">
-              Epic{" "}
-              <span className="issue-project-pill">
-                {thread.issue.code}-{thread.issue.epicNumber}
-              </span>
-            </p>
-          )}
-
-          <div className="issue-status" role="group" aria-label="Status">
-            {ISSUE_STATUSES.map((status) => (
-              <button
-                key={status}
-                type="button"
-                className={`issue-status-button ${thread.issue.status === status ? "active" : ""}`}
-                aria-pressed={thread.issue.status === status}
-                disabled={statusBusy !== null}
-                onClick={() => void move(status)}
-              >
-                {STATUS_TITLES[status]}
-              </button>
-            ))}
+    <>
+      <aside className="issue-detail" aria-label={`Issue ${issueKey}`}>
+        <div className="issue-detail-header">
+          <div className="issue-detail-heading">
+            <span className="issue-key">{thread?.issue.key ?? issueKey}</span>
+            <h2>{thread?.issue.title ?? "Loading issue"}</h2>
           </div>
-
-          {statusError && (
-            <p className="inline-alert" role="alert">
-              {statusError}
-            </p>
-          )}
-
-          <section className="issue-pulls" aria-label="Linked pull requests">
-            <h3>Pull requests</h3>
-            {thread.pulls.length === 0 ? (
-              <p className="issue-pulls-empty">No pull requests linked.</p>
-            ) : (
-              <ul>
-                {thread.pulls.map((pull) => (
-                  <li key={`${pull.repository}#${pull.number}`}>
-                    <span className="issue-pull-link">
-                      <a
-                        href={
-                          pull.url ?? `https://github.com/${pull.repository}/pull/${pull.number}`
-                        }
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {pull.repository}#{pull.number}
-                      </a>
-                      {pull.title && <span className="issue-pull-title">{pull.title}</span>}
-                      {pull.state && <span className="issue-pull-state">{pull.state}</span>}
-                    </span>
-                    <button
-                      type="button"
-                      className="issue-pull-unlink"
-                      aria-label={`Unlink ${pull.repository}#${pull.number}`}
-                      disabled={pullBusy !== ""}
-                      onClick={() => void unlinkPull(pull)}
-                    >
-                      Unlink
-                    </button>
-                  </li>
-                ))}
-              </ul>
+          <div className="issue-detail-actions">
+            {thread && (
+              <IconButton label="Edit issue" onClick={() => setEditing(true)}>
+                <PencilSquareIcon />
+              </IconButton>
             )}
-            <div className="issue-pull-form">
-              <input
-                className="input issue-pull-repo"
-                aria-label="Pull request repository"
-                placeholder="owner/repo"
-                value={pullRepo}
-                onChange={(event) => setPullRepo(event.target.value)}
-              />
-              <input
-                className="input issue-pull-number"
-                aria-label="Pull request number"
-                inputMode="numeric"
-                placeholder="123"
-                value={pullNumber}
-                onChange={(event) => setPullNumber(event.target.value)}
-              />
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={pullBusy !== ""}
-                onClick={() => void linkPull()}
-              >
-                {pullBusy === "link" ? "Linking…" : "Link"}
-              </button>
-            </div>
-            {pullError && (
-              <p className="error-text" role="alert">
-                {pullError}
-              </p>
-            )}
-          </section>
+            <IconButton label="Close issue" onClick={onClose}>
+              <XMarkIcon />
+            </IconButton>
+          </div>
+        </div>
 
-          <section className="issue-comments" aria-label="Comments">
-            <h3>Comments</h3>
-            {thread.comments.length === 0 ? (
-              <p className="issue-comments-empty">No comments yet.</p>
-            ) : (
-              <ol>
-                {thread.comments.map((entry) => (
-                  <li key={entry.id} className="issue-comment">
-                    <div className="issue-comment-meta">
-                      <span>
-                        {entry.authorTitle
-                          ? `${entry.author} · ${entry.authorTitle}`
-                          : entry.author}
-                      </span>
-                      <time dateTime={new Date(entry.createdAt).toISOString()}>
-                        {ago(entry.createdAt)}
-                      </time>
-                    </div>
-                    <p>{entry.body}</p>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </section>
-
-          <div className="issue-comment-box">
-            <label className="sr-only" htmlFor="issue-comment">
-              Comment
-            </label>
-            <textarea
-              id="issue-comment"
-              aria-label="Comment"
-              placeholder={
-                thread.issue.status === "needs you"
-                  ? "Add a comment, or move this issue"
-                  : "Add a comment"
-              }
-              value={comment}
-              onChange={(event) => setComment(event.target.value)}
-            />
-            {commentError && (
-              <p className="inline-alert" role="alert">
-                {commentError}
-              </p>
-            )}
+        {error ? (
+          <div className="inline-alert" role="alert">
+            <span>{error}</span>
             <button
               type="button"
-              className="primary-button"
-              disabled={commentBusy || !comment.trim()}
-              onClick={() => void send()}
+              className="secondary-button"
+              onClick={() => setReloadVersion((held) => held + 1)}
             >
-              {commentBusy ? "Adding…" : "Add comment"}
+              Retry
             </button>
           </div>
-        </>
+        ) : !thread ? (
+          <div className="issue-detail-skeleton" role="status" aria-label="Loading issue">
+            <span />
+            <span />
+            <span />
+          </div>
+        ) : (
+          <>
+            {thread.issue.description && (
+              <p className="issue-description">{thread.issue.description}</p>
+            )}
+
+            <div className="issue-epic-line">
+              <label htmlFor="issue-epic">Epic</label>
+              <select
+                id="issue-epic"
+                className="input issue-epic-select"
+                value={thread.issue.epicNumber ?? ""}
+                disabled={epicBusy}
+                onChange={(event) => void changeEpic(event.target.value)}
+              >
+                <option value="">No epic</option>
+                {epics.map((epic) => (
+                  <option key={epic.key} value={epic.number}>
+                    {epicDisplayKey(epic)} · {epic.title}
+                  </option>
+                ))}
+                {thread.issue.epicNumber !== null &&
+                  !epics.some((epic) => epic.number === thread.issue.epicNumber) && (
+                    <option value={thread.issue.epicNumber}>
+                      {thread.issue.code}-E{thread.issue.epicNumber}
+                    </option>
+                  )}
+              </select>
+              {thread.issue.epicNumber !== null && (
+                <Link
+                  className="issue-epic-open"
+                  to="/issues/$key"
+                  params={{ key: `${thread.issue.code}-E${thread.issue.epicNumber}` }}
+                  search={{ project: thread.issue.code }}
+                >
+                  Open epic
+                </Link>
+              )}
+            </div>
+            {epicError && (
+              <p className="error-text" role="alert">
+                {epicError}
+              </p>
+            )}
+            {thread.issue.sessionId && (
+              <p className="issue-session">
+                <Link to="/session/$sessionId" params={{ sessionId: thread.issue.sessionId }}>
+                  Open worker session
+                </Link>
+              </p>
+            )}
+
+            <div className="issue-status" role="group" aria-label="Status">
+              {ISSUE_STATUSES.map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  className={`issue-status-button ${thread.issue.status === status ? "active" : ""}`}
+                  aria-pressed={thread.issue.status === status}
+                  disabled={statusBusy !== null}
+                  onClick={() => void move(status)}
+                >
+                  {STATUS_TITLES[status]}
+                </button>
+              ))}
+            </div>
+
+            {statusError && (
+              <p className="inline-alert" role="alert">
+                {statusError}
+              </p>
+            )}
+
+            <section className="issue-pulls" aria-label="Linked pull requests">
+              <h3>Pull requests</h3>
+              {thread.pulls.length === 0 ? (
+                <p className="issue-pulls-empty">No pull requests linked.</p>
+              ) : (
+                <ul>
+                  {thread.pulls.map((pull) => (
+                    <li key={`${pull.repository}#${pull.number}`}>
+                      <span className="issue-pull-link">
+                        <a
+                          href={
+                            pull.url ?? `https://github.com/${pull.repository}/pull/${pull.number}`
+                          }
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {pull.repository}#{pull.number}
+                        </a>
+                        {pull.title && <span className="issue-pull-title">{pull.title}</span>}
+                        {pull.state && <span className="issue-pull-state">{pull.state}</span>}
+                      </span>
+                      <button
+                        type="button"
+                        className="issue-pull-unlink"
+                        aria-label={`Unlink ${pull.repository}#${pull.number}`}
+                        disabled={pullBusy !== ""}
+                        onClick={() => void unlinkPull(pull)}
+                      >
+                        Unlink
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {thread.pulls.length >= PULL_LIMIT ? (
+                <p className="issue-pull-hint">
+                  {PULL_LIMIT} linked pull requests is the limit. Unlink one to add another.
+                </p>
+              ) : (
+                <div className="issue-pull-form">
+                  <input
+                    className="input issue-pull-ref"
+                    aria-label="Pull request"
+                    placeholder="owner/repo#41 or a GitHub URL"
+                    value={pullRef}
+                    onChange={(event) => setPullRef(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={pullBusy !== ""}
+                    onClick={() => void linkPull()}
+                  >
+                    {pullBusy === "link" ? "Linking…" : "Link"}
+                  </button>
+                </div>
+              )}
+              {pullError && (
+                <p className="error-text" role="alert">
+                  {pullError}
+                </p>
+              )}
+            </section>
+
+            <section className="issue-comments" aria-label="Comments">
+              <h3>Comments</h3>
+              {thread.comments.length === 0 ? (
+                <p className="issue-comments-empty">No comments yet.</p>
+              ) : (
+                <ol>
+                  {thread.comments.map((entry) => (
+                    <li key={entry.id} className="issue-comment">
+                      <div className="issue-comment-meta">
+                        <span>
+                          {entry.authorTitle
+                            ? `${entry.author} · ${entry.authorTitle}`
+                            : entry.author}
+                        </span>
+                        <time dateTime={new Date(entry.createdAt).toISOString()}>
+                          {ago(entry.createdAt)}
+                        </time>
+                      </div>
+                      <p>{entry.body}</p>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+
+            <div className="issue-comment-box">
+              <label className="sr-only" htmlFor="issue-comment">
+                Comment
+              </label>
+              <textarea
+                id="issue-comment"
+                aria-label="Comment"
+                placeholder={
+                  thread.issue.status === "needs you"
+                    ? "Add a comment, or move this issue"
+                    : "Add a comment"
+                }
+                value={comment}
+                onChange={(event) => setComment(event.target.value)}
+              />
+              {commentError && (
+                <p className="inline-alert" role="alert">
+                  {commentError}
+                </p>
+              )}
+              <button
+                type="button"
+                className="primary-button"
+                disabled={commentBusy || !comment.trim()}
+                onClick={() => void send()}
+              >
+                {commentBusy ? "Adding…" : "Add comment"}
+              </button>
+            </div>
+          </>
+        )}
+      </aside>
+      {editing && thread && (
+        <IssueFormModal
+          form={{
+            kind: "issue-edit",
+            code: thread.code,
+            number: thread.issue.number,
+            title: thread.issue.title,
+            description: thread.issue.description ?? "",
+            epic: thread.issue.epicNumber ?? null,
+          }}
+          projects={[]}
+          epics={[]}
+          onClose={() => setEditing(false)}
+          onSaved={(result) => {
+            if (result.kind === "issue-updated") {
+              setThread((held) => (held ? { ...held, issue: result.issue } : held));
+              onChanged();
+            }
+
+            setEditing(false);
+          }}
+        />
       )}
-    </aside>
+    </>
   );
 }

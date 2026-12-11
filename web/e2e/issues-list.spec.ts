@@ -1,3 +1,4 @@
+import { mkdir, writeFile } from "node:fs/promises";
 import * as Schema from "effect/Schema";
 import { test } from "vite-plus/test";
 import { CdpConnection } from "./browser/cdp";
@@ -72,6 +73,35 @@ function newCode(prefix: string, taken: ReadonlySet<string>) {
  * beat after the page's ready selector, so this waits for it to be gone rather than clicking once:
  * a late dialog would otherwise cover the next click.
  */
+const screens = process.env.E2E_SCREENS === "1";
+
+/** A full-viewport screenshot when E2E_SCREENS=1; otherwise nothing. */
+async function shot(page: Page, name: string) {
+  if (!screens) return;
+
+  await mkdir("/tmp/dolly-screens", { recursive: true });
+  await page.screenshot({ path: `/tmp/dolly-screens/${name}.png` });
+}
+
+/** A 2x crop of one element when E2E_SCREENS=1; otherwise nothing. */
+async function shotClip(page: Page, selector: string, name: string) {
+  if (!screens) return;
+
+  const box = await page.locator(selector).evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+
+  const { data } = await page.session.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { ...box, scale: 2 },
+  });
+
+  await mkdir("/tmp/dolly-screens", { recursive: true });
+  await writeFile(`/tmp/dolly-screens/${name}.png`, Buffer.from(data, "base64"));
+}
+
 async function dismissDialog(page: Page) {
   const close = page.locator('button[aria-label="Close dialog"]');
   let gone = 0;
@@ -213,6 +243,14 @@ test(
         requestId: uuid(),
       });
 
+      for (let index = 1; index <= 20; index += 1) {
+        await write("POST", `/projects/${bolt}/issues/${boltNeeds.number}/pulls`, {
+          repository: "acme/web",
+          number: index,
+          requestId: uuid(),
+        });
+      }
+
       await setTracker(false);
 
       const endpoint = process.env.BROWSER_WS_ENDPOINT;
@@ -263,6 +301,23 @@ test(
       await page.route("**/api/projects", async (route) => {
         projectsCalls += 1;
 
+        // Later creates and updates are real writes, not the list this route stages.
+        if (route.request().method() !== "GET") {
+          const target = new URL(route.request().url());
+
+          const response = await fetch(new URL(`${target.pathname}${target.search}`, base), {
+            method: route.request().method(),
+            headers: { "content-type": "application/json" },
+            body: route.request().postData() ?? undefined,
+          });
+
+          return route.fulfill({
+            status: response.status,
+            headers: { "content-type": "application/json" },
+            body: await response.text(),
+          });
+        }
+
         if (projectsCalls === 1) {
           firstStarted();
           await firstGate;
@@ -301,6 +356,16 @@ test(
         delete document.documentElement.dataset.trackerChanged;
       });
       await open(page, "/settings/account", "#issue-tracker");
+      await expect(
+        page.getByText("Projects and issues inside Dolly. On by default; turn it off here.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "settings-default-on-1440");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "settings-default-on-390");
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       const toggle = page.locator("#issue-tracker");
 
@@ -392,6 +457,13 @@ test(
       await expect(page.locator(".issues-collapse")).toHaveAttribute("aria-expanded", "true");
       await expect(page.getByText(acmeDone[0]!.title, { exact: true })).toBeVisible();
 
+      // Project pills under All projects, before one project is selected.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "all-projects-1440");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "all-projects-390");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
       // The picker filters the list and keeps its choice in the URL across a reload.
       await selectProject(page, `${acme} · Acme`);
       await expect(page).toHaveURL(new RegExp(`\\?project=${acme}$`));
@@ -410,21 +482,44 @@ test(
 
       await search.fill("redirect");
       await expect(needsHeading).toHaveText("Needs you 1");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "search-match-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
       await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
       await search.fill("");
       await expect(needsHeading).toHaveText("Needs you 2");
 
+      // A search that matches nothing says so, rather than drawing three zero-count sections.
+      await search.fill("no such issue title");
+      await expect(page.getByText("No matching issues", { exact: true })).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "search-none-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await expect(page.locator(".issues-section")).toHaveCount(0);
+      await page.getByRole("button", { name: "Clear search and epic", exact: true }).click();
+      await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
+
       // The epic pill filters to the issue assigned to it; All epics clears it.
       const epicPill = page.locator(".issue-epic").nth(1);
 
       await expect(epicPill).toContainText(acmeEpic.key);
+      await expect(page.locator(".issue-epic-status").first()).toHaveText("Needs you");
       await epicPill.click();
       await expect(needsHeading).toHaveText("Needs you 1");
       await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
       await page.locator(".issue-epic").nth(0).click();
       await expect(needsHeading).toHaveText("Needs you 2");
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "list-epics-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-toolbar", "toolbar-1280-2x");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "phone-list-390");
+      await shotClip(page, ".issues-toolbar", "toolbar-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       await page.reload();
       await expect(page.locator("#issues-project")).toHaveAttribute("data-value", acme, {
@@ -499,7 +594,35 @@ test(
       expect(layout.width).toBeGreaterThanOrEqual(layout.listWidth - 1);
 
       // A row opens the detail beside the list. Comments, status moves and the comment a move
-      // back to Needs you needs are all against the real Worker.
+      // back to Needs you needs are all against the real Worker. Issue 1's read is staged with a
+      // worker session id (only the spawn tool writes one); every write still goes to the Worker.
+      await page.route("**/api/projects/*/issues/1", async (route) => {
+        const request = route.request();
+        const target = new URL(request.url());
+        const apiPath = `${target.pathname}${target.search}`;
+        const helperPath = apiPath.replace(/^\/api/, "");
+
+        if (request.method() !== "GET") {
+          const response = await fetch(new URL(apiPath, base), {
+            method: request.method(),
+            headers: { "content-type": "application/json" },
+            body: request.postData() ?? undefined,
+          });
+
+          return route.fulfill({
+            status: response.status,
+            headers: { "content-type": "application/json" },
+            body: await response.text(),
+          });
+        }
+
+        const body = JSON.parse(await text(helperPath));
+
+        body.issue.sessionId = "session-demo";
+
+        return route.fulfill({ json: body });
+      });
+
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, `/issues?project=${acme}`, "#issues-project");
 
@@ -514,19 +637,102 @@ test(
       await expect(
         page.getByText("The callback drops the state parameter.", { exact: true }),
       ).toBeVisible();
-      await expect(page.locator(".issue-epic-line")).toContainText(acmeEpic.key);
+      await expect(page.locator("#issue-epic")).toHaveValue(String(acmeEpic.number));
+      await expect(page.locator(".issue-epic-open")).toHaveText("Open epic");
+      await expect(page.locator(".issue-session a")).toHaveAttribute(
+        "href",
+        "/session/session-demo",
+      );
 
-      // Link a pull request through the panel, then unlink it.
-      await page.locator('input[aria-label="Pull request repository"]').fill("acme/web");
-      await page.locator('input[aria-label="Pull request number"]').fill("77");
+      // The detail assigns, changes and clears the epic through the real PATCH route.
+      const chooseEpic = (value: string) =>
+        page!.locator("#issue-epic").evaluate((element, next) => {
+          if (!(element instanceof HTMLSelectElement)) return;
+
+          element.value = next;
+          element.dispatchEvent(new Event("change", { bubbles: true }));
+        }, value);
+
+      await chooseEpic("");
+      await expect(page.locator("#issue-epic")).toHaveValue("", { timeout: 15_000 });
+      await chooseEpic(String(acmeEpic.number));
+      await expect(page.locator("#issue-epic")).toHaveValue(String(acmeEpic.number), {
+        timeout: 15_000,
+      });
+
+      // Open the epic's own panel: title, visible derived status, its issues and comments.
+      await page.locator(".issue-epic-open").click();
+      await expect(page.locator(".epic-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page).toHaveURL(
+        new RegExp(`/issues/${acme}-E${acmeEpic.number}\\?project=${acme}$`),
+      );
+      await expect(page.locator(".epic-detail h2")).toHaveText("Login hardening");
+      await expect(page.locator(".epic-status-pill")).toHaveText("Needs you");
+      await expect(page.locator(".epic-issue-row")).toContainText(acmeNeeds[0]!.title);
+      await page.locator('button[aria-label="Edit epic"]').click();
+      await page.getByLabel("Description", { exact: true }).fill("Edited from the epic panel.");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByText("Edited from the epic panel.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await page.locator("#epic-comment").fill("The epic-level note.");
+      await page.getByRole("button", { name: "Add comment", exact: true }).click();
+      await expect(page.getByText("The epic-level note.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "epic-detail-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".epic-detail", "epic-detail-1280-2x");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "epic-detail-390");
+      await shotClip(page, ".epic-detail", "epic-detail-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      await page.locator('button[aria-label="Close epic"]').click();
+      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
+      await page.getByText(acmeNeeds[0]!.title, { exact: true }).click();
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+
+      // Link a pull request through the panel as a pasted GitHub URL, then unlink it.
+      await page
+        .locator('input[aria-label="Pull request"]')
+        .fill("https://github.com/acme/web/pull/77");
       await page.locator(".issue-pull-form .secondary-button").click();
       await expect(page.getByText("acme/web#77", { exact: true })).toBeVisible({
         timeout: 15_000,
       });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "detail-epic-session-pull-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issue-detail", "detail-1280-2x");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "detail-epic-session-pull-390");
+      await shotClip(page, ".issue-detail", "detail-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
       await page.locator('button[aria-label="Unlink acme/web#77"]').click();
       await expect(page.getByText("No pull requests linked.", { exact: true })).toBeVisible({
         timeout: 15_000,
       });
+
+      // At 20 linked pulls the form is replaced by a limit hint; the other issue already has 20.
+      await open(page, `/issues/${boltNeeds.key}?project=${bolt}`, ".issue-detail");
+      await expect(
+        page.getByText("20 linked pull requests is the limit. Unlink one to add another.", {
+          exact: true,
+        }),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".issue-pull-form")).toHaveCount(0);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "pull-limit-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issue-pulls", "pull-limit-1280-2x");
+
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
 
       const commentBox = page.locator("#issue-comment");
 
@@ -644,6 +850,71 @@ test(
       await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
       await expect(page.locator(".issues-section").first()).toBeVisible();
       await expect(page.locator(".issue-detail")).toHaveCount(0);
+
+      // Creates and edits go through the real routes: a new project, an issue in it, an edited
+      // title, an epic, a project rename and an archive. A separate project keeps Acme's counts
+      // out of it.
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      const formProject = newCode("Q", taken);
+
+      taken.add(formProject);
+
+      await page.getByRole("button", { name: "New project", exact: true }).click();
+      await page.getByLabel("Code", { exact: true }).fill(formProject);
+      await page.getByLabel("Title", { exact: true }).fill("Form project");
+      await page.getByLabel("Description", { exact: true }).fill("Made in the tracker.");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${formProject}$`), {
+        timeout: 15_000,
+      });
+      await expect(page.locator("#issues-project")).toContainText(formProject);
+
+      await page.getByRole("button", { name: "New issue", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill("A form-created issue");
+      await page.getByLabel("Description", { exact: true }).fill("Opened from the toolbar.");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page).toHaveURL(
+        new RegExp(`/issues/${formProject}-1\\?project=${formProject}$`),
+        {
+          timeout: 15_000,
+        },
+      );
+      await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue");
+
+      await page.locator('button[aria-label="Edit issue"]').click();
+      await page.getByLabel("Title", { exact: true }).fill("A form-created issue, renamed");
+      await page.getByLabel("Description", { exact: true }).fill("Edited in the panel.");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue, renamed", {
+        timeout: 15_000,
+      });
+
+      await page.getByRole("button", { name: "New epic", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill("A form-created epic");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.locator(".issue-epic[aria-pressed=true]")).toContainText(
+        "A form-created epic",
+        { timeout: 15_000 },
+      );
+
+      const renamedProject = newCode("R", taken);
+
+      taken.add(renamedProject);
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
+      await page.getByLabel("New code", { exact: true }).fill(renamedProject);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${renamedProject}$`), {
+        timeout: 15_000,
+      });
+      await expect(page.locator("#issues-project")).toContainText(renamedProject);
+
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await page.getByRole("button", { name: "Archive project", exact: true }).click();
+      await expect(page).toHaveURL(/\/issues$/, { timeout: 15_000 });
+      await expect(page.locator("#issues-project")).toContainText("All projects");
+      await expect(page.getByRole("option", { name: renamedProject, exact: false })).toHaveCount(0);
 
       // A failed status move rolls the buttons back to the issue's prior state.
       await page.setViewportSize({ width: 1280, height: 900 });

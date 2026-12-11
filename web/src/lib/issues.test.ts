@@ -11,7 +11,9 @@ import {
   issueThread,
   mergeIssues,
   needsYouTotal,
+  parseEpicKey,
   parseIssueKey,
+  parsePullReference,
   projectChoices,
   projectList,
   projectNeedsYou,
@@ -19,6 +21,7 @@ import {
   stableRequest,
   type Issue,
   type IssueComment,
+  withPendingEpic,
   withPendingStatus,
   type IssuePage,
   type Project,
@@ -433,4 +436,62 @@ it("keeps a move's optimistic status over a live reread", () => {
 
   expect(withPendingStatus(reread, "done").issue.status).toBe("done");
   expect(withPendingStatus(reread, undefined).issue.status).toBe("needs you");
+});
+
+it("parses epic addresses and pull references, and keeps a session link optional", () => {
+  expect(parseEpicKey("ACME-E12")).toEqual({ code: "ACME", number: 12 });
+  expect(parseEpicKey("ACME-12")).toBeNull();
+  expect(parseEpicKey("acme-e12")).toBeNull();
+
+  expect(parsePullReference("acme/web#41")).toEqual({ repository: "acme/web", number: 41 });
+  expect(parsePullReference("ACME/Web#7")).toEqual({ repository: "acme/web", number: 7 });
+  expect(parsePullReference("https://github.com/acme/web/pull/41")).toEqual({
+    repository: "acme/web",
+    number: 41,
+  });
+  expect(parsePullReference("acme/web/pull/41")).toEqual({ repository: "acme/web", number: 41 });
+  expect(parsePullReference("acme/web#0")).toBeNull();
+  expect(parsePullReference("acme#41")).toBeNull();
+  expect(parsePullReference("not a pull request")).toBeNull();
+
+  const answer = {
+    code: "ACME",
+    comments: [],
+    pulls: [],
+    nextCommentId: null,
+  };
+
+  const issue = {
+    number: 1,
+    code: "ACME",
+    key: "ACME-1",
+    epicNumber: null,
+    title: "Fix the redirect",
+    description: null,
+    status: "needs you",
+    statusBy: null,
+    author: "owner",
+    authorTitle: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    doneAt: null,
+  };
+
+  expect(issueThread(JSON.stringify({ ...answer, issue })).issue.sessionId).toBeUndefined();
+  expect(
+    issueThread(JSON.stringify({ ...answer, issue: { ...issue, sessionId: "session-7" } })).issue
+      .sessionId,
+  ).toBe("session-7");
+  expect(
+    issueThread(JSON.stringify({ ...answer, issue: { ...issue, sessionId: null } })).issue
+      .sessionId,
+  ).toBeNull();
+});
+
+it("keeps an epic choice over a live reread until its write answers", () => {
+  const base = threadWith([comment(1, "First.")]);
+
+  expect(withPendingEpic(base, 4).issue.epicNumber).toBe(4);
+  expect(withPendingEpic(base, null).issue.epicNumber).toBeNull();
+  expect(withPendingEpic(base, undefined)).toBe(base);
 });
