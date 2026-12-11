@@ -887,3 +887,154 @@ async function parentMessages(home: Home) {
       ...(message.kind === "report" && { text: message.text, evidence: message.evidence }),
     }));
 }
+
+/**
+ * An orchestrator is a session with a standing briefing, a flag and an area — and, since it can
+ * live in an object of its own, nothing about that may depend on which object hosts it. The prompt
+ * is read from the model request itself (no route serves it), the row from the route the sidebar
+ * reads, and the flag from what `owner` stored, so a home that briefs its session and one that only
+ * looks like it are not the same observation.
+ */
+forEachHome(
+  "an orchestrator is briefed, listed and flagged the same in either home",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    // The composer's orchestrator start: its own switch moves it, and the first line of the
+    // owner's first message becomes its area.
+    await home.startWeb("Own the public API in api/", { answer: "Ready", orchestrator: true });
+
+    const row = await home.row((settled) => settled.orchestrator === true);
+
+    // The row `owner`'s own list serves: the session's own object's answer is above, and this is
+    // the copy the sidebar, `list_sessions` and the chief read — built from what `owner` stored.
+    let listedOrchestrator: boolean | null = null;
+    let listedArea: string | null = null;
+
+    await expect
+      .poll(
+        async () => {
+          const listed = (await home.owner.sessions()).find(
+            (candidate) => candidate.id === home.publicId,
+          );
+
+          listedOrchestrator = listed === undefined ? null : listed.orchestrator === true;
+          listedArea = listed?.area ?? null;
+
+          return listedArea;
+        },
+        { timeout: 20_000, interval: 100 },
+      )
+      .toBe("Own the public API in api/");
+
+    return {
+      briefed: home.prompted("You are an orchestrator"),
+      coordinating: home.prompted("Coordinate, don't investigate."),
+      // A worker's briefing is not an orchestrator's, and the other way round.
+      workerBriefing: home.prompted("You are a worker"),
+      orchestrator: row.orchestrator === true,
+      area: row.area ?? null,
+      listedOrchestrator,
+      listedArea,
+    };
+  },
+  {
+    // No gap: both homes brief, list and store the same orchestrator. The baseline keeps the
+    // comparison honest — two homes that both failed would otherwise agree.
+    baseline: (observation) => {
+      expect(observation).toMatchObject({
+        briefed: true,
+        coordinating: true,
+        workerBriefing: false,
+        orchestrator: true,
+        area: "Own the public API in api/",
+        listedOrchestrator: true,
+        listedArea: "Own the public API in api/",
+      });
+    },
+  },
+);
+
+/**
+ * Another session handing work to an orchestrator in its own object. `send_to_session` reaches it in
+ * both homes: a homed target goes through the `send` rung (`coordination.ts`) to the object that
+ * hosts it. The two receipts differ by design — `owner` starts the turn itself, an object hands the
+ * message over and says so — so each run asserts its own wording and the observation parity
+ * compares is the delivery itself, which is the behaviour the feature promises.
+ */
+forEachHome(
+  "another session can hand work to an orchestrator",
+  async (home) => {
+    // The sender: a session `owner` hosts, started before the orchestrator's switch is turned on,
+    // so it is a top-level session that may reach every other one, as the chief of staff does.
+    const sender = await home.owner.createSession({});
+
+    if (!("id" in sender)) throw new Error(`owner refused the sender: ${sender.error}`);
+
+    // The tool call names the orchestrator, which this scenario learns only after its own start.
+    let lead = "";
+
+    home.script(
+      scripted([
+        { say: "Ready" },
+        {
+          call: {
+            name: "send_to_session",
+            arguments: () => ({ id: lead, message: "Please take the API work" }),
+          },
+        },
+        { say: "Sent" },
+      ]),
+    );
+
+    await home.startWeb("Own the public API in api/", { answer: "Ready", orchestrator: true });
+
+    lead = home.publicId;
+
+    await home.owner.prompt(sender.id, "Hand the API work over", crypto.randomUUID());
+
+    // The sender's own tool result: the one thing the feature is about.
+    let result = "not sent yet";
+
+    await expect
+      .poll(
+        async () => {
+          const response = await home.route("GET", `/api/sessions/${sender.id}`);
+
+          if (response.status !== 200) return "no transcript";
+
+          const snapshot = Schema.decodeUnknownSync(Snapshot)(await response.json());
+
+          result =
+            snapshot.entries
+              .flatMap((entry) => entry.model ?? [])
+              .filter(
+                (message) =>
+                  message.role === "toolResult" && message.toolName === "send_to_session",
+              )
+              .map(messageText)
+              .at(-1) ?? "not sent yet";
+
+          return result;
+        },
+        { timeout: 30_000, interval: 100 },
+      )
+      .not.toBe("not sent yet");
+
+    // The receipt is each home's own, and asserted where it is decided: `owner` starts the turn,
+    // an object hands the message to the object hosting the target.
+    if (home.home === "session-object") expect(result).toContain("handed to the object hosting it");
+    else expect(result).toContain("It was idle, so the message started a new turn.");
+
+    return {
+      delivered: /^Delivery `tool:[^`]+` status=(?:started|sent):/.test(result),
+      refused: result.startsWith("No task/session with id"),
+    };
+  },
+  {
+    // Both homes deliver, so this cannot pass by two homes failing the same way.
+    baseline: (observation) => {
+      expect(observation).toEqual({ delivered: true, refused: false });
+    },
+  },
+);

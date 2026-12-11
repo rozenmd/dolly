@@ -62,8 +62,11 @@ export const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.
 /** The refresh token every scenario's seeded credential carries. */
 export const REFRESH = "test-refresh";
 
-/** What one model request tells a scenario: the tool results it saw. */
-type ModelRequest = { readonly outputs: readonly string[] };
+/**
+ * What one model request tells a scenario: the tool results it saw, and its exact body (so a
+ * scenario can assert on the prompt a session was briefed with, which no route exposes).
+ */
+type ModelRequest = { readonly outputs: readonly string[]; readonly body: string };
 
 /** A JSON object, decoded from a response-body string. */
 const JSON_OBJECT = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
@@ -189,15 +192,28 @@ export class Home {
    */
   async startWeb(
     content: string,
-    options: { body?: { readonly [key: string]: Schema.Json }; answer?: string } = {},
+    options: {
+      body?: { readonly [key: string]: Schema.Json };
+      answer?: string;
+      /**
+       * Start it as an orchestrator. Its kind's own switch is the one turned on for the object home
+       * — `orchestrator`, never `web`, and never both — so a scenario also proves which one moved it.
+       */
+      orchestrator?: boolean;
+    } = {},
   ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
     // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
     // one, which `prepare` left off — a scenario cannot choose a home any other way.
     if (this.home === "session-object")
-      await this.owner.setSessionObjects(true, undefined, { web: true });
+      await this.owner.setSessionObjects(
+        true,
+        undefined,
+        options.orchestrator === true ? { orchestrator: true } : { web: true },
+      );
 
     const created = await this.route("POST", "/api/sessions", {
       requestId: crypto.randomUUID(),
+      ...(options.orchestrator === true && { orchestrator: true }),
       ...options.body,
     });
 
@@ -310,6 +326,14 @@ export class Home {
   /** The tool results the model was handed, as the raw output the provider sent back. */
   toolOutputs(): string[] {
     return this.requests.flatMap((request) => request.outputs);
+  }
+
+  /**
+   * Whether a model request carried `text` anywhere in its body: how a scenario reads a session's
+   * briefing, which no route serves (the system prompt is assembled in the object that runs it).
+   */
+  prompted(text: string): boolean {
+    return this.requests.some((request) => request.body.includes(text));
   }
 
   /** One call through the real Worker routes, as the web app makes it. */
@@ -720,15 +744,16 @@ function modelUrl(input: RequestInfo | URL): string | undefined {
 function requestFacts(init: RequestInit | undefined): ModelRequest {
   const text = init?.body;
 
-  if (!Schema.is(Schema.String)(text)) return { outputs: [] };
+  if (!Schema.is(Schema.String)(text)) return { outputs: [], body: "" };
 
   const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(text));
 
-  if (parsed === undefined) return { outputs: [] };
+  if (parsed === undefined) return { outputs: [], body: text };
 
   const input = parsed["input"];
 
   return {
+    body: text,
     outputs: (isJsonArray(input) ? input : []).flatMap((item) =>
       isJsonObject(item) &&
       item["type"] === "function_call_output" &&
