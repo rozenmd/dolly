@@ -539,6 +539,58 @@ it("lets a chief created in its own object write another project", async () => {
   }
 });
 
+it("accepts an older directory's resolve answer without an archive field", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, {
+        session: home.publicId,
+        // SAFETY: `localId` is the chief conversation's canonical id in `owner`.
+        conversation: Number(home.localId) as ConversationId,
+      } satisfies ChiefRecord);
+    });
+
+    // SAFETY: this is the previous build's resolve answer, which predates `archivedAt`; a rolling
+    // deploy really answers this shape at runtime, and the new reader must treat it as unknown.
+    const oldAnswer = {
+      code: "ACME",
+      objectName: "project-ACME",
+      codeRevision: 0,
+    } as Awaited<ReturnType<Projects["resolve"]>>;
+
+    vi.spyOn(Projects.prototype, "resolve").mockResolvedValueOnce(oldAnswer);
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Skew write", requestId: uuid() },
+        "Made",
+      ),
+    );
+
+    await home.prompt("Write during a rolling deploy", { answer: "Made" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(false);
+    expect(result.body.project).toBe("ACME");
+    expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+      ["Skew write"],
+    );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("refuses a chief's archived target even when GEN is also archived", async () => {
   await prepare("owner");
 

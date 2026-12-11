@@ -166,6 +166,19 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
   )`);
 }
 
+it("does not bootstrap GEN from resolve while the tracker is disabled", async () => {
+  await expect(directory().resolve({ code: "GEN" })).rejects.toThrow(/Project `GEN` was not found/);
+
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(0);
+  expect(
+    await inObject("projects", (sql) =>
+      sql
+        .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'general_bootstrap'")
+        .toArray(),
+    ),
+  ).toEqual([]);
+});
+
 it("creates an issue, numbering it from the sequence epics share", async () => {
   const first = await projectObject("ACME").createIssue(NOW, {
     title: "The export drops the last row",
