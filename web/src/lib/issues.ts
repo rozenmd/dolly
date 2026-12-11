@@ -237,6 +237,19 @@ export async function readProjects(
   }
 }
 
+/** The projects hidden from the picker, for the Settings list that can unarchive one. */
+export async function readArchivedProjects(signal?: AbortSignal): Promise<readonly Project[]> {
+  try {
+    return projectList(await request("/projects?archived=1", undefined, signal)).filter(
+      (project) => project.archived,
+    );
+  } catch (cause) {
+    if (cause instanceof RequestError && cause.status === 404) return [];
+
+    throw cause;
+  }
+}
+
 /** One page of one project's issues, in the activity order the API keeps. */
 export async function readIssuePage(
   code: string,
@@ -583,13 +596,34 @@ export async function renameProject(
   ).project;
 }
 
-/** `POST /api/projects/:code/archive`: hide a project, keeping its data. */
+/** The longest issue or epic description, and a comment: the server's body cap. */
+export const BODY_MAX = 20_000;
+
+/** The longest project description the directory stores. */
+export const PROJECT_DESCRIPTION_MAX = 4_000;
+
+/** Whether a value is past a server cap; the forms refuse it before making a request. */
+export function overLimit(value: string, max: number) {
+  return value.length > max;
+}
+
+/** `POST /api/projects/:code/archive` and `/unarchive`: hide a project, or show it again. */
 export async function archiveProject(
   code: string,
   requestId: string = crypto.randomUUID(),
 ): Promise<Project> {
   return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/archive`, { requestId }),
+  ).project;
+}
+
+/** `POST /api/projects/:code/unarchive`: show a hidden project again. */
+export async function unarchiveProject(
+  code: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/unarchive`, { requestId }),
   ).project;
 }
 

@@ -2160,10 +2160,22 @@ code.summary-label {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 8px 4px;
-  color: var(--faint);
+  padding: 8px 8px 4px 28px;
+  color: var(--muted);
   font-size: 12px;
   font-weight: 500;
+}
+.issues-heading-done {
+  padding-left: 8px;
+}
+.issues-list:empty {
+  display: none;
+}
+.issues-empty {
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 24px 0 0;
+  text-align: left;
 }
 .issues-heading .thread-count {
   font-size: 12px;
@@ -2352,6 +2364,9 @@ code.summary-label {
   flex-direction: column;
   gap: 8px;
   margin-top: auto;
+}
+.epic-detail .issue-comment-box {
+  margin-top: 12px;
 }
 .issue-comment-box textarea {
   min-height: 88px;
@@ -2552,7 +2567,7 @@ code.summary-label {
 }
 .issue-pulls li {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
@@ -2600,9 +2615,12 @@ code.summary-label {
   color: var(--muted);
   font-size: 13px;
 }
-.issue-epic-select {
+.issue-epic-picker {
+  min-width: 0;
+  max-width: 260px;
+}
+.issue-epic-picker .picker-trigger {
   min-height: 34px;
-  max-width: 240px;
 }
 .issue-epic-open {
   color: var(--blue);
@@ -2711,6 +2729,51 @@ code.summary-label {
 .issues-more-error {
   margin: 8px;
 }
+.field-count {
+  margin: -4px 0 0;
+  color: var(--faint);
+  font-size: 12px;
+  text-align: right;
+}
+.field-count.at-limit {
+  color: var(--amber);
+}
+.archive-confirm {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.archive-confirm p {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.archive-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.archived-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.archived-projects ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.archived-projects li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 @media (max-width: 760px) {
   .issues-view {
     padding: 24px;
@@ -2742,7 +2805,7 @@ code.summary-label {
   }
   .issues-search,
   .issue-pull-ref,
-  .issue-epic-select {
+  .issue-epic-picker .picker-trigger {
     min-height: 44px;
     max-width: none;
   }
@@ -2769,6 +2832,19 @@ code.summary-label {
   .issue-detail .icon-button {
     width: 44px;
     height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .issues-actions .secondary-button,
+  .issues-search {
+    height: 44px;
+  }
+  .issue-form .input {
+    min-height: 44px;
+  }
+  .issue-form-actions button,
+  .archive-confirm-actions button {
+    min-height: 44px;
   }
   .issue-comment-box .primary-button {
     width: 100%;
@@ -2782,7 +2858,7 @@ code.summary-label {
     overflow: hidden;
     white-space: normal;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: 3;
   }
 }
 

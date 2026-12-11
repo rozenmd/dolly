@@ -11,6 +11,9 @@ import {
   issueThread,
   mergeIssues,
   needsYouTotal,
+  BODY_MAX,
+  PROJECT_DESCRIPTION_MAX,
+  overLimit,
   parseEpicKey,
   parseIssueKey,
   parsePullReference,
@@ -494,4 +497,11 @@ it("keeps an epic choice over a live reread until its write answers", () => {
   expect(withPendingEpic(base, 4).issue.epicNumber).toBe(4);
   expect(withPendingEpic(base, null).issue.epicNumber).toBeNull();
   expect(withPendingEpic(base, undefined)).toBe(base);
+});
+
+it("refuses text past the server caps", () => {
+  expect(overLimit("x".repeat(BODY_MAX), BODY_MAX)).toBe(false);
+  expect(overLimit("x".repeat(BODY_MAX + 1), BODY_MAX)).toBe(true);
+  expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX), PROJECT_DESCRIPTION_MAX)).toBe(false);
+  expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX + 1), PROJECT_DESCRIPTION_MAX)).toBe(true);
 });

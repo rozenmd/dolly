@@ -331,6 +331,9 @@ export function IssuesView({
   const live = useRef(true);
   const rowsLoaded = useRef(false);
   const lastLoadAt = useRef(0);
+  const epicCache = useRef(new Map<string, readonly Epic[]>());
+  const lastEffective = useRef("");
+  const lastRefreshKey = useRef(refreshKey);
   // The selection whose rows are on screen; refreshing the same one keeps them rather than
   // flashing the skeleton between a write and its answer.
   const shown = useRef("");
@@ -362,6 +365,18 @@ export function IssuesView({
 
       const seq = ++loads.current;
       const selection = `${effective}|${projectsKey}`;
+
+      // Epics are a toolbar, not the rows: fetch them once per selection and after an explicit
+      // write or a reconnect, never on every live event for the same project.
+      if (effective !== lastEffective.current) {
+        lastEffective.current = effective;
+        epicCache.current.delete(effective);
+      }
+
+      if (refreshKey !== lastRefreshKey.current) {
+        lastRefreshKey.current = refreshKey;
+        epicCache.current.clear();
+      }
 
       if (shown.current !== selection) {
         shown.current = selection;
@@ -400,10 +415,19 @@ export function IssuesView({
           return;
         }
 
+        const cached = epicCache.current.get(effective);
+
+        if (cached) {
+          setEpics(cached);
+
+          return;
+        }
+
         const epicList = await readEpics(effective, signal).catch(() => undefined);
 
         if (seq !== loads.current || signal.aborted || !live.current || !epicList) return;
 
+        epicCache.current.set(effective, epicList);
         setEpics(epicList);
       } catch (cause) {
         if (seq !== loads.current || signal.aborted || !live.current) return;
@@ -437,6 +461,8 @@ export function IssuesView({
       if (!rowsLoaded.current) return;
 
       if (Date.now() - lastLoadAt.current < 1_000) return;
+
+      epicCache.current.clear();
     }
 
     if (liveCodes && effective && !liveCodes.split(",").includes(effective)) return;
@@ -531,10 +557,11 @@ export function IssuesView({
 
   // The list and the panel share the page: beside each other on a desktop, the panel alone on a
   // phone. Every state keeps the panel, including a list that failed or has not loaded yet.
-  const layout = (content: ReactNode) => (
+  const layout = (content: ReactNode, modal?: ReactNode) => (
     <div className={`issues-view ${detail ? "issues-with-detail" : ""}`}>
       <div className="issues-list-pane">{content}</div>
       {detail}
+      {modal}
     </div>
   );
 
@@ -560,6 +587,7 @@ export function IssuesView({
     }
 
     if (result.kind === "epic") {
+      epicCache.current.delete(result.code);
       setReloadVersion((held) => held + 1);
       setEpicKey(result.key);
 
@@ -614,56 +642,54 @@ export function IssuesView({
     const emptyProject = projects.find((entry) => entry.code === effective);
 
     return layout(
-      <>
-        <div className="issues-inner">
-          <div className="issues-actions">
+      <div className="issues-inner">
+        <div className="issues-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={projects.length === 0}
+            onClick={() => setForm({ kind: "issue-create", project: effective })}
+          >
+            New issue
+          </button>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setForm({ kind: "project-create" })}
+          >
+            New project
+          </button>
+          {emptyProject && (
             <button
               type="button"
               className="secondary-button"
-              disabled={projects.length === 0}
-              onClick={() => setForm({ kind: "issue-create", project: effective })}
+              onClick={() => setForm({ kind: "epic-create", code: emptyProject.code })}
             >
-              New issue
+              New epic
             </button>
+          )}
+          {emptyProject && (
             <button
               type="button"
               className="secondary-button"
-              onClick={() => setForm({ kind: "project-create" })}
+              onClick={() =>
+                setForm({
+                  kind: "project-manage",
+                  code: emptyProject.code,
+                  title: emptyProject.title,
+                  description: emptyProject.description ?? "",
+                })
+              }
             >
-              New project
+              Manage project
             </button>
-            {emptyProject && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => setForm({ kind: "epic-create", code: emptyProject.code })}
-              >
-                New epic
-              </button>
-            )}
-            {emptyProject && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() =>
-                  setForm({
-                    kind: "project-manage",
-                    code: emptyProject.code,
-                    title: emptyProject.title,
-                    description: emptyProject.description ?? "",
-                  })
-                }
-              >
-                Manage project
-              </button>
-            )}
-          </div>
-          <div className="empty-state">
-            <p>No issues yet</p>
-          </div>
+          )}
         </div>
-        {formModal}
-      </>,
+        <div className="empty-state issues-empty">
+          <p>No issues yet</p>
+        </div>
+      </div>,
+      formModal,
     );
   }
 
@@ -754,7 +780,10 @@ export function IssuesView({
         key={status}
         aria-labelledby={`issues-${status.replace(" ", "-")}`}
       >
-        <h2 className="issues-heading" id={`issues-${status.replace(" ", "-")}`}>
+        <h2
+          className={`issues-heading ${status === "done" ? "issues-heading-done" : ""}`}
+          id={`issues-${status.replace(" ", "-")}`}
+        >
           {status === "done" ? (
             <button
               type="button"
@@ -898,29 +927,27 @@ export function IssuesView({
   );
 
   return layout(
-    <>
-      <div className="issues-inner">
-        {toolbar}
-        {filtering && shownTotal === 0 ? (
-          <div className="empty-state">
-            <p>No matching issues</p>
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => {
-                setSearch("");
-                setEpicKey("");
-              }}
-            >
-              Clear search and epic
-            </button>
-          </div>
-        ) : (
-          ISSUE_STATUSES.map(section)
-        )}
-      </div>
-      {formModal}
-    </>,
+    <div className="issues-inner">
+      {toolbar}
+      {filtering && shownTotal === 0 ? (
+        <div className="empty-state">
+          <p>No matching issues</p>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => {
+              setSearch("");
+              setEpicKey("");
+            }}
+          >
+            Clear search and epic
+          </button>
+        </div>
+      ) : (
+        ISSUE_STATUSES.map(section)
+      )}
+    </div>,
+    formModal,
   );
 }
 

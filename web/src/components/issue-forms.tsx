@@ -1,12 +1,15 @@
 import { useRef, useState, type FormEvent } from "react";
 import {
+  BODY_MAX,
   ISSUE_STATUSES,
+  PROJECT_DESCRIPTION_MAX,
   STATUS_TITLES,
   archiveProject,
   createEpic,
   createIssue,
   createProject,
   epicDisplayKey,
+  overLimit,
   renameProject,
   stableRequest,
   updateEpic,
@@ -95,11 +98,17 @@ export function IssueFormModal({
   const [code, setCode] = useState(form.kind === "project-create" ? "" : initialProject);
 
   const [newCode, setNewCode] = useState("");
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const request = useRef<{ key: string; id: string } | undefined>(undefined);
 
   const projectEpics = epics.filter((entry) => entry.code === project);
+
+  const descriptionMax =
+    form.kind === "project-create" || form.kind === "project-manage"
+      ? PROJECT_DESCRIPTION_MAX
+      : BODY_MAX;
 
   const idFor = (key: string) => {
     const held = stableRequest(request.current, key, () => crypto.randomUUID());
@@ -121,6 +130,18 @@ export function IssueFormModal({
 
     if (!cleanTitle) {
       setError("A title is required.");
+
+      return;
+    }
+
+    if (cleanTitle.length > 200) {
+      setError("A title is at most 200 characters.");
+
+      return;
+    }
+
+    if (overLimit(description.trim(), descriptionMax)) {
+      setError(`Keep this under ${descriptionMax.toLocaleString()} characters.`);
 
       return;
     }
@@ -227,11 +248,38 @@ export function IssueFormModal({
         return;
       }
 
-      // project-manage: validate the new code, update the text, then rename if one was typed.
+      // project-manage: rename first, so a failed rename never leaves a title update behind.
       const wanted = newCode.trim();
 
       if (wanted && !codePattern.test(wanted)) {
         setError("A new code is 3 to 6 uppercase letters, like ACME.");
+
+        return;
+      }
+
+      if (wanted) {
+        const renamed = await renameProject(
+          form.code,
+          wanted,
+          idFor(`project-rename\0${form.code}\0${wanted}`),
+        );
+
+        try {
+          const updated = await updateProject(
+            renamed.code,
+            { title: cleanTitle, description: description.trim() || null },
+            idFor(`project-update\0${renamed.code}\0${cleanTitle}\0${description}`),
+          );
+
+          done({ kind: "project", code: updated.code });
+        } catch (cause) {
+          setError(
+            `The code was renamed to ${renamed.code}, but the title and description were not saved. ${errorText(
+              cause,
+              "Save them again after closing this dialog.",
+            )}`,
+          );
+        }
 
         return;
       }
@@ -242,17 +290,7 @@ export function IssueFormModal({
         idFor(`project-update\0${form.code}\0${cleanTitle}\0${description}`),
       );
 
-      if (wanted) {
-        const renamed = await renameProject(
-          form.code,
-          wanted,
-          idFor(`project-rename\0${form.code}\0${wanted}`),
-        );
-
-        done({ kind: "project", code: renamed.code });
-      } else {
-        done({ kind: "project", code: updated.code });
-      }
+      done({ kind: "project", code: updated.code });
     } catch (cause) {
       setError(errorText(cause, "Could not save this."));
     } finally {
@@ -261,7 +299,7 @@ export function IssueFormModal({
   };
 
   const archive = async () => {
-    if (form.kind !== "project-manage") return;
+    if (form.kind !== "project-manage" || form.code === "GEN") return;
 
     setBusy(true);
     setError("");
@@ -337,10 +375,14 @@ export function IssueFormModal({
           <span>Description</span>
           <textarea
             className="input issue-description-input"
+            maxLength={descriptionMax}
             value={description}
             onChange={(event) => setDescription(event.target.value)}
           />
         </label>
+        <p className={`field-count ${description.length === descriptionMax ? "at-limit" : ""}`}>
+          {description.length.toLocaleString()} / {descriptionMax.toLocaleString()}
+        </p>
 
         {form.kind === "issue-create" && (
           <>
@@ -414,17 +456,49 @@ export function IssueFormModal({
           </p>
         )}
 
+        {form.kind === "project-manage" && form.code === "GEN" && (
+          <p className="muted">The general project cannot be archived.</p>
+        )}
+
+        {form.kind === "project-manage" && form.code !== "GEN" && !confirmArchive && (
+          <button
+            type="button"
+            className="secondary-button error-text"
+            disabled={busy}
+            onClick={() => setConfirmArchive(true)}
+          >
+            Archive project
+          </button>
+        )}
+
+        {confirmArchive && (
+          <div className="archive-confirm" role="alert">
+            <p>
+              Archive {form.kind === "project-manage" ? form.code : "this project"}? It will be
+              hidden from the tracker until you unarchive it in Settings.
+            </p>
+            <div className="archive-confirm-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={() => setConfirmArchive(false)}
+              >
+                Keep project
+              </button>
+              <button
+                type="button"
+                className="secondary-button error-text"
+                disabled={busy}
+                onClick={() => void archive()}
+              >
+                Yes, archive project
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="issue-form-actions">
-          {form.kind === "project-manage" && (
-            <button
-              type="button"
-              className="secondary-button error-text"
-              disabled={busy}
-              onClick={() => void archive()}
-            >
-              Archive project
-            </button>
-          )}
           <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
             Cancel
           </button>

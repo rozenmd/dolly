@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { PencilSquareIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
+  BODY_MAX,
   ISSUE_STATUSES,
   STATUS_TITLES,
   PULL_LIMIT,
@@ -12,6 +13,7 @@ import {
   changeIssueStatus,
   epicDisplayKey,
   linkIssuePull,
+  overLimit,
   parseIssueKey,
   parsePullReference,
   readEpics,
@@ -28,6 +30,7 @@ import {
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
 import { IssueFormModal } from "./issue-forms";
+import { Picker } from "./picker";
 import type { IssueTracker } from "./issues";
 
 function errorText(cause: unknown, fallback: string) {
@@ -77,6 +80,32 @@ export function IssueDetail({
   const unlinkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const epicCode = thread?.code;
   const parsed = parseIssueKey(issueKey);
+
+  const epicOptions = [
+    { value: "", label: "No epic" },
+    ...epics.map((epic) => ({
+      value: String(epic.number),
+      label: `${epicDisplayKey(epic)} · ${epic.title}`,
+    })),
+    ...(thread?.issue.epicNumber != null &&
+    !epics.some((epic) => epic.number === thread.issue.epicNumber)
+      ? [
+          {
+            value: String(thread.issue.epicNumber),
+            label: `${thread.issue.code}-E${thread.issue.epicNumber}`,
+          },
+        ]
+      : []),
+  ];
+
+  const epicLabel =
+    thread?.issue.epicNumber != null
+      ? epics.find((epic) => epic.number === thread.issue.epicNumber)
+        ? `${epicDisplayKey(
+            epics.find((epic) => epic.number === thread.issue.epicNumber)!,
+          )} · ${epics.find((epic) => epic.number === thread.issue.epicNumber)!.title}`
+        : `${thread.issue.code}-E${thread.issue.epicNumber}`
+      : "No epic";
 
   const load = useCallback(
     async (signal: AbortSignal) => {
@@ -205,6 +234,12 @@ export function IssueDetail({
     const text = comment.trim();
 
     if (!text) return;
+
+    if (overLimit(text, BODY_MAX)) {
+      setCommentError(`A comment is at most ${BODY_MAX.toLocaleString()} characters.`);
+
+      return;
+    }
 
     setCommentBusy(true);
     setCommentError("");
@@ -404,27 +439,17 @@ export function IssueDetail({
             )}
 
             <div className="issue-epic-line">
-              <label htmlFor="issue-epic">Epic</label>
-              <select
+              <span>Epic</span>
+              <Picker
                 id="issue-epic"
-                className="input issue-epic-select"
-                value={thread.issue.epicNumber ?? ""}
+                label="Epic"
+                className="issue-epic-picker"
+                value={thread.issue.epicNumber === null ? "" : String(thread.issue.epicNumber)}
+                options={epicOptions}
                 disabled={epicBusy}
-                onChange={(event) => void changeEpic(event.target.value)}
-              >
-                <option value="">No epic</option>
-                {epics.map((epic) => (
-                  <option key={epic.key} value={epic.number}>
-                    {epicDisplayKey(epic)} · {epic.title}
-                  </option>
-                ))}
-                {thread.issue.epicNumber !== null &&
-                  !epics.some((epic) => epic.number === thread.issue.epicNumber) && (
-                    <option value={thread.issue.epicNumber}>
-                      {thread.issue.code}-E{thread.issue.epicNumber}
-                    </option>
-                  )}
-              </select>
+                onChange={(value) => void changeEpic(value)}
+                trigger={<span>{epicLabel}</span>}
+              />
               {thread.issue.epicNumber !== null && (
                 <Link
                   className="issue-epic-open"
@@ -504,28 +529,28 @@ export function IssueDetail({
                   ))}
                 </ul>
               )}
-              {thread.pulls.length >= PULL_LIMIT ? (
+              <div className="issue-pull-form">
+                <input
+                  className="input issue-pull-ref"
+                  aria-label="Pull request"
+                  placeholder="owner/repo#41 or a GitHub URL"
+                  value={pullRef}
+                  disabled={thread.pulls.length >= PULL_LIMIT}
+                  onChange={(event) => setPullRef(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={thread.pulls.length >= PULL_LIMIT || pullBusy !== ""}
+                  onClick={() => void linkPull()}
+                >
+                  {pullBusy === "link" ? "Linking…" : "Link"}
+                </button>
+              </div>
+              {thread.pulls.length >= PULL_LIMIT && (
                 <p className="issue-pull-hint">
                   {PULL_LIMIT} linked pull requests is the limit. Unlink one to add another.
                 </p>
-              ) : (
-                <div className="issue-pull-form">
-                  <input
-                    className="input issue-pull-ref"
-                    aria-label="Pull request"
-                    placeholder="owner/repo#41 or a GitHub URL"
-                    value={pullRef}
-                    onChange={(event) => setPullRef(event.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    disabled={pullBusy !== ""}
-                    onClick={() => void linkPull()}
-                  >
-                    {pullBusy === "link" ? "Linking…" : "Link"}
-                  </button>
-                </div>
               )}
               {pullError && (
                 <p className="error-text" role="alert">
@@ -566,6 +591,7 @@ export function IssueDetail({
               <textarea
                 id="issue-comment"
                 aria-label="Comment"
+                maxLength={BODY_MAX}
                 placeholder={
                   thread.issue.status === "needs you"
                     ? "Add a comment, or move this issue"
@@ -574,6 +600,9 @@ export function IssueDetail({
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
+              <p className="field-count">
+                {comment.length.toLocaleString()} / {BODY_MAX.toLocaleString()}
+              </p>
               {commentError && (
                 <p className="inline-alert" role="alert">
                   {commentError}

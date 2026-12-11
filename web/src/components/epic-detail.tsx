@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { PencilSquareIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
+  BODY_MAX,
   ISSUE_STATUSES,
   addEpicComment,
   epicDisplayKey,
+  overLimit,
   parseEpicKey,
   readEpicThread,
   readIssuePage,
@@ -113,6 +115,12 @@ export function EpicDetail({
     const text = comment.trim();
 
     if (!text || !parsed) return;
+
+    if (overLimit(text, BODY_MAX)) {
+      setCommentError(`A comment is at most ${BODY_MAX.toLocaleString()} characters.`);
+
+      return;
+    }
 
     const request = stableRequest(
       commentRequest.current,
@@ -259,10 +267,14 @@ export function EpicDetail({
                 <textarea
                   id="epic-comment"
                   className="input"
+                  maxLength={BODY_MAX}
                   placeholder="Add a comment"
                   value={comment}
                   onChange={(event) => setComment(event.target.value)}
                 />
+                <p className="field-count">
+                  {comment.length.toLocaleString()} / {BODY_MAX.toLocaleString()}
+                </p>
                 <button
                   type="button"
                   className="primary-button"

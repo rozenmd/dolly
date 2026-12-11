@@ -34,7 +34,14 @@ import { Picker } from "./picker";
 import { Input, Modal } from "./ui";
 import { UsageLimits } from "./usage";
 import { SLACK_SENDER_RULE, slackSenderHelp } from "../../../src/slack-message";
-import { announceTrackerSetting, readTrackerSetting, writeTrackerSetting } from "../lib/issues";
+import {
+  announceTrackerSetting,
+  readArchivedProjects,
+  readTrackerSetting,
+  unarchiveProject,
+  writeTrackerSetting,
+  type Project,
+} from "../lib/issues";
 
 type Connected = Extract<AuthState["github"], { connected: true }>;
 
@@ -208,6 +215,9 @@ function IssueTrackerSetting() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [archived, setArchived] = useState<readonly Project[]>([]);
+  const [archivedError, setArchivedError] = useState("");
+  const [archivedVersion, setArchivedVersion] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -221,6 +231,48 @@ function IssueTrackerSetting() {
 
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (enabled !== true) {
+      setArchived([]);
+
+      return;
+    }
+
+    const controller = new AbortController();
+
+    readArchivedProjects(controller.signal).then(
+      (list) => {
+        if (!controller.signal.aborted) {
+          setArchived(list);
+          setArchivedError("");
+        }
+      },
+      (cause) => {
+        if (!controller.signal.aborted)
+          setArchivedError(
+            cause instanceof Error ? cause.message : "Could not load archived projects.",
+          );
+      },
+    );
+
+    return () => controller.abort();
+  }, [enabled, archivedVersion]);
+
+  async function unarchive(code: string) {
+    setPending(true);
+    setArchivedError("");
+
+    try {
+      await unarchiveProject(code);
+      announceTrackerSetting();
+      setArchivedVersion((held) => held + 1);
+    } catch (cause) {
+      setArchivedError(cause instanceof Error ? cause.message : "Could not unarchive the project.");
+    } finally {
+      setPending(false);
+    }
+  }
 
   async function toggle(wanted: boolean) {
     const before = enabled ?? false;
@@ -242,6 +294,26 @@ function IssueTrackerSetting() {
       } catch {
         setEnabled(before);
       }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function unarchiveGeneral() {
+    setPending(true);
+    setError("");
+
+    try {
+      await unarchiveProject("GEN");
+      setEnabled(await writeTrackerSetting(true));
+      announceTrackerSetting();
+      setArchivedVersion((held) => held + 1);
+    } catch (cause) {
+      setError(
+        `The general project is still archived. ${
+          cause instanceof Error ? cause.message : "Could not unarchive it."
+        }`,
+      );
     } finally {
       setPending(false);
     }
@@ -269,6 +341,51 @@ function IssueTrackerSetting() {
         <p role="alert" className="error-text">
           {error}
         </p>
+      )}
+      {(error.includes("general project is archived") || error.includes("still archived")) && (
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={pending}
+          onClick={() => void unarchiveGeneral()}
+        >
+          Unarchive General project
+        </button>
+      )}
+      {enabled === true && (
+        <div className="archived-projects">
+          <span className="connection-label">
+            Archived projects
+            <span className="muted">Unarchive one to show it in the project picker again.</span>
+          </span>
+          {archivedError && (
+            <p role="alert" className="error-text">
+              {archivedError}
+            </p>
+          )}
+          {archived.length === 0 ? (
+            <p className="muted">No archived projects.</p>
+          ) : (
+            <ul>
+              {archived.map((project) => (
+                <li key={project.code}>
+                  <span>
+                    {project.code} · {project.title}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    aria-label={`Unarchive ${project.code}`}
+                    disabled={pending}
+                    onClick={() => void unarchive(project.code)}
+                  >
+                    Unarchive
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
     </>
   );
