@@ -30,8 +30,12 @@ const CreatedIssue = Schema.Struct({
   issue: Schema.Struct({ number: Schema.Finite, key: Schema.String, title: Schema.String }),
 });
 
+const CreatedEpic = Schema.Struct({
+  epic: Schema.Struct({ number: Schema.Finite, key: Schema.String }),
+});
+
 /** A body the tracker's write routes accept: every field is a string or a boolean. */
-type WriteBody = Readonly<Record<string, string | boolean>>;
+type WriteBody = Readonly<Record<string, string | number | boolean>>;
 
 const decodeProjects = (text: string) =>
   Schema.decodeUnknownSync(Schema.fromJsonString(ProjectsAnswer))(text).projects;
@@ -44,6 +48,9 @@ const decodeProject = (text: string) =>
 
 const decodeIssue = (text: string) =>
   Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssue))(text).issue;
+
+const decodeEpic = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(CreatedEpic))(text).epic;
 
 const uuid = () => crypto.randomUUID();
 
@@ -138,6 +145,9 @@ test(
     const archive = (code: string) =>
       write("POST", `/projects/${code}/archive`, { requestId: uuid() });
 
+    const createEpic = async (code: string, title: string) =>
+      decodeEpic(await write("POST", `/projects/${code}/epics`, { title, requestId: uuid() }));
+
     const createIssue = async (
       code: string,
       title: string,
@@ -187,6 +197,13 @@ test(
 
       const boltNeeds = await createIssue(bolt, "Retry a failed webhook", "needs you");
       const boltDone = await createIssue(bolt, "Drop the legacy route", "done");
+
+      const acmeEpic = await createEpic(acme, "Login hardening");
+
+      await write("PATCH", `/projects/${acme}/issues/${acmeNeeds[0]!.number}`, {
+        epic: acmeEpic.number,
+        requestId: uuid(),
+      });
 
       await setTracker(false);
 
@@ -328,6 +345,7 @@ test(
       await expect(page.getByText(boltNeeds.title, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeNeeds[0]!.key, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeReview.title, { exact: true })).toBeVisible();
+      await expect(page.locator(".issue-project-pill").first()).toBeVisible();
 
       for (let index = 0; index < 3; index += 1) {
         const row = await needsRows.nth(index).textContent();
@@ -361,6 +379,31 @@ test(
       ).toHaveText("Needs you 2");
       await expect(page.locator(".issues-project")).toHaveCount(0);
       await expect(page.getByText(boltNeeds.title, { exact: true })).toHaveCount(0);
+
+      const needsHeading = page.locator(
+        'section[aria-labelledby="issues-needs-you"] .issues-heading',
+      );
+
+      // A title search filters the loaded rows and the section counts.
+      const search = page.locator('input[aria-label="Search issues by title"]');
+
+      await search.fill("redirect");
+      await expect(needsHeading).toHaveText("Needs you 1");
+      await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
+      await search.fill("");
+      await expect(needsHeading).toHaveText("Needs you 2");
+
+      // The epic pill filters to the issue assigned to it; All epics clears it.
+      const epicPill = page.locator(".issue-epic").nth(1);
+
+      await expect(epicPill).toContainText(acmeEpic.key);
+      await epicPill.click();
+      await expect(needsHeading).toHaveText("Needs you 1");
+      await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
+      await page.locator(".issue-epic").nth(0).click();
+      await expect(needsHeading).toHaveText("Needs you 2");
 
       await page.reload();
       await expect(page.locator("#issues-project")).toHaveAttribute("data-value", acme, {
@@ -439,10 +482,6 @@ test(
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, `/issues?project=${acme}`, "#issues-project");
 
-      const needsHeading = page.locator(
-        'section[aria-labelledby="issues-needs-you"] .issues-heading',
-      );
-
       const badge = page.locator('a[href="/issues"] .workspace-worker-count');
 
       await expect(needsHeading).toHaveText("Needs you 2");
@@ -454,6 +493,19 @@ test(
       await expect(
         page.getByText("The callback drops the state parameter.", { exact: true }),
       ).toBeVisible();
+      await expect(page.locator(".issue-epic-line")).toContainText(acmeEpic.key);
+
+      // Link a pull request through the panel, then unlink it.
+      await page.locator('input[aria-label="Pull request repository"]').fill("acme/web");
+      await page.locator('input[aria-label="Pull request number"]').fill("77");
+      await page.locator(".issue-pull-form .secondary-button").click();
+      await expect(page.getByText("acme/web#77", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await page.locator('button[aria-label="Unlink acme/web#77"]').click();
+      await expect(page.getByText("No pull requests linked.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
 
       const commentBox = page.locator("#issue-comment");
 

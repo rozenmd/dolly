@@ -420,3 +420,78 @@ export function applyComment(thread: IssueThread, comment: IssueComment): IssueT
 
   return { ...thread, comments: [...thread.comments, comment] };
 }
+
+/** One epic as the tracker answers it; its status is derived from its issues. */
+const EpicRecord = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  status: Schema.String,
+  counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
+});
+
+export type Epic = typeof EpicRecord.Type;
+
+const EpicPageAnswer = Schema.Struct({
+  code: Schema.String,
+  epics: Schema.Array(EpicRecord),
+  nextCursor: Schema.NullOr(Schema.String),
+});
+
+/** One page of epics as the API answered it. */
+export function epicPage(text: string): readonly Epic[] {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicPageAnswer))(text).epics;
+}
+
+/** `GET /api/projects/:code/epics`: the project's newest epics first. */
+export async function readEpics(code: string, signal?: AbortSignal): Promise<readonly Epic[]> {
+  return epicPage(
+    await request(`/projects/${encodeURIComponent(code)}/epics?limit=100`, undefined, signal),
+  );
+}
+
+const PullsAnswer = Schema.Struct({
+  code: Schema.String,
+  pulls: Schema.Array(PullRecord),
+  removed: Schema.optional(Schema.Boolean),
+});
+
+/** `POST …/issues/:number/pulls`: link an `owner/repo` and number; the answer is the new list. */
+export async function linkIssuePull(
+  code: string,
+  number: number,
+  repository: string,
+  pullNumber: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<readonly IssuePull[]> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(PullsAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}/pulls`, {
+      repository,
+      number: pullNumber,
+      requestId,
+    }),
+  ).pulls;
+}
+
+/** `POST …/pulls/unlink`: remove one link; unlinking a missing link is a no-op, not an error. */
+export async function unlinkIssuePull(
+  code: string,
+  number: number,
+  repository: string,
+  pullNumber: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<readonly IssuePull[]> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(PullsAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}/pulls/unlink`, {
+      repository,
+      number: pullNumber,
+      requestId,
+    }),
+  ).pulls;
+}
