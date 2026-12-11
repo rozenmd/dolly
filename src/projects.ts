@@ -45,7 +45,12 @@ import type { Env } from "./env";
  * says 2) and keeps using the tables and columns it knows.
  */
 
-const DIRECTORY = "projects";
+/**
+ * The directory object's name: the one object every project is found through. It is exported
+ * because a caller has to name that object to ask it anything, and this is the only definition of
+ * it.
+ */
+export const DIRECTORY = "projects";
 
 /** A project object's name is this prefix and its uppercase code. */
 const PROJECT_PREFIX = "project-";
@@ -506,6 +511,20 @@ export function projectObjectName(code: string): string {
     throw new Error(`Expected a project code of 3 to 6 letters A-Z, not \`${code}\``);
 
   return `${PROJECT_PREFIX}${upper}`;
+}
+
+/**
+ * Whether a code is one a caller may spell: 3 to 6 letters, any case (it is upper-cased before it
+ * is stored or compared). The one definition of that rule, for a caller that has to answer 400
+ * before it names an object.
+ */
+export function isProjectCode(value: string): boolean {
+  return CODE_INPUT.test(value);
+}
+
+/** Whether a name is one a caller may reach as a project object (`project-<CODE>`). */
+export function isProjectObjectName(value: string): boolean {
+  return PROJECT_NAME.test(value);
 }
 
 /** The object name a stored (or absent) `object_name` means: a rename records it for good. */
