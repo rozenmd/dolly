@@ -524,11 +524,12 @@ const LOCAL_PAGE_NOTE =
 
 /**
  * Where a hosted read's entry ids can be used. They come from the session's own object, and every
- * object numbers its entries from one, so an id from here names nothing in another session or in
- * this object's search index: it is a cursor for this session only.
+ * object numbers its entries from one, so an id from here names nothing in another session: it is a
+ * cursor for this session only. A `search_sessions` hit for this session carries the same numbering
+ * (its search object stores the hosting object's entry ids), so it is an `around` id here too.
  */
 const HOSTED_PAGE_NOTE =
-  "Page with before: nextBefore (older) or after: nextAfter (newer) on this same session, and around with an id from this session's own transcript: each object numbers its entries itself, so these ids are not comparable with another session's entry ids or with search_sessions hits, which are indexed here and name nothing there.";
+  "Page with before: nextBefore (older) or after: nextAfter (newer) on this same session, and around with an id from this session's own transcript: each object numbers its entries itself, so these ids are not comparable with another session's entry ids.";
 
 /**
  * One read_session window as an answer serves it: each message clipped to `maxChars`, then whole
@@ -997,8 +998,10 @@ async function searchSessions(
           }
         : { ok: false, error: `No session ${JSON.stringify(wanted)} matches those filters.` };
 
+    // `wanted` with no `target` is a session hosted in its own object: none of this object's
+    // conversations is it, so the local index contributes nothing to the merged answer.
     scope = [...byConversation].flatMap(([conversation, session]) =>
-      (target === undefined || conversation === target) &&
+      (wanted === undefined || conversation === target) &&
       (!repository || session.repository.toLowerCase() === repository) &&
       (kind === "all" || kinds.get(session.id) === kind) &&
       (!request.visibility || visibilityOf(conversation, session) === "public")

@@ -1514,8 +1514,8 @@ it("interleaves this object's page and each search object by rank position", asy
   ]);
   expect(answer.total).toBe(12);
   expect(answer.partial).toBeUndefined();
-  expect(answer.notes).toContain(
-    expect.stringContaining("indexedThrough and backfillComplete describe this object's own index"),
+  expect(answer.notes?.join(" ")).toContain(
+    "indexedThrough and backfillComplete describe this object's own index",
   );
 });
 
