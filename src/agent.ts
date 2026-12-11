@@ -10286,12 +10286,13 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The MCP servers an automation's run may use: the servers the run was admitted with, intersected
-   * with the automation's definition today. A run `owner` hosts is scoped from the copy the start
-   * wrote into its `AutomationRunDoc`; a run in an object of its own is scoped from the same copy,
-   * which its own begin wrote, and which `owner` asks that object for. `publicId` is the *run's* id,
-   * never a descendant's: a worker spawned by a run takes the run's copy, exactly as a worker of a
-   * run `owner` hosts is scoped from its parent's `AutomationRunDoc`.
+   * The MCP servers an automation's run may use: the servers the run was admitted with, and only
+   * those — the admitted list is never intersected with the automation's definition today. A run
+   * `owner` hosts is scoped from the copy the start wrote into its `AutomationRunDoc`; a run in an
+   * object of its own is scoped from the same copy, which its own begin wrote, and which `owner`
+   * asks that object for. `publicId` is the *run's* id, never a descendant's: a worker spawned by a
+   * run takes the run's copy, exactly as a worker of a run `owner` hosts is scoped from its
+   * parent's `AutomationRunDoc`.
    *
    * The copy is the whole answer, as it is for a run `owner` hosts: the start writes the list once
    * and nothing narrows or widens it later, so an edit to the automation neither adds a server to a
