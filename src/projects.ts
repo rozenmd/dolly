@@ -201,6 +201,14 @@ const ENSURE_GENERAL_RULE =
 const GENERAL_ARCHIVED =
   "The general project is archived; unarchive it in Settings before turning the issue tracker on.";
 
+/** The general project is the tracker's home and can never be archived. */
+export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
+
+/** Whether a project row is the general project, including one renamed to another code. */
+function isGeneralProject(row: ProjectRow) {
+  return row.code === GENERAL_CODE || row.object_name === projectObjectName(GENERAL_CODE);
+}
+
 const UPDATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title?: 1 to 200 characters, description?: string or null (null clears it), requestId: UUID }, with well-formed text";
 
@@ -2277,6 +2285,11 @@ export class Projects extends DurableObject<Env> {
       const row = findProject(sql, code);
 
       if (row === undefined) throw projectNotFound(code);
+
+      // GEN is the tracker's home, by its current code or after a rename; unarchive is still
+      // allowed for a store an older build left archived.
+      if (kind === ARCHIVE_PROJECT && isGeneralProject(row))
+        throw new Error(GENERAL_ARCHIVE_REFUSAL);
 
       const wanted = moment(at);
 

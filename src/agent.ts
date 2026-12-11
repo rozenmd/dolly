@@ -625,6 +625,7 @@ function placeholderModel(stored: string | null) {
 /** What started a session's root conversation (Agent.sessionOrigin). */
 type SessionOrigin =
   | { kind: "web" }
+  | { kind: "automation" }
   | { kind: "github"; review: boolean }
   | { kind: "slack"; thread: { channel: string; threadTs: string } };
 
@@ -650,6 +651,16 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
   return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+}
+
+/**
+ * Who may use the issue tracker: a web-app session, an automation run, and the workers of either;
+ * never a GitHub- or Slack-started session, and never an automatic review (which is a GitHub
+ * origin). `originMayReadSessions` is deliberately wider: automatic reviews may read sessions, but
+ * the tracker refuses them entirely.
+ */
+function originMayUseTracker(origin: SessionOrigin | undefined) {
+  return origin?.kind === "web" || origin?.kind === "automation";
 }
 
 /**
@@ -1294,7 +1305,7 @@ const ISSUES_FAMILY_MAX = 9;
 
 /** What the `issues` tool answers when the session may not use the tracker at all. */
 const ISSUES_READ_REFUSAL =
-  "This session may not use the issue tracker: only sessions started from the web app may.";
+  "This session may not use the issue tracker: only sessions started from the web app or an automation may.";
 
 /** The most of a description one tool list row carries; `get` has the full text. */
 const ISSUES_ANSWER_DESCRIPTION_MAX = 200;
@@ -18794,11 +18805,22 @@ export class Agent extends DurableObject<Env> {
     }
 
     // The root's origin, from `owner`'s own records. Automatic reviews are refused entirely (reads
-    // included), just like GitHub- and Slack-started sessions; a failed or unknown walk refuses,
-    // never allows.
+    // included), just like GitHub- and Slack-started sessions; web sessions and automation runs are
+    // allowed. A failed or unknown walk refuses, never allows.
     const origin = (await this.hostedFrom(id).catch(() => undefined))?.origin;
+    let canRead = originMayUseTracker(origin);
 
-    return { canRead: origin?.kind === "web", ancestors };
+    // An automation object's own record is not an origin `hostedFrom` walks to (the other security
+    // readers keep refusing it), so the tracker reads the root's raw record here: the run and its
+    // workers keep the tracker, while `originMayReadSessions` still refuses them other sessions.
+    if (!canRead) {
+      const root = ancestors.at(-1);
+      const recorded = root === undefined ? undefined : await this.ownedOrigin(root);
+
+      canRead = recorded?.kind === "automation";
+    }
+
+    return { canRead, ancestors };
   }
 
   /**
@@ -19279,7 +19301,7 @@ export class Agent extends DurableObject<Env> {
 
   /** The tracker's narrower gate: only a session whose root started from the web app. */
   private async trackerMayRead(conversationId: ConversationId) {
-    return (await this.sessionOrigin(conversationId))?.kind === "web";
+    return originMayUseTracker(await this.sessionOrigin(conversationId));
   }
 
   /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */

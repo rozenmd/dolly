@@ -7,6 +7,7 @@ import { rpc } from "./operations";
 import {
   DIRECTORY,
   GENERAL_BOOTSTRAP_REQUEST,
+  GENERAL_ARCHIVE_REFUSAL,
   isProjectCode,
   isProjectObjectName,
   type IssueStatus,
@@ -260,6 +261,8 @@ async function callWrite<A>(
     if (CONFLICT.test(message)) return { ok: false, status: 409, error: message };
 
     if (INVALID_INPUT.test(message)) return { ok: false, status: 400, error: message };
+
+    if (message === GENERAL_ARCHIVE_REFUSAL) return { ok: false, status: 409, error: message };
 
     // An archived general project is a state the owner can fix (unarchive it in Settings), not an
     // outage; say so instead of collapsing it into the generic unavailable answer.

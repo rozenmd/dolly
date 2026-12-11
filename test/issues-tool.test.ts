@@ -7,8 +7,9 @@ import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { GitHubThreads } from "../src/github-inbox";
+import { SlackThreads } from "../src/slack-inbox";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
-import { mintPublicId } from "../src/session-id";
+import { mintPublicId, type PublicSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { remoteParentKey } from "../src/session-facts";
@@ -347,6 +348,134 @@ it("refuses a GitHub-started session with no tracker call at all", async () => {
   }
 });
 
+it("lets an automation run use the tracker, and a read-only automation read but not write", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    // The object was started as a web session; its owner record is what makes it an automation
+    // run, exactly the record an automation creation writes.
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
+      // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
+      await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
+        kind: "automation",
+        automationId: "nightly",
+        at: Date.now(),
+      });
+    });
+
+    const worker = mintPublicId();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(remoteParentKey(worker), home.publicId),
+    );
+
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: true,
+      ancestors: [worker, home.publicId],
+    });
+
+    home.script(issueCall({ action: "projects" }, "Listed"));
+    await home.prompt("Projects?", { answer: "Listed" });
+
+    const read = await issueResult(home);
+
+    expect(read.isError).toBe(false);
+    expect(read.body.projects).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
+    );
+
+    home.script(
+      issueCall({ action: "create", title: "From automation", requestId: uuid() }, "Wrote"),
+    );
+    await home.prompt("File it", { answer: "Wrote" });
+
+    const write = await issueResult(home);
+
+    expect(write.isError).toBe(false);
+    expect(write.body.project).toBe("GEN");
+    expect((await projectObject("GEN").listIssues({})).issues).toHaveLength(1);
+
+    await runInDurableObject(home.stub, async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        // SAFETY: `localId` is the conversation id the object hosting this session adopted.
+        const id = Number(home.localId) as ConversationId;
+        const state = await tx.doc(ConversationWorkspace, id);
+
+        state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
+          readOnly: true,
+        });
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    home.script(issueCall({ action: "list", project: "GEN" }, "Still read"));
+    await home.prompt("Read it", { answer: "Still read" });
+
+    const readOnlyRead = await issueResult(home);
+
+    expect(readOnlyRead.isError).toBe(false);
+
+    home.script(issueCall({ action: "create", title: "No", requestId: uuid() }, "Refused"));
+    await home.prompt("Write it", { answer: "Refused" });
+
+    const readOnlyWrite = await issueResult(home);
+
+    expect(readOnlyWrite.isError).toBe(true);
+    expect(readOnlyWrite.text).toContain("read-only");
+    expect(access).toHaveBeenCalledTimes(1);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a Slack-started session with no tracker call", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        const threads = await tx.doc(SlackThreads);
+
+        // SAFETY: `localId` is the conversation id `owner` hosts for this session.
+        threads.threads["C123:1700000000.000100"] = {
+          id: Number(home.localId) as ConversationId,
+          events: {},
+        };
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    home.script(issueCall({ action: "projects" }, "Refused"));
+    await home.prompt("What is there?", { answer: "Refused" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("only sessions started from the web app or an automation may");
+    expect(access).not.toHaveBeenCalled();
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("refuses an automatic review for reads and writes with no tracker call", async () => {
   await prepare("owner");
 
@@ -378,7 +507,7 @@ it("refuses an automatic review for reads and writes with no tracker call", asyn
     const read = await issueResult(home);
 
     expect(read.isError).toBe(true);
-    expect(read.text).toContain("only sessions started from the web app may");
+    expect(read.text).toContain("only sessions started from the web app or an automation may");
     expect(access).not.toHaveBeenCalled();
 
     home.script(issueCall({ action: "create", title: "Review", requestId: uuid() }, "Refused"));
@@ -387,7 +516,7 @@ it("refuses an automatic review for reads and writes with no tracker call", asyn
     const write = await issueResult(home);
 
     expect(write.isError).toBe(true);
-    expect(write.text).toContain("only sessions started from the web app may");
+    expect(write.text).toContain("only sessions started from the web app or an automation may");
     expect(access).not.toHaveBeenCalled();
   } finally {
     await abortAllDurableObjects();
@@ -400,6 +529,14 @@ it("resolves an owned project before a member row written under GEN", async () =
 
   const orchestrator = mintPublicId();
   const worker = mintPublicId();
+
+  const chiefWorker = await directory().issuesAccess({
+    actor: mintPublicId(),
+    ancestors: [mintPublicId()],
+    write: false,
+  });
+
+  expect(chiefWorker).toMatchObject({ enabled: true, code: "GEN" });
 
   const first = await directory().issuesAccess({
     actor: worker,

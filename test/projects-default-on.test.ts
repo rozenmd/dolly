@@ -256,10 +256,50 @@ it("recreates GEN without deleting a client request row that used the fixed key"
   expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
 });
 
+it("refuses to archive GEN by its code and its alias, while renaming it stays allowed", async () => {
+  expect((await setting()).status).toBe(200);
+
+  const archive = (code: string) =>
+    SELF.fetch(`https://worker/api/projects/${code}/archive`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ requestId: crypto.randomUUID() }),
+    });
+
+  const byCode = await archive("GEN");
+
+  expect(byCode.status).toBe(409);
+  await expect(byCode.json()).resolves.toEqual({
+    error: "The general project cannot be archived.",
+  });
+
+  const renamed = await SELF.fetch("https://worker/api/projects/GEN/rename", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ newCode: "GENA", requestId: crypto.randomUUID() }),
+  });
+
+  expect(renamed.status).toBe(200);
+
+  for (const code of ["GEN", "GENA"]) {
+    const response = await archive(code);
+
+    expect(response.status, code).toBe(409);
+    await expect(response.json(), code).resolves.toEqual({
+      error: "The general project cannot be archived.",
+    });
+  }
+
+  await expect(setting().then((response) => response.json())).resolves.toEqual({ enabled: true });
+});
+
 it("refuses on with an archived GEN and never unarchives it silently", async () => {
   expect((await setting()).status).toBe(200);
 
-  await directory().archiveProject(NOW + 1, { code: "GEN", requestId: crypto.randomUUID() });
+  // An older build could have archived it before the refusal above existed: seed that shape.
+  await inObject("projects", (sql) =>
+    sql.exec("UPDATE project SET archived_at = ? WHERE code = 'GEN'", NOW + 1),
+  );
 
   await runInDurableObject(directory(), async (instance) => {
     await expect(
