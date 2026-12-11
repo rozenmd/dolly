@@ -458,7 +458,15 @@ projectsRoutes.get("/api/projects", async (c) => {
     directory(c).listProjects({ includeArchived: true }),
   );
 
-  if (!read.ok) return c.json({ error: read.error }, read.status);
+  if (!read.ok) {
+    // A list that failed cannot say whether the tracker was ever on, so the switch is asked on its
+    // own before answering: a deployment that never enabled the tracker keeps the unmatched-path
+    // 404, and only a failure after the switch confirms it is on becomes the 503. The extra call is
+    // paid on this path only; a list that answered carries the switch in its own answer.
+    if (!(await trackerOn(c))) return c.notFound();
+
+    return c.json({ error: read.error }, read.status);
+  }
 
   const decoded = Schema.decodeUnknownOption(ProjectsAnswer)(read.value);
 

@@ -163,6 +163,31 @@ it("answers exactly what an unmatched path answers, from one directory call, whi
   expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
 });
 
+it("keeps the unmatched-path 404 when the list itself fails on a tracker that is off", async () => {
+  const unmatched = await SELF.fetch("https://worker/api/no-such-route", { headers });
+  const unmatchedBody = await unmatched.text();
+
+  // A directory whose list read fails cannot say whether the tracker was ever on, so the switch is
+  // asked on its own: a tracker that was never enabled stays indistinguishable from a path the
+  // Worker does not have.
+  vi.spyOn(Projects.prototype, "listProjects").mockRejectedValueOnce(new Error("storage gone"));
+
+  const off = await api("");
+
+  expect(off.status).toBe(unmatched.status);
+  expect(await off.text()).toBe(unmatchedBody);
+
+  // The same failure on an enabled tracker is the app's 503: the switch confirms it is on before
+  // the failure is reported.
+  await trackerOn();
+  vi.spyOn(Projects.prototype, "listProjects").mockRejectedValueOnce(new Error("storage gone"));
+
+  expect(await read()).toEqual({
+    status: 503,
+    body: { error: "The issue tracker is unavailable right now" },
+  });
+});
+
 it("requires the owner's sign-in on every tracker route", async () => {
   for (const path of ["", "/ACME/issues", "/ACME/issues/1"]) {
     const response = await SELF.fetch(`https://worker/api/projects${path}`);
