@@ -22,10 +22,11 @@
  * a plain start, `orchestrator` for one started as an orchestrator — and a start whose kind's
  * switch is off is hosted in `owner` and writes no such record.
  *
- * The `github` shape is vocabulary in this change and no path writes it yet: the GitHub admission
- * path that creates such a session (a thread's first delivery, behind the setting's `github`
- * switch) is a later stage of this branch. Until it lands, a `github` record is one this build can
- * read and no build writes.
+ * The `github` shape is written by `Agent.createGitHubSession` (agent.ts), the creation a thread's
+ * first delivery takes behind the setting's `github` switch: its own marker transaction writes the
+ * marker, the home, this record and the routing gate's flag in one `ctx.storage.transaction`, and
+ * nothing else writes it. `admitGitHub` calls that creation for a thread that has no session yet,
+ * when the switch is on; a thread that already has one takes today's path and writes nothing.
  *
  * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
  * is still a conversation in `owner`. The readers split in two, and only the first group refuses a

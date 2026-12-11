@@ -36,13 +36,16 @@ const REVIEW_THREAD = /^review:([\w.-]+\/[\w.-]+)#(\d+)(?:@([0-9a-f]+))?$/i;
  * Titles for automatic pull request reviews, from the GitHub thread that started each one. Their
  * first prompt is the shared review instructions, so without this every review reads the same.
  */
-export function reviewTitles(threads: Readonly<Record<string, { id: ConversationId }>> = {}) {
+export function reviewTitles(threads: Readonly<Record<string, { id?: ConversationId }>> = {}) {
   const titles = new Map<string, string>();
 
   for (const [key, thread] of Object.entries(threads)) {
     const match = REVIEW_THREAD.exec(key);
 
     if (!match) continue;
+
+    // A thread whose session lives in an object of its own has no conversation here to title.
+    if (thread.id === undefined) continue;
     const [, repository, number, sha] = match;
     titles.set(
       String(thread.id),

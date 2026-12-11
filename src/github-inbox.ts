@@ -12,6 +12,8 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Result from "effect/Result";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import {
   ConversationWorkspace,
@@ -19,7 +21,7 @@ import {
   READ_ONLY_TOOLS,
   workspaceConfig,
 } from "./workspace";
-import { deliveryKey, type GitHubDelivery, type GitHubReview } from "./github-webhook";
+import { deliveryKey, GitHubEvent, GitHubReview, type GitHubDelivery } from "./github-webhook";
 import {
   cappedComment,
   handoffKey,
@@ -41,6 +43,7 @@ import { reviewPrompt, type PullReviewContext } from "./review-prompt";
 import { attempt, OperationError } from "./operations";
 import type { IntakeAgent } from "./model-defaults";
 import type { slackNotice, SlackThread } from "./slack-inbox";
+import { parsePublicId, type PublicSessionId } from "./session-id";
 
 /** Code changes land on the PR itself, the way a person fixing it would push them. */
 const GITHUB_PR_NOTE =
@@ -50,7 +53,19 @@ export const GitHubThreads = defineDoc<{
   threads: Record<
     string,
     {
-      id: ConversationId;
+      /**
+       * The conversation in `owner` this thread's session is, for a thread hosted here. Absent for a
+       * thread whose session lives in an object of its own: `publicId` names it, and a thread has
+       * one or the other, never both.
+       */
+      id?: ConversationId;
+      /**
+       * The public id of the session this thread runs in, when it lives in an object of its own
+       * (`agent.ts`'s `createGitHubSession`, behind the setting's `github` switch). The one field
+       * this shape adds: `id` stays for a thread hosted in `owner`, and a record has one or the
+       * other, never both.
+       */
+      publicId?: string;
       events: Record<string, TaskId<null>>;
       /** For a review: the same PR's previous review task, which this one runs after. */
       after?: TaskId<null>;
@@ -71,6 +86,97 @@ type Review = typeof GitHubReview.Type;
 /** Each reviewed head gets a session of its own. */
 const reviewThreadKey = (review: Pick<Review, "repository" | "number" | "sha">) =>
   `review:${review.repository}#${review.number}@${review.sha}`;
+
+/**
+ * The thread a delivery belongs to, in the vocabulary `GitHubThreads.threads` is keyed by: one per
+ * reviewed head (`review:owner/repo#number@sha`) and one per pull request's comment thread
+ * (`owner/repo#number`). It is what a session of the thread's own is created for, and what a later
+ * delivery on the same thread reaches.
+ */
+export function githubThreadKey(event: GitHubDelivery) {
+  return "kind" in event ? reviewThreadKey(event) : `${event.repository}#${event.number}`;
+}
+
+/**
+ * `owner`'s prefix for the marker of a GitHub session that exists and is not published yet: the
+ * creation's own claim, and the record `owner`'s alarm repair finishes a creation from.
+ *
+ * It sits under the `create-open:` prefix the web creation's repair already lists, so one list finds
+ * both kinds, and it is the one piece of state this path keeps beside the session: the marker holds
+ * the delivery and the id it minted (no secret), and the step that publishes the session deletes it,
+ * once. Nothing else writes a key under this prefix.
+ */
+export const GITHUB_CLAIM_PREFIX = "create-open-github:";
+
+/**
+ * The claim key of one GitHub session: `<threadKey>` names the thread, `<deliveryKey>` the delivery
+ * that started it (github-webhook.ts's `deliveryKey`). A duplicate of that delivery, and a retry of
+ * this creation, find the marker and adopt the id it minted; a later delivery on the same thread
+ * never gets here, because it finds the thread in `GitHubThreads` first.
+ */
+export function githubClaimKey(threadKey: string, delivery: string) {
+  return `${GITHUB_CLAIM_PREFIX}${threadKey}:${delivery}`;
+}
+
+/**
+ * What the marker holds, in `owner`'s storage: the id `owner` minted, the delivery that started the
+ * session, everything the rest of the creation needs to run again (the model and effort the first
+ * attempt resolved, the thread's kind, the search object it was assigned), and when. It carries no
+ * secret: a marker is `owner`'s own record, and an object of its own keeps none.
+ */
+export type GitHubSessionClaim = {
+  /** The public id of the session being created: `owner`'s one mint, reused by every retry. */
+  publicId: PublicSessionId;
+  /** The delivery the session was created for, so a repair resumes exactly that creation. */
+  delivery: GitHubDelivery;
+  /** The model this session runs on, as the admission resolved it for the first attempt. */
+  model: string;
+  /** The effort it runs at, when the admission resolved one. */
+  thinkingLevel?: string;
+  /** Whether the thread is one reviewed head's (a read-only review) or a comment thread's. */
+  review: boolean;
+  /** The search object the session was assigned at creation (search-assignment.ts). */
+  searchShard?: string;
+  /** Epoch ms, from `owner`'s clock, when the session was created (its origin record's `at`). */
+  at: number;
+};
+
+/**
+ * What a stored marker must decode as before anything is run from it: the creation is rebuilt from
+ * `owner`'s own record, and a value it cannot read is skipped (and logged) by the repair, never
+ * rewritten or deleted. `delivery` is decoded as the two shapes a delivery has, so a marker written
+ * by a later build with a third shape is a record this build does not run.
+ */
+const StoredGitHubClaim = Schema.Struct({
+  publicId: Schema.String,
+  delivery: Schema.Union([GitHubEvent, GitHubReview]),
+  model: Schema.String,
+  thinkingLevel: Schema.optional(Schema.String),
+  review: Schema.Boolean,
+  searchShard: Schema.optional(Schema.String),
+  at: Schema.Number,
+});
+
+/**
+ * `value` read as a marker this build can finish, or undefined: a value that does not decode, or one
+ * whose id is not a public id (`owner` mints those itself, and a marker names the object it is
+ * hosted by), is not a creation to run.
+ */
+export function claimedGitHubSession(
+  value: GitHubSessionClaim | string | undefined,
+): GitHubSessionClaim | undefined {
+  // A marker key holds either this creation's record or (for a web creation's marker under the same
+  // prefix) a claim key: a string is not one of ours, and `owner` decodes whatever else it finds.
+  if (value === undefined) return undefined;
+
+  const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(StoredGitHubClaim)(value));
+
+  if (decoded === undefined) return undefined;
+
+  const publicId = parsePublicId(decoded.publicId);
+
+  return publicId === undefined ? undefined : { ...decoded, publicId };
+}
 
 const commentPrompt = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
   `GitHub PR ${event.repository}#${event.number}, comment by @${event.sender}:\n\n${event.content}\n\n${GITHUB_PR_NOTE}`;
@@ -763,12 +869,13 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       // reviewed there is still the same review, and its last task still runs first.
       const legacy = review ? state.threads[`review:${pull}`] : undefined;
       const legacyReceipt = legacy?.events[deliveryKey(event)];
+      const legacyHost = legacy?.id;
 
-      if (legacy && legacyReceipt)
+      if (legacy && legacyReceipt && legacyHost !== undefined)
         return {
           status: 202 as const,
-          id: String(legacy.id),
-          conversation: legacy.id,
+          id: String(legacyHost),
+          conversation: legacyHost,
           taskId: String(legacyReceipt),
           duplicate: true,
           created: false,
@@ -780,7 +887,17 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       const created = thread === undefined;
       const receipt = thread?.events[deliveryKey(event)];
 
-      if (receipt)
+      // A thread whose session lives in an object of its own has no conversation here to queue a
+      // task in: its deliveries go to that object (`githubDeliver`, the next stage of this branch).
+      // Nothing reaches this yet — the admission path creates such a session only after the switch
+      // was on, and that path is not wired to this function in this stage — so the refusal names the
+      // reason rather than pretending the delivery was taken.
+      if (thread !== undefined && thread.id === undefined)
+        throw new Error(
+          `The GitHub thread \`${key}\` lives in a session object of its own, which this owner cannot deliver to yet`,
+        );
+
+      if (receipt && thread !== undefined)
         return {
           status: 202 as const,
           id: String(thread.id),
@@ -812,8 +929,15 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         if (previous) thread.after = previous;
       }
 
+      // The conversation this thread's session is: the one it was created with, and a thread that had
+      // one above returns before this point.
+      const conversationId = thread.id;
+
+      if (conversationId === undefined)
+        throw new Error(`The GitHub thread \`${key}\` has no session`);
+
       const taskId = await tx.createTask(delivery, event, {
-        conversationId: thread.id,
+        conversationId,
         ownership: { kind: "conversation" },
         background: true,
       });
@@ -825,13 +949,13 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
 
       if (review) {
         state.latestReview = { ...state.latestReview, [pull]: taskId };
-        await started?.(tx, thread.id, taskId);
+        await started?.(tx, conversationId, taskId);
       }
 
       return {
         status: 202 as const,
-        id: String(thread.id),
-        conversation: thread.id,
+        id: String(conversationId),
+        conversation: conversationId,
         taskId: String(taskId),
         duplicate: false,
         created,

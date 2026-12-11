@@ -158,7 +158,8 @@ function countStorage() {
 /**
  * Every object's `list` calls, which is what the one measurement that has to span an eviction needs: a
  * started instance probes the open markers from its own storage, so an instance spy would miss it. The
- * `create-open:` prefix is only ever asked for here, so the filter is exact.
+ * `create-open` prefix (both creations' markers: agent.ts's `CREATION_MARKER_PREFIX`) is only ever
+ * asked for here, so the filter is exact.
  */
 function countEveryList() {
   return runInDurableObject(owner(), (_, state) => ({
@@ -173,7 +174,7 @@ function passesOf(spies: { list: { mock: { calls: readonly unknown[][] } } }) {
     // first argument is the options this test passed it.
     const options = call[0] as { prefix?: string; limit?: number } | undefined;
 
-    return options?.prefix === "create-open:" && options.limit === 8;
+    return options?.prefix === "create-open" && options.limit === 8;
   }).length;
 }
 
@@ -668,7 +669,7 @@ it("finishes a create that died after its claim, from its alarm, across a restar
   const repaired = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
   expect(repaired).toEqual({ unfinished: 0, more: false });
-  expect(probesOf(puts, "create-open:")).toBe(1);
+  expect(probesOf(puts, "create-open")).toBe(1);
   expect(counted(puts)).toEqual({ get: 0, put: 0, list: 1, delete: 0 });
   expect(await conversationsOf(home)).toHaveLength(1);
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
@@ -947,13 +948,13 @@ it("costs owner one bounded list per instance start and nothing per alarm pass",
     await agent.alarm();
   });
 
-  expect(probesOf(every, "create-open:")).toBe(1);
+  expect(probesOf(every, "create-open")).toBe(1);
 
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
 
-  expect(probesOf(every, "create-open:")).toBe(1);
+  expect(probesOf(every, "create-open")).toBe(1);
 
   // A create costs exactly one pass, one window later: the deadline it set is due then, the cycle finds
   // nothing open and stands the repair down.

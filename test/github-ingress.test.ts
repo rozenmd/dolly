@@ -1211,7 +1211,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     const state = await agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const reviewed = state?.threads[`review:example/project#8@${sha}`];
 
-    if (!reviewed) throw new Error("Expected a review session");
+    if (!reviewed?.id) throw new Error("Expected a review session");
 
     return {
       review: await agent["isReadOnly"](reviewed.id),
