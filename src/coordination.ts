@@ -409,7 +409,9 @@ const title = (content: string, secrets: readonly string[]) =>
  * matches, and this line is served as a session's own title (`childTitle`), so it travels to
  * `owner`'s status answer and to another object's tool result.
  *
- * `secrets` is read only for a record that has no title, so a modern child costs nothing here.
+ * `secrets` is the list the caller already read: this helper never reads it, and a record with a
+ * title does not use it at all. `Coordination.titleOfRecord` is the single-record reader, which
+ * reads the list only for a record that has no title.
  */
 const titleOf = (child: Child, secrets: readonly string[]) => {
   if (child.title !== undefined) return child.title;
