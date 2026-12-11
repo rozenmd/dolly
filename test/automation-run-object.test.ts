@@ -19,7 +19,12 @@ import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origi
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
-import { RUN_CREATION_STALL_MS, RUN_CREATION_WINDOW_MS } from "../src/agent";
+import {
+  Agent,
+  RUN_CREATION_STALL_MS,
+  RUN_CREATION_WINDOW_MS,
+  type BeginInput,
+} from "../src/agent";
 import { READ_ONLY_TOOLS } from "../src/workspace";
 
 /**
@@ -1124,6 +1129,33 @@ async function restoreCreator(restore: Awaited<ReturnType<typeof crashAt>>) {
   });
 }
 
+/**
+ * Hold each creation in `owner` at its record commit while `advance` moves the clock: what a stalled
+ * creation leaves behind (a recorded row, an open marker, no begin), without a crash.
+ */
+async function slowCreation(advance: () => void) {
+  return await runInDurableObject(owner(), (agent) => {
+    const real = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+      const result = await real(work, context);
+
+      if (String(work).includes("recordRunSession")) advance();
+
+      return result;
+    };
+
+    return real;
+  });
+}
+
+/** Put `owner`'s commit back after `slowCreation`. */
+async function restoreCommit(real: Awaited<ReturnType<typeof slowCreation>>) {
+  await runInDurableObject(owner(), (agent) => {
+    agent["harness"].commit = real;
+  });
+}
+
 it("finishes a creation that died at any of its steps through the retry, as one session", async () => {
   for (const step of ["after-put", "after-adopt", "after-record", "after-begin"] as const) {
     const requests = model(() => answer(`Retried ${step}`));
@@ -1340,9 +1372,10 @@ it("leaves a failed delivery's young marker, then releases it and runs the body 
 
   // Nothing stores a webhook body, so the repair cannot finish this creation. Its marker is young,
   // though: between the record and the begin the creation may still be in flight, so this pass
-  // releases nothing — the row stays the claim and the marker stays open.
+  // releases nothing — the row stays the claim, the marker stays open, and the pass reports it as
+  // unfinished so the alarm comes back.
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 0,
+    unfinished: 1,
     more: false,
   });
 
@@ -1394,18 +1427,8 @@ it("never begins a webhook creation that stalled past its limit, and runs its bo
 
   // Hold the creation between its record commit and its begin, and move owner's clock past the
   // creation's own limit while it is there: it must give up rather than admit the body.
-  const commit = await runInDurableObject(owner(), (agent) => {
-    const real = agent["harness"].commit.bind(agent["harness"]);
-
-    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
-      const result = await real(work, context);
-
-      if (String(work).includes("recordRunSession")) now += RUN_CREATION_STALL_MS + 1_000;
-
-      return result;
-    };
-
-    return real;
+  const commit = await slowCreation(() => {
+    now += RUN_CREATION_STALL_MS + 1_000;
   });
 
   const stalled = await deliver(
@@ -1428,9 +1451,7 @@ it("never begins a webhook creation that stalled past its limit, and runs its bo
     1,
   );
 
-  await runInDurableObject(owner(), (agent) => {
-    agent["harness"].commit = commit;
-  });
+  await restoreCommit(commit);
 
   // The sender's retry carries the body: it finishes the same creation, and the body runs once.
   const retried = await deliver(
@@ -1466,18 +1487,8 @@ it("starts a manual run and a scheduled fire whose creation outlasts the webhook
   // A slow creation, past the webhook limit: a manual run and a scheduled fire rebuild their prompt
   // under the same request id, so neither carries a body a retry could run a second time, and both
   // begin exactly as they did before the limit existed.
-  const commit = await runInDurableObject(owner(), (agent) => {
-    const real = agent["harness"].commit.bind(agent["harness"]);
-
-    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
-      const result = await real(work, context);
-
-      if (String(work).includes("recordRunSession")) now += RUN_CREATION_STALL_MS + 1_000;
-
-      return result;
-    };
-
-    return real;
+  const commit = await slowCreation(() => {
+    now += RUN_CREATION_STALL_MS + 1_000;
   });
 
   const manual = await create({ name: "Slow manual", prompt: "Do the thing" });
@@ -1509,9 +1520,237 @@ it("starts a manual run and a scheduled fire whose creation outlasts the webhook
   expect((await runsOf(scheduled.id))[0]?.trigger).toBe("schedule");
   expect(requests).toHaveLength(2);
 
-  await runInDurableObject(owner(), (agent) => {
-    agent["harness"].commit = commit;
+  await restoreCommit(commit);
+}, 120_000);
+
+it("keeps the alarm coming back for a young webhook marker until its repair may release it", async () => {
+  model(() => answer("Never"));
+
+  await switchOn();
+
+  const created = await create({ name: "Young alarm", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const restore = await crashAt("after-record");
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, '{"issue":"never"}', "delivery-alarm"))
+      ?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(restore);
+
+  const [claimed] = await runsOf(created.id);
+  const start = Date.now();
+
+  // The first pass meets a marker too young to release: it reports it as unfinished, so the alarm is
+  // armed again for the pass that may release it.
+  await alarmAt(start + RUN_CREATION_STALL_MS + 1_000);
+
+  expect((await runsOf(created.id))[0]).toMatchObject({
+    status: "running",
+    sessionId: claimed?.sessionId,
   });
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
+    1,
+  );
+
+  // No direct repair call between the two: only the alarm can release it, and it does, once the
+  // marker is past the window and one stall.
+  await alarmAt(start + RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000);
+
+  const [failed] = await runsOf(created.id);
+
+  expect(failed).toMatchObject({ status: "failed" });
+  expect(failed?.sessionId).toBeUndefined();
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+}, 90_000);
+
+it("keeps a stalled delivery's claim live past the grace for every kind of next admission", async () => {
+  let now = Date.UTC(2032, 2, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  // Signed in at the simulated time, so the login outlives the fire.
+  await connect();
+
+  const requests = model(() => answer("Ran"));
+
+  await switchOn();
+
+  const created = await create({
+    name: "Still creating",
+    prompt: "Triage",
+    webhook: true,
+    runAt: "2032-03-01T00:01:00Z",
+  });
+
+  const secret = secretOf(created.webhookPath!);
+
+  const commit = await slowCreation(() => {
+    now += RUN_CREATION_STALL_MS + 1_000;
+  });
+
+  const stalled = await deliver(created.id, secret, '{"issue":"delivery a body"}', "delivery-a");
+
+  expect(stalled).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+
+  await restoreCommit(commit);
+
+  const [a] = await runsOf(created.id);
+  const id = a?.sessionId;
+
+  if (id === undefined) throw new Error("the stalled creation recorded no session");
+
+  expect(a).toMatchObject({ status: "running" });
+  expect(requests).toEqual([]);
+
+  // Past the 60 s grace its adopted session answers idle; its creation's marker is open, so it is
+  // still being created. A manual run, the runAt fire and another delivery all see it live: none may
+  // settle its row (which would keep the id) while its body has not been admitted.
+  now = Date.UTC(2032, 2, 1, 0, 1, 10);
+
+  const manual = await runByHand(created.id);
+
+  expect(manual.body).toMatchObject({ error: "This automation is already running" });
+
+  await runDurableObjectAlarm(owner());
+
+  const scheduled = (await runsOf(created.id)).find((run) => run.trigger === "schedule");
+
+  expect(scheduled).toMatchObject({ status: "skipped" });
+
+  const b = await deliver(created.id, secret, '{"issue":"delivery b body"}', "delivery-b");
+
+  expect(b.status).toBe(202);
+
+  await expect
+    .poll(
+      async () => (await runsOf(created.id)).find((run) => run.sessionId === b.sessionId)?.status,
+      { timeout: 20_000 },
+    )
+    .toBe("succeeded");
+
+  const [still] = (await runsOf(created.id)).filter((run) => run.sessionId === id);
+
+  expect(still).toMatchObject({ status: "running" });
+
+  // The repair may release it once the window and one stall have passed: the row fails with no id,
+  // and the delivery's own retry then starts the run its body belongs to, exactly once.
+  now = Date.UTC(2032, 2, 1, 0, 4, 0);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [released] = (await runsOf(created.id)).filter((run) => run.status === "failed");
+
+  expect(released).toMatchObject({ status: "failed" });
+  expect(released?.sessionId).toBeUndefined();
+
+  const retried = await deliver(created.id, secret, '{"issue":"delivery a body"}', "delivery-a");
+
+  expect(retried.status).toBe(202);
+  expect(retried.sessionId).not.toBe(id);
+
+  await expect
+    .poll(
+      async () =>
+        (await runsOf(created.id)).find((run) => run.sessionId === retried.sessionId)?.status,
+      { timeout: 20_000 },
+    )
+    .toBe("succeeded");
+
+  expect(requests).toHaveLength(2);
+  expect((await transcript(retried.sessionId!)).split("delivery a body").length - 1).toBe(1);
+}, 120_000);
+
+it("refuses a webhook begin whose commit lands past the creation deadline, and runs the body once later", async () => {
+  let now = Date.UTC(2032, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Ran after the deadline"));
+
+  await switchOn();
+
+  const created = await create({ name: "Late begin", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const commit = await slowCreation(() => {
+    now += RUN_CREATION_STALL_MS + 1_000;
+  });
+
+  expect(await deliver(created.id, secret, '{"issue":"late body"}', "delivery-late")).toEqual({
+    status: 503,
+    error: "This delivery has not run yet; retry it",
+  });
+
+  await restoreCommit(commit);
+
+  const [stalled] = await runsOf(created.id);
+  const id = stalled?.sessionId;
+
+  if (id === undefined) throw new Error("the stalled creation recorded no session");
+
+  // A begin RPC that reaches its commit after the creation window: the object's own clock is past
+  // the deadline owner passed, so it must refuse instead of admitting the body. Only this run's
+  // deadline moves the clock; the later run's begin carries its own.
+  const lateDeadline = Date.UTC(2032, 3, 1, 0, 2, 0);
+  const realBegin = Agent.prototype.begin;
+
+  const begin = vi.spyOn(Agent.prototype, "begin").mockImplementation(function (
+    this: Agent,
+    input: BeginInput,
+  ) {
+    if (input.kind === "automation" && input.deadline === lateDeadline) now = lateDeadline + 60_000;
+
+    return realBegin.call(this, input);
+  });
+
+  const late = await deliver(created.id, secret, '{"issue":"late body"}', "delivery-late");
+
+  expect(late).toEqual({
+    status: 503,
+    error: "The run's creation deadline passed before its first prompt",
+  });
+  expect(requests).toEqual([]);
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
+
+  // The repair may release it once the window and one stall have passed; the retry then starts the
+  // run its body belongs to, and the body runs once.
+  now = Date.UTC(2032, 3, 1, 0, 4, 0);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [failed] = await runsOf(created.id);
+
+  expect(failed).toMatchObject({ status: "failed" });
+  expect(failed?.sessionId).toBeUndefined();
+
+  const retried = await deliver(created.id, secret, '{"issue":"late body"}', "delivery-late");
+
+  expect(retried.status).toBe(202);
+  expect(retried.sessionId).not.toBe(id);
+
+  await expect
+    .poll(
+      async () =>
+        (await runsOf(created.id)).find((run) => run.sessionId === retried.sessionId)?.status,
+      { timeout: 20_000 },
+    )
+    .toBe("succeeded");
+
+  expect(requests).toHaveLength(1);
+  expect((await transcript(retried.sessionId!)).split("late body").length - 1).toBe(1);
+
+  begin.mockRestore();
 }, 120_000);
 
 it("does not acknowledge a stop whose settle did not land, and settles it on the resend", async () => {
@@ -1892,7 +2131,8 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
   if (row?.sessionId === undefined) throw new Error("the run recorded no session");
 
   // An object that cannot say whether the prompt was admitted (a previous build, an RPC fault): the
-  // repair releases nothing, settles nothing, and leaves the marker for the next pass.
+  // repair releases nothing, settles nothing, leaves the marker for the next pass — and counts it as
+  // unfinished, so the alarm comes back to ask again.
   await runInDurableObject(
     env.AGENT.getByName(sessionObjectNameOf(publicIdOf(row.sessionId))),
     (agent) => {
@@ -1903,7 +2143,7 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
   );
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 0,
+    unfinished: 1,
     more: false,
   });
 

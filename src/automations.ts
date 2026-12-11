@@ -1500,7 +1500,9 @@ export class Automations {
    * Nothing is asked when the state holds no such row (every state, until the switch is on), and a
    * row younger than `OBJECT_RUN_LIVENESS_GRACE_MS` is live without asking: its session may still be
    * starting. An object that cannot answer leaves its run live, which can only postpone the next
-   * run, never start a second one beside it.
+   * run, never start a second one beside it. An idle session is dead only when its creation left no
+   * marker: one between its record and its begin is still being created, and its marker is what the
+   * repair finishes or releases.
    */
   private async objectLive(id: string, state: Readonly<State>) {
     const live = new Map<string, boolean>();
@@ -1519,10 +1521,31 @@ export class Automations {
       }
 
       // The session it recorded, when it got that far: its own object is the one that can say.
+      // An idle session is dead only when nothing is still creating it: a creation that recorded
+      // this id but never admitted its prompt leaves its open marker behind, and the repair owns that
+      // run — so it is live, and a read that failed is not "no marker". Settling it here would keep
+      // the id on the failed row, and a later retry would be answered with it although its body never
+      // ran; the repair is the one that may release it, once no creation can still begin.
       if (run.publicId !== undefined) {
         const answer = await this.host.objectRuns.live(run.publicId).catch(() => undefined);
 
-        if (answer !== undefined) live.set(run.key, answer);
+        if (answer === undefined) continue;
+
+        if (answer) {
+          live.set(run.key, true);
+
+          continue;
+        }
+
+        let dead = false;
+
+        try {
+          dead = (await this.host.objectRuns.marker(id, run.key)) === undefined;
+        } catch {
+          dead = false;
+        }
+
+        live.set(run.key, !dead);
 
         continue;
       }

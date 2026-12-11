@@ -521,12 +521,13 @@ it("releases nothing while the run's object cannot answer, and finishes it on a 
   expect(origin).toMatchObject({ kind: "automation", automationId: created.id });
 
   // An object that cannot say whether the prompt was admitted: an RPC fault, or one still on a build
-  // that cannot answer. Nothing may be released on an unknown.
+  // that cannot answer. Nothing may be released on an unknown — and the pass reports the marker as
+  // unfinished, so the alarm comes back to ask again.
   const unreachable = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
     throw new Error("this object cannot answer");
   });
 
-  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  expect(await repair()).toEqual({ unfinished: 1, more: false });
 
   // Nothing settled, nothing released, nothing published: every record is what the crash left.
   expect(await runOf(created.id)).toMatchObject(crashed);
@@ -601,8 +602,9 @@ it("releases nothing when the run's object predates sessionBegun and the call is
     expect(await rejectedWith(stub.sessionBegun(requestId))).toBeInstanceOf(TypeError);
 
     // `owner` reads that as an object that cannot say: the repair settles nothing and releases
-    // nothing, and the marker stays for the next pass.
-    expect(await repair()).toEqual(NOTHING_REPAIRED);
+    // nothing, the marker stays for the next pass, and the pass reports it unfinished so the alarm
+    // comes back.
+    expect(await repair()).toEqual({ unfinished: 1, more: false });
 
     expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
     expect(await stored("owner", marker)).toBe(publicId);
@@ -666,8 +668,9 @@ it("settles a webhook run that died before its begin, and its retry runs the bod
   expect(requests).toEqual([]);
 
   // The repair cannot finish a webhook run whose body is not stored, but this marker is young: the
-  // creation may still be between its record and its begin, so this pass releases nothing.
-  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  // creation may still be between its record and its begin, so this pass releases nothing — and it
+  // reports the marker as unfinished, so the owner's alarm comes back for the pass that may.
+  expect(await repair()).toEqual({ unfinished: 1, more: false });
   expect(await runOf(created.id)).toMatchObject({ status: "running" });
   expect(await stored("owner", marker)).toBe(minted);
   expect(await openMarkers()).toEqual([marker]);
@@ -963,7 +966,9 @@ it("asks nothing and writes none of an own-object run's keys with the automation
 
   crash.mockRestore();
 
-  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  // The control's crash never began its session, and its marker is young: the repair asks the object
+  // through the same spy, releases nothing, and reports the marker unfinished.
+  expect(await repair()).toEqual({ unfinished: 1, more: false });
   expect(begun).toHaveBeenCalled();
 }, 60_000);
 
