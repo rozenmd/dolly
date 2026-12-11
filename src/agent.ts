@@ -6016,6 +6016,9 @@ export class Agent extends DurableObject<Env> {
             model: plan.model,
             ...(plan.thinkingLevel !== undefined && { thinkingLevel: plan.thinkingLevel }),
             review: plan.review,
+            // The repair reads this marker, not the plan: a creation that dies before `begin` has
+            // to find its fallback here to restore it.
+            ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
           },
           publicId,
           Date.now(),

@@ -441,6 +441,66 @@ it("finishes a creation that died after its marker, from owner's alarm, across a
   expect(await conversationsOf(home)).toHaveLength(1);
 }, 60_000);
 
+it("keeps the fallback in the marker, so the repair restores it after the creation died", async () => {
+  await switchGitHubOn();
+
+  const delivery = comment(11);
+
+  const startedOn = {
+    from: "gpt-6-sol",
+    to: "claude-opus-5-5",
+    reason: "unavailable" as const,
+    at: Date.now(),
+    returnAt: Date.now() + 900_000,
+    returnThinkingLevel: "low" as const,
+    speed: "standard" as const,
+  };
+
+  // The create dies where a crash between the marker and the session's object leaves it.
+  const died = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementationOnce(() =>
+      Promise.resolve({ error: "the session object could not be reached" }),
+    );
+
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      agent["createGitHubSession"](delivery, {
+        model: { provider: "anthropic" as const, modelId: "claude-opus-5-5" },
+        thinkingLevel: "low" as const,
+        startedOn,
+      }),
+    ),
+  ).toEqual({ error: "the session object could not be reached" });
+
+  died.mockRestore();
+
+  // The marker the repair actually reads carries it - not just the in-memory plan.
+  const marker = await stored<{ publicId: PublicSessionId; startedOn?: unknown }>(
+    "owner",
+    markerKey(delivery),
+  );
+
+  expect(marker?.startedOn).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+
+  await repair();
+
+  const home = sessionObjectNameOf(marker!.publicId);
+
+  const metadata = await runInDurableObject(env.AGENT.getByName(home), async (_, state) =>
+    state.storage.get<{ fallback?: { from?: string; to?: string; returnThinkingLevel?: string } }>(
+      sessionMetadataKey(await conversationOf(home)),
+    ),
+  );
+
+  // The repair finished the creation from the marker, and the object recorded the start.
+  expect(metadata?.fallback).toMatchObject({
+    from: "gpt-6-sol",
+    to: "claude-opus-5-5",
+    returnThinkingLevel: "low",
+  });
+}, 60_000);
+
 it("finishes a creation that died after its adoption, and one that died after its begin", async () => {
   await switchGitHubOn();
 
