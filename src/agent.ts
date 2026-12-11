@@ -62,6 +62,8 @@ import {
   CHIEF_NAME_KEY,
   chiefName,
   chiefNote,
+  isChiefConversation,
+  isChiefSession,
   storedChiefName,
   type ChiefRecord,
 } from "./chief";
@@ -1539,13 +1541,13 @@ const NO_SESSION_YET = "This object hosts no session yet";
  * is `owner`'s record), so the exception is applied where that edge is known, on the one value that
  * is both stored and published. Nothing else about the row changes: an ordinary read-only worker
  * keeps the marker its own object built.
+ *
+ * `chiefChild` is `isChiefSession`'s answer for the push's parent (chief.ts), decided by the caller
+ * that already read `owner`'s record: a chief recorded without a conversation still has children
+ * of its own.
  */
-function chiefChildFacts(
-  facts: SessionFacts,
-  parentId: string | undefined,
-  chief: string | undefined,
-): SessionFacts {
-  if (chief === undefined || parentId !== chief || facts.row.automation === undefined) return facts;
+function chiefChildFacts(facts: SessionFacts, chiefChild: boolean): SessionFacts {
+  if (!chiefChild || facts.row.automation === undefined) return facts;
 
   const { automation: _automation, ...row } = facts.row;
 
@@ -2709,7 +2711,7 @@ export class Agent extends DurableObject<Env> {
     titleSecrets: () => this.titleSecrets(),
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     childrenAskOwner: async (id) =>
-      (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id,
+      isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id),
     workerSettings: (id) => this.workerSettings(id),
     // Its own effort, speed and auto-fallback, as its model menu shows them: what a spawned
     // worker's own child starts with, when the worker has no worker settings of its own.
@@ -3363,11 +3365,11 @@ export class Agent extends DurableObject<Env> {
   /**
    * Store the session-objects setting. `parents` limits new remote spawns to those parent public
    * ids; omitting it lifts the limit, and an empty list allows none. `kinds` carries the per-kind
-   * switches (`web`, `orchestrator`, `automation`), each off when omitted: this writes the whole
-   * value, so an omitted optional field clears a stored one, exactly as `parents` already does.
-   * Recorded, so it survives an eviction; no session, home or conversation is written, moved or
-   * deleted by changing it either way, and a value stored before the list existed is only replaced
-   * by the next call.
+   * switches (`web`, `orchestrator`, `chief`, `automation`), each off when omitted: this writes the
+   * whole value, so an omitted optional field clears a stored one, exactly as `parents` already
+   * does. Recorded, so it survives an eviction; no session, home or conversation is written, moved
+   * or deleted by changing it either way, and a value stored before the list existed is only
+   * replaced by the next call.
    */
   async setSessionObjects(
     enabled: boolean,
@@ -3390,6 +3392,7 @@ export class Agent extends DurableObject<Env> {
       ...(checked !== undefined && { parents: checked }),
       ...(kinds.web !== undefined && { web: kinds.web === true }),
       ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+      ...(kinds.chief !== undefined && { chief: kinds.chief === true }),
       ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
     };
 
@@ -3778,8 +3781,7 @@ export class Agent extends DurableObject<Env> {
         ...("origin" in provenance && { ownWorkspace: true as const }),
         ...(wake !== undefined && wake),
       },
-      parentId,
-      chief?.session,
+      isChiefSession(chief, parentId),
     );
 
     // Whether this is the first push for the session: a warm sidebar has no row to replace yet, so
@@ -4063,8 +4065,7 @@ export class Agent extends DurableObject<Env> {
     }
 
     const parentId = await this.sidebarParentOf(recordedParent);
-    const chief = (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.session;
-    const chiefChild = parentId === chief;
+    const chiefChild = isChiefSession(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), parentId);
 
     if (chiefChild) return { parentId, chiefChild };
 
@@ -10075,7 +10076,7 @@ export class Agent extends DurableObject<Env> {
 
           const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
-          if (chief?.conversation !== conversationId) return undefined;
+          if (!isChiefConversation(chief, conversationId)) return undefined;
 
           return chiefNote(storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)));
         }),
@@ -10762,7 +10763,7 @@ export class Agent extends DurableObject<Env> {
       this.ctx.storage.get<ChiefRecord>(CHIEF_KEY),
     ]);
 
-    if (parent !== undefined && parent !== chief?.conversation)
+    if (parent !== undefined && !isChiefConversation(chief, parent))
       return {
         ok: false,
         error:
@@ -10795,7 +10796,7 @@ export class Agent extends DurableObject<Env> {
       if (readOnly || metadata?.title || metadata?.autoTitled) return;
 
       // The chief of staff is always titled by its configured name (chief.ts).
-      if ((await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === conversationId)
+      if (isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), conversationId))
         return;
 
       if ((await this.harness.snapshot(AutomationRunDoc, conversationId, BACKGROUND_CONTEXT))?.run)
@@ -10818,7 +10819,7 @@ export class Agent extends DurableObject<Env> {
     if ("error" in exact) return exact;
 
     // The sidebar shows the chief of staff by its configured name, never by a saved title.
-    if ((await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === conversationId)
+    if (isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), conversationId))
       return {
         error:
           "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
@@ -12354,7 +12355,7 @@ export class Agent extends DurableObject<Env> {
 
   /** Whether `id` is the chief of staff's conversation. */
   private async isChief(id: ConversationId) {
-    return (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.conversation === id;
+    return isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id);
   }
 
   /** The request id of each of a conversation's recent inputs, by the entry it placed. */
@@ -12785,7 +12786,7 @@ export class Agent extends DurableObject<Env> {
           this.harness,
           this.slackTask,
           this.slackReplyTask,
-          chief.conversation,
+          chief,
           {
             kind: parsed.kind,
             channel: event.channel,
@@ -15378,7 +15379,7 @@ export class Agent extends DurableObject<Env> {
         (yield* attempt("workspace.chief", () => this.ctx.storage.get<ChiefRecord>(CHIEF_KEY)));
 
       if (
-        (record?.owner && record.owner.conversationId !== chief?.conversation) ||
+        (record?.owner && !isChiefConversation(chief, record.owner.conversationId)) ||
         (metadata?.workspaceId && metadata.workspaceId !== id)
       )
         return undefined;
@@ -15520,6 +15521,8 @@ export class Agent extends DurableObject<Env> {
     this.chiefCreation ??= (async () => {
       const existing = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
+      // A record without a conversation — one a later step writes for a chief in an object of its
+      // own — is still the one chief: returned as it is, and never created a second time beside.
       if (existing) return existing;
 
       // Pinned to `owner` (`createLocalSession`), never through the `web` switch: the chief is the
@@ -17079,7 +17082,7 @@ export class Agent extends DurableObject<Env> {
       const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
       // The chief of staff stays in the sidebar for good.
-      if (chief?.conversation === conversation.value.id)
+      if (isChiefConversation(chief, conversation.value.id))
         return { error: "The chief of staff can't be archived" };
     }
 

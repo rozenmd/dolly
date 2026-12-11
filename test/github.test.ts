@@ -3921,6 +3921,12 @@ it("lets only the session that opened a pull request, its parent and the chief c
     const byChief = await call(chief.id, markReady);
     const byUnrelated = await call(unrelated.id, backToDraft);
 
+    // A chief recorded without a conversation (chief.ts) is no session's chief: the draft authority
+    // the record gave the chief is gone, and the call is refused cleanly instead of throwing.
+    await state.storage.put("chief:session", { session: "chief" });
+
+    const byConversationlessChief = await call(chief.id, backToDraft);
+
     // The HTTP route runs no session's tool, so it may not change a session's pull request.
     const noSession = await (await execute(markReady)).json();
 
@@ -3931,6 +3937,7 @@ it("lets only the session that opened a pull request, its parent and the chief c
       opener,
       byParent,
       byChief,
+      byConversationlessChief,
       byUnrelated,
       noSession,
       noOpener: await call(child.id, markReady),
@@ -3940,6 +3947,13 @@ it("lets only the session that opened a pull request, its parent and the chief c
   expect(outcome.opener).toMatchObject({ ok: true, result: { draft: false } });
   expect(outcome.byParent).toMatchObject({ ok: true, result: { draft: true } });
   expect(outcome.byChief).toMatchObject({ ok: true, result: { draft: false } });
+  expect(outcome.byConversationlessChief).toMatchObject({
+    ok: false,
+    code: "not_pull_owner",
+    message: expect.stringContaining(
+      "Only the session that opened example/project#8, its parent session or the chief of staff may change whether it is a draft; this session is none of those.",
+    ),
+  });
   expect(outcome.byUnrelated).toMatchObject({
     ok: false,
     code: "not_pull_owner",

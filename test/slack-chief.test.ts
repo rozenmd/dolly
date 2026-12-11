@@ -74,8 +74,11 @@ async function sign(body: string, timestamp: number) {
   return `v0=${Array.from(new Uint8Array(signed), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/** Deliver one Slack event through the real ingress Worker and its signature check. */
-async function slack(event: Fields, envelope: Fields = {}) {
+/**
+ * Deliver one Slack event through the real ingress Worker and its signature check, and expect the
+ * answer `status`: 200 for an acknowledged event, an error for one Slack must retry.
+ */
+async function slack(event: Fields, envelope: Fields = {}, status = 200) {
   const body = JSON.stringify({ type: "event_callback", team_id: "THOME", ...envelope, event });
   const timestamp = Math.floor(Date.now() / 1000);
 
@@ -92,20 +95,24 @@ async function slack(event: Fields, envelope: Fields = {}) {
     { INGRESS: githubEntry, SLACK: slackEntry },
   );
 
-  expect(response.status).toBe(200);
+  expect(response.status).toBe(status);
 }
 
-const dm = (ts: string, text: string, extra: Fields = {}) =>
-  slack({
-    type: "message",
-    channel_type: "im",
-    channel: "D0DM",
-    user: "UOWNER",
-    team: "THOME",
-    text,
-    ts,
-    ...extra,
-  });
+const dm = (ts: string, text: string, extra: Fields = {}, status = 200) =>
+  slack(
+    {
+      type: "message",
+      channel_type: "im",
+      channel: "D0DM",
+      user: "UOWNER",
+      team: "THOME",
+      text,
+      ts,
+      ...extra,
+    },
+    {},
+    status,
+  );
 
 const mention = (ts: string, text: string, extra: Fields = {}) =>
   slack({
@@ -613,6 +620,57 @@ it("admits only listed members under the default rule, and never partners or sha
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(posted.length).toBe(count);
 }, 30_000);
+
+it("refuses a Slack message when the chief's record names no conversation", async () => {
+  const { replies, posted } = fake();
+
+  // What the agent logs while the webhook is answered: the intake's refusal must be its own, typed
+  // and logged, and not a throw from inside task creation (`Tx.createTask() requires …`).
+  const logged: string[] = [];
+
+  const capture = (...args: unknown[]) => {
+    logged.push(
+      args
+        .map((arg) => {
+          if (Schema.is(Schema.String)(arg)) return arg;
+
+          try {
+            return JSON.stringify(arg);
+          } catch {
+            return String(arg);
+          }
+        })
+        .join(" "),
+    );
+  };
+
+  for (const method of ["log", "error", "warn", "info"] as const)
+    vi.spyOn(console, method).mockImplementation(capture);
+
+  // The shape a later step writes for a chief in a session object of its own: no conversation for a
+  // delivery task to run in (chief.ts).
+  const session = "AbCdEfGhIjKlMnOp";
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(CHIEF_KEY, { session } satisfies ChiefRecord);
+  });
+
+  const before = await sessionCount();
+
+  // The intake refuses, so the webhook answers an error and Slack retries the message rather than
+  // it being lost in a task created against no conversation at all.
+  await dm("500.1", "hello", {}, 503);
+
+  // Nothing was admitted, nothing was rewritten, and no chief was created beside the record.
+  expect(await chiefRecord()).toEqual({ session });
+  expect(await sessionCount()).toBe(before);
+  // No :eyes: on the message and no reply in its thread: it never reached a session.
+  expect(posted.map((call) => call.method)).not.toContain("reactions.add");
+  expect(replies()).toHaveLength(0);
+  // The logged refusal is the intake's own, with the record it could not deliver to.
+  expect(logged.join("\n")).toContain("chief-record-without-conversation");
+  expect(logged.join("\n")).not.toContain("requires options.conversationId");
+});
 
 it("says in the thread when no model is connected", async () => {
   const { replies } = fake();

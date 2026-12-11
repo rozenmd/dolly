@@ -72,7 +72,7 @@ import {
 } from "./repository-privacy";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReadiness } from "./attention";
-import { CHIEF_KEY, type ChiefRecord } from "./chief";
+import { CHIEF_KEY, isChiefConversation, type ChiefRecord } from "./chief";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 import { githubStore, type BorrowedGitHubState, type GitHubStore } from "./github-borrowed";
@@ -3045,7 +3045,7 @@ function makeGitHub(
 
     const chief = yield* attempt("github.chief.read", () => storage.get<ChiefRecord>(CHIEF_KEY));
 
-    if (chief?.conversation === caller) return undefined;
+    if (isChiefConversation(chief, caller)) return undefined;
 
     const parent = parentOf
       ? yield* attempt("github.parent.read", () => parentOf(opener))

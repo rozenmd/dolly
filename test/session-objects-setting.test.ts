@@ -12,24 +12,28 @@ import {
   storedSessionObjects,
   type SessionObjectsSetting,
 } from "../src/session-remote";
+import { CHIEF_KEY } from "../src/chief";
 import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
 import { SESSION_ORIGIN_PREFIX } from "../src/session-origin";
 import { headers, signIn } from "./session";
+import { asPublicId } from "./session-id";
 
 /**
- * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`, `automation`):
- * additive and inert in this pull request, so these tests are about the shape, not a decision. The
- * `automation` switch is the one no start reads: it is stored, round-tripped and read back like the
- * other two, and moves nothing.
+ * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`, `automation`,
+ * `chief`): additive and inert in this pull request, so these tests are about the shape, not a
+ * decision. `automation` and `chief` are the switches no start reads: each is stored, round-tripped
+ * and read back like the others, and moves nothing.
  *
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
- * `owner`'s own storage instance (the style test/session-creation.test.ts uses). Two decoders are
+ * `owner`'s own storage instance (the style test/session-creation.test.ts uses). Three decoders are
  * copied here, so both compatibility directions are measured against the builds that would run
- * rather than assumed: `baseBuildSetting` is this branch's base (5a3340c), the build one deploy
- * behind — the one a rollback runs, which knows `web` and `orchestrator` and not `automation` — and
+ * rather than assumed: `baseBuildSetting` is #353's base (5a3340c), the build one deploy behind —
+ * the one a rollback runs, which knows `web` and `orchestrator` and not `automation` — and
  * `previousBuildSetting` is main's worker-only decode (1a4012b), for the direction that predates
- * the per-kind switches entirely.
+ * the per-kind switches entirely. `chiefSkewSetting` (with `chiefSkewWrite` and
+ * `chiefSkewBodyAccepts`) is the build one deploy behind for the `chief` switch: main after #353
+ * (1345ee0), which knows every switch this file's other tests exercise and not `chief`.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -47,6 +51,7 @@ type MalformedSwitchValue = {
   web: string;
   orchestrator: number;
   automation: number;
+  chief: string;
 };
 
 /** A value a later build might write: a field this build does not know, which decoding ignores. */
@@ -70,6 +75,7 @@ type SessionObjectsBody = {
   web?: unknown;
   orchestrator?: unknown;
   automation?: unknown;
+  chief?: unknown;
   extra?: unknown;
 };
 
@@ -187,6 +193,83 @@ async function baseBuildSetting(stored: StoredValue): Promise<SessionObjectsSett
   };
 }
 
+/**
+ * `storedSessionObjects` exactly as the build one deploy behind this branch has it: main after #353
+ * (1345ee0), which knows `web`, `orchestrator` and `automation` and not `chief`. That is the decode
+ * an `owner` still rolling over during this deploy runs, and the one a rollback runs.
+ */
+const ChiefSkewStoredSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Unknown),
+  orchestrator: Schema.optional(Schema.Unknown),
+  automation: Schema.optional(Schema.Unknown),
+});
+
+async function chiefSkewSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
+  if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
+
+  const decoded = Schema.decodeUnknownOption(ChiefSkewStoredSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
+
+  return {
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
+    ...(decoded.value.automation !== undefined && {
+      automation: decoded.value.automation === true,
+    }),
+  };
+}
+
+/** That build's PUT body: the stored shape, with a strict boolean in each switch it knows. */
+const ChiefSkewBody = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Boolean),
+  orchestrator: Schema.optional(Schema.Boolean),
+  automation: Schema.optional(Schema.Boolean),
+});
+
+/**
+ * Whether that build's PUT route accepts a body: it parses the request's JSON and decodes it with
+ * `onExcessProperty: "error"`, so a body carrying `chief` is a 400 there rather than being stripped
+ * into a setting nobody asked for.
+ */
+function chiefSkewBodyAccepts(body: string) {
+  return Option.isSome(
+    Schema.decodeUnknownOption(Schema.fromJsonString(ChiefSkewBody), {
+      onExcessProperty: "error",
+    })(body),
+  );
+}
+
+/**
+ * That build's `setSessionObjects`, shape only: the whole value as it builds it from the switches it
+ * knows, so a kind switch it does not know is never written and a value stored by an `owner` on the
+ * previous build has no `chief` in it. It does not copy its `sessionObjectParents` canonicalisation
+ * or its refusal of a bad list — the callers below pass the list the route already canonicalised.
+ */
+function chiefSkewWrite(
+  enabled: boolean,
+  parents: readonly string[] | undefined,
+  kinds: { web?: boolean; orchestrator?: boolean; automation?: boolean },
+): SessionObjectsSetting {
+  return {
+    enabled: enabled === true,
+    ...(parents !== undefined && { parents }),
+    ...(kinds.web !== undefined && { web: kinds.web === true }),
+    ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+    ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
+  };
+}
+
 /** A stored URL id and a stored conversation id, as an allowlist carries them. */
 const URL_ID = "8c8f2f0a-3c1b-4a5e-9f0d-2d4a6b7c8e9f";
 const CONVERSATION_ID = "42";
@@ -246,6 +329,15 @@ describe("per-kind switches on the settings route", () => {
       automation: true,
     });
 
+    // The chief switch round-trips on its own too, beside the automation one and like it: it is
+    // stored, answered back and read exactly as sent, and nothing reads it to move a start.
+    expect(await (await put({ enabled: false, chief: true })).json()).toEqual({
+      enabled: false,
+      chief: true,
+    });
+    expect(await (await get()).json()).toEqual({ enabled: false, chief: true });
+    expect(await readRaw()).toEqual({ enabled: false, chief: true });
+
     // An explicit false is stored as given, as an explicit empty allowlist already is: it and an
     // absent field both mean off.
     expect(await (await put({ enabled: true, web: false })).json()).toEqual({
@@ -262,6 +354,8 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
     expect((await put({ enabled: true, automation: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, automation: 1 })).status).toBe(400);
+    expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, chief: null })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
     // A refused body changes nothing.
     expect(await readRaw()).toEqual({ enabled: true, web: false });
@@ -278,6 +372,7 @@ describe("per-kind switches on the settings route", () => {
           web: true,
           orchestrator: true,
           automation: true,
+          chief: true,
         })
       ).json(),
     ).toEqual({
@@ -286,6 +381,7 @@ describe("per-kind switches on the settings route", () => {
       web: true,
       orchestrator: true,
       automation: true,
+      chief: true,
     });
     expect(await readRaw()).toEqual({
       enabled: true,
@@ -293,6 +389,7 @@ describe("per-kind switches on the settings route", () => {
       web: true,
       orchestrator: true,
       automation: true,
+      chief: true,
     });
 
     expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
@@ -317,6 +414,14 @@ describe("per-kind switches on the settings route", () => {
       automation: true,
     });
     expect(await readRaw()).toEqual({ enabled: true, automation: true });
+
+    // And the chief switch clears on its own as well.
+    await put({ enabled: true, web: true, chief: true });
+    expect(await (await put({ enabled: true, web: true })).json()).toEqual({
+      enabled: true,
+      web: true,
+    });
+    expect(await readRaw()).toEqual({ enabled: true, web: true });
   });
 });
 
@@ -362,6 +467,7 @@ describe("compatibility of the stored value", () => {
       expect(sessionObjectKindEnabled(setting, "web"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "orchestrator"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "automation"), label).toBe(false);
+      expect(sessionObjectKindEnabled(setting, "chief"), label).toBe(false);
     }
 
     // The shape an `owner` built before the automation switch existed stores, read by this build:
@@ -425,6 +531,34 @@ describe("compatibility of the stored value", () => {
       enabled: false,
     });
 
+    // The build one deploy behind for the `chief` switch (main after #353): it keeps every switch it
+    // knows — `automation` included — and drops only `chief`, so nothing falls back to off.
+    expect(await chiefSkewSetting({ ...withSwitches, chief: true })).toEqual(withSwitches);
+    expect(await chiefSkewSetting({ enabled: true, chief: true })).toEqual({ enabled: true });
+    expect(await chiefSkewSetting({ enabled: false, web: true, chief: true })).toEqual({
+      enabled: false,
+      web: true,
+    });
+
+    // A rollback is not only a reader. That build's route rejects a key it does not know, so a PUT
+    // carrying `chief` is a 400 there; a PUT without it is written by its own writer, which has no
+    // `chief` field, so the stored value — and its answer — has no `chief` in it and the switch
+    // reads off here afterwards, whatever this build stored before.
+    expect(chiefSkewBodyAccepts(JSON.stringify({ enabled: true, web: true, chief: true }))).toBe(
+      false,
+    );
+    expect(chiefSkewBodyAccepts(JSON.stringify({ enabled: true, web: true }))).toBe(true);
+    expect(chiefSkewWrite(true, undefined, { web: true })).toEqual({ enabled: true, web: true });
+
+    await store(chiefSkewWrite(true, [URL_ID], { web: true, automation: true }));
+    expect(await readSetting()).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: true,
+      automation: true,
+    });
+    expect(sessionObjectKindEnabled(await readSetting(), "chief")).toBe(false);
+
     // The same value read here, and left exactly as stored by both reads: a read rewrites nothing.
     await store(withSwitches);
     expect(await readSetting()).toEqual(withSwitches);
@@ -443,6 +577,7 @@ describe("compatibility of the stored value", () => {
       web: "yes",
       orchestrator: 1,
       automation: 1,
+      chief: "yes",
     };
 
     await store(malformed);
@@ -455,6 +590,7 @@ describe("compatibility of the stored value", () => {
       web: false,
       orchestrator: false,
       automation: false,
+      chief: false,
     });
     // The base reads the two switches it knows as off — a value it cannot trust is that switch off,
     // never the whole setting — and ignores the field it does not know. Same for the older decoder
@@ -466,11 +602,21 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
     });
     expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
+    // The build one deploy behind for `chief` reads its own switches as off and drops `chief`: the
+    // setting it knew, never the whole value as off.
+    expect(await chiefSkewSetting(malformed)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
+      automation: false,
+    });
 
     // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
     expect((await put({ enabled: true, automation: "true" })).status).toBe(400);
+    expect((await put({ enabled: true, chief: "true" })).status).toBe(400);
     // The refused bodies changed nothing.
     expect(await readRaw()).toEqual(malformed);
   });
@@ -557,6 +703,14 @@ describe("sessionObjectKindEnabled", () => {
         "automation",
       ),
     ).toBe(true);
+
+    // The chief switch is one more of them, read from its own field alone.
+    expect(sessionObjectKindEnabled({ enabled: true }, "chief")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: true, chief: false }, "chief")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "chief")).toBe(true);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "automation")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, web: true }, "chief")).toBe(false);
   });
 });
 
@@ -609,5 +763,51 @@ describe("the automation switch", () => {
     // The stored value is exactly what the PUT sent: turning the switch on rewrote the setting and
     // nothing else.
     expect(await readRaw()).toEqual({ enabled: true, automation: true });
+  });
+});
+
+describe("the chief switch", () => {
+  it("moves no start: the chief is created where it always is, and writes no home", async () => {
+    // A stored credential, so `ensureChief` has a model to create the chief on. No request is made
+    // and no model is called: listing sessions is what creates it.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put("credential:openai", {
+        type: "oauth",
+        access,
+        refresh: "test-refresh",
+        expires: Date.now() + 30 * 86_400_000,
+      }),
+    );
+
+    // The switch on, written the way the settings route writes it. Nothing reads it yet.
+    expect(await (await put({ enabled: true, chief: true })).json()).toEqual({
+      enabled: true,
+      chief: true,
+    });
+
+    // The sidebar's own list route, which is what creates the chief when there is none.
+    const listed = await SELF.fetch("https://worker/api/sessions", { headers });
+
+    expect(listed.status).toBe(200);
+    expect((await listed.json<{ chief?: boolean }[]>()).some((row) => row.chief === true)).toBe(
+      true,
+    );
+
+    const record = await readKey<{ session: string }>(CHIEF_KEY);
+
+    if (record === undefined) throw new Error("no chief was created");
+
+    // The chief is still the session `owner` creates and hosts itself: its directory record says
+    // `owner` hosts it, there is no home in an object of its own, and no origin record.
+    expect(
+      await readKey<SessionDirRecord>(sessionDirKey(asPublicId(record.session))),
+    ).toMatchObject({
+      home: "owner",
+    });
+    expect(await keysWithPrefix("home:")).toEqual([]);
+    expect(await keysWithPrefix(SESSION_ORIGIN_PREFIX)).toEqual([]);
+
+    // The stored value is exactly what the PUT sent.
+    expect(await readRaw()).toEqual({ enabled: true, chief: true });
   });
 });
