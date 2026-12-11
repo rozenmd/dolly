@@ -93,6 +93,9 @@ type Body = {
 async function read(path = ""): Promise<{ status: number; body: Body }> {
   const response = await api(path);
 
+  // SAFETY: every field `Body` names is one the route's own answer schema carries (see the schemas
+  // in src/projects-routes.ts); a response that is not that shape fails the assertions below
+  // rather than passing silently.
   return { status: response.status, body: (await response.json()) as Body };
 }
 
@@ -523,6 +526,7 @@ it("reads an older answer as the shape it is, and refuses one it cannot read as 
     author: "owner",
     requestId: uuid(),
   });
+
   const answered = await projectObject("ACME").getIssue({ number: issue.number });
 
   expect(issueThreadViews({ issue: answered.issue, comments: answered.comments })).toEqual({
