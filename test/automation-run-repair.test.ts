@@ -635,6 +635,16 @@ it("releases nothing when the run's object predates sessionBegun and the call is
     expect(await listedSessions("Older build")).toEqual([]);
     expect(model.requests).toHaveLength(1);
 
+    // The current runtime's wording too, without "the method": the same rejection, read the same way.
+    older.mockImplementation(async () => {
+      throw new TypeError('The RPC receiver does not implement "sessionBegun".');
+    });
+
+    expect(await rejectedWith(stub.sessionBegun(requestId))).toBeInstanceOf(TypeError);
+    expect(await repair()).toEqual({ unfinished: 0, more: false });
+    expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+    expect(await stored("owner", marker)).toBe(publicId);
+
     // Past the unanswered bound an object without the method is still never released: it is a build
     // without the begin deadline, so its prompt may already be committed. The row stays stuck until
     // the object answers — but the pass stops counting the marker, so the alarm stops asking.
