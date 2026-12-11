@@ -1397,7 +1397,10 @@ export class Projects extends DurableObject<Env> {
     if (stored !== undefined && !/^[1-9][0-9]*$/.test(stored))
       throw new Error(`Invalid ${VERSION_KEY} in \`${this.ctx.id.name}\``);
 
-    const version = stored === undefined ? SCHEMA_VERSION : Number(stored);
+    // No version row is version 1, never the current version: the first build wrote a row, so a
+    // table without one predates versioning and needs every additive change. Treating it as
+    // current (as this did before) left an old directory without the columns later builds read.
+    const version = stored === undefined ? 1 : Number(stored);
 
     if (version >= SCHEMA_VERSION) return;
 
