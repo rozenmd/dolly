@@ -9,7 +9,8 @@ import { sessionOriginKey } from "../src/session-origin";
 import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
-import type { Agent } from "../src/agent";
+import { Agent } from "../src/agent";
+import { Children } from "../src/coordination";
 import { headers, signIn } from "./session";
 
 /**
@@ -489,6 +490,89 @@ it("stops answering a parent's id once that parent's own push lands, even if a r
 
   expect((await routeRow(worker)).workspaceId).toBe(workspace);
   expect((await listed(worker))?.workspaceId).toBe(workspace);
+}, 60_000);
+
+/** `owner`'s own count of one RPC, by the name its meter keeps (rows-meter.ts). */
+async function ownerCalls(name: string) {
+  return await runInDurableObject(owner(), (agent) => {
+    // SAFETY: rows-meter.ts keeps `calls` as a Map of counter name to count; this reads it as is.
+    const counted = agent["rows"]["calls"] as Map<string, number>;
+
+    return counted.get(name) ?? 0;
+  });
+}
+
+it("serves a row from an answer with no pending field, as an owner built before this change gives", async () => {
+  const parent = await createWebSession();
+
+  await pushed(parent);
+
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "From an older owner",
+  );
+
+  await pushed(worker);
+
+  // What an `owner` of the previous build answers for this child's row origin: no workspace (it never
+  // looked one up for a parent that lives in an object of its own) and no `pendingWorkspace`, the
+  // field this change adds. Its records are what produces that answer here — with neither the
+  // parent's facts nor its origin record, there is nothing that would say the workspace is on its
+  // way, so the answer is the old shape, settled.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.delete(remoteFactsKey(parent));
+    await state.storage.delete(sessionOriginKey(parent));
+  });
+
+  const before = await ownerCalls("ownerServices.rowOrigin");
+
+  // The field is optional on the reading side, so this is a settled answer, never one passed on as
+  // `undefined`: the route answers the parent's id exactly as main did.
+  expect((await routeRow(worker)).workspaceId).toBe(parent);
+
+  // And it is kept, as main kept it: the next row costs `owner` no second ask.
+  expect((await routeRow(worker)).workspaceId).toBe(parent);
+  expect(await ownerCalls("ownerServices.rowOrigin")).toBe(before + 1);
+}, 60_000);
+
+it("fails a top-of-tree spawn closed when owner is a build that still refuses that depth", async () => {
+  const parent = await createWebSession();
+
+  await pushed(parent);
+
+  // `owner` on the previous build answers the one thing it did for this spawn: a refusal, because it
+  // required a depth of at least one. The session object surfaces it and creates nothing — the
+  // deploy window costs a failed spawn, never a session without a recorded home.
+  expect(Object.hasOwn(Agent.prototype, "createChildForSessionObject")).toBe(true);
+
+  vi.spyOn(Agent.prototype, "createChildForSessionObject").mockResolvedValue({
+    error: "A session in its own object spawns from at least one hop out.",
+  });
+
+  const refused = await env.AGENT.getByName(sessionObjectNameOf(parent)).spawnChild(parent, {
+    content: "Too shallow for that owner",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(refused).toMatchObject({ error: expect.stringContaining("at least one hop") });
+
+  // Nothing was minted and nothing was recorded: the parent's registry is still empty, and `owner`
+  // holds no spawn claim for it.
+  expect(
+    await runInDurableObject(owner(), async (_, state) => [
+      ...(await state.storage.list({ prefix: `spawn:${parent}:` })).keys(),
+    ]),
+  ).toEqual([]);
+  expect(
+    await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(parent)), async (agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("the parent hosts no session");
+
+      return agent["harness"].snapshot(Children, adopted.conversation, BACKGROUND_CONTEXT);
+    }),
+  ).toMatchObject({ children: {} });
 }, 60_000);
 
 it("ignores a pushed workspace id for a row with no parent and no origin record", async () => {
