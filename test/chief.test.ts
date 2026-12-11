@@ -3,7 +3,13 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
-import { CHIEF_KEY, CHIEF_NAME_KEY, type ChiefRecord } from "../src/chief";
+import {
+  CHIEF_KEY,
+  CHIEF_NAME_KEY,
+  isChiefConversation,
+  isChiefSession,
+  type ChiefRecord,
+} from "../src/chief";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
@@ -936,3 +942,27 @@ it("keeps ask_owner for the chief's children only while its record names a conve
   await spawn("Second task");
   expect(await requestWith(after, "Second task")).not.toContain('"ask_owner"');
 }, 60_000);
+
+it("never answers yes for a malformed chief record, or an id that is not one", () => {
+  // The record is read from storage as a `ChiefRecord` whatever it holds, so both helpers must
+  // answer no for an id that is absent — an unguarded `undefined === undefined` would say yes — and
+  // for a `session` that is not a string at all.
+  // SAFETY: these are the shapes a malformed stored record can hold, read as the record is read
+  // from storage; the helpers are what must survive them, which is what this test asks.
+  const noSession = JSON.parse('{"conversation":7}') as ChiefRecord;
+  // SAFETY: as above: a stored `session` of the wrong type, which no writer here produces.
+  const stringSession = JSON.parse('{"session":42}') as ChiefRecord;
+
+  expect(isChiefSession({ session: "abc" }, "abc")).toBe(true);
+  expect(isChiefSession({ session: "abc" }, "abd")).toBe(false);
+  expect(isChiefSession({ session: "abc" }, undefined)).toBe(false);
+  expect(isChiefSession(noSession, undefined)).toBe(false);
+  expect(isChiefSession(stringSession, "42")).toBe(false);
+  expect(isChiefSession(undefined, undefined)).toBe(false);
+
+  // The conversation-keyed helper answers the same way about the same records.
+  expect(isChiefConversation(noSession, 7)).toBe(true);
+  expect(isChiefConversation(noSession, undefined)).toBe(false);
+  expect(isChiefConversation(stringSession, 42)).toBe(false);
+  expect(isChiefConversation(undefined, undefined)).toBe(false);
+});

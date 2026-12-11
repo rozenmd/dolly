@@ -21,8 +21,9 @@ import { headers, signIn } from "./session";
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
  * `owner`'s own storage instance (the style test/session-creation.test.ts uses). The one copy is
- * `previousBuildSetting`, main's whole decode (1a4012b) kept here so both compatibility directions
- * are measured against the build a rollback would run, rather than assumed.
+ * `mainSetting`, `mainWrite` and `mainBodyAccepts` are main's whole reading and writing of the key
+ * (4cefa53: `{ enabled, parents, web, orchestrator }`), kept here so both compatibility directions
+ * are measured against the build a deploy or a rollback can still be running, rather than assumed.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -90,12 +91,15 @@ function singleKey(call: readonly unknown[]): string {
 }
 
 /**
- * `storedSessionObjects` exactly as main (1a4012b) had it: the decoder a build without the per-kind
- * switches runs. `ParentId` is copied too, with its real validation, because it is what makes main
- * read an allowlist with an entry that is not a session id as off; a plain-string copy would accept
- * a list main refuses and overstate the compatibility.
+ * `storedSessionObjects` exactly as main (4cefa53) has it: the decoder an `owner` still on the
+ * previous build runs, for the minutes a deploy or a rollback leaves one serving. Main's stored
+ * setting is `{ enabled, parents, web, orchestrator }` already, so it reads its own switches and
+ * only this pull request's `chief` is a field it does not know. `ParentId` is copied too, with its
+ * real validation, because it is what makes main read an allowlist with an entry that is not a
+ * session id as off; a plain-string copy would accept a list main refuses and overstate the
+ * compatibility.
  */
-const PreviousBuildParentId = Schema.Trim.check(
+const MainParentId = Schema.Trim.check(
   Schema.isMinLength(1),
   Schema.makeFilter((id) => parsePublicId(id) !== undefined || isLocalConversationId(id)),
 ).pipe(
@@ -105,26 +109,76 @@ const PreviousBuildParentId = Schema.Trim.check(
   }),
 );
 
-const PreviousBuildStoredSetting = Schema.Struct({
+/** Main's lenient stored switch: whatever a build wrote, read with `=== true`. */
+const MainStoredSwitch = Schema.optional(Schema.Unknown);
+
+const MainStoredSetting = Schema.Struct({
   enabled: Schema.Boolean,
   parents: Schema.optional(
-    Schema.Array(PreviousBuildParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+    Schema.Array(MainParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
   ),
+  web: MainStoredSwitch,
+  orchestrator: MainStoredSwitch,
 });
 
-async function previousBuildSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
+/** Main's PUT body: the stored shape with a strict boolean in each kind switch it knows. */
+const MainSettingBody = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: Schema.optional(
+    Schema.Array(MainParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+  ),
+  web: Schema.optional(Schema.Boolean),
+  orchestrator: Schema.optional(Schema.Boolean),
+});
+
+async function mainSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
   if (stored === undefined) return { enabled: false };
 
   if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
 
-  const decoded = Schema.decodeUnknownOption(PreviousBuildStoredSetting)(stored);
+  const decoded = Schema.decodeUnknownOption(MainStoredSetting)(stored);
 
   if (Option.isNone(decoded)) return { enabled: false };
 
   return {
     enabled: decoded.value.enabled,
     ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
   };
+}
+
+/**
+ * Main's `setSessionObjects`: the whole value, built from the switches it knows. A kind switch main
+ * does not know is never written, so a value stored while an `owner` on the previous build served
+ * the request has no `chief` in it at all.
+ */
+function mainWrite(
+  enabled: boolean,
+  parents: readonly string[] | undefined,
+  kinds: { web?: boolean; orchestrator?: boolean },
+): SessionObjectsSetting {
+  return {
+    enabled: enabled === true,
+    ...(parents !== undefined && { parents }),
+    ...(kinds.web !== undefined && { web: kinds.web === true }),
+    ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+  };
+}
+
+/**
+ * Whether main's PUT route accepts a body: it parses the request's JSON and decodes it with
+ * `onExcessProperty: "error"`, so a body carrying `chief` is a 400 there rather than being stripped
+ * into a setting nobody asked for.
+ */
+function mainBodyAccepts(body: string) {
+  return Option.isSome(
+    Schema.decodeUnknownOption(Schema.fromJsonString(MainSettingBody), {
+      onExcessProperty: "error",
+    })(body),
+  );
 }
 
 /** A stored URL id and a stored conversation id, as an allowlist carries them. */
@@ -236,7 +290,7 @@ describe("per-kind switches on the settings route", () => {
 });
 
 describe("compatibility of the stored value", () => {
-  it("reads a value stored today exactly as the previous build does, with both switches off", async () => {
+  it("reads a value stored today exactly as main does, with every switch off", async () => {
     // No stored value at all: the default is unchanged.
     expect(await readSetting()).toEqual({ enabled: false });
 
@@ -273,16 +327,17 @@ describe("compatibility of the stored value", () => {
       const setting = await readSetting();
 
       expect(setting, label).toEqual(expected);
-      expect(setting, label).toEqual(await previousBuildSetting(value));
+      expect(setting, label).toEqual(await mainSetting(value));
       expect(sessionObjectKindEnabled(setting, "web"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "orchestrator"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "chief"), label).toBe(false);
     }
   });
 
-  it("is read by the previous build as the setting it knew, workers included", async () => {
-    // A value this pull request can store, read by the decoder a rollback would run: the switches
-    // are fields it does not know, and an unknown field must not turn a valid setting into "off".
+  it("is read and written by main as the setting it knew, its own switches kept", async () => {
+    // A value this pull request can store, read by the decoder an owner still on main runs: main
+    // already reads `web` and `orchestrator`, and only `chief` is a field it does not know, which it
+    // drops rather than letting it turn a valid setting into "off".
     const withSwitches = {
       enabled: true,
       parents: [URL_ID],
@@ -291,23 +346,39 @@ describe("compatibility of the stored value", () => {
       chief: true,
     };
 
-    expect(await previousBuildSetting(withSwitches)).toEqual({
+    expect(await mainSetting(withSwitches)).toEqual({
       enabled: true,
       parents: [URL_ID],
+      web: true,
+      orchestrator: true,
     });
-    expect(await previousBuildSetting({ enabled: false, orchestrator: true })).toEqual({
+    expect(await mainSetting({ enabled: false, orchestrator: true })).toEqual({
       enabled: false,
+      orchestrator: true,
     });
-    // The chief switch this pull request can store is one more field a rollback does not know: it
-    // reads the setting it knew, workers included, rather than rejecting the whole value.
-    expect(await previousBuildSetting({ enabled: true, chief: true })).toEqual({ enabled: true });
+    // A value that stores only `chief` reads there as the setting it knew, with no switch on.
+    expect(await mainSetting({ enabled: true, chief: true })).toEqual({ enabled: true });
 
-    // The same value read here, and left exactly as stored by both reads: a read rewrites nothing.
+    // Reading rewrites nothing, here or there, so the value stays exactly as it was stored.
     await store(withSwitches);
     expect(await readSetting()).toEqual(withSwitches);
     expect(await readRaw()).toEqual(withSwitches);
 
-    // Why the previous build tolerates it: decoding ignores a field it does not know (it is how
+    // A rollback is not only a reader: main's route rejects a key it does not know (its body decode
+    // is `onExcessProperty: "error"`), so a PUT carrying `chief` is a 400 there. A PUT without it is
+    // written by main's own writer, which has no `chief` field to write.
+    expect(mainBodyAccepts(JSON.stringify({ enabled: true, web: true, chief: true }))).toBe(false);
+    expect(mainBodyAccepts(JSON.stringify({ enabled: true, web: true }))).toBe(true);
+    expect(mainWrite(true, undefined, { web: true })).toEqual({ enabled: true, web: true });
+
+    // What that write leaves behind reads here with the chief switch off, whatever an owner on this
+    // build stored before it. Nothing reads the switch yet, and a later step must not rely on a
+    // write made while an owner on the previous build was serving.
+    await store(mainWrite(true, undefined, { web: true }));
+    expect(await readSetting()).toEqual({ enabled: true, web: true });
+    expect(sessionObjectKindEnabled(await readSetting(), "chief")).toBe(false);
+
+    // Why main tolerates the stored `chief`: decoding ignores a field it does not know (it is how
     // this build reads a later one's field), so an extra property never falls back to off.
     await store({ enabled: true, web: true, aFieldFromALaterBuild: "x" });
     expect(await readSetting()).toEqual({ enabled: true, web: true });
@@ -333,7 +404,14 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       chief: false,
     });
-    expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
+    // Main reads its own switches as off for the same value and drops `chief`: the setting it knew,
+    // never the whole value as off.
+    expect(await mainSetting(malformed)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
+    });
 
     // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);

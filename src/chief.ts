@@ -55,12 +55,21 @@ export function isChiefConversation(
  * sidebar row it titles and marks, the children it treats as its own — asks this, and a record
  * without a conversation still answers yes: the conversation-less record only takes the chief away
  * from the conversation-keyed readers.
+ *
+ * Both halves are guarded the way `isChiefConversation` guards its own: a record read from storage
+ * can be malformed, and neither `record.session` nor `publicId` being absent (or a `session` that
+ * is not a string at all) may answer yes, which an unguarded `undefined === undefined` would.
  */
 export function isChiefSession(
   record: ChiefRecord | undefined,
   publicId: string | undefined,
 ): boolean {
-  return record !== undefined && record.session === publicId;
+  return (
+    record !== undefined &&
+    Schema.is(Schema.String)(record.session) &&
+    publicId !== undefined &&
+    record.session === publicId
+  );
 }
 
 /** Owner setting: the chief's display name. */

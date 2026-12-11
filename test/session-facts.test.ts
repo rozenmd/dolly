@@ -828,4 +828,15 @@ it("decides a chief's child from the record it already read, in one read and no 
   expect(chiefReads()).toHaveLength(1);
   expect(chiefWrites()).toHaveLength(0);
   expect((await factsOf(second)).row.automation).toBeUndefined();
+
+  // The row `owner` serves for either delegation goes through `rowOrigin`, which asks the record's
+  // session: a chief recorded with a conversation and one recorded without answer the same, so the
+  // child is parented to the chief and its review marker stays dropped in both rows.
+  const served = (publicId: string) =>
+    runInDurableObject(owner(), (agent) => agent.remoteSessionRow(publicId));
+
+  expect(await served(first)).toMatchObject({ id: first, parentId: parent });
+  expect((await served(first))?.automation).toBeUndefined();
+  expect(await served(second)).toMatchObject({ id: second, parentId: parent });
+  expect((await served(second))?.automation).toBeUndefined();
 }, 30_000);
