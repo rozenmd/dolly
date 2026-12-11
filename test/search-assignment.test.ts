@@ -1,10 +1,5 @@
 import { env } from "cloudflare:workers";
-import {
-  abortAllDurableObjects,
-  reset,
-  runDurableObjectAlarm,
-  runInDurableObject,
-} from "cloudflare:test";
+import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -14,7 +9,6 @@ import { Agent } from "../src/agent";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import type { PublicSessionId } from "../src/session-id";
-import { TranscriptIndex } from "../src/transcript-index";
 import { TranscriptSearch } from "../src/transcript-search";
 import { SearchQueryAnswerSchema, type SearchStatsAnswer } from "../src/search-shard";
 import {
@@ -376,13 +370,15 @@ it("keeps an existing tree on its object when the number advances, and gives a n
 
   const root = created(await createWebSession(crypto.randomUUID()));
 
-  // The current object reports it is past the ceiling, and one alarm pass advances the number.
-  vi.spyOn(TranscriptSearch.prototype, "stats").mockResolvedValue(
-    countersAt(SEARCH_SHARD_FULL_BYTES + 1),
-  );
+  // The current object reports it is past the ceiling, and one alarm pass advances the number — after
+  // the pass's own deadline is written, so the test waits for it.
+  const stats = vi
+    .spyOn(TranscriptSearch.prototype, "stats")
+    .mockResolvedValue(countersAt(SEARCH_SHARD_FULL_BYTES + 1));
 
   await alarm();
 
+  await expect.poll(() => stats.mock.calls.length, { timeout: 20_000 }).toBe(1);
   expect(await currentOf()).toEqual({ n: 2 });
 
   // A new parentless session takes the new object, and its tree follows it there.
@@ -470,11 +466,12 @@ it("advances once past the ceiling, never on a failing stats, and never at a cre
   expect(stats).not.toHaveBeenCalled();
   expect(await currentOf()).toBeUndefined();
 
-  // The alarm is where the check lives, and it asks once.
+  // The alarm is where the check lives, and it asks once — after its own deadline is written, so the
+  // pass is over before the search object is called.
   await alarm();
 
+  await expect.poll(() => stats.mock.calls.length, { timeout: 20_000 }).toBe(1);
   expect(await currentOf()).toEqual({ n: 2 });
-  expect(stats).toHaveBeenCalledTimes(1);
 
   // At most once every ten minutes, whatever the alarm does: a second pass inside the window does
   // not ask again, and the number does not move twice.
@@ -498,7 +495,7 @@ it("advances once past the ceiling, never on a failing stats, and never at a cre
   await windowPassed();
   await alarm();
 
-  expect(failing).toHaveBeenCalledTimes(1);
+  await expect.poll(() => failing.mock.calls.length, { timeout: 20_000 }).toBe(1);
   expect(await currentOf()).toEqual({ n: 2 });
 
   // An overshoot is accepted and the number never goes down: the sessions already assigned to
@@ -508,42 +505,135 @@ it("advances once past the ceiling, never on a failing stats, and never at a cre
   expect(await stored("owner", searchShardKey(third))).toBe("search-2");
 }, 90_000);
 
-it("retries a turn's local index pass from its alarm, so its text still reaches the object", async () => {
+it("creates anyway when the current number is unreadable, and never writes a number over it", async () => {
   await switchWebOn();
+
+  // A value this build cannot decode, where a number belongs.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: "two" }),
+  );
+
+  const stats = vi.spyOn(TranscriptSearch.prototype, "stats");
 
   const publicId = created(await createWebSession(crypto.randomUUID()));
 
-  // A secrets read that fails once, the way `ownerSecrets()` can: the turn's index pass writes no
-  // rows at all, so the feed behind it reads an empty backlog and would arm nothing.
-  const broken = vi
-    .spyOn(TranscriptIndex.prototype, "index")
-    .mockRejectedValueOnce(new Error("owner secrets unavailable"));
+  // The session is created, on the first object: the fault costs it nothing, it is logged, and the
+  // alarm never overwrites the value it could not read with a number it would have to guess.
+  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
+  expect(await adoptionOf(publicId)).toMatchObject({ shard: "search-1" });
 
-  await home(publicId).prompt(publicId, "Remember the indigo mortar", crypto.randomUUID());
+  await alarm();
 
-  // The failure is kept for the alarm rather than swallowed into "nothing new".
-  await expect
-    .poll(async () => runInDurableObject(home(publicId), (agent) => agent["feedIndexRetry"]), {
-      timeout: 20_000,
-    })
-    .toBe(true);
-  expect(broken).toHaveBeenCalledTimes(1);
-  expect((await search("search-1", "indigo")).hits).toEqual([]);
+  expect(stats).not.toHaveBeenCalled();
+  expect(await stored("owner", SEARCH_SHARD_CURRENT_KEY)).toEqual({ n: "two" });
+});
 
-  // One alarm pass, with no second prompt: the index resumes from its own watermark, and the feed
-  // pushes what that pass wrote.
-  await runInDurableObject(home(publicId), async (agent, state) => {
-    agent["feedRetryAt"] = Date.now() - 1;
-    await state.storage.setAlarm(Date.now());
+it("reads the current number once for two creations that start together", async () => {
+  await switchWebOn();
+
+  const held = vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  const spies = await countOwner();
+
+  const [one, two] = await Promise.all([
+    createWebSession(crypto.randomUUID()),
+    createWebSession(crypto.randomUUID()),
+  ]);
+
+  held.mockRestore();
+
+  // Two sessions, one read of the number: the second creation awaits the first's promise.
+  expect(created(one)).not.toBe(created(two));
+  expect(
+    spies.get.mock.calls.map(getKeys).filter((keys) => keys.includes(SEARCH_SHARD_CURRENT_KEY)),
+  ).toHaveLength(1);
+  expect(await stored("owner", searchShardKey(created(one)))).toBe("search-1");
+  expect(await stored("owner", searchShardKey(created(two)))).toBe("search-1");
+});
+
+it("finds a parent's record through an id in another case, and keeps that tree together", async () => {
+  await switchWebOn();
+
+  const root = created(await createWebSession(crypto.randomUUID()));
+
+  // The number moves on, so a child that failed to find its parent's record would take `search-2`.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: 2 }),
+  );
+  await abortAllDurableObjects();
+
+  const child = await owner().createChildForSessionObject({
+    spawnKey: crypto.randomUUID(),
+    // The same session, written in another case: `parsePublicId` folds it, so its key is found.
+    parentPublicId: root.toUpperCase(),
+    model: MODEL,
+    prompt: "Follow the tree",
+    requestId: crypto.randomUUID(),
+    workspace: {
+      checkout: { kind: "none" as const },
+      keepsAskOwner: false,
+      start: {},
+      title: "Follow the tree",
+    },
+    mode: "code",
+    depth: 0,
   });
 
-  expect(await runDurableObjectAlarm(home(publicId))).toBe(true);
+  if ("error" in child) throw new Error(`the spawn was refused: ${child.error}`);
 
-  await expect
-    .poll(async () => (await search("search-1", "indigo")).hits.length, { timeout: 30_000 })
-    .toBeGreaterThan(0);
-  expect((await search("search-1", "indigo")).hits[0]).toMatchObject({ session: publicId });
-  expect(await runInDurableObject(home(publicId), (agent) => agent["feedIndexRetry"])).toBe(false);
+  expect(await stored("owner", searchShardKey(child.publicId))).toBe("search-1");
+  expect(await adoptionOf(child.publicId)).toMatchObject({ shard: "search-1" });
+}, 90_000);
+
+it("falls back to the current object when a parent's record is not a search name", async () => {
+  await switchWebOn();
+
+  const root = created(await createWebSession(crypto.randomUUID()));
+
+  // A record of another type, and a string that is not a search object's name: neither names a shard.
+  for (const corrupt of [{ n: 3 }, "not a shard"]) {
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put(searchShardKey(root), corrupt),
+    );
+
+    const child = await home(root).spawnChild(root, {
+      content: "Follow the current object",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (!child || "error" in child) throw new Error("the spawn was refused");
+
+    expect(await stored("owner", searchShardKey(child.id))).toBe("search-1");
+    expect(await adoptionOf(child.id)).toMatchObject({ shard: "search-1" });
+  }
+}, 90_000);
+
+it("never advances on an answer it cannot read, nor on a count that is not a number", async () => {
+  await switchWebOn();
+
+  // SAFETY: the test asks what the check does with an answer that does not carry the counters — the
+  // shape an older or a broken object could answer with, which the contract's type cannot describe.
+  const missing = { schemaVersion: 1, sessions: 1, rows: 1 } as SearchStatsAnswer;
+
+  // A count that is not a number either.
+  const nan = { ...countersAt(0), textBytes: Number.NaN };
+
+  const stats = vi
+    .spyOn(TranscriptSearch.prototype, "stats")
+    .mockResolvedValueOnce(missing)
+    .mockResolvedValueOnce(nan);
+
+  created(await createWebSession(crypto.randomUUID()));
+
+  await alarm();
+  await expect.poll(() => stats.mock.calls.length, { timeout: 20_000 }).toBe(1);
+
+  expect(await currentOf()).toBeUndefined();
+
+  await windowPassed();
+  await alarm();
+  await expect.poll(() => stats.mock.calls.length, { timeout: 20_000 }).toBe(2);
+
+  expect(await currentOf()).toBeUndefined();
 }, 90_000);
 
 it("keeps a worker's assignment in the put that first claims it, and never rewrites it", async () => {

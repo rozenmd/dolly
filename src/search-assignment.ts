@@ -51,7 +51,7 @@
  */
 
 import * as Schema from "effect/Schema";
-import { SEARCH_NAME, isSearchObjectName } from "./search-shard";
+import { isSearchObjectName } from "./search-shard";
 
 /** `owner`'s prefix for a session's assignment: `search-shard:<public id>`. */
 export const SEARCH_SHARD_PREFIX = "search-shard:";
@@ -87,13 +87,6 @@ export const SEARCH_SHARD_FIRST = 1;
 export function searchShardName(n: number): string {
   return `search-${n}`;
 }
-
-/**
- * A stored object name, as the strings this build would use: `SEARCH_NAME`'s pattern. Decoded at the
- * storage boundary, so a record this build did not write, or one whose name is not a search object,
- * names no shard instead of being followed.
- */
-export const StoredShardName = Schema.String.check(Schema.isPattern(SEARCH_NAME));
 
 /**
  * The name a stored value gives, when it is one this build would use, or undefined: the one place a
