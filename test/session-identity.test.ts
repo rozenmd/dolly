@@ -84,6 +84,7 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "childReport", caller: { at: "field", field: "childPublicId" } },
   { rpc: "createChildForSessionObject", caller: { at: "field", field: "parentPublicId" } },
   { rpc: "remoteChildDeliver", caller: { at: "argument", index: 0 } },
+  { rpc: "deliverFrom", caller: { at: "argument", index: 0 } },
   { rpc: "remoteChildStatus", caller: { at: "argument", index: 0 } },
   { rpc: "remoteChildStop", caller: { at: "argument", index: 0 } },
   // The general form of the read above: any target `owner`'s records say the caller may read, not
@@ -473,6 +474,7 @@ function watch() {
     ownerRowPull: vi.spyOn(Agent.prototype, "ownerRowPull"),
     ownsChild: vi.spyOn(Agent.prototype, "ownsChild"),
     recordsChild: vi.spyOn(Agent.prototype, "recordsChild"),
+    deliverFrom: vi.spyOn(Agent.prototype, "deliverFrom"),
     remoteChildDeliver: vi.spyOn(Agent.prototype, "remoteChildDeliver"),
     remoteChildStatus: vi.spyOn(Agent.prototype, "remoteChildStatus"),
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),

@@ -57,9 +57,9 @@ it("creates the schema once and survives a second initialisation", async () => {
     }));
 
   expect(await schema()).toEqual({
-    version: "1",
+    version: "2",
     versions: 1,
-    tables: ["member", "meta", "project", "request"],
+    tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 0,
   });
 
@@ -74,9 +74,9 @@ it("creates the schema once and survives a second initialisation", async () => {
   });
 
   expect(await schema()).toEqual({
-    version: "1",
+    version: "2",
     versions: 1,
-    tables: ["member", "meta", "project", "request"],
+    tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 1,
   });
 });
@@ -88,7 +88,8 @@ it("decides each object's role from its name, and refuses a name it does not use
   // A project object answers project methods.
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 1,
+    schemaVersion: 2,
+    codeRevision: 0,
     counts: ZERO_COUNTS,
   });
 
@@ -183,7 +184,8 @@ it("refuses every method on an object with no name", async () => {
 it("describes a fresh project object with zero counts", async () => {
   await expect(projectObject("ZERO").describe()).resolves.toEqual({
     code: "ZERO",
-    schemaVersion: 1,
+    schemaVersion: 2,
+    codeRevision: 0,
     counts: ZERO_COUNTS,
   });
 });
@@ -207,6 +209,7 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       ownerSession: "session-1",
       createdAt: NOW,
       archivedAt: null,
+      objectName: "project-ACME",
     },
   });
 
@@ -290,7 +293,15 @@ it("keeps today's caps on the write path and reads a stored answer without them"
   await expect(
     directory().createProject(NOW, { code: "OTHER", title: "Ignored", requestId }),
   ).resolves.toEqual({
-    project: { code: "ACME", title, description, ownerSession, createdAt: NOW, archivedAt: null },
+    project: {
+      code: "ACME",
+      title,
+      description,
+      ownerSession,
+      createdAt: NOW,
+      archivedAt: null,
+      objectName: "project-ACME",
+    },
   });
 });
 
@@ -384,6 +395,7 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
       ownerSession: null,
       createdAt: NOW,
       archivedAt: null,
+      objectName: "project-ACME",
     },
   });
 
@@ -487,7 +499,8 @@ it("rejects an issue status the tracker does not have, and counts the three it d
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 1,
+    schemaVersion: 2,
+    codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });
 });

@@ -63,6 +63,8 @@ export { Auth } from "./auth";
 
 export { Projects } from "./projects";
 
+export { TranscriptSearch } from "./transcript-search";
+
 export { Sandbox } from "./sandbox";
 
 export { PreviewOutbound } from "./preview";

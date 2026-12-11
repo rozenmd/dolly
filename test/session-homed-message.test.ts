@@ -594,11 +594,11 @@ it("reads one batched get on a miss, and nothing on a hit", async () => {
   expect(hit).toEqual([]);
 }, 60_000);
 
-it("enables nothing inside a session object, where every adopted conversation reads as web-started", async () => {
+it("keeps the homed rung off a session object, whose own conversation reads as web-started", async () => {
   const sender = await webSessionInObject();
   const target = await webSessionInObject();
   const conversation = await adoptedConversation(sender);
-  const message = "A worker may not widen its reach";
+  const message = "A message from a session object";
 
   // The trap this change must not fall into: inside a session object the adopted conversation is
   // `ownerless` with no thread to say otherwise, so the sender reads as web-started there.
@@ -606,8 +606,9 @@ it("enables nothing inside a session object, where every adopted conversation re
     await runInDurableObject(object(sender), (agent) => startedFromWeb(agent, conversation)),
   ).toBe(true);
 
-  // And the rung answers nothing there: only `owner` keeps the records, and it is the only object
-  // allowed to decide that a sender may reach a session outside its own family.
+  // And the homed rung answers nothing there: only `owner` keeps the records, and it is the only
+  // object allowed to decide that a sender may reach a session outside its own family. `send` asks
+  // it (`deliverFrom`) rather than taking the local answer, so the message arrives.
   expect(
     await runInDurableObject(object(sender), (agent) => agent["homedTarget"](target)),
   ).toBeUndefined();
@@ -622,9 +623,9 @@ it("enables nothing inside a session object, where every adopted conversation re
         }),
       ),
     ),
-  ).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
+  ).toMatchObject({ ok: true, status: "started" });
 
-  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
 }, 60_000);
 
 it("refuses a handoff to a web session whose model cannot run", async () => {

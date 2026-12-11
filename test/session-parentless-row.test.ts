@@ -126,6 +126,8 @@ type WebStart = {
   speed?: "standard" | "fast" | "ultrafast";
   autoFallback?: boolean;
   thinkingLevel?: string;
+  /** Started as an orchestrator, which its own switch gates (and which `createWebSession` records). */
+  orchestrator?: boolean;
 };
 
 /** A web session, through the owner-only method the web app's composer will call. */
@@ -717,6 +719,137 @@ it("pins an object-hosted session exactly as owner-hosted one, and stores the pi
   expect(restored.rows.find((row) => row.id === publicId)?.pinnedAt).toBeUndefined();
   expect(restored.counts).toEqual(before);
   expect(restored.pinned).toBe(0);
+}, 60_000);
+
+it("keeps orchestrator and its area only as owner's own record states them", async () => {
+  // A plain web session, hosted in its own object, whose push claims to be an orchestrator: the
+  // claim is dropped, because the origin record `owner` wrote for it says it was not started as one.
+  const plain = await createWebSession();
+  const plainFacts = await pushed(plain);
+
+  if (plainFacts === undefined) throw new Error("the session pushed no facts");
+
+  await owner().sessionFacts({
+    ...plainFacts,
+    seq: plainFacts.seq + 1,
+    running: false,
+    row: { ...plainFacts.row, orchestrator: true, area: "A forged area" },
+  });
+
+  const forged = await stored<SessionFacts>("owner", remoteFactsKey(plain));
+
+  expect(forged?.row.orchestrator).toBeUndefined();
+  expect(forged?.row.area).toBeUndefined();
+  expect((await listed(plain))?.orchestrator).toBeUndefined();
+
+  // The other direction: an orchestrator `owner` recorded as one stays one when a push omits the
+  // flag — the shape an object built before its own meta carried it would send — and keeps no area
+  // it did not state (only the object hosting the session can read the owner's first message).
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const lead = await createWebSession({ orchestrator: true });
+
+  // Prompted first, so its row really has an area: without one, the assertion below that an
+  // old-shape push leaves no area would hold vacuously.
+  const prompted = await SELF.fetch(`https://worker/api/sessions/${lead}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      content: "Own the public API in api/\nand keep it green",
+      requestId: crypto.randomUUID(),
+    }),
+  });
+
+  expect(prompted.status).toBe(202);
+  await expect
+    .poll(async () => (await owner().remoteFact(lead))?.row.area, {
+      timeout: 20_000,
+      interval: 100,
+    })
+    .toBe("Own the public API in api/");
+
+  const leadFacts = await pushed(lead);
+
+  if (leadFacts === undefined) throw new Error("the orchestrator pushed no facts");
+
+  const { orchestrator: _pushed, area: _pushedArea, ...older } = leadFacts.row;
+
+  expect(leadFacts.row.orchestrator).toBe(true);
+  expect(leadFacts.row.area).toBe("Own the public API in api/");
+  expect(await stored("owner", sessionOriginKey(lead))).toMatchObject({ orchestrator: true });
+
+  // Nothing may push while the stored row is read: the session's own next push would carry its
+  // area again and the old-shape one below would be judged against that, not against what it stated.
+  await abortAllDurableObjects();
+
+  await owner().sessionFacts({
+    ...leadFacts,
+    seq: leadFacts.seq + 1,
+    running: false,
+    row: { ...older, id: lead },
+  });
+
+  const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
+
+  expect(kept?.row.orchestrator).toBe(true);
+  expect(kept?.row.area).toBeUndefined();
+  expect((await listed(lead))?.orchestrator).toBe(true);
+}, 60_000);
+
+it("clips an over-long pushed area to the bound the object applies to a title", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const lead = await createWebSession({ orchestrator: true });
+  const facts = await pushed(lead);
+
+  if (facts === undefined) throw new Error("the orchestrator pushed no facts");
+
+  // A push is unauthenticated, so the area it states is a string `owner` must bound itself rather
+  // than trust: the object clips the title this is read from to 80 characters, and so does `owner`.
+  // Nothing may push over it while this is read.
+  await abortAllDurableObjects();
+
+  await owner().sessionFacts({
+    ...facts,
+    seq: facts.seq + 1,
+    running: false,
+    row: { ...facts.row, orchestrator: true, area: `${"a".repeat(200)}` },
+  });
+
+  const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
+  const bounded = "a".repeat(80);
+
+  expect(kept?.row.area).toBe(bounded);
+  expect((await listed(lead))?.area).toBe(bounded);
+}, 60_000);
+
+it("masks a pushed area before clipping it, as the object masks the title it is read from", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const lead = await createWebSession({ orchestrator: true });
+  const facts = await pushed(lead);
+
+  if (facts === undefined) throw new Error("the orchestrator pushed no facts");
+
+  await abortAllDurableObjects();
+
+  // Masking lengthens this one — `sk-ant-…` becomes a 24-character marker — so a row that clipped
+  // first would store the raw token's first characters, a cut secret that no longer matches, and
+  // would still be longer than the bound after masking. Both halves of the order are asserted.
+  const raw = `${"a".repeat(72)}sk-ant-${"b".repeat(40)}`;
+
+  await owner().sessionFacts({
+    ...facts,
+    seq: facts.seq + 1,
+    running: false,
+    row: { ...facts.row, orchestrator: true, area: raw },
+  });
+
+  const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
+
+  expect(kept?.row.area).toBe(`${"a".repeat(72)}[redacted Anthropic token]`.slice(0, 80));
+  expect(kept?.row.area).toHaveLength(80);
+  expect(kept?.row.area).not.toContain("sk-ant-");
 }, 60_000);
 
 it("hands a parentless web root's MCP scope to its grandchild unchanged", async () => {
