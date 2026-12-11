@@ -839,7 +839,7 @@ it("gives up on a body the shard always refuses, records why, and tries again af
   // and no further push happens however many turns run.
   const stuck = await stored<FeedStuck>(name, FEED_STUCK_KEY);
 
-  expect(stuck).toMatchObject({ pushed: 0, reason: "invalid-push" });
+  expect(stuck).toMatchObject({ pushed: 0, reason: "invalid_push" });
   expect(JSON.stringify(stuck)).not.toContain("refuses");
   expect(await stored(name, FEED_CURSOR_KEY)).toBeUndefined();
 
@@ -887,6 +887,125 @@ it("starts normally when the feed's start-up read fails", async () => {
   await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(2);
 }, 60_000);
 
+it("records a closed-set reason code, never a search object's own text", async () => {
+  mockFetch(async () => answer("Recorded"));
+
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId, SHARD);
+
+  // The answer a shard may refuse with says whatever it likes; none of it may reach the marker or
+  // the log, which carry a code from a closed set instead.
+  const token = "arbitrary-refusal-text-1f4c";
+
+  const refused = vi.spyOn(TranscriptSearch.prototype, "push").mockImplementation(async () => ({
+    watermark: 0,
+    stored: 0,
+    error: `${token}: this shard will not take that body`,
+  }));
+
+  const logged = vi.spyOn(console, "warn");
+
+  await stub.prompt(publicId, "A message the shard refuses with prose", crypto.randomUUID());
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["feedRefusals"]), { timeout: 20_000 })
+    .toBe(1);
+
+  for (const attempt of [2, 3, 4, 5]) {
+    await runInDurableObject(stub, (agent) => {
+      agent["feedRetryAt"] = Date.now() - 1;
+    });
+    await runDurableObjectAlarm(stub);
+    await expect
+      .poll(() => runInDurableObject(stub, (agent) => agent["feedRefusals"]), { timeout: 20_000 })
+      .toBe(attempt);
+  }
+
+  const stuck = await stored<FeedStuck>(name, FEED_STUCK_KEY);
+
+  expect(refused).toHaveBeenCalled();
+  expect(stuck).toMatchObject({ pushed: 0, reason: "refused" });
+  expect(JSON.stringify(stuck)).not.toContain(token);
+  expect(JSON.stringify(logged.mock.calls)).not.toContain(token);
+}, 60_000);
+
+it("gives up when the shard names a part this object's index has no row for", async () => {
+  mockFetch(async () => answer("Recorded"));
+
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId, SHARD);
+
+  // Parts this object's index has no rows for (the most one push carries): a shard restored from
+  // other history, or one whose numbering this object can never reach. No retry can place them.
+  await shard().push({
+    session: publicId,
+    after: 0,
+    parts: Array.from({ length: 64 }, (_, index) => ({
+      seq: index + 1,
+      entry: 1,
+      role: "user" as const,
+      kind: "text" as const,
+      text: `foreign line ${index}`,
+    })),
+  });
+
+  await stub.prompt(publicId, "A message whose parts are behind the shard", crypto.randomUUID());
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["feedRefusals"]), { timeout: 20_000 })
+    .toBe(1);
+
+  for (const attempt of [2, 3, 4, 5]) {
+    await runInDurableObject(stub, (agent) => {
+      agent["feedRetryAt"] = Date.now() - 1;
+    });
+    await runDurableObjectAlarm(stub);
+    await expect
+      .poll(() => runInDurableObject(stub, (agent) => agent["feedRefusals"]), { timeout: 20_000 })
+      .toBe(attempt);
+  }
+
+  expect(await stored<FeedStuck>(name, FEED_STUCK_KEY)).toMatchObject({
+    pushed: 0,
+    reason: "position_missing",
+  });
+  expect(await runInDurableObject(stub, (agent) => agent["feedRetryAt"])).toBeUndefined();
+  expect(await stored(name, FEED_CURSOR_KEY)).toBeUndefined();
+}, 60_000);
+
+it("treats a missing SEARCH binding as a failure to retry, not a crash", async () => {
+  mockFetch(async () => answer("Recorded"));
+
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId, SHARD);
+
+  // A deploy older than the search object has no such binding at all: this object's environment is
+  // given none, exactly as that build's would be.
+  await runInDurableObject(home(name), (agent) => {
+    // SAFETY: `env` is the record of bindings the runtime handed this object; copying its own
+    // properties and blanking one gives exactly the environment a build without SEARCH would have.
+    const bindings = { ...(agent["env"] as object) };
+
+    Object.defineProperty(agent, "env", {
+      value: { ...bindings, SEARCH: undefined },
+      configurable: true,
+    });
+  });
+
+  await stub.prompt(publicId, "A message with no shard to push to", crypto.randomUUID());
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["feedFailures"]), { timeout: 20_000 })
+    .toBe(1);
+
+  // The turn is untouched and nothing was recorded, so the rows are still there to send.
+  expect(await transcriptOf(stub, publicId)).toContain("Recorded");
+  expect(await stored(name, FEED_CURSOR_KEY)).toBeUndefined();
+
+  // A restart is a deploy that has the binding: the start-up re-check finds the backlog and the
+  // alarm sends it.
+  await abortAllDurableObjects();
+  await runInDurableObject(home(name), (agent) => agent["feedFailures"]);
+  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(2);
+}, 60_000);
+
 it("does no feed work at all in owner, from its start through a turn", async () => {
   mockFetch(async () => answer("Noted"));
 
@@ -907,9 +1026,16 @@ it("does no feed work at all in owner, from its start through a turn", async () 
     })
     .toBe(true);
 
+  const life = between(start, ioOf(watched));
+
+  // The measurement is live: this object's start and its turn really did touch storage and SQLite,
+  // so an empty scan below cannot be a scan that saw nothing.
+  expect(life.keys.length).toBeGreaterThan(10);
+  expect(life.statements.length).toBeGreaterThan(10);
+
   // `owner` hosts the session and indexes it exactly as before: the feed is not part of its start
   // or its turn, by any key it could read or any statement it could run.
-  expectNoFeedCall(between(start, ioOf(watched)));
+  expectNoFeedCall(life);
 
   // And the gates are inert even when they do run: both entry points, called directly in the
   // object, touch no key, statement, alarm, transaction or shard.
@@ -943,8 +1069,15 @@ it("does no feed work at all in a session object adopted without a shard, from i
   await home(name).prompt(publicId, "Nothing to feed for this one either", crypto.randomUUID());
   await expect.poll(() => localRows(name), { timeout: 20_000 }).toBe(2);
 
+  const life = between(start, ioOf(watched));
+
+  // The measurement is live: the restarted object's start and the turn really did touch storage and
+  // SQLite, so an empty scan below cannot be a scan that saw nothing.
+  expect(life.keys.length).toBeGreaterThan(10);
+  expect(life.statements.length).toBeGreaterThan(10);
+
   // The restarted object's start and the turn's index pass ran; the feed behind them did nothing.
-  expectNoFeedCall(between(start, ioOf(watched)));
+  expectNoFeedCall(life);
 
   expectNothing(
     await runInDurableObject(home(name), async (agent) => {
