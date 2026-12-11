@@ -7931,8 +7931,12 @@ export class Agent extends DurableObject<Env> {
     const stored = await readWaiters(this.ctx.storage);
     const left = withoutWaiters(stored, handed, Date.now());
 
-    this.hasWaiters = hasWaiters(left, Date.now());
     await this.ctx.storage.put(WAITERS_KEY, left);
+
+    // After the write, never before it: the flag only answers "may a stop push skip the read", so a
+    // failed put that left the entries on disk and the flag false would keep them from ever being
+    // read again. A throw here leaves the flag true, and the next stop reads the key and finds out.
+    this.hasWaiters = hasWaiters(left, Date.now());
   }
 
   // ── The transcript feed into this session's search object (role `session`) ──
