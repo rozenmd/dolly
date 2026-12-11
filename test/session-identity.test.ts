@@ -101,13 +101,6 @@ const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 /** The seam's methods, sorted: what `OwnerServices` must offer in either role. */
 const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
 
-/**
- * The RPCs the child A spawned calls for itself, so its own id is a legitimate caller there: its
- * facts push, the MCP scope it reads, and `owner`'s own publication reads of it. Every other
- * watched RPC must name A on every call.
- */
-const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
-
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
   call.caller.at === "none" ? [] : [call.rpc],
@@ -219,6 +212,16 @@ it("names its own id, never another session's, on every call its tools make to o
 
   if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
 
+  // The child was live while A's tools ran, so its own calls legitimately name itself there; the
+  // rest of this test drives A alone. Wait for the child's run to end and its row to be stored, so
+  // no call after this line can be the child's — every one is A's, whichever session an id names.
+  await settled(home(childId), childId);
+  await expect
+    .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
+    .toBe(false);
+
+  const beforeAlone = observed.counts();
+
   // `wait_for`: driven at the entry point its tool calls, with the child's id, as
   // session-parent.test.ts drives it — the tool itself ends the turn, which would cut this run's
   // scripted steps short. Its status read is attributed on its own below: it is a second read of
@@ -308,16 +311,19 @@ it("names its own id, never another session's, on every call its tools make to o
   // with A's id, so the assertion above has something to be about.
   expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
 
-  // Every call of every watched RPC names A, except the three the child legitimately makes for
-  // itself (its facts push, its own MCP scope, and `owner`'s own publication reads). This is the
-  // stronger half: a method driven twice — `task_status` and `wait_for` both read
-  // `remoteChildStatus` — cannot have one call answer for the other.
+  // Every call made after the child went quiet names A — no exemption by id, so an A-side call that
+  // passed the child's id (a `recordsChild(childId)`, say) fails here even though the child's own
+  // calls legitimately name it during the run above. This is also the stronger half of the rule for
+  // a method several tools share: `task_status` and `wait_for` both read `remoteChildStatus`, and
+  // one call naming A cannot answer for the other.
   for (const [rpc, seen] of Object.entries(observed.byRpc()))
-    if (!CHILD_CALLS.has(rpc))
-      expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
+    expect({
+      rpc,
+      since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
+    }).toEqual({ rpc, since: [] });
 
-  // A third party is impossible too: the only sessions named as callers are A and the child A
-  // spawned, whose own calls name itself as any session does.
+  // A third party is impossible too: over the whole run the only sessions named as callers are A
+  // and the child A spawned, whose own calls name itself as any session does while it is live.
   expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
 
   expect(local.ownsB).toBe(false);
@@ -474,6 +480,9 @@ function watch() {
   return {
     /** Every caller value each watched RPC was given, by RPC name. */
     byRpc,
+    /** How many calls each watched RPC had received, to slice a window out of `byRpc`. */
+    counts: () =>
+      Object.fromEntries(Object.entries(byRpc()).map(([rpc, seen]) => [rpc, seen.length])),
     /**
      * Every `remoteChildStatus` call seen so far, as the caller and the child it named: the one RPC
      * several tools share, so its calls are attributed one by one.
