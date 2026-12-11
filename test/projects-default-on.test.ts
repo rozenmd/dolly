@@ -228,6 +228,30 @@ it("answers on an older directory that already has GEN, without asking for a boo
   expect(bootstrap).not.toHaveBeenCalled();
 });
 
+it("recreates GEN when the project is missing behind a recorded bootstrap answer", async () => {
+  await seedOlder("true");
+
+  await inObject("projects", (sql) => {
+    sql.exec(`CREATE TABLE request (
+      request_key TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      result TEXT NOT NULL,
+      at INTEGER NOT NULL
+    )`);
+    sql.exec(
+      "INSERT INTO request (request_key, kind, result, at) VALUES (?, 'ensure-general', '{}', ?)",
+      GENERAL_BOOTSTRAP_REQUEST,
+      NOW,
+    );
+  });
+
+  const response = await setting();
+
+  await expect(response.json()).resolves.toEqual({ enabled: true });
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
+});
+
 it("makes one GEN when two first requests race", async () => {
   const [one, two] = await Promise.all([setting(), projects()]);
 

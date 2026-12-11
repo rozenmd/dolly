@@ -2092,20 +2092,14 @@ export class Projects extends DurableObject<Env> {
     const { requestId } = decoded.value;
 
     return this.ctx.storage.transactionSync(() => {
-      const prior = this.priorAnswer(sql, requestId, ENSURE_GENERAL);
-
-      if (prior !== undefined)
-        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
-
+      // The project is the authority, not the request log: a GEN that is missing is recreated even
+      // if a previous answer was recorded for this request id (a rollback or a manual delete must
+      // not leave "on" with no general project). The stale answer is replaced below.
       const existing = findProject(sql, GENERAL_CODE);
 
-      if (existing !== undefined) {
-        const answer = { project: projectRecord(existing) };
+      if (existing !== undefined) return { project: projectRecord(existing) };
 
-        this.record(sql, requestId, ENSURE_GENERAL, answer, at);
-
-        return answer;
-      }
+      sql.exec("DELETE FROM request WHERE request_key = ?", requestId);
 
       const project: ProjectRecord = {
         code: GENERAL_CODE,
