@@ -20,10 +20,12 @@ import {
   type FeedStuck,
 } from "../src/transcript-feed";
 import {
+  MAX_SESSION_REPOSITORIES,
   SearchPushInput,
   SearchQueryAnswerSchema,
   SearchStatsAnswerSchema,
   type SearchPushAnswer,
+  type SearchQuery,
 } from "../src/search-shard";
 import { remoteParentKey } from "../src/session-facts";
 import { mintObjectSessionId } from "../src/session-id";
@@ -109,8 +111,8 @@ async function stats() {
 }
 
 /** One page of the shard's own search, decoded with the wire contract. */
-async function search(match: string) {
-  return decodeQuery(await shard().query({ match, limit: 10, offset: 0 }));
+async function search(match: string, extra: Partial<SearchQuery> = {}) {
+  return decodeQuery(await shard().query({ match, limit: 10, offset: 0, ...extra }));
 }
 
 /** The shard's stored text rows, read from its own SQLite. */
@@ -360,7 +362,8 @@ it("builds one contiguous push of at most 64 parts and says when rows are left o
   expect(batch?.push.parts.map((part) => part.text)).toEqual(rows.slice(0, 64).map((r) => r.text));
   expect(batch?.more).toBe(true);
   expect(batch?.next).toEqual({ local: { entryId: 64, seq: 1 }, pushed: 64 });
-  // Neither `public` nor `repository` is sent: the feed decides neither.
+  // No metadata is sent when the caller knows none: the shape an older caller sends, which a shard
+  // stores as no metadata at all.
   expect(Object.keys(batch!.push).sort()).toEqual(["after", "parts", "session"]);
 
   // A cursor mid-stream: the parts continue from it, and nothing is left over.
@@ -426,6 +429,105 @@ it("stops a push at the code-unit budget, and always carries one maximum part", 
   expect(single?.more).toBe(true);
 });
 
+it("signs a push with the repositories and public flag the caller knows", () => {
+  const session = "k3n8m2v7q5x1q2w3";
+
+  const signed = feedBatch({
+    session,
+    cursor: FEED_START,
+    rows: [row(1), row(2)],
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+  });
+
+  // The whole list, and the primary in the older singular field so a shard built before the list
+  // still filters by it; the parts themselves are untouched.
+  expect(signed?.push).toMatchObject({
+    repository: "example-org/app",
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+  });
+  expect(signed?.push.parts).toHaveLength(2);
+  expect(Schema.decodeUnknownSync(SearchPushInput)(signed?.push).repositories).toEqual([
+    "example-org/app",
+    "example-org/notes",
+  ]);
+
+  // Names are trimmed, a repeat goes, and `false` is sent — it is the value that corrects a stale
+  // `true`, so it must not be dropped for looking like "nothing to say".
+  const messy = feedBatch({
+    session,
+    cursor: FEED_START,
+    rows: [row(1)],
+    repositories: [" example-org/app ", "EXAMPLE-ORG/App", "", "example-org/notes"],
+    public: false,
+  });
+
+  expect(messy?.push.repositories).toEqual(["example-org/app", "example-org/notes"]);
+  expect(messy?.push).toMatchObject({
+    repository: "example-org/app",
+    public: false,
+  });
+
+  // More names than a push may carry are cut at the shard's bound, and the flag is forced false:
+  // it was computed over names the shard will not hold, and a name it cannot see is never public.
+  const many = Array.from(
+    { length: MAX_SESSION_REPOSITORIES + 5 },
+    (_, index) => `example-org/repo-${index}`,
+  );
+
+  const cut = feedBatch({
+    session,
+    cursor: FEED_START,
+    rows: [row(1)],
+    repositories: many,
+    public: true,
+  });
+
+  expect(cut?.push.repositories).toHaveLength(MAX_SESSION_REPOSITORIES);
+  expect(cut?.push.public).toBe(false);
+
+  // A list that says nothing at all (only blank names) is sent as no list, and its flag is false.
+  const blank = feedBatch({
+    session,
+    cursor: FEED_START,
+    rows: [row(1)],
+    repositories: ["  "],
+    public: true,
+  });
+
+  expect(blank?.push).not.toHaveProperty("repositories");
+  expect(blank?.push).not.toHaveProperty("repository");
+  expect(blank?.push.public).toBe(false);
+});
+
+it("pushes a caller's metadata to the shard, where the filters find the session", async () => {
+  const session = "k3n8m2v7q5x1q2w3";
+
+  const batch = feedBatch({
+    session,
+    cursor: FEED_START,
+    rows: [row(1, "the heliotrope lantern")],
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+  })!;
+
+  expect(await shard().push(batch.push)).toMatchObject({ watermark: 1, stored: 1 });
+
+  // The primary repository matches, case-insensitively; the one it attached does not.
+  expect((await search("heliotrope", { repository: "EXAMPLE-ORG/App" })).total).toBe(1);
+  expect((await search("heliotrope", { repository: "example-org/notes" })).total).toBe(0);
+
+  // A public-only page is narrowed and echoes the names the caller has to re-check.
+  const publicOnly = await search("heliotrope", { publicOnly: true });
+
+  expect(publicOnly.total).toBe(1);
+  expect(publicOnly.applied).toEqual({ publicOnly: true });
+  expect(publicOnly.sessions).toEqual({
+    [session]: { repositories: ["example-org/app", "example-org/notes"] },
+  });
+});
+
 it("settles the cursor on the part the shard's watermark names, and never guesses past the push", () => {
   const cursor: FeedCursor = { local: { entryId: 9, seq: 1 }, pushed: 100 };
 
@@ -468,6 +570,12 @@ it("pushes a turn's indexed parts to the shard, where a query and the counters f
   ]);
   expect((await search("lantern")).total).toBeGreaterThan(0);
   expect(await stats()).toMatchObject({ sessions: 1, rows: 2 });
+
+  // The feed as wired today passes no metadata (agent.ts has to read the workspace and the
+  // visibility for that), so the shard was told nothing about this session: the filters never
+  // claim it is public or in a repository, whatever its row happens to say.
+  expect((await search("heliotrope", { publicOnly: true })).total).toBe(0);
+  expect((await search("heliotrope", { repository: "example-org/app" })).total).toBe(0);
 
   // Every local row was pushed, the cursor is where the shard says, and nothing was sent twice.
   expect(await stored<FeedCursor>(name, FEED_CURSOR_KEY)).toMatchObject({
