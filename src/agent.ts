@@ -47,6 +47,8 @@ import {
   indexSession,
   isWorking,
   messageNotTaken,
+  noSuchSession,
+  notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
@@ -1326,8 +1328,53 @@ type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string
 /**
  * What `deliver` answers. `permanent` marks a refusal no retry can change (a read-only session
  * refusing automation), so a caller with an unavailable path takes it instead of retrying.
+ *
+ * `status` is optional and additive: whether the message joined a running turn (`steered`) or
+ * started one (`started`), which `owner`'s `deliverFrom` passes to the sender as its receipt. It is
+ * read only when the caller asks (`receipt`), because it costs a live-task read; an object one
+ * deploy behind answers `{ ok: true }` without it, and that is still a delivery.
  */
-type DeliverAnswer = { ok: true } | { ok: false; error: string; permanent?: true };
+type DeliverAnswer =
+  | { ok: true; status?: "steered" | "started" }
+  | { ok: false; error: string; permanent?: true };
+
+/**
+ * What `deliverFrom` answers a session object: the receipt status `Coordination.send` turns into
+ * the tool's words, or the refusal the sender is told. `sent` is the receipt for a target object
+ * one deploy behind, which answers its delivery without a status.
+ */
+type DeliverFromAnswer =
+  | { ok: true; status: "sent" | "steered" | "started" }
+  | { ok: false; error: string };
+
+/**
+ * The message `deliverFrom` carries. Decoded at the boundary, because the argument crosses an RPC:
+ * a build this one does not know is refused, and the optional fields are exactly the ones the
+ * target's `deliver` takes.
+ */
+const DeliverFromMessage = Schema.Struct({
+  requestId: Schema.String,
+  content: Schema.String,
+  whenBusy: Schema.optional(Schema.Literals(["steer", "followUp"])),
+  automated: Schema.optional(Schema.Literal(true)),
+});
+
+/** The message `deliverFrom` receives: typed at the boundary, and decoded before anything uses it. */
+type DeliverFromInput = typeof DeliverFromMessage.Type;
+
+/**
+ * What a session object's `deliver` may answer `deliverFrom`. A build one deploy behind answers
+ * `{ ok: true }` with no status, and that is a delivery: the receipt it has always given for a
+ * delivery handed to an object is `sent`.
+ */
+const DeliverFromTargetAnswer = Schema.Struct({
+  ok: Schema.Boolean,
+  status: Schema.optional(Schema.Literals(["steered", "started"])),
+  error: Schema.optional(Schema.String),
+});
+
+/** What a session object answers a delivery before it has adopted the session it hosts. */
+const NO_SESSION_YET = "This object hosts no session yet";
 
 /**
  * A remote row as `owner` stores and serves it. A local chief delegation carries no `automation:
@@ -1996,7 +2043,10 @@ export class Agent extends DurableObject<Env> {
    * `owner` did: no production name exists besides `owner`, and an object a test names to keep its
    * state to itself must not silently become a session.
    */
-  private readonly role: "owner" | "session";
+  private readonly role: "owner" | "session" =
+    this.ctx.id.name !== undefined && publicIdOf(this.ctx.id.name) !== undefined
+      ? "session"
+      : "owner";
   /** The one session this object hosts, once it has adopted it (role `session`). */
   private adopted: AdoptedSession | undefined;
   /** Credentials, settings and secrets: `owner`'s own, or a session object's RPC to it. */
@@ -2444,6 +2494,25 @@ export class Agent extends DurableObject<Env> {
     // that cannot name a session in an object of its own costs no read at all.
     homedPossible: (id) => this.homedPossible(id),
     homedTarget: (id) => this.homedTarget(id),
+    // A session object's last rung in `send`: `owner` keeps the records that decide whether this
+    // session may message a name `reach` could not place, and delivers it there or in the object
+    // hosting it (`deliverFrom`). Absent in `owner`, where `reach` and `homedTarget` already answer
+    // from its own records and a miss must cost no RPC.
+    ...(this.role === "session" && {
+      deliverFrom: (input: {
+        to: string;
+        requestId: string;
+        content: string;
+        whenBusy?: "steer" | "followUp";
+        automated?: true;
+      }) =>
+        this.env.AGENT.getByName("owner").deliverFrom(this.callerName(), input.to, {
+          requestId: input.requestId,
+          content: input.content,
+          ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
+          ...(input.automated === true && { automated: true as const }),
+        }),
+    }),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -2515,9 +2584,7 @@ export class Agent extends DurableObject<Env> {
     // Wrapped once, before anything executes SQL: the stores, the library and Dolly's own code
     // all go through this handle (rows-meter.ts).
     this.rows = new RowsMeter(ctx.storage);
-    // The object's name is its role (see `role`): `session-<public id>`, or the control plane.
-    this.role =
-      ctx.id.name !== undefined && publicIdOf(ctx.id.name) !== undefined ? "session" : "owner";
+    // The object's name is its role (see `role`), read before any field that depends on it was built.
     this.credentials = new Credentials(ctx.storage, () => this.redaction?.invalidate());
     this.redaction =
       this.role === "owner" ? new RedactionSecrets(() => this.readTitleSecrets()) : undefined;
@@ -5051,6 +5118,220 @@ export class Agent extends DurableObject<Env> {
     return this.deliverToRemote(publicId, message);
   }
 
+  /**
+   * A session object's `send_to_session` to a session it cannot name itself (`deliverFrom`).
+   *
+   * A session object keeps none of the records this takes: the home of any other session, the
+   * parent a spawn recorded, and the origin `owner` wrote for a session it created itself. Its own
+   * `reachesAll` reads the one conversation it adopted as web-started whatever spawned it (the
+   * conversation is `ownerless`), so a permission taken there would let every worker message every
+   * session. This method therefore decides from `owner`'s own storage alone, and the sender names
+   * itself exactly as on every call it makes (`this.callerName()`); nothing in the message says who
+   * sent it, and nothing the sender claims about itself is read beyond that id.
+   *
+   * Allowed: a sender whose root origin `owner` recorded as the web app's — the same walk a hosted
+   * session's reach takes (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
+   * child (`child-parent:`, in either direction). That edge is `owner`'s own record and needs no
+   * children document: once `pruneChildren` forgets an entry, main's `hostedChild` stops answering
+   * it, while this rung still reaches the child the record names. Any other root (a GitHub or
+   * Slack thread) keeps `main`'s family-only reach. A root that carries an automation run reads
+   * web here, exactly as `startedFromWeb` reads it for a session `owner` hosts: that walk never
+   * consults the run.
+   *
+   * The sender names itself as on every call a session object makes (`this.callerName()`). The
+   * boundary does not authenticate that id — Durable Object RPC carries no caller identity, so any
+   * object could name another — and this rung follows the rule every such call does: `owner`
+   * trusts only its own records about the id it is handed. `test/session-identity.test.ts` and
+   * `scripts/session-identity.test.mjs` pin that the only call site passes the object's own stored
+   * identity and never tool input.
+   *
+   * The target is a conversation `owner` hosts — delivered here in one commit, exactly as
+   * `Coordination.send` delivers to a local target, with the sender's own notice text — or a
+   * session in an object of its own: one `owner` created itself and no one spawned (`homedTarget`'s
+   * rule), or one of the two edges above. An unknown id, an id whose records do not name its own
+   * object, and a target still being created are all refused in `send`'s own words. A session
+   * naming itself is refused as `reach` refuses it for a session `owner` hosts — the
+   * `String(target) !== String(caller)` leg — before any read. No write of any kind is made here:
+   * the delivery is the target conversation's one commit, or the target object's own `deliver`.
+   */
+  async deliverFrom(
+    fromPublicId: string,
+    toId: string,
+    message: DeliverFromInput,
+  ): Promise<DeliverFromAnswer> {
+    this.ownerOnly();
+
+    const from = canonicalSessionId(String(fromPublicId ?? "").trim());
+    const to = canonicalSessionId(String(toId ?? "").trim());
+
+    if (from.length === 0 || to.length === 0)
+      return { ok: false, error: noSuchSession(String(toId)) };
+
+    // A session may not message itself: `reach` refuses that for a session `owner` hosts, and this
+    // rung must not widen it. Two ids the caller already handed over, and no read before the answer.
+    if (to === from) return { ok: false, error: notOwnTask(String(toId)) };
+
+    const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(DeliverFromMessage)(message));
+
+    if (decoded === undefined || !decoded.content.trim())
+      return { ok: false, error: messageNotTaken(String(toId)) };
+
+    // The sender's root origin, from `owner`'s records only: one key read for a session `owner`
+    // created itself, and the origin walk for a spawned one.
+    const sender = await this.hostedFrom(from);
+
+    // The edges `owner` wrote when it minted the two homes, in one batched read: its record of the
+    // sender's parent and of the target's. A parent's own registry can forget a child
+    // (`pruneChildren`); this record cannot.
+    const edges = await this.ctx.storage.get<string>([remoteParentKey(from), remoteParentKey(to)]);
+
+    const senderParent = edges.get(remoteParentKey(from));
+    const targetParent = edges.get(remoteParentKey(to));
+    const related = targetParent === from || senderParent === to;
+
+    // What a web-started session may message is what it could message if `owner` hosted it: any
+    // session here, and any session `owner` created itself in an object of its own. An automation
+    // run under a web root changes nothing: `startedFromWeb` never reads the run, so a session
+    // `owner` hosts under one reaches every session, and so does this one.
+    const web = sender?.origin?.kind === "web";
+
+    // A read-only session stays within its own family, as `reach`'s rule says. `owner` can read the
+    // workspace of a session it hosts; a session in an object of its own keeps its own, and narrows
+    // there before it asks (`Coordination.send`), because no answer here could stand for it.
+    const readOnly = web && (await this.senderReadOnly(from));
+
+    if ((!web || readOnly) && !related) return { ok: false, error: noSuchSession(String(toId)) };
+
+    // A conversation `owner` hosts, named by its public id, its alias, or its conversation id.
+    const target = await this.conversationOf(to);
+
+    if (target !== undefined) return await this.deliverLocallyTo(target, String(toId), decoded);
+
+    const publicId = parsePublicId(to);
+
+    if (publicId === undefined || !isObjectSessionId(publicId))
+      return { ok: false, error: noSuchSession(String(toId)) };
+
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(publicId),
+      remoteParentKey(publicId),
+      sessionOriginKey(publicId),
+    ]);
+
+    const home = recorded.get(homeKey(publicId));
+    const parent = recorded.get(remoteParentKey(publicId));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+    );
+
+    // The home has to name this very object, as `homedTarget` requires. Then either a session
+    // `owner` created itself with no parent — a web start, the one such creation path — or one of
+    // the edges above; a session another session spawned is its parent's, never a web session's.
+    const created = parent === undefined && origin !== undefined;
+    const edge = parent === from || senderParent === to;
+
+    if (home !== sessionObjectName(publicId) || (!created && !edge))
+      return { ok: false, error: noSuchSession(String(toId)) };
+
+    const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
+      requestId: decoded.requestId,
+      content: decoded.content,
+      ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
+      ...(decoded.automated === true && { automated: true as const }),
+      // Only this rung asks: the status is one live-task read in the target, and no existing
+      // delivery pays for it.
+      receipt: true,
+    });
+
+    // The answer crossed an object boundary: a build this one does not know is refused in this
+    // object's words rather than read as a delivery. An object one deploy behind answers `{ ok: true
+    // }` with no status — the receipt it has always given for a delivery handed to an object, `sent`
+    // — and that is accepted.
+    const answer = Option.getOrUndefined(
+      Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered),
+    );
+
+    if (answer === undefined || (answer.ok === true && answer.status === undefined))
+      return answer === undefined
+        ? { ok: false, error: messageNotTaken(String(toId)) }
+        : { ok: true, status: "sent" };
+
+    if (answer.ok === true) return { ok: true, status: answer.status ?? "sent" };
+
+    // A target whose creation is still in flight (its claim is written, its object has not adopted
+    // yet) is a name nothing can be delivered to: main's refusal, not the object's own error.
+    if (answer.error === NO_SESSION_YET) return { ok: false, error: noSuchSession(String(toId)) };
+
+    return {
+      ok: false,
+      error: answer.error === undefined ? messageNotTaken(String(toId)) : answer.error,
+    };
+  }
+
+  /**
+   * Deliver `message` into a conversation this object hosts, for `deliverFrom`: the preflight and
+   * the one commit `Coordination.send` makes for a local target, in the same words. No
+   * `lastReportAt`: a session object's report to its parent goes through `childReport`, which owns
+   * that write.
+   */
+  private async deliverLocallyTo(
+    target: ConversationId,
+    toId: string,
+    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
+  ): Promise<DeliverFromAnswer> {
+    const conversation = Option.getOrUndefined(
+      await Effect.runPromise(this.conversation(String(target))),
+    );
+
+    if (conversation === undefined) return { ok: false, error: noSuchSession(toId) };
+
+    // A message would run the target on its model, so one it cannot use now is refused, as the
+    // HTTP follow-up and `Coordination.send` refuse it. A preflight that cannot read is a refusal
+    // too, not a delivery the sender is left to assume happened.
+    try {
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+      const agent = await conversation.agent(BACKGROUND_CONTEXT);
+      const model = agent.model?.modelId;
+
+      const refused =
+        model === undefined ? undefined : modelUnavailable(model, connected, goModels);
+
+      if (refused) return { ok: false, error: refused };
+    } catch {
+      return { ok: false, error: messageNotTaken(toId) };
+    }
+
+    const status = await conversation.commit(async (tx) => {
+      const busy = await isWorking(tx, target);
+
+      await conversation.submit(tx, {
+        type: "input",
+        content: message.content,
+        requestId: message.requestId,
+        whenBusy: message.whenBusy ?? "steer",
+      });
+
+      return busy ? ("steered" as const) : ("started" as const);
+    }, BACKGROUND_CONTEXT);
+
+    return { ok: true, status };
+  }
+
+  /**
+   * Whether the session `publicId` names — one `owner` hosts, by its conversation id or its stored
+   * alias — is read-only, from the workspace document `owner` keeps for it. A session that lives in
+   * an object of its own has no workspace here (`isObjectSessionId` answers before the alias read),
+   * so nothing in `owner` can say it is: its own object narrows before it asks.
+   */
+  private async senderReadOnly(publicId: string) {
+    if (isObjectSessionId(publicId)) return false;
+
+    const conversation = await this.conversationOf(publicId);
+
+    return conversation === undefined ? false : await this.isReadOnly(conversation);
+  }
+
   async remoteChildStop(parentPublicId: string, publicId: string): Promise<{ ok: boolean }> {
     this.ownerOnly();
 
@@ -6013,14 +6294,20 @@ export class Agent extends DurableObject<Env> {
      * act on it, while ordinary messages are what a read-only (`ask`) worker is for.
      */
     automated?: true;
-  }) {
+    /**
+     * Answer whether the message joined a running turn (`steered`) or started one (`started`):
+     * `owner`'s `deliverFrom` asks for it, and it costs one live-task read here. Every delivery
+     * that predates this answer leaves it out and pays nothing.
+     */
+    receipt?: true;
+  }): Promise<DeliverAnswer> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
 
         const adopted = this.adopted;
 
-        if (!adopted) return { ok: false as const, error: "This object hosts no session yet" };
+        if (!adopted) return { ok: false as const, error: NO_SESSION_YET };
 
         if (!input.content.trim())
           return { ok: false as const, error: "Nothing to send (empty message)." };
@@ -6083,18 +6370,30 @@ export class Agent extends DurableObject<Env> {
           if (unavailable) return { ok: false as const, error: unavailable };
         }
 
-        yield* attempt("session.deliver.submit", () =>
+        // Only a receipt reads the status, and it is up to ten live-task scans (`isWorking`) inside
+        // the commit this delivery already makes. A delivery that does not ask — every one that
+        // existed before this answer — reads nothing for it.
+        const status = yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
+            const busy =
+              input.receipt === true ? await isWorking(tx, adopted.conversation) : undefined;
+
             await conversation.submit(tx, {
               type: "input",
               content: input.content,
               requestId: input.requestId,
               whenBusy: input.whenBusy ?? "steer",
             });
+
+            return busy === undefined
+              ? undefined
+              : busy
+                ? ("steered" as const)
+                : ("started" as const);
           }, BACKGROUND_CONTEXT),
         );
 
-        return { ok: true as const };
+        return status === undefined ? { ok: true as const } : { ok: true as const, status };
       }),
     );
   }

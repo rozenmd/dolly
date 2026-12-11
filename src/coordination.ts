@@ -266,6 +266,29 @@ export function messageNotTaken(id: string) {
   return `\`${id}\` did not take the message.`;
 }
 
+/**
+ * What a sender is told about a name no record places: `reach`'s answer for a name this object
+ * cannot resolve, and `owner`'s for one its own records do not place in `deliverFrom`. One wording,
+ * so a session object's refusals read exactly as they did before its last rung existed.
+ */
+export const noSuchSession = (id: string) => `No task/session with id \`${id}\`.`;
+
+/** What a sender is told about a name outside its own family: `reach`'s refusal. */
+export const notOwnTask = (id: string) =>
+  `\`${id}\` is not a task this session spawned or its parent.`;
+
+/** What a delivery did: handed to another object, folded into a running turn, or started one. */
+export type DeliveryStatus = "sent" | "steered" | "started";
+
+/** The words a sender is told for a status: the same whichever object delivered the message. */
+export function deliveryReceipt(status: DeliveryStatus) {
+  if (status === "sent") return REMOTE_DELIVERY_RECEIPT;
+
+  return status === "steered"
+    ? "It is mid-run, so the message is folded into its current turn at the next stopping point."
+    : "It was idle, so the message started a new turn.";
+}
+
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
@@ -813,6 +836,29 @@ export type CoordinationDeps = {
    * nothing for a message that names nothing (and a target `owner` hosts pays nothing at all).
    */
   homedPossible?: (id: string) => boolean;
+  /**
+   * A session object's last rung in `send`, after `reach` and `homed` could not place `to`: ask
+   * `owner` — the only object that keeps the `home:`, `child-parent:` and `session-origin:` records
+   * deciding whether this session may message it — and answer what the delivery did. `owner`
+   * delivers in the conversation it hosts, or forwards to the object hosting the target.
+   *
+   * Absent in `owner`: there `reach` and `homedTarget` already answer from its own records, so a
+   * name neither could place costs no RPC. And nothing inside a session object may decide the
+   * permission itself: there `reachesAll` reads the one adopted conversation as web-started whatever
+   * spawned the session (it is `ownerless`), so an answer taken locally would widen every worker's
+   * reach to every session.
+   *
+   * A build older than this field's `owner` does not answer the call at all: `send` then refuses in
+   * `reach`'s words, the answer a miss had before this rung existed.
+   */
+  deliverFrom?: (input: {
+    to: string;
+    /** `session-message:from:<sender>:<deliveryId>`: unique per sender and message, so a retry is one. */
+    requestId: string;
+    content: string;
+    whenBusy?: "steer" | "followUp";
+    automated?: true;
+  }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -1168,7 +1214,7 @@ export class Coordination {
 
       if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
 
-      return { ok: false as const, error: `No task/session with id \`${id}\`.` };
+      return { ok: false as const, error: noSuchSession(id) };
     }
 
     const [state, parent] = await Promise.all([
@@ -1194,7 +1240,7 @@ export class Coordination {
 
     return {
       ok: false as const,
-      error: `\`${id}\` is not a task this session spawned or its parent.`,
+      error: notOwnTask(id),
     };
   }
 
@@ -1956,14 +2002,65 @@ export class Coordination {
     if (!reached.ok) {
       const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
-      if (homed === undefined) return { ok: false as const, error: reached.error };
+      if (homed !== undefined)
+        // It is no child of the caller — `owner` created it itself — so the label says which session
+        // spoke rather than that a parent did. This sender has no task_status or wait_for to read a
+        // failed run, so a delivery call that fails is a refusal it is told, not a failed tool call.
+        return yield* attempt("session.homed_deliver", () =>
+          this.deliverToObject(caller, input, homed, "Session"),
+        ).pipe(
+          Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+        );
 
-      // It is no child of the caller — `owner` created it itself — so the label says which session
-      // spoke rather than that a parent did. This sender has no task_status or wait_for to read a
-      // failed run, so a delivery call that fails is a refusal it is told, not a failed tool call.
-      return yield* attempt("session.homed_deliver", () =>
-        this.deliverToObject(caller, input, homed, "Session"),
-      ).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })));
+      // A session object's last rung: `owner` keeps the records that decide whether this session may
+      // message a name `reach` cannot place here, and delivers it there or in the object hosting it.
+      // Nothing in this object may answer that question: `reachesAll` reads the one adopted
+      // conversation as web-started here whatever spawned the session, so its answer would let every
+      // worker message every session. A refusal is the answer `reach` gave before this rung existed.
+      const deliverFrom = this.deps.deliverFrom;
+
+      if (deliverFrom === undefined) return { ok: false as const, error: reached.error };
+
+      // A read-only session (a reviewer, or a worker under one) stays within its own family, as
+      // `reach`'s rule says: this object knows its own workspace, while `owner` holds none for a
+      // session that lives in an object of its own. It narrows only; what is allowed is `owner`'s.
+      const readOnly = yield* attempt("session.read_only", () =>
+        this.harness.snapshot(ConversationWorkspace, caller, context),
+      );
+
+      if (isReadOnly(readOnly)) return { ok: false as const, error: reached.error };
+
+      const from = yield* attempt("session.address", () =>
+        Promise.resolve(this.deps.address ? this.deps.address(caller) : String(caller)),
+      );
+
+      const delivered = yield* attempt("session.deliver_from", () =>
+        deliverFrom({
+          to: input.id,
+          // Per sender and message: two sessions' tool task ids are numbered in their own objects,
+          // so a delivery id alone would collide in the target's conversation, and a retry of one
+          // call must be the same input there.
+          requestId: `session-message:from:${from}:${input.deliveryId}`,
+          content: sessionNoticeMessage({ from, relation: "Session", message: input.message }),
+          whenBusy: "steer",
+        }),
+      ).pipe(Effect.catch(() => Effect.succeed({ ok: false as const, error: reached.error })));
+
+      if (!delivered.ok) return delivered;
+
+      // An older `owner` answers `{ ok: true }` with no status (it never had this rung): the receipt
+      // it has always given for a delivery it hands to another object is `sent`, accepted as is.
+      const status: DeliveryStatus =
+        delivered.status === "steered" || delivered.status === "started"
+          ? delivered.status
+          : "sent";
+
+      return {
+        ok: true as const,
+        deliveryId: input.deliveryId,
+        status,
+        message: deliveryReceipt(status),
+      };
     }
 
     // A remote child of this one: nothing of its transcript is visible here, so the message is
@@ -2048,10 +2145,7 @@ export class Coordination {
       ok: true as const,
       deliveryId: input.deliveryId,
       status,
-      message:
-        status === "steered"
-          ? "It is mid-run, so the message is folded into its current turn at the next stopping point."
-          : "It was idle, so the message started a new turn.",
+      message: deliveryReceipt(status),
     };
   });
 
@@ -2249,7 +2343,7 @@ export class Coordination {
       this.harness.conversation(target, context),
     );
 
-    if (!conversation) return { ok: false as const, error: `No task/session with id \`${id}\`.` };
+    if (!conversation) return { ok: false as const, error: noSuchSession(id) };
 
     const [entries, workspace, working, parent, agent, named] = yield* attempt("session.read", () =>
       Promise.all([
