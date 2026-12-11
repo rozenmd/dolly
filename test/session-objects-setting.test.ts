@@ -15,8 +15,8 @@ import {
 import { headers, signIn } from "./session";
 
 /**
- * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`): additive and inert
- * in this pull request, so these tests are about the shape, not a decision.
+ * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`, `chief`): additive
+ * and inert, so these tests are about the shape, not a decision.
  *
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
@@ -36,6 +36,7 @@ type MalformedSwitchValue = {
   parents?: readonly string[];
   web: string;
   orchestrator: number;
+  chief: string;
 };
 
 /** A value a later build might write: a field this build does not know, which decoding ignores. */
@@ -58,6 +59,7 @@ type SessionObjectsBody = {
   parents?: unknown;
   web?: unknown;
   orchestrator?: unknown;
+  chief?: unknown;
   extra?: unknown;
 };
 
@@ -159,6 +161,15 @@ describe("per-kind switches on the settings route", () => {
     expect(await (await get()).json()).toEqual({ enabled: true, web: true, orchestrator: true });
     expect(await readRaw()).toEqual({ enabled: true, web: true, orchestrator: true });
 
+    // The chief switch is one more of them, and round-trips on its own as well: the chief of staff
+    // is a kind of its own, not a flag on a web session.
+    expect(await (await put({ enabled: false, chief: true })).json()).toEqual({
+      enabled: false,
+      chief: true,
+    });
+    expect(await (await get()).json()).toEqual({ enabled: false, chief: true });
+    expect(await readRaw()).toEqual({ enabled: false, chief: true });
+
     // An explicit false is stored as given, as an explicit empty allowlist already is: it and an
     // absent field both mean off.
     expect(await (await put({ enabled: true, web: false })).json()).toEqual({
@@ -173,6 +184,8 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, web: null })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
+    expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, chief: null })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
     // A refused body changes nothing.
     expect(await readRaw()).toEqual({ enabled: true, web: false });
@@ -183,14 +196,27 @@ describe("per-kind switches on the settings route", () => {
     // The new switches follow the same rule, so a PUT that omits `web` clears a stored web switch.
     expect(
       await (
-        await put({ enabled: true, parents: [CONVERSATION_ID], web: true, orchestrator: true })
+        await put({
+          enabled: true,
+          parents: [CONVERSATION_ID],
+          web: true,
+          orchestrator: true,
+          chief: true,
+        })
       ).json(),
-    ).toEqual({ enabled: true, parents: [CONVERSATION_ID], web: true, orchestrator: true });
+    ).toEqual({
+      enabled: true,
+      parents: [CONVERSATION_ID],
+      web: true,
+      orchestrator: true,
+      chief: true,
+    });
     expect(await readRaw()).toEqual({
       enabled: true,
       parents: [CONVERSATION_ID],
       web: true,
       orchestrator: true,
+      chief: true,
     });
 
     expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
@@ -250,6 +276,7 @@ describe("compatibility of the stored value", () => {
       expect(setting, label).toEqual(await previousBuildSetting(value));
       expect(sessionObjectKindEnabled(setting, "web"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "orchestrator"), label).toBe(false);
+      expect(sessionObjectKindEnabled(setting, "chief"), label).toBe(false);
     }
   });
 
@@ -261,6 +288,7 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: true,
       orchestrator: true,
+      chief: true,
     };
 
     expect(await previousBuildSetting(withSwitches)).toEqual({
@@ -270,6 +298,9 @@ describe("compatibility of the stored value", () => {
     expect(await previousBuildSetting({ enabled: false, orchestrator: true })).toEqual({
       enabled: false,
     });
+    // The chief switch this pull request can store is one more field a rollback does not know: it
+    // reads the setting it knew, workers included, rather than rejecting the whole value.
+    expect(await previousBuildSetting({ enabled: true, chief: true })).toEqual({ enabled: true });
 
     // The same value read here, and left exactly as stored by both reads: a read rewrites nothing.
     await store(withSwitches);
@@ -288,6 +319,7 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: "yes",
       orchestrator: 1,
+      chief: "yes",
     };
 
     await store(malformed);
@@ -299,12 +331,14 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: false,
       orchestrator: false,
+      chief: false,
     });
     expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
 
     // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
+    expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
     // The refused bodies changed nothing.
     expect(await readRaw()).toEqual(malformed);
   });
@@ -359,7 +393,9 @@ describe("sessionObjectKindEnabled", () => {
     // Absent and false are both off.
     expect(sessionObjectKindEnabled({ enabled: true }, "web")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true }, "orchestrator")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: true }, "chief")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true, web: false }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: true, chief: false }, "chief")).toBe(false);
 
     // Each kind's own switch, independent of the other kind and of the worker switch.
     expect(sessionObjectKindEnabled({ enabled: false, web: true }, "web")).toBe(true);
@@ -368,6 +404,10 @@ describe("sessionObjectKindEnabled", () => {
       true,
     );
     expect(sessionObjectKindEnabled({ enabled: false, orchestrator: true }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "chief")).toBe(true);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, chief: true }, "orchestrator")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, web: true }, "chief")).toBe(false);
     expect(
       sessionObjectKindEnabled({ enabled: true, web: true, orchestrator: true }, "orchestrator"),
     ).toBe(true);
