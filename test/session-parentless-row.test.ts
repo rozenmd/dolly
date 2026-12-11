@@ -735,7 +735,11 @@ it("hands a parentless web root's MCP scope to its grandchild unchanged", async 
 
   // Two spawns, each from the object hosting its parent: the root `owner` created itself, then the
   // worker it spawned, so all three sessions live in objects of their own.
-  const worker = await spawnFrom(env.AGENT.getByName(sessionObjectNameOf(root)), root, "One hop down");
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(root)),
+    root,
+    "One hop down",
+  );
 
   expect(await stored("owner", homeKey(worker))).toBe(sessionObjectNameOf(worker));
 
@@ -794,8 +798,9 @@ it("keeps spawning from a web root once the web switch and then the setting are 
 
   const first = await spawnFrom(spawning, root, "With the web switch off");
 
-  // The child is in an object of its own, recorded where the spawn put it: a new session never
-  // starts in `owner` because a switch turned off, and this one was not started by a switch at all.
+  // The child is in an object of its own, recorded where the spawn put it: a spawn from a session
+  // object is not a start the switches decide. They are read by `startSession` and `createWebSession`
+  // only, and neither runs for this child.
   expect(await stored("owner", homeKey(first))).toBe(sessionObjectNameOf(first));
   expect(await depthOf(sessionObjectNameOf(first))).toBe(1);
 
