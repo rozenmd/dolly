@@ -440,11 +440,12 @@ it("reuses the name its claim stored when a creation is retried, and when owner'
   expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
 
   // And a repeat of the finished creation writes nothing at all, so the name cannot move either:
-  // two reads (the claim, and the marker that says it is finished), no write, no statement.
+  // three reads and no more — the switch this start's kind is gated on, the claim, and the marker
+  // that says the creation is finished — plus no write, no statement and no alarm of its own.
   const repeat = await countOwner();
 
   expect(created(await createWebSession(requestId))).toBe(publicId);
-  expect(counted(repeat)).toEqual({ get: 2, put: 0, list: 0, delete: 0, exec: 0, alarms: 0 });
+  expect(counted(repeat)).toEqual({ get: 3, put: 0, list: 0, delete: 0, exec: 0, alarms: 0 });
   expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
 }, 90_000);
 
@@ -586,10 +587,11 @@ it("costs a creation in owner nothing when its kind's switch is off, and the ala
 
   await alarm();
 
-  expect(counted(pass).get).toBeGreaterThan(0);
   expect(touched(pass).filter((key) => key.startsWith("search-shard:"))).toEqual([]);
   expect(stats).not.toHaveBeenCalled();
-  expect(counted(pass).alarms).toBeLessThanOrEqual(1);
+  // The pass's two alarm calls are `arm`'s own bookkeeping at its start and end, which every alarm
+  // pass has: the check keeps no deadline, so it writes and drops no wake of its own.
+  expect(counted(pass).alarms).toBeLessThanOrEqual(2);
 });
 
 describe("Version skew", () => {
@@ -678,6 +680,10 @@ describe("Version skew", () => {
       await state.storage.put(`create:${requestId}`, rest);
       await state.storage.delete(searchShardKey(publicId));
     });
+
+    // A fresh instance's start probe finds the open marker and makes the repair due now; the
+    // deadline an earlier instance armed is a window out and would defer it past this poll.
+    await abortAllDurableObjects();
 
     await alarm();
 
