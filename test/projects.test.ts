@@ -89,6 +89,7 @@ it("decides each object's role from its name, and refuses a name it does not use
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: ZERO_COUNTS,
   });
 
@@ -184,6 +185,7 @@ it("describes a fresh project object with zero counts", async () => {
   await expect(projectObject("ZERO").describe()).resolves.toEqual({
     code: "ZERO",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: ZERO_COUNTS,
   });
 });
@@ -498,6 +500,7 @@ it("rejects an issue status the tracker does not have, and counts the three it d
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });
 });

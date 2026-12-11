@@ -36,10 +36,10 @@ import type { Env } from "./env";
  * the Worker version that created it. So the class name (`Projects`), the binding (`PROJECTS`) and
  * the meaning of every table and column below are fixed for good; a later `schema_version` may only
  * ADD tables and columns, never rename or repurpose one. Version 2 adds the directory's
- * `project.object_name` column and its `code_alias` table and nothing else: `init` applies both to
- * an object created at version 1 in the same transaction that creates any missing table, so an
- * object written by the Worker version before this one is upgraded in place the first time this
- * code touches it. Every answer is plain JSON-safe data and later fields are added as optional
+ * `project.object_name` and `project.code_revision` columns and its `code_alias` table and nothing
+ * else: `init` applies them to an object created at version 1 in the same transaction that creates
+ * any missing table, so an object written by the Worker version before this one is upgraded in
+ * place the first time this code touches it. Every answer is plain JSON-safe data and later fields are added as optional
  * ones, so objects and Workers running different versions during a deploy still understand each
  * other: a version 1 Worker reading a version 2 object records that version (its `describe` answer
  * says 2) and keeps using the tables and columns it knows.
@@ -68,9 +68,9 @@ const GENERAL_CODE = "GEN";
 const GENERAL_TITLE = "General";
 
 /**
- * The schema this code creates. Version 2 added the directory's `project.object_name` column and
- * its `code_alias` table; version 1 objects are upgraded in place (see `init`), and nothing a
- * version 1 Worker wrote is renamed, repurposed or dropped.
+ * The schema this code creates. Version 2 added the directory's `project.object_name` and
+ * `project.code_revision` columns and its `code_alias` table; version 1 objects are upgraded in
+ * place (see `init`), and nothing a version 1 Worker wrote is renamed, repurposed or dropped.
  */
 const SCHEMA_VERSION = 2;
 
@@ -78,6 +78,9 @@ const VERSION_KEY = "schema_version";
 
 /** A project object's `meta` key holding the code it currently answers under. */
 const CODE_KEY = "code";
+
+/** A project object's `meta` key holding the newest rename revision it has applied. */
+const REVISION_KEY = "code_revision";
 
 /** The `seq` row issues and epics share, so one number names exactly one of them. */
 const ITEM_SEQUENCE = "item";
@@ -142,7 +145,8 @@ const UPDATE_ISSUE_RULE =
 const ADD_COMMENT_RULE =
   "Expected { itemKind: `issue`, itemNumber: positive integer, body: 1 to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
 
-const SET_CODE_RULE = "Expected { code: 3 to 6 letters A-Z, requestId: UUID }";
+const SET_CODE_RULE =
+  "Expected { code: 3 to 6 letters A-Z, revision: positive integer (the codeRevision a rename answered), requestId: UUID }";
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
@@ -209,8 +213,13 @@ const IssueStatus = Schema.Literals(["needs you", "in review", "done"]);
 
 export type IssueStatus = typeof IssueStatus.Type;
 
+/**
+ * The cursor a page names. `updatedAt` is any timestamp the write clock accepted — a fractional
+ * one included — because that is what `updated_at` holds: a cursor this object answers must be one
+ * this object accepts, or a caller cannot page at all.
+ */
 const IssueCursor = Schema.Struct({
-  updatedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  updatedAt: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   number: IssueNumber,
 });
 
@@ -250,7 +259,12 @@ const ListProjects = Schema.Struct({ includeArchived: Schema.optional(Schema.Boo
 
 const Describe = Schema.Struct({ code: Schema.optional(Code) });
 
-const SetCode = Schema.Struct({ code: Code, requestId: RequestId });
+const SetCode = Schema.Struct({
+  code: Code,
+  /** The `codeRevision` the directory's rename answered: a sync only ever moves forward. */
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  requestId: RequestId,
+});
 
 const CreateIssue = Schema.Struct({
   title: Title,
@@ -378,7 +392,12 @@ const StoredUpdateAnswer = Schema.Struct({
 
 const StoredCommentAnswer = Schema.Struct({ comment: StoredComment });
 
-const StoredCodeAnswer = Schema.Struct({ code: Schema.String });
+const StoredCodeAnswer = Schema.Struct({ code: Schema.String, revision: Schema.Finite });
+
+const StoredRenameAnswer = Schema.Struct({
+  project: StoredProject,
+  codeRevision: Schema.Finite,
+});
 
 export type ProjectRecord = {
   readonly code: string;
@@ -404,14 +423,23 @@ export type ProjectCounts = {
 export type DescribeAnswer = {
   readonly code: string;
   readonly schemaVersion: number;
+  /** The newest rename revision this object has applied; `resolve` answers the directory's. */
+  readonly codeRevision: number;
   readonly counts: ProjectCounts;
 };
 
 export type ProjectAnswer = { readonly project: ProjectRecord };
 
-export type ResolveAnswer = { readonly code: string; readonly objectName: string };
+export type ResolveAnswer = {
+  readonly code: string;
+  readonly objectName: string;
+  /** How many times this project's code has changed: what a `setCode` sync must name. */
+  readonly codeRevision: number;
+};
 
-export type CodeAnswer = { readonly code: string };
+export type CodeAnswer = { readonly code: string; readonly revision: number };
+
+export type RenameAnswer = ProjectAnswer & { readonly codeRevision: number };
 
 export type IssueRecord = typeof StoredIssue.Type;
 
@@ -494,10 +522,11 @@ type ProjectRow = {
   created_at: number;
   archived_at: number | null;
   object_name: string | null;
+  code_revision: number;
 };
 
 const PROJECT_COLUMNS =
-  "code, title, description, owner_session, created_at, archived_at, object_name";
+  "code, title, description, owner_session, created_at, archived_at, object_name, code_revision";
 
 function projectRecord(row: ProjectRow): ProjectRecord {
   return {
@@ -509,6 +538,11 @@ function projectRecord(row: ProjectRow): ProjectRecord {
     archivedAt: row.archived_at,
     objectName: objectNameOf(row.code, row.object_name),
   };
+}
+
+/** A rename's recorded answer: the project it left behind, plus the revision `setCode` carries. */
+function storedRenameAnswer(stored: typeof StoredRenameAnswer.Type): RenameAnswer {
+  return { ...storedProjectAnswer({ project: stored.project }), codeRevision: stored.codeRevision };
 }
 
 /** A stored answer from version 1 has no `objectName`; it meant the object its code names. */
@@ -542,7 +576,7 @@ function findProject(sql: SqlStorage, code: string): ProjectRow | undefined {
   return sql
     .exec<ProjectRow>(
       `SELECT p.code, p.title, p.description, p.owner_session, p.created_at, p.archived_at,
-              p.object_name
+              p.object_name, p.code_revision
        FROM code_alias a
        JOIN project p ON COALESCE(p.object_name, ? || p.code) = a.project_object
        WHERE a.code = ?`,
@@ -674,6 +708,15 @@ function statusCounts(sql: SqlStorage): ProjectCounts {
   return counts;
 }
 
+/** The newest rename revision a project object has applied; 0 until the first sync. */
+function currentRevision(sql: SqlStorage): number {
+  const stored = sql
+    .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", REVISION_KEY)
+    .toArray()[0]?.value;
+
+  return stored !== undefined && /^[0-9]+$/.test(stored) ? Number(stored) : 0;
+}
+
 /** The code a project object answers under: the one the directory last set, else its name's. */
 function currentCode(sql: SqlStorage, nameCode: string): string {
   const stored = sql
@@ -772,6 +815,8 @@ export class Projects extends DurableObject<Env> {
    *
    * `project.object_name` is the object holding a project's data and is null until the first code
    * rename records it: null means `project-<code>`, which is how every project is born.
+   * `project.code_revision` counts that project's renames, so a delayed `setCode` can be recognised
+   * as older than the one already applied.
    */
   private createDirectoryTables(sql: SqlStorage) {
     sql.exec(`CREATE TABLE IF NOT EXISTS project (
@@ -781,7 +826,8 @@ export class Projects extends DurableObject<Env> {
       owner_session TEXT,
       created_at INTEGER NOT NULL,
       archived_at INTEGER,
-      object_name TEXT
+      object_name TEXT,
+      code_revision INTEGER NOT NULL DEFAULT 0
     )`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS member (
@@ -901,10 +947,16 @@ export class Projects extends DurableObject<Env> {
 
     if (version >= SCHEMA_VERSION) return;
 
-    // Version 2: the directory records where a renamed project's data lives, and which codes it
-    // used to answer to. Nothing version 1 wrote changes meaning.
-    if (role.kind === "directory" && !this.columnsOf(sql, "project").has("object_name"))
-      sql.exec("ALTER TABLE project ADD COLUMN object_name TEXT");
+    // Version 2: the directory records where a renamed project's data lives, how many times it was
+    // renamed, and which codes it used to answer to. Nothing version 1 wrote changes meaning.
+    if (role.kind === "directory") {
+      const columns = this.columnsOf(sql, "project");
+
+      if (!columns.has("object_name")) sql.exec("ALTER TABLE project ADD COLUMN object_name TEXT");
+
+      if (!columns.has("code_revision"))
+        sql.exec("ALTER TABLE project ADD COLUMN code_revision INTEGER NOT NULL DEFAULT 0");
+    }
 
     sql.exec(
       `INSERT INTO meta (key, value) VALUES (?, ?)
@@ -1016,7 +1068,7 @@ export class Projects extends DurableObject<Env> {
   /**
    * This object as one project, its tables in place, or the refusal that it is not one. `name` is
    * the code its name gave it (its identity); `code` is the code it answers under right now, which
-   * a rename moves and `setCode` records.
+   * a rename moves and `setCode` records; `revision` is the newest rename applied.
    */
   private project(method: string) {
     const role = this.roleFor(method);
@@ -1030,7 +1082,13 @@ export class Projects extends DurableObject<Env> {
 
     const sql = this.ctx.storage.sql;
 
-    return { name: role.code, code: currentCode(sql, role.code), sql, version: this.version };
+    return {
+      name: role.code,
+      code: currentCode(sql, role.code),
+      revision: currentRevision(sql),
+      sql,
+      version: this.version,
+    };
   }
 
   /**
@@ -1111,8 +1169,8 @@ export class Projects extends DurableObject<Env> {
 
       sql.exec(
         `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
-                             object_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                             object_name, code_revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
         project.code,
         project.title,
         project.description,
@@ -1177,8 +1235,8 @@ export class Projects extends DurableObject<Env> {
 
       sql.exec(
         `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
-                             object_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                             object_name, code_revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
         project.code,
         project.title,
         project.description,
@@ -1314,13 +1372,14 @@ export class Projects extends DurableObject<Env> {
    * code of another project. A project may take back one of its own retired codes. Renaming to the
    * code the project already has changes nothing and answers the row.
    *
-   * The project object learns its new code in a second, idempotent call (`setCode`); see the class
-   * comment for what happens when that call is lost.
+   * Each rename bumps the project's `codeRevision`, which the answer reports and `setCode` must
+   * carry: that is what stops a delayed sync from undoing a newer rename. The project object learns
+   * its new code in that second, idempotent call; see the class comment for what a lost call costs.
    */
   async renameProjectCode(
     now: number,
     value: typeof RenameProjectCode.Type,
-  ): Promise<ProjectAnswer> {
+  ): Promise<RenameAnswer> {
     const { sql } = this.directory("renameProjectCode");
     const at = instant(now);
     const decoded = Schema.decodeUnknownOption(RenameProjectCode)(value);
@@ -1338,7 +1397,7 @@ export class Projects extends DurableObject<Env> {
       const prior = this.priorAnswer(sql, requestId, RENAME_PROJECT);
 
       if (prior !== undefined)
-        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+        return storedRenameAnswer(replay(StoredRenameAnswer, prior, requestId));
 
       const row = findProject(sql, code);
 
@@ -1347,7 +1406,8 @@ export class Projects extends DurableObject<Env> {
       const objectName = objectNameOf(row.code, row.object_name);
 
       if (newCode === row.code) {
-        const answer = { project: projectRecord(row) };
+        // The code did not move, so neither does the revision a sync is keyed by.
+        const answer = { project: projectRecord(row), codeRevision: row.code_revision };
 
         this.record(sql, requestId, RENAME_PROJECT, answer, at);
 
@@ -1375,10 +1435,13 @@ export class Projects extends DurableObject<Env> {
         sql.exec("DELETE FROM code_alias WHERE code = ?", newCode);
       }
 
+      const codeRevision = row.code_revision + 1;
+
       sql.exec(
-        "UPDATE project SET code = ?, object_name = ? WHERE code = ?",
+        "UPDATE project SET code = ?, object_name = ?, code_revision = ? WHERE code = ?",
         newCode,
         objectName,
+        codeRevision,
         row.code,
       );
 
@@ -1393,7 +1456,13 @@ export class Projects extends DurableObject<Env> {
       );
 
       const answer = {
-        project: projectRecord({ ...row, code: newCode, object_name: objectName }),
+        project: projectRecord({
+          ...row,
+          code: newCode,
+          object_name: objectName,
+          code_revision: codeRevision,
+        }),
+        codeRevision,
       };
 
       this.record(sql, requestId, RENAME_PROJECT, answer, at);
@@ -1403,9 +1472,9 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
-   * The code a caller should use and the object holding that project's data: the one call that
-   * answers a current code and a retired one alike. A code nothing ever had is refused like any
-   * other missing project.
+   * The code a caller should use, the object holding that project's data, and the rename revision
+   * that code is at: the one call that answers a current code and a retired one alike. A code
+   * nothing ever had is refused like any other missing project.
    */
   async resolve(value: typeof Resolve.Type): Promise<ResolveAnswer> {
     const { sql } = this.directory("resolve");
@@ -1419,14 +1488,19 @@ export class Projects extends DurableObject<Env> {
 
     if (row === undefined) throw projectNotFound(code);
 
-    return { code: row.code, objectName: objectNameOf(row.code, row.object_name) };
+    return {
+      code: row.code,
+      objectName: objectNameOf(row.code, row.object_name),
+      codeRevision: row.code_revision,
+    };
   }
 
   /**
-   * This project's identity, schema version and the counts a header shows. A caller may name the
-   * code it means to talk to; a project object accepts the code it answers under and the code its
-   * name gave it, because the name is its identity and a code passed over RPC never decides which
-   * project answers.
+   * This project's identity, schema version, the rename revision it has applied and the counts a
+   * header shows. A caller may name the code it means to talk to; a project object accepts the code
+   * it answers under and the code its name gave it, because the name is its identity and a code
+   * passed over RPC never decides which project answers. Comparing `codeRevision` here with the
+   * directory's `resolve` answer is how a caller sees that a rename's sync has not landed yet.
    */
   async describe(value: typeof Describe.Type = {}): Promise<DescribeAnswer> {
     const project = this.project("describe");
@@ -1444,16 +1518,22 @@ export class Projects extends DurableObject<Env> {
     return {
       code: project.code,
       schemaVersion: project.version,
+      codeRevision: project.revision,
       counts: statusCounts(project.sql),
     };
   }
 
   /**
    * Record the code the directory now names this project by, so its answers show the new visible
-   * ids. The directory is the authority and this object cannot read it: a caller that resolved a
-   * rename makes this second call, idempotently, and a lost second call costs only the display —
-   * the old code still resolves through the directory's alias, this object still answers under the
-   * code its name gave it, and repeating the call fixes the rest.
+   * ids. The directory is the authority and this object cannot read it: a caller that renamed makes
+   * this second call, idempotently, naming the `revision` the rename answered.
+   *
+   * A rename revision only ever moves forward. A sync older than the one already applied writes
+   * nothing and answers the code and revision this object is actually showing, so a delayed sync
+   * cannot undo a newer rename (and the caller sees the mismatch in the answer rather than an
+   * error it can never clear). A lost sync costs only the display — the old code still resolves
+   * through the directory's alias, this object still answers under the code its name gave it, and
+   * repeating the call with the newest revision fixes the rest.
    */
   async setCode(now: number, value: typeof SetCode.Type): Promise<CodeAnswer> {
     const project = this.project("setCode");
@@ -1465,20 +1545,32 @@ export class Projects extends DurableObject<Env> {
 
     const { requestId } = decoded.value;
     const code = decoded.value.code.toUpperCase();
+    const revision = decoded.value.revision;
 
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, requestId, SET_CODE);
 
       if (prior !== undefined) return replay(StoredCodeAnswer, prior, requestId);
 
-      project.sql.exec(
-        `INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        CODE_KEY,
-        code,
-      );
+      const applied = currentRevision(project.sql);
 
-      const answer = { code };
+      if (revision > applied) {
+        project.sql.exec(
+          `INSERT INTO meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          CODE_KEY,
+          code,
+        );
+        project.sql.exec(
+          `INSERT INTO meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          REVISION_KEY,
+          String(revision),
+        );
+      }
+
+      const answer =
+        revision > applied ? { code, revision } : { code: project.code, revision: applied };
 
       this.record(project.sql, requestId, SET_CODE, answer, at);
 
@@ -1616,11 +1708,19 @@ export class Projects extends DurableObject<Env> {
    * A page of issues, newest update first within the status a caller names (and across all of them
    * when it names none), with the counts the whole project shows.
    *
-   * The order is `updated_at DESC, number DESC`, so it is total and stable: two issues written in
-   * the same millisecond keep a fixed relative order, and an issue inserted between two pages can
-   * only land above the cursor (it is newer than anything paged already) — a page never repeats or
-   * skips an issue that existed when the previous page was read. `nextAfter` carries the cursor;
-   * a page asks for 20 by default and never gets more than 100.
+   * The order is `updated_at DESC, number DESC`, so it is total for the rows as they are: two
+   * issues written in the same millisecond keep a fixed relative order. `nextAfter` carries the
+   * cursor; a page asks for 20 by default and never gets more than 100.
+   *
+   * This is a LIVE activity list, not a snapshot, and the difference matters to a caller that pages
+   * through everything. An issue INSERTED between two pages is newer than anything paged already,
+   * so it lands above the cursor and no page repeats or skips it. An issue that gained activity — a
+   * comment, a status change — between two pages MOVES: if it was below the cursor it is now above
+   * it, so the rest of that traversal does not return it. Nothing is hidden for good: it is at the
+   * top of the list, which is where a screen that refreshes from the first page shows it, and a
+   * traversal that must see it either starts after the activity stops or reads page one again when
+   * it finishes. An order that never moves (by creation) would be a second order for a later step
+   * to add; it is not what this screen wants, and it would not show activity either.
    */
   async listIssues(value: typeof ListIssues.Type = {}): Promise<IssueListAnswer> {
     const project = this.project("listIssues");

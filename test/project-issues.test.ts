@@ -240,6 +240,7 @@ it("creates an issue, numbering it from the sequence epics share", async () => {
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: { needsYou: 0, inReview: 3, done: 1, epics: 1 },
   });
 });
@@ -294,7 +295,9 @@ it("answers a repeated requestId and refuses one used for another kind", async (
   ).rejects.toThrow(/already answered a `create-issue`/);
 
   await expect(
-    call(projectObjectName("ACME"), (object) => object.setCode(LATER, { code: "ZENO", requestId })),
+    call(projectObjectName("ACME"), (object) =>
+      object.setCode(LATER, { code: "ZENO", revision: 1, requestId }),
+    ),
   ).rejects.toThrow(/already answered a `create-issue`/);
 
   // None of the refusals wrote anything: the issue is exactly as the create left it.
@@ -406,6 +409,135 @@ it("lists issues newest update first and pages stably across an insert", async (
   const fromTop = await projectObject("ACME").listIssues({ limit: 1 });
 
   expect(fromTop.issues.map((issue) => issue.key)).toEqual([inserted.key]);
+});
+
+it("starts a page from its own cursor, a fractional timestamp included", async () => {
+  // The write clock accepts any positive finite instant, and SQLite keeps a fractional one in an
+  // INTEGER-affinity column: a cursor this object answers must be one it accepts back.
+  await newIssue("ACME", "Written at a half second", NOW + 0.5);
+  await newIssue("ACME", "Written a second later", NOW + 1);
+
+  const first = await projectObject("ACME").listIssues({ limit: 1 });
+
+  expect(first.issues.map((issue) => issue.key)).toEqual(["ACME-2"]);
+  expect(first.nextAfter).toEqual({ updatedAt: NOW + 1, number: 2 });
+
+  const second = await projectObject("ACME").listIssues({
+    after: first.nextAfter ?? undefined,
+    limit: 1,
+  });
+
+  expect(second.issues.map((issue) => issue.key)).toEqual(["ACME-1"]);
+  expect(second.issues[0]?.updatedAt).toBe(NOW + 0.5);
+  expect(second.nextAfter).toBeNull();
+
+  // The same round trip from a cursor that is itself fractional.
+  const third = await projectObject("ACME").listIssues({ limit: 20 });
+  const fraction = third.issues.at(-1);
+
+  expect(fraction?.updatedAt).toBe(NOW + 0.5);
+
+  await expect(
+    projectObject("ACME").listIssues({
+      after: { updatedAt: fraction?.updatedAt ?? 0, number: fraction?.number ?? 0 },
+    }),
+  ).resolves.toMatchObject({ issues: [], nextAfter: null });
+});
+
+it("orders a traversal by activity, so a commented issue moves above the cursor", async () => {
+  // The list a screen reads is a LIVE activity list: an issue that gains a comment between two
+  // pages moves to the top, so the rest of that traversal does not return it — it is above the
+  // reader, and reading page one again (or refreshing) is where it is seen. This test pins that
+  // contract, so a later change to a snapshot order has to say so here.
+  const first = await newIssue("ACME", "Page one", NOW + 300);
+  const unread = await newIssue("ACME", "Not read yet", NOW + 100);
+  const third = await newIssue("ACME", "Also unread", NOW + 200);
+
+  const page = await projectObject("ACME").listIssues({ limit: 1 });
+
+  expect(page.issues.map((issue) => issue.key)).toEqual([first.issue.key]);
+  expect(page.nextAfter).toEqual({ updatedAt: NOW + 300, number: first.issue.number });
+
+  await newComment("ACME", unread.issue.number, "Activity moves me up", NOW + 400);
+
+  const rest = await projectObject("ACME").listIssues({
+    after: page.nextAfter ?? undefined,
+    limit: 20,
+  });
+
+  expect(rest.issues.map((issue) => issue.key)).toEqual([third.issue.key]);
+
+  // The moved issue is not lost: it is at the top of the list, where the next read from page one
+  // shows it.
+  const top = await projectObject("ACME").listIssues({ limit: 1 });
+
+  expect(top.issues.map((issue) => issue.key)).toEqual([unread.issue.key]);
+});
+
+it("applies a rename's sync in revision order, so a delayed one cannot undo a newer rename", async () => {
+  await directory().createProject(NOW, { code: "ACME", title: "Acme work", requestId: uuid() });
+
+  const first = await directory().renameProjectCode(NOW + 1, {
+    code: "ACME",
+    newCode: "ZENO",
+    requestId: uuid(),
+  });
+
+  expect(first.codeRevision).toBe(1);
+
+  const second = await directory().renameProjectCode(NOW + 2, {
+    code: "ZENO",
+    newCode: "NOVA",
+    requestId: uuid(),
+  });
+
+  expect(second.codeRevision).toBe(2);
+
+  // The newer rename's sync lands first.
+  await expect(
+    projectObject("ACME").setCode(NOW + 3, { code: "NOVA", revision: 2, requestId: uuid() }),
+  ).resolves.toEqual({ code: "NOVA", revision: 2 });
+
+  // The delayed sync of the first rename is older than what the object applied: it changes nothing
+  // and says which code the object does answer under.
+  await expect(
+    projectObject("ACME").setCode(NOW + 4, { code: "ZENO", revision: 1, requestId: uuid() }),
+  ).resolves.toEqual({ code: "NOVA", revision: 2 });
+
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({
+    code: "NOVA",
+    codeRevision: 2,
+  });
+  await expect(projectObject("ACME").describe({ code: "NOVA" })).resolves.toMatchObject({
+    code: "NOVA",
+  });
+  await expect(
+    call(projectObjectName("ACME"), (object) => object.describe({ code: "ZENO" })),
+  ).rejects.toThrow(/answers only for its own code/);
+
+  // The directory and the object agree, and issue keys follow the newest rename.
+  await expect(directory().resolve({ code: "ACME" })).resolves.toEqual({
+    code: "NOVA",
+    objectName: "project-ACME",
+    codeRevision: 2,
+  });
+
+  expect((await newIssue("ACME", "After both renames", NOW + 5)).issue.key).toBe("NOVA-1");
+
+  // A sync naming a revision below 1, or no revision at all, is refused by field name.
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.setCode(NOW, { code: "ZENO", revision: 0, requestId: uuid() }),
+    ),
+  ).rejects.toThrow(/failed: revision/);
+
+  // SAFETY: what the RPC receives is a JSON body, so a sync without a revision is a body a broken
+  // caller can send.
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.setCode(NOW, { code: "ZENO", requestId: uuid() } as never),
+    ),
+  ).rejects.toThrow(/failed: revision/);
 });
 
 it("filters issues by status and counts every status", async () => {
@@ -833,6 +965,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
   await expect(projectObject("GEN").describe()).resolves.toEqual({
     code: "GEN",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
   });
 
@@ -989,6 +1122,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
   await expect(directory().resolve({ code: "acme" })).resolves.toEqual({
     code: "ACME",
     objectName: "project-ACME",
+    codeRevision: 0,
   });
 
   const requestId = uuid();
@@ -1010,7 +1144,9 @@ it("renames a project's code and keeps every old id resolving", async () => {
     objectName: "project-ACME",
   });
 
-  // The whole rename is one request: a retry answers the recorded row.
+  // The answer names the revision a sync must carry; the whole rename is one request, so a retry
+  // answers the recorded row.
+  expect(renamed.codeRevision).toBe(1);
   await expect(
     directory().renameProjectCode(NOW + 11, { code: "ZENO", newCode: "BETA", requestId }),
   ).resolves.toEqual(renamed);
@@ -1019,10 +1155,12 @@ it("renames a project's code and keeps every old id resolving", async () => {
   await expect(directory().resolve({ code: "ACME" })).resolves.toEqual({
     code: "ZENO",
     objectName: "project-ACME",
+    codeRevision: 1,
   });
   await expect(directory().resolve({ code: "ZENO" })).resolves.toEqual({
     code: "ZENO",
     objectName: "project-ACME",
+    codeRevision: 1,
   });
   await expect(call("projects", (object) => object.resolve({ code: "NOPE" }))).rejects.toThrow(
     /Project `NOPE` was not found/,
@@ -1051,15 +1189,16 @@ it("renames a project's code and keeps every old id resolving", async () => {
   const sync = uuid();
 
   await expect(
-    projectObject("ACME").setCode(NOW + 12, { code: "zeno", requestId: sync }),
-  ).resolves.toEqual({ code: "ZENO" });
+    projectObject("ACME").setCode(NOW + 12, { code: "zeno", revision: 1, requestId: sync }),
+  ).resolves.toEqual({ code: "ZENO", revision: 1 });
   await expect(
-    projectObject("ACME").setCode(NOW + 13, { code: "BETA", requestId: sync }),
-  ).resolves.toEqual({ code: "ZENO" });
+    projectObject("ACME").setCode(NOW + 13, { code: "BETA", revision: 1, requestId: sync }),
+  ).resolves.toEqual({ code: "ZENO", revision: 1 });
 
   await expect(projectObject("ACME").describe()).resolves.toMatchObject({
     code: "ZENO",
     schemaVersion: 2,
+    codeRevision: 1,
   });
   await expect(projectObject("ACME").describe({ code: "ZENO" })).resolves.toMatchObject({
     code: "ZENO",
@@ -1100,6 +1239,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
   await expect(directory().resolve({ code: "ZENO" })).resolves.toEqual({
     code: "ACME",
     objectName: "project-ACME",
+    codeRevision: 2,
   });
   expect(
     await inObject("projects", (sql) =>
@@ -1171,7 +1311,9 @@ it("refuses every new method on an object whose role does not serve it", async (
     ),
   ).rejects.toThrow(/is a project method/);
   await expect(
-    call("projects", (object) => object.setCode(NOW, { code: "ZENO", requestId: uuid() })),
+    call("projects", (object) =>
+      object.setCode(NOW, { code: "ZENO", revision: 1, requestId: uuid() }),
+    ),
   ).rejects.toThrow(/is a project method/);
 
   // A project object refuses the new directory calls.
@@ -1294,6 +1436,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   await expect(directory().resolve({ code: "ACME" })).resolves.toEqual({
     code: "ACME",
     objectName: "project-ACME",
+    codeRevision: 0,
   });
 
   await expect(
@@ -1334,6 +1477,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
     schemaVersion: 2,
+    codeRevision: 0,
     counts: { needsYou: 0, inReview: 1, done: 0, epics: 0 },
   });
 
@@ -1370,6 +1514,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     columns: [
       "archived_at",
       "code",
+      "code_revision",
       "created_at",
       "description",
       "object_name",
