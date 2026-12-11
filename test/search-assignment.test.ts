@@ -639,6 +639,118 @@ it("takes the name a parent's object hands in, and refuses one ahead of the numb
   expect(await spawned("not a shard")).toMatchObject({ shard: "search-2" });
 }, 90_000);
 
+it("hands owner its own adoption's name, whatever the caller's input says", async () => {
+  await switchWebOn();
+
+  // Two trees on two objects, so the two names are told apart by the child's adoption: the first root
+  // takes `search-1`, and the second takes `search-2` once the number has moved on.
+  created(await createWebSession(crypto.randomUUID()));
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: 2 }),
+  );
+  await abortAllDurableObjects();
+
+  const root = created(await createWebSession(crypto.randomUUID()));
+  const parent = await spawnFrom(home(root), root, "A worker on the second object");
+
+  expect(await adoptionOf(parent.id)).toMatchObject({ shard: "search-2" });
+
+  const spawns = vi.spyOn(Agent.prototype, "createChildForSessionObject");
+
+  // The caller's input names `search-1` — a name `owner` would take as given, since 1 is at or below
+  // the number this instance knows — and the parent's own object must drop it and hand in its own
+  // adoption's name instead. Without the strip in `createChildInSessionObject`, `owner` accepts
+  // `search-1` and the child lands on the other tree's object.
+  const child = await runInDurableObject(home(parent.id), (agent) =>
+    agent["createChildInSessionObject"]({
+      spawnKey: crypto.randomUUID(),
+      parentPublicId: root,
+      model: MODEL,
+      prompt: "Follow the tree",
+      requestId: crypto.randomUUID(),
+      workspace: {
+        checkout: { kind: "none" as const },
+        keepsAskOwner: false,
+        start: {},
+        title: "Follow the tree",
+      },
+      mode: "code",
+      depth: 1,
+      searchShard: "search-1",
+    }),
+  );
+
+  if (child === undefined || "error" in child)
+    throw new Error(`the spawn was refused: ${child?.error}`);
+
+  // What reached `owner` is the calling object's own stored name, not the input's.
+  expect(spawns.mock.calls.at(-1)?.[0].searchShard).toBe("search-2");
+  expect(await adoptionOf(child.publicId)).toMatchObject({ shard: "search-2" });
+}, 90_000);
+
+it("drops a name the caller's input carries when its own adoption has none", async () => {
+  await switchWebOn();
+
+  // The first root takes `search-1`, and the number then moves on, so the current object a fallback
+  // reaches is `search-2` — a different name from the one the caller's input carries.
+  const root = created(await createWebSession(crypto.randomUUID()));
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: 2 }),
+  );
+  await abortAllDurableObjects();
+
+  created(await createWebSession(crypto.randomUUID()));
+
+  // A parent adopted before this step: its record is there, its `shard` never was, so its own object
+  // has no name to hand in and must drop the one the input carries. Without the strip,
+  // `createChildInSessionObject` passes `search-1` through, `owner` accepts it (1 is at or below the
+  // number this instance knows) and the child joins the wrong tree.
+  await runInDurableObject(home(root), async (_, state) => {
+    const record = await state.storage.get<{ shard?: string }>("session-home:adopted");
+
+    if (record === undefined) throw new Error("no adoption record");
+
+    delete record.shard;
+
+    await state.storage.put("session-home:adopted", record);
+  });
+
+  // A live instance keeps the adoption it started with, so the object is evicted to read the record
+  // as the next start would.
+  await abortAllDurableObjects();
+
+  const spawns = vi.spyOn(Agent.prototype, "createChildForSessionObject");
+
+  const child = await runInDurableObject(home(root), (agent) =>
+    agent["createChildInSessionObject"]({
+      spawnKey: crypto.randomUUID(),
+      parentPublicId: root,
+      model: MODEL,
+      prompt: "Follow the tree",
+      requestId: crypto.randomUUID(),
+      workspace: {
+        checkout: { kind: "none" as const },
+        keepsAskOwner: false,
+        start: {},
+        title: "Follow the tree",
+      },
+      mode: "code",
+      depth: 0,
+      searchShard: "search-1",
+    }),
+  );
+
+  if (child === undefined || "error" in child)
+    throw new Error(`the spawn was refused: ${child?.error}`);
+
+  // Nothing about a search object reached `owner` from the input, and the child took the current
+  // object rather than the name the input named.
+  expect(spawns.mock.calls.at(-1)?.[0].searchShard).toBeUndefined();
+  expect(await adoptionOf(child.publicId)).toMatchObject({ shard: "search-2" });
+}, 90_000);
+
 it("never advances on an answer it cannot read, nor on a count that is not a number", async () => {
   await switchWebOn();
 

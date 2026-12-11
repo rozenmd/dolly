@@ -4893,12 +4893,12 @@ export class Agent extends DurableObject<Env> {
   private async createSessionObjectNow(
     creation: SessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
-    // The one read the claim costs, and it is one key: the claim itself. No per-session record exists
-    // for the search assignment — the name lives in the claim, and a child's comes from its parent's
-    // own object (search-assignment.ts).
-    const claimed = await this.ctx.storage.get<ClaimRead>([creation.claimKey]);
+    // The one read the claim costs, in the shape `main` reads it: the claim itself. No per-session
+    // record exists for the search assignment — the name lives in the claim, and a child's comes from
+    // its parent's own object (search-assignment.ts).
+    const claimed = await this.ctx.storage.get<ClaimRead>(creation.claimKey);
 
-    const recorded = claimedSession(claimed.get(creation.claimKey));
+    const recorded = claimedSession(claimed);
 
     // A retried or repaired creation keeps the search object its claim recorded, and a claim with none
     // (one written before the assignment existed) keeps none: this step never picks a name for a

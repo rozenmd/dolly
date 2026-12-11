@@ -319,7 +319,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   // own, one key, as it always was.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
     // The claim first: a repeat answers it before anything is validated.
-    [`create:${requestId}`],
+    `create:${requestId}`,
     // The model's subscription, settled as `startSession` settles it: three credentials (one
     // connected, two not) and the Go account's model list.
     "credential:openai",
