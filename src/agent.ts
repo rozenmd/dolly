@@ -61,15 +61,22 @@ import {
 import {
   CHIEF_KEY,
   CHIEF_NAME_KEY,
+  chiefClaim,
   chiefName,
   chiefNote,
+  ClaimedChief,
   isChiefConversation,
   isChiefSession,
   storedChiefName,
   type ChiefRecord,
 } from "./chief";
 import { orchestratorNote } from "./orchestrator";
-import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./child-report";
+import {
+  formatHandoffEvidence,
+  evidenceFromTranscript,
+  lastReply,
+  lastReplyTail,
+} from "./child-report";
 import { workerReportMessage } from "./child-report-message";
 import {
   REMOTE_CHILD_PLACEHOLDER,
@@ -164,12 +171,20 @@ import {
 import { followShellJob, shellJobWaitTask } from "./shell-job-wait";
 import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from "./github-inbox";
 import {
+  admitSlack,
   admitSlackToChief,
+  MAX_SLACK_FILES,
+  MAX_SLACK_TEXT,
+  SlackDeliverInput,
   slackChiefReply,
+  slackDeliverDecision,
   slackDelivery,
   slackNotice,
   slackRelay,
   slackThreadKey,
+  type SlackDeliverAnswer,
+  type SlackHost,
+  type SlackPrepared,
   type SlackThread,
 } from "./slack-inbox";
 import { SlackHostService } from "./slack-host";
@@ -191,6 +206,8 @@ import {
   configureSlack,
   postSlackReply,
   readSlackProfile,
+  setSlackReaction,
+  type SlackProfile,
   readPublicBaseUrl,
   rememberPublicBaseUrl,
   removeSlack,
@@ -203,8 +220,10 @@ import {
 import {
   isExternalSlackSender,
   parseSlackEvent,
+  SLACK_CHUNK,
   slackEventSenderTeam,
   slackPromptText,
+  SlackDelivery,
   verifySlackSignature,
 } from "./slack-events";
 import { GitHub, PullOwner, pullOwnerKey, type ExecuteOptions } from "./github";
@@ -458,6 +477,7 @@ import {
   searchShardNumber,
   storedSearchShard,
 } from "./search-assignment";
+import { searchHomed } from "./search-wiring";
 import type { TranscriptSearch } from "./transcript-search";
 import {
   advanceScopes,
@@ -496,6 +516,8 @@ import {
   selfQueryDescription,
   SelfQueryRequest,
   SelfQueryToolInput,
+  type HomedSearchFilter,
+  type HomedSearchSource,
   type SelfQueryDeps,
   type SessionTail,
   type TailWindow,
@@ -731,6 +753,22 @@ function isHomedId(id: string) {
   const publicId = parsePublicId(id);
 
   return publicId !== undefined && isObjectSessionId(publicId);
+}
+
+/**
+ * Whether `id` has the shape of a session `owner` hosts as a conversation rather than one in an
+ * object of its own: a public id of the 12-character form `mintPublicId` is the only mint of (a
+ * legacy UUID is the same cohort), in its canonical case. Pure and in memory, so a status read
+ * refuses a bare conversation id without asking `owner` about a number it handed out itself.
+ *
+ * The complement is not `isHomedId`: an id that is neither — a decimal conversation id, a string
+ * of another length — names no session `owner` can be asked about by a session in an object of its
+ * own, because a conversation id is local to the object that minted it.
+ */
+function isHostedId(id: string) {
+  const publicId = parsePublicId(id);
+
+  return publicId !== undefined && !isObjectSessionId(publicId);
 }
 
 /** `task_status`'s transcript window, as the tool's own schema bounds it: 1 to 50 lines. */
@@ -1034,6 +1072,60 @@ const RowPullRefInput = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
+/** A Slack channel or user id, as Slack itself writes them. */
+const SlackChannelId = Schema.String.check(Schema.isPattern(/^[A-Z0-9]{2,32}$/));
+
+/** A Slack message timestamp (`1700000000.123456`), as Slack itself writes them. */
+const SlackMessageTs = Schema.String.check(Schema.isPattern(/^\d{1,12}\.\d{1,9}$/));
+
+/**
+ * One Slack reply from a chief in an object of its own (`ownerSlackReply`): the thread, and one
+ * already-formatted message. The shapes are Slack's own and the text is at most one Slack message —
+ * every caller chunks its answer before asking — so one call can never post more than main's chief
+ * could post in one message, or address anything that is not a channel and a timestamp.
+ */
+const OwnerSlackReplyInput = Schema.Struct({
+  channel: SlackChannelId,
+  threadTs: SlackMessageTs,
+  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SLACK_CHUNK)),
+});
+
+/**
+ * One :eyes: reaction from a chief in an object of its own (`ownerSlackWorking`). The reaction is
+ * main's own (`eyes`): the two calls there are, and nothing else is accepted.
+ */
+const OwnerSlackWorkingInput = Schema.Struct({
+  channel: SlackChannelId,
+  ts: SlackMessageTs,
+  on: Schema.Boolean,
+});
+
+/**
+ * One Slack event for `ownerSlackPrepare`: main's own event fields. The file entries are bounded only
+ * by what a 1 MiB event body can carry (`MAX_SLACK_FILES`, unreachable for an admitted event) and by
+ * the sizes of a real entry's strings; how many are FETCHED is then main's own rule — at most
+ * `MAX_SLACK_IMAGES` (six) images, each at most 4 MiB, while every other file is named only. The
+ * URL's host is checked where the token is used (`downloadSlackFile`), never here.
+ */
+const OwnerSlackPrepareInput = Schema.Struct({
+  kind: Schema.Literals(["direct_message", "mention"]),
+  channel: SlackChannelId,
+  ts: SlackMessageTs,
+  threadTs: SlackMessageTs,
+  user: SlackChannelId,
+  text: Schema.String.check(Schema.isMaxLength(MAX_SLACK_TEXT)),
+  reply: Schema.Boolean,
+  files: Schema.Array(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isMaxLength(64)),
+      name: Schema.String.check(Schema.isMaxLength(256)),
+      mimetype: Schema.String.check(Schema.isMaxLength(128)),
+      size: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+      url: Schema.String.check(Schema.isMaxLength(2_048)),
+    }),
+  ).check(Schema.isMaxLength(MAX_SLACK_FILES)),
+});
+
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
 const REMOTE_FACTS_COALESCE_MS = 250;
 
@@ -1088,6 +1180,19 @@ type CreateRemoteSession = {
  * beside those two.
  */
 /**
+ * The chief of staff's record, read out of one of `owner`'s own keys: the shape `CHIEF_KEY` stores
+ * (chief.ts). Anything else a batched read can answer with — a key this read did not name, a
+ * string, an origin record — is no chief record at all.
+ */
+function chiefRecordOf(
+  value: string | SessionOriginRecord | ChiefRecord | undefined,
+): ChiefRecord | undefined {
+  if (value === undefined || Schema.is(Schema.String)(value)) return undefined;
+
+  return "session" in value ? value : undefined;
+}
+
+/**
  * What the one creator answers for a session it made: the id it minted or found, whether this call
  * is the one that finished it (a repeat that finds it published answers `false` and wrote nothing),
  * and — for a web creation, whose claim stores it — the workspace the session belongs to.
@@ -1097,6 +1202,13 @@ type CreatedObjectSession = {
   finished: boolean;
   workspaceId?: string;
 };
+
+/**
+ * What a creation writes under its claim key: the record a repeat, and `owner`'s own repair, resume
+ * it from. A web or worker creation's is a `SessionClaim` (the id it minted, and what its kind
+ * needs); the chief's is its own record (chief.ts), which names the session alone.
+ */
+type StoredClaim = SessionClaim | ChiefRecord;
 
 type SessionClaim = {
   publicId: string;
@@ -1115,22 +1227,44 @@ type SessionClaim = {
    * created with. Read by this path alone.
    */
   searchShard?: string;
+  /**
+   * This claim is the chief of staff's (chief.ts), which stores its record and nothing else. The
+   * creator reads it as the id it minted (`publicId`) and knows there is no model, workspace or
+   * meta to resume from: each attempt re-derives them, and the session object's `adopt` and `begin`
+   * keep the first attempt's.
+   */
+  chief?: true;
 };
 
 /**
  * What the creator's one claim read can answer: the claim, and — beside it in the same batched get —
- * the search object a worker's parent was assigned, which is a plain string (search-assignment.ts).
- * The two never collide: a claim is an object and an assignment is a string.
+ * the search object a worker's parent was assigned, which is a plain string (search-assignment.ts),
+ * or the chief's own record (chief.ts), which is the claim of a chief's creation. The three never
+ * collide: a claim is an object, an assignment is a string, and a chief's record names a `session`
+ * where a web claim names a `publicId`.
  */
-type ClaimRead = SessionClaim | string;
+type ClaimRead = SessionClaim | ChiefRecord | string;
 
 /**
  * The claim in such a read, when the value there is one: a value of any other type names no claim
  * (nothing in this build writes one to a claim key), so a creator that finds one treats the key as
  * unclaimed — which a creation can always do, since it is the only writer of that key.
+ *
+ * A chief's record (`{session}`, chief.ts) is one of those claims: it is written under `CHIEF_KEY`
+ * by the creation that makes the chief, and it names the id that creation minted, so a repeat and
+ * `owner`'s repair resume the same session from it and never mint a second.
  */
 function claimedSession(value: ClaimRead | undefined): SessionClaim | undefined {
-  return Predicate.isString(value) ? undefined : value;
+  if (Predicate.isString(value) || value === undefined) return undefined;
+
+  // A chief's record (`{session}`, chief.ts) is decoded here, at the storage boundary: it names the
+  // id its creation minted, and nothing else about that creation.
+  const chief = Option.getOrUndefined(Schema.decodeUnknownOption(ClaimedChief)(value));
+
+  // SAFETY: the argument is one of the three shapes a claim key holds (`ClaimRead`), and it is not
+  // the string (a search assignment) and not the chief's record (just read): what is left is the
+  // `SessionClaim` `owner` itself wrote.
+  return chief === undefined ? (value as SessionClaim) : { publicId: chief.session, chief: true };
 }
 
 /**
@@ -1280,9 +1414,18 @@ type SessionCreationJob = {
   /**
    * What that claim stores, once `owner` knows the id: the record a retried create finds its session
    * in. It must carry the id it minted, and the digest when the kind has one; a kind's own fields
-   * travel with them and are read back only by its own path.
+   * travel with them and are read back only by its own path. The chief's is its own record
+   * (chief.ts), which names the session and nothing else.
    */
-  claim: (publicId: PublicSessionId) => SessionClaim;
+  claim: (publicId: PublicSessionId) => StoredClaim;
+  /**
+   * The chief of staff's creation (chief.ts): the one completion whose claim is its own record and
+   * not a description of what an attempt derived. Its claim is written as it is, a repeat resumes
+   * the creation that attempt built (`resume`), and the search object it assigned is not in the
+   * claim — it lives in the adoption record its own object writes, exactly where a parentless
+   * session's does. Every other completion leaves this out.
+   */
+  chief?: true;
   /** The model it runs on: configured on its conversation by the adoption. */
   model: string;
   thinkingLevel?: string;
@@ -1306,15 +1449,25 @@ export type WebSessionMeta = {
    * session's own meta by `begin`: what its object briefs it with and what its row carries.
    */
   orchestrator?: true;
+  /**
+   * The chief of staff (chief.ts), written into its own meta by `begin`: the one record that makes
+   * the session answer for the chief's briefing, archive refusal, rename handling and automatic
+   * title from inside its own object, with no read of `owner`. Absent for every other session,
+   * whose object answers "not the chief" without asking anyone.
+   */
+  chief?: true;
 } & WebSessionWorker;
 
 /**
  * How a start picks the session's home (`startSession`). `switch` asks `owner`'s own settings — the
- * `web` kind switch, which is off in production until the programme is finished — and `local` hosts
- * the session here whatever they say. Only the chief of staff asks for `local`: it is the one
- * session `owner` creates for itself, and it has to exist.
+ * kind's switch, which is off in production until the programme is finished — and `local` hosts the
+ * session here whatever they say. `chief` is the chief of staff's own home: the `chief` switch is
+ * read by the one caller that may create it (`ensureChief`, and `owner`'s repair of a creation it
+ * left open), never here, and the session it makes is a chief in an object of its own. Only the
+ * chief of staff asks for `local` or `chief`: it is the one session `owner` creates for itself, and
+ * it has to exist.
  */
-type StartHome = "switch" | "local";
+type StartHome = "switch" | "local" | "chief";
 
 /**
  * The new-worker settings a start gives a web session, written into its own meta as `startSession`
@@ -1396,6 +1549,25 @@ const ChildRunFailedInput = Schema.Struct({
  * tool call.
  */
 const REMOTE_TAIL_DEADLINE_MS = 15_000;
+
+/**
+ * How long a session object reuses the repository metadata it pushed (`feedMetadata`): thirty
+ * minutes, so a session's feed asks for visibility at most twice an hour plus once per change of
+ * its repository names, however many passes it makes. A stale answer is safe by construction: the
+ * flag only narrows a public-only search, and `owner` re-checks every hit's visibility at query
+ * time, so a stale "not public" hides text for a while and a stale "public" is dropped there.
+ */
+const FEED_METADATA_TTL_MS = 30 * 60_000;
+
+/**
+ * The most repositories one public-only merged query reads live: each name is one GitHub API read,
+ * so a page of many sessions is capped rather than fanned out, and a name past the cap is simply not
+ * proven public (and so not served). A session's own page names one repository and what it attached.
+ */
+const LIVE_VISIBILITY_LOOKUPS = 20;
+
+/** How long one of those live reads has, so a public-only answer cannot hang on GitHub. */
+const LIVE_VISIBILITY_DEADLINE_MS = 4_000;
 
 /**
  * The most `child-parent:` hops the `dolly` tool's origin walk follows from a caller. The spawn
@@ -2166,6 +2338,24 @@ type WebCreationParts = {
   workspaceSource?: WorkspaceSourceRecord;
   startedOn?: WebCreationStart;
   meta: WebSessionMeta;
+  /**
+   * What this creation writes under its claim key, when it is not the standard web record: the
+   * chief's claim is its own record alone (chief.ts). A plan rebuilt from this build's normalised
+   * model (`createSessionObjectNow`) keeps it, so the rebuild can never turn a chief's claim into a
+   * web claim — or a web claim into a chief's.
+   */
+  claim?: (publicId: PublicSessionId) => StoredClaim;
+  /**
+   * How a repeat of this creation finishes, when its claim stores nothing to rebuild it from: a
+   * chief's claim is its record alone, so the caller supplies the creation it derived again. Absent
+   * for every other web creation, whose claim stores everything a repeat needs.
+   */
+  resume?: (recorded: SessionClaim) => WebSessionCreation;
+  /**
+   * The chief of staff's creation (see `SessionCreationJob.chief`): its claim and its `resume` are
+   * its own, and its search object is not recorded in the claim.
+   */
+  chief?: true;
 };
 
 /**
@@ -2280,33 +2470,93 @@ function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
     kind: "web",
     spawnKey: claimKey,
     claimKey,
-    claim: (publicId) => ({
-      publicId,
-      model,
-      ...(thinkingLevel !== undefined && { thinkingLevel }),
-      // Its branch is named after the id it was minted: stored resolved, so a repair that reads this
-      // claim back has the checkout the session actually runs in.
-      ...(workspace !== undefined && { workspace: resolveWorkspaceIds(workspace, publicId) }),
-      ...(startedOn !== undefined && { startedOn }),
-      ...meta,
-    }),
+    claim:
+      parts.claim ??
+      ((publicId) => ({
+        publicId,
+        model,
+        ...(thinkingLevel !== undefined && { thinkingLevel }),
+        // Its branch is named after the id it was minted: stored resolved, so a repair that reads this
+        // claim back has the checkout the session actually runs in.
+        ...(workspace !== undefined && { workspace: resolveWorkspaceIds(workspace, publicId) }),
+        ...(startedOn !== undefined && { startedOn }),
+        ...meta,
+      })),
     // A repeat resumes from the claim it wrote; a claim this build cannot read is a refusal, not a
-    // second session.
-    resume: (recorded) => {
-      const resumed = claimedWebCreation(claimKey, recorded);
+    // second session. A creation whose claim stores nothing to rebuild supplies its own (`parts`).
+    resume:
+      parts.resume ??
+      ((recorded) => {
+        const resumed = claimedWebCreation(claimKey, recorded);
 
-      if (resumed === undefined)
-        throw new Error(`The claim at \`${claimKey}\` is not a web creation this build can read`);
+        if (resumed === undefined)
+          throw new Error(`The claim at \`${claimKey}\` is not a web creation this build can read`);
 
-      return resumed;
-    },
+        return resumed;
+      }),
     model,
     ...(thinkingLevel !== undefined && { thinkingLevel }),
     ...(workspace !== undefined && { workspace }),
     ...(workspaceSource !== undefined && { workspaceSource }),
     ...(startedOn !== undefined && { startedOn }),
+    ...(parts.chief === true && { chief: true as const }),
     meta,
   };
+}
+
+/**
+ * The chief of staff's creation, in an object of its own: the one creation whose claim is
+ * `CHIEF_KEY` and whose claim value is the chief's record and nothing else (chief.ts).
+ *
+ * It is a web creation in every step that matters — one put of the claim, the home, the origin
+ * record, the open marker and the routing flag; then `adopt`, `begin` (with no first prompt) and
+ * the publication its creator owes a parentless session — so nothing beside the claim and the meta
+ * differs. What it does not store is the point: no model, no workspace and no meta ride in the
+ * claim, because the record must stay the record every reader of the chief reads. Every attempt
+ * derives them again from `owner`'s own settings (`startSession`'s chief home), and the object's
+ * `adopt` and `begin` keep the first attempt's values.
+ *
+ * Its `resume` is therefore itself: a repeat is this creation again, with the values that attempt
+ * derived, and the id comes from the claim's own record (`claimedSession`), so a repeat and
+ * `owner`'s repair always resume the session it minted.
+ */
+function chiefSessionCreation(input: {
+  model: string;
+  thinkingLevel?: string;
+  speed: Speed;
+  autoFallback: boolean;
+  workspaceId: string;
+  startedOn?: WebCreationStart;
+  worker: WebSessionWorker;
+}): WebSessionCreation {
+  let creation: WebSessionCreation;
+
+  // A repeat resumes from the id in its claim (`claimedSession`), and the rest of this creation is
+  // what this attempt derived: the values a repeat hands `adopt` and `begin` are the ones they
+  // already hold, so the first attempt's stay.
+  creation = webSessionCreation({
+    claimKey: CHIEF_KEY,
+    model: input.model,
+    ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+    ...(input.startedOn !== undefined && { startedOn: input.startedOn }),
+    meta: {
+      createdAt: Date.now(),
+      workspaceId: input.workspaceId,
+      speed: input.speed,
+      autoFallback: input.autoFallback,
+      chief: true,
+      ...input.worker,
+    },
+    // Its record and its claim are one value: what a repeat, the repair and every reader of the
+    // chief find under the same key.
+    claim: (publicId) => chiefClaim(publicId),
+    // The one completion whose claim is its own record: nothing this attempt derived rides in it,
+    // and the search object it takes is kept by its object's adoption record.
+    chief: true,
+    resume: () => creation,
+  });
+
+  return creation;
 }
 
 /**
@@ -2458,18 +2708,6 @@ const STOP_WINDOW_MS = 60_000;
 /** How much of a session's transcript one status read scans, newest first, for its evidence. */
 const EVIDENCE_SCAN_ENTRIES = 2_000;
 
-/** How much of a session's last answer `status` carries back to `owner`. */
-const ASSISTANT_TAIL_CHARS = 600;
-
-/** The end of a session's last answer, clipped, saying how much came before it. */
-function lastReplyTail(text: string) {
-  const trimmed = text.trim();
-
-  return trimmed.length <= ASSISTANT_TAIL_CHARS
-    ? trimmed
-    : `[… ${trimmed.length - ASSISTANT_TAIL_CHARS} earlier characters omitted …]\n${trimmed.slice(-ASSISTANT_TAIL_CHARS)}`;
-}
-
 /** Why a shell command an owner's message moved to the background returned early. */
 const SHELL_STEER_NOTE =
   "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
@@ -2545,15 +2783,16 @@ export class Agent extends DurableObject<Env> {
   private readonly mcp: McpConnections;
   private readonly services: Layer.Layer<Account | ChatGPTProtocol | GitHub | GitHubAuth>;
   private readonly slackServices: Layer.Layer<SlackHostService>;
+  /** The Slack host the tasks of THIS object use: `slackHost()` below decides it per object. */
   /** Turns nobody typed in Slack (review handoffs), answered in the session's own thread. */
   private readonly slackNoticeTask = slackNotice({
     reply: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.reply(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     enabled: () =>
       Effect.flatMap(SlackHostService, (host) => host.enabled()).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   private readonly githubTask = githubDelivery({
@@ -2606,30 +2845,30 @@ export class Agent extends DurableObject<Env> {
   private readonly slackTask = slackDelivery({
     prepare: (input) =>
       Effect.flatMap(SlackHostService, (host) => host.prepare(input)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     post: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     working: (input, on) =>
       Effect.flatMap(SlackHostService, (host) => host.working(input, on)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   /** A later answer of the chief, posted in the Slack thread that started the work. */
   private readonly slackReplyTask = slackChiefReply({
     post: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     working: (message, on) =>
       Effect.flatMap(SlackHostService, (host) => host.working(message, on)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     enabled: () =>
       Effect.flatMap(SlackHostService, (host) => host.enabled()).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   private readonly slackRelayTask = slackRelay(this.slackReplyTask);
@@ -2828,6 +3067,12 @@ export class Agent extends DurableObject<Env> {
    * reads it and the alarm's fullness check does nothing at all — it never reads the key itself.
    */
   private searchCurrentRead: Promise<SearchCurrentRead> | undefined;
+  /**
+   * The repository metadata this object last computed for its feed (`feedMetadata`), and when: kept
+   * in memory only, so a restart computes it once and no pass asks again inside
+   * FEED_METADATA_TTL_MS unless the names changed.
+   */
+  private feedMetadataSeen: { repositories: string[]; public: boolean; at: number } | undefined;
   /** When the alarm last asked the current search object's counters (SEARCH_SHARD_CHECK_MS apart). */
   private searchCheckedAt: number | undefined;
   /** A search object that would not answer `stats` (one built before it), logged once. */
@@ -3047,13 +3292,43 @@ export class Agent extends DurableObject<Env> {
     homedPossible: (id) => this.homedPossible(id),
     homedTarget: (id) => this.homedTarget(id),
     // The same gate's shape half alone, which a session object can answer too: an id that cannot
-    // name a session in an object of its own must cost it no RPC to `owner` and no read.
-    homedId: (id) => isHomedId(id),
-    // `task_status` for a target in an object of its own that `reach` did not place: `owner` decides
-    // from its own records, and a session object relays the question to `owner` — never answering it
-    // from its own `reachesAll`, which reads every adopted conversation as web-started.
+    // name a session the elsewhere rung answers for must cost it no RPC to `owner` and no read.
+    elsewhereId: (id) => this.elsewherePossible(id),
+    // `task_status` for a target that `reach` did not place: a session in an object of its own, or
+    // — from a session object — one `owner` hosts as a conversation. `owner` decides from its own
+    // records, and a session object relays the question to `owner` — never answering it from its
+    // own `reachesAll`, which reads every adopted conversation as web-started.
     statusElsewhere: (caller, id, lines, readOnly) =>
       this.statusElsewhere(caller, id, lines, readOnly),
+    // A session object's last rung in `cancel_task`, after `reach` found no child of its own: a
+    // task `owner` hosts that `owner`'s records say this session spawned. `owner` decides from its
+    // own `child-parent:` record and stops it with its children; undefined keeps `reach`'s refusal,
+    // which is main's for every task the caller did not spawn. Absent in `owner`, where `reach` and
+    // the caller's own `Children` document already answer.
+    ...(this.role === "session" && {
+      cancelElsewhere: async (id: string) => {
+        // Nothing to ask: only a session `owner` hosts as a conversation can be one this object
+        // never spawned. An id of the caller's own shape names a session that runs in an object of
+        // its own — this one, its child, or nothing it spawned — which `reach` decides here and
+        // `owner` refuses before reading anything, so main spent no call and this one spends none.
+        if (!isHostedId(id)) return undefined;
+
+        try {
+          const answered = await this.env.AGENT.getByName("owner").cancelFrom(
+            this.callerName(),
+            id,
+          );
+
+          // An `owner` ahead of this build answers a shape this one does not describe: only the
+          // sentence it knows is an answer, and anything else is the refusal it always was.
+          return Schema.is(Schema.String)(answered) ? answered : undefined;
+        } catch {
+          // An `owner` one deploy behind has no `cancelFrom`: `reach`'s refusal, which is what this
+          // id always got. Nothing was stopped anywhere.
+          return undefined;
+        }
+      },
+    }),
     // A session object's last rung in `send`: `owner` keeps the records that decide whether this
     // session may message a name `reach` could not place, and delivers it there or in the object
     // hosting it (`deliverFrom`). Absent in `owner`, where `reach` and `homedTarget` already answer
@@ -3405,6 +3680,19 @@ export class Agent extends DurableObject<Env> {
    * object compares), or this route will describe the row it asked about.
    */
   private rowOriginCopy?: Promise<RowOrigin>;
+
+  /**
+   * Whether this object's own session was begun as the chief of staff (chief.ts): the flag in its
+   * own metadata, read once per instance and set by `begin` when it writes it. Unused in `owner`,
+   * whose chief is its own record, so no session object ever reads `owner` to answer it.
+   */
+  private chiefHere?: Promise<boolean>;
+
+  /**
+   * The chief of staff's display name, for the object that hosts it: `owner`'s settings hold it
+   * (`chiefSettings`), so this is one RPC per instance, kept only in memory.
+   */
+  private chiefNameCopy?: Promise<string>;
 
   /** The borrow in flight, so callers in one window share an RPC rather than each starting one. */
   private borrowingSecrets?: Promise<readonly string[]>;
@@ -4119,22 +4407,30 @@ export class Agent extends DurableObject<Env> {
     //   keeps is held to the bound the object applies to the title it is read from (`AREA_CHARS`),
     //   because a push is unauthenticated; the bound is applied where the row is masked, below.
     //
+    // - `chief` is `owner`'s own record's as well (`CHIEF_KEY`, in the same batched get): the one
+    //   session that record names is stored as the chief of staff, so its row is marked and never
+    //   titled by its prompts — and every other row is stored without the flag, so no push can list
+    //   a session as the chief that `owner` did not record as one (chief.ts).
+    //
     // The facts are otherwise byte for byte what the push said.
     const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
     const claimedRow = pushedPull !== undefined && !pullClaimed ? rowWithoutPull : rest.row;
     const { attention: pushedAttention, ...rowWithoutBadge } = claimedRow;
     const decidedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
     const { orchestrator: _pushedOrchestrator, area: pushedArea, ...plainRow } = decidedRow;
+    const { chief: _pushedChief, ...rowWithoutChief } = plainRow;
     const recordedOrigin = "origin" in provenance ? provenance.origin : undefined;
     const orchestrated = recordedOrigin?.kind === "web" && recordedOrigin.orchestrator === true;
+    const selfChief = isChiefSession(chief, publicId);
 
-    const ownedRow = orchestrated
-      ? {
-          ...plainRow,
-          orchestrator: true as const,
-          ...(pushedArea !== undefined && { area: pushedArea }),
-        }
-      : plainRow;
+    const ownedRow = {
+      ...rowWithoutChief,
+      ...(orchestrated && {
+        orchestrator: true as const,
+        ...(pushedArea !== undefined && { area: pushedArea }),
+      }),
+      ...(selfChief && { chief: true as const }),
+    };
 
     const facts = this.redactFacts(
       {
@@ -4569,7 +4865,11 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
-    const row = remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+    const origin = await this.rowOrigin(publicId);
+    const built = remoteRowAtOrigin(facts, origin);
+    // The chief of staff in an object of its own: its title is the name in `owner`'s settings,
+    // exactly as the list titles it and as the object's own route does (chief.ts).
+    const row = origin.selfChief === true ? { ...built, title: await this.chiefName() } : built;
 
     // A row stored before the ownership gate existed shows what main showed: no summary, no badge.
     if (facts.pullClaimed !== true) return row;
@@ -4609,13 +4909,19 @@ export class Agent extends DurableObject<Env> {
 
     if (id === undefined) return NO_ROW_ORIGIN;
 
-    const recorded = await this.ctx.storage.get<string | SessionOriginRecord>([
+    const recorded = await this.ctx.storage.get<string | SessionOriginRecord | ChiefRecord>([
       remoteParentKey(id),
       sessionOriginKey(id),
+      // The chief's own record, in the get this call already makes: the one row `owner` alone can
+      // say carries the chief's flag and name (chief.ts). No operation more.
+      CHIEF_KEY,
     ]);
 
     // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
     const recordedParent = recorded.get(remoteParentKey(id)) as string | undefined;
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
+    const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
+    const selfChief = isChiefSession(chief, id);
 
     // No parent recorded. `owner`'s own origin record says whether it created this session itself,
     // whose row states the workspace it starts, or whether it knows nothing about this id (a root
@@ -4624,13 +4930,17 @@ export class Agent extends DurableObject<Env> {
       // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
       const origin = recorded.get(sessionOriginKey(id)) as SessionOriginRecord | undefined;
 
-      return origin === undefined ? NO_ROW_ORIGIN : { chiefChild: false, ownWorkspace: true };
+      return origin === undefined
+        ? { chiefChild: false, ...(selfChief && { selfChief: true as const }) }
+        : { chiefChild: false, ownWorkspace: true, ...(selfChief && { selfChief: true as const }) };
     }
 
     const parentId = await this.sidebarParentOf(recordedParent);
-    const chiefChild = isChiefSession(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), parentId);
+    // The same record this call already read: the chief's child keeps `ask_owner`, and no second
+    // read is made for it (chief.ts).
+    const chiefChild = isChiefSession(chief, parentId);
 
-    if (chiefChild) return { parentId, chiefChild };
+    if (chiefChild) return { parentId, chiefChild, ...(selfChief && { selfChief: true as const }) };
 
     // The workspace a child joins: its root's, read from the parent's metadata as the list's
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id, which
@@ -4659,6 +4969,7 @@ export class Agent extends DurableObject<Env> {
     return {
       parentId,
       chiefChild,
+      ...(selfChief && { selfChief: true as const }),
       ...(parentWorkspace.workspaceId !== undefined && {
         parentWorkspaceId: parentWorkspace.workspaceId,
       }),
@@ -4907,9 +5218,10 @@ export class Agent extends DurableObject<Env> {
     const parentPublicId = parsePublicId(claimed);
 
     // Everything `owner` decides about the claimed parent, in the one batched read: where it lives
-    // (the record every remote spawn writes), who spawned it, and whether `owner` created it itself
-    // with no parent (session-origin.ts). Three keys, one `storage.get` — the read this boundary
-    // already paid for the home alone, so the parentless evidence below costs no operation.
+    // (the record every remote spawn writes), who spawned it, whether `owner` created it itself
+    // with no parent (session-origin.ts), and whether it is the chief of staff (chief.ts). Four
+    // keys, one `storage.get` — the read this boundary already paid for the home alone, so the
+    // parentless evidence and the chief's authority below cost no operation.
     const keys =
       parentPublicId === undefined
         ? undefined
@@ -4917,15 +5229,17 @@ export class Agent extends DurableObject<Env> {
             home: homeKey(parentPublicId),
             parent: remoteParentKey(parentPublicId),
             origin: sessionOriginKey(parentPublicId),
+            chief: CHIEF_KEY,
           };
 
     const records =
       keys === undefined
         ? undefined
-        : await this.ctx.storage.get<string | SessionOriginRecord>([
+        : await this.ctx.storage.get<string | SessionOriginRecord | ChiefRecord>([
             keys.home,
             keys.parent,
             keys.origin,
+            keys.chief,
           ]);
 
     // SAFETY: `homeKey` holds the session object's name, a string (session-home.ts).
@@ -4934,6 +5248,7 @@ export class Agent extends DurableObject<Env> {
     const recordedParent = keys === undefined ? undefined : records?.get(keys.parent);
     // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
     const origin = keys === undefined ? undefined : records?.get(keys.origin);
+    const chief = keys === undefined ? undefined : chiefRecordOf(records?.get(keys.chief));
 
     // The fact that matters: `owner` recorded an object of its own for the claimed parent. A session
     // `owner` hosts itself has no home, so nothing can spawn under its name from a session object.
@@ -4967,11 +5282,20 @@ export class Agent extends DurableObject<Env> {
     // SAFETY: the parent's own `Coordination` built the workspace document it sent; `Schema.Unknown`
     // keeps this boundary from re-deriving a shape it would then have to own.
     //
+    // The one field of it `owner` decides, and the one place it can: whether the child keeps
+    // ask_owner. A chief of staff's delegations do (they are top-level work that flags the owner),
+    // and every other spawned worker's decisions go to its parent. The claim's own answer is the
+    // calling object's, which cannot know it is the chief; `owner`'s record can, and it is in the
+    // batched read above, so the decision costs no operation.
+    //
     // Through the same permit `owner`'s own spawns take: the spawn key is read before it is
     // written, so two concurrent creates for one key mint one child, and the loser answers it.
     return this.createRemoteSession({
       ...decoded,
-      workspace: decoded.workspace as RemoteChildConfig,
+      workspace: {
+        ...(decoded.workspace as RemoteChildConfig),
+        keepsAskOwner: isChiefSession(chief, parentPublicId),
+      },
     });
   }
 
@@ -5148,8 +5472,8 @@ export class Agent extends DurableObject<Env> {
     // One batched read of the claims those markers name: the creation is rebuilt from its own record.
     const recorded =
       open.size === 0
-        ? new Map<string, unknown>()
-        : await this.ctx.storage.get<unknown>([...open.values()]);
+        ? new Map<string, ClaimRead>()
+        : await this.ctx.storage.get<ClaimRead>([...open.values()]);
 
     for (const [marker, claimKey] of open) {
       // A run of an automation's marker (`create-open:run:`) is its own creation's: its value is a
@@ -5157,15 +5481,9 @@ export class Agent extends DurableObject<Env> {
       // window. Left exactly as it is here, and counted for nobody.
       if (marker.startsWith(RUN_OPEN_PREFIX)) continue;
 
-      const claim = recorded.get(claimKey);
+      const outcome = await this.finishOpenCreation(claimKey, recorded.get(claimKey));
 
-      // SAFETY: the marker's value is a claim key and `owner` wrote the claim; `claimedWebCreation`
-      // decodes whatever it finds there and answers undefined for a value it cannot read, so this
-      // cast is only the storage API's `unknown` argument, not a guess about its shape.
-      const creation =
-        claim === undefined ? undefined : claimedWebCreation(claimKey, claim as SessionClaim);
-
-      if (creation === undefined) {
+      if (outcome === "unreadable") {
         // Not a creation this build can finish: say so once, leave it exactly as it is, and count it for
         // nobody (a record nothing can run must not keep the alarm armed for ever).
         if (!this.unreadableWebClaims.has(marker)) {
@@ -5179,25 +5497,9 @@ export class Agent extends DurableObject<Env> {
         continue;
       }
 
-      try {
-        // The same creation, rebuilt from its own claim: its claim is found, so nothing is written
-        // there, and the steps after it converge on the session it minted — including the delete of
-        // this marker, once it has published. A refusal is an unfinished creation as much as a throw
-        // is: its marker is still open, so the cycle counts it.
-        const answered = await this.createSessionObject(creation);
-
-        if ("error" in answered) this.webCycleOpen += 1;
-      } catch (error) {
-        this.webCycleOpen += 1;
-
-        // Bounded by the number of open creations and retried at the next window: nothing here can
-        // make a session visible wrongly, and an object that is wedged stays unwatched until it
-        // answers.
-        console.warn("web_creation_repair_failed", {
-          event: "web_creation_repair_failed",
-          ...exceptionDetails(error),
-        });
-      }
+      // A refusal is an unfinished creation as much as a throw is: its marker is still open, so the
+      // cycle counts it and the wake stays armed.
+      if (outcome === "open") this.webCycleOpen += 1;
     }
 
     if (more) {
@@ -5217,6 +5519,77 @@ export class Agent extends DurableObject<Env> {
     this.webCycleOpen = 0;
 
     return { unfinished, more: false };
+  }
+
+  /**
+   * Run one open creation from the claim its marker names, and say what became of it.
+   *
+   * Two shapes of claim, and the difference is what they store:
+   *
+   * - a web creation stores everything a repeat needs, so it is rebuilt from its own record and run
+   *   again: its claim is found, so nothing is written there, and the steps after it converge on
+   *   the session it minted — including the delete of this marker, once it has published;
+   * - a chief's claim is its own record and nothing more (`ClaimedChief`, chief.ts), so there is no
+   *   model, workspace or meta to rebuild: the start `ensureChief` runs derives them again from
+   *   `owner`'s own settings and resumes the id the record names. No model can run, then it refuses
+   *   and the marker stays open, exactly as a first attempt makes `ensureChief` wait for one.
+   *
+   * A claim this build cannot read is `unreadable`: nothing is run, rewritten or deleted, and the
+   * caller reports it (a record nothing can run must not keep the alarm armed for ever).
+   */
+  private async finishOpenCreation(
+    claimKey: string,
+    claim: ClaimRead | undefined,
+  ): Promise<"finished" | "open" | "unreadable"> {
+    if (claimKey === CHIEF_KEY) {
+      const chief =
+        claim === undefined
+          ? undefined
+          : Option.getOrUndefined(Schema.decodeUnknownOption(ClaimedChief)(claim));
+
+      if (chief === undefined) return "unreadable";
+
+      return await this.runOpenCreation(claimKey, () =>
+        this.rows.scopeOuter("route:other", () => this.startSession({}, "chief")),
+      );
+    }
+
+    // SAFETY: the marker's value is a claim key and `owner` wrote the claim; `claimedWebCreation`
+    // decodes whatever it finds there and answers undefined for a value it cannot read, so this
+    // cast only rules out the two shapes already handled above (the string a search assignment is,
+    // and the chief's record), not a guess about what is stored.
+    const creation =
+      claim === undefined ? undefined : claimedWebCreation(claimKey, claim as SessionClaim);
+
+    if (creation === undefined) return "unreadable";
+
+    return await this.runOpenCreation(claimKey, () => this.createSessionObject(creation));
+  }
+
+  /**
+   * Run one creation a repair pass found open. Bounded by the number of open creations and retried
+   * at the next window: nothing here can make a session visible wrongly, and an object that is
+   * wedged stays unwatched until it answers.
+   */
+  private async runOpenCreation(
+    claimKey: string,
+    run: () => Promise<{ error: string } | object>,
+  ): Promise<"finished" | "open"> {
+    try {
+      const answered = await run();
+
+      return "error" in answered ? "open" : "finished";
+    } catch (error) {
+      // The claim the failure was repairing, so a mark that keeps coming back names which creation
+      // it is: the chief's record is one key of its own, not a `create-open:` value.
+      console.warn("web_creation_repair_failed", {
+        event: "web_creation_repair_failed",
+        claim: claimKey,
+        ...exceptionDetails(error),
+      });
+
+      return "open";
+    }
   }
 
   /**
@@ -5478,12 +5851,27 @@ export class Agent extends DurableObject<Env> {
           // written in the claim's own put below, so it has to survive this rebuild.
           ...(plan.workspaceSource !== undefined && { workspaceSource: plan.workspaceSource }),
           ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
+          // A chief's claim is its record alone and its resume is the creation that attempt
+          // derived: neither may be replaced by a rebuild. Every other web creation's claim is
+          // rebuilt here, so the model this step settled is the one the claim records.
+          ...(plan.chief === true && {
+            claim: plan.claim,
+            resume: plan.resume,
+            chief: true as const,
+          }),
           meta: plan.meta,
         });
 
         // Its search object, decided once, right before the put that records it
         // (search-assignment.ts): a session with no parent takes the current one, and this is the only
         // place in `owner` that reads the number — a first create that is about to claim.
+        searchShard = await this.currentSearchShard();
+      } else if (plan.chief === true && searchShard === undefined) {
+        // A chief's claim is its record alone and can never carry a shard, so an open claim being
+        // resumed — `owner`'s repair, after the claim's put and before the adoption — takes the
+        // current object here. An adoption that already happened keeps the shard it recorded (`adopt`
+        // never rewrites one), so this only fills the gap the claim cannot, and a finished chief is
+        // answered before this branch runs.
         searchShard = await this.currentSearchShard();
       }
 
@@ -5500,7 +5888,10 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put({
           [plan.claimKey]: {
             ...plan.claim(publicId),
-            ...(searchShard !== undefined && { searchShard }),
+            // The assignment rides in the claim of every creation whose claim is a record of what
+            // it derived: a chief's is its record alone (chief.ts), and its object's adoption
+            // record is where the name lives.
+            ...(searchShard !== undefined && plan.chief !== true && { searchShard }),
           },
           [homeKey(publicId)]: sessionObjectName(publicId),
           // A workspace this creation made, remembered for the sessions that join it later: the
@@ -5656,6 +6047,19 @@ export class Agent extends DurableObject<Env> {
       await this.armWebCreationRepair();
 
       return { error: begun.error ?? "The session object refused its setup" };
+    }
+
+    // A chief's creation is finished only by an object that recorded the flag it was begun with:
+    // one built before that field existed drops it, and a chief that does not know it is the chief
+    // would get no briefing, could be renamed and could archive itself. Refusing here leaves the
+    // marker open, so `owner`'s repair retries the same creation — and the same id — until the
+    // object answers as this build does (the version-skew limit this PR states).
+    if (plan.meta.chief === true && begun.chief !== true) {
+      await this.armWebCreationRepair();
+
+      return {
+        error: "The session object did not record that this session is the chief of staff",
+      };
     }
 
     // A throw here (a wedged `owner`, an evicted object) is the caller's to see, and the wake was
@@ -5996,6 +6400,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Whether `id` could name a session `Coordination.statusElsewhere` answers for, from memory in
+   * either role: the one `owner` hosts as a conversation (`isHostedId`) or one in an object of its
+   * own (`isHomedId`). In `owner` only the latter: a session it hosts is a conversation here, which
+   * `reach` places before this rung is ever asked, so widening it there would only make a miss read
+   * `homedRecorded` twice. In a session object either, because `owner` is the one object whose
+   * records can place a target — and a call that names neither shape costs it no RPC at all, which
+   * is what a deployment that hosts nothing sees.
+   */
+  private elsewherePossible(id: string) {
+    return isHomedId(id) || (this.role === "session" && isHostedId(id));
+  }
+
+  /**
    * The in-memory half of `homedPossible` and of every read that follows it: this object is
    * `owner`, and it has recorded a home at all (`homes:any` is written with the first one and never
    * cleared). False costs the caller nothing — no read and no RPC — which is what a deployment with
@@ -6135,7 +6552,7 @@ export class Agent extends DurableObject<Env> {
    *
    * `owner` decides, from its own records, whether this session may read the target at all — the
    * family edges `child-parent:`, then the read-only veto, then the widest leg (its root is the web
-   * app, or a run of an automation, which reads as web-started on main) — and answers the target's
+   * app, or a run of an automation, which the permission readers treat as web-started) — and answers the target's
    * state with `stateOnly`. Only a running target is registered,
    * and the registration is a write in the TARGET's own object (`registerWaiter`), named by the
    * waiter `owner` can reach: the calling object's own stored identity in a session object, and the
@@ -6158,7 +6575,7 @@ export class Agent extends DurableObject<Env> {
   ): Promise<
     { homed: string; status: RemoteStatus; registered: boolean } | { error: string } | undefined
   > {
-    if (!this.homedPossibleForWait(id)) return undefined;
+    if (!this.elsewherePossibleForWait(id)) return undefined;
 
     const target = parsePublicId(id);
 
@@ -6226,7 +6643,7 @@ export class Agent extends DurableObject<Env> {
     lines: number,
     options: { stateOnly?: boolean },
   ): Promise<RemoteStatus | undefined> {
-    if (!this.homedPossibleForWait(publicId)) return undefined;
+    if (!this.elsewherePossibleForWait(publicId)) return undefined;
 
     const answer = await this.statusElsewhere(
       caller,
@@ -6240,14 +6657,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether `id` could name a session in an object of its own on this deployment, answered from
-   * memory in either role: the 16-character shape (never a read), and in `owner` also that it has
-   * recorded a home at all. A session object answers the shape alone — its own records say nothing
-   * about other objects, so `owner` is the one that decides — and an id that fails this costs it no
-   * RPC, which is what a deployment with no session object sees on every path.
+   * Whether `id` could name a target this wait's authorising read answers for on this deployment,
+   * answered from memory in either role. In `owner`: it has recorded a home at all, and the id has
+   * the 16-character shape a session of its own is minted with (a session `owner` hosts is a
+   * conversation its own `reach` places first). In a session object: any public id, because the
+   * read it makes also answers for a session `owner` hosts as a conversation (`statusFrom`'s hosted
+   * rung) and only `owner`'s own records can place one — its own say nothing about any other
+   * session. An id that fails this costs no read and no RPC, which is what a deployment that hosts
+   * nothing, or a name that is no session at all, sees on every path.
    */
-  private homedPossibleForWait(id: string) {
-    return isHomedId(id) && (this.role === "session" || this.homedRecorded());
+  private elsewherePossibleForWait(id: string) {
+    if (this.role === "session") return parsePublicId(id) !== undefined;
+
+    return isHomedId(id) && this.homedRecorded();
   }
 
   /**
@@ -6474,14 +6896,9 @@ export class Agent extends DurableObject<Env> {
     // created itself, and the origin walk for a spawned one.
     const sender = await this.hostedFrom(from);
 
-    // The edges `owner` wrote when it minted the two homes, in one batched read: its record of the
-    // sender's parent and of the target's. A parent's own registry can forget a child
-    // (`pruneChildren`); this record cannot.
-    const edges = await this.ctx.storage.get<string>([remoteParentKey(from), remoteParentKey(to)]);
-
-    const senderParent = edges.get(remoteParentKey(from));
-    const targetParent = edges.get(remoteParentKey(to));
-    const related = targetParent === from || senderParent === to;
+    // The edges `owner` wrote when it minted the two homes, in one batched read (`familyEdges`).
+    const edges = await this.familyEdges(from, { publicId: to });
+    const related = edges.parent || edges.child;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
     // session here, and any session `owner` created itself in an object of its own. A run of an
@@ -6527,7 +6944,7 @@ export class Agent extends DurableObject<Env> {
     // web-rooted session may message on main — or one of the edges above; a session another session
     // spawned is its parent's, never a web session's.
     const created = parent === undefined && origin !== undefined;
-    const edge = parent === from || senderParent === to;
+    const edge = parent === from || edges.parent;
 
     if (home !== sessionObjectName(publicId) || (!created && !edge))
       return { ok: false, error: noSuchSession(String(toId)) };
@@ -6617,6 +7034,42 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The two family edges `owner` recorded for a session in an object of its own and the session it
+   * asks about, in one batched read of `child-parent:`: the parent of `from`, and the parent of the
+   * target. A parent's own registry can forget a child (`pruneChildren`); this record cannot, which
+   * is why both `deliverFrom` and a status read of a session `owner` hosts take the edge from here.
+   *
+   * `to` is the target's public id and, when `owner` hosts it as a conversation, the conversation id
+   * it is hosted under: a spawn from a session `owner` hosts records the parent's ADDRESS
+   * (`addressOf`), which is that conversation id, so the parent's own leg has to know both names a
+   * session has. `deliverFrom` passes the name it was handed and no conversation, which is the
+   * comparison it has always made.
+   */
+  private async familyEdges(from: string, to: { publicId: string; conversation?: ConversationId }) {
+    const edges = await this.ctx.storage.get<string>([
+      remoteParentKey(from),
+      remoteParentKey(to.publicId),
+    ]);
+
+    const parent = edges.get(remoteParentKey(from));
+    const child = edges.get(remoteParentKey(to.publicId));
+
+    return {
+      /** The caller's recorded parent is the target: by the public id it is named by, or by the conversation `owner` hosts it under. */
+      parent:
+        parent === to.publicId ||
+        (to.conversation !== undefined && parent === String(to.conversation)),
+      /**
+       * The target's recorded parent is the caller. Defence: no creation path of this build puts a
+       * session `owner` hosts under a session in an object of its own (its children are created in
+       * objects of their own), so this leg cannot be reached today — but it is main's edge, and the
+       * creation path that hosts such a child in `owner` must not have to move it.
+       */
+      child: child === from,
+    };
+  }
+
+  /**
    * Whether the session `publicId` names — one `owner` hosts, by its conversation id or its stored
    * alias — is read-only, from the workspace document `owner` keeps for it. A session that lives in
    * an object of its own has no workspace here (`isObjectSessionId` answers before the alias read),
@@ -6639,19 +7092,76 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * `task_status` for a session in an object of its own, asked by another session in an object of
-   * its own: the generalisation of `remoteChildStatus`, which answers only for a session's own
-   * children. `owner` is the only object that keeps the records saying where a session lives
-   * (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it may reach
-   * every session, so a session object relays the whole read through it.
+   * `cancel_task` for a task `owner` hosts, asked by the session in an object of its own that
+   * spawned it: `owner` is the only object whose records can say who the target's parent is, and
+   * main's rule is exactly that — a session stops the tasks it spawned and nothing else.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()` at the call
+   * site), never tool input: Durable Object RPC names no caller, so that rule is what keeps one
+   * object from stopping another's work. The evidence is `owner`'s own record of the target's
+   * parent — `child-parent:<target>`, the one key a spawn from a session in an object of its own
+   * writes with that session's public id — and never anything the caller says about itself.
+   *
+   * Every refusal is main's own sentence for this tool, which is also what the caller answers when
+   * this returns undefined: an unknown target, one that is not the caller's child, the caller
+   * itself, an id of another shape (a bare conversation id is a number in the CALLER's namespace and
+   * is never resolved here), and a deployment that hosts nothing all cost no read at all. The stop
+   * itself is the very path `cancel` runs for a child of a conversation here (`stopTask`), so a
+   * target stops with its own children exactly as it would from its parent's own object.
+   *
+   * A build one deploy behind has no such method and the RPC rejects, which the caller turns into
+   * the same refusal, so neither side's skew throws a tool call or stops anything.
+   */
+  async cancelFrom(fromPublicId: string, toId: string): Promise<string | undefined> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    // In memory first: nothing homed means no session object exists to ask, an own-object id is the
+    // session's own object's business (and `reach` places its children), and a name of any other
+    // shape — a bare conversation id included — is no session `owner` hosts.
+    if (from === undefined || !this.homedRecorded() || !isHostedId(toId)) return undefined;
+
+    const publicId = parsePublicId(toId);
+
+    if (publicId === undefined || publicId === from) return undefined;
+
+    const conversation = await this.conversationOf(publicId);
+
+    if (conversation === undefined) return undefined;
+
+    // Main's rule, from `owner`'s own record: only the session that spawned the task may stop it. A
+    // spawn from a session in an object of its own records that session's public id as the parent.
+    if (!(await this.childOfParent(from, publicId))) return undefined;
+
+    return await Effect.runPromise(
+      this.coordination.stopTask(conversation, String(toId), BACKGROUND_CONTEXT),
+    );
+  }
+
+  /**
+   * `task_status` for a session that `Coordination.reach` could not place, asked by another session
+   * in an object of its own: the generalisation of `remoteChildStatus`, which answers only for a
+   * session's own children. `owner` is the only object that keeps the records saying where a
+   * session lives (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it
+   * may reach every session, so a session object relays the whole read through it.
+   *
+   * Two targets are answered, and both by the rule `Coordination.reach` applies when every session
+   * is hosted here:
+   *
+   * - a session in an object of its own (`statusInHomedObject`), from its `home:` record and its
+   *   own object's answer;
+   * - a session `owner` hosts as a conversation (`statusInHostedConversation`), from the same
+   *   records and this object's own storage. Main allowed that pairing all along — both sessions
+   *   were conversations here — and the read is the one a caller `owner` hosts gets, in the shape a
+   *   session object's own answer carries.
    *
    * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
    * input: Durable Object RPC names no caller, so that rule is what keeps one object from reading
-   * as another. `owner` then decides from its own records alone — the same rule
-   * `Coordination.reach` applies when both sessions are hosted here, so a caller reaches its own
+   * as another. `owner` then decides from its own records alone — the caller reaches its own
    * children, its own parent, and any session at all only when it is web-rooted and not read-only
-   * (`statusInHomedObject`, `webRooted`) — and never from anything the caller says about itself,
-   * because a session object reads every adopted conversation as web-started.
+   * (`webRooted`) — and never from anything the caller says about itself, because a session object
+   * reads every adopted conversation as web-started.
    *
    * A refusal is a value, not a throw: the target may not exist, may belong to another session's
    * tree, or may be a create still adopting its object. A build one deploy behind has no such
@@ -6678,12 +7188,17 @@ export class Agent extends DurableObject<Env> {
     // unknown, and nothing is read.
     if (from === undefined) return { error: noSuchSession(toId) };
 
-    return await this.statusInHomedObject(
-      toId,
-      { id: from, mayReachAll: () => this.webRooted(from) },
-      lines,
-      { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) },
-    );
+    const actor = { id: from, mayReachAll: () => this.webRooted(from) };
+    const options = { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) };
+
+    // A session `owner` hosts as a conversation first: in memory that rung answers nothing at all
+    // for an own-object id, for a bare conversation id or while no session is homed, and the read
+    // below then answers exactly what it answered before this rung existed.
+    const hosted = await this.statusInHostedConversation(toId, actor, clampLines(lines), options);
+
+    if (hosted !== undefined) return hosted;
+
+    return await this.statusInHomedObject(toId, actor, lines, options);
   }
 
   /**
@@ -6691,13 +7206,18 @@ export class Agent extends DurableObject<Env> {
    * lives in one too: the registration half of the wait, and the same decision `statusFrom` makes.
    *
    * `owner` is the only object that keeps the records saying who may read whom, so it decides here
-   * exactly as it does for `task_status` (`statusInHomedObject`: the two family edges, then the
-   * read-only veto, then the widest leg — the caller's root is the web app, or a run of an
-   * automation, which reads as web-started on main) — and answers the
+   * exactly as it does for `task_status` (`statusInHomedObject`, `statusInHostedConversation`: the
+   * two family edges, then the read-only veto, then the widest leg — the caller's root is the web
+   * app, or a run of an automation, which the permission readers treat as web-started) — and answers the
    * target's state. Only a running target is registered as a waiter, and that is a write in the
    * TARGET's own object (`registerWaiter`), named by the caller's own stored identity; `owner`
    * stores nothing of it, and there is no second rule anywhere: a wait is allowed exactly where a
    * status read is.
+   *
+   * A target `owner` hosts as a conversation has no object of its own to register in, and `owner`
+   * keeps no wait state: the answer says `registered: false` and nothing is written anywhere, so
+   * the waiter's own timer is what completes that wait — one nap at a time, through the same read
+   * (`homedWaitStatus`), until the target is no longer running or the wait times out.
    *
    * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
    * input — Durable Object RPC names no caller, so that rule is what keeps one object from waiting
@@ -6716,15 +7236,26 @@ export class Agent extends DurableObject<Env> {
 
     if (from === undefined) return { error: noSuchSession(toId) };
 
+    const actor = { id: from, mayReachAll: () => this.webRooted(from) };
+
+    // A target `owner` hosts as a conversation: the same authorisation, and the target's state, but
+    // there is nothing to register it in — and `owner` keeps no wait state at all — so the answer
+    // says so and the waiter naps instead. Written nowhere, and refused exactly where a status read
+    // is refused.
+    const hosted = await this.statusInHostedConversation(toId, actor, 1, {
+      readOnly: readOnly === true,
+      stateOnly: true,
+    });
+
+    if (hosted !== undefined) return "status" in hosted ? { ...hosted, registered: false } : hosted;
+
     // The authorising read is `statusFrom`'s own, argument for argument: the same answer, so a
     // target `task_status` refuses is refused here too (an unpublished session included) and
     // nothing is written for it.
-    const answer = await this.statusInHomedObject(
-      toId,
-      { id: from, mayReachAll: () => this.webRooted(from) },
-      1,
-      { readOnly: readOnly === true, stateOnly: true },
-    );
+    const answer = await this.statusInHomedObject(toId, actor, 1, {
+      readOnly: readOnly === true,
+      stateOnly: true,
+    });
 
     if ("error" in answer) return answer;
 
@@ -6739,6 +7270,80 @@ export class Agent extends DurableObject<Env> {
       target === undefined ? false : await this.registerHomedWaiter(target, from, registration);
 
     return { ...answer, registered };
+  }
+
+  /**
+   * The read `statusFrom` and `waitFrom` make for a target `owner` hosts as a conversation, asked by
+   * a session that lives in an object of its own: the rule `Coordination.reach` applies when both
+   * sessions are hosted here, decided from `owner`'s own records and nothing the caller says, and
+   * the target's status from its own storage (`Coordination.hostedStatus`).
+   *
+   * Undefined is "not this rung's question", decided in memory before anything is read:
+   *
+   * - nothing is homed at all (`homedRecorded`): no session object exists, so no such caller can be
+   *   asking, and the caller's own rung answers exactly what it answered before this one existed;
+   * - the id is not one `owner` hosts (`isHostedId`): an own-object id has its own rung, and a bare
+   *   conversation id is a number the CALLER's object minted, which names some other conversation
+   *   here — `conversationOf` would resolve it in this object's namespace, so it is refused, never
+   *   resolved.
+   *
+   * The order is main's (`reach`): a session naming itself is refused before any read; then the two
+   * family edges `owner` wrote (`familyEdges`, which knows both names a session has); then, outside
+   * them, the widest leg — the caller's root origin is the web app (`webRooted`) — with the caller's
+   * own read-only flag as the veto main applies there, read last because only this object can read
+   * it and it may only refuse. Nothing resolves to a conversation here is `noSuchSession`; anything
+   * that resolves but this caller may not read is `notOwnTask`, in main's words.
+   */
+  private async statusInHostedConversation(
+    toId: string,
+    actor: { id: PublicSessionId; mayReachAll: () => Promise<boolean> },
+    lines: number,
+    options: { stateOnly?: boolean; readOnly?: boolean },
+  ): Promise<{ status: RemoteStatus } | { error: string } | undefined> {
+    if (!this.homedRecorded() || !isHostedId(toId)) return undefined;
+
+    const publicId = parsePublicId(toId);
+
+    if (publicId === undefined) return undefined;
+
+    // A session naming itself: `reach`'s widest leg requires the target and the caller to differ,
+    // so itself falls through to its refusal — whatever started it and whatever its workspace is.
+    // Defence: a session object's public id is minted 16 characters wide and a hosted one is not,
+    // so the two cannot be equal today; the check costs nothing and keeps main's order (before any
+    // read) if a later mint ever lets one session be both.
+    if (publicId === actor.id) return { error: notOwnTask(toId) };
+
+    // The name resolved in `owner`'s namespace: a public id (either NanoID length) or a legacy UUID
+    // alias, and one this object hosts as a conversation. An id with no alias and no conversation
+    // names nothing here.
+    const conversation = await this.conversationOf(publicId);
+
+    if (conversation === undefined) return { error: noSuchSession(toId) };
+
+    const family = await this.familyEdges(actor.id, { publicId, conversation });
+
+    if (
+      !family.parent &&
+      !family.child &&
+      (options.readOnly === true || !(await actor.mayReachAll()))
+    )
+      return { error: notOwnTask(toId) };
+
+    try {
+      // One read of this object's own storage: the state a local `task_status` reads for it, and —
+      // unless the caller asked for the state alone — its title, evidence and transcript tail, all
+      // redacted with `owner`'s own secrets before they leave (`hostedStatus`).
+      return {
+        status: await Effect.runPromise(
+          this.coordination.hostedStatus(conversation, publicId, lines, options),
+        ),
+      };
+    } catch {
+      // A conversation this object cannot read (one that vanished under the id, a failed scan) is
+      // main's unknown-session refusal, never a failed tool call: `task_status` for a local target
+      // answers the same when its conversation cannot be opened.
+      return { error: noSuchSession(toId) };
+    }
   }
 
   /**
@@ -7775,10 +8380,14 @@ export class Agent extends DurableObject<Env> {
           // exactly as a session `owner` hosts does (`startSession`'s prewarm).
 
           // Its own meta, in this object's storage and keyed by this object's conversation: the
-          // workspace it belongs to, its speed and auto-fallback, the flag it was started with and
+          // workspace it belongs to, its speed and auto-fallback, the flags it was started with and
           // when it was created. Written once — a field already there is one the session has since
           // chosen for itself, and a repeat finds every field present and writes nothing.
-          yield* attempt("session.begin.meta", () =>
+          //
+          // The answer says whether this object recorded that it hosts the chief of staff: an object
+          // built before that field existed ignores it, and the creation refuses to publish a chief
+          // that would not know it is one (`finishWebCreation`).
+          const chief = yield* attempt("session.begin.meta", () =>
             this.ctx.storage.transaction(async (tx) => {
               const key = sessionMetadataKey(adopted.conversation);
               const existing = await tx.get<SessionMetadata>(key);
@@ -7792,6 +8401,9 @@ export class Agent extends DurableObject<Env> {
                 }),
                 ...(existing?.orchestrator === undefined &&
                   meta.orchestrator === true && { orchestrator: true }),
+                // The chief of staff, in an object of its own (chief.ts): the flag its briefing,
+                // archive refusal, rename handling and automatic title answer from here.
+                ...(existing?.chief === undefined && meta.chief === true && { chief: true }),
                 // Its new workers' settings, as the start named them: written once, like the rest,
                 // so a repeat of `begin` writes nothing.
                 ...(existing?.workerModel === undefined &&
@@ -7820,11 +8432,19 @@ export class Agent extends DurableObject<Env> {
                   }),
               };
 
-              if (!Object.keys(patch).length) return;
+              if (!Object.keys(patch).length) return existing?.chief === true;
 
               await tx.put(key, { ...existing, ...patch });
+
+              return (existing?.chief ?? patch.chief) === true;
             }),
           );
+
+          // A chief's object now knows it is the chief from its own metadata: the next prompt's
+          // briefing and every reader below answer from it without reading anything again. Only a
+          // creation that asked to be the chief touches this; every other session's begin leaves it
+          // unset and costs nothing.
+          if (meta.chief === true) this.chiefHere = Promise.resolve(chief);
 
           // It started on the owner's fallback because its own model could not run: the record a
           // session `owner` hosts keeps is written here, in this object's own storage — the fallback
@@ -7855,7 +8475,7 @@ export class Agent extends DurableObject<Env> {
           // this object's answer, and its first run is the owner's first message.
           this.watchOwnRunsOnce();
 
-          return { ok: true, publicId: adopted.publicId };
+          return { ok: true, publicId: adopted.publicId, ...(chief && { chief: true as const }) };
         }
 
         // A run of an automation's begin: its own checkout, the tools it may use, its title and its
@@ -8220,7 +8840,14 @@ export class Agent extends DurableObject<Env> {
           this.harness.snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT),
         );
 
-        const facts = evidenceFromTranscript(entries);
+        // The list this object masks its own titles and transcripts with, read BEFORE anything is
+        // extracted or clipped: this answer leaves the object (to `owner`, another session's
+        // `task_status`, a wake, a failed-run notice), and a secret cut at one of the limits below
+        // no longer matches the stored value, so its fragment would be served.
+        const secrets = yield* this.secrets();
+        const masked = (text: string) => redact(text, secrets);
+
+        const facts = evidenceFromTranscript(entries, masked);
 
         const state = working
           ? ("running" as const)
@@ -8228,26 +8855,38 @@ export class Agent extends DurableObject<Env> {
             ? ("error" as const)
             : ("idle" as const);
 
-        const secrets = yield* this.secrets();
         const config = workspace?.config;
 
-        const evidence = formatHandoffEvidence({
-          sessionId: adopted.publicId,
-          // The evidence block's own states: a session that is not running and did not fail is done.
-          state: working ? "running" : facts.lastRunError ? "error" : "done",
-          files: facts.files,
-          failures: facts.failures,
-          commands: facts.commands,
-          git: facts.git,
-          turns: facts.turns,
-          ...(facts.pr !== undefined && { pr: facts.pr }),
-          ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
-          ...(config && { branch: config.branch, repository: config.repository }),
-          ...(workspace?.sharedWith !== undefined && { shared: true }),
-        });
+        // Masked before the formatter clips it, and again after, exactly as the hosted read does
+        // (Coordination.hostedStatus): `redact` matches whole values only.
+        const evidence = redact(
+          formatHandoffEvidence({
+            sessionId: adopted.publicId,
+            // The evidence block's own states: a session that is not running and did not fail is done.
+            state: working ? "running" : facts.lastRunError ? "error" : "done",
+            files: facts.files.map(masked),
+            failures: facts.failures.map((failure) => ({
+              tool: masked(failure.tool),
+              what: masked(failure.what),
+              errorTail: masked(failure.errorTail),
+              laterPassed: failure.laterPassed,
+            })),
+            commands: facts.commands.map(masked),
+            git: facts.git.map(masked),
+            turns: facts.turns,
+            ...(facts.pr !== undefined && { pr: masked(facts.pr) }),
+            ...(facts.lastRunError !== undefined && { lastRunError: masked(facts.lastRunError) }),
+            ...(config && { branch: masked(config.branch), repository: masked(config.repository) }),
+            ...(workspace?.sharedWith !== undefined && { shared: true }),
+          }),
+          secrets,
+        );
 
         const reply = lastReply(entries);
-        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50))).split("\n");
+
+        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50)), masked).split(
+          "\n",
+        );
 
         // How its last turn stopped, and what it said: what a parent's wake needs to say "failed" or
         // "cancelled" rather than "finished". A local wake reads the same two fields off its own
@@ -8275,9 +8914,11 @@ export class Agent extends DurableObject<Env> {
           ...(metadata?.title !== undefined && { title: metadata.title }),
           ...(stopped !== undefined && { stopped }),
           ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
-          ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
-          tail: tailLines.map((line) => redact(line, secrets)),
-          evidence: redact(evidence, secrets),
+          // Masked before the reply is clipped, as the tail is: a secret at the 600-character
+          // cutoff would otherwise be served as a fragment.
+          ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
+          tail: tailLines,
+          evidence,
         } satisfies RemoteStatus;
       }),
     );
@@ -8934,7 +9575,13 @@ export class Agent extends DurableObject<Env> {
 
       if (rows.length === 0) return;
 
-      const batch = feedBatch({ session, cursor, rows });
+      // The session's own repositories, and whether every one of them is public now, carried with
+      // this batch's parts: a public-only search trusts `public` (search-wiring.ts), so it is only
+      // true when GitHub says every name is public. Asked here, so only a pass with rows to push
+      // pays for it, and no pass makes an extra push for it.
+      const metadata = await this.feedMetadata();
+
+      const batch = feedBatch({ session, cursor, rows, ...metadata });
 
       if (batch === undefined) return;
 
@@ -8993,6 +9640,59 @@ export class Agent extends DurableObject<Env> {
     }
 
     await this.continueFeed();
+  }
+
+  /**
+   * The metadata a push carries beside its parts: every repository the session's text can come from
+   * — the primary checkout first, then each it attached — and whether ALL of them are public now.
+   *
+   * `public` is the field a public-only search trusts, so it is decided the safe way: only every
+   * name being exactly `public` makes it true. No checkout, a name GitHub does not answer for, or a
+   * failed visibility read (which `repositoryVisibility` answers as an empty map) leaves it false.
+   * A wrong true would show private text in a public context; a wrong false only hides text that
+   * could have been shown.
+   *
+   * The names come from the workspace document this object already reads for its own row, so a pass
+   * costs one snapshot and one visibility lookup, and no storage key of its own. `owner` recorded
+   * the push's provenance before any of this, and the shard still treats both fields as data.
+   */
+  private async feedMetadata(): Promise<{ repositories: string[]; public: boolean }> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { repositories: [], public: false };
+
+    // The workspace document is local to this object: reading it every pass costs no RPC, so the
+    // names are always current even when the visibility answer is not.
+    const state = await this.harness
+      .snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    const repositories = [state?.config, ...(state?.attached ?? [])].flatMap((config) =>
+      config ? [config.repository] : [],
+    );
+
+    if (!repositories.length) return { repositories: [], public: false };
+
+    const kept = this.feedMetadataSeen;
+
+    const sameNames =
+      kept !== undefined &&
+      kept.repositories.length === repositories.length &&
+      kept.repositories.every((name, index) => name === repositories[index]);
+
+    // One visibility read per FEED_METADATA_TTL_MS, and one whenever the names move: a repository
+    // attached since the last read can be private, and its text must not be pushed as public even
+    // once, so a changed list is recomputed BEFORE this push rather than after it.
+    if (sameNames && Date.now() - kept.at < FEED_METADATA_TTL_MS)
+      return { repositories, public: kept.public };
+
+    const visibility = await this.repositoryVisibility(state);
+
+    const isPublic = repositories.every((name) => visibility[name] === "public");
+
+    this.feedMetadataSeen = { repositories, public: isPublic, at: Date.now() };
+
+    return { repositories, public: isPublic };
   }
 
   /**
@@ -9819,10 +10519,18 @@ export class Agent extends DurableObject<Env> {
 
     if (built === undefined) return undefined;
 
+    // The chief of staff's row is the one the sidebar shows under the name in `owner`'s settings,
+    // never under its first message's line: the name is asked for once per instance (`chiefName`)
+    // and only when this object hosts the chief. Every other row is the one it always built.
+    const row =
+      (await this.hostsChief(adopted.conversation)) === true
+        ? { ...built.row, title: await this.chiefName() }
+        : built.row;
+
     const facts: Omit<SessionFacts, "seq"> = {
       publicId: adopted.publicId,
-      row: built.row,
-      running: built.row.running === true,
+      row,
+      running: row.running === true,
       at: Date.now(),
       // What this build had seen of its own attention, so `owner` can hide a `pr_ready` badge the
       // owner has already seen: one number of the value the push already stores, no I/O.
@@ -10066,10 +10774,10 @@ export class Agent extends DurableObject<Env> {
    */
   /**
    * Whether a session in its own object may change the draft state of a pull request it did not
-   * open. `owner`'s own records must say the caller is that pull request's opener, or the session
-   * that spawned the opener: exactly one hop up, which with the chief — hosted here, never in an
-   * object of its own — and the opener is the whole set `draftAuthorityRefusal` grants a session
-   * this object hosts. Nothing wider: not a grandparent, a sibling or a stranger.
+   * open. `owner`'s own records must say the caller is that pull request's opener, the session
+   * that spawned the opener — exactly one hop up — or the chief of staff, which is the whole set
+   * `draftAuthorityRefusal` grants a session `owner` hosts. Nothing wider: not a grandparent, a
+   * sibling or a stranger.
    *
    * Asked only when the caller's object has no `pr-owner:` record to decide locally, so an opener
    * and every session `owner` hosts pay nothing for it. RPC carries no caller identity, so the
@@ -10079,6 +10787,10 @@ export class Agent extends DurableObject<Env> {
    * closed: an id that is not a public id, no claim, a claim naming a conversation here, a
    * different parent, or a `home:` record that does not name the caller's own object all answer
    * false, which is today's `not_pull_owner`.
+   *
+   * The chief is granted from `owner`'s own record (`CHIEF_KEY`), batched into the get this call
+   * already made, so the one authority a chief keeps in an object of its own costs no operation
+   * and is exactly what main grants it.
    */
   async ownerPullAuthority(publicId: string, repository: string, number: number): Promise<boolean> {
     this.ownerOnly();
@@ -10089,23 +10801,41 @@ export class Agent extends DurableObject<Env> {
 
     this.rows.count("ownerServices.pullAuthority");
 
-    const claimed = await this.ctx.storage.get<unknown>(pullOwnerKey(repository, number));
-    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(claimed));
+    // One batched read whichever kind of session opened the pull request: the claim, the record
+    // that says the caller lives in an object of its own, and the chief of staff's record. Main's
+    // draft rule lets a chief change any session's draft state, whichever kind of session opened
+    // it, so the chief's grant may not wait on the opener being a public id: a conversation-id
+    // opener is a session this object hosts, and its parent is hosted here too (or absent), so no
+    // session in an object of its own can be it or one hop above it — but the chief is granted
+    // exactly as main grants it. Batching it costs no operation more.
+    const recorded = await this.ctx.storage.get<unknown>([
+      pullOwnerKey(repository, number),
+      homeKey(id),
+      CHIEF_KEY,
+    ]);
 
-    // A conversation-id opener is a session this object hosts, and its parent is hosted here too
-    // (or absent): no session in an object of its own can be it or one hop above it.
-    if (!Schema.is(Schema.String)(opener)) return false;
+    const opener = Option.getOrUndefined(
+      Schema.decodeUnknownOption(PullOwner)(recorded.get(pullOwnerKey(repository, number))),
+    );
 
-    const recorded = await this.ctx.storage.get<unknown>([remoteParentKey(opener), homeKey(id)]);
+    // No Dolly session opened it: a person's pull request, which no session may change. Main
+    // refuses these too.
+    if (opener === undefined) return false;
 
     // The caller must be a session of an object of its own that `owner` minted: a `home:` record
     // naming exactly its object. A missing or rewritten home names no session to grant anything.
     if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
 
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
+    if (isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id)) return true;
+
+    // A conversation-id opener, and the caller is not the chief: neither it nor one hop above it.
+    if (!Schema.is(Schema.String)(opener)) return false;
+
     if (canonicalSessionId(opener) === id) return true;
 
     // Exactly one hop: the parent the spawn recorded, never a grandparent or a sibling.
-    return recorded.get(remoteParentKey(opener)) === id;
+    return (await this.ctx.storage.get<string>(remoteParentKey(opener))) === id;
   }
 
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
@@ -11858,15 +12588,11 @@ export class Agent extends DurableObject<Env> {
             : JSON.stringify({ repository: active.config.repository, ...skills });
         }),
         section("chief", async ({ conversationId }) => {
-          // The chief of staff is `owner`'s record: a session object has no chief, and reads no
-          // owner-only key on every prompt to find out.
-          if (this.role === "session") return undefined;
+          // `owner`'s record for a session it hosts; a chief in an object of its own reads its own
+          // metadata (written by its creation, chief.ts) and never a key on `owner`.
+          if (!(await this.hostsChief(conversationId))) return undefined;
 
-          const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
-
-          if (!isChiefConversation(chief, conversationId)) return undefined;
-
-          return chiefNote(storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)));
+          return chiefNote(await this.chiefName());
         }),
         section("orchestrator", async ({ conversationId }) => {
           const metadata = await this.ctx.storage.get<SessionMetadata>(
@@ -12587,9 +13313,9 @@ export class Agent extends DurableObject<Env> {
 
       if (readOnly || metadata?.title || metadata?.autoTitled) return;
 
-      // The chief of staff is always titled by its configured name (chief.ts).
-      if (isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), conversationId))
-        return;
+      // The chief of staff is always titled by its configured name (chief.ts): `owner`'s record for
+      // a session it hosts, and the flag its own meta carries for one in an object of its own.
+      if (await this.hostsChief(conversationId, metadata)) return;
 
       if ((await this.harness.snapshot(AutomationRunDoc, conversationId, BACKGROUND_CONTEXT))?.run)
         return;
@@ -12611,7 +13337,7 @@ export class Agent extends DurableObject<Env> {
     if ("error" in exact) return exact;
 
     // The sidebar shows the chief of staff by its configured name, never by a saved title.
-    if (isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), conversationId))
+    if (await this.hostsChief(conversationId))
       return {
         error:
           "The chief of staff is always titled by its name; the owner changes it in Settings > Account",
@@ -14167,9 +14893,87 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** Whether `id` is the chief of staff's conversation. */
-  private async isChief(id: ConversationId) {
-    return isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id);
+  /**
+   * Whether THIS object hosts the chief of staff, for the readers that answer from inside it: the
+   * briefing, the archive refusal, the rename handling and the automatic title.
+   *
+   * `owner` answers from its own record (`CHIEF_KEY`), exactly as it did before a chief could live
+   * anywhere else, and pays the same one get it always paid. A session in an object of its own
+   * answers from the flag its creation wrote into its own metadata (`SessionMetadata.chief`,
+   * chief.ts): one read of a record its caller often holds already, remembered for the instance's
+   * life and set by `begin` when it writes it — and no operation on `owner` at all.
+   */
+  private hostsChief(conversationId: ConversationId, metadata?: SessionMetadata): Promise<boolean> {
+    if (this.role !== "session")
+      return this.ctx.storage
+        .get<ChiefRecord>(CHIEF_KEY)
+        .then((chief) => isChiefConversation(chief, conversationId));
+
+    if (metadata !== undefined) {
+      const chief = metadata.chief === true;
+
+      this.chiefHere = Promise.resolve(chief);
+
+      return this.chiefHere;
+    }
+
+    if (this.chiefHere === undefined) {
+      const read = this.ctx.storage
+        .get<SessionMetadata>(sessionMetadataKey(conversationId))
+        .then((meta) => meta?.chief === true);
+
+      this.chiefHere = read;
+
+      // A failed read is not an answer: the next caller asks again rather than being told this
+      // session is not the chief because storage was briefly unavailable.
+      read.catch(() => {
+        if (this.chiefHere === read) this.chiefHere = undefined;
+      });
+    }
+
+    return this.chiefHere;
+  }
+
+  /**
+   * The chief of staff's display name, for the object that hosts the chief. The setting lives in
+   * `owner` (`chiefSettings`), so this is one RPC per instance, and a rename is pushed to the
+   * object as it happens (`chiefNameChanged`); an object that misses the push — an older object, or
+   * one whose next start follows a failed call — asks again when it starts.
+   */
+  private chiefName(): Promise<string> {
+    if (this.role !== "session")
+      return this.ctx.storage.get<string>(CHIEF_NAME_KEY).then(storedChiefName);
+
+    if (this.chiefNameCopy === undefined) {
+      const asked = this.env.AGENT.getByName("owner")
+        .chiefSettings()
+        .then((settings) => settings.name);
+
+      this.chiefNameCopy = asked;
+
+      // A failed ask is not the name: the next prompt asks again.
+      asked.catch(() => {
+        if (this.chiefNameCopy === asked) this.chiefNameCopy = undefined;
+      });
+    }
+
+    return this.chiefNameCopy;
+  }
+
+  /**
+   * A new name for the chief this object hosts, pushed by `owner` on a rename (`setChiefName`), so
+   * the next briefing is named at once instead of at this object's next start. A name this build
+   * cannot read is ignored: the setting in `owner` is the truth, and this is only its copy.
+   */
+  async chiefNameChanged(name: string): Promise<void> {
+    this.sessionOnly();
+
+    // The settings route's own validator, and its own limit: `chiefName` counts code points (a run of
+    // 40 emoji is a valid name), so a second, narrower check here would silently drop a rename the
+    // sidebar shows. A name this build cannot store is ignored, and the next start asks again.
+    const stored = chiefName(name);
+
+    if (stored !== undefined) this.chiefNameCopy = Promise.resolve(stored);
   }
 
   /** The request id of each of a conversation's recent inputs, by the entry it placed. */
@@ -14285,7 +15089,10 @@ export class Agent extends DurableObject<Env> {
     result: ToolExecutionResult,
     id: ConversationId,
   ) {
-    if (!SLACK_ORIGIN_TOOLS.has(call.name) || result.isError || !(await this.isChief(id))) return;
+    // `hostsChief`, not `isChief`: the chief in an object of its own is the chief there, and its
+    // own object is where the links and the threads are (chief.ts).
+    if (!SLACK_ORIGIN_TOOLS.has(call.name) || result.isError || !(await this.hostsChief(id)))
+      return;
 
     const source = await this.originSource(call, result);
 
@@ -14422,11 +15229,401 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The Slack host this object's tasks use. `owner` keeps its own: the chief it hosts makes exactly
+   * the Slack calls main makes, from the same storage and the same token, and pays nothing for a
+   * chief that lives elsewhere. A session object forwards every call to `owner`
+   * (`forwardedSlackHost`): the token and the Slack settings stay in `owner`, and the object holds
+   * only the receipts and the threads of the chief it hosts.
+   */
+  private slackHost(): Layer.Layer<SlackHostService> {
+    if (this.role === "owner") return this.slackServices;
+
+    return Layer.succeed(SlackHostService, this.forwardedSlackHost());
+  }
+
+  /**
+   * A session object's Slack host: every method is one call to `owner` naming this session by the
+   * id it adopted (`this.callerName()`, written at each call site), and `owner` grants it only when
+   * its own `chief:session` names that id and its `home:` record names this object (`slackCaller`).
+   * A chief in an object of its own therefore makes the same Slack calls the chief `owner` hosts
+   * makes — the same thread, the same :eyes:, the same text — and no token, signing secret or member
+   * list is ever in the object.
+   *
+   * A session object that is not the chief answers as it did before this host existed: its calls
+   * fail as "Slack is not configured" — its own storage holds no profile — without reaching `owner`
+   * at all. That is main's behaviour for every session object, unchanged.
+   *
+   * The guarantee, exactly: the id is the object's own adoption record, written at the call site,
+   * and `owner` decides from its own two records. Knowing another session's id is not enough to be
+   * granted anything: `owner` answers for the id the caller IS, never for one it names.
+   */
+  private forwardedSlackHost(): SlackHost {
+    const owner = () => this.env.AGENT.getByName("owner");
+
+    const refuse = (): Effect.Effect<never, OperationError> =>
+      Effect.fail(
+        new OperationError({
+          operation: "slack.profile",
+          message: "Slack is not configured",
+          details: null,
+        }),
+      );
+
+    // Every call below runs only for the object that hosts the chief, and names itself by the id it
+    // adopted: one cached answer for an instance (`hostsChief` reads its metadata once).
+    const asChief = <A, E, R>(
+      run: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | OperationError, R> =>
+      Effect.suspend(() => {
+        const adopted = this.adopted;
+
+        return adopted === undefined
+          ? Effect.succeed<boolean>(false)
+          : Effect.promise<boolean>(() => this.hostsChief(adopted.conversation));
+      }).pipe(
+        Effect.flatMap((chief): Effect.Effect<A, E | OperationError, R> =>
+          chief ? run : refuse(),
+        ),
+      );
+
+    // One owner call whose answer is `{ ok: true }` or `{ error }`: a refusal fails the task, which
+    // is what a Slack failure does too, so the same retry and the same log line apply. The
+    // callbacks are `async` so a Durable Object stub's method type arrives as its plain answer.
+    const call = (operation: string, run: () => PromiseLike<{ ok: true } | { error: string }>) =>
+      attempt(operation, run).pipe(
+        Effect.flatMap((answer): Effect.Effect<void, OperationError> =>
+          "error" in answer
+            ? Effect.fail(new OperationError({ operation, message: answer.error, details: null }))
+            : Effect.void,
+        ),
+      );
+
+    return {
+      prepare: (input) =>
+        asChief(
+          attempt<{ prepared: SlackPrepared } | { error: string }>(
+            "slack.owner.prepare",
+            async () => owner().ownerSlackPrepare(this.callerName(), input),
+          ).pipe(
+            Effect.flatMap((answer): Effect.Effect<SlackPrepared, OperationError> =>
+              "error" in answer
+                ? Effect.fail(
+                    new OperationError({
+                      operation: "slack.owner.prepare",
+                      message: answer.error,
+                      details: null,
+                    }),
+                  )
+                : Effect.succeed(answer.prepared),
+            ),
+          ),
+        ),
+      reply: (thread, text) =>
+        asChief(
+          call("slack.owner.reply", async () =>
+            owner().ownerSlackReply(this.callerName(), { ...thread, text }),
+          ),
+        ),
+      post: (thread, text) =>
+        asChief(
+          call("slack.owner.reply", async () =>
+            owner().ownerSlackReply(this.callerName(), { ...thread, text }),
+          ),
+        ),
+      // The task hands the whole Slack event to `working` (the message it reacts to), so only the two
+      // fields a reaction needs are sent: the channel and the message's own timestamp.
+      working: (message, on) =>
+        asChief(
+          call("slack.owner.working", async () =>
+            owner().ownerSlackWorking(this.callerName(), {
+              channel: message.channel,
+              ts: message.ts,
+              on,
+            }),
+          ),
+        ),
+      // `enabled` never fails on main: an object with no profile answers false. A refused caller
+      // answers the same.
+      enabled: () =>
+        asChief(
+          attempt<{ enabled: boolean } | { error: string }>("slack.owner.enabled", async () =>
+            owner().ownerSlackEnabled(this.callerName()),
+          ).pipe(
+            Effect.map((answer) => !("error" in answer) && answer.enabled),
+            Effect.orElseSucceed((): boolean => false),
+          ),
+        ),
+    };
+  }
+
+  /**
+   * Whether the caller of a Slack RPC is the chief of staff, from `owner`'s own records: the object
+   * that calls is the object `home:<id>` names, and `chief:session` names the same id. One batched
+   * get, and nothing the caller says about itself is read: an id it merely knows names no session.
+   */
+  private async slackCaller(caller: string): Promise<boolean> {
+    const id = parsePublicId(caller);
+
+    if (id === undefined) return false;
+
+    const recorded = await this.ctx.storage.get<unknown>([homeKey(id), CHIEF_KEY]);
+
+    // The caller must be a session of an object of its own that `owner` minted: a `home:` record
+    // naming exactly its object. A missing or rewritten home names no session to grant anything.
+    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
+
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
+    return isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id);
+  }
+
+  /** The refusal every Slack RPC answers a caller that is not the chief. */
+  private static readonly SLACK_NOT_THE_CHIEF = "Only the chief of staff's own session may ask.";
+
+  /**
+   * Whether Slack is configured and enabled, as the chief's object sees it (`SlackHost.enabled`).
+   * The object has no profile of its own; this is `owner`'s, read for a caller `slackCaller`
+   * authorises.
+   */
+  async ownerSlackEnabled(caller: string): Promise<{ enabled: boolean } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    return { enabled: profile?.enabled === true };
+  }
+
+  /**
+   * Post one already-formatted Slack message in a thread, for the chief's object
+   * (`SlackHost.reply` / `post`). The text is bounded to one Slack message (`SLACK_CHUNK`): every
+   * caller chunks its answer before posting, and a longer text is refused rather than split here.
+   */
+  async ownerSlackReply(
+    caller: string,
+    thread: { channel: string; threadTs: string; text: string },
+  ): Promise<{ ok: true } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(OwnerSlackReplyInput)(thread));
+
+    if (input === undefined)
+      return { error: "A Slack reply names a channel, a thread and its text." };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    if (profile == null) return { error: "Slack is not configured" };
+
+    // Best effort, as the chief `owner` hosts treats it: a failed post is a task failure, logged
+    // and retried by the task itself, never a second message.
+    await Effect.runPromise(
+      postSlackReply(profile.botToken, input.channel, input.threadTs, input.text),
+    );
+
+    return { ok: true };
+  }
+
+  /** The :eyes: reaction that shows a message was picked up (`SlackHost.working`). */
+  async ownerSlackWorking(
+    caller: string,
+    message: { channel: string; ts: string; on: boolean },
+  ): Promise<{ ok: true } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const input = Option.getOrUndefined(
+      Schema.decodeUnknownOption(OwnerSlackWorkingInput)(message),
+    );
+
+    if (input === undefined) return { error: "A Slack reaction names a channel and a message." };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    if (profile == null) return { error: "Slack is not configured" };
+
+    await Effect.runPromise(
+      setSlackReaction(profile.botToken, input.channel, input.ts, "eyes", input.on),
+    );
+
+    return { ok: true };
+  }
+
+  /**
+   * Name the sender, download the message's images and build the chief's input (`SlackHost.prepare`),
+   * from `owner`'s token and settings. The file URL is the message's, so it is a value an object
+   * supplies: `downloadSlackFile` — the same check main applies — refuses anything that is not
+   * `https://files.slack.com/` before a request is made, and never follows a redirect.
+   */
+  async ownerSlackPrepare(
+    caller: string,
+    event: SlackDelivery,
+  ): Promise<{ prepared: SlackPrepared } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    // Decoded at the boundary: this crosses an RPC, and everything in it came from a Slack event.
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(OwnerSlackPrepareInput)(event));
+
+    if (input === undefined) return { error: "A Slack message this build cannot read." };
+
+    const prepared = await Effect.runPromise(
+      Effect.flatMap(SlackHostService, (host) => host.prepare(input)).pipe(
+        Effect.provide(this.slackServices),
+      ),
+    );
+
+    return { prepared };
+  }
+
+  /**
+   * Deliver one Slack message to a chief whose record names no conversation: it lives in an object
+   * of its own, so `owner` sends the event there and that object decides and admits it
+   * (`slackDeliver`). One call per admitted event.
+   *
+   * A record whose session has no `home:` names no object: nothing is written and Slack is answered
+   * the retryable error the merged intake answers, so the message is retried once the home lands
+   * (the version skew this leaves with an older `owner`). A call that fails after the object
+   * committed is retried by Slack and answered duplicate by the object's own receipt.
+   */
+  private admitSlackRemotely(
+    profile: SlackProfile,
+    chief: ChiefRecord,
+    parsed: { sharedChannel: boolean },
+    event: SlackDelivery,
+  ) {
+    return Effect.gen({ self: this }, function* () {
+      const home = yield* attempt("slack.home", () => this.homeOf(chief.session));
+
+      if (home === undefined) {
+        yield* Effect.logError({
+          event: "slack_chief_unreachable",
+          reason: "chief-record-without-home",
+          session: chief.session,
+        });
+
+        return yield* Effect.fail(
+          new OperationError({
+            operation: "slack.intake",
+            message: `The chief of staff's session lives in no object of its own: ${chief.session}`,
+            details: { reason: "chief-record-without-home" },
+          }),
+        );
+      }
+
+      const members = slackMembers(profile).map((member) => member.slackId);
+
+      const answer = yield* attempt<SlackDeliverAnswer>("slack.deliver", async () =>
+        this.env.AGENT.getByName(home).slackDeliver({
+          event,
+          sender: {
+            listed: members.includes(event.user),
+            noMembers: members.length === 0,
+            sharedChannel: parsed.sharedChannel,
+          },
+        }),
+      );
+
+      // The object has not begun yet, or is not the chief: the record exists, so the event is not
+      // Slack's to keep addressless — it is answered the retryable error and Slack retries it once
+      // the creation (and `owner`'s repair) has published the object. Nothing was written.
+      if (answer.status === "unavailable") {
+        yield* Effect.logError({
+          event: "slack_chief_unreachable",
+          reason: answer.reason,
+          session: chief.session,
+          home,
+        });
+
+        return yield* Effect.fail(
+          new OperationError({
+            operation: "slack.intake",
+            message: `The chief of staff's session cannot take a Slack message yet (${answer.reason}): ${chief.session}`,
+            details: { reason: answer.reason },
+          }),
+        );
+      }
+
+      return answer;
+    });
+  }
+
+  /**
+   * Deliver one Slack event to THIS object, when it hosts the chief of staff in an object of its
+   * own: the sender rule (from the facts `owner` holds and the threads here), then the same durable
+   * admission the chief `owner` hosts gets — the receipt and the delivery task in one commit.
+   *
+   * Nothing is written for a duplicate, and nothing for a refused sender; a failure after the
+   * commit surfaces to `owner`, which answers Slack the retryable error, and the retry finds the
+   * receipt and answers duplicate.
+   */
+  async slackDeliver(input: SlackDeliverInput): Promise<SlackDeliverAnswer> {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+    const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(SlackDeliverInput)(input));
+
+    // `unavailable`, not `refused`: a record `owner` made but whose object has not begun yet (the
+    // crash/repair window) must be retried by Slack, not consumed. `owner` answers 503 for it.
+    if (adopted === undefined || parsed === undefined)
+      return { status: "unavailable", reason: "no_session" };
+
+    if (!(await this.hostsChief(adopted.conversation)))
+      return { status: "unavailable", reason: "not_chief" };
+
+    // The intake's own bounds, at the boundary: the text is cut to the slice `owner`'s intake takes
+    // (main's own cut — a caller that skipped it cannot make this object hold more), and the files are
+    // passed on exactly as the event carried them. `MAX_SLACK_FILES` is no narrowing: it is derived
+    // from the 1 MiB body `owner` accepts and cannot be reached by an admitted event (slack-inbox.ts),
+    // so every file main names for this message is named here too; the slice only bounds an object
+    // that hands itself an event no ingress would have accepted.
+    const delivery: SlackDelivery = {
+      ...parsed.event,
+      text: parsed.event.text.slice(0, MAX_SLACK_TEXT),
+      files: parsed.event.files.slice(0, MAX_SLACK_FILES),
+    };
+
+    const threads = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+
+    const decision = slackDeliverDecision(
+      threads?.threads[slackThreadKey(parsed.event.channel, parsed.event.threadTs)] !== undefined,
+      parsed.sender,
+    );
+
+    if (!decision.ok) {
+      await Effect.runPromise(
+        Effect.logInfo({ event: "slack_sender_refused", reason: decision.reason }),
+      );
+
+      return { status: "refused", reason: decision.reason };
+    }
+
+    // The delivery and the reply run here, on this object's own background context, so the alarm
+    // must be armed before `owner` answers Slack.
+    await Effect.runPromise(this.arm({ active: true }));
+
+    const admitted = await Effect.runPromise(
+      admitSlack(this.harness, this.slackTask, this.slackReplyTask, adopted.conversation, delivery),
+    );
+
+    return { status: admitted.status };
+  }
+
+  /**
    * The run-end task that posts the chief's answer to the Slack threads its inputs' sources came
    * from, beyond the ones a Slack message in the run already answers. Undefined for any other run.
    */
   private async slackRelayFor(run: RunSummary, id: ConversationId, context: Context) {
-    if (run.reason !== "answer" || !(await this.isChief(id))) return undefined;
+    // `hostsChief`, not `isChief`: a session object hosts the chief with no record of its own here,
+    // and it is the one that has the run to relay (chief.ts).
+    if (run.reason !== "answer" || !(await this.hostsChief(id))) return undefined;
 
     const conversation = await this.harness.conversation(id, context);
 
@@ -14546,6 +15743,14 @@ export class Agent extends DurableObject<Env> {
         );
 
         // Who may drive the chief from Slack: one rule, switched by SLACK_SENDER_RULE.
+        //
+        // The threads read here are `owner`'s own, and a chief in an object of its own keeps its
+        // threads in that object, so `knownThread` is false for its messages. That is exact today,
+        // not an approximation: the deployed rule is "listed" (slack-message.ts), which never reads
+        // `knownThread` — and for the chief it does not host, `owner` asks only to answer an
+        // unlisted sender before anything is created, and the object decides again with its own
+        // threads right after (`slackDeliver`). Were the rule ever "workspace", the object's
+        // decision is the one that counts and this read would have to move there with the threads.
         const decision = slackSenderAllowed(SLACK_SENDER_RULE, {
           user: event.user,
           members: slackMembers(profile).map((member) => member.slackId),
@@ -14594,6 +15799,29 @@ export class Agent extends DurableObject<Env> {
           return { status: 200 as const };
         }
 
+        const delivery: SlackDelivery = {
+          kind: parsed.kind,
+          channel: event.channel,
+          ts: event.ts,
+          threadTs,
+          user: event.user,
+          text: text.slice(0, 16_384),
+          reply: event.thread_ts !== undefined,
+          files,
+        };
+
+        // A chief in an object of its own: `owner` holds the settings and the token, and the object
+        // holds the threads and the receipts, so the event goes there and that object admits it
+        // (`slackDeliver`). One call, and a refusal by the sender rule is answered 200 here.
+        if (chief.conversation === undefined) {
+          const answer = yield* this.admitSlackRemotely(profile, chief, parsed, delivery);
+
+          if (answer.status === "refused")
+            yield* Effect.logInfo({ event: "slack_sender_refused", reason: answer.reason });
+
+          return { status: 200 as const };
+        }
+
         yield* this.arm({ active: true });
 
         const admitted = yield* admitSlackToChief(
@@ -14601,16 +15829,7 @@ export class Agent extends DurableObject<Env> {
           this.slackTask,
           this.slackReplyTask,
           chief,
-          {
-            kind: parsed.kind,
-            channel: event.channel,
-            ts: event.ts,
-            threadTs,
-            user: event.user,
-            text: text.slice(0, 16_384),
-            reply: event.thread_ts !== undefined,
-            files,
-          },
+          delivery,
         );
 
         // Its delivery runs the chief: its row moves as it would for a web prompt.
@@ -16527,6 +17746,35 @@ export class Agent extends DurableObject<Env> {
           }),
         } satisfies SessionMetadata;
 
+        // The chief of staff in an object of its own (`ensureChief`, and `owner`'s repair of a
+        // creation it left open): the same body above settled what it runs on, and the creation is
+        // the chief's — one claim under `CHIEF_KEY`, whose value is the record every reader of the
+        // chief reads (chief.ts). Its `chief` switch is read by the caller, never here, so nothing
+        // below this line runs for it and no switch can move it back into `owner`.
+        if (home === "chief") {
+          const created = yield* attempt("session.create.chief", () =>
+            this.createSessionObject(
+              chiefSessionCreation({
+                model: modelId,
+                thinkingLevel,
+                speed,
+                autoFallback,
+                workspaceId,
+                ...(startedOn !== undefined && { startedOn }),
+                worker,
+              }),
+            ),
+          );
+
+          if ("error" in created) return created;
+
+          // The id the record under `CHIEF_KEY` names: the session its own object hosts, published
+          // by this creation. A repeat answers the same one (`ensureChief` returns the record
+          // before it gets here), and the workspace is the session's own — the claim carries none,
+          // so a repeat's answer is the re-derived id and nothing reads it (`ensureChief`).
+          return { id: created.publicId };
+        }
+
         // A start from the web app whose kind's switch is on lives in an object of its own, created
         // by the one web creation path. The kind is the start's own `orchestrator` flag, and its
         // switch is read from that kind's field alone (`sessionObjectKindEnabled`): the `web` switch
@@ -17892,18 +19140,49 @@ export class Agent extends DurableObject<Env> {
    * Make sure the chief of staff exists, creating it the first time. Concurrent callers share
    * one creation, and the record under `CHIEF_KEY` keeps it from being created twice. Until a
    * subscription is connected there is no model to create it on, so a later call tries again.
+   *
+   * Two homes, and the switch decides between them, never a caller: with the `chief` switch off
+   * (the deployed state) this is exactly what it was before the switch existed — a session hosted
+   * in `owner`, through `startSession` with its home pinned — and an existing record is returned
+   * before the switch is read at all, so a chief costs the one get it always did. With it on, and
+   * only when nothing is recorded yet, a new chief lives in an object of its own: a web creation
+   * whose claim is `CHIEF_KEY`, so the record and the claim are one put and one record (chief.ts).
+   * The existing chief is never moved or rewritten: its record exists, and this returns it.
    */
   private ensureChief() {
-    // One chief of staff, in `owner`: a session object creates no session of its own, and lists
-    // nothing that would name one.
+    // One chief of staff: a session object creates no session of its own, and lists nothing that
+    // would name one.
     if (this.role === "session") return Promise.resolve(undefined);
 
     this.chiefCreation ??= (async () => {
       const existing = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
-      // A record without a conversation — one a later step writes for a chief in an object of its
-      // own — is still the one chief: returned as it is, and never created a second time beside.
+      // A record without a conversation — one this step writes for a chief in an object of its own
+      // — is still the one chief: returned as it is, and never created a second time beside.
       if (existing) return existing;
+
+      // Behind the `chief` switch, a new chief is created in an object of its own: the same start
+      // body a session `owner` hosts runs (its model, fallback, speed and worker settings), with
+      // the chief's own creation as its home. No model can run: nothing is written and the next
+      // call tries again, exactly as before.
+      if (sessionObjectKindEnabled(await this.sessionObjectsSetting(), "chief")) {
+        // The same scope the chief gets when `owner` hosts it (`createLocalSession`): the start's
+        // own reads and writes are not charged to whichever route happened to ask for the chief.
+        const created = await this.rows.scopeOuter("route:other", () =>
+          this.startSession({}, "chief"),
+        );
+
+        if ("error" in created) {
+          // A creation that failed after its claim was written left the record behind: answer it, so
+          // the caller that can retry takes the path it takes for an existing chief — Slack's intake
+          // then reaches the object and is answered the retryable error until `owner`'s repair has
+          // published it, instead of posting "no model" and losing the message. With no claim nothing
+          // was written and the caller keeps the behaviour it had.
+          return await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+        }
+
+        return { session: created.id } satisfies ChiefRecord;
+      }
 
       // Pinned to `owner` (`createLocalSession`), never through the `web` switch: the chief is the
       // one session `owner` creates for itself, the record here names its conversation, and a chief
@@ -17932,6 +19211,19 @@ export class Agent extends DurableObject<Env> {
     return { name: storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)) };
   }
 
+  /**
+   * A chief in an object of its own keeps a copy of its name for its briefing (`chiefName` there).
+   * A rename tells it once, here, so the next briefing carries the new name instead of waiting for
+   * the object to restart. An object from before this call has no such method, and a call that
+   * fails: either way the name is picked up at the object's next start, which is the whole of the
+   * version skew this leaves (a chief `owner` hosts has no copy: it asks for the name it uses).
+   */
+  private async tellChiefName(home: string, name: string) {
+    await this.env.AGENT.getByName(home)
+      .chiefNameChanged(name)
+      .catch(() => undefined);
+  }
+
   /** Rename the chief of staff; undefined when the name is not 1–40 characters without control characters. */
   async setChiefName(input: string) {
     const name = chiefName(input);
@@ -17942,6 +19234,15 @@ export class Agent extends DurableObject<Env> {
 
     // Only the chief's own row shows its name (its title).
     const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+
+    // A chief in an object of its own, and only that shape (its record has no conversation): one
+    // call to its object, on a rename, so its briefing is named at once. A chief `owner` hosts
+    // reads the setting itself, so it costs exactly the read it always cost.
+    if (chief !== undefined && chief.conversation === undefined) {
+      const home = await this.homeOf(chief.session);
+
+      if (home !== undefined) await this.tellChiefName(home, name);
+    }
 
     this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
 
@@ -18446,7 +19747,8 @@ export class Agent extends DurableObject<Env> {
     const ready = this.sessionList.adopt(globals.redaction);
     let built: SessionListSnapshot;
 
-    if (verify) return await this.verifiedSessions(scope, only, globals, now);
+    if (verify)
+      return this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals);
 
     if (!ready || authoritative) {
       // Until the table is filled (first use after a deploy, or a row-shape or secret change)
@@ -18478,7 +19780,29 @@ export class Agent extends DurableObject<Env> {
       ms: this.elapsedMs(started),
     });
 
-    return built;
+    return this.chiefRows(built, globals);
+  }
+
+  /**
+   * The chief of staff's row title, applied to the list `owner` just built: the name is `owner`'s
+   * own setting (`listGlobals` reads it for every request already), so a rename shows at once
+   * instead of waiting for the chief's object to push a row built before it — and the row the chief
+   * hosts itself for is untouched, because its own build already names it with the same string.
+   *
+   * One map over the rows and no read: the chief's row, and only that row, is retitled.
+   */
+  private chiefRows(built: SessionListSnapshot, globals: ListGlobals): SessionListSnapshot {
+    const chief = globals.chief?.session;
+    const title = globals.chiefTitle;
+
+    if (chief === undefined || title === undefined) return built;
+
+    return {
+      ...built,
+      sessions: built.sessions.map((row) =>
+        canonicalSessionId(row.id) === chief ? { ...row, title } : row,
+      ),
+    };
   }
 
   /** The secrets and the chief every row build needs, read once per list request. */
@@ -19459,10 +20783,9 @@ export class Agent extends DurableObject<Env> {
     const { pinned, seen, ...choices } = patch;
 
     if (patch.archived) {
-      const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
-
-      // The chief of staff stays in the sidebar for good.
-      if (isChiefConversation(chief, conversation.value.id))
+      // The chief of staff stays in the sidebar for good: `owner`'s record for a session it hosts,
+      // the flag its own meta carries for one in an object of its own (chief.ts).
+      if (await this.hostsChief(conversation.value.id))
         return { error: "The chief of staff can't be archived" };
     }
 
@@ -19658,9 +20981,25 @@ export class Agent extends DurableObject<Env> {
 
   /** Everything in the `dolly` view that does not depend on which session is asking. */
   private sharedSelfQueryDeps(): Omit<SelfQueryDeps, "callerRepository" | "canReadSessions"> {
+    // One list build per request, not two: `search_sessions` reads the rows to filter by
+    // repository and kind, and the merged search's provider reads them again to authorise a hit a
+    // search object answered. Both are the same rows of the same request, so the second read is
+    // this one, already answered.
+    let rows: Promise<SavedSession[]> | undefined;
+    const sessions = () => (rows ??= this.sessions());
+
     return {
       usage: (refresh: boolean) => this.usage(refresh),
-      sessions: () => this.sessions(),
+      sessions,
+      // The search objects, asked only once `owner` knows a session lives in its own object:
+      // `homesRecorded` is the in-memory flag the rest of this object gates its remote-fact reads
+      // on (one storage get of `homes:any` a restarted instance pays, never a search). While it is
+      // false no provider is handed over at all, so a search makes no call, runs no statement and
+      // reads no key for a deployment that has none — the numbers `main` had, exactly.
+      ...(this.homesRecorded === true && {
+        homedSearch: async (filter: HomedSearchFilter) =>
+          this.homedSearch(filter, await sessions()),
+      }),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
       // A session hosted in its own object: one home lookup, then one RPC. The object answers the
       // same window a local tail does, already bounded to it (`maxChars`/`maxTotalChars`), redacted
@@ -19737,6 +21076,90 @@ export class Agent extends DurableObject<Env> {
       markUsageRefresh: (at: number) => this.ctx.storage.put("self-query:usage-refresh", at),
       now: () => Date.now(),
     };
+  }
+
+  /**
+   * GitHub's visibility of these repository names as GitHub answers NOW, one live read per name:
+   * the proof a public-only merged answer rests on.
+   *
+   * Not `repositoryVisibilities`: that reads the list GitHub caches for a few minutes, so a
+   * repository made private inside the window would still answer `public` and its transcript
+   * snippets would be served as public with no private-hit note. `publicWriteContext` reads the
+   * repository itself (`/repos/…`), and answers undefined for anything that is not public now —
+   * private, renamed, or a read that failed — which is `unknown` here, and `unknown` is never
+   * public. Names are deduped and the read is bounded, so a page cannot fan out without limit.
+   */
+  private async liveVisibilities(
+    names: readonly string[],
+  ): Promise<Readonly<Record<string, Visibility>>> {
+    const wanted = [...new Set(names)].slice(0, LIVE_VISIBILITY_LOOKUPS);
+
+    const entries = await Promise.all(
+      wanted.map(async (name) => {
+        // One live read per name, each with its own deadline: a public-only answer may not wait on
+        // GitHub for longer than one object's RPC would be given.
+        const context = await deadline(
+          this.publicWriteContext(name),
+          LIVE_VISIBILITY_DEADLINE_MS,
+          `visibility of ${name}`,
+        ).catch(() => undefined);
+
+        return [name, context?.public === true ? "public" : "unknown"] as const;
+      }),
+    );
+
+    return Object.fromEntries(entries);
+  }
+
+  /**
+   * The `homedSearch` provider `search_sessions` is given (self-query.ts, search-wiring.ts): the
+   * same query asked of every numbered transcript-search object, so a session that lives in its own
+   * object is searchable too.
+   *
+   * Everything it decides, it decides from `owner`'s own records:
+   *
+   * - How many objects exist is `search-shard:current`, read FRESH once per query. The cached
+   *   `searchCurrentRead` is a creation's answer (a new object only appears when a creation takes
+   *   one), so a search does not ride on it and cannot go stale behind it.
+   * - Which sessions exist is the list this request already built (`rows`): a hit naming a session
+   *   with no row here is dropped, and a served hit's title and repository come from that row, never
+   *   from the object.
+   * - Which text may be shown is `owner`'s current secret list, applied to each hit's whole part
+   *   (search-wiring.ts's `checkedSnippets`), exactly as this object checks its own index.
+   *
+   * The caller's own right to read sessions is settled before this is ever called
+   * (`canReadSessions` in `selfQuery`): one gate, in one place, not repeated here.
+   *
+   * Cost with sessions homed: one key get, `n` query RPCs (one per numbered object, in parallel,
+   * four seconds each) and at most `PARTS_READS_PER_QUERY` parts RPCs. Nothing else: no statement,
+   * no document read, no added key.
+   */
+  private async homedSearch(
+    filter: HomedSearchFilter,
+    rows: readonly SavedSession[],
+  ): Promise<readonly HomedSearchSource[]> {
+    const stored = await this.ctx.storage.get<unknown>(SEARCH_SHARD_CURRENT_KEY);
+    const current = Option.getOrUndefined(Schema.decodeUnknownOption(SearchShardCurrent)(stored));
+
+    // The rows `owner` itself lists: its own sessions, and the row each session in its own object
+    // pushed (`remote-facts:<public id>`, which `sessions` folds in). A hit for anything else is
+    // not a session here, whatever a search object answered.
+    const listed = new Map(rows.map((row) => [row.id, row]));
+
+    return searchHomed(
+      {
+        count: current?.n ?? SEARCH_SHARD_FIRST,
+        object: (name) => this.env.SEARCH.getByName(name),
+        row: (id) => listed.get(id),
+        secrets: () => this.transcripts.secrets(),
+        // A public-only query's proof, so it is read LIVE per name: `repositoryVisibilities` reads a
+        // list GitHub caches for a few minutes, and a repository made private inside that window
+        // would still certify its own text as public. One live read per name, bounded; a name the
+        // read cannot confirm is never public.
+        visibilities: (names) => this.liveVisibilities(names),
+      },
+      filter,
+    );
   }
 
   /**

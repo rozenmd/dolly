@@ -257,6 +257,14 @@ export type RowOrigin = {
    * `parentId` as it always did.
    */
   pendingWorkspace?: true;
+  /**
+   * True when `owner`'s own record names this row's session as the chief of staff, which lives in an
+   * object of its own (chief.ts): its row is the one the sidebar marks `chief` and titles by the
+   * configured name, exactly as the list marks it. Answered from the same batched read as the
+   * parent edge, so it costs no operation, and absent for every other row — including the existing
+   * chief's, whose row `owner` builds itself.
+   */
+  selfChief?: true;
 };
 
 /** `owner`'s answer for a session it recorded no parent for: a root, with nothing to decide. */
@@ -282,23 +290,29 @@ export function remoteRowAtOrigin(facts: RowFacts, origin: RowOrigin): SavedSess
   const { automation: _automation, ...parented } = row;
   const decided = origin.chiefChild && row.automation !== undefined ? parented : row;
 
+  // The chief of staff itself, in an object of its own: `owner`'s record says so, and the sidebar
+  // marks it and titles it by name exactly as it marks the row `owner` builds for a chief it hosts
+  // itself (chief.ts). The name is not here — it is a settings read `owner` alone makes — so the
+  // route that shows this row sets it, and the list replaces it (`Agent.chiefRows`).
+  const marked = origin.selfChief === true ? { ...decided, chief: true } : decided;
+
   // No parent. A session `owner` created itself starts a workspace of its own, and its row states
   // it, so it is kept: this is the one root whose workspace is not the scope's to place. Any other
   // root has none of its own, exactly as a local one does not.
   if (origin.parentId === undefined)
     return {
-      ...decided,
+      ...marked,
       ...(origin.ownWorkspace === true &&
         facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
     };
 
   if (origin.chiefChild)
     return {
-      ...decided,
+      ...marked,
       ...(facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
     };
 
-  return { ...decided, workspaceId: origin.parentWorkspaceId ?? origin.parentId };
+  return { ...marked, workspaceId: origin.parentWorkspaceId ?? origin.parentId };
 }
 
 /** The activity line the feed publishes for a remote session: keyed by its public id. */
