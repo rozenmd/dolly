@@ -823,6 +823,35 @@ it("clips an over-long pushed area to the bound the object applies to a title", 
   expect((await listed(lead))?.area).toBe(bounded);
 }, 60_000);
 
+it("masks a pushed area before clipping it, as the object masks the title it is read from", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const lead = await createWebSession({ orchestrator: true });
+  const facts = await pushed(lead);
+
+  if (facts === undefined) throw new Error("the orchestrator pushed no facts");
+
+  await abortAllDurableObjects();
+
+  // Masking lengthens this one — `sk-ant-…` becomes a 24-character marker — so a row that clipped
+  // first would store the raw token's first characters, a cut secret that no longer matches, and
+  // would still be longer than the bound after masking. Both halves of the order are asserted.
+  const raw = `${"a".repeat(72)}sk-ant-${"b".repeat(40)}`;
+
+  await owner().sessionFacts({
+    ...facts,
+    seq: facts.seq + 1,
+    running: false,
+    row: { ...facts.row, orchestrator: true, area: raw },
+  });
+
+  const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
+
+  expect(kept?.row.area).toBe(`${"a".repeat(72)}[redacted Anthropic token]`.slice(0, 80));
+  expect(kept?.row.area).toHaveLength(80);
+  expect(kept?.row.area).not.toContain("sk-ant-");
+}, 60_000);
+
 it("hands a parentless web root's MCP scope to its grandchild unchanged", async () => {
   // Two servers, as Settings stores them: the root's answer must be both of them, and the
   // grandchild's the same, not a narrowed copy and not nothing.

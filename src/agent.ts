@@ -695,7 +695,10 @@ const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
  * first message, which the object hosting the session reads out of its own transcript title — a
  * string `session-list.ts` already clips to this many characters when it builds that title. `owner`
  * applies the same bound to whatever a push states, because a push is unauthenticated and this is a
- * string it stores and lists; a push that states no area is left exactly as it was.
+ * string it stores and lists; a push that states no area is left exactly as it was. The bound is
+ * applied where the row is masked, not before it: masking can lengthen a value (`Bearer x` becomes
+ * a marker), and clipping first could cut a stored secret in half, leaving a prefix no longer
+ * matched by the redactor. `session-list.ts` masks first and clips second for the same reason.
  */
 const AREA_CHARS = 80;
 
@@ -3464,8 +3467,8 @@ export class Agent extends DurableObject<Env> {
     //   cannot see — and every other row is stored without either, so no push can list a session as
     //   an orchestrator that `owner` did not start as one. The list, the chief's `list_sessions`
     //   filter and `dolly`'s session view therefore answer from `owner`'s own record. The area it
-    //   keeps is held to the bound the object applies to the title it is read from
-    //   (`AREA_CHARS`), because a push is unauthenticated.
+    //   keeps is held to the bound the object applies to the title it is read from (`AREA_CHARS`),
+    //   because a push is unauthenticated; the bound is applied where the row is masked, below.
     //
     // The facts are otherwise byte for byte what the push said.
     const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
@@ -3480,7 +3483,7 @@ export class Agent extends DurableObject<Env> {
       ? {
           ...plainRow,
           orchestrator: true as const,
-          ...(pushedArea !== undefined && { area: pushedArea.slice(0, AREA_CHARS) }),
+          ...(pushedArea !== undefined && { area: pushedArea }),
         }
       : plainRow;
 
@@ -3645,7 +3648,9 @@ export class Agent extends DurableObject<Env> {
     const masked = {
       title: text(row.title),
       repository: text(row.repository),
-      area: row.area === undefined ? undefined : text(row.area),
+      // Redacted first, then bounded: masking can lengthen a value (`Bearer x` becomes a marker),
+      // and the object bounds the title this is read from the same way (`session-list.ts`).
+      area: row.area === undefined ? undefined : text(row.area).slice(0, AREA_CHARS),
       ref: row.ref === undefined ? undefined : text(row.ref),
       activity: row.activity === undefined ? undefined : text(row.activity),
     } satisfies Record<(typeof SESSION_TEXT_FIELDS)[number], string | undefined>;
