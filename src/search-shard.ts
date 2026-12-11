@@ -1,0 +1,315 @@
+import * as Schema from "effect/Schema";
+import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
+
+/**
+ * What a transcript-search shard is told and what it answers: the wire contract of the dedicated
+ * `TranscriptSearch` Durable Object (transcript-search.ts).
+ *
+ * Every session transcript is indexed for full-text search today inside the control-plane `owner`
+ * object (the `Agent` class: `app_transcript_text`, `app_transcript_fts`, transcript-index.ts).
+ * Search is moving into its own object class, so that `owner` keeps no index of its own and only
+ * forwards a query and merges the answers. One shard holds the redacted text an object that hosted
+ * a session pushed there, and answers a ranked page over it.
+ *
+ * This module is the boundary between the two, and it is deliberately plain data:
+ *
+ * - Every answer may gain fields later, so a caller ignores the ones it does not know. A field is
+ *   never renamed, retyped or reused, and a required field never changes its meaning: during a
+ *   deploy the Worker, `owner` and a shard can run different versions for a few minutes, and the
+ *   session objects that push will run versions this file cannot see.
+ * - Every input is decoded at the RPC boundary (transcript-search.ts), so a caller cannot talk the
+ *   object into a shape it does not store: an unknown field is ignored and a wrong type is refused.
+ * - The limits below are part of the contract, so a sender can size a push before it makes one and
+ *   a caller knows how deep a page may go.
+ *
+ * Nothing calls these methods yet: this is the object and its contract, not the feed from session
+ * objects and not the `search_sessions` path in `owner`. The rule that picks which shard a session
+ * pushes to is a later step and is deliberately not decided here, which is why a shard is named by
+ * a pattern rather than one fixed name.
+ */
+
+/**
+ * A shard's object name: `search-` and 1 to 48 lower-case letters, digits or dashes. Any such name
+ * is a shard; nothing here chooses which one a session uses.
+ */
+export const SEARCH_NAME = /^search-[a-z0-9-]{1,48}$/;
+
+/** The name rule again, for an error message a person has to act on. */
+export const SEARCH_NAME_RULE = "search-[a-z0-9-]{1,48} (lower case)";
+
+/** Whether an object name is a search shard's: every other name is refused by every method. */
+export function isSearchObjectName(name: string): boolean {
+  return SEARCH_NAME.test(name);
+}
+
+/**
+ * The most parts one `push` may carry. A caller with more sends another push: the watermark makes
+ * the next call pick up exactly where this one stopped.
+ */
+export const MAX_PUSH_PARTS = 64;
+
+/**
+ * The most text one `push` may carry, summed over its parts and measured in UTF-8 bytes (the same
+ * measure the shard counts stored text in): 64 KiB. Refused as a whole, so a push is all or
+ * nothing.
+ */
+export const MAX_PUSH_BYTES = 64 * 1024;
+
+/**
+ * The most hits one `query` may return, and the deepest match a call may reach: a page that would
+ * pass it is answered short (with `partial`), not refused.
+ */
+export const MAX_QUERY_HITS = 250;
+
+/**
+ * The schema version the shard's tables are at (transcript-search.ts). A later version only adds
+ * tables, columns or keys; nothing is renamed, retyped or removed, because a shard created by an
+ * older build must keep answering for a newer one during a deploy.
+ */
+export const SEARCH_SCHEMA_VERSION = 1;
+
+/**
+ * One searchable part of one transcript entry, as the object that hosted the session already
+ * redacted and clipped it (transcript-index.ts's `entryParts`): the shard stores it, it never
+ * masks anything itself.
+ */
+export type SearchPart = {
+  /**
+   * The pushed sequence number: strictly increasing within a session, and the only cursor the
+   * shard keeps. It doubles as the part's index in the session's stream, so two pushes can never
+   * store the same part twice and a retry costs nothing.
+   */
+  seq: number;
+  /** The entry id in the transcript that produced it (the hosting object's own numbering). */
+  entry: number;
+  /** Who said it, in the existing index's vocabulary (transcript-index.ts's `TranscriptRole`). */
+  role: "user" | "assistant" | "toolResult" | "compaction";
+  /** What part of the entry it is, in the existing index's vocabulary. */
+  kind: "text" | "toolCall" | "toolResult" | "summary";
+  /** The tool a call or result belongs to; absent on text and on compaction summaries. */
+  tool?: string;
+  /** When the part was written, in epoch milliseconds; absent when the sender had no time. */
+  at?: number;
+  /** The text itself, already redacted by the sender. At least one character. */
+  text: string;
+};
+
+/**
+ * A push: the parts a session indexed after the sequence it had acknowledged.
+ *
+ * `session` is data here, never an authorisation: the caller will be the object that hosted the
+ * session, passing its own identity, and a later step decides how a shard knows that. Its shape is
+ * checked against session-id.ts, so anything that could not name a session is refused.
+ */
+export type SearchPush = {
+  /** The pushing session's public id (session-id.ts). */
+  session: string;
+  /**
+   * The last sequence the sender had acknowledged. The stored watermark decides what is written —
+   * rows at or below it are ignored — so a retry, a duplicate delivery or a push that overtook an
+   * older one cannot store a part twice. A value ahead of the stored watermark says the sender
+   * believes the shard holds more than it does; the answer's `watermark` is the truth.
+   */
+  after: number;
+  /**
+   * The repository the session works in, stored with every part of this push so a query can filter
+   * by it. Absent for a session that worked in none.
+   */
+  repository?: string;
+  /**
+   * Whether this text may be shown as public: the least public visibility of the repositories the
+   * session's text came from, as the sender knew it. Unknown is not public, so the sender leaves
+   * this out rather than guessing.
+   */
+  public?: boolean;
+  /** At most MAX_PUSH_PARTS, at most MAX_PUSH_BYTES of text, `seq` strictly increasing. */
+  parts: readonly SearchPart[];
+};
+
+/** What a push stored: the watermark after it, and how many parts it wrote (0 for a repeat). */
+export type SearchPushAnswer = {
+  /** The highest sequence this session's stored parts reach; 0 when none are stored. */
+  watermark: number;
+  /** Parts written by this call. Rows already at or below the watermark are not counted. */
+  stored: number;
+};
+
+/** A query: one FTS5 MATCH expression over the shard's text, with the existing search's filters. */
+export type SearchQuery = {
+  /**
+   * The expression, in the same FTS5 syntax `search_sessions` accepts today (words, "exact
+   * phrase", OR, NOT, prefix*). An expression the index cannot run is answered as a clean error,
+   * as the existing search answers one, never as a failed call.
+   */
+  match: string;
+  /** One session's parts only: a public id (session-id.ts). */
+  session?: string;
+  /** Parts pushed under this repository only, compared case-insensitively. */
+  repository?: string;
+  /** Which parts to search; every role when absent or empty (SEARCH_ROLES). */
+  roles?: readonly SearchRole[];
+  /** Parts written at or after this epoch millisecond. */
+  since?: number;
+  /** Parts written at or before this epoch millisecond. */
+  until?: number;
+  /** Only parts the sender declared public. */
+  publicOnly?: boolean;
+  /** At most MAX_QUERY_HITS; a page that would pass the shard's cap comes back short. */
+  limit: number;
+  /** How many ranked matches to skip; 0 for the first page. */
+  offset: number;
+};
+
+/** One ranked hit, already safe to show: its snippet marks the matched words with «». */
+export type SearchHit = {
+  /** The public id of the session the part belongs to. */
+  session: string;
+  /** The entry id in that session's transcript, as the sending object numbered it. */
+  entry: number;
+  /** The part's role, narrowed the way the existing search reports it. */
+  role: "user" | "assistant" | "toolCall" | "toolResult" | "compaction";
+  /** The tool a call or result names, when it names one. */
+  tool?: string;
+  /** The part's created-at time in epoch milliseconds; absent when the sender had none. */
+  time?: number;
+  /** A window of the text around the match, matched words wrapped in «…», clipped as today. */
+  snippet: string;
+  /**
+   * FTS5's bm25 score for the hit: lower (more negative) is a better match, which is the order
+   * hits arrive in. Reported so a caller can merge several shards' pages by the same ranking.
+   */
+  rank: number;
+};
+
+/**
+ * One ranked page. `total` counts every match the filters leave, not just this page, so a caller
+ * can tell whether another page exists.
+ */
+export type SearchQueryAnswer = {
+  hits: readonly SearchHit[];
+  total: number;
+  /**
+   * This page was cut short by the shard's cap (limit + offset beyond MAX_QUERY_HITS), so it holds
+   * fewer hits than the limit asked for while `total` says more matches remain. Absent otherwise.
+   */
+  partial?: true;
+  /**
+   * The expression was not valid FTS5, so every word was searched as a literal phrase (exactly what
+   * `search_sessions` does with a malformed query today). Absent when it was searched as written.
+   */
+  quoted?: true;
+  /**
+   * The index could not run the expression at all, not even with every word quoted: a clean error
+   * answer, with no hits, rather than a failed call. Absent on success.
+   */
+  error?: string;
+};
+
+/** A forget: the one session whose text and counters go. */
+export type SearchForget = {
+  /** The session's public id (session-id.ts). */
+  session: string;
+};
+
+/** What a forget removed: the parts deleted, and with them the session's row and its counters. */
+export type SearchForgetAnswer = {
+  /** Parts deleted. 0 when the shard held nothing for that session. */
+  removed: number;
+};
+
+/**
+ * The shard's own numbers, read from counters: no table scan, so asking costs the same whether the
+ * shard holds one part or a million.
+ */
+export type SearchStatsAnswer = {
+  /** The schema version the tables are at; a later build's version is not downgraded. */
+  schemaVersion: number;
+  /** Sessions with at least one stored part. */
+  sessions: number;
+  /** Stored parts. */
+  rows: number;
+  /** Summed UTF-8 bytes of stored text. */
+  textBytes: number;
+};
+
+/**
+ * The vocabulary a part declares. `role` mirrors transcript-index.ts's `TranscriptRole` and `kind`
+ * its part kinds, because a query filters on them exactly as the existing index's roles do.
+ */
+const PartRole = Schema.Literals(["user", "assistant", "toolResult", "compaction"]);
+
+const PartKind = Schema.Literals(["text", "toolCall", "toolResult", "summary"]);
+
+/** The push boundary: one body of parts. The public id's shape is checked against session-id.ts. */
+export const SearchPushInput = Schema.Struct({
+  session: Schema.String,
+  after: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  repository: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  public: Schema.optional(Schema.Boolean),
+  parts: Schema.Array(
+    Schema.Struct({
+      seq: Schema.Int.check(Schema.isGreaterThan(0)),
+      entry: Schema.Int.check(Schema.isGreaterThan(0)),
+      role: PartRole,
+      kind: PartKind,
+      tool: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+      at: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+      text: Schema.String.check(Schema.isMinLength(1)),
+    }),
+  ),
+});
+
+/** The query boundary: one page of ranked matches. */
+export const SearchQueryInput = Schema.Struct({
+  match: Schema.String,
+  session: Schema.optional(Schema.String),
+  repository: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  roles: Schema.optional(Schema.Array(Schema.Literals(SEARCH_ROLES))),
+  since: Schema.optional(Schema.Number),
+  until: Schema.optional(Schema.Number),
+  publicOnly: Schema.optional(Schema.Boolean),
+  limit: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_QUERY_HITS })),
+  offset: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
+});
+
+/** The forget boundary: one session. */
+export const SearchForgetInput = Schema.Struct({ session: Schema.String });
+
+/** A push's answer, as a caller checks it. Fields may be added; unknown ones are ignored. */
+export const SearchPushAnswerSchema = Schema.Struct({
+  watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  stored: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/** One hit, as a caller reads it: the fields a hit carries today, and room for more. */
+export const SearchHitSchema = Schema.Struct({
+  session: Schema.String,
+  entry: Schema.Int,
+  role: Schema.Literals(["user", "assistant", "toolCall", "toolResult", "compaction"]),
+  tool: Schema.optional(Schema.String),
+  time: Schema.optional(Schema.Number),
+  snippet: Schema.String,
+  rank: Schema.Number,
+});
+
+/** A query's answer, as a caller checks it: hits, total and the flags a page may carry. */
+export const SearchQueryAnswerSchema = Schema.Struct({
+  hits: Schema.Array(SearchHitSchema),
+  total: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  partial: Schema.optional(Schema.Literal(true)),
+  quoted: Schema.optional(Schema.Literal(true)),
+  error: Schema.optional(Schema.String),
+});
+
+/** A forget's answer. */
+export const SearchForgetAnswerSchema = Schema.Struct({
+  removed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/** The shard's counters, as a caller reads them. */
+export const SearchStatsAnswerSchema = Schema.Struct({
+  schemaVersion: Schema.Int.check(Schema.isGreaterThan(0)),
+  sessions: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  rows: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  textBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});

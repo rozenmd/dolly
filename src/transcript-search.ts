@@ -1,0 +1,660 @@
+import { DurableObject } from "cloudflare:workers";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type { Env } from "./env";
+import {
+  MAX_PUSH_BYTES,
+  MAX_PUSH_PARTS,
+  MAX_QUERY_HITS,
+  SEARCH_NAME_RULE,
+  SEARCH_SCHEMA_VERSION,
+  SearchForgetInput,
+  SearchPushInput,
+  SearchQueryInput,
+  isSearchObjectName,
+  type SearchForget,
+  type SearchForgetAnswer,
+  type SearchHit,
+  type SearchPush,
+  type SearchPushAnswer,
+  type SearchQuery,
+  type SearchQueryAnswer,
+  type SearchStatsAnswer,
+} from "./search-shard";
+import { parsePublicId } from "./session-id";
+import { SEARCH_ROLES, SNIPPET_CHARS, quoteQuery, type SearchRole } from "./transcript-index";
+
+/**
+ * The `TranscriptSearch` object: one shard of the transcript search index, and nothing else.
+ *
+ * Today every session's searchable text is indexed inside the control-plane `owner` object (the
+ * `Agent` class, transcript-index.ts): `app_transcript_text`, its external-content
+ * `app_transcript_fts` and the watermarks that keep the index to date. That index works, but it
+ * makes `owner` the one object every search, and every indexing pass, has to run through. Search is
+ * moving out: session objects will push the text they index here, and `owner` will only forward a
+ * query and merge the answers. This file is the first step of that move — the shard itself, its
+ * tables, and its push, query, forget and stats calls — and NOTHING CALLS IT YET: no session feeds
+ * it, `search_sessions` still reads `owner`'s own index, and there is no HTTP route. `owner` gains
+ * no key, no call and no per-request work from this file.
+ *
+ * A shard is named `search-<something>` (search-shard.ts). The rule that picks which shard a
+ * session pushes to is a later step and is deliberately not decided here, so any matching name is
+ * a shard and every other name is refused by every method: a misnamed object must fail loudly
+ * rather than quietly hold someone's half index.
+ *
+ * THE THREE TABLES (`app_search_` prefix, created lazily and idempotently, versioned in
+ * `app_search_meta`; a later version only ever ADDS a table, a column or a key, because a shard
+ * outlives every build that writes to it):
+ *
+ * - `app_search_text`: one row per searchable part of one transcript entry — the session's public
+ *   id, the entry id it came from, the part's pushed sequence (its index in the session's stream),
+ *   its role, its kind and tool, when it was written, the repository and the public flag the sender
+ *   pushed with, and the text. `(session, seq)` is unique, which is what makes a push idempotent.
+ * - `app_search_fts`: external-content FTS5 over that text, in the same style as `owner`'s
+ *   `app_transcript_fts`, so ranking and snippets behave the same (see the DDL and the page query
+ *   below, each of which names the lines it mirrors in transcript-index.ts).
+ * - `app_search_session`: one row per session — its highest pushed sequence (the watermark), its
+ *   row and byte counts, and when it last changed. The counters in `app_search_meta` (sessions,
+ *   rows, text bytes) are kept current in the same transaction as every write, so `stats` and
+ *   `forget` never scan.
+ *
+ * SECRETS: this object stores text that was already redacted by the sender and performs NO masking
+ * itself; it holds no secret list and imports none. Read-time masking with the owner's current
+ * secret list stays with the caller — `owner` — exactly as today, where `search_sessions` checks
+ * every hit's whole text against the secrets configured since it was indexed and withholds the
+ * snippet when one matches (`SNIPPET_WITHHELD`, transcript-index.ts). Moving masking in here would
+ * mean copying the secret list into every shard, which is what today's design avoids.
+ *
+ * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
+ * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run
+ * different versions. Nothing calls this class yet, so no traffic crosses that gap today: the
+ * class, its binding and its tables are inert until the feed and the query path arrive. They are
+ * still built for it — every answer is plain JSON with room for optional fields, an unknown field
+ * in an answer is meant to be ignored, and a later schema version only adds — so that when the
+ * callers do arrive, an older writer and a newer shard keep answering each other.
+ */
+
+/** The meta key holding the schema version the tables are at. */
+const VERSION_KEY = "schema-version";
+
+/** The meta key holding the summed UTF-8 bytes of stored text: a counter, never a scan. */
+const BYTES_KEY = "text-bytes";
+
+/** The meta key holding the number of stored parts. */
+const ROWS_KEY = "rows";
+
+/** The meta key holding the number of sessions with at least one stored part. */
+const SESSIONS_KEY = "sessions";
+
+/**
+ * What makes an FTS5 statement fail on its syntax: the messages `owner`'s index treats as "search
+ * again with every word quoted" (transcript-index.ts).
+ */
+const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated/i;
+
+/**
+ * The role clauses a query uses, mirrored from `ROLE_CLAUSES` (src/transcript-index.ts:443-448):
+ * `tool` is tool calls *and* their results, and `assistant` is its text alone, because a tool call
+ * row is also an assistant row.
+ */
+const ROLE_CLAUSES: Record<SearchRole, string> = {
+  user: "t.role = 'user'",
+  assistant: "(t.role = 'assistant' AND t.kind = 'text')",
+  tool: "t.kind IN ('toolCall', 'toolResult')",
+  compaction: "t.role = 'compaction'",
+};
+
+/** A hit as the page query reads it, before it is narrowed to `SearchHit`. */
+type HitRow = {
+  session: string;
+  entry: number;
+  role: "user" | "assistant" | "toolResult" | "compaction";
+  kind: "text" | "toolCall" | "toolResult" | "summary";
+  tool: string | null;
+  at: number | null;
+  snippet: string;
+  rank: number;
+};
+
+/** One page's filters, the shard's half of `SearchFilter` (src/transcript-index.ts). */
+type ShardFilter = {
+  match: string;
+  session?: string | undefined;
+  repository?: string | undefined;
+  roles: readonly SearchRole[];
+  since?: number | undefined;
+  until?: number | undefined;
+  publicOnly: boolean;
+  limit: number;
+  offset: number;
+};
+
+/** The session a push or a forget names, in its canonical form, or a refusal. */
+function publicId(value: string, what: string) {
+  const id = parsePublicId(value);
+
+  if (id === undefined)
+    throw new Error(`${what} is not a public session id: ${JSON.stringify(value)}`);
+
+  return id;
+}
+
+/** A snippet cut to `SNIPPET_CHARS`, with the same marker `owner`'s index appends. */
+const clip = (text: string, limit: number) =>
+  text.length > limit ? `${text.slice(0, limit)}… [clipped]` : text;
+
+/** The UTF-8 bytes `text` occupies, the measure both the push limit and the counter use. */
+const textBytes = (text: string) => new TextEncoder().encode(text).length;
+
+/** Which fields of a push fail their own schema: names only, never transcript text. */
+function pushFailures(value: SearchPush) {
+  const fields = SearchPushInput.fields;
+
+  const failed = [
+    Option.isNone(Schema.decodeUnknownOption(fields.session)(value.session)) ? "session" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.after)(value.after)) ? "after" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.parts)(value.parts)) ? "parts" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value.repository))
+      ? "repository"
+      : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.public)(value.public)) ? "public" : "",
+  ].filter((name) => name !== "");
+
+  return failed.length > 0 ? failed.join(", ") : "unknown";
+}
+
+/** Which fields of a query fail their own schema: names only, never the expression. */
+function queryFailures(value: SearchQuery) {
+  const fields = SearchQueryInput.fields;
+
+  const failed = [
+    Option.isNone(Schema.decodeUnknownOption(fields.match)(value.match)) ? "match" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.session)(value.session)) ? "session" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value.repository))
+      ? "repository"
+      : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.roles)(value.roles)) ? "roles" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.since)(value.since)) ? "since" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.until)(value.until)) ? "until" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.publicOnly)(value.publicOnly))
+      ? "publicOnly"
+      : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.limit)(value.limit)) ? "limit" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.offset)(value.offset)) ? "offset" : "",
+  ].filter((name) => name !== "");
+
+  return failed.length > 0 ? failed.join(", ") : "unknown";
+}
+
+export class TranscriptSearch extends DurableObject<Env> {
+  /** Whether this instance has already created and versioned the tables. */
+  private ready = false;
+
+  /** The schema version the tables are at, read once when they are created or checked. */
+  private version = SEARCH_SCHEMA_VERSION;
+
+  /**
+   * The tables, created once per instance and idempotently (a shard's storage outlives every
+   * instance), with the schema version recorded beside them.
+   *
+   * A version newer than this build's is left exactly as it is: a later version only adds tables
+   * and columns, so everything this build reads and writes is still there, and writing this build's
+   * older number over a newer one would make the next deploy migrate backwards.
+   */
+  private schema() {
+    if (this.ready) return;
+
+    const sql = this.ctx.storage.sql;
+
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`CREATE TABLE IF NOT EXISTS app_search_meta (key TEXT PRIMARY KEY, value TEXT)`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS app_search_text (
+        id INTEGER PRIMARY KEY,
+        session TEXT NOT NULL,
+        entry INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        tool TEXT,
+        at INTEGER,
+        repository TEXT,
+        public INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        UNIQUE (session, seq)
+      )`);
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS app_search_text_by_session ON app_search_text (session, entry)`,
+      );
+      // Mirrors owner's external-content index (src/transcript-index.ts:265-270): the same
+      // tokenizer and content table shape, so bm25 ranking and snippets behave identically.
+      sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS app_search_fts USING fts5(
+        text,
+        content = 'app_search_text',
+        content_rowid = 'id',
+        tokenize = 'porter unicode61'
+      )`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS app_search_session (
+        session TEXT PRIMARY KEY,
+        watermark INTEGER NOT NULL,
+        row_count INTEGER NOT NULL,
+        byte_count INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
+
+      const stored = sql
+        .exec<{ value: string | null }>(
+          `SELECT value FROM app_search_meta WHERE key = ?`,
+          VERSION_KEY,
+        )
+        .toArray()[0];
+
+      if (stored !== undefined) {
+        this.version = Number(stored.value) || SEARCH_SCHEMA_VERSION;
+      } else {
+        sql.exec(
+          `INSERT INTO app_search_meta (key, value) VALUES (?, ?)`,
+          VERSION_KEY,
+          String(SEARCH_SCHEMA_VERSION),
+        );
+      }
+    });
+
+    this.ready = true;
+  }
+
+  /** Every counter the shard keeps, read in one statement: the meta table is a handful of rows. */
+  private counters() {
+    const rows = this.ctx.storage.sql
+      .exec<{ key: string; value: string | null }>(`SELECT key, value FROM app_search_meta`)
+      .toArray();
+
+    return new Map(rows.map((row) => [row.key, Number(row.value ?? "0")]));
+  }
+
+  /** Write one counter, inside the transaction that changed what it counts. */
+  private setCounter(key: string, value: number) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO app_search_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      key,
+      String(value),
+    );
+  }
+
+  /**
+   * This object's name, or a refusal. A shard is `search-<something>` (search-shard.ts); anything
+   * else was never meant to hold an index, so every method refuses before touching storage.
+   */
+  private shard() {
+    const name = this.ctx.id.name;
+
+    if (name === undefined || !isSearchObjectName(name))
+      throw new Error(`Not a search object: ${JSON.stringify(name)} is not ${SEARCH_NAME_RULE}`);
+
+    return name;
+  }
+
+  /**
+   * Store the parts a session pushed after the sequence it had acknowledged.
+   *
+   * Idempotent by the stored watermark: a part at or below the session's highest stored sequence is
+   * ignored, so a retry, a duplicated delivery or a push that overtook an older one stores nothing
+   * twice and the answer's `watermark` is still the truth. Everything happens in one transaction —
+   * rows, the FTS index, the session's watermark, the counters — so a failure stores nothing and a
+   * later push resumes from the last sequence that is really there.
+   *
+   * The limits are refused here, naming the limit: at most MAX_PUSH_PARTS parts, at most
+   * MAX_PUSH_BYTES (64 KiB) of text measured in UTF-8 bytes, strictly increasing `seq`.
+   */
+  async push(value: SearchPush): Promise<SearchPushAnswer> {
+    this.shard();
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SearchPushInput)(value));
+
+    if (input === undefined) throw new Error(`Invalid push (${pushFailures(value)})`);
+
+    const session = publicId(input.session, "session");
+
+    if (input.parts.length > MAX_PUSH_PARTS)
+      throw new Error(
+        `A push carries at most ${MAX_PUSH_PARTS} parts; this one carries ${input.parts.length}.`,
+      );
+
+    const bytes = input.parts.reduce((total, part) => total + textBytes(part.text), 0);
+
+    if (bytes > MAX_PUSH_BYTES)
+      throw new Error(
+        `A push carries at most ${MAX_PUSH_BYTES} bytes of text (${MAX_PUSH_BYTES / 1024} KiB); this one carries ${bytes}.`,
+      );
+
+    for (let index = 1; index < input.parts.length; index += 1)
+      if (input.parts[index]!.seq <= input.parts[index - 1]!.seq)
+        throw new Error(
+          `A push's parts carry strictly increasing seq values; got ${input.parts[index - 1]!.seq} then ${input.parts[index]!.seq}.`,
+        );
+
+    this.schema();
+
+    return this.ctx.storage.transactionSync(() => this.pushNow(session, input));
+  }
+
+  /** The one transaction a push is: rows, index, watermark and counters together. */
+  private pushNow(session: string, push: SearchPush): SearchPushAnswer {
+    const sql = this.ctx.storage.sql;
+
+    const stored = sql
+      .exec<{ watermark: number; row_count: number; byte_count: number }>(
+        `SELECT watermark, row_count, byte_count FROM app_search_session WHERE session = ?`,
+        session,
+      )
+      .toArray()[0];
+
+    const watermark = stored?.watermark ?? 0;
+    const fresh = push.parts.filter((part) => part.seq > watermark);
+
+    if (!fresh.length) return { watermark, stored: 0 };
+
+    let written = 0;
+    let writtenBytes = 0;
+
+    for (const part of fresh) {
+      const inserted = sql
+        .exec<{ id: number }>(
+          `INSERT INTO app_search_text (session, entry, seq, role, kind, tool, at, repository, public, text)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (session, seq) DO NOTHING
+           RETURNING id`,
+          session,
+          part.entry,
+          part.seq,
+          part.role,
+          part.kind,
+          part.tool ?? null,
+          part.at ?? null,
+          push.repository ?? null,
+          push.public === true ? 1 : 0,
+          part.text,
+        )
+        .toArray()[0];
+
+      if (inserted === undefined) continue;
+
+      // An external-content index does not follow its content table: each row is added here too.
+      sql.exec(`INSERT INTO app_search_fts (rowid, text) VALUES (?, ?)`, inserted.id, part.text);
+
+      written += 1;
+      writtenBytes += textBytes(part.text);
+    }
+
+    const next = Math.max(watermark, fresh.at(-1)!.seq);
+
+    sql.exec(
+      `INSERT INTO app_search_session (session, watermark, row_count, byte_count, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (session) DO UPDATE SET watermark = excluded.watermark,
+         row_count = excluded.row_count, byte_count = excluded.byte_count,
+         updated_at = excluded.updated_at`,
+      session,
+      next,
+      (stored?.row_count ?? 0) + written,
+      (stored?.byte_count ?? 0) + writtenBytes,
+      Date.now(),
+    );
+
+    const counters = this.counters();
+
+    this.setCounter(ROWS_KEY, (counters.get(ROWS_KEY) ?? 0) + written);
+    this.setCounter(BYTES_KEY, (counters.get(BYTES_KEY) ?? 0) + writtenBytes);
+
+    // A session counts once, from the push that stored its first part.
+    if (stored === undefined && written > 0)
+      this.setCounter(SESSIONS_KEY, (counters.get(SESSIONS_KEY) ?? 0) + 1);
+
+    return { watermark: next, stored: written };
+  }
+
+  /**
+   * One ranked page of the shard's index, with the same filters, ranking, snippet settings and
+   * total as `owner`'s index.
+   *
+   * A malformed FTS5 expression is searched again with every word quoted (what `search_sessions`
+   * does with one today), and an expression that fails even then is answered as a clean error
+   * result rather than a thrown internal error.
+   */
+  async query(value: SearchQuery): Promise<SearchQueryAnswer> {
+    this.shard();
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SearchQueryInput)(value));
+
+    if (input === undefined) throw new Error(`Invalid query (${queryFailures(value)})`);
+
+    this.schema();
+
+    const match = input.match.trim();
+
+    // The same refusal `search_sessions` makes for an empty query.
+    if (!match) return { hits: [], total: 0, error: "match is required." };
+
+    const session = input.session === undefined ? undefined : parsePublicId(input.session);
+
+    if (input.session !== undefined && session === undefined)
+      return {
+        hits: [],
+        total: 0,
+        error: `session is not a public session id: ${JSON.stringify(input.session)}`,
+      };
+
+    // A call reaches at most MAX_QUERY_HITS matches deep. A page that would pass it is answered
+    // short — the way the existing search drops hits past its own response cap and says so — with
+    // `partial` telling the caller that more matches remain than this page could show.
+    const limit = Math.min(input.limit, Math.max(0, MAX_QUERY_HITS - input.offset));
+    const partial = limit < input.limit ? true : undefined;
+
+    const filter: ShardFilter = {
+      match,
+      session,
+      repository: input.repository?.trim().toLowerCase(),
+      roles: input.roles?.length ? input.roles : SEARCH_ROLES,
+      since: input.since,
+      until: input.until,
+      publicOnly: input.publicOnly === true,
+      limit,
+      offset: input.offset,
+    };
+
+    try {
+      const page = this.page(filter);
+
+      return partial === undefined ? page : { ...page, partial };
+    } catch (error) {
+      if (!FTS_SYNTAX_ERROR.test(String(error))) throw error;
+
+      try {
+        const page: SearchQueryAnswer = {
+          ...this.page({ ...filter, match: quoteQuery(match) }),
+          quoted: true,
+        };
+
+        return partial === undefined ? page : { ...page, partial };
+      } catch (again) {
+        return {
+          hits: [],
+          total: 0,
+          error: `The match expression is not valid FTS5 syntax: ${again instanceof Error ? again.message : String(again)}`,
+        };
+      }
+    }
+  }
+
+  /**
+   * One ranked page and its total.
+   *
+   * The SQL mirrors `searchIndex` in src/transcript-index.ts:352-410 line for line — the same
+   * `JOIN app_search_text ON id = rowid`, the same `WHERE app_search_fts MATCH ?` plus filters, the
+   * same `ORDER BY bm25(app_search_fts), t.at DESC, t.id DESC`, the same
+   * `snippet(app_search_fts, 0, '«', '»', '…', 48)`, and the same "a short page is the end,
+   * otherwise count the matches once" total — over this shard's tables. It throws on an expression
+   * FTS5 cannot parse, exactly as that function does.
+   */
+  private page(filter: ShardFilter) {
+    const sql = this.ctx.storage.sql;
+    const where = ["app_search_fts MATCH ?"];
+    const args: (string | number)[] = [filter.match];
+    // Set when the filter reads app_search_text; without it the count reads only the index.
+    let usesText = false;
+
+    if (filter.session !== undefined) {
+      where.push("t.session = ?");
+      args.push(filter.session);
+      usesText = true;
+    }
+
+    if (filter.repository !== undefined) {
+      where.push("lower(t.repository) = ?");
+      args.push(filter.repository);
+      usesText = true;
+    }
+
+    if (filter.since !== undefined) {
+      where.push("t.at >= ?");
+      args.push(filter.since);
+      usesText = true;
+    }
+
+    if (filter.until !== undefined) {
+      where.push("t.at <= ?");
+      args.push(filter.until);
+      usesText = true;
+    }
+
+    if (filter.publicOnly) {
+      where.push("t.public = 1");
+      usesText = true;
+    }
+
+    // Asking for every role is the same as not filtering on them: the clauses cover every row.
+    if (!SEARCH_ROLES.every((role) => filter.roles.includes(role))) {
+      where.push(`(${filter.roles.map((role) => ROLE_CLAUSES[role]).join(" OR ") || "0"})`);
+      usesText = true;
+    }
+
+    const from = `FROM app_search_fts JOIN app_search_text t ON t.id = app_search_fts.rowid
+      WHERE ${where.join(" AND ")}`;
+
+    // One pass ranks and returns the page. A page shorter than asked for is the end of the
+    // results, so the total falls out of it; otherwise count the matches (once) for `total`.
+    const rows = sql
+      .exec<HitRow>(
+        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at,
+          snippet(app_search_fts, 0, '«', '»', '…', 48) AS snippet,
+          bm25(app_search_fts) AS rank
+         ${from}
+         ORDER BY bm25(app_search_fts), t.at DESC, t.id DESC
+         LIMIT ? OFFSET ?`,
+        ...args,
+        filter.limit,
+        filter.offset,
+      )
+      .toArray();
+
+    const reachedEnd = rows.length < filter.limit && (rows.length > 0 || filter.offset === 0);
+
+    const total = reachedEnd
+      ? filter.offset + rows.length
+      : (sql
+          .exec<{ total: number }>(
+            usesText
+              ? `SELECT count(*) AS total ${from}`
+              : `SELECT count(*) AS total FROM app_search_fts WHERE app_search_fts MATCH ?`,
+            ...(usesText ? args : [filter.match]),
+          )
+          .toArray()[0]?.total ?? 0);
+
+    const hits = rows.map((row) => {
+      const hit: SearchHit = {
+        session: row.session,
+        entry: row.entry,
+        role:
+          row.kind === "toolCall"
+            ? "toolCall"
+            : row.role === "toolResult" || row.role === "compaction" || row.role === "user"
+              ? row.role
+              : "assistant",
+        snippet: clip(row.snippet, SNIPPET_CHARS),
+        rank: row.rank,
+      };
+
+      if (row.tool !== null) hit.tool = row.tool;
+
+      if (row.at !== null) hit.time = row.at;
+
+      return hit;
+    });
+
+    return { total, hits };
+  }
+
+  /**
+   * Delete one session's text, its index entries, its session row and its share of the counters,
+   * in one transaction.
+   *
+   * The FTS5 'delete' rows come first: an external-content index does not follow a delete on its
+   * content table, so leaving them out would keep a forgotten session's words matchable (and
+   * corrupt the index's own bookkeeping).
+   */
+  async forget(value: SearchForget): Promise<SearchForgetAnswer> {
+    this.shard();
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SearchForgetInput)(value));
+
+    if (input === undefined) throw new Error("Invalid forget (session)");
+
+    const session = publicId(input.session, "session");
+
+    this.schema();
+
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+
+      const stored = sql
+        .exec<{ row_count: number; byte_count: number }>(
+          `SELECT row_count, byte_count FROM app_search_session WHERE session = ?`,
+          session,
+        )
+        .toArray()[0];
+
+      if (stored === undefined) return { removed: 0 };
+
+      sql.exec(
+        `INSERT INTO app_search_fts (app_search_fts, rowid, text)
+         SELECT 'delete', id, text FROM app_search_text WHERE session = ?`,
+        session,
+      );
+      sql.exec(`DELETE FROM app_search_text WHERE session = ?`, session);
+      sql.exec(`DELETE FROM app_search_session WHERE session = ?`, session);
+
+      const counters = this.counters();
+
+      this.setCounter(ROWS_KEY, Math.max(0, (counters.get(ROWS_KEY) ?? 0) - stored.row_count));
+      this.setCounter(BYTES_KEY, Math.max(0, (counters.get(BYTES_KEY) ?? 0) - stored.byte_count));
+      this.setCounter(SESSIONS_KEY, Math.max(0, (counters.get(SESSIONS_KEY) ?? 0) - 1));
+
+      return { removed: stored.row_count };
+    });
+  }
+
+  /** The shard's counters, read from `app_search_meta`: no table scan, whatever it holds. */
+  async stats(): Promise<SearchStatsAnswer> {
+    this.shard();
+    this.schema();
+
+    const counters = this.counters();
+
+    return {
+      schemaVersion: this.version,
+      sessions: counters.get(SESSIONS_KEY) ?? 0,
+      rows: counters.get(ROWS_KEY) ?? 0,
+      textBytes: counters.get(BYTES_KEY) ?? 0,
+    };
+  }
+}
