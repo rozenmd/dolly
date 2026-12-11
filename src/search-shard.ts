@@ -34,7 +34,7 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   snippet must read that part's stored text and mask it with the secrets it holds now — so a hit
  *   names its part exactly (`session` and `seq`, the shard's own key for a row) even though it does
  *   not carry the text. `parts` is that read: the whole stored text of the parts a hit names, one
- *   session at a time, still with no caller (the merging step in `owner` will be the first).
+ *   session at a time, which `owner`'s search provider calls for each hit before it shows one.
  * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
  *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
  *   policy and must not sort by it.

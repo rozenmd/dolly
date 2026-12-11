@@ -44,15 +44,16 @@ import {
 /**
  * The `TranscriptSearch` object: one shard of the transcript search index, and nothing else.
  *
- * Today every session's searchable text is indexed inside the control-plane `owner` object (the
- * `Agent` class, transcript-index.ts): `app_transcript_text`, its external-content
- * `app_transcript_fts` and the watermarks that keep the index to date. That index works, but it
- * makes `owner` the one object every search, and every indexing pass, has to run through. Search is
- * moving out: session objects will push the text they index here, and `owner` will only forward a
- * query and merge the answers. This file is the first step of that move — the shard itself, its
- * tables, and its push, query, forget and stats calls — and NOTHING CALLS IT YET: no session feeds
- * it, `search_sessions` still reads `owner`'s own index, and there is no HTTP route. `owner` gains
- * no key, no call and no per-request work from this file.
+ * The control-plane `owner` object (the `Agent` class) indexes the sessions it hosts itself
+ * (transcript-index.ts: `app_transcript_text`, its external-content `app_transcript_fts` and the
+ * watermarks that keep it to date). A session that lives in its own object indexes its transcript
+ * the same way locally, and PUSHES what it indexed here: `Agent.feedTranscript` builds each batch
+ * with `feedBatch` (transcript-feed.ts) and sends it to the shard its adoption names. For those
+ * sessions `owner` only forwards the query and merges the answers: `search_sessions` asks the
+ * numbered shards through its `homedSearch` provider (search-wiring.ts), which calls `query` for a
+ * page and `parts` for the whole text of each hit before its snippet is shown. This file is that
+ * shard — its tables, and its push, query, parts, forget and stats calls. It adds no key to
+ * `owner`, holds no secret list, and has no HTTP route of its own.
  *
  * A shard is named `search-<something>` (search-shard.ts). The rule that picks which shard a
  * session pushes to is a later step and is deliberately not decided here, so any matching name is
@@ -103,8 +104,8 @@ import {
  * shows a snippet. The snippet alone cannot answer it (its «» marks split a secret, and its clip can
  * cut one), so the caller reads the text it needs by the key the hit carries (`session` and `seq`,
  * unique per stored part) — that read is `parts` below, one session and exact sequences, still
- * bounded and still read-only. Nothing calls it yet: no hit can leave here as more than a snippet,
- * and a caller that cannot read the whole part withholds the snippet instead of guessing.
+ * bounded and still read-only. `owner`'s provider reads it for every hit it may serve, and one
+ * that cannot read the whole part withholds the snippet instead of guessing.
  *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
  * Cloudflare, and for a few minutes around it the Worker, `owner`, a session object and each shard
@@ -147,6 +148,25 @@ const SESSIONS_KEY = "sessions";
  * fails there today. A malformed expression always gets a clean answer here.
  */
 const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated|unknown special query/i;
+
+/**
+ * The most values one statement may bind in a Durable Object's SQLite: `SQLITE_MAX_VARIABLE_NUMBER`
+ * defaults to 100, and workerd refuses more with `too many SQL variables` — a THROWN error, not an
+ * empty answer, so a statement that passes it fails the whole call it is part of.
+ *
+ * Every variable-length statement in this file is sized against this: the parts read binds one
+ * session plus at most MAX_PARTS_LOOKUPS sequences (65), the page query binds its match plus at most
+ * six filters, a push writes one row at a time (ten values), and the metadata read below is the only
+ * one that grows with a page — up to MAX_QUERY_HITS distinct sessions — so it is chunked.
+ */
+const SQL_PARAMETERS_LIMIT = 100;
+
+/**
+ * How many sessions one metadata read asks for. Inside SQL_PARAMETERS_LIMIT with headroom for a
+ * value that statement may gain later, so a page of up to MAX_QUERY_HITS distinct sessions costs at
+ * most three statements rather than one that would be refused.
+ */
+const SESSION_META_CHUNK = SQL_PARAMETERS_LIMIT - 10;
 
 /** A hit as the page query reads it, before it is narrowed to `SearchHit`. */
 type HitRow = {
@@ -659,45 +679,49 @@ export class TranscriptSearch extends DurableObject<Env> {
 
   /**
    * The repositories each of these sessions' newest metadata push declared, by session, for a
-   * public-only answer's echo (`SearchQueryAnswer.sessions`). One statement over the sessions a page
-   * names — at most MAX_QUERY_HITS, and `session` is the table's primary key — so a page costs no
-   * more than its own hits. A session with no metadata row is simply absent: the caller treats a
-   * missing entry as not public, as it must for an answer from a build without the field.
+   * public-only answer's echo (`SearchQueryAnswer.sessions`). At most one statement per
+   * SESSION_META_CHUNK sessions — a page may name up to MAX_QUERY_HITS, and binding them all in one
+   * `IN (...)` passes SQL_PARAMETERS_LIMIT, which SQLite refuses as a thrown error: the whole page
+   * would fail instead of answering, and every match in this object would be lost with it.
+   *
+   * Each chunk is one statement over `session`, the table's primary key, so a page costs at most
+   * three lookups rather than a scan. A session with no metadata row is simply absent: the caller
+   * treats a missing entry as not public, as it must for an answer from a build without the field.
    */
   private sessionMeta(sessions: readonly string[]): Map<string, readonly string[]> {
     const distinct = [...new Set(sessions)];
-
-    if (!distinct.length) return new Map();
-
-    const placeholders = distinct.map(() => "?").join(", ");
-
-    const rows = this.ctx.storage.sql
-      .exec<{ session: string; repositories: string }>(
-        `SELECT session, repositories FROM app_search_session_meta
-         WHERE session IN (${placeholders})`,
-        ...distinct,
-      )
-      .toArray();
-
     const meta = new Map<string, readonly string[]>();
 
-    for (const row of rows) {
-      let parsed: unknown;
+    for (let start = 0; start < distinct.length; start += SESSION_META_CHUNK) {
+      const chunk = distinct.slice(start, start + SESSION_META_CHUNK);
+      const placeholders = chunk.map(() => "?").join(", ");
 
-      try {
-        parsed = JSON.parse(row.repositories);
-      } catch {
-        // Storage is I/O: a value this build cannot read is treated as no list, and the caller then
-        // treats the session as not public, which is the safe direction.
-        continue;
+      const rows = this.ctx.storage.sql
+        .exec<{ session: string; repositories: string }>(
+          `SELECT session, repositories FROM app_search_session_meta
+           WHERE session IN (${placeholders})`,
+          ...chunk,
+        )
+        .toArray();
+
+      for (const row of rows) {
+        let parsed: unknown;
+
+        try {
+          parsed = JSON.parse(row.repositories);
+        } catch {
+          // Storage is I/O: a value this build cannot read is treated as no list, and the caller then
+          // treats the session as not public, which is the safe direction.
+          continue;
+        }
+
+        const repositories = Option.getOrUndefined(
+          Schema.decodeUnknownOption(Schema.Array(Schema.String))(parsed),
+        );
+
+        if (repositories !== undefined && repositories.length > 0)
+          meta.set(row.session, repositories);
       }
-
-      const repositories = Option.getOrUndefined(
-        Schema.decodeUnknownOption(Schema.Array(Schema.String))(parsed),
-      );
-
-      if (repositories !== undefined && repositories.length > 0)
-        meta.set(row.session, repositories);
     }
 
     return meta;
@@ -1047,9 +1071,11 @@ export class TranscriptSearch extends DurableObject<Env> {
    * throws, as it does for every method: that is not a caller's mistake about the request but a
    * place that was never a shard.
    *
-   * NOTHING CALLS THIS YET: `owner` gains no key and no call from this file. The merging step is
-   * later, and it is the step that withholds a snippet whose part it could not read — including on
-   * a shard older than this method, which rejects the call (search-shard.ts's version skew note).
+   * `owner`'s search provider calls this for every hit it may serve (`searchHomed`,
+   * search-wiring.ts): a part it cannot read — no such method on a shard older than this build, a
+   * failed call, a part that is gone or too large for an answer — withholds that hit's snippet
+   * (`SNIPPET_WITHHELD`) rather than showing text it could not check. No key is added to `owner`
+   * for it: the read goes to the shard the hit already names.
    */
   async parts(value: SearchParts): Promise<SearchPartsAnswer> {
     this.shard();

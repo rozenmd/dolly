@@ -808,6 +808,46 @@ it("filters by session, repository, role, time range and public", async () => {
   expect((await search("albatross", { publicOnly: true })).total).toBe(2);
 });
 
+it("answers a public-only page naming more sessions than one statement may bind", async () => {
+  // A Durable Object's SQLite refuses a statement that binds more than 100 values, so a page whose
+  // hits cover many sessions must not put them all in one `IN (...)`. 101 is the first count that
+  // would have passed the limit; 200 and 250 are the rest of the window MAX_QUERY_HITS allows.
+  const many = (index: number) => `k3n8m2v7q5${index.toString(36).padStart(2, "0")}`;
+  const at = (index: number) => [`example-org/repo-${index}`, `example-org/attached-${index}`];
+
+  for (const count of [101, 200, MAX_QUERY_HITS]) {
+    const name = `search-${count}`;
+
+    for (let index = 0; index < count; index += 1)
+      await store(
+        many(index),
+        [part(1, `albatross note ${index}`)],
+        { repositories: at(index), public: true },
+        name,
+      );
+
+    // The call answers — never a failed RPC — with the whole window counted and a page of hits.
+    const answer = await search("albatross", { publicOnly: true, limit: MAX_QUERY_HITS }, name);
+    const echoed = answer.sessions ?? {};
+
+    expect(answer.error).toBeUndefined();
+    expect(answer.total).toBe(count);
+    expect(answer.hits.length).toBeGreaterThan(50);
+
+    // Every hit served carries its own session's names, correctly, and no entry is for a cut hit.
+    expect(Object.keys(echoed).sort()).toEqual(answer.hits.map((hit) => hit.session).sort());
+
+    for (const hit of answer.hits)
+      expect(echoed[hit.session]).toEqual({
+        repositories: at(Number.parseInt(hit.session.slice(10), 36)),
+      });
+
+    // The page is short only when the 40,000-character answer bound cut it, and it says so.
+    expect(answer.partial === true).toBe(answer.hits.length < count);
+    expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  }
+});
+
 it("names each hit's part exactly, so a caller can read the text it must mask", async () => {
   // Two tool calls in ONE assistant entry: same session, entry, role, tool and time, and even the
   // same clipped snippet, so none of those names the part whose text has to be checked for secrets.
