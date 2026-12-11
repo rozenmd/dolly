@@ -291,9 +291,9 @@ it("answers a repeated requestId and refuses one used for another kind", async (
   ).rejects.toThrow(/already answered a `create-issue`/);
 
   // None of the refusals wrote anything: the issue is exactly as the create left it.
-  await expect(projectObject("ACME").getIssue({ number: first.issue.number })).resolves.toMatchObject(
-    { issue: first.issue, comments: [] },
-  );
+  await expect(
+    projectObject("ACME").getIssue({ number: first.issue.number }),
+  ).resolves.toMatchObject({ issue: first.issue, comments: [] });
 });
 
 it("reads one issue with its comments paged and the pulls linked to it", async () => {
@@ -351,6 +351,11 @@ it("reads one issue with its comments paged and the pulls linked to it", async (
   const clamped = await projectObject("ACME").getIssue({ number: issue.number, limit: 1_000 });
 
   expect(clamped.comments).toHaveLength(3);
+
+  // A comment is activity on the issue, so the list a screen reads shows it as just updated.
+  await expect(projectObject("ACME").listIssues({ limit: 1 })).resolves.toMatchObject({
+    issues: [{ number: issue.number, updatedAt: NOW + 3 }],
+  });
 });
 
 it("lists issues newest update first and pages stably across an insert", async () => {
@@ -370,11 +375,17 @@ it("lists issues newest update first and pages stably across an insert", async (
   // cursor: the pages neither repeat an issue nor skip one that existed when the first was read.
   const inserted = (await newIssue("ACME", "Opened between pages", NOW + 100)).issue;
 
-  const second = await projectObject("ACME").listIssues({ after: first.nextAfter ?? undefined, limit: 2 });
+  const second = await projectObject("ACME").listIssues({
+    after: first.nextAfter ?? undefined,
+    limit: 2,
+  });
 
   expect(second.issues.map((issue) => issue.key)).toEqual(["ACME-3", "ACME-2"]);
 
-  const third = await projectObject("ACME").listIssues({ after: second.nextAfter ?? undefined, limit: 2 });
+  const third = await projectObject("ACME").listIssues({
+    after: second.nextAfter ?? undefined,
+    limit: 2,
+  });
 
   expect(third.issues.map((issue) => issue.key)).toEqual(["ACME-1"]);
   expect(third.nextAfter).toBeNull();
@@ -532,16 +543,17 @@ it("requires a non-empty comment to move an issue to needs you", async () => {
   await expect(move("")).rejects.toThrow(/failed: comment/);
   await expect(move("   ")).rejects.toThrow(/failed: comment/);
 
+  // The only request row is the create's: a refused move writes nothing at all.
   expect(
     await inObject(projectObjectName("ACME"), (sql) => ({
       comments: count(sql, "comment"),
       requests: count(sql, "request"),
     })),
-  ).toEqual({ comments: 0, requests: 0 });
+  ).toEqual({ comments: 0, requests: 1 });
 
-  await expect(
-    projectObject("ACME").getIssue({ number: issue.number }),
-  ).resolves.toMatchObject({ issue: { status: "in review", statusBy: null } });
+  await expect(projectObject("ACME").getIssue({ number: issue.number })).resolves.toMatchObject({
+    issue: { status: "in review", statusBy: null },
+  });
 
   // The same status sent again while the issue is in it is not a move, so it needs no comment.
   await expect(
@@ -552,7 +564,7 @@ it("requires a non-empty comment to move an issue to needs you", async () => {
       by: "owner",
       requestId: uuid(),
     }),
-  ).resolves.toMatchObject({ issue: { status: "in review", comment: null } });
+  ).resolves.toMatchObject({ issue: { status: "in review" }, comment: null });
 });
 
 it("treats a comment as activity even when no field changed, and a no-op as an answer", async () => {
@@ -576,9 +588,9 @@ it("treats a comment as activity even when no field changed, and a no-op as an a
     }),
   ).resolves.toEqual(noop);
 
-  expect(
-    (await projectObject("ACME").getIssue({ number: issue.number })).issue.updatedAt,
-  ).toBe(NOW);
+  expect((await projectObject("ACME").getIssue({ number: issue.number })).issue.updatedAt).toBe(
+    NOW,
+  );
 
   // A comment with no field change moves the issue up the list, because a comment is activity.
   const commented = await projectObject("ACME").updateIssue(NOW + 20, {
@@ -623,7 +635,11 @@ it("caps what a write may store and refuses ill-formed text by field name", asyn
   // A well-formed emoji round-trips exactly: the answer, a replay and a read agree.
   const requestId = uuid();
   const title = "Follow up \ud83d\ude80";
-  const created = await projectObject("ACME").createIssue(NOW, { title, author: "owner", requestId });
+  const created = await projectObject("ACME").createIssue(NOW, {
+    title,
+    author: "owner",
+    requestId,
+  });
 
   expect(created.issue.title).toBe(title);
 
@@ -664,17 +680,17 @@ it("caps what a write may store and refuses ill-formed text by field name", asyn
     call(projectObjectName("ACME"), (object) => object.listIssues({ limit: 0 })),
   ).rejects.toThrow(/failed: limit/);
 
-  await expect(
-    projectObject("ACME").listIssues({ limit: 1_000 }),
-  ).resolves.toMatchObject({ issues: [{ key: "ACME-1" }] });
+  await expect(projectObject("ACME").listIssues({ limit: 1_000 })).resolves.toMatchObject({
+    issues: [{ key: "ACME-1" }],
+  });
 
   // A field the call does not know is ignored, as a newer caller's extra field would be.
   const input = { title: "Extra field", author: "owner", requestId: uuid(), extra: true };
 
   // SAFETY: what the RPC actually receives is a JSON body, not a typed value.
-  await expect(
-    projectObject("ACME").createIssue(NOW, input as never),
-  ).resolves.toMatchObject({ issue: { title: "Extra field" } });
+  await expect(projectObject("ACME").createIssue(NOW, input as never)).resolves.toMatchObject({
+    issue: { title: "Extra field" },
+  });
 
   // SAFETY: as above — a title that is not a string is what a broken caller sends.
   await expect(
@@ -797,7 +813,9 @@ it("creates the general project once and keeps GEN reserved", async () => {
   ).rejects.toThrow(/reserved project code/);
 
   await expect(
-    call("projects", (object) => object.updateProject(NOW, { code: "GEN", title: "Mine", requestId: uuid() })),
+    call("projects", (object) =>
+      object.updateProject(NOW, { code: "GEN", title: "Mine", requestId: uuid() }),
+    ),
   ).resolves.toMatchObject({ project: { code: "GEN", title: "Mine" } });
 
   // The general project's own object answers like any other project's.
@@ -806,6 +824,19 @@ it("creates the general project once and keeps GEN reserved", async () => {
     schemaVersion: 2,
     counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
   });
+
+  // Renamed away from `GEN`, it is still the project `ensureGeneralProject` answers: the alias
+  // names the same object, so the call never mints a second general project.
+  await directory().renameProjectCode(LATER + 1, {
+    code: "GEN",
+    newCode: "TEAM",
+    requestId: uuid(),
+  });
+
+  await expect(
+    directory().ensureGeneralProject(LATER + 2, { requestId: uuid() }),
+  ).resolves.toMatchObject({ project: { code: "TEAM", objectName: "project-GEN" } });
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 });
 
 it("hides an archived project from the list and unarchives it back", async () => {
@@ -910,7 +941,10 @@ it("renames a project's title, clears its description and refuses a reused reque
   // A request id already spent on another kind is refused.
   await expect(
     call("projects", (object) =>
-      object.archiveProject(NOW, { code: "ACME", requestId: created.project ? requestId : requestId }),
+      object.archiveProject(NOW, {
+        code: "ACME",
+        requestId: created.project ? requestId : requestId,
+      }),
     ),
   ).rejects.toThrow(/already answered a `update-project`/);
 
@@ -977,9 +1011,9 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ZENO",
     objectName: "project-ACME",
   });
-  await expect(
-    call("projects", (object) => object.resolve({ code: "NOPE" })),
-  ).rejects.toThrow(/Project `NOPE` was not found/);
+  await expect(call("projects", (object) => object.resolve({ code: "NOPE" }))).rejects.toThrow(
+    /Project `NOPE` was not found/,
+  );
 
   expect((await directory().listProjects()).projects.map((project) => project.code)).toEqual([
     "ZENO",
@@ -1003,8 +1037,9 @@ it("renames a project's code and keeps every old id resolving", async () => {
   // The second, idempotent call tells it the new code; a retry answers the same thing.
   const sync = uuid();
 
-  await expect(projectObject("ACME").setCode(NOW + 12, { code: "zeno", requestId: sync })).resolves
-    .toEqual({ code: "ZENO" });
+  await expect(
+    projectObject("ACME").setCode(NOW + 12, { code: "zeno", requestId: sync }),
+  ).resolves.toEqual({ code: "ZENO" });
   await expect(
     projectObject("ACME").setCode(NOW + 13, { code: "BETA", requestId: sync }),
   ).resolves.toEqual({ code: "ZENO" });
@@ -1072,7 +1107,7 @@ it("refuses a code rename that is reserved, taken or another project's retired c
   await expect(rename("ACME", "GEN")).rejects.toThrow(/reserved project code/);
   await expect(rename("ACME", "new")).rejects.toThrow(/reserved project code/);
   await expect(rename("ACME", "BETA")).rejects.toThrow(/already exists/);
-  await expect(rename("ACME", "NOPE")).rejects.toThrow(/Project `NOPE` was not found/);
+  await expect(rename("GONE", "ZETA")).rejects.toThrow(/Project `GONE` was not found/);
   await expect(rename("ACME", "AB")).rejects.toThrow(/failed: newCode/);
 
   await directory().renameProjectCode(NOW + 5, {
@@ -1096,7 +1131,9 @@ it("refuses a code rename that is reserved, taken or another project's retired c
 it("refuses every new method on an object whose role does not serve it", async () => {
   // The directory serves the new directory calls and refuses the project ones.
   await expect(
-    call("projects", (object) => object.createIssue(NOW, { title: "x", author: "owner", requestId: uuid() })),
+    call("projects", (object) =>
+      object.createIssue(NOW, { title: "x", author: "owner", requestId: uuid() }),
+    ),
   ).rejects.toThrow(/is a project method/);
   await expect(call("projects", (object) => object.getIssue({ number: 1 }))).rejects.toThrow(
     /is a project method/,
@@ -1128,7 +1165,8 @@ it("refuses every new method on an object whose role does not serve it", async (
   for (const run of [
     (object: Projects) => object.listProjects({ includeArchived: true }),
     (object: Projects) => object.ensureGeneralProject(NOW, { requestId: uuid() }),
-    (object: Projects) => object.updateProject(NOW, { code: "ACME", title: "x", requestId: uuid() }),
+    (object: Projects) =>
+      object.updateProject(NOW, { code: "ACME", title: "x", requestId: uuid() }),
     (object: Projects) => object.archiveProject(NOW, { code: "ACME", requestId: uuid() }),
     (object: Projects) => object.unarchiveProject(NOW, { code: "ACME", requestId: uuid() }),
     (object: Projects) =>
@@ -1149,7 +1187,9 @@ it("refuses every new method on an object whose role does not serve it", async (
     ),
   ).rejects.toThrow(/Expected the object name/);
   await expect(
-    runInDurableObject(unnamed, (instance) => instance.ensureGeneralProject(NOW, { requestId: uuid() })),
+    runInDurableObject(unnamed, (instance) =>
+      instance.ensureGeneralProject(NOW, { requestId: uuid() }),
+    ),
   ).rejects.toThrow(/Expected the object name/);
   await expect(
     runInDurableObject(unnamed, (instance) => instance.resolve({ code: "ACME" })),
@@ -1197,9 +1237,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   await runInDurableObject(env.PROJECTS.getByName("project-ACME"), (_instance, state) => {
     versionOneSchema(state.storage.sql, "project");
 
-    state.storage.sql.exec(
-      `INSERT INTO seq (name, value) VALUES ('item', 1)`,
-    );
+    state.storage.sql.exec(`INSERT INTO seq (name, value) VALUES ('item', 1)`);
     state.storage.sql.exec(
       `INSERT INTO issue (number, title, description, status, author, created_at, updated_at)
        VALUES (1, 'Already here', NULL, 'in review', 'someone', ?, ?)`,
@@ -1224,7 +1262,9 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     ],
   });
 
-  await expect(directory().createProject(NOW, { code: "ACME", title: "Ignored", requestId: projectRequest })).resolves.toEqual({
+  await expect(
+    directory().createProject(NOW, { code: "ACME", title: "Ignored", requestId: projectRequest }),
+  ).resolves.toEqual({
     project: {
       code: "ACME",
       title: "Acme work",
@@ -1245,9 +1285,9 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     directory().archiveProject(NOW + 1, { code: "ACME", requestId: uuid() }),
   ).resolves.toMatchObject({ project: { archivedAt: NOW + 1 } });
 
-  await expect(
-    directory().listProjects({ includeArchived: true }),
-  ).resolves.toMatchObject({ projects: [{ code: "ACME" }] });
+  await expect(directory().listProjects({ includeArchived: true })).resolves.toMatchObject({
+    projects: [{ code: "ACME" }],
+  });
 
   await expect(
     directory().ensureGeneralProject(NOW + 2, { requestId: uuid() }),
@@ -1286,9 +1326,9 @@ it("upgrades a version 1 object in place and answers every new method", async ()
 
   expect(created.issue.number).toBe(2);
 
-  await expect(newComment("ACME", created.issue.number, "A comment", LATER + 1)).resolves.toMatchObject(
-    { comment: { id: 1, body: "A comment" } },
-  );
+  await expect(
+    newComment("ACME", created.issue.number, "A comment", LATER + 1),
+  ).resolves.toMatchObject({ comment: { id: 1, body: "A comment" } });
 
   // Both objects record version 2, the directory has the column the upgrade added, and it is the
   // only schema difference: nothing version 1 wrote was renamed, repurposed or dropped.
