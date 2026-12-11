@@ -519,6 +519,7 @@ import {
   remoteActivity,
   remoteParentKey,
   remoteProjection,
+  remotePullKeys,
   remotePullRow,
   remotePullRows,
   remoteRow,
@@ -13989,7 +13990,7 @@ export class Agent extends DurableObject<Env> {
     // cached read a local row's builder read for itself.
     const cached = new Map<string, CachedPullSummary>();
 
-    await this.refreshPullsFrom(listed.sessions, now, cached);
+    await this.refreshPullsFrom(listed.sessions, now, cached, remotePullKeys(remote));
 
     const pulled = remotePullRows(listed.sessions, remote, cached, now);
 
@@ -14094,7 +14095,7 @@ export class Agent extends DurableObject<Env> {
     const sessions = assembleServed(served, globals.chief?.session);
     const cached = new Map<string, CachedPullSummary>();
 
-    await this.refreshPullsFrom(sessions, now, cached);
+    await this.refreshPullsFrom(sessions, now, cached, remotePullKeys(remote));
 
     const pulled = remotePullRows(sessions, remote, cached, now);
 
@@ -14253,7 +14254,7 @@ export class Agent extends DurableObject<Env> {
     // drift check must compare one row, not two descriptions of it that differ by a badge.
     const cached = new Map<string, CachedPullSummary>();
 
-    await this.refreshPullsFrom(rows, now, cached);
+    await this.refreshPullsFrom(rows, now, cached, remotePullKeys(remote));
 
     return remotePullRows(rows, remote, cached, now).rows;
   }
@@ -14832,9 +14833,10 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  /** The cached GitHub reads behind the pull requests the served rows show: the read the refresh
-   * queue has always made, returned so the remote rows it covers can be merged from the same
-   * values without a second read, and the queue for the stale ones.
+  /**
+   * The cached GitHub reads behind the pull requests the served rows show: the read the refresh
+   * queue has always made, filled into `into` so the remote rows it covers can be merged from the
+   * same values without a second read, and the queue for the stale ones.
    *
    * The values are handed back so the list can merge them into the remote rows it serves
    * (`session-facts.ts` `remotePullRows`) without a second read: a remote row's pull request is one
@@ -14842,17 +14844,19 @@ export class Agent extends DurableObject<Env> {
    * needs. When no served row names a pull request nothing is read, nothing is queued and `into`
    * is left untouched, exactly as before this path merged remote rows.
    *
-   * A refresh already in flight used to short-circuit before the read; the read now always
-   * happens, because the merge needs the values this build serves. That is the same one batched
-   * get as any other build (only the refreshes are skipped), so a list request costs no operation
-   * more than the read it already made; only a build that arrives inside the refresh window pays
-   * a read it used to skip.
+   * A refresh already in flight short-circuits exactly as it did before this change, with one
+   * exception: a build that has to merge a remote row's pull request reads those rows' keys only
+   * (`merge`), because the cached read they need cannot be answered any other way. A build with no
+   * such row — every build while nothing is homed — reads nothing at all, as on main; and with no
+   * refresh in flight every build reads the one batched get it always did.
    */
   private async refreshPullsFrom(
     sessions: readonly SavedSession[],
     now = Date.now(),
     /** Filled with the cached reads, so the caller can merge them without a second read. */
     into?: Map<string, CachedPullSummary>,
+    /** The keys a remote-row merge needs (`remotePullKeys`): the only read while a refresh runs. */
+    merge?: ReadonlySet<string>,
   ): Promise<void> {
     const pulls = new Map<string, PullRef>();
 
@@ -14865,8 +14869,15 @@ export class Agent extends DurableObject<Env> {
 
     if (!pulls.size) return;
 
+    // The refreshes in flight are the queue's; a build that has to merge a remote row's pull
+    // request still needs its cached read, and only its keys, so it reads just those. Nothing to
+    // merge is the old short-circuit: no read, no queue, exactly as main did.
+    const inFlight = this.pullSummaryRefresh !== undefined;
+    const keys = inFlight ? [...pulls.keys()].filter((key) => merge?.has(key)) : [...pulls.keys()];
+
+    if (keys.length === 0) return;
+
     const cached = into ?? new Map<string, CachedPullSummary>();
-    const keys = [...pulls.keys()];
 
     for (let offset = 0; offset < keys.length; offset += 100) {
       const page = await this.ctx.storage.get<CachedPullSummary>(keys.slice(offset, offset + 100));
@@ -14874,22 +14885,21 @@ export class Agent extends DurableObject<Env> {
       for (const [key, value] of page) cached.set(key, value);
     }
 
-    if (!this.pullSummaryRefresh) {
-      const stale = [...pulls].filter(([key]) => {
-        const value = cached.get(key);
-        const state = value?.summary.state;
-        const ttl = state === "merged" || state === "closed" ? 600_000 : 60_000;
+    if (inFlight) return;
 
-        return (
-          (!value || value.checked + ttl <= now) &&
-          (this.pullSummaryRetryAfter.get(key) ?? 0) <= now
-        );
-      });
+    const stale = [...pulls].filter(([key]) => {
+      const value = cached.get(key);
+      const state = value?.summary.state;
+      const ttl = state === "merged" || state === "closed" ? 600_000 : 60_000;
 
-      stale.sort(([a], [b]) => (cached.get(a)?.checked ?? 0) - (cached.get(b)?.checked ?? 0));
-      // Bound network fan-out per request; later polls pick up the rest without blocking the list.
-      this.refreshPullSummaries(stale.slice(0, 12));
-    }
+      return (
+        (!value || value.checked + ttl <= now) && (this.pullSummaryRetryAfter.get(key) ?? 0) <= now
+      );
+    });
+
+    stale.sort(([a], [b]) => (cached.get(a)?.checked ?? 0) - (cached.get(b)?.checked ?? 0));
+    // Bound network fan-out per request; later polls pick up the rest without blocking the list.
+    this.refreshPullSummaries(stale.slice(0, 12));
   }
 
   async archiveSession(id: string, archived: boolean) {

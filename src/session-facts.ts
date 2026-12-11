@@ -269,6 +269,29 @@ export type PulledRows = {
   expiresAt: number;
 };
 
+/** No remote row names a pull request: a build has no key to merge, and nothing extra to read. */
+const NO_PULL_KEYS: ReadonlySet<string> = new Set();
+
+/**
+ * The `pull-summary:` keys the remote rows of a view name: the exact keys a list build has to
+ * merge (`remotePullRows`), and the only read a build makes while a pull refresh is already in
+ * flight (`Agent.refreshPullsFrom`). Empty while nothing is homed, so a build with no session in
+ * its own object asks for no key and reads nothing extra.
+ */
+export function remotePullKeys(remote: RemoteSessionsView | undefined): ReadonlySet<string> {
+  if (remote === undefined || remote.facts.length === 0) return NO_PULL_KEYS;
+
+  const keys = new Set<string>();
+
+  for (const fact of remote.facts) {
+    const pull = fact.row.pullRequest;
+
+    if (pull !== undefined) keys.add(pullSummaryKey(pull));
+  }
+
+  return keys;
+}
+
 /**
  * The remote rows a served list holds, with their pull requests' cached reads applied (and the
  * earliest badge expiry, for the list's rebuild clock).
