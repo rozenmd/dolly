@@ -236,7 +236,13 @@ it("accepts the new ChatGPT models through the Worker and registers them for inf
   await signIn();
   const provider = chatgptProvider();
 
-  for (const id of ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]) {
+  for (const id of [
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]) {
     const model = provider.getModels().find((entry) => entry.id === id);
     expect(model?.api).toBe("openai-responses");
 
