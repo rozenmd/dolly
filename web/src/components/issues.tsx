@@ -7,6 +7,7 @@ import {
   mergeIssues,
   projectChoices,
   projectName,
+  projectNeedsYou,
   readIssuePage,
   readNeedsYou,
   readProjects,
@@ -17,6 +18,7 @@ import {
   type Section,
 } from "../lib/issues";
 import { ago } from "../lib/time";
+import { watchProjects } from "../lib/project-events";
 import { Picker } from "./picker";
 
 /** One page of issues per section, and per project when "All projects" is selected. */
@@ -34,6 +36,12 @@ export type IssueTracker = {
   readonly count: number;
   readonly error: string;
   readonly loading: boolean;
+  /** A live event or a successful reconnect, for the pages to reread what they show. */
+  readonly live?: {
+    readonly sequence: number;
+    readonly kind: "open" | "event";
+    readonly codes?: readonly string[];
+  };
   readonly reload: () => void;
 };
 
@@ -44,10 +52,9 @@ function message(cause: unknown, fallback: string) {
 /**
  * The projects and the `needs you` count the sidebar needs.
  *
- * One request for the project list and one small page per project for its count: the API has no
- * cross-project list, so the badge is the only way to know across projects without fetching every
- * issue. It loads when the app is signed in and again when the Issues page is visited (the caller
- * does that), and never polls.
+ * One request for the project list and its counts; an older directory without counts falls back
+ * to one small page per project. It loads when the app is signed in, again when the Issues page
+ * is visited (the caller does that), and on each tracker event; never on a timer.
  */
 export function useIssueTracker(connected: boolean, countVisible: boolean): IssueTracker {
   const [state, setState] = useState<{
@@ -59,7 +66,13 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   }>({ enabled: undefined, projects: [], count: 0, error: "", loading: false });
 
   const [version, setVersion] = useState(0);
+
+  const [live, setLive] = useState<
+    { sequence: number; kind: "open" | "event"; codes?: readonly string[] } | undefined
+  >();
+
   const loads = useRef(0);
+  const liveSequence = useRef(0);
 
   useEffect(() => {
     if (!connected) return;
@@ -101,7 +114,11 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         let error = "";
 
         try {
-          count = await readNeedsYou(listed.projects, controller.signal);
+          // Every project's count in the list answer is one request; only an older directory
+          // without counts pays for the one-row pages.
+          count =
+            projectNeedsYou(listed.projects) ??
+            (await readNeedsYou(listed.projects, controller.signal));
         } catch (cause) {
           if (!controller.signal.aborted)
             error = message(cause, "Could not count the issues that need you.");
@@ -126,8 +143,30 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   }, [connected, countVisible, version]);
 
   const reload = useCallback(() => setVersion((value) => value + 1), []);
+  const reloadRef = useRef(reload);
 
-  return { ...state, reload };
+  reloadRef.current = reload;
+
+  useEffect(() => {
+    if (!connected || state.enabled !== true) return;
+
+    const announce = (kind: "open" | "event", codes?: readonly string[]) => {
+      liveSequence.current += 1;
+      setLive({
+        sequence: liveSequence.current,
+        kind,
+        ...(codes !== undefined && { codes }),
+      });
+      reloadRef.current();
+    };
+
+    return watchProjects(
+      () => announce("open"),
+      (event) => announce("event", event.codes),
+    );
+  }, [connected, state.enabled]);
+
+  return { ...state, live, reload };
 }
 
 /** The project picker in the Issues header: every non-archived project after "All projects". */
@@ -223,6 +262,7 @@ export function IssuesView({
   const [reloadVersion, setReloadVersion] = useState(0);
   const loads = useRef(0);
   const live = useRef(true);
+  const rowsLoaded = useRef(false);
   // The selection whose rows are on screen; refreshing the same one keeps them rather than
   // flashing the skeleton between a write and its answer.
   const shown = useRef("");
@@ -275,6 +315,7 @@ export function IssuesView({
 
         for (const [status, section] of loaded) sections[status] = section;
 
+        rowsLoaded.current = true;
         setView({ phase: "ready", sections });
       } catch (cause) {
         if (seq !== loads.current || signal.aborted || !live.current) return;
@@ -294,6 +335,21 @@ export function IssuesView({
 
     return () => controller.abort();
   }, [load, tracker.enabled, reloadVersion]);
+
+  const liveSequence = tracker.live?.sequence ?? 0;
+  const liveKind = tracker.live?.kind;
+  const liveCodes = tracker.live?.codes?.join(",") ?? "";
+
+  useEffect(() => {
+    if (liveSequence === 0) return;
+    // The first open is covered by the load already on its way; a later open has a gap to close.
+
+    if (liveKind === "open" && !rowsLoaded.current) return;
+
+    if (liveCodes && effective && !liveCodes.split(",").includes(effective)) return;
+
+    setReloadVersion((held) => held + 1);
+  }, [liveSequence, liveKind, liveCodes, effective]);
 
   async function showMore(status: IssueStatus) {
     if (view.phase !== "ready") return;

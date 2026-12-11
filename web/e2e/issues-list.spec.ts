@@ -27,7 +27,7 @@ const SettingsAnswer = Schema.Struct({ enabled: Schema.Boolean });
 const CreatedProject = Schema.Struct({ project: Schema.Struct({ code: Schema.String }) });
 
 const CreatedIssue = Schema.Struct({
-  issue: Schema.Struct({ key: Schema.String, title: Schema.String }),
+  issue: Schema.Struct({ number: Schema.Finite, key: Schema.String, title: Schema.String }),
 });
 
 /** A body the tracker's write routes accept: every field is a string or a boolean. */
@@ -118,7 +118,7 @@ test(
       return response.text();
     }
 
-    const write = (method: "POST" | "PUT", path: string, body: WriteBody) =>
+    const write = (method: "POST" | "PUT" | "PATCH", path: string, body: WriteBody) =>
       text(path, {
         method,
         headers: { "Content-Type": "application/json" },
@@ -138,14 +138,17 @@ test(
     const archive = (code: string) =>
       write("POST", `/projects/${code}/archive`, { requestId: uuid() });
 
-    const createIssue = async (code: string, title: string, status: string) =>
-      decodeIssue(
-        await write("POST", `/projects/${code}/issues`, {
-          title,
-          status,
-          requestId: uuid(),
-        }),
-      );
+    const createIssue = async (
+      code: string,
+      title: string,
+      status: string,
+      description?: string,
+    ) => {
+      const base = { title, status, requestId: uuid() } satisfies WriteBody;
+      const body = description ? { ...base, description } : base;
+
+      return decodeIssue(await write("POST", `/projects/${code}/issues`, body));
+    };
 
     try {
       // Start from a known switch and no live project: earlier runs (or the local preview's
@@ -166,7 +169,12 @@ test(
       await createProject(bolt, "Bolt");
 
       const acmeNeeds = [
-        await createIssue(acme, "Fix the login redirect", "needs you"),
+        await createIssue(
+          acme,
+          "Fix the login redirect",
+          "needs you",
+          "The callback drops the state parameter.",
+        ),
         await createIssue(acme, "Show the export button on phones", "needs you"),
       ];
 
@@ -211,12 +219,10 @@ test(
       // The link and its count appear only while the tracker is on.
       await open(page, "/", "#workspace-navigation");
 
-      const issuesLink = page.getByRole("link", { name: /Issues/ });
+      const issuesLink = page.locator('a[href="/issues"]');
 
       await expect(issuesLink).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator('a[href="/issues"] .workspace-worker-count')).toHaveText(
-        "3 need you",
-      );
+      await expect(issuesLink).toHaveText(/Issues\s*3 need you/);
 
       await issuesLink.click();
       await expect(page).toHaveURL(/\/issues$/);
@@ -349,6 +355,197 @@ test(
       expect(layout.titleTop).toBeGreaterThan(layout.keyTop + 8);
       expect(layout.width).toBeGreaterThanOrEqual(layout.listWidth - 1);
 
+      // A row opens the detail beside the list. Comments, status moves and the comment a move
+      // back to Needs you needs are all against the real Worker.
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await open(page, `/issues?project=${acme}`, "#issues-project");
+
+      const needsHeading = page.locator(
+        'section[aria-labelledby="issues-needs-you"] .issues-heading',
+      );
+
+      const badge = page.locator('a[href="/issues"] .workspace-worker-count');
+
+      await expect(needsHeading).toHaveText("Needs you 2");
+      await page.getByText(acmeNeeds[0]!.title, { exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`/issues/${acmeNeeds[0]!.key}\\?project=${acme}$`));
+      await expect(page.locator(".issue-detail")).toBeVisible();
+      await expect(page.locator("#issues-project")).toBeVisible();
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+      await expect(
+        page.getByText("The callback drops the state parameter.", { exact: true }),
+      ).toBeVisible();
+
+      const commentBox = page.locator("#issue-comment");
+
+      await commentBox.fill("Checked the callback order.");
+      await page.getByRole("button", { name: "Add comment", exact: true }).click();
+      await expect(page.getByText("Checked the callback order.", { exact: true })).toBeVisible();
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText("Checked the callback order.", { exact: true })).toBeVisible();
+
+      const statusButtons = page.locator(".issue-status-button");
+      const needsYou = statusButtons.nth(0);
+      const inReview = statusButtons.nth(1);
+
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+
+      // A status move is optimistic and the list and badge refresh without a skeleton.
+      await inReview.click();
+      await expect(inReview).toHaveAttribute("aria-pressed", "true");
+      await expect(badge).toHaveText("2 need you", { timeout: 15_000 });
+      await expect(needsHeading).toHaveText("Needs you 1", { timeout: 15_000 });
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true");
+
+      // Moving back to Needs you without a comment is refused before any request; the status
+      // stays where it was. With a comment, the move lands and the comment joins the thread.
+      await needsYou.click();
+      await expect(
+        page.getByText("Add a comment to move this issue to Needs you.", { exact: true }),
+      ).toBeVisible();
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true");
+
+      await commentBox.fill("Back to the owner: the redirect still fails.");
+      await needsYou.click();
+      await expect(needsYou).toHaveAttribute("aria-pressed", "true");
+      await expect(badge).toHaveText("3 need you", { timeout: 15_000 });
+      await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
+      await expect(
+        page.getByText("Back to the owner: the redirect still fails.", { exact: true }),
+      ).toBeVisible();
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".issue-comment")).toHaveCount(2);
+      await expect(page.locator(".issue-comment p").first()).toHaveText(
+        "Checked the callback order.",
+      );
+      await expect(page.locator(".issue-comment p").last()).toHaveText(
+        "Back to the owner: the redirect still fails.",
+      );
+
+      // The feed updates the badge, the filtered list and the open detail with no reload. Give the
+      // socket a moment to finish its handshake after the last reload first.
+      await sleep(2_000);
+
+      await write("PATCH", `/projects/${acme}/issues/${acmeNeeds[1]!.number}`, {
+        status: "done",
+        requestId: uuid(),
+      });
+      await expect(needsHeading).toHaveText("Needs you 1", { timeout: 15_000 });
+      await expect(badge).toHaveText("2 need you", { timeout: 15_000 });
+
+      await write("POST", `/projects/${acme}/issues/1/comments`, {
+        text: "A live comment.",
+        requestId: uuid(),
+      });
+      await expect(page.getByText("A live comment.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await write("PATCH", `/projects/${acme}/issues/1`, {
+        status: "in review",
+        requestId: uuid(),
+      });
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true", {
+        timeout: 15_000,
+      });
+      await expect(needsHeading).toHaveText("Needs you 0", { timeout: 15_000 });
+      await expect(badge).toHaveText("1 need you", { timeout: 15_000 });
+
+      // An issue with no comments says so.
+      await open(page, `/issues/${acmeReview.key}?project=${acme}`, ".issue-detail");
+      await expect(page.getByText("No comments yet.", { exact: true })).toBeVisible();
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+
+      // On a phone the panel is the page: no list beside it, 44px controls, and Close returns to
+      // the list with the project still selected.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".issues-list-pane")).not.toBeVisible();
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+
+      const statusHeight = await needsYou.evaluate(
+        (button) => button.getBoundingClientRect().height,
+      );
+
+      const sendHeight = await page
+        .locator(".issue-comment-box .primary-button")
+        .evaluate((button) => button.getBoundingClientRect().height);
+
+      expect(statusHeight).toBeGreaterThanOrEqual(44);
+      expect(sendHeight).toBeGreaterThanOrEqual(44);
+
+      await page.locator('button[aria-label="Close issue"]').click();
+      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
+      await expect(page.locator(".issues-section").first()).toBeVisible();
+      await expect(page.locator(".issue-detail")).toHaveCount(0);
+
+      // A failed status move rolls the buttons back to the issue's prior state.
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+
+      let detailFetches = 0;
+
+      await page.route("**/api/projects/*/issues/*", (route) => {
+        detailFetches += 1;
+
+        return route.fulfill({
+          status: 500,
+          json: {
+            error:
+              route.request().method() === "PATCH"
+                ? "The move failed."
+                : "The detail is unavailable.",
+          },
+        });
+      });
+      await statusButtons.nth(2).click();
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true", {
+        timeout: 15_000,
+      });
+      await expect(page.getByText("The move failed.", { exact: true })).toBeVisible();
+
+      // A detail whose read fails says so and offers Retry.
+      await page.goto(`/issues/${acmeReview.key}?project=${acme}`);
+      await dismissDialog(page);
+      await expect(page.getByText("The detail is unavailable.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page.locator(".issue-detail .inline-alert .secondary-button")).toBeVisible();
+
+      // A failed list answers an alert with Retry; Retry asks again (two needs-you list hits), not
+      // a no-op. This is the one state the preview tool cannot stage (no interception).
+      let listNeedsHits = 0;
+
+      await page.route("**/api/projects/*/issues?status=*&limit=50", (route) => {
+        if (route.request().url().includes("status=needs-you")) listNeedsHits += 1;
+
+        return route.fulfill({ status: 500, json: { error: "The list is unavailable." } });
+      });
+      await page.goto(`/issues?project=${acme}`);
+      await dismissDialog(page);
+      await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await page.locator(".inline-alert .secondary-button").click();
+      await sleep(500);
+      await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
+      expect(listNeedsHits).toBe(2);
+
       // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, "/settings/account", "#issue-tracker");
@@ -362,7 +559,7 @@ test(
 
       await open(page, "/", "#workspace-navigation");
       await sleep(1_000);
-      await expect(page.getByRole("link", { name: /Issues/ })).toHaveCount(0);
+      await expect(page.locator('a[href="/issues"]')).toHaveCount(0);
 
       await open(page, "/issues", ".empty-state");
       await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
@@ -370,6 +567,12 @@ test(
         "href",
         "/settings/account",
       );
+
+      // A detail address with the tracker off is the off page, not a hidden panel that fetches.
+      detailFetches = 0;
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".empty-state");
+      await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
+      expect(detailFetches).toBe(0);
     } finally {
       // Leave the tracker off: this spec's last act is the switch, and a failed run must not leave
       // every later local run with a tracker it did not expect.

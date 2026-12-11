@@ -32,12 +32,20 @@ export const STATUS_QUERIES: Readonly<Record<IssueStatus, string>> = {
   done: "done",
 };
 
+/** A project's exact counts, when the directory has repaired them; absent means unknown. */
+const ProjectCounts = Schema.Struct({
+  needsYou: Schema.Finite,
+  inReview: Schema.Finite,
+  done: Schema.Finite,
+});
+
 const ProjectRecord = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
+  counts: Schema.optional(ProjectCounts),
 });
 
 export type Project = typeof ProjectRecord.Type;
@@ -169,6 +177,19 @@ export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
   ];
 }
 
+/** The badge's count from the projects answer alone: null when any project's count is unknown. */
+export function projectNeedsYou(projects: readonly Project[]): number | null {
+  let total = 0;
+
+  for (const project of projects) {
+    if (project.counts === undefined) return null;
+
+    total += project.counts.needsYou;
+  }
+
+  return total;
+}
+
 /** The project's name for an issue row, or its code when the list no longer holds it. */
 export function projectName(projects: readonly Project[], code: string): string {
   return projects.find((project) => project.code === code)?.title ?? code;
@@ -285,6 +306,20 @@ const IssueThreadAnswer = Schema.Struct({
 /** An issue and its thread: the detail panel's whole answer. */
 export type IssueThread = typeof IssueThreadAnswer.Type;
 
+/** A status move's answer: the issue as it now reads, and the comment the move may have written. */
+const IssueUpdateAnswer = Schema.Struct({
+  code: Schema.String,
+  issue: IssueRecord,
+  comment: Schema.NullOr(CommentRecord),
+});
+
+export type IssueUpdate = typeof IssueUpdateAnswer.Type;
+
+/** A new comment's answer: the comment as the project stored it. */
+const CommentAnswer = Schema.Struct({ code: Schema.String, comment: CommentRecord });
+
+export type AddedIssueComment = typeof CommentAnswer.Type;
+
 /** One issue and its thread as the API answered it. */
 export function issueThread(text: string): IssueThread {
   return Schema.decodeUnknownSync(Schema.fromJsonString(IssueThreadAnswer))(text);
@@ -321,12 +356,13 @@ export async function changeIssueStatus(
   number: number,
   status: IssueStatus,
   comment?: string,
-): Promise<IssueThread> {
-  const body: ApiBody = { status, requestId: crypto.randomUUID() };
+  requestId: string = crypto.randomUUID(),
+): Promise<IssueUpdate> {
+  const body: ApiBody = { status, requestId };
 
   if (comment) body.comment = comment;
 
-  return issueThread(
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssueUpdateAnswer))(
     await request(
       `/projects/${encodeURIComponent(code)}/issues/${number}`,
       body,
@@ -341,11 +377,38 @@ export async function addIssueComment(
   code: string,
   number: number,
   text: string,
-): Promise<IssueThread> {
-  return issueThread(
+  requestId: string = crypto.randomUUID(),
+): Promise<AddedIssueComment> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(CommentAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/issues/${number}/comments`, {
       text,
-      requestId: crypto.randomUUID(),
+      requestId,
     }),
   );
+}
+
+/** One write's id, kept while its payload is unchanged so a retry is the same write. */
+export function stableRequest(
+  held: { readonly key: string; readonly id: string } | undefined,
+  key: string,
+  mint: () => string,
+) {
+  return held?.key === key ? held : { key, id: mint() };
+}
+
+/** Apply a status answer without dropping comments that arrived while the move was in flight. */
+export function applyStatus(thread: IssueThread, update: IssueUpdate): IssueThread {
+  const comments =
+    update.comment && !thread.comments.some((entry) => entry.id === update.comment?.id)
+      ? [...thread.comments, update.comment]
+      : thread.comments;
+
+  return { ...thread, issue: update.issue, comments };
+}
+
+/** Append a comment to the thread as it is now, after any status answer that landed first. */
+export function applyComment(thread: IssueThread, comment: IssueComment): IssueThread {
+  if (thread.comments.some((entry) => entry.id === comment.id)) return thread;
+
+  return { ...thread, comments: [...thread.comments, comment] };
 }

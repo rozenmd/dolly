@@ -228,7 +228,7 @@ export function WorkspaceApp() {
   // The tracker's switch, projects and `needs you` count: what the sidebar link and badge need.
   const tracker = useIssueTracker(connected, !phone || mobileOpen);
   const [issuesRefresh, setIssuesRefresh] = useState(0);
-  const issuesSearchProject = issueOpen ? issueSearch?.project : issuesSearch?.project;
+  const issuesSearchProject = issuesSearch?.project ?? issueSearch?.project;
 
   const issuesProject =
     issuesSearchProject && tracker.projects.some((project) => project.code === issuesSearchProject)
@@ -1865,7 +1865,7 @@ export function WorkspaceApp() {
               )}
             </div>
             <div className="header-actions">
-              {issuesOpen ? (
+              {issuesArea ? (
                 tracker.enabled === true && (
                   <IssueProjectPicker
                     projects={tracker.projects}
@@ -1982,10 +1982,15 @@ export function WorkspaceApp() {
                   activeKey={issueOpen ? issueKey : ""}
                   refreshKey={issuesRefresh}
                   detail={
-                    issueOpen ? (
+                    issueOpen && tracker.enabled === true ? (
                       <IssueDetail
                         issueKey={issueKey}
+                        live={tracker.live}
                         onChanged={() => {
+                          // The live feed rereads the badge and list after a write; only a page
+                          // without a connection needs the explicit refresh.
+                          if (tracker.live) return;
+
                           setIssuesRefresh((held) => held + 1);
                           tracker.reload();
                         }}

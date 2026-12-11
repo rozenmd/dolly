@@ -2460,6 +2460,10 @@ code.summary-label {
   .issue-status-button {
     min-height: 44px;
   }
+  .issue-detail .icon-button {
+    width: 44px;
+    height: 44px;
+  }
   .issue-comment-box .primary-button {
     width: 100%;
     min-height: 44px;
