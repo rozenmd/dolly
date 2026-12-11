@@ -6076,7 +6076,8 @@ export class Agent extends DurableObject<Env> {
    *
    * `owner` decides, from its own records, whether this session may read the target at all — the
    * family edges `child-parent:`, then the read-only veto, then the widest leg (its root is the web
-   * app) — and answers the target's state with `stateOnly`. Only a running target is registered,
+   * app, or a run of an automation, which reads as web-started on main) — and answers the target's
+   * state with `stateOnly`. Only a running target is registered,
    * and the registration is a write in the TARGET's own object (`registerWaiter`), named by the
    * waiter `owner` can reach: the calling object's own stored identity in a session object, and the
    * caller's address here. `owner` stores nothing of it, and this method writes nothing itself.
@@ -6362,8 +6363,9 @@ export class Agent extends DurableObject<Env> {
    * itself exactly as on every call it makes (`this.callerName()`); nothing in the message says who
    * sent it, and nothing the sender claims about itself is read beyond that id.
    *
-   * Allowed: a sender whose root origin `owner` recorded as the web app's — the same walk a hosted
-   * session's reach takes (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
+   * Allowed: a sender whose root origin `owner` recorded as the web app's, or as a run of an
+   * automation (which reads as web-started on main) — the same walk a hosted session's reach takes
+   * (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
    * child (`child-parent:`, in either direction). That edge is `owner`'s own record and needs no
    * children document: once `pruneChildren` forgets an entry, main's `hostedChild` stops answering
    * it, while this rung still reaches the child the record names. Any other root (a GitHub or
@@ -6631,7 +6633,8 @@ export class Agent extends DurableObject<Env> {
    *
    * `owner` is the only object that keeps the records saying who may read whom, so it decides here
    * exactly as it does for `task_status` (`statusInHomedObject`: the two family edges, then the
-   * read-only veto, then the widest leg — the caller's root is the web app), and answers the
+   * read-only veto, then the widest leg — the caller's root is the web app, or a run of an
+   * automation, which reads as web-started on main) — and answers the
    * target's state. Only a running target is registered as a waiter, and that is a write in the
    * TARGET's own object (`registerWaiter`), named by the caller's own stored identity; `owner`
    * stores nothing of it, and there is no second rule anywhere: a wait is allowed exactly where a

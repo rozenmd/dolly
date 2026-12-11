@@ -30,21 +30,21 @@
  *
  * The readers split in two, and only the first group refuses a record of a kind it does not accept:
  *
- * - **Permission readers**, which decide what a session may do or reach with another. Two of them
- *   accept the `automation` shape, and each was decided by the change that first writes it: the MCP
- *   scope (`workerScope`, which reads the automation's own `mcpServers` from `owner`'s
- *   `AutomationDoc`, so a run in an object of its own gets exactly the servers an `owner`-hosted run
- *   of the same automation gets) and the origin walk (`hostedFrom`, which reports the automation
- *   origin). The rest accept the `web` shape alone — `StoredSessionOrigin` in agent.ts decodes it, or
- *   `originFromRecord` narrows to it — and so refuse an `automation` record exactly as they refuse a
- *   value this build cannot read: `originMayReadSessions` (the `dolly` tool's session reads),
- *   `statusFrom`'s widest leg (`webRooted`), the message reach (`deliverFrom`), `homedTarget` and
- *   `ownerAutomations`. An `owner`-hosted run is allowed some of those because its own conversation
- *   reads as web-started; that gap for a run in its own object is required later work. `sessionOrigin`
- *   itself never reads this record: it answers for a conversation in `owner`, and a session in an
- *   object of its own has none there. `statusInHomedObject` — the read `statusFrom` and `task_status`
- *   share — never reads it either: a target is placed by its `home:` and the two family edges, so the
- *   target's own kind decides nothing there.
+ * - **Permission readers**, which decide what a session may do or reach with another. All of them
+ *   accept the `automation` shape, each where it accepts the web origin a run `owner` hosts reads as
+ *   on main (such a run is an ownerless conversation with no GitHub or Slack thread, so
+ *   `sessionOrigin` answers `{kind:"web"}` for it): the MCP scope (`workerScope`, which reads the
+ *   automation's own `mcpServers` from `owner`'s `AutomationDoc`, so a run in an object of its own
+ *   gets exactly the servers an `owner`-hosted run of the same automation gets), the origin walk
+ *   (`hostedFrom`, which reports the automation origin), `originMayReadSessions` (the `dolly` tool's
+ *   session reads), `webRooted` (`statusFrom`/`waitFrom`'s widest leg), `deliverFrom`'s sender leg,
+ *   and `homedTarget` and `deliverFrom`'s target leg (which decode the record themselves through
+ *   `StoredCreatedSessionOrigin` in agent.ts). `ownerAutomations` is the one that still accepts the
+ *   `web` shape alone (`StoredSessionOrigin`), so the `automations` tool is refused to a run.
+ *   `sessionOrigin` itself never reads this record: it answers for a conversation in `owner`, and a
+ *   session in an object of its own has none there. `statusInHomedObject` — the read `statusFrom` and
+ *   `task_status` share — never reads it either: a target is placed by its `home:` and the two family
+ *   edges, so the target's own kind decides nothing there.
  * - **Presence readers**, which only need to know that `owner` created this session itself, take any
  *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
  *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`
@@ -102,10 +102,10 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
  *
  * `automation` is the second shape: a run of an automation, in an object of its own, recorded with
  * the automation's own id — the id its document in `AutomationDoc` has, never a conversation. Only
- * the run's own creation writes one, and only while the `automation` switch is on; the readers that
- * decide what such a session may reach keep refusing this kind wherever they accept `web` alone, and
- * the ones that only ask whether `owner` created the session itself accept it as they accept any
- * value (agent.ts's `originFromRecord` lists both groups).
+ * the run's own creation writes one, and only while the `automation` switch is on; every permission
+ * reader accepts it where it accepts the web origin a run `owner` hosts reads as, and the ones that
+ * only ask whether `owner` created the session itself accept it as they accept any value (agent.ts's
+ * `originFromRecord` lists both groups).
  */
 export type SessionOriginRecord =
   | {
