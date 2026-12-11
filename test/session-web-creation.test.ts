@@ -314,9 +314,9 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   // record, its home). The batched settings read is the new session object borrowing `owner`'s defaults
   // when it starts (`remoteDefaults`), which is that object's own cost, not the creation's.
   //
-  // Two reads are the search assignment's (search-assignment.ts): the claim is now the one-key batched
-  // form the parent's assignment joins when a spawn has one, and a new parentless session reads the
-  // current number once — the extra key this creation costs, and the only one.
+  // One read is the search assignment's (search-assignment.ts): a new parentless session reads the
+  // current number once — the extra key this creation costs, and the only one. The claim is read on its
+  // own, one key, as it always was.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
     // The claim first: a repeat answers it before anything is validated.
     [`create:${requestId}`],
@@ -372,12 +372,13 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
       .sort((left, right) => left.order - right.order)
       .map((event) => event.text);
 
-  // One put of six keys — the claim, the home, the search object its feed pushes to, the origin record,
-  // the open marker and the routing gate's flag — then the adoption, the session's own setup, the
-  // publication its creator owes it, and the marker's removal. No `child-parent:` and no
-  // `child-branch:`, because a web session has no parent and no spawn.
+  // One put of five keys — the claim, the home, the origin record, the open marker and the routing
+  // gate's flag — then the adoption, the session's own setup, the publication its creator owes it, and
+  // the marker's removal. No `child-parent:` and no `child-branch:`, because a web session has no
+  // parent and no spawn; no per-session record of the search assignment either, which lives in the
+  // claim's own value.
   expect(sequence()).toEqual([
-    `put create:${requestId},${homeKey(publicId)},search-shard:${publicId},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
+    `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
     `adopt ${publicId}`,
     // The claim key is the spawn key: the one durable name a create of this kind has.
     `begin create:${requestId}`,
@@ -386,8 +387,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   ]);
 
   // What that put stored: the claim a repeat and the repair finish the creation from, the home the
-  // routing gate reads, the search object its feed pushes to, and `owner`'s own record that it created
-  // this session itself.
+  // routing gate reads, and `owner`'s own record that it created this session itself.
   expect(await stored("owner", `create:${requestId}`)).toEqual({
     publicId,
     model: MODEL,
@@ -409,7 +409,6 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     searchShard: "search-1",
   });
   expect(await stored("owner", homeKey(publicId))).toBe(home);
-  expect(await stored("owner", `search-shard:${publicId}`)).toBe("search-1");
   expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
     kind: "web",
     at: expect.any(Number),

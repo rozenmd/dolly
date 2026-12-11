@@ -241,19 +241,17 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
   };
 
   /**
-   * The sequence `main` (ddefc66) produced, measured with this same probe, with the ids filled in —
-   * plus the one key the search assignment added to the same put (search-assignment.ts): the session's
-   * search object, written with its claim rather than beside it.
+   * The sequence `main` (ddefc66) produced, measured with this same probe, with the ids filled in. The
+   * search assignment (search-assignment.ts) adds no key to it: the name rides the claim this put
+   * already writes.
    */
   const sequenceOf = (parent: number, requestId: string, publicId: string) => [
-    // One put: the spawn claim, the home, the parent, the branches, the search object and the routing
-    // gate's flag.
+    // One put: the spawn claim, the home, the parent, the branches and the routing gate's flag.
     `put ${[
       `spawn:${parent}:${requestId}`,
       homeKey(publicId),
       remoteParentKey(publicId),
       `child-branch:${publicId}`,
-      `search-shard:${publicId}`,
       "homes:any",
     ].join(",")}`,
     `adopt ${publicId}`,
@@ -287,11 +285,10 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
       parentPublicId: String(conversation),
       model: MODEL,
       createdAt: expect.any(Number),
-      // Its parent is a session `owner` hosts, so there is no tree record to inherit: the child takes
-      // the current object, and records it in its claim and beside it.
+      // Its parent is a session `owner` hosts, so its object hands in no name to inherit: the child
+      // takes the current object, and records it in its claim — the only place it is kept.
       searchShard: "search-1",
     });
-    expect(await stored("owner", `search-shard:${publicId}`)).toBe("search-1");
     expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
     expect(await stored("owner", remoteParentKey(publicId))).toBe(String(conversation));
     expect(await stored("owner", `child-branch:${publicId}`)).toEqual([branchFor(publicId)]);

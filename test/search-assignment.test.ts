@@ -13,6 +13,7 @@ import { sessionObjectNameOf } from "./session-id";
 import { Agent } from "../src/agent";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
+import { remoteParentKey } from "../src/session-facts";
 import type { PublicSessionId } from "../src/session-id";
 import { TranscriptIndex } from "../src/transcript-index";
 import { TranscriptSearch } from "../src/transcript-search";
@@ -21,7 +22,6 @@ import {
   SEARCH_SHARD_CHECK_MS,
   SEARCH_SHARD_CURRENT_KEY,
   SEARCH_SHARD_FULL_BYTES,
-  searchShardKey,
 } from "../src/search-assignment";
 
 /**
@@ -267,8 +267,8 @@ it("assigns a web session in its own object to search-1, in its claim put and it
 
   held.mockRestore();
 
-  // One record, in the put that claims the session: the name, and no write beside it.
-  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
+  // No record of its own: the name is the claim's own copy, in the put that already claims the
+  // session, and the put writes exactly the keys it wrote before this step.
   expect(await stored("owner", `create:${requestId}`)).toMatchObject({
     publicId,
     searchShard: "search-1",
@@ -277,12 +277,12 @@ it("assigns a web session in its own object to search-1, in its claim put and it
     [
       `create:${requestId}`,
       homeKey(publicId),
-      searchShardKey(publicId),
       sessionOriginKey(publicId),
       `create-open:${publicId}`,
       "homes:any",
     ],
   ]);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("search-shard:"))).toEqual([]);
 
   // The number itself is read and never written: nothing but the alarm's own check advances it.
   expect(await currentOf()).toBeUndefined();
@@ -299,7 +299,8 @@ it("reads the current number once per instance, and costs each creation one key 
 
   const first = await countOwner();
   const requestId = crypto.randomUUID();
-  const one = created(await createWebSession(requestId));
+
+  created(await createWebSession(requestId));
 
   const firstCost = counted(first);
 
@@ -310,9 +311,9 @@ it("reads the current number once per instance, and costs each creation one key 
     first.get.mock.calls.filter((call) => getKeys(call).includes(SEARCH_SHARD_CURRENT_KEY)),
   ).toHaveLength(1);
 
-  // And the put gained exactly one key, the session's own assignment.
+  // And the put gained nothing at all: the name rides the claim, which the put already wrote.
   expect(first.put.mock.calls.map(putKeys)).toContainEqual(
-    expect.arrayContaining([searchShardKey(one)]),
+    expect.arrayContaining([`create:${requestId}`]),
   );
 
   const second = await countOwner();
@@ -320,7 +321,7 @@ it("reads the current number once per instance, and costs each creation one key 
 
   const secondCost = counted(second);
 
-  expect(await stored("owner", searchShardKey(two))).toBe("search-1");
+  expect(await adoptionOf(two)).toMatchObject({ shard: "search-1" });
 
   // The second creation on the same instance reads the number from memory: exactly one fewer `get`
   // than the first, and the same puts, statements and alarm calls — one key of overhead each, and no
@@ -334,7 +335,7 @@ it("reads the current number once per instance, and costs each creation one key 
   held.mockRestore();
 });
 
-it("inherits a tree's search object one hop at a time, from the parent's own record", async () => {
+it("inherits a tree's search object one hop at a time, from the parent's own adoption", async () => {
   await switchWebOn();
 
   const adopted = vi.spyOn(Agent.prototype, "adopt");
@@ -345,7 +346,6 @@ it("inherits a tree's search object one hop at a time, from the parent's own rec
   const grand = await spawnFrom(home(worker.id), worker.id, "Do the grandchild's thing");
 
   for (const publicId of [root, worker.id, grand.id]) {
-    expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
     expect(await adoptionOf(publicId)).toMatchObject({ publicId, shard: "search-1" });
   }
 
@@ -356,19 +356,19 @@ it("inherits a tree's search object one hop at a time, from the parent's own rec
     "search-1",
   ]);
 
-  // The grandchild's creation found its parent's assignment in the claim's own batched read — the
-  // parent's key and nothing else — so the tree needs no second look at the current number.
+  // A child's name comes from its parent's object, in the spawn call `owner` already receives, so
+  // the tree needs no second look at the current number and no record of its own.
   const spies = await countOwner();
 
   const second = await spawnFrom(home(worker.id), worker.id, "Another worker");
 
-  expect(await stored("owner", searchShardKey(second.id))).toBe("search-1");
-  expect(spies.get.mock.calls.map(getKeys).filter((keys) => keys.length === 2)).toEqual([
-    [expect.stringMatching(/^spawn:/), searchShardKey(worker.id)],
-  ]);
+  expect(await adoptionOf(second.id)).toMatchObject({ shard: "search-1" });
   expect(
-    spies.get.mock.calls.filter((call) => getKeys(call).includes(SEARCH_SHARD_CURRENT_KEY)),
+    spies.get.mock.calls.filter((call) =>
+      getKeys(call).some((key) => key.startsWith("search-shard:")),
+    ),
   ).toEqual([]);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("search-shard:"))).toEqual([]);
 }, 90_000);
 
 it("keeps an existing tree on its object when the number advances, and gives a new root the new one", async () => {
@@ -391,17 +391,15 @@ it("keeps an existing tree on its object when the number advances, and gives a n
   const fresh = created(await createWebSession(crypto.randomUUID()));
   const freshWorker = await spawnFrom(home(fresh), fresh, "Follow the new object");
 
-  expect(await stored("owner", searchShardKey(fresh))).toBe("search-2");
-  expect(await stored("owner", searchShardKey(freshWorker.id))).toBe("search-2");
+  expect(await adoptionOf(fresh)).toMatchObject({ shard: "search-2" });
   expect(await adoptionOf(freshWorker.id)).toMatchObject({ shard: "search-2" });
 
   // The tree that was already assigned keeps its own object for ever: a record is never rewritten,
   // so a worker spawned under it now is still on `search-1`.
   const oldWorker = await spawnFrom(home(root), root, "Stay on the old object");
 
-  expect(await stored("owner", searchShardKey(oldWorker.id))).toBe("search-1");
-  expect(await stored("owner", searchShardKey(root))).toBe("search-1");
   expect(await adoptionOf(oldWorker.id)).toMatchObject({ shard: "search-1" });
+  expect(await adoptionOf(root)).toMatchObject({ shard: "search-1" });
 }, 90_000);
 
 it("reuses the name its claim stored when a creation is retried, and when owner's repair finishes it", async () => {
@@ -426,7 +424,6 @@ it("reuses the name its claim stored when a creation is retried, and when owner'
   // SAFETY: `home:` is only ever written for a public id (`homeKey`), so the suffix is one.
   const publicId = claimed.slice("home:".length) as PublicSessionId;
 
-  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
   expect(await stored<{ searchShard?: string }>("owner", `create:${requestId}`)).toMatchObject({
     searchShard: "search-1",
   });
@@ -445,7 +442,6 @@ it("reuses the name its claim stored when a creation is retried, and when owner'
     .toBe(publicId);
 
   expect(await adoptionOf(publicId)).toMatchObject({ shard: "search-1" });
-  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
 
   // And a repeat of the finished creation writes nothing at all, so the name cannot move either:
   // three reads and no more — the switch this start's kind is gated on, the claim, and the marker
@@ -454,7 +450,7 @@ it("reuses the name its claim stored when a creation is retried, and when owner'
 
   expect(created(await createWebSession(requestId))).toBe(publicId);
   expect(counted(repeat)).toEqual({ get: 3, put: 0, list: 0, delete: 0, exec: 0, alarms: 0 });
-  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
+  expect(await adoptionOf(publicId)).toMatchObject({ shard: "search-1" });
 }, 90_000);
 
 it("advances once past the ceiling, never on a failing stats, and never at a creation", async () => {
@@ -496,7 +492,7 @@ it("advances once past the ceiling, never on a failing stats, and never at a cre
 
   const third = created(await createWebSession(crypto.randomUUID()));
 
-  expect(await stored("owner", searchShardKey(third))).toBe("search-2");
+  expect(await adoptionOf(third)).toMatchObject({ shard: "search-2" });
 
   await windowPassed();
   await alarm();
@@ -506,9 +502,9 @@ it("advances once past the ceiling, never on a failing stats, and never at a cre
 
   // An overshoot is accepted and the number never goes down: the sessions already assigned to
   // `search-1` stay there, and so does the number.
-  expect(await stored("owner", searchShardKey(root))).toBe("search-1");
-  expect(await stored("owner", searchShardKey(second))).toBe("search-1");
-  expect(await stored("owner", searchShardKey(third))).toBe("search-2");
+  expect(await adoptionOf(root)).toMatchObject({ shard: "search-1" });
+  expect(await adoptionOf(second)).toMatchObject({ shard: "search-1" });
+  expect(await adoptionOf(third)).toMatchObject({ shard: "search-2" });
 }, 90_000);
 
 it("creates anyway when the current number is unreadable, and never writes a number over it", async () => {
@@ -525,7 +521,7 @@ it("creates anyway when the current number is unreadable, and never writes a num
 
   // The session is created, on the first object: the fault costs it nothing, it is logged, and the
   // alarm never overwrites the value it could not read with a number it would have to guess.
-  expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
+  expect(await adoptionOf(publicId)).toMatchObject({ shard: "search-1" });
   expect(await adoptionOf(publicId)).toMatchObject({ shard: "search-1" });
 
   await alarm();
@@ -552,16 +548,17 @@ it("reads the current number once for two creations that start together", async 
   expect(
     spies.get.mock.calls.map(getKeys).filter((keys) => keys.includes(SEARCH_SHARD_CURRENT_KEY)),
   ).toHaveLength(1);
-  expect(await stored("owner", searchShardKey(created(one)))).toBe("search-1");
-  expect(await stored("owner", searchShardKey(created(two)))).toBe("search-1");
+  expect(await adoptionOf(created(one))).toMatchObject({ shard: "search-1" });
+  expect(await adoptionOf(created(two))).toMatchObject({ shard: "search-1" });
 });
 
-it("finds a parent's record through an id in another case, and keeps that tree together", async () => {
+it("keeps a tree together when the parent's id reaches owner in another case", async () => {
   await switchWebOn();
 
   const root = created(await createWebSession(crypto.randomUUID()));
 
-  // The number moves on, so a child that failed to find its parent's record would take `search-2`.
+  // The number moves on, so a child that lost its tree's name would take `search-2`: only the name
+  // the parent's object hands in keeps it on `search-1`.
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: 2 }),
   );
@@ -569,8 +566,9 @@ it("finds a parent's record through an id in another case, and keeps that tree t
 
   const child = await owner().createChildForSessionObject({
     spawnKey: crypto.randomUUID(),
-    // The same session, written in another case: `parsePublicId` folds it, so its key is found.
+    // The same session, written in another case: `parsePublicId` folds it before `owner` checks it.
     parentPublicId: root.toUpperCase(),
+    searchShard: "search-1",
     model: MODEL,
     prompt: "Follow the tree",
     requestId: crypto.randomUUID(),
@@ -586,31 +584,59 @@ it("finds a parent's record through an id in another case, and keeps that tree t
 
   if ("error" in child) throw new Error(`the spawn was refused: ${child.error}`);
 
-  expect(await stored("owner", searchShardKey(child.publicId))).toBe("search-1");
   expect(await adoptionOf(child.publicId)).toMatchObject({ shard: "search-1" });
 }, 90_000);
 
-it("falls back to the current object when a parent's record is not a search name", async () => {
+it("takes the name a parent's object hands in, and refuses one ahead of the number it knows", async () => {
   await switchWebOn();
 
   const root = created(await createWebSession(crypto.randomUUID()));
 
-  // A record of another type, and a string that is not a search object's name: neither names a shard.
-  for (const corrupt of [{ n: 3 }, "not a shard"]) {
-    await runInDurableObject(owner(), (_, state) =>
-      state.storage.put(searchShardKey(root), corrupt),
-    );
+  // The number moves on, and a fresh instance reads it: from here this instance knows `search-2`, so a
+  // name at or below it can be checked against something.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: 2 }),
+  );
+  await abortAllDurableObjects();
 
-    const child = await home(root).spawnChild(root, {
-      content: "Follow the current object",
+  created(await createWebSession(crypto.randomUUID()));
+
+  /** One spawn from the root, with the name a parent's object would hand in, as an object could. */
+  const spawn = (searchShard: string) =>
+    owner().createChildForSessionObject({
+      spawnKey: crypto.randomUUID(),
+      parentPublicId: root,
+      model: MODEL,
+      prompt: "Follow the name",
       requestId: crypto.randomUUID(),
+      workspace: {
+        checkout: { kind: "none" as const },
+        keepsAskOwner: false,
+        start: {},
+        title: "Follow the name",
+      },
+      mode: "code",
+      depth: 0,
+      searchShard,
     });
 
-    if (!child || "error" in child) throw new Error("the spawn was refused");
+  const spawned = async (name: string) => {
+    const child = await spawn(name);
 
-    expect(await stored("owner", searchShardKey(child.id))).toBe("search-1");
-    expect(await adoptionOf(child.id)).toMatchObject({ shard: "search-1" });
-  }
+    if ("error" in child) throw new Error(`the spawn was refused: ${child.error}`);
+
+    return adoptionOf(child.publicId);
+  };
+
+  // A name at or below the number this instance knows is taken as given: the tree stays on `search-1`
+  // rather than on the current object, which is what a fallback would have chosen.
+  expect(await spawned("search-1")).toMatchObject({ shard: "search-1" });
+
+  // A name ahead of the number, one from outside the numbered set, and a value that is not a search
+  // object's name at all are all refused: the child takes the current object.
+  expect(await spawned("search-3")).toMatchObject({ shard: "search-2" });
+  expect(await spawned("search-feed-a")).toMatchObject({ shard: "search-2" });
+  expect(await spawned("not a shard")).toMatchObject({ shard: "search-2" });
 }, 90_000);
 
 it("never advances on an answer it cannot read, nor on a count that is not a number", async () => {
@@ -701,7 +727,12 @@ it("keeps a worker's assignment in the put that first claims it, and never rewri
 
   if (claim === undefined) throw new Error("the failed spawn wrote no claim");
 
-  expect(await stored("owner", searchShardKey(claim.publicId))).toBe("search-1");
+  // Its parent is a session `owner` hosts, so no name was handed in: the child takes the current
+  // object, and the claim's own value is the only place that name is kept.
+  expect(await stored("owner", `spawn:${root}:${requestId}`)).toMatchObject({
+    searchShard: "search-1",
+  });
+  expect(await adoptionOf(claim.publicId)).toBeUndefined();
 
   // The retry finds its claim, so it rewrites the claim, its parent and its branches as it always
   // has — and leaves the assignment record alone: it was written once, by the put that created it.
@@ -718,8 +749,15 @@ it("keeps a worker's assignment in the put that first claims it, and never rewri
   expect(puts.put.mock.calls.map(putKeys)).toContainEqual(
     expect.arrayContaining([`spawn:${root}:${requestId}`]),
   );
-  expect(puts.put.mock.calls.map(putKeys).flat()).not.toContain(searchShardKey(claim.publicId));
-  expect(await stored("owner", searchShardKey(claim.publicId))).toBe("search-1");
+  expect(puts.put.mock.calls.map(putKeys)).toEqual([
+    [
+      `spawn:${root}:${requestId}`,
+      homeKey(claim.publicId),
+      remoteParentKey(claim.publicId),
+      `child-branch:${claim.publicId}`,
+      "homes:any",
+    ],
+  ]);
   expect(await adoptionOf(claim.publicId)).toMatchObject({ shard: "search-1" });
 }, 90_000);
 
@@ -736,8 +774,8 @@ it("finds a turn's text in the object its session was assigned, and in no other"
 
   const second = created(await createWebSession(crypto.randomUUID()));
 
-  expect(await stored("owner", searchShardKey(first))).toBe("search-1");
-  expect(await stored("owner", searchShardKey(second))).toBe("search-2");
+  expect(await adoptionOf(first)).toMatchObject({ shard: "search-1" });
+  expect(await adoptionOf(second)).toMatchObject({ shard: "search-2" });
 
   // Both run a turn, through the object the creation made.
   await home(first).prompt(first, "Remember the heliotrope lantern", crypto.randomUUID());
@@ -831,15 +869,18 @@ describe("Version skew", () => {
       return known.call(this, rest);
     });
 
-    const publicId = created(await createWebSession(crypto.randomUUID()));
+    const requestId = crypto.randomUUID();
+    const publicId = created(await createWebSession(requestId));
 
     older.mockRestore();
 
-    // `owner`'s record is written exactly as it would be, and the object simply has no shard: it is
-    // never fed, and nothing retries or rewrites the record to give it one.
-    expect(await stored("owner", searchShardKey(publicId))).toBe("search-1");
+    // `owner`'s own record is written exactly as it would be, and the object simply has no shard: it
+    // is never fed, and nothing retries or rewrites the record to give it one.
     expect(await adoptionOf(publicId)).toMatchObject({ publicId });
     expect((await adoptionOf(publicId))?.shard).toBeUndefined();
+    expect(await stored("owner", `create:${requestId}`)).toMatchObject({
+      searchShard: "search-1",
+    });
 
     await home(publicId).prompt(publicId, "Nothing to feed", crypto.randomUUID());
 
@@ -850,18 +891,24 @@ describe("Version skew", () => {
   it("gives a child the current object when its parent has no recorded assignment", async () => {
     await switchWebOn();
 
-    // A parent in its own object created before this step: its home and its origin record are there,
-    // its assignment never was.
+    // A parent in its own object adopted before this step: its record is there, its `shard` never
+    // was, so its object hands `owner` no name and the child takes the current object.
     const parent = created(await createWebSession(crypto.randomUUID()));
 
-    await runInDurableObject(owner(), (_, state) => state.storage.delete(searchShardKey(parent)));
+    await runInDurableObject(home(parent), async (_, state) => {
+      const record = await state.storage.get<{ shard?: string }>("session-home:adopted");
+
+      if (record === undefined) throw new Error("no adoption record");
+
+      delete record.shard;
+
+      await state.storage.put("session-home:adopted", record);
+    });
 
     const child = await spawnFrom(home(parent), parent, "Follow the current object");
 
     // The child is created now, so it takes what is current now; nothing backfills the parent.
-    expect(await stored("owner", searchShardKey(child.id))).toBe("search-1");
     expect(await adoptionOf(child.id)).toMatchObject({ shard: "search-1" });
-    expect(await stored("owner", searchShardKey(parent))).toBeUndefined();
   }, 90_000);
 
   it("assigns nothing on a retry whose claim an older owner wrote without a name", async () => {
@@ -899,7 +946,6 @@ describe("Version skew", () => {
       const { searchShard: _searchShard, ...rest } = claim;
 
       await state.storage.put(`create:${requestId}`, rest);
-      await state.storage.delete(searchShardKey(publicId));
     });
 
     // A fresh instance's start probe finds the open marker and makes the repair due now; the
@@ -914,6 +960,5 @@ describe("Version skew", () => {
 
     // Repaired, and fed by nothing: no name is invented for a session that was created without one.
     expect((await adoptionOf(publicId))?.shard).toBeUndefined();
-    expect(await stored("owner", searchShardKey(publicId))).toBeUndefined();
   }, 90_000);
 });

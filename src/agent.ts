@@ -440,8 +440,8 @@ import {
   SEARCH_SHARD_FIRST,
   SEARCH_SHARD_FULL_BYTES,
   SearchShardCurrent,
-  searchShardKey,
   searchShardName,
+  searchShardNumber,
   storedSearchShard,
 } from "./search-assignment";
 import type { TranscriptSearch } from "./transcript-search";
@@ -872,6 +872,15 @@ type CreateChild = {
   workspace: RemoteChildConfig;
   mode: string;
   depth: number;
+  /**
+   * The search object the parent's own object is assigned, so the child joins its tree
+   * (search-assignment.ts). It is the parent's stored adoption `shard`, never tool input — the
+   * calling object strips anything else — and `owner` still checks it before using it: a search
+   * object's name, from the numbered set, never ahead of the current number this instance knows.
+   * Absent or refused means the current object, which is what every parent built before this step
+   * and every parent `owner` hosts gets.
+   */
+  searchShard?: string;
 };
 
 /**
@@ -892,6 +901,8 @@ type CreateRemoteSession = {
   workspace: RemoteChildConfig;
   mode: string;
   depth: number;
+  /** The search object the parent's own object is assigned, as it handed it in (see `CreateChild`). */
+  searchShard?: string;
 };
 
 /**
@@ -920,11 +931,11 @@ type SessionClaim = {
    */
   workspaceId?: string;
   /**
-   * The search object this session's transcript feed was assigned at creation, beside the
-   * `search-shard:<public id>` record the same put writes (search-assignment.ts). It is the claim's
-   * own copy, so a retried or repaired creation reuses the name it was assigned instead of choosing
-   * one: a claim written before the assignment existed carries none, and such a session stays
-   * unassigned rather than being given a name it was never created with. Read by this path alone.
+   * The search object this session's transcript feed was assigned at creation (search-assignment.ts).
+   * The claim is the ONLY record of it: no per-session key exists, so a retried or repaired creation
+   * reuses this name instead of choosing one, and a claim written before the assignment existed
+   * carries none — such a session stays unassigned rather than being given a name it was never
+   * created with. Read by this path alone.
    */
   searchShard?: string;
 };
@@ -1005,6 +1016,12 @@ export type SessionCreation = SessionCreationJob &
          * worker has none. Typed as the worker's own shape, so a resume can never switch kind.
          */
         resume?: (recorded: SessionClaim) => WorkerSessionCreation;
+        /**
+         * The search object the parent's own object handed in for this spawn (search-assignment.ts),
+         * checked by the creator with `parentSearchShard` before it is used and never written
+         * anywhere as it came.
+         */
+        searchShard?: string;
       }
     | {
         /** A session `owner` started itself, with no parent: a web-app session, today the only one. */
@@ -1170,6 +1187,9 @@ const CreateChildInput = Schema.Struct({
   workspace: Schema.Unknown,
   mode: Schema.String,
   depth: Schema.Number,
+  // The parent's own assignment, which `owner` checks again (`parentSearchShard`): optional in both
+  // directions of a rolling deploy, and absent from every parent built before this step.
+  searchShard: Schema.optional(Schema.String),
 });
 
 /**
@@ -1736,6 +1756,7 @@ function workerCreation(input: CreateRemoteSession): SessionCreation {
     config: input.workspace,
     ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
     depth: input.depth,
+    ...(input.searchShard !== undefined && { searchShard: input.searchShard }),
   };
 }
 
@@ -4341,10 +4362,19 @@ export class Agent extends DurableObject<Env> {
     if (adopted === undefined)
       return { error: "This object hosts no session, so it has no children" };
 
+    // Anything the caller's input says about a search object is dropped here: the only name this
+    // object ever hands in is its own adoption's, so no tool input and nothing a model chose can move
+    // a child onto another object.
+    const { searchShard: _ignored, ...request } = input;
+
     const created = await this.env.AGENT.getByName("owner").createChildForSessionObject({
-      ...input,
+      ...request,
       // The parent is this object's own session: `owner` verifies the claim against its directory.
       parentPublicId: adopted.publicId,
+      // The tree's search object, from this object's own adoption record: a child inherits hop by
+      // hop through the spawn call `owner` already receives, and `owner` checks the name before it
+      // uses it (search-assignment.ts).
+      ...(adopted.shard !== undefined && { searchShard: adopted.shard }),
     });
 
     if ("error" in created) return created;
@@ -4862,33 +4892,12 @@ export class Agent extends DurableObject<Env> {
   private async createSessionObjectNow(
     creation: SessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
-    // The one read the claim costs: the claim itself, and — for a spawn from a session in an object
-    // of its own — the search object that session's tree was assigned, as one key in the same batched
-    // get (search-assignment.ts). A parent hosted in `owner` (a decimal conversation id) has no such
-    // record and is not asked for: its children take the current object instead.
-    // A public id in another case names the same session (session-id.ts), so the key is built from the
-    // canonical form: an upper-case parent finds the record it wrote.
-    const parentPublicId = creation.kind === "worker" ? parsePublicId(creation.parent) : undefined;
-
-    const parentShardKey =
-      parentPublicId !== undefined && isHomedId(parentPublicId)
-        ? searchShardKey(parentPublicId)
-        : undefined;
-
-    const claimed = await this.ctx.storage.get<ClaimRead>(
-      parentShardKey === undefined ? [creation.claimKey] : [creation.claimKey, parentShardKey],
-    );
+    // The one read the claim costs, and it is one key: the claim itself. No per-session record exists
+    // for the search assignment — the name lives in the claim, and a child's comes from its parent's
+    // own object (search-assignment.ts).
+    const claimed = await this.ctx.storage.get<ClaimRead>([creation.claimKey]);
 
     const recorded = claimedSession(claimed.get(creation.claimKey));
-
-    // The search object this worker's parent was assigned, when the same read asked for it: a name
-    // this build would use, or nothing (an absent record — a parent hosted in `owner`, or a session
-    // created before the assignment existed).
-    const parentValue = parentShardKey === undefined ? undefined : claimed.get(parentShardKey);
-
-    const parentShard = Predicate.isString(parentValue)
-      ? storedSearchShard(parentValue)
-      : undefined;
 
     // A retried or repaired creation keeps the search object its claim recorded, and a claim with none
     // (one written before the assignment existed) keeps none: this step never picks a name for a
@@ -5006,10 +5015,6 @@ export class Agent extends DurableObject<Env> {
             ...(searchShard !== undefined && { searchShard }),
           },
           [homeKey(publicId)]: sessionObjectName(publicId),
-          // The search object this session's feed pushes to, in the same put as its claim and its
-          // home (search-assignment.ts): the record exists exactly when the session does, is never
-          // rewritten and is never deleted, and a child created later reads it from here.
-          ...(searchShard !== undefined && { [searchShardKey(publicId)]: searchShard }),
           // A workspace this creation made, remembered for the sessions that join it later: the
           // same put as the claim, so the record exists exactly when the session does — a create
           // that leaves its claim behind leaves this with it, and a retry or `owner`'s repair
@@ -5047,12 +5052,16 @@ export class Agent extends DurableObject<Env> {
     const config = resolvedConfig(plan, publicId);
     const prompt = resolveRemoteIds(plan.prompt, publicId);
 
-    // A worker's search object, decided on the branch that is about to claim: its parent's when the
-    // parent is a session in an object of its own and its record names one (so a whole tree shares one
-    // for ever), and the current object when that record is absent — a parent hosted in `owner`, or one
-    // created before this step. `searchShard` above is the retry's answer, and a retry decides nothing
-    // here.
-    if (recorded === undefined) searchShard = parentShard ?? (await this.currentSearchShard());
+    // A worker's search object, decided on the branch that is about to claim: the name its parent's
+    // own object handed in, when it passes `parentSearchShard` (so a whole tree shares one for ever),
+    // and the current object otherwise — a parent hosted in `owner`, one built before this step, or a
+    // name this build refuses. `searchShard` above is the retry's answer, and a retry decides nothing
+    // here, so a retried spawn costs no read.
+    if (recorded === undefined)
+      searchShard =
+        (await this.parentSearchShard(
+          creation.kind === "worker" ? creation.searchShard : undefined,
+        )) ?? (await this.currentSearchShard());
 
     // A worker writes its claim again on a retry, exactly as it always has: a replanned spawn can
     // bring a new workspace and a new branch (`Coordination` re-runs with the same request id and
@@ -5066,11 +5075,6 @@ export class Agent extends DurableObject<Env> {
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: plan.parent,
       [childBranchKey(publicId)]: branchesOf(publicId, config),
-      // The same record the web creation writes, in the same put as this claim, and only in the put
-      // that first claims the session: a retry re-finds its claim and rewrites the claim, its parent
-      // and its branches — never this record, whose name it keeps in the claim's own copy above.
-      ...(recorded === undefined &&
-        searchShard !== undefined && { [searchShardKey(publicId)]: searchShard }),
       [HOMES_KEY]: true,
     });
 
@@ -5205,6 +5209,47 @@ export class Agent extends DurableObject<Env> {
     const current = await this.searchCurrent();
 
     return searchShardName("n" in current ? current.n : SEARCH_SHARD_FIRST);
+  }
+
+  /**
+   * The search object a spawning session's own object handed in for its child, when this build can
+   * use it: a name from the numbered set, and — when this instance knows the current number — never
+   * ahead of it. Undefined means the child takes the current object.
+   *
+   * The name comes from the calling object rather than from a record of `owner`'s, deliberately: the
+   * only place a tree's assignment is kept is the parent's own adoption record, and a per-session
+   * copy in `owner` would be a new key for every session this step must not add. It grants the caller
+   * nothing it did not already have — a session object already pushes to whichever search object it
+   * names, and a search object checks no caller (search-shard.ts) — and what the check buys is that no
+   * session can drag a new tree onto an object the numbered set has moved past, or onto a name that
+   * is not a numbered search object at all.
+   */
+  private async parentSearchShard(candidate: string | undefined): Promise<string | undefined> {
+    const name = storedSearchShard(candidate);
+
+    if (name === undefined) return undefined;
+
+    const number = searchShardNumber(name);
+
+    if (number === undefined) return undefined;
+
+    // The number is compared only when this instance has already read it: a child that inherits costs
+    // no read of `search-shard:current`, which is what keeps its creation at zero added operations.
+    const read = this.searchCurrentRead;
+
+    if (read === undefined) return name;
+
+    let current: SearchCurrentRead;
+
+    try {
+      current = await read;
+    } catch {
+      // A read that failed says nothing about the number; the name check is what is left.
+      return name;
+    }
+
+    // A number this build cannot decode cannot be compared either: the name check is all there is.
+    return "n" in current && number > current.n ? undefined : name;
   }
 
   /**

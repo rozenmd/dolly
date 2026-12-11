@@ -1,11 +1,11 @@
 /**
- * Which numbered search object a session's transcript feed pushes to, and the two `owner` records
- * that answer it: the assignment half of moving transcript search out of `owner`.
+ * Which numbered search object a session's transcript feed pushes to, and the one `owner` key that
+ * answers it: the assignment half of moving transcript search out of `owner`.
  *
  * Search objects are a small numbered set — `search-1`, `search-2`, … — each an instance of
  * `TranscriptSearch` (transcript-search.ts, named by search-shard.ts's `SEARCH_NAME`) that holds the
  * redacted transcript text of the sessions assigned to it and answers a ranked page over it. Nothing
- * here holds text, counts parts or talks to one: the assignment is two keys in `owner`, and the feed
+ * here holds text, counts parts or talks to one: the assignment adds ONE key in `owner`, and the feed
  * that uses it is the session object's own (transcript-feed.ts).
  *
  * ## The unit of assignment is a tree
@@ -17,16 +17,16 @@
  *
  * ## What is stored, and where
  *
- * - `search-shard:<public id>` → the object name (a plain string), written once in the SAME put that
- *   claims the session: the web creation's claim put and the worker creation's claim put add this one
- *   key to a write that already happens. A record therefore never precedes the session it describes,
- *   and `owner` trusts only its own record: a parent's name is read from this key, never from the
- *   caller. Nothing is moved, rewritten or deleted by this step. The claim itself stores the same
- *   name (its own copy), which is what a retried or repaired creation reuses rather than choosing a
- *   second one (`Agent.createSessionObjectNow`).
- * - `search-shard:current` → `{ n }`: the number a new parentless session takes. Read at most once
- *   per `owner` instance, and only by a creation that is about to assign, so nothing else in `owner`
- *   pays for it. Absent means `search-1`.
+ * - `search-shard:current` → `{ n }`: the number a new parentless session takes. The only key this
+ *   step adds, in total. Read at most once per `owner` instance, and only by a creation that is about
+ *   to assign, so nothing else in `owner` pays for it. Absent means `search-1`.
+ * - The name itself lives in the session's own CLAIM, the record the creation already writes and a
+ *   retry or a repair already reads (`searchShard` on the claim): there is no per-session key, and
+ *   nothing here is moved, rewritten or deleted.
+ * - A child's name does not come from a record at all: the parent's own object passes the `shard` of
+ *   its adoption in the spawn call `owner` already receives, and `owner` checks it — a search
+ *   object's name, from the numbered set, never ahead of the current number it knows — before using
+ *   it (`Agent.parentSearchShard`), falling back to the current object otherwise.
  *
  * ## Filling: checked off the create path
  *
@@ -42,28 +42,19 @@
  * ## Not assigned, and not fed
  *
  * - Sessions hosted in `owner` (every session the setting does not send to an object of its own) keep
- *   their transcript index there: no record, no feed.
- * - A session in its own object created before this step has no `search-shard:` record, and gets
+ *   their transcript index there: no assignment, no feed.
+ * - A session in its own object adopted before this step has no `shard` on its adoption, and gets
  *   none later: there is no backfill and no lazy assignment, so it is never fed.
- * - A parent hosted in `owner` has no record either, so its children take whatever was current when
- *   each was created. Such a tree can therefore be split across objects; a parent in an object of
- *   its own keeps its tree together.
+ * - A parent hosted in `owner` has no adoption to pass a name from, so its children take whatever was
+ *   current when each was created. Such a tree can therefore be split across objects; a parent in an
+ *   object of its own keeps its tree together.
  */
 
 import * as Schema from "effect/Schema";
 import { isSearchObjectName } from "./search-shard";
 
-/** `owner`'s prefix for a session's assignment: `search-shard:<public id>`. */
+/** `owner`'s prefix for the assignment: `search-shard:current` is the only key under it. */
 export const SEARCH_SHARD_PREFIX = "search-shard:";
-
-/**
- * The key one session's assignment is stored under (`search-shard:<public id>`), beside its claim and
- * its home. Written by the creation put, read by the creation path alone: a child's assignment is its
- * parent's key, and nothing else in `owner` asks for one.
- */
-export function searchShardKey(publicId: string): string {
-  return `${SEARCH_SHARD_PREFIX}${publicId}`;
-}
 
 /**
  * The key the current number is stored under (`search-shard:current`): one small value that says
@@ -86,6 +77,23 @@ export const SEARCH_SHARD_FIRST = 1;
 /** The object name a number is: `search-1`, `search-2`, … (search-shard.ts's `SEARCH_NAME`). */
 export function searchShardName(n: number): string {
   return `search-${n}`;
+}
+
+/**
+ * The number a name from the numbered set carries (`search-3` → 3), or undefined for any other name:
+ * one outside the set, with leading zeros, or not numeric at all. `owner` compares this with the
+ * current number before it accepts a name a session object handed it.
+ */
+export function searchShardNumber(name: string): number | undefined {
+  const match = /^search-([1-9][0-9]{0,8})$/.exec(name);
+
+  if (match === null) return undefined;
+
+  // SAFETY: the pattern above matches one group of one or more digits, and `searchShardName` gives
+  // back exactly the name it came from, so this is that number.
+  const n = Number(match[1]);
+
+  return searchShardName(n) === name ? n : undefined;
 }
 
 /**
