@@ -277,7 +277,10 @@ export function readStatusAnswer(answer: RemoteStatus): RemoteStatus | undefined
  * rather than a crash.
  */
 const StatusFromAnswerSchema = Schema.Union([
-  Schema.Struct({ status: RemoteStatusSchema }),
+  // `registered` rides on the answer a registration gets (`waitFrom`): whether the target's own
+  // object took the waiter. Absent from a build that predates it and ignored everywhere the answer
+  // is a plain status read, where the wait's own re-check covers an unregistered waiter either way.
+  Schema.Struct({ status: RemoteStatusSchema, registered: Schema.optional(Schema.Boolean) }),
   Schema.Struct({ error: Schema.String }),
 ]);
 
@@ -289,6 +292,33 @@ export function readStatusFromAnswer(answer: StatusFromAnswer): StatusFromAnswer
   const wire: unknown = answer;
 
   return Option.getOrUndefined(Schema.decodeUnknownOption(StatusFromAnswerSchema)(wire));
+}
+
+/**
+ * What a session in an object of its own answers a waiter registration (`registerWaiter`): the
+ * waiter is in its `waiters` key, or the bound it keeps there is full and the wait is refused.
+ *
+ * It crosses an object boundary in both directions, so a caller reads it through
+ * {@link readWaiterAnswer}: an object one deploy behind has no such method at all (the RPC rejects,
+ * which the caller reads as "not registered" rather than as a failed call), and an answer shaped
+ * some other way is read the same way — the waiter's own re-check completes the wait either way.
+ */
+const WaiterAnswerSchema = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true) }),
+  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+]);
+
+export const WaiterAnswer = WaiterAnswerSchema;
+
+export type WaiterAnswer = typeof WaiterAnswerSchema.Type;
+
+/** `answer` read as a registration answer this build knows, or undefined. */
+export function readWaiterAnswer(answer: WaiterAnswer): WaiterAnswer | undefined {
+  // SAFETY: the answer crossed an object boundary, so another build's shape is read as unknown
+  // input and decoded here, before any of it is trusted.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(WaiterAnswerSchema)(wire));
 }
 
 /**

@@ -80,6 +80,8 @@ import {
   sessionObjectParents,
   readStatusAnswer,
   readStatusFromAnswer,
+  readWaiterAnswer,
+  type WaiterAnswer,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
@@ -558,6 +560,17 @@ import {
 } from "./session-directory";
 import { sessionOriginKey, sessionOriginRecord, type SessionOriginRecord } from "./session-origin";
 import {
+  addWaiter,
+  hasWaiters,
+  isWaiterId,
+  readWaiters,
+  WAITERS_KEY,
+  WAITERS_MAX,
+  wakeEntries,
+  withoutWaiters,
+  type WaiterWake,
+} from "./session-waiters";
+import {
   canonicalSessionId,
   isLocalConversationId,
   isObjectSessionId,
@@ -842,6 +855,14 @@ const SessionFactsInput = Schema.Struct({
    */
   seenAt: Schema.optional(Schema.Number),
   /**
+   * The sessions waiting for this one's turn to end, as the pushing object's own storage names
+   * them (session-waiters.ts): `owner` forwards the wake to each and stores nothing of it. Decoded
+   * leniently — a value of another type, or an id that names nothing, costs the push its waiters,
+   * never its row — and absent from an object that predates the field, which is the push every
+   * `owner` had before it.
+   */
+  waiters: Schema.optional(Schema.Unknown),
+  /**
    * Declared only to be dropped: `owner` sets `SessionFacts.pullClaimed` from its own `pr-owner:`
    * record, so a push carrying it must not be able to claim ownership by itself. Decoded as
    * `Unknown` so a value of any type costs the push nothing, and never read below.
@@ -854,6 +875,14 @@ const SessionFactsInput = Schema.Struct({
  * it just built shows. Only these two fields key `owner`'s records, so only these two are taken;
  * a caller can neither name a ref it does not show nor ask about a whole repository.
  */
+/**
+ * One waiter as a stop push carries it (`SessionFacts.waiters`): the id `owner` can find the waiter
+ * by, and the token of the registration that owes it the wake — a wait re-armed since has a token
+ * of its own, so a delayed stop cannot complete it. A push is unauthenticated, so both are decoded
+ * here before anything is woken.
+ */
+const PushedWaiter = Schema.Struct({ id: Schema.String, token: Schema.String });
+
 const RowPullRefInput = Schema.Struct({
   repository: Schema.String.check(Schema.isMinLength(1)),
   number: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -2472,6 +2501,13 @@ export class Agent extends DurableObject<Env> {
   private factsSeq: number | undefined;
   private factsRetryAt: number | undefined;
   /**
+   * Whether anything waits on this session (`wait_for` kind `session_turn`, session-waiters.ts).
+   * In memory, loaded once at start with the adoption record and kept up to date by the only two
+   * writes there are (`registerWaiter`, `settleWaiters`), so a stop push on a session no peer waits
+   * on — every session, on almost every turn — reads no `waiters` key at all.
+   */
+  private hasWaiters = false;
+  /**
    * The transcript feed's cursor (`search-feed:cursor`), read once per instance and written after
    * every push the shard answered. Kept here so a turn's four pushes cost one read, not four.
    */
@@ -2720,6 +2756,15 @@ export class Agent extends DurableObject<Env> {
       remote: {
         status: (publicId, lines, options) =>
           this.remoteStatus(publicId, lines, options).then(plainStatus),
+      },
+      // A session in an object of its own that `reach` could not place: resolved and authorised by
+      // the records `owner` keeps, through the same decision `task_status` makes, so who may wait
+      // on whom is exactly who may read the target's status. Nothing is stored in `owner`.
+      homed: {
+        claim: (caller, id, deadlineAt, options) =>
+          this.claimHomedWait(caller, id, deadlineAt, options ?? {}),
+        status: (caller, publicId, lines, options) =>
+          this.homedWaitStatus(caller, publicId, lines, options ?? {}),
       },
     }),
     (conversationId) => this.rowsChanged("writer:ci_wait", [String(conversationId)]),
@@ -3764,8 +3809,27 @@ export class Agent extends DurableObject<Env> {
     // `redactFacts`' contract — every string a session object put in the push is masked — true for
     // this field without masking it: the only value that can reach the stored facts is a kind this
     // build knows (`web` or `worker`), and no kind's name is secret text. A pushed `pullClaimed` is
-    // dropped the same way: `owner` writes that one from its own claim record below.
-    const { kind: stated, pullClaimed: _pushedClaim, ...rest } = pushed;
+    // dropped the same way: `owner` writes that one from its own claim record below. The waiters a
+    // stop names are dropped from the stored value too: they are the target's own registrations,
+    // acted on below and never a fact `owner` keeps.
+    const { kind: stated, pullClaimed: _pushedClaim, waiters: pushedWaiters, ...rest } = pushed;
+
+    // The sessions waiting on this one, as its own object named them: a push is unauthenticated, so
+    // each entry is decoded before it can wake anything — an id a waiter could be (session-waiters)
+    // and the token of the registration it belongs to — and at most WAITERS_MAX of them, the bound
+    // the target itself applies. A stray value wakes nothing and is not forwarded.
+    // SAFETY: a push crossed an object boundary, so the list is read as unknown input and decoded
+    // here: an entry with an id `owner` could find a waiter by and the token of its registration
+    // survives, and a value of any other shape names no waiters at all.
+    const pushedWaitersWire: unknown = pushedWaiters;
+
+    const waiters = (
+      Option.getOrUndefined(
+        Schema.decodeUnknownOption(Schema.Array(PushedWaiter))(pushedWaitersWire),
+      ) ?? []
+    )
+      .filter((entry) => isWaiterId(entry.id))
+      .slice(0, WAITERS_MAX);
 
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
@@ -3921,30 +3985,36 @@ export class Agent extends DurableObject<Env> {
     if (facts.running || current === undefined || current.seq !== facts.seq)
       return { stored: saved.stored };
 
-    // A session `owner` created itself has no parent, so there is no parent's wait to wake and no
-    // object to relay the stop to: the step ran and had nothing to do, which is what a stop with no
-    // wait registered answers.
-    if (parent === undefined) return { stored: saved.stored, woke: true };
+    // The parent's wake first, exactly as it was before any of this, so a homed waiter that cannot
+    // be reached can never hold up the one wake every session already had. A session `owner`
+    // created itself has no parent, so there is no parent's wait to wake and no object to relay the
+    // stop to: the step ran and had nothing to do, which is what a stop with no wait registered
+    // answers. `woke` is this step's result — it is what the target resends on and clears its
+    // registrations for — so a waiter that failed is never a reason to replay a stored stop.
+    let woke = true;
 
     try {
-      // A decimal `child-parent:` is a conversation here and wakes in this object, under the cutoff
-      // and the conversations the stop was stored with. A public id that names a parent's home is a
-      // parent in an object of its own, which holds its own waits: the stop is relayed there with
-      // the same cutoff, so a wait that object registered since is left to the later turn.
-      const remoteParent = await this.remoteParentStub(parent);
+      if (parent !== undefined) {
+        // A decimal `child-parent:` is a conversation here and wakes in this object, under the cutoff
+        // and the conversations the stop was stored with. A public id that names a parent's home is
+        // a parent in an object of its own, which holds its own waits: the stop is relayed there
+        // with the same cutoff, so a wait that object registered since is left to the later turn.
+        const remoteParent = await this.remoteParentStub(parent);
 
-      if (remoteParent !== undefined) {
-        await remoteParent.childTurnEnded(publicId, current.wakeAt);
-
-        return { stored: saved.stored, woke: true };
+        if (remoteParent !== undefined) await remoteParent.childTurnEnded(publicId, current.wakeAt);
+        else await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeConversations);
       }
-
-      await this.wakeRemoteTurn(publicId, current.wakeAt, current.wakeConversations);
-
-      return { stored: saved.stored, woke: true };
     } catch {
-      return { stored: saved.stored, woke: false };
+      woke = false;
     }
+
+    // Then the sessions waiting for this one's turn to end, as its own object named them: each is
+    // woken in its own home here, and `owner` keeps nothing of them. Every waiter stands alone, so
+    // this never throws and never holds up the push: one that is not woken re-checks the target on
+    // its own nap (ci-wait.ts), which is the same path a lost wake takes.
+    if (waiters.length) await this.wakeWaiters(publicId, current.wakeAt, waiters);
+
+    return { stored: saved.stored, woke };
   }
 
   /**
@@ -4050,6 +4120,74 @@ export class Agent extends DurableObject<Env> {
     // A wake that found a wait: a status read of the child plus the waiter's commit, per wake.
     this.rows.count("remoteTurnEnded");
 
+    this.harness.resume();
+    await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+  }
+
+  /**
+   * Wake the sessions waiting for `publicId`'s turn to end, named by the list its own object pushed
+   * with the stop: a conversation here has its wait replaced in this object, and a session in an
+   * object of its own is handed the same wake over RPC (`waitedTurnEnded`). Nothing is stored or
+   * reserved: the list is the target's own registration, and `owner` is only the directory that can
+   * find a waiter's home.
+   *
+   * Each waiter stands alone: one that cannot be reached is simply not woken, and its own re-check
+   * (the nap every homed wait takes) completes the wait, so one recipient can neither hold up
+   * another waiter nor keep the target's push from settling. The wake carries no state: the waiter
+   * reads the target's status itself, through the same decision its registration made, so nothing a
+   * caller says can end up in another session's transcript.
+   *
+   * A wake is a commit against a wait task id and its registration token, so a replay wakes nothing
+   * twice and never completes a wait that has been re-armed since.
+   */
+  private async wakeWaiters(
+    publicId: string,
+    cutoff: number | undefined,
+    waiters: readonly WaiterWake[],
+  ) {
+    let woke = false;
+
+    for (const { id: waiter, token } of waiters) {
+      try {
+        if (isLocalConversationId(waiter)) {
+          // A conversation here: one snapshot of its own wait document and the commit that
+          // replaces it.
+          const woken = await this.ciWaiter.homedTurnEnded({
+            child: publicId,
+            // SAFETY: a canonical decimal waiter id is the number of a conversation in this
+            // object, which is what `owner` records as the address of a session it hosts.
+            waiter: Number(waiter) as ConversationId,
+            token,
+            ...(cutoff !== undefined && { cutoff }),
+          });
+
+          if (woken) woke = true;
+
+          continue;
+        }
+
+        const home = parsePublicId(waiter);
+
+        if (home === undefined) continue;
+
+        // A session in an object of its own: the signal is handed over, and an object that cannot
+        // take it (one deploy behind has no such method) throws — caught here, so this waiter naps
+        // instead while the others are still woken.
+        const handed = await this.env.AGENT.getByName(sessionObjectName(home)).waitedTurnEnded(
+          publicId,
+          cutoff,
+          token,
+        );
+
+        if (readWaiterAnswer(handed)?.ok === true) woke = true;
+      } catch {
+        // Not woken: the waiter's own re-check covers it (ci-wait.ts, nextHomedCheck).
+      }
+    }
+
+    if (!woke) return;
+
+    this.rows.count("homedTurnEnded");
     this.harness.resume();
     await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
   }
@@ -5578,6 +5716,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     lines: number,
     readOnly: () => Promise<boolean>,
+    options: { stateOnly?: boolean } = {},
   ): Promise<RemoteStatus | { error: string } | undefined> {
     if (this.role === "owner") {
       // No flag is passed: the caller is a conversation here, and the widest leg
@@ -5592,7 +5731,7 @@ export class Agent extends DurableObject<Env> {
           mayReachAll: () => this.reachesEverySession(caller),
         },
         lines,
-        {},
+        { ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }) },
       );
 
       return "error" in answer ? answer : answer.status;
@@ -5603,13 +5742,27 @@ export class Agent extends DurableObject<Env> {
       // authorisation: `owner` applies it as main's veto — after the two family edges, before the
       // widest one — so a read-only worker still reads its own parent, as main lets it. It is read
       // here, once, and only for an id that could name a session in an object of its own.
+      const readOnlyNow = await readOnly();
+
+      // `stateOnly` is passed only when it is asked for: a read that does not need it sends the
+      // RPC it always sent, argument for argument. The caller is the object's own stored identity,
+      // written at the call site as every call this object makes to `owner` is
+      // (scripts/session-identity.test.mjs reads it there).
       const answer = readStatusFromAnswer(
-        await this.env.AGENT.getByName("owner").statusFrom(
-          this.callerName(),
-          id,
-          lines,
-          await readOnly(),
-        ),
+        await (options.stateOnly === true
+          ? this.env.AGENT.getByName("owner").statusFrom(
+              this.callerName(),
+              id,
+              lines,
+              readOnlyNow,
+              true,
+            )
+          : this.env.AGENT.getByName("owner").statusFrom(
+              this.callerName(),
+              id,
+              lines,
+              readOnlyNow,
+            )),
       );
 
       if (answer === undefined) return undefined;
@@ -5620,6 +5773,163 @@ export class Agent extends DurableObject<Env> {
       // not a failed tool call.
       return undefined;
     }
+  }
+
+  /**
+   * `wait_for` kind `session_turn` on a session in an object of its own that `Coordination.reach`
+   * could not place: the same decision `task_status` makes (`statusFrom` / `statusInHomedObject`),
+   * and the registration that decision earns.
+   *
+   * `owner` decides, from its own records, whether this session may read the target at all — the
+   * family edges `child-parent:`, then the read-only veto, then the widest leg (its root is the web
+   * app) — and answers the target's state with `stateOnly`. Only a running target is registered,
+   * and the registration is a write in the TARGET's own object (`registerWaiter`), named by the
+   * waiter `owner` can reach: the calling object's own stored identity in a session object, and the
+   * caller's address here. `owner` stores nothing of it, and this method writes nothing itself.
+   *
+   * The in-memory gate comes first, as `task_status`'s rung has it: an id that cannot name a
+   * session of its own object costs no read and no RPC, which is the deployed state. A refusal is
+   * `statusFrom`'s own (`No task/session with id …`, or main's sentence for a session this caller
+   * may not reach), so a wait is refused exactly where a status read would be. The one refusal
+   * decided before anything is read is a session naming itself, which main's rule never allows.
+   *
+   * A build one deploy behind has no `waitFrom` (session role) or no `registerWaiter` (the target),
+   * and an RPC that rejects leaves the wait to its own re-check rather than failing the tool call.
+   */
+  private async claimHomedWait(
+    caller: ConversationId,
+    id: string,
+    registration: { deadlineAt: number; token: string },
+    options: { stateOnly?: boolean },
+  ): Promise<
+    { homed: string; status: RemoteStatus; registered: boolean } | { error: string } | undefined
+  > {
+    if (!this.homedPossibleForWait(id)) return undefined;
+
+    const target = parsePublicId(id);
+
+    if (target === undefined) return undefined;
+
+    // A session naming itself: refused here, before any read on either side, as main's `reach`
+    // refuses it. In a session object that is the object's own stored identity; in `owner` the
+    // caller is a conversation here, and its own id never has the homed shape, so the check is the
+    // one `statusInHomedObject` also makes.
+    if (this.role === "session" && target === this.adopted?.publicId)
+      return { error: "A session can't wait for its own turn to end" };
+
+    // The read that authorises the wait is the read `task_status` makes, with the same answer: one
+    // registration is allowed exactly where one status read is. The registration is written only
+    // for a target that is running — a turn that has already ended is woken here and now — and the
+    // target's own bound never refuses the wait: a full list means this waiter naps instead.
+    if (this.role === "owner") {
+      const answer = await this.statusInHomedObject(
+        id,
+        { id: this.addressOf(caller), mayReachAll: () => this.reachesEverySession(caller) },
+        1,
+        { ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }) },
+      );
+
+      if ("error" in answer) return answer;
+
+      const registered =
+        answer.status.state === "running"
+          ? await this.registerHomedWaiter(target, this.addressOf(caller), registration)
+          : false;
+
+      return { homed: target, status: answer.status, registered };
+    }
+
+    try {
+      const answer = readStatusFromAnswer(
+        await this.env.AGENT.getByName("owner").waitFrom(
+          this.callerName(),
+          id,
+          registration,
+          await this.callerReadOnly(caller),
+        ),
+      );
+
+      if (answer === undefined) return undefined;
+
+      return "error" in answer
+        ? { error: answer.error }
+        : { homed: target, status: answer.status, registered: answer.registered === true };
+    } catch {
+      // An `owner` one deploy behind has no `waitFrom`: `reach`'s refusal, which is what this id
+      // always got. Nothing was registered anywhere.
+      return undefined;
+    }
+  }
+
+  /**
+   * The state a wait on a session in an object of its own reads at each nap, through the same
+   * decision its registration made. Undefined is a refusal — an id `owner`'s records no longer
+   * place, an object that cannot answer — which the wait reports as a target it can no longer read.
+   */
+  private async homedWaitStatus(
+    caller: ConversationId,
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean },
+  ): Promise<RemoteStatus | undefined> {
+    if (!this.homedPossibleForWait(publicId)) return undefined;
+
+    const answer = await this.statusElsewhere(
+      caller,
+      publicId,
+      lines,
+      () => this.callerReadOnly(caller),
+      options,
+    );
+
+    return answer === undefined || "error" in answer ? undefined : answer;
+  }
+
+  /**
+   * Whether `id` could name a session in an object of its own on this deployment, answered from
+   * memory in either role: the 16-character shape (never a read), and in `owner` also that it has
+   * recorded a home at all. A session object answers the shape alone — its own records say nothing
+   * about other objects, so `owner` is the one that decides — and an id that fails this costs it no
+   * RPC, which is what a deployment with no session object sees on every path.
+   */
+  private homedPossibleForWait(id: string) {
+    return isHomedId(id) && (this.role === "session" || this.homedRecorded());
+  }
+
+  /**
+   * Write this waiter into the target's own object, for the stop push its facts loop will carry,
+   * and answer whether it was written. One RPC, and never a refusal of the wait: a target at its
+   * bound, an object that cannot take the call (one deploy behind) or a write that failed all mean
+   * the waiter naps instead — its re-check is the same path a lost wake takes, one nap later.
+   */
+  private async registerHomedWaiter(
+    target: PublicSessionId,
+    waiter: string,
+    registration: { deadlineAt: number; token: string },
+  ): Promise<boolean> {
+    const stub = await this.homeStub(target);
+
+    if (stub === undefined) return false;
+
+    try {
+      const answered = readWaiterAnswer(
+        await stub.registerWaiter(waiter, registration.token, registration.deadlineAt),
+      );
+
+      return answered !== undefined && answered.ok === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The caller's own workspace as the read-only veto needs it: one document read, in the object
+   * that hosts the caller, and only for an id that could name a session in an object of its own.
+   */
+  private async callerReadOnly(caller: ConversationId) {
+    return isReadOnly(
+      await this.harness.snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT),
+    );
   }
 
   /**
@@ -5994,6 +6304,12 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     lines: number,
     readOnly?: boolean,
+    /**
+     * Ask for the target's state alone (session-remote.ts's `stateOnly`): additive and last, so a
+     * caller that never sends it reads exactly what it read before, and an older `owner` ignores
+     * it. The wait's registration and its naps send it — they need the state, not the transcript.
+     */
+    stateOnly?: boolean,
   ): Promise<StatusFromAnswer> {
     this.ownerOnly();
 
@@ -6007,8 +6323,62 @@ export class Agent extends DurableObject<Env> {
       toId,
       { id: from, mayReachAll: () => this.webRooted(from) },
       lines,
-      { readOnly: readOnly === true },
+      { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) },
     );
+  }
+
+  /**
+   * `wait_for` kind `session_turn` for a session in an object of its own, asked by a session that
+   * lives in one too: the registration half of the wait, and the same decision `statusFrom` makes.
+   *
+   * `owner` is the only object that keeps the records saying who may read whom, so it decides here
+   * exactly as it does for `task_status` (`statusInHomedObject`: the two family edges, then the
+   * read-only veto, then the widest leg — the caller's root is the web app), and answers the
+   * target's state. Only a running target is registered as a waiter, and that is a write in the
+   * TARGET's own object (`registerWaiter`), named by the caller's own stored identity; `owner`
+   * stores nothing of it, and there is no second rule anywhere: a wait is allowed exactly where a
+   * status read is.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
+   * input — Durable Object RPC names no caller, so that rule is what keeps one object from waiting
+   * as another. `readOnly` is the caller's own workspace, a veto it can only narrow with. The
+   * refusal is `statusFrom`'s own, so a session that may not read the target may not wait on it.
+   */
+  async waitFrom(
+    fromPublicId: string,
+    toId: string,
+    registration: { deadlineAt: number; token: string },
+    readOnly?: boolean,
+  ) {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    if (from === undefined) return { error: noSuchSession(toId) };
+
+    // The authorising read is `statusFrom`'s own, argument for argument: the same answer, so a
+    // target `task_status` refuses is refused here too (an unpublished session included) and
+    // nothing is written for it.
+    const answer = await this.statusInHomedObject(
+      toId,
+      { id: from, mayReachAll: () => this.webRooted(from) },
+      1,
+      { readOnly: readOnly === true, stateOnly: true },
+    );
+
+    if ("error" in answer) return answer;
+
+    // What the target's own storage records, and the only write this call can make: a state read
+    // that found it running. A target at its bound, or one that cannot take it, leaves the wait to
+    // its re-check — the answer says whether it was written, never a refusal.
+    if (answer.status.state !== "running") return answer;
+
+    const target = parsePublicId(toId);
+
+    const registered =
+      target === undefined ? false : await this.registerHomedWaiter(target, from, registration);
+
+    return { ...answer, registered };
   }
 
   /**
@@ -6343,6 +6713,106 @@ export class Agent extends DurableObject<Env> {
     this.sessionOnly();
 
     return this.wakeRemoteTurn(String(childPublicId), cutoff);
+  }
+
+  /**
+   * A session this object's session is waiting on (`wait_for` kind `session_turn`) stopped running:
+   * its own object's facts push named this waiter, and `owner` relayed it here — `owner` is the
+   * only object that can find a waiter's home, and this object is the only one that can replace the
+   * wait the wake belongs to.
+   *
+   * `status` is the target's state as its own object answered it, read once by `owner` for every
+   * waiter (an `owner` that relays none leaves this object to read it, through the same decision the
+   * registration made). `cutoff` is the instant the stop was stored: a wait registered after it is a
+   * later turn's, and a replay of the stop leaves it watching. Nothing is stored either way — the
+   * wake is a replacement of the waiter's own durable task — and an ordinary answer is
+   * `{ ok: true }`, even when nothing was waiting any more.
+   */
+  async waitedTurnEnded(
+    childPublicId: string,
+    cutoff?: number,
+    token?: string,
+  ): Promise<WaiterAnswer> {
+    this.sessionOnly();
+
+    const conversation = await this.adoptedConversation();
+
+    if (conversation === undefined)
+      return { ok: false as const, error: "This object hosts no session." };
+
+    // The RPC boundary, and the whole of the payload: which turn ended, when it was stored, and
+    // which registration owes the wake. No state crosses with it — the waiter reads the target
+    // itself through the same decision its registration made — so nothing a caller says can reach
+    // this session's transcript, and a token that is not a string wakes nothing.
+    const registration =
+      token === undefined
+        ? undefined
+        : Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(token));
+
+    if (registration === undefined)
+      return { ok: false as const, error: "A wake needs the token of the wait it belongs to." };
+
+    const woken = await this.ciWaiter.homedTurnEnded({
+      child: String(childPublicId),
+      waiter: conversation.id,
+      token: registration,
+      ...(cutoff !== undefined && { cutoff }),
+    });
+
+    if (woken) {
+      this.rows.count("waitedTurnEnded");
+      this.harness.resume();
+      await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+    }
+
+    return { ok: true as const };
+  }
+
+  /**
+   * A session in an object of its own asked to be woken when this session's turn ends: `owner`
+   * authorised it (`waitFrom`) and forwards it here, the only object that stores it.
+   *
+   * One key holds them all (`session-waiters.ts`): `{ <waiter>: { deadline, token } }`, bounded at
+   * WAITERS_MAX, with every expired entry dropped on each write — a wait that timed out, was
+   * replaced or was cancelled leaves an entry its deadline retires, and there is no background
+   * cleanup to pay for. Nothing here is a secret and nothing survives its own deadline; the ids are
+   * the same session ids every wake already names.
+   *
+   * An unauthorised call can only add a waiter to THIS session's list, which can wake a wait in
+   * that object and nothing else: `owner` is what decides who may wait here, and it stores no part
+   * of the answer. The bound is never a refusal of the wait: a full list answers `ok: false`, which
+   * `owner` passes on as "not registered", and that waiter naps instead.
+   */
+  async registerWaiter(waiter: string, token: string, deadlineAt: number): Promise<WaiterAnswer> {
+    this.sessionOnly();
+
+    if (this.adopted === undefined)
+      return { ok: false as const, error: "This object hosts no session to wait on yet." };
+
+    // The RPC boundary: a waiter this object could never wake, or a registration with no token to
+    // match a stop against, is refused before the write.
+    const named = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(waiter));
+    const registration = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(token));
+
+    if (named === undefined || !isWaiterId(named))
+      return { ok: false as const, error: "A waiter needs a session id." };
+
+    if (registration === undefined || registration.length === 0)
+      return { ok: false as const, error: "A registration needs its token." };
+
+    const added = addWaiter(
+      await readWaiters(this.ctx.storage),
+      named,
+      { deadlineAt, token: registration },
+      Date.now(),
+    );
+
+    if (!added.ok) return { ok: false as const, error: added.reason };
+
+    await this.ctx.storage.put(WAITERS_KEY, added.waiters);
+    this.hasWaiters = true;
+
+    return { ok: true as const };
   }
 
   /**
@@ -7202,8 +7672,17 @@ export class Agent extends DurableObject<Env> {
         );
 
         // The list only asks whether the child is running: no transcript, no evidence, no secrets.
+        //
+        // `published` rides along because it is already in memory (the adoption record this object
+        // restored at start) and because the same answer authorises a `wait_for`: a session `owner`
+        // has not confirmed publishing is answered nowhere at all, in `task_status` and in a
+        // registration alike (`statusInHomedObject`), so the cheap read must say so too.
         if (stateOnly)
-          return { state: working ? ("running" as const) : ("idle" as const), tail: [] };
+          return {
+            state: working ? ("running" as const) : ("idle" as const),
+            tail: [],
+            published: adopted.begun === true,
+          };
 
         const entries = yield* attempt("session.status.transcript", () =>
           this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
@@ -7653,6 +8132,7 @@ export class Agent extends DurableObject<Env> {
         if (answer.woke !== false) {
           this.factsWakePending = undefined;
           this.factsWakeAttempts = 0;
+          await this.settleWaiters(resend);
 
           return;
         }
@@ -7687,7 +8167,13 @@ export class Agent extends DurableObject<Env> {
       await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
       this.factsSeq = seq;
 
-      const pushed = { ...facts, seq };
+      // The sessions waiting on this one (`wait_for`), as this object's own storage names them: a
+      // stop carries them to `owner`, which wakes each in its own home and stores nothing of it.
+      // Read in the same push, never stored: `owner` drops the field, and this object clears
+      // exactly these ids once the hand-off is confirmed (below). Absent when nothing waits, which
+      // is what every push before this step was.
+      const waiters = facts.running ? [] : await this.storedWaiters();
+      const pushed = { ...facts, seq, ...(waiters.length > 0 && { waiters }) };
 
       // A stop's wake is owed from the moment the push is sent: `owner` may store it and then be
       // evicted before answering, which rejects this RPC. Keeping the push before the await is
@@ -7700,7 +8186,7 @@ export class Agent extends DurableObject<Env> {
       const answer = await this.sendRemoteFacts(pushed);
 
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
-      // lost push, so it is not retried.
+      // lost push, so it is not retried. The waiters stay: their deadlines retire them.
       if (answer.stored === false) {
         this.factsWakePending = undefined;
         this.factsWakeAttempts = 0;
@@ -7715,6 +8201,7 @@ export class Agent extends DurableObject<Env> {
       if (answer.woke === true) {
         this.factsWakePending = undefined;
         this.factsWakeAttempts = 0;
+        await this.settleWaiters(pushed);
       } else retry = true;
     } catch {
       retry = true;
@@ -7750,6 +8237,49 @@ export class Agent extends DurableObject<Env> {
    */
   private sendRemoteFacts(facts: SessionFacts): Promise<SessionFactsAnswer> {
     return this.env.AGENT.getByName("owner").sessionFacts(facts);
+  }
+
+  /**
+   * The sessions waiting for this one's turn to end, as its own storage names them
+   * (session-waiters.ts): expired entries dropped from the answer, at most WAITERS_MAX, each with
+   * the registration it belongs to. A stop push carries them, and `owner` forwards a wake to each.
+   *
+   * Nothing is read while nothing waits: `hasWaiters` is the object's in-memory answer, loaded once
+   * at start (in `initialize`) and kept up to date by every write here, so a session no peer is
+   * waiting on pays no read at all for a stop.
+   */
+  private async storedWaiters(): Promise<WaiterWake[]> {
+    if (!this.hasWaiters) return [];
+
+    const stored = await readWaiters(this.ctx.storage);
+    const live = wakeEntries(stored, Date.now());
+
+    this.hasWaiters = live.length > 0;
+
+    return live;
+  }
+
+  /**
+   * The waiters a stop push carried were handed over: forget exactly those registrations, and every
+   * entry whose deadline has passed with them. One read and one write, only for a push that carried
+   * any, and only once `owner` confirmed it — a waiter registered since is a later registration and
+   * stays, which is what comparing the token says (a stop names the registration it was pushed for,
+   * never the waiter alone).
+   */
+  private async settleWaiters(pushed: SessionFacts) {
+    const handed = pushed.waiters ?? [];
+
+    if (!handed.length) return;
+
+    const stored = await readWaiters(this.ctx.storage);
+    const left = withoutWaiters(stored, handed, Date.now());
+
+    await this.ctx.storage.put(WAITERS_KEY, left);
+
+    // After the write, never before it: the flag only answers "may a stop push skip the read", so a
+    // failed put that left the entries on disk and the flag false would keep them from ever being
+    // read again. A throw here leaves the flag true, and the next stop reads the key and finds out.
+    this.hasWaiters = hasWaiters(left, Date.now());
   }
 
   // ── The transcript feed into this session's search object (role `session`) ──
@@ -9227,10 +9757,18 @@ export class Agent extends DurableObject<Env> {
   private initialize = Effect.fn("Agent.initialize")(function* (this: Agent) {
     // The one session this object hosts, if it has adopted it: every start reads it back, so an
     // evicted object still knows which conversation is its own.
-    if (this.role === "session")
+    if (this.role === "session") {
       this.adopted = yield* attempt("session.adopt.restore", () =>
         this.ctx.storage.get<AdoptedSession>(ADOPTED_KEY),
       );
+
+      // Whether anything waits on this session, once per instance: one read here is what lets a
+      // stop push read nothing (`storedWaiters`). Nobody waiting — the whole of a deployment's
+      // normal life — is the empty value this reads.
+      this.hasWaiters = yield* attempt("session.waiters.restore", async () =>
+        hasWaiters(await readWaiters(this.ctx.storage), Date.now()),
+      );
+    }
 
     // The return times the alarm works from live in memory: rebuild them from their index before
     // arming, so an evicted object still returns a session on time. Start-up reads the index only,
