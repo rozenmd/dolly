@@ -405,6 +405,10 @@ it("lists issues newest update first and pages stably across an insert", async (
   expect(new Set(seen).size).toBe(seen.length);
   expect(new Set(seen)).toEqual(new Set(created.map((issue) => issue.number)));
 
+  // An insert above the cursor is not part of that traversal at all — only a fresh read from the
+  // top shows it — so these pages are not a complete listing of a project being written to.
+  expect([...second.issues, ...third.issues].map((issue) => issue.key)).not.toContain(inserted.key);
+
   // A page from the top now starts with the issue written between the earlier pages.
   const fromTop = await projectObject("ACME").listIssues({ limit: 1 });
 

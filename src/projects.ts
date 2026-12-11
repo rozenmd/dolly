@@ -1735,8 +1735,11 @@ export class Projects extends DurableObject<Env> {
    *   the top of the list, so a screen that refreshes from page one shows it, and a traversal that
    *   must see everything starts after the activity stops or reads page one again when it finishes.
    * - An untouched row keeps its exact position (the `number` tie-break gives equal `updated_at`
-   *   values a fixed order), and a NEW issue is returned exactly once: above the cursor when it is
-   *   newer than the cursor's timestamp, below it otherwise.
+   *   values a fixed order). A NEW issue is returned by the rest of this traversal only when it
+   *   lands BELOW the cursor, and then exactly once, in its place. A new issue newer than the
+   *   cursor is ABOVE it and the rest of this traversal does not see it at all — like a row that
+   *   moved up, it is at the top, and the next read from page one is what shows it. These pages are
+   *   therefore not a complete listing of a project that is being written to.
    *
    * An order that never moves (by creation) would be a second order for a later step to add; it is
    * not what this screen wants, and it would not show activity either.
