@@ -6,7 +6,7 @@ import { mockFetch } from "./titles";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { sessionOriginKey } from "../src/session-origin";
-import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
+import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import type { Agent } from "../src/agent";
