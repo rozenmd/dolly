@@ -182,29 +182,87 @@ export async function storedSessionObjects(
   };
 }
 
-/** What `task_status` shows for a child that runs in its own session object. */
-export type RemoteStatus = {
-  state: "running" | "idle" | "error";
+/**
+ * What `task_status` shows for a child that runs in its own session object.
+ *
+ * One schema and not two definitions: the same shape is what `statusFrom` carries across an object
+ * boundary, so the type below is read from this schema and every answer from another build is
+ * decoded with it (`readStatusAnswer`). A field added by a later build is dropped on the way in and
+ * one this build knows but an older object never sent is simply absent.
+ */
+const RemoteStatusSchema = Schema.Struct({
+  state: Schema.Literals(["running", "idle", "error"]),
   /** The tail of its last assistant message, when it wrote one. */
-  lastAssistant?: string;
+  lastAssistant: Schema.optional(Schema.String),
   /** Its recent transcript, one line per item, as Coordination.transcriptTail renders them. */
-  tail: string[];
+  tail: Schema.Array(Schema.String),
   /** The facts of its work, formatted (formatHandoffEvidence), when its object computes them. */
-  evidence?: string;
+  evidence: Schema.optional(Schema.String),
   /**
    * Its title, so a wake's headline can name it as a local child's does. Optional: a wake without
    * it names the public id alone, and an older session object does not send it.
    */
-  title?: string;
+  title: Schema.optional(Schema.String),
   /**
    * How its last turn stopped: `error` failed, `aborted` was cancelled. Both are read from the
    * transcript its object already scans for `status`, so a wake can say "failed"/"cancelled"
    * rather than "finished". Absent leaves the state's idle/error answer.
    */
-  stopped?: "error" | "aborted";
+  stopped: Schema.optional(Schema.Literals(["error", "aborted"])),
   /** Its last run's error message, when it failed (the same text a local wake's `Error:` shows). */
-  errorMessage?: string;
-};
+  errorMessage: Schema.optional(Schema.String),
+  /**
+   * Whether `owner` has confirmed its publication (the object's own `begun` mark, written once
+   * `owner` says the parent's registry holds it). `false` is a worker whose spawn died in the
+   * window between `owner` recording its home and the parent's registry commit: it exists, it can
+   * report, and it is in no list, so a read of it is refused rather than served. Absent from an
+   * object built before the field existed, which is read as published.
+   */
+  published: Schema.optional(Schema.Boolean),
+});
+
+export type RemoteStatus = typeof RemoteStatusSchema.Type;
+
+/**
+ * `answer` read as a status answer this build knows, or undefined.
+ *
+ * A status answer crosses an object boundary, where two builds can be running at once for the
+ * first minutes after a deploy: an object built before a field existed answers without it (every
+ * field but `state` and `tail` is optional, so its answer still reads), and an answer shaped some
+ * other way — a build newer than this one, or a stub answering nothing — is undefined, which the
+ * caller turns into its own refusal rather than a thrown tool call or a half-rendered transcript.
+ */
+export function readStatusAnswer(answer: RemoteStatus): RemoteStatus | undefined {
+  // SAFETY: the answer crossed an object boundary, so another build's shape is read as unknown
+  // input and decoded here, before any of it is trusted.
+  const value: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(RemoteStatusSchema)(value));
+}
+
+/**
+ * What `owner`'s `statusFrom` answers a session object: the target's own status, or the refusal the
+ * same read gets here (the target's object would not answer, or `owner`'s records do not place it).
+ *
+ * It crosses an object boundary, so the caller reads it through {@link readStatusFromAnswer}: an
+ * `owner` one deploy behind has no `statusFrom` at all (the RPC rejects, which the caller catches)
+ * and one ahead of this build may answer a shape it does not know, and either has to be a refusal
+ * rather than a crash.
+ */
+const StatusFromAnswerSchema = Schema.Union([
+  Schema.Struct({ status: RemoteStatusSchema }),
+  Schema.Struct({ error: Schema.String }),
+]);
+
+export type StatusFromAnswer = typeof StatusFromAnswerSchema.Type;
+
+/** `answer` read as a `statusFrom` answer, or undefined: see {@link StatusFromAnswer}. */
+export function readStatusFromAnswer(answer: StatusFromAnswer): StatusFromAnswer | undefined {
+  // SAFETY: as above: an `owner` ahead of this build answers a shape its own type does not describe.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(StatusFromAnswerSchema)(wire));
+}
 
 /**
  * The token a child's config and briefing carry where its own public id goes.

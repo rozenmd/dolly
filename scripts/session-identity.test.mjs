@@ -43,12 +43,14 @@ const CALLER_FIRST_ARGUMENT = {
   ownerMcpRefresh: "the session whose MCP grant is being refreshed",
   ownerRowOrigin: "the session whose sidebar row origin is being read",
   ownerRowPull: "the session whose pull request claim is being checked",
+  ownerPullAuthority: "the session asking whether it may change a child's draft state",
   ownsChild: "the claimed parent of a relayed child call",
   recordsChild: "the session asking whether its parent's registry holds it",
   deliverFrom: "the claimed sender of a relayed delivery",
   remoteChildDeliver: "the claimed parent of a relayed delivery",
   remoteChildStatus: "the claimed parent of a relayed status read",
   remoteChildStop: "the claimed parent of a relayed stop",
+  statusFrom: "the claimed caller of a relayed status read",
 };
 
 /**
@@ -108,18 +110,95 @@ const MEMBER =
  * Every `getByName("owner").<method>(` call in `source`, with its first argument as written, and
  * the same through the `owner()` stub helper `remoteOwnerServices` binds (`owner().ownerMcp(...)`)
  * — the seam is where a caller id would be handed over, so leaving it out would miss the point.
+ *
+ * The methods are found in `source` and the arguments read from `withoutComments(source)`: a call
+ * hidden in a comment is counted exactly as before, while an apostrophe in a comment ("this
+ * object's own session") can no longer open a quote that swallows the rest of the argument.
  */
 function ownerCalls(source) {
   const calls = [];
   const call = /(?:getByName\("owner"\)|owner\(\))\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
+  const code = withoutComments(source);
 
   for (const match of source.matchAll(call)) {
     const open = match.index + match[0].length - 1;
 
-    calls.push({ method: match[1], argument: firstArgument(source, open), index: open });
+    calls.push({ method: match[1], argument: firstArgument(code, open), index: open });
   }
 
   return calls;
+}
+
+/**
+ * `source` with every comment blanked out and everything else left at its index: same length, same
+ * line breaks, so an `index` into this text is an index into `source`. Strings and template
+ * literals are copied through, escapes included, so a `//` inside one stays a string.
+ */
+function withoutComments(source) {
+  let code = "";
+  let quote;
+  let index = 0;
+
+  while (index < source.length) {
+    const character = source[index];
+    const next = source[index + 1];
+
+    if (quote !== undefined) {
+      code += character;
+
+      if (character === "\\") {
+        code += next ?? "";
+        index += 2;
+
+        continue;
+      }
+
+      if (character === quote) quote = undefined;
+
+      index += 1;
+
+      continue;
+    }
+
+    if (character === '"' || character === "'" || character === "`") {
+      quote = character;
+      code += character;
+      index += 1;
+
+      continue;
+    }
+
+    if (character === "/" && next === "/") {
+      while (index < source.length && source[index] !== "\n") {
+        code += " ";
+        index += 1;
+      }
+
+      continue;
+    }
+
+    if (character === "/" && next === "*") {
+      code += "  ";
+      index += 2;
+
+      while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) {
+        code += source[index] === "\n" ? "\n" : " ";
+        index += 1;
+      }
+
+      if (index < source.length) {
+        code += "  ";
+        index += 2;
+      }
+
+      continue;
+    }
+
+    code += character;
+    index += 1;
+  }
+
+  return code;
 }
 
 /** The text of the argument that starts at `open`'s paren, up to the comma or paren closing it. */

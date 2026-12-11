@@ -78,12 +78,15 @@ import {
   SESSION_OBJECTS_KEY,
   sessionObjectKindEnabled,
   sessionObjectParents,
+  readStatusAnswer,
+  readStatusFromAnswer,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
   type SessionObjectsSetting,
   type SessionObjectSwitchKind,
+  type StatusFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -587,6 +590,24 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
   return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+}
+
+/**
+ * Whether `id` has the shape of a session `owner` creates in an object of its own: the 16-character
+ * public id `mintObjectSessionId` is the only mint of (session-id.ts), in its canonical case. Pure
+ * and in memory, so `Coordination` can ask it in either role before it spends a read or an RPC on an
+ * id that cannot be one — inside a session object too, where `homedPossible` answers false by design
+ * because its own records say nothing.
+ */
+function isHomedId(id: string) {
+  const publicId = parsePublicId(id);
+
+  return publicId !== undefined && isObjectSessionId(publicId);
+}
+
+/** `task_status`'s transcript window, as the tool's own schema bounds it: 1 to 50 lines. */
+function clampLines(lines: number) {
+  return Number.isFinite(lines) ? Math.max(1, Math.min(Math.trunc(lines), 50)) : 12;
 }
 
 /**
@@ -1219,6 +1240,7 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     ...(status.title !== undefined && { title: status.title }),
     ...(status.stopped !== undefined && { stopped: status.stopped }),
     ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
+    ...(status.published !== undefined && { published: status.published }),
   };
 }
 
@@ -2348,14 +2370,22 @@ export class Agent extends DurableObject<Env> {
         parent: async (publicId) => {
           const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
 
-          // A session object in this programme can spawn, so its parent may itself be hosted: a
-          // public id here names no conversation this object can ask, and the rung is skipped (the
-          // watch goes to the owner, which is the same message one rung later). A decimal parent is
-          // still one of this object's conversations.
-          if (parent === undefined || !isLocalConversationId(parent)) return undefined;
+          // A decimal `child-parent:` is a conversation here, which is what every spawn for a
+          // parent `owner` hosts writes: the rung it always was, and no extra read for it.
+          if (parent === undefined) return undefined;
 
-          // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
-          return Number(parent) as ConversationId;
+          if (isLocalConversationId(parent)) {
+            // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
+            return { kind: "local" as const, id: Number(parent) as ConversationId };
+          }
+
+          // A session object in this programme can spawn, so the parent it recorded is the public
+          // id of a session in an object of its own: the same `home:` check `remoteParentStub`
+          // makes, from `owner`'s own record. Without a match the rung is skipped, exactly as it
+          // is for a missing local parent.
+          const id = await this.remoteParentName(parent);
+
+          return id === undefined ? undefined : { kind: "remote" as const, publicId: id };
         },
         available: async (publicId) => {
           const stub = await this.homeStub(publicId);
@@ -2513,6 +2543,14 @@ export class Agent extends DurableObject<Env> {
     // that cannot name a session in an object of its own costs no read at all.
     homedPossible: (id) => this.homedPossible(id),
     homedTarget: (id) => this.homedTarget(id),
+    // The same gate's shape half alone, which a session object can answer too: an id that cannot
+    // name a session in an object of its own must cost it no RPC to `owner` and no read.
+    homedId: (id) => isHomedId(id),
+    // `task_status` for a target in an object of its own that `reach` did not place: `owner` decides
+    // from its own records, and a session object relays the question to `owner` — never answering it
+    // from its own `reachesAll`, which reads every adopted conversation as web-started.
+    statusElsewhere: (caller, id, lines, readOnly) =>
+      this.statusElsewhere(caller, id, lines, readOnly),
     // A session object's last rung in `send`: `owner` keeps the records that decide whether this
     // session may message a name `reach` could not place, and delivers it there or in the object
     // hosting it (`deliverFrom`). Absent in `owner`, where `reach` and `homedTarget` already answer
@@ -4245,15 +4283,26 @@ export class Agent extends DurableObject<Env> {
    * its home — the record the spawn that created the parent wrote — so one key read settles it.
    */
   private async remoteParentStub(parent: string): Promise<DurableObjectStub<Agent> | undefined> {
-    // A decimal value is a conversation in this object, and anything that is not a public id names
-    // no session object at all (session-id.ts), so neither costs the home read.
+    // A decimal value is a conversation in this object, so it names no session object here.
+    const id = await this.remoteParentName(parent);
+
+    return id === undefined ? undefined : this.env.AGENT.getByName(sessionObjectName(id));
+  }
+
+  /**
+   * The session object a recorded parent names, when `owner` recorded that object as its home:
+   * a value that is not a public id names no object (session-id.ts), and a `home:` record naming
+   * any other object is not that session's. One key read, for both the draft watch's parent rung
+   * and `remoteParentStub`.
+   */
+  private async remoteParentName(parent: string): Promise<PublicSessionId | undefined> {
     const id = parsePublicId(parent);
 
     if (id === undefined) return undefined;
 
     const home = await this.ctx.storage.get<string>(homeKey(id));
 
-    return home === sessionObjectName(id) ? this.env.AGENT.getByName(home) : undefined;
+    return home === sessionObjectName(id) ? id : undefined;
   }
 
   /**
@@ -4985,13 +5034,17 @@ export class Agent extends DurableObject<Env> {
    * otherwise), so an answer there would let any adopted worker message every session.
    */
   private homedPossible(id: string) {
-    if (this.role !== "owner") return false;
+    return this.homedRecorded() && isHomedId(id);
+  }
 
-    if (this.homesRecorded !== true) return false;
-
-    const publicId = parsePublicId(id);
-
-    return publicId !== undefined && isObjectSessionId(publicId);
+  /**
+   * The in-memory half of `homedPossible` and of every read that follows it: this object is
+   * `owner`, and it has recorded a home at all (`homes:any` is written with the first one and never
+   * cleared). False costs the caller nothing — no read and no RPC — which is what a deployment with
+   * the setting off, and so nothing hosted anywhere, sees on every path that reaches a rung.
+   */
+  private homedRecorded() {
+    return this.role === "owner" && this.homesRecorded === true;
   }
 
   /**
@@ -5035,6 +5088,79 @@ export class Agent extends DurableObject<Env> {
       return undefined;
 
     return publicId;
+  }
+
+  /**
+   * `Coordination.statusElsewhere` in either role: the target in an object of its own that the
+   * caller's own `reach` did not place.
+   *
+   * `owner` answers it from its own records — where the target lives, the two family edges, and
+   * whether the caller may reach every session — with `statusInHomedObject`, the same function
+   * `statusFrom` runs for a session object. A session object cannot: it keeps none of those
+   * records, and its own `reachesAll` reads every adopted conversation as web-started, so it relays
+   * the whole question to `owner` and reads the answer defensively. Undefined leaves main's refusal,
+   * which is what an `owner` behind this build (no `statusFrom`), an answer this build cannot read,
+   * and a caller `owner`'s records do not place all get.
+   */
+  private async statusElsewhere(
+    caller: ConversationId,
+    id: string,
+    lines: number,
+    readOnly: () => Promise<boolean>,
+  ): Promise<RemoteStatus | { error: string } | undefined> {
+    if (this.role === "owner") {
+      // No flag is passed: the caller is a conversation here, and the widest leg
+      // (`reachesEverySession`) already reads that very workspace, so asking the thunk would be a
+      // second document read for an answer this object can produce itself. A miss costs none of it.
+      const answer = await this.statusInHomedObject(
+        id,
+        {
+          // A conversation here: the address a child of it records as its parent, and the caller's
+          // own state for the widest leg.
+          id: this.addressOf(caller),
+          mayReachAll: () => this.reachesEverySession(caller),
+        },
+        lines,
+        {},
+      );
+
+      return "error" in answer ? answer : answer.status;
+    }
+
+    try {
+      // The caller's own read-only flag travels with the question, never in place of `owner`'s
+      // authorisation: `owner` applies it as main's veto — after the two family edges, before the
+      // widest one — so a read-only worker still reads its own parent, as main lets it. It is read
+      // here, once, and only for an id that could name a session in an object of its own.
+      const answer = readStatusFromAnswer(
+        await this.env.AGENT.getByName("owner").statusFrom(
+          this.callerName(),
+          id,
+          lines,
+          await readOnly(),
+        ),
+      );
+
+      if (answer === undefined) return undefined;
+
+      return "error" in answer ? { error: answer.error } : answer.status;
+    } catch {
+      // An `owner` one deploy behind has no `statusFrom`, so the RPC rejects: main's own refusal,
+      // not a failed tool call.
+      return undefined;
+    }
+  }
+
+  /**
+   * Main's last leg of `Coordination.reach` for a conversation here, in its own order: the caller's
+   * workspace is writable, and what started it — the root of its chain of parents — is the web app.
+   * The same two legs `homed` applies before it reads a home for a message.
+   */
+  private async reachesEverySession(caller: ConversationId) {
+    return (
+      !isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)) &&
+      (await this.startedFromWeb(caller).catch(() => false))
+    );
   }
 
   /**
@@ -5370,6 +5496,147 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.childOfParent(parentPublicId, publicId))) return { ok: false };
 
     return this.stopRemote(publicId);
+  }
+
+  /**
+   * `task_status` for a session in an object of its own, asked by another session in an object of
+   * its own: the generalisation of `remoteChildStatus`, which answers only for a session's own
+   * children. `owner` is the only object that keeps the records saying where a session lives
+   * (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it may reach
+   * every session, so a session object relays the whole read through it.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
+   * input: Durable Object RPC names no caller, so that rule is what keeps one object from reading
+   * as another. `owner` then decides from its own records alone — the same rule
+   * `Coordination.reach` applies when both sessions are hosted here, so a caller reaches its own
+   * children, its own parent, and any session at all only when it is web-rooted and not read-only
+   * (`statusInHomedObject`, `webRooted`) — and never from anything the caller says about itself,
+   * because a session object reads every adopted conversation as web-started.
+   *
+   * A refusal is a value, not a throw: the target may not exist, may belong to another session's
+   * tree, or may be a create still adopting its object. A build one deploy behind has no such
+   * method at all and the RPC rejects, which the caller turns into the same refusal in its own
+   * words, so neither side's skew throws a tool call.
+   */
+  async statusFrom(
+    fromPublicId: string,
+    toId: string,
+    lines: number,
+    readOnly?: boolean,
+  ): Promise<StatusFromAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    // A caller that is not a session of this deployment names nothing: the target is answered as
+    // unknown, and nothing is read.
+    if (from === undefined) return { error: noSuchSession(toId) };
+
+    return await this.statusInHomedObject(
+      toId,
+      { id: from, mayReachAll: () => this.webRooted(from) },
+      lines,
+      { readOnly: readOnly === true },
+    );
+  }
+
+  /**
+   * The read `statusFrom` and `owner`'s own `task_status` rung share: the target `toId` names in an
+   * object of its own, when `owner`'s records place it and `actor` may reach it, or the refusal main
+   * gives. This is the function a later `wait_for` step needs for the same target (its remote
+   * `status` callback in `CiWaiter` is this read without the authorisation).
+   *
+   * The in-memory gate comes first, as `homedPossible` has it for a message: `owner` has recorded a
+   * home at all and the id has the shape one is minted with, so a deployment that hosts nothing —
+   * the deployed state, with the setting off — costs no read and no RPC on any path that reaches
+   * here. Then ONE batched read of the home and both parent edges, and only then the caller's
+   * last leg (`mayReachAll`, asked last because it is the most expensive and the widest).
+   */
+  private async statusInHomedObject(
+    toId: string,
+    actor: { id: string; mayReachAll: () => Promise<boolean> },
+    lines: number,
+    options: { stateOnly?: boolean; readOnly?: boolean },
+  ): Promise<{ status: RemoteStatus } | { error: string }> {
+    const to = parsePublicId(toId);
+
+    if (to === undefined || !this.homedRecorded() || !isHomedId(toId))
+      return { error: noSuchSession(toId) };
+
+    // A session naming itself is not a reach main allows: `reach`'s widest leg requires the target
+    // and the caller to differ, so itself fell through to its refusal — whatever started it and
+    // whatever its workspace is. Decided here, before the target is read at all.
+    if (to === actor.id) return { error: notOwnTask(toId) };
+
+    const records = await this.ctx.storage.get<string>([
+      homeKey(to),
+      remoteParentKey(to),
+      remoteParentKey(actor.id),
+    ]);
+
+    // Unknown, mismatched and half-created are one answer, main's: the home has to name the object
+    // its id names, as `sessionFacts` and `homedTarget` require, or there is no session there.
+    if (records.get(homeKey(to)) !== sessionObjectName(to)) return { error: noSuchSession(toId) };
+
+    // The three edges `Coordination.reach` knows, in its order: a child it spawned, its parent, and
+    // — for a session that may reach every session, and never itself — any other session. The
+    // read-only veto sits between them, exactly as `reach` has it: a read-only session keeps its own
+    // family, and only the widest leg is refused. The caller's flag narrows and grants nothing.
+    const family =
+      records.get(remoteParentKey(to)) === actor.id ||
+      records.get(remoteParentKey(actor.id)) === to;
+
+    if (!family && (options.readOnly === true || !(await actor.mayReachAll())))
+      return { error: notOwnTask(toId) };
+
+    try {
+      // The owner-side read itself: one RPC to the object the home names, which is also what
+      // `remoteChildStatus` forwards to. `stateOnly` is passed through for a children list, and the
+      // answer is read through the same guard a relayed one is: a target object one deploy behind
+      // answers without a field this build knows, and one ahead may answer a shape it does not.
+      const status = readStatusAnswer(
+        await this.remoteStatus(to, clampLines(lines), {
+          ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }),
+        }),
+      );
+
+      if (status === undefined) return { error: noSuchSession(toId) };
+
+      // A session whose publication `owner` never confirmed is not one the directory holds yet: the
+      // home is written before the parent's registry commit, and a worker whose parent died in that
+      // window must not be readable as if it were listed (its object heals first, then says which
+      // it is). Absent — an object one deploy behind — reads as published, so nothing this build
+      // cannot see is taken away.
+      if (status.published === false) return { error: noSuchSession(toId) };
+
+      return { status };
+    } catch {
+      // An object that cannot answer (a create still adopting it, a restarting object) or an
+      // answer this build cannot read is main's unknown-session refusal, never a failed call.
+      return { error: noSuchSession(toId) };
+    }
+  }
+
+  /**
+   * Whether a session in an object of its own may reach every session, from `owner`'s own records:
+   * the origin the walk through `hostedFrom` ends at is the web app, and a chain ending at a
+   * conversation here is not read-only (a read-only root's workers inherit that, `childWorkspace`,
+   * so this refuses exactly what main's own read-only leg refuses).
+   *
+   * The caller's own answer is never asked: inside a session object every adopted conversation is
+   * `ownerless` with no thread, so `startedFromWeb` there says yes for a spawned worker too.
+   */
+  private async webRooted(from: PublicSessionId) {
+    const host = await this.hostedFrom(from);
+
+    if (host === undefined || host.origin?.kind !== "web") return false;
+
+    return !(
+      "parent" in host &&
+      isReadOnly(
+        await this.harness.snapshot(ConversationWorkspace, host.parent, BACKGROUND_CONTEXT),
+      )
+    );
   }
 
   /**
@@ -6520,6 +6787,8 @@ export class Agent extends DurableObject<Env> {
 
         return {
           state,
+          // After `healPublication`, so a publication the repair just confirmed reads as published.
+          published: this.adopted?.begun === true,
           ...(metadata?.title !== undefined && { title: metadata.title }),
           ...(stopped !== undefined && { stopped }),
           ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
@@ -7614,6 +7883,50 @@ export class Agent extends DurableObject<Env> {
    * a pull request the session opened, the only one that can be `pr_ready`, and it shows even
    * before the push naming it lands.
    */
+  /**
+   * Whether a session in its own object may change the draft state of a pull request it did not
+   * open. `owner`'s own records must say the caller is that pull request's opener, or the session
+   * that spawned the opener: exactly one hop up, which with the chief — hosted here, never in an
+   * object of its own — and the opener is the whole set `draftAuthorityRefusal` grants a session
+   * this object hosts. Nothing wider: not a grandparent, a sibling or a stranger.
+   *
+   * Asked only when the caller's object has no `pr-owner:` record to decide locally, so an opener
+   * and every session `owner` hosts pay nothing for it. RPC carries no caller identity, so the
+   * call is unauthenticated by construction: its safety rests on every call site passing the
+   * asking object's own adopted public id (`this.adopted?.publicId`), which the identity inventory
+   * and its static check enforce. `repository` and `number` are looked up and never trusted. Fails
+   * closed: an id that is not a public id, no claim, a claim naming a conversation here, a
+   * different parent, or a `home:` record that does not name the caller's own object all answer
+   * false, which is today's `not_pull_owner`.
+   */
+  async ownerPullAuthority(publicId: string, repository: string, number: number): Promise<boolean> {
+    this.ownerOnly();
+
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return false;
+
+    this.rows.count("ownerServices.pullAuthority");
+
+    const claimed = await this.ctx.storage.get<unknown>(pullOwnerKey(repository, number));
+    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(claimed));
+
+    // A conversation-id opener is a session this object hosts, and its parent is hosted here too
+    // (or absent): no session in an object of its own can be it or one hop above it.
+    if (!Schema.is(Schema.String)(opener)) return false;
+
+    const recorded = await this.ctx.storage.get<unknown>([remoteParentKey(opener), homeKey(id)]);
+
+    // The caller must be a session of an object of its own that `owner` minted: a `home:` record
+    // naming exactly its object. A missing or rewritten home names no session to grant anything.
+    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
+
+    if (canonicalSessionId(opener) === id) return true;
+
+    // Exactly one hop: the parent the spawn recorded, never a grandparent or a sibling.
+    return recorded.get(remoteParentKey(opener)) === id;
+  }
+
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
     this.rows.count("ownerServices.rowPull");
@@ -11035,6 +11348,29 @@ export class Agent extends DurableObject<Env> {
       ...options,
       caller: id,
       parentOf: (session) => this.sessionParent(session),
+      // A session object holds no `pr-owner:` record for a pull request its child opened: only
+      // `owner` does, so the draft-state gate asks it whether this session is the opener's parent.
+      // The id is this object's own adopted identity, never tool input, and a failed call — an
+      // older `owner` with no such method included — answers today's refusal.
+      ...(this.role === "session" && {
+        authority: async (repository, number, caller) => {
+          const own = this.adopted?.publicId;
+
+          if (own === undefined || caller !== id) return false;
+
+          try {
+            return await this.env.AGENT.getByName("owner").ownerPullAuthority(
+              own,
+              repository,
+              number,
+            );
+          } catch {
+            // An older `owner` has no such method, and a failed call proves nothing: both keep
+            // today's refusal.
+            return false;
+          }
+        },
+      }),
     });
 
     if (
