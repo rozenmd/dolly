@@ -3605,32 +3605,57 @@ export class Agent extends DurableObject<Env> {
     const parentWorkspace =
       parentConversation === undefined
         ? await this.remoteOwnWorkspace(recordedParent)
-        : (await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(parentConversation)))
-            ?.workspaceId;
+        : {
+            workspaceId: (
+              await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(parentConversation))
+            )?.workspaceId,
+          };
 
     return {
       parentId,
       chiefChild,
-      ...(parentWorkspace !== undefined && { parentWorkspaceId: parentWorkspace }),
+      ...(parentWorkspace.workspaceId !== undefined && {
+        parentWorkspaceId: parentWorkspace.workspaceId,
+      }),
+      ...(parentWorkspace.pending === true && { pendingWorkspace: true }),
     };
   }
 
   /**
-   * The workspace a session in an object of its own starts, from the facts it pushed, or undefined
-   * for every session `owner` did not record as parentless: a spawned worker's push carries no
-   * `ownWorkspace`, and an id that names no session object has no facts at all.
+   * The workspace a session in an object of its own starts, from the facts it pushed, and whether
+   * that answer is only *not known yet*.
    *
-   * One key read of `owner`'s own storage, and only for a recorded parent that is a public id (a
-   * session object); an id in any other shape costs nothing, and returns nothing.
+   * `workspaceId` is absent for every session `owner` did not record as parentless (a spawned
+   * worker's push carries no `ownWorkspace`, and an id that names no session object has no facts at
+   * all) and for one whose first push has not landed. The two are not the same answer, which is what
+   * `pending` says: a parentless session `owner` recorded (`session-origin:`) whose facts are still
+   * missing will state its workspace on its first push, so the caller must not remember the answer
+   * it gets now. A parent that recorded nothing is a spawned worker or an unknown id: nothing will
+   * arrive, and the answer is final.
+   *
+   * One batched read of `owner`'s own storage, and only for a recorded parent that is a public id (a
+   * session object); an id of any other shape costs nothing and answers nothing.
    */
-  private async remoteOwnWorkspace(publicId: string): Promise<string | undefined> {
+  private async remoteOwnWorkspace(
+    publicId: string,
+  ): Promise<{ workspaceId?: string; pending?: true }> {
     const id = parsePublicId(publicId);
 
-    if (id === undefined) return undefined;
+    if (id === undefined) return {};
 
-    const facts = await this.ctx.storage.get<SessionFacts>(remoteFactsKey(id));
+    const records = await this.ctx.storage.get<SessionFacts | SessionOriginRecord>([
+      remoteFactsKey(id),
+      sessionOriginKey(id),
+    ]);
 
-    return facts?.ownWorkspace === true ? facts.row.workspaceId : undefined;
+    // SAFETY: `remoteFactsKey` holds the facts that session's object pushed (session-facts.ts).
+    const facts = records.get(remoteFactsKey(id)) as SessionFacts | undefined;
+
+    if (facts?.ownWorkspace === true) return { workspaceId: facts.row.workspaceId };
+
+    // `owner`'s own record that it created this parent itself: its workspace is still on its way.
+    // Without that record the parent was spawned, and inherits its own parent as it always did.
+    return records.get(sessionOriginKey(id)) === undefined ? {} : { pending: true };
   }
 
   /** Tests and diagnostics only: the facts this isolate holds for one remote session. */
@@ -3715,13 +3740,23 @@ export class Agent extends DurableObject<Env> {
    * auto-fallback are what its children start with. `owner` answers undefined and lets
    * `Coordination` read the conversation's own parent, exactly as before; a session object was
    * spawned by definition, and its adoption record is the only parent it has here.
+   *
+   * A session `owner` created itself with no parent (`session-origin:`) was not spawned by anyone:
+   * it is the top of its own tree, so its children start on the owner's worker settings — or the
+   * owner's defaults — exactly as a top-level session `owner` hosts does, never on the speed and
+   * auto-fallback it happens to run at. Its adoption records no parent, which is what tells the two
+   * apart without asking `owner` anything.
    */
   private async spawnedWorker(id: ConversationId) {
     if (this.role === "owner") return undefined;
 
     const adopted = this.adopted;
 
-    return adopted !== undefined && String(adopted.conversation) === String(id);
+    return (
+      adopted !== undefined &&
+      adopted.parentPublicId !== undefined &&
+      String(adopted.conversation) === String(id)
+    );
   }
 
   /**
@@ -3851,24 +3886,26 @@ export class Agent extends DurableObject<Env> {
         error: `\`${claimed}\` does not live in an object of its own, so it cannot spawn from there.`,
       };
 
-    // The parent's depth, as `owner`'s own records tell it, not as the caller says:
+    // The parent's depth, as `owner`'s own records settle it, never as the caller says:
     //
-    // - a spawned session records one (`session-home:depth`, written by its adoption) and is at
-    //   least one hop from the session that started the tree, so its child's create says >= 1;
     // - a session `owner` created itself with no parent (`session-origin:` and no `child-parent:`)
-    //   is at the top of a tree of its own. Its object records no depth, so it spawns as 0 — the
-    //   same 0 a top-level session `owner` hosts sends — and only these two records together make
-    //   that a session at the top rather than a missing or forged depth.
+    //   is at the top of a tree of its own: depth 0, and nothing else. Only these two records
+    //   together make a session the top of a tree rather than a missing or forged depth;
+    // - every other session in an object of its own was spawned by a parent, and the only such
+    //   session that can spawn is one hop out: a session two hops out (`MAX_SPAWN_DEPTH`) refuses
+    //   its own spawn before this boundary is reached (`Coordination.spawn`), so an honest spawn
+    //   from one says exactly 1. A recorded depth above that is refused here rather than handed to
+    //   `adopt`, which records one more than the create says.
     //
-    // Anything else is refused: a smaller (or missing) depth is not a session object's and must not
-    // read as 0. The child's own object records one hop more than what this allows (`adopt`), so the
-    // depth limit for the tree is unchanged (`MAX_SPAWN_DEPTH`).
+    // Requiring exactly the number the records settle (`0` or `1`) is what keeps a caller from
+    // choosing its child's depth: the child of a session at the top records 1, the child of a worker
+    // records 2 and may not spawn further, exactly as a tree `owner` hosts is bounded.
     const parentless = recordedParent === undefined && origin !== undefined;
+    const expectedDepth = parentless ? 0 : 1;
 
-    if (!(decoded.depth >= 1) && !(decoded.depth === 0 && parentless))
+    if (decoded.depth !== expectedDepth)
       return {
-        error:
-          "A session in its own object spawns from at least one hop out, or from the top of a tree `owner` created itself.",
+        error: `A session in its own object spawns from at least one hop out, and one \`owner\` created itself with no parent spawns from the top. \`${claimed}\` is recorded at ${expectedDepth}, so a create cannot claim ${decoded.depth}.`,
       };
 
     // SAFETY: the parent's own `Coordination` built the workspace document it sent; `Schema.Unknown`
@@ -14066,8 +14103,13 @@ export class Agent extends DurableObject<Env> {
    * Asked once per object instance and kept in memory — never stored: none of it is a secret, but it
    * is `owner`'s record rather than this object's, so nothing but the answer travels. A failed ask
    * is not remembered, so the next request asks again rather than serving a row without its parent.
-   * None of the inputs changes today (see `rowOriginCopy`), so the one answer is right for the
-   * instance's life; a re-parent or a workspace move added later has to invalidate it.
+   *
+   * An answer that says its input is still on its way (`pendingWorkspace`: the parent is a session
+   * `owner` created itself, whose first facts push has not landed) is used for this request and then
+   * forgotten, so the next one asks again: that parent's workspace is a number `owner` will hold
+   * moments later, and a remembered fallback would keep the route on the parent's id for the
+   * instance's life while the list shows the workspace. Every other input is settled (`rowOrigin`'s
+   * own comment), so those answers are kept.
    */
   private ownRowOrigin(publicId: string): Promise<RowOrigin> {
     if (this.rowOriginCopy === undefined) {
@@ -14075,11 +14117,21 @@ export class Agent extends DurableObject<Env> {
 
       this.rowOriginCopy = asked;
 
-      // A failed ask is not an answer: the next request asks again rather than serving the row
-      // without its parent.
-      asked.catch(() => {
+      // A failed ask is not an answer, and a pending one stops being the whole answer: the next
+      // request asks again rather than serving the row without its parent, or with a workspace the
+      // parent has since stated.
+      const settled = asked.then((origin) => {
+        if (origin.pendingWorkspace === true && this.rowOriginCopy === asked)
+          this.rowOriginCopy = undefined;
+
+        return origin;
+      });
+
+      settled.catch(() => {
         if (this.rowOriginCopy === asked) this.rowOriginCopy = undefined;
       });
+
+      return settled;
     }
 
     return this.rowOriginCopy;

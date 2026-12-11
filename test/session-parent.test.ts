@@ -1105,6 +1105,16 @@ it("refuses a top-of-tree claim for a session with no origin record, and a paren
     error: expect.stringContaining("at least one hop"),
   });
 
+  // And its records settle exactly one hop, so a create that claims to be two hops out is refused
+  // rather than given a child that records three and cannot delegate: `owner` decides the depth.
+  expect(
+    await owner().createChildForSessionObject({
+      ...input,
+      depth: 2,
+      spawnKey: crypto.randomUUID(),
+    }),
+  ).toMatchObject({ error: expect.stringContaining("is recorded at 1") });
+
   // The same for a homed id `owner` has neither record for: a home alone is not evidence of a
   // session at the top, only a session object's address.
   const orphan = mintObjectSessionId();

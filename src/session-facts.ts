@@ -222,6 +222,18 @@ export type RowOrigin = {
    * scope places, as it places a local one).
    */
   ownWorkspace?: true;
+  /**
+   * True when this row's parent is a session `owner` created itself, whose own first facts push has
+   * not reached `owner` yet: the workspace that parent starts is not known here, so the row answers
+   * `parentId` for now, exactly as the list does until that push lands.
+   *
+   * It is an answer about a *pending* input, not about the row: whoever applies it must not
+   * remember it (`Agent.ownRowOrigin` drops the cached answer), because the same question answers
+   * the parent's workspace as soon as the push exists. Absent for every other row: a spawned worker
+   * hands its child nothing to inherit (this route follows one hop only), so its row keeps answering
+   * `parentId` as it always did.
+   */
+  pendingWorkspace?: true;
 };
 
 /** `owner`'s answer for a session it recorded no parent for: a root, with nothing to decide. */

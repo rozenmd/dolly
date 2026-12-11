@@ -118,11 +118,19 @@ async function connectOpenAI() {
   });
 }
 
+/** What a web start may carry besides its model, as the composer sends it. */
+type WebStart = {
+  speed?: "standard" | "fast" | "ultrafast";
+  autoFallback?: boolean;
+  thinkingLevel?: string;
+};
+
 /** A web session, through the owner-only method the web app's composer will call. */
-async function createWebSession() {
+async function createWebSession(extra: WebStart = {}) {
   const answered = await owner().createWebSession({
     model: MODEL,
     workspace: { repository: "octo/app" },
+    ...extra,
   });
 
   if ("error" in answered) throw new Error(`owner refused the web creation: ${answered.error}`);
@@ -359,6 +367,128 @@ it("spawns a worker from a parentless session, lets it spawn one, and refuses th
   );
 
   expect(refused).toMatchObject({ error: expect.stringContaining("2 spawn hops") });
+}, 60_000);
+
+it("keeps a parentless session out of the worker inheritance its own workers get", async () => {
+  // A web root running Fast, with auto-fallback off and its own effort: a top-level session `owner`
+  // hosts in the same shape starts its children on the owner's worker settings (none here), so its
+  // child gets the owner's default effort, standard speed and the default auto-fallback —
+  // `test/worker-settings.test.ts` pins that. This session is at the top of its own tree, so it must
+  // not hand its own speed and fallback down as a spawned worker does.
+  const parent = await createWebSession({
+    speed: "fast",
+    autoFallback: false,
+    thinkingLevel: "high",
+  });
+
+  await pushed(parent);
+
+  const conversation = await conversationOf(sessionObjectNameOf(parent));
+
+  const parentMeta = await stored<SessionMetadata>(
+    sessionObjectNameOf(parent),
+    sessionMetadataKey(conversation!),
+  );
+
+  // The session really is running Fast with fallback off: the record the creation wrote.
+  expect(parentMeta).toMatchObject({ speed: "fast", autoFallback: false });
+
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "At the defaults",
+  );
+
+  const workerConversation = await conversationOf(sessionObjectNameOf(worker));
+
+  // SAFETY: a session object's adopted conversation is a Pi conversation id.
+  const workerMeta = await stored<SessionMetadata>(
+    sessionObjectNameOf(worker),
+    sessionMetadataKey(workerConversation!),
+  );
+
+  // A spawned worker records that it was spawned, and nothing about speed or fallback: the two
+  // values it would have inherited from a Fast parent.
+  expect(workerMeta?.spawned).toBe(true);
+  expect(workerMeta?.speed).toBeUndefined();
+  expect(workerMeta?.autoFallback).toBeUndefined();
+}, 60_000);
+
+it("refuses a root that claims one hop out, and only accepts the depth its records settle", async () => {
+  const parent = await createWebSession();
+
+  await pushed(parent);
+
+  // A session `owner` created itself is recorded at the top of its own tree. A create naming it one
+  // hop out would make its child two hops from the top and unable to delegate, so it is refused
+  // rather than honoured: `owner` decides the depth from its own records, never from the caller.
+  const claimed = await owner().createChildForSessionObject({
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: parent,
+    model: `openai/${MODEL}`,
+    prompt: "One hop too deep",
+    requestId: crypto.randomUUID(),
+    workspace: {
+      checkout: { kind: "none" as const },
+      keepsAskOwner: false,
+      start: {},
+      title: "One hop too deep",
+    },
+    mode: "code",
+    depth: 1,
+  });
+
+  expect(claimed).toMatchObject({
+    error: expect.stringContaining("is recorded at 0"),
+  });
+
+  // Nothing was created for it.
+  expect(
+    await runInDurableObject(owner(), async (_, state) => [
+      ...(await state.storage.list({ prefix: `spawn:${parent}:` })).keys(),
+    ]),
+  ).toEqual([]);
+
+  // The same records accept the depth it does settle, and the child it makes records one hop out.
+  const child = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "At the top",
+  );
+
+  expect(await depthOf(sessionObjectNameOf(child))).toBe(1);
+}, 60_000);
+
+it("stops answering a parent's id once that parent's own push lands, even if a row was read before it", async () => {
+  const parent = await createWebSession();
+  const facts = await pushed(parent);
+  const workspace = facts?.row.workspaceId;
+
+  expect(workspace).toEqual(expect.any(String));
+
+  const worker = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(parent)),
+    parent,
+    "Read early",
+  );
+
+  await pushed(worker);
+
+  // The parent's facts are what `owner` answers a child's row origin with. Take them away, as the
+  // window between a web root's creation and its first push does: the route now answers the
+  // parent's id, exactly as the list does while the parent has no workspace to give.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete(remoteFactsKey(parent)));
+
+  expect((await routeRow(worker)).workspaceId).toBe(parent);
+
+  // The push lands. The worker's object reads the row again: the answer is the parent's workspace,
+  // because the earlier, pending answer was not remembered for the object's life.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(remoteFactsKey(parent), facts!),
+  );
+
+  expect((await routeRow(worker)).workspaceId).toBe(workspace);
+  expect((await listed(worker))?.workspaceId).toBe(workspace);
 }, 60_000);
 
 it("ignores a pushed workspace id for a row with no parent and no origin record", async () => {
