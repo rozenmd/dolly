@@ -23,9 +23,9 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   a caller knows how deep a page may go.
  * - A hit is its clipped snippet and its metadata, never the whole indexed part: an answer carries
  *   at most MAX_QUERY_ANSWER_CHARS of JSON. Because the shard masks nothing, a caller that shows a
- *   snippet must read that part's stored text and mask it with the secrets it holds now; a bounded
- *   per-part lookup is the caller step's to add (`SearchHit` says why the snippet cannot be checked
- *   on its own).
+ *   snippet must read that part's stored text and mask it with the secrets it holds now — so a hit
+ *   names its part exactly (`session` and `seq`, the shard's own key for a row) even though it does
+ *   not carry the text. Fetching one part by that key is the caller step's to add.
  * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
  *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
  *   policy and must not sort by it.
@@ -215,12 +215,28 @@ export type SearchQuery = {
  * it: the «» marks split a secret so it no longer matches, and the clip can cut one in half. So a
  * caller that shows a snippet first reads that part's stored text and checks it the way `owner`
  * checks its own index (`redact(text, secrets) === text`, else `SNIPPET_WITHHELD`,
- * transcript-index.ts). Reading one part is a bounded lookup the caller step adds; this answer stays
- * small on purpose (`MAX_QUERY_ANSWER_CHARS`), so it never carries the whole text.
+ * transcript-index.ts).
+ *
+ * Masking therefore needs the WHOLE part, not this snippet, and the hit names it so the caller can
+ * fetch it: `session` and `seq` are that part's key, unique together in the shard's text table, and
+ * nothing else in a hit is. Never look a part up by `entry`, `role` or `tool`: one entry holds
+ * several parts (a message's text, each tool call, each result), so two tool calls can share the
+ * entry, role, tool and timestamp and differ only in `seq`.
+ *
+ * Fetching a part by `(session, seq)` is the caller step's bounded lookup, and it is not in this
+ * contract yet. A caller that cannot read a hit's part — no lookup wired, the part gone, the read
+ * failed — must WITHHOLD that hit's snippet: a snippet whose text could not be checked for a secret
+ * configured since it was indexed is not safe to show. This answer stays small on purpose
+ * (`MAX_QUERY_ANSWER_CHARS`) and never carries the text.
  */
 export type SearchHit = {
   /** The public id of the session the part belongs to. */
   session: string;
+  /**
+   * The part's pushed sequence: with `session` it names exactly one stored part, which is the key a
+   * caller reads that part's text by before showing its snippet.
+   */
+  seq: number;
   /** The entry id in that session's transcript, as the sending object numbered it. */
   entry: number;
   /** The part's role, narrowed the way the existing search reports it. */
@@ -347,6 +363,7 @@ export const SearchPushAnswerSchema = Schema.Struct({
 /** One hit, as a caller reads it: the fields a hit carries today, and room for more. */
 export const SearchHitSchema = Schema.Struct({
   session: Schema.String,
+  seq: Schema.Int.check(Schema.isGreaterThan(0)),
   entry: Schema.Int,
   role: Schema.Literals(["user", "assistant", "toolCall", "toolResult", "compaction"]),
   tool: Schema.optional(Schema.String),

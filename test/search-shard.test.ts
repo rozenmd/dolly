@@ -375,6 +375,7 @@ it("stores a push's parts and advances the watermark", async () => {
 
   expect(hit).toMatchObject({
     session: alpha,
+    seq: 3,
     entry: 5,
     snippet: "Counted three albatross «nests»",
     rank: expect.any(Number),
@@ -582,6 +583,48 @@ it("filters by session, repository, role, time range and public", async () => {
   // beta never declared its text public, so it is not public: the sender's flag decides.
   expect((await search("pangolin", { publicOnly: true })).total).toBe(0);
   expect((await search("albatross", { publicOnly: true })).total).toBe(2);
+});
+
+it("names each hit's part exactly, so a caller can read the text it must mask", async () => {
+  // Two tool calls in ONE assistant entry: same session, entry, role, tool and time, and even the
+  // same clipped snippet, so none of those names the part whose text has to be checked for secrets.
+  await store(alpha, [
+    part(1, 'schedule_prompt {"prompt":"check the albatross count"}', {
+      entry: 7,
+      role: "assistant",
+      kind: "toolCall",
+      tool: "schedule_prompt",
+      at: AT,
+    }),
+    part(2, 'schedule_prompt {"prompt":"export the albatross report"}', {
+      entry: 7,
+      role: "assistant",
+      kind: "toolCall",
+      tool: "schedule_prompt",
+      at: AT,
+    }),
+  ]);
+
+  const { hits } = await search("albatross");
+
+  expect(hits).toHaveLength(2);
+  expect(hits.every((hit) => hit.entry === 7)).toBe(true);
+  expect(hits.every((hit) => hit.snippet.includes("«albatross»"))).toBe(true);
+
+  // `session` and `seq` are the key the shard stores a part under, and they are unique per hit.
+  expect(new Set(hits.map((hit) => `${hit.session}:${hit.seq}`)).size).toBe(2);
+  expect(hits.map((hit) => hit.seq).sort()).toEqual([1, 2]);
+
+  // The key resolves to exactly one stored row each: the text a caller reads before showing a snippet.
+  const stored = await storedRows();
+
+  for (const hit of hits) {
+    const same = stored.filter((row) => row.session === hit.session && row.seq === hit.seq);
+
+    expect(same).toHaveLength(1);
+    expect(same[0]).toMatchObject({ entry: hit.entry, role: "assistant", tool: "schedule_prompt" });
+    expect(same[0]!.text).toContain("albatross");
+  }
 });
 
 it("reports the same total at every paging boundary", async () => {

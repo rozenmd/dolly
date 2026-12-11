@@ -76,9 +76,9 @@ import {
  * So an answer carries each hit's clipped snippet and metadata, never the whole part: it is bounded
  * by MAX_QUERY_ANSWER_CHARS, and the caller runs that same check on the part's stored text before it
  * shows a snippet. The snippet alone cannot answer it (its «» marks split a secret, and its clip can
- * cut one), so the caller reads the text it needs — a bounded per-part lookup is the caller step's to
- * add, and no hit can leave here more than a snippet until it does. The shard never decides that a
- * hit is safe.
+ * cut one), so the caller reads the text it needs by the key the hit carries (`session` and `seq`,
+ * unique per stored part) — a bounded per-part lookup is the caller step's to add, and no hit can
+ * leave here more than a snippet until it does. The shard never decides that a hit is safe.
  *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
  * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run
@@ -112,6 +112,7 @@ const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated|unknown specia
 /** A hit as the page query reads it, before it is narrowed to `SearchHit`. */
 type HitRow = {
   session: string;
+  seq: number;
   entry: number;
   role: "user" | "assistant" | "toolResult" | "compaction";
   kind: "text" | "toolCall" | "toolResult" | "summary";
@@ -473,9 +474,11 @@ export class TranscriptSearch extends DurableObject<Env> {
         error: `session is not a public session id: ${JSON.stringify(input.session)}`,
       };
 
-    // A call reaches at most MAX_QUERY_HITS matches deep. A page that would pass it is answered
-    // short — the way the existing search drops hits past its own response cap and says so — with
-    // `partial` telling the caller that more matches remain than this page could show.
+    // A call reaches at most MAX_QUERY_HITS matches deep, and `limit + offset` is what is capped:
+    // a page that would pass it is answered short with `partial`. Unlike the existing search, whose
+    // response cap trims a page a caller can then resume deeper with `nextOffset`, nothing is
+    // reachable past this cap — so `partial` here says the rest of the matches are out of reach of
+    // any page, and a caller that needs them narrows the query instead of paging.
     const limit = Math.min(input.limit, Math.max(0, MAX_QUERY_HITS - input.offset));
     const partial = limit < input.limit ? true : undefined;
 
@@ -611,7 +614,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     // results, so the total falls out of it; otherwise count the matches (once) for `total`.
     const rows = sql
       .exec<HitRow>(
-        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at,
+        `SELECT t.session, t.seq, t.entry, t.role, t.kind, t.tool, t.at,
           snippet(app_search_fts, 0, '«', '»', '…', 48) AS snippet,
           bm25(app_search_fts) AS rank
          ${from}
@@ -642,6 +645,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     const hits = rows.map((row) => {
       const hit: SearchHit = {
         session: row.session,
+        seq: row.seq,
         entry: row.entry,
         role:
           row.kind === "toolCall"
