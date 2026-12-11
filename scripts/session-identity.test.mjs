@@ -52,6 +52,8 @@ const CALLER_FIRST_ARGUMENT = {
   remoteChildStop: "the claimed parent of a relayed stop",
   statusFrom: "the claimed caller of a relayed status read",
   waitFrom: "the claimed waiter of a relayed wait registration",
+  githubPrompt: "the session asking owner for its GitHub delivery's prompt",
+  githubHandoff: "the session handing a posted review back to owner",
 };
 
 /**

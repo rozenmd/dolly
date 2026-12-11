@@ -72,6 +72,20 @@ export const GitHubThreads = defineDoc<{
       events: Record<string, TaskId<null>>;
       /** For a review: the same PR's previous review task, which this one runs after. */
       after?: TaskId<null>;
+      /**
+       * When this thread's session was admitted (`Date.now()`), for a review whose session lives in
+       * an object of its own: the thread record is the only order `owner` has over the reviews of a
+       * pull request, and the next review's join reads the newest one older than itself. Absent for a
+       * thread hosted here, whose order is `latestReview` and its own task.
+       */
+      at?: number;
+      /**
+       * For a review whose session lives in an object of its own: the thread key of the same pull
+       * request's previous review, whose own object `owner` asks whether that review is still live
+       * (`githubDeliveryLive`). Set only when the previous review lives in an object too: a previous
+       * review hosted here is `after`, its task.
+       */
+      previous?: string;
     }
   >;
   /** Each PR's newest review task, by `repository#number`. */
@@ -83,6 +97,71 @@ export const GitHubThreads = defineDoc<{
   initial: () => ({ threads: {} }),
   checkpointWhen: () => false,
 });
+
+/**
+ * The deliveries one session object has taken (`Agent.githubDeliver`): each delivery's own key to
+ * the task that runs it, written in the same commit as the task, so a redelivery — or a call whose
+ * answer was lost — finds the task instead of starting a second one.
+ *
+ * Bounded: the newest `GITHUB_DELIVERY_KEYS_MAX` keys, oldest dropped first. A redelivery whose key
+ * was dropped starts a task again; GitHub retries a redelivery for days, not for hundreds of
+ * deliveries, so the window covers every redelivery a thread can see.
+ */
+export const GitHubDeliveries = defineDoc<{
+  deliveries: Record<string, { task: TaskId<null>; at: number }>;
+}>({
+  kind: "app.github-deliveries",
+  version: 1,
+  scope: "session",
+  initial: () => ({ deliveries: {} }),
+  checkpointWhen: () => false,
+});
+
+/** How many deliveries one session object remembers. */
+export const GITHUB_DELIVERY_KEYS_MAX = 256;
+
+/**
+ * What `Agent.githubDeliver` answers `owner`: the task running this delivery, "not yet" while this
+ * object has not adopted its session (the creation window: `owner` has written the thread's record
+ * before the session exists), or a refusal.
+ */
+export const GitHubDeliverAnswerSchema = Schema.Union([
+  Schema.Struct({ task: Schema.String }),
+  Schema.Struct({ notYet: Schema.Literal(true) }),
+  Schema.Struct({ error: Schema.String }),
+]);
+
+export type GitHubDeliverAnswer = typeof GitHubDeliverAnswerSchema.Type;
+
+/** `answer` read as a delivery answer this build knows, or undefined. */
+export function readGitHubDeliverAnswer(
+  answer: GitHubDeliverAnswer,
+): GitHubDeliverAnswer | undefined {
+  // SAFETY: the answer crossed an object boundary, so another build's shape is read as unknown
+  // input and decoded here, before any of it is trusted.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverAnswerSchema)(wire));
+}
+
+/**
+ * What `Agent.githubDeliveryLive` answers `owner`: whether the delivery this object took is still
+ * running (its task pending, running, waiting, sleeping or completing). A delivery this object has
+ * no record of is not live: nothing is running for it here.
+ */
+export const GitHubDeliveryLiveAnswerSchema = Schema.Struct({ live: Schema.Boolean });
+
+export type GitHubDeliveryLiveAnswer = typeof GitHubDeliveryLiveAnswerSchema.Type;
+
+/** `answer` read as a liveness answer this build knows, or undefined. */
+export function readGitHubDeliveryLiveAnswer(
+  answer: GitHubDeliveryLiveAnswer,
+): GitHubDeliveryLiveAnswer | undefined {
+  // SAFETY: as above: an answer that crossed an object boundary.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliveryLiveAnswerSchema)(wire));
+}
 
 type Review = typeof GitHubReview.Type;
 
@@ -383,13 +462,12 @@ const unavailablePosted = (handoff: HandoffDeps, review: Review, known?: PullRev
     );
   });
 
-export function githubDelivery({
-  reply,
-  finished,
-  handoff,
-  name = "app.github-delivery",
-  remote,
-}: {
+/**
+ * Which half of a delivery this object runs: a thread `owner` hosts has every read and write here
+ * (`handoff`), while a thread whose session lives in an object of its own has none of them here and
+ * calls `owner` instead (`remote`). Exactly one, which is what the union says.
+ */
+export type GitHubDeliveryDeps = {
   /** Posts the answer; "superseded" when a review's head moved on, so nothing was posted. */
   reply: (
     event: GitHubDelivery,
@@ -397,29 +475,56 @@ export function githubDelivery({
   ) => Effect.Effect<"posted" | "superseded", OperationError>;
   /** Marks the command's comment (or a review's PR) as done. Best effort: the answer is already posted. */
   finished: (event: GitHubDelivery) => Effect.Effect<void, OperationError>;
-  handoff: HandoffDeps;
   /**
    * The task's registered name. One per kind of host: a session in an object of its own runs the
    * same task under its own name, so the two never share a record.
    */
   name?: string;
+} & (
+  | { handoff: HandoffDeps; remote?: undefined }
+  | { remote: RemoteDeliveryDeps; handoff?: undefined }
+);
+
+/**
+ * The `owner` calls a delivery makes when its session lives in an object of its own: the prompt and
+ * the hand-off are `owner`'s answers (`githubPrompt`, `githubHandoff`), and this task runs the half
+ * that must live with the conversation — the checkout's pin, the submit, the wait, the reply and
+ * the reaction.
+ */
+export type RemoteDeliveryDeps = {
+  /** The review's prompt, the reason it is skipped, or "not yet": `owner`'s own records decide. */
+  review: (
+    review: Review,
+  ) => Effect.Effect<GitHubDeliveryDecision | { notYet: true }, OperationError>;
   /**
-   * A delivery whose session lives in an object of its own: the prompt and the hand-off are `owner`'s
-   * answers (`githubPrompt`, `githubHandoff`), and this task runs the half that must live with the
-   * conversation — the checkout's pin, the submit, the wait, the reply and the reaction. Absent for a
-   * thread `owner` hosts, whose path is main's, unchanged.
+   * Pin this session's own checkout to the review's head, before its first submit: the conversation
+   * is the task's own, a number this object minted (never one of `owner`'s).
    */
-  remote?: {
-    /** The review's prompt, the reason it is skipped, or "not yet": `owner`'s own records decide. */
-    review: (
-      review: Review,
-    ) => Effect.Effect<GitHubDeliveryDecision | { notYet: true }, OperationError>;
-    /** Pin this session's own checkout to the review's head, before its first submit. */
-    pin: (review: Review) => Effect.Effect<void, OperationError>;
-    /** The hand-off, run in `owner` (`githubHandoff`): main's own code, there. */
-    handoff: (review: Review, verdict: ReviewVerdict) => Effect.Effect<void, OperationError>;
+  pin: (review: Review, conversationId: ConversationId) => Effect.Effect<void, OperationError>;
+  /** The hand-off, run in `owner` (`githubHandoff`): main's own code, there. */
+  handoff: (review: Review, verdict: ReviewVerdict) => Effect.Effect<void, OperationError>;
+};
+
+export function githubDelivery(deps: GitHubDeliveryDeps) {
+  const { reply, finished, name = "app.github-delivery" } = deps;
+  // Read once: the deliver phase branches on `remote`, and the hand-off phase picks the body.
+  const remote: RemoteDeliveryDeps | undefined = deps.remote;
+  const handoff: HandoffDeps | undefined = deps.handoff;
+
+  const handoffPhase = (
+    task: HandoffTask,
+    runtime: HandoffRuntime,
+    context: Context,
+  ): Effect.Effect<void, OperationError> => {
+    if (remote !== undefined) return remoteHandoff(task, runtime, context, remote.handoff);
+
+    // SAFETY: `githubDelivery` is called with exactly one of the two (GitHubDeliveryDeps), and only
+    // `owner` calls it with `handoff`: a delivery task with neither could not finish its review.
+    const local = handoff as HandoffDeps;
+
+    return reviewHandoff(task, runtime, context, local);
   };
-}) {
+
   return defineTask<GitHubDelivery, Checkpoint, null>({
     name,
     version: 1,
@@ -500,7 +605,7 @@ export function githubDelivery({
                     ),
                   );
 
-                yield* remote.pin(review);
+                yield* remote.pin(review, task.conversationId);
 
                 content = decision.content;
                 requestId = decision.requestId;
@@ -509,6 +614,12 @@ export function githubDelivery({
                 requestId = commentRequestId(event);
               }
             } else if ("kind" in event) {
+              // A thread this object hosts has owner's own reads (the factory's union says so):
+              // without them this review cannot be built, and guessing would post the wrong prompt.
+              if (handoff === undefined)
+                return yield* Effect.die("GitHub review without hand-off deps");
+
+              const local = handoff;
               const review = event;
 
               let after: TaskId<null> | undefined;
@@ -528,9 +639,9 @@ export function githubDelivery({
 
               const decision = yield* reviewDelivery(
                 {
-                  reviewer: handoff.reviewer,
-                  head: handoff.head,
-                  pull: handoff.pull,
+                  reviewer: local.reviewer,
+                  head: local.head,
+                  pull: local.pull,
                   // Main's pin commit, unchanged: this session's own checkout, and the PR's last
                   // review for the prompt.
                   pin: () => {
@@ -709,10 +820,7 @@ export function githubDelivery({
         ),
       handoff: (task, runtime, context) =>
         Effect.runPromise(
-          (remote === undefined
-            ? reviewHandoff(task, runtime, context, handoff)
-            : remoteHandoff(task, runtime, context, remote.handoff)
-          ).pipe(
+          handoffPhase(task, runtime, context).pipe(
             // A missed handoff costs a fix round, never the review, which is already posted.
             Effect.catchTag("OperationError", (error) =>
               Effect.logError({

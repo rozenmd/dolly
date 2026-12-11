@@ -1,0 +1,181 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { mockFetch } from "./titles";
+import { sessionObjectNameOf } from "./session-id";
+import { mintObjectSessionId } from "../src/session-id";
+import type { PublicSessionId } from "../src/session-id";
+import { GitHubDeliveries, GITHUB_DELIVERY_KEYS_MAX } from "../src/github-inbox";
+import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
+
+/**
+ * The session object's half of a GitHub delivery (`Agent.githubDeliver` and
+ * `Agent.githubDeliveryLive`): the task that runs a delivery in the object hosting the session, the
+ * record that answers a redelivery with that same task, and the liveness read `owner` makes before
+ * it lets the next review of a pull request run.
+ *
+ * What these tests prove, through the real objects and the real storage: an object that has not
+ * adopted its session answers "not yet" and writes nothing (the creation window); a delivery starts
+ * one task, created in the same commit as its record, and a duplicate answers that task instead of
+ * starting a second; the record keeps the newest `GITHUB_DELIVERY_KEYS_MAX` keys; and liveness is
+ * read from the task's own state (a delivery this object has no record of is not live).
+ *
+ * Real Durable Objects and real storage throughout. The fake provider is installed and unused: these
+ * tests read the record and the task right after the call, before any turn could run, and no GitHub
+ * call is made by the assertions.
+ */
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+const MODEL = "gpt-6-luna";
+
+/** A `/dolly` comment's delivery: one thread per pull request, shared by its comments. */
+function comment(commentId = 11): GitHubDelivery {
+  return {
+    installationId: 1,
+    repository: "octo/app",
+    number: 7,
+    commentId,
+    sender: "octo-owner",
+    content: "/dolly make the tests pass",
+  };
+}
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** The switch this change is gated by, on and alone. */
+async function switchGitHubOn() {
+  await owner().setSessionObjects(false, undefined, { github: true });
+}
+
+/** The credential the fake provider's model needs, in `owner` (its only holder). */
+async function connectOpenAI() {
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+}
+
+/** One session through the real creation path: the object hosting it, and its public id. */
+async function created(delivery: GitHubDelivery): Promise<PublicSessionId> {
+  await switchGitHubOn();
+
+  const answered = await runInDurableObject(owner(), (agent) =>
+    agent["createGitHubSession"](delivery, {
+      model: { provider: "openai" as const, modelId: MODEL },
+      thinkingLevel: "medium" as const,
+    }),
+  );
+
+  if ("error" in answered) throw new Error(`owner refused the GitHub creation: ${answered.error}`);
+
+  return answered.publicId;
+}
+
+/** The delivery record this object keeps. */
+function deliveriesOf(publicId: PublicSessionId) {
+  return runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(publicId)), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+      .then((state) => state?.deliveries),
+  );
+}
+
+beforeEach(async () => {
+  await reset();
+  await connectOpenAI();
+  mockFetch(async () => new Response("{}", { headers: { "Content-Type": "application/json" } }));
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await abortAllDurableObjects();
+});
+
+it("answers not yet, and writes nothing, before its session is adopted", async () => {
+  const publicId = mintObjectSessionId();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // The creation window: `owner` has written the thread's record before this object has adopted its
+  // session, so the delivery arrives here first. Nothing is started and nothing is recorded; `owner`
+  // asks again.
+  const before = await runInDurableObject(stub, async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+
+  expect(await stub.githubDeliver(comment(11))).toEqual({ notYet: true });
+  expect(await deliveriesOf(publicId)).toBeUndefined();
+  // No task, no record: the object's own storage is exactly what it was.
+  expect(
+    await runInDurableObject(stub, async (_, state) => [...(await state.storage.list()).keys()]),
+  ).toEqual(before);
+  expect(await stub.githubDeliveryLive(deliveryKey(comment(11)))).toEqual({ live: false });
+});
+
+it("starts one task per delivery, and answers a duplicate with the task it already started", async () => {
+  const delivery = comment(11);
+  const publicId = await created(delivery);
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  const first = await stub.githubDeliver(delivery);
+
+  expect(first).toEqual({ task: expect.any(String) });
+
+  // The same delivery again — a GitHub redelivery, or a call whose answer was lost: the task that
+  // already runs it, not a second turn.
+  expect(await stub.githubDeliver(delivery)).toEqual(first);
+
+  // Another comment of the same thread is its own delivery, and its own task.
+  const next = await stub.githubDeliver(comment(12));
+
+  expect(next).toEqual({ task: expect.any(String) });
+  expect("task" in next && "task" in first ? next.task : "").not.toBe(
+    "task" in first ? first.task : "",
+  );
+
+  const record = await deliveriesOf(publicId);
+
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(delivery), deliveryKey(comment(12))]);
+  expect(record?.[deliveryKey(delivery)]?.task).toBe(Number("task" in first ? first.task : "0"));
+});
+
+it("keeps the newest deliveries, and reads liveness from the delivery's own task", async () => {
+  const delivery = comment(11);
+  const publicId = await created(delivery);
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // A record full of older deliveries: the one this call takes is kept, the oldest dropped.
+  await stub.githubDeliver(delivery);
+
+  await runInDurableObject(stub, (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubDeliveries);
+
+      for (let i = 0; i < GITHUB_DELIVERY_KEYS_MAX; i += 1)
+        state.deliveries[`old:${i}`] = {
+          task: state.deliveries[deliveryKey(delivery)]!.task,
+          at: i,
+        };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(await stub.githubDeliver(comment(12))).toEqual({ task: expect.any(String) });
+
+  const record = await deliveriesOf(publicId);
+
+  expect(Object.keys(record ?? {})).toHaveLength(GITHUB_DELIVERY_KEYS_MAX);
+  expect(record?.[deliveryKey(comment(12))]).toBeDefined();
+  expect(record?.["old:0"]).toBeUndefined();
+
+  // Live is the task's own state: the delivery just taken is pending, so it is live; a key this
+  // object has no record of is not live at all.
+  expect(await stub.githubDeliveryLive(deliveryKey(comment(12)))).toEqual({ live: true });
+  expect(await stub.githubDeliveryLive("review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).toEqual({
+    live: false,
+  });
+});

@@ -117,6 +117,7 @@ import {
   READ_ONLY_TOOLS,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
+  pinReviewWorkspace,
   selectRepository,
   workspaceSandboxes,
   workspacePrompt,
@@ -172,9 +173,16 @@ import {
   commentPrompt,
   commentRequestId,
   GitHubDeliverySchema,
+  GitHubDeliveries,
   GitHubThreads,
+  GITHUB_DELIVERY_KEYS_MAX,
+  readGitHubHandoffAnswer,
+  readGitHubPromptAnswer,
   reviewDelivery,
   reviewHandoff,
+  type GitHubDeliverAnswer,
+  type GitHubDeliveryDecision,
+  type GitHubDeliveryLiveAnswer,
   type GitHubHandoffAnswer,
   type GitHubPromptAnswer,
   type GitHubSessionClaim,
@@ -2596,6 +2604,102 @@ export class Agent extends DurableObject<Env> {
         github.comment(review.repository, review.number, body),
       ).pipe(Effect.provide(this.services)),
   };
+  /**
+   * The delivery task a session object runs (`githubDeliver`): the same `githubDelivery` code with
+   * the other half of its deps. The prompt and the hand-off are `owner`'s answers (`githubPrompt`,
+   * `githubHandoff`); the pin, the submit, the wait, the reply and the reaction run here, with the
+   * conversation they belong to. Its own name, because a task record names its kind and this one is
+   * never the record of a thread `owner` hosts.
+   */
+  private readonly sessionGithubTask = githubDelivery({
+    name: "app.github-delivery-object",
+    reply: (event, text) =>
+      Effect.succeed("kind" in event ? reviewBody(text) : text).pipe(
+        Effect.flatMap((body) =>
+          Effect.flatMap(GitHub, (github) => github.reply(event, body)).pipe(
+            Effect.provide(this.services),
+          ),
+        ),
+      ),
+    finished: (event) =>
+      Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
+        Effect.provide(this.services),
+      ),
+    remote: {
+      // `owner`'s own records decide: the prompt, the skip, or "not yet" while the previous review
+      // of the pull request is live. An answer this build cannot read, or a refused caller, is "not
+      // yet" too: the review has not run, so asking again is always safe and never runs it twice.
+      review: (review) =>
+        Effect.tryPromise({
+          try: async (): Promise<GitHubDeliveryDecision | { notYet: true }> => {
+            const answer = await this.env.AGENT.getByName("owner").githubPrompt(
+              this.callerName(),
+              review,
+            );
+
+            const decoded = readGitHubPromptAnswer(answer);
+
+            return decoded === undefined || "error" in decoded ? { notYet: true } : decoded;
+          },
+          catch: (error) =>
+            new OperationError({
+              operation: "github.prompt",
+              message: "owner could not be asked for this review's prompt",
+              details: exceptionDetails(error),
+            }),
+        }),
+      pin: (review, conversationId) =>
+        Effect.tryPromise({
+          try: () =>
+            this.harness
+              .commit(async (tx) => {
+                pinReviewWorkspace(
+                  await tx.doc(ConversationWorkspace, conversationId),
+                  review.repository,
+                  review.number,
+                  review.sha,
+                  String(conversationId),
+                );
+
+                return undefined;
+              }, BACKGROUND_CONTEXT)
+              .then(() => undefined),
+          catch: (error) =>
+            new OperationError({
+              operation: "github.pin",
+              message: "this session's checkout could not be pinned to the review's head",
+              details: exceptionDetails(error),
+            }),
+        }),
+      handoff: (review, verdict) =>
+        Effect.tryPromise({
+          try: async () => {
+            const answer = await this.env.AGENT.getByName("owner").githubHandoff(
+              this.callerName(),
+              review,
+              verdict,
+            );
+
+            const decoded = readGitHubHandoffAnswer(answer);
+
+            // A refusal or an answer this build cannot read is a failure of this attempt: the task's
+            // own retry asks again, keyed on the review and its verdict.
+            if (decoded === undefined || !decoded.ok)
+              throw new Error(
+                decoded === undefined
+                  ? "owner answered a hand-off this build cannot read"
+                  : decoded.error,
+              );
+          },
+          catch: (error) =>
+            new OperationError({
+              operation: "github.handoff",
+              message: "the review's hand-off could not run in owner",
+              details: exceptionDetails(error),
+            }),
+        }),
+    },
+  });
   private readonly githubTask = githubDelivery({
     // A review the agent didn't publish is posted from its answer, so it goes through the same
     // claim-stripping: an answer that opens with "Safe to merge" is still never posted as one.
@@ -11411,6 +11515,7 @@ export class Agent extends DurableObject<Env> {
         this.ciWaiter.sessionTask,
         this.shellJobTask,
         this.githubTask,
+        this.sessionGithubTask,
         this.slackTask,
         this.slackReplyTask,
         this.slackRelayTask,
@@ -13672,6 +13777,98 @@ export class Agent extends DurableObject<Env> {
         if (stub) await stub.nudgeCi(event).catch(() => undefined);
       }),
     );
+  }
+
+  /**
+   * A GitHub delivery to the session this object hosts (`githubDeliver`): the task that runs it
+   * here, created in the same commit as the record that answers a redelivery with that same task.
+   *
+   * `owner` sends each delivery of a thread whose session lives in an object of its own here, once.
+   * The record (`app.github-deliveries`, in this object's own storage) is what makes a GitHub
+   * redelivery, or a call whose answer was lost, find the task that already runs it instead of
+   * starting a second turn: one commit writes both, so there is no window between them.
+   *
+   * It answers `notYet` while this object has not adopted its session — the creation window, where
+   * `owner` has written the thread's record before the session exists — and `owner` asks again; a
+   * delivery that is answered `notYet` writes nothing and starts nothing.
+   */
+  async githubDeliver(event: GitHubDelivery): Promise<GitHubDeliverAnswer> {
+    if (this.role !== "session")
+      return { error: "A GitHub delivery goes to a session object, not to owner." };
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { notYet: true };
+
+    const key = deliveryKey(delivery);
+
+    const task = await this.harness.commit(async (tx) => {
+      const state = await tx.doc(GitHubDeliveries);
+      const known = state.deliveries[key];
+
+      if (known !== undefined) return known.task;
+
+      const created: TaskId<null> = await tx.createTask(this.sessionGithubTask, delivery, {
+        conversationId: adopted.conversation,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      const at = Date.now();
+      // The newest keys only, oldest dropped: a redelivery GitHub still retries is days old, not
+      // hundreds of deliveries old (see GitHubDeliveries).
+
+      const kept = Object.entries({ ...state.deliveries, [key]: { task: created, at } })
+        .sort(([, left], [, right]) => right.at - left.at)
+        .slice(0, GITHUB_DELIVERY_KEYS_MAX);
+
+      state.deliveries = Object.fromEntries(kept);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+
+    return { task: String(task) };
+  }
+
+  /**
+   * Whether the delivery this object took is still running (`githubDeliveryLive`), which is what
+   * `owner` asks the previous review's object before it lets the next review of a pull request run.
+   *
+   * Read from this object's own record and the task's own state, with the same notion of live
+   * `owner` uses for a task it hosts: pending, running, waiting, sleeping or completing. A delivery
+   * this object has no record of (a key pruned from the newest 256, or a delivery it never took) is
+   * not live: nothing runs for it here, and waiting on it would hold the pull request for ever.
+   */
+  async githubDeliveryLive(key: string): Promise<GitHubDeliveryLiveAnswer> {
+    if (this.role !== "session") return { live: false };
+
+    const known = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    const task = known?.deliveries[key]?.task;
+
+    if (task === undefined) return { live: false };
+
+    const record = await this.harness.commit(
+      async (tx) => (await tx.task(task)) ?? undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    const status = record?.state.status;
+
+    return {
+      live:
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing",
+    };
   }
 
   /**
