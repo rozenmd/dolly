@@ -19,7 +19,7 @@ import { SavedSession } from "../src/session-contracts";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { headers, signIn } from "./session";
 import { sessionObjectNameOf } from "./session-id";
-import { ACCESS, connectApp, messageText, scripted, type Step } from "./parity";
+import { ACCESS, connectApp, messageText, scripted, type Step, type ToolArguments } from "./parity";
 import { mockFetch } from "./titles";
 
 /**
@@ -150,7 +150,7 @@ const automationApi = (path: string, method: string, body?: Json) =>
 type ToolFacts = { tool: string; isError: boolean; text: string };
 
 /** One capability the audit lists, as the call that exercises it. */
-type Capability = { name: string; call: { name: string; arguments: () => Json } };
+type Capability = { name: string; call: { name: string; arguments: () => ToolArguments } };
 
 /**
  * Every capability, in the order the scripted turn calls them. The steps are the same for every
@@ -287,16 +287,6 @@ function answer(text: string) {
     role: "assistant",
     status: "completed",
     content: [{ type: "output_text", text, annotations: [] }],
-  });
-}
-
-function call(name: string, args: Json) {
-  return stream({
-    type: "function_call",
-    id: `fc_${name}`,
-    call_id: `call_${name}`,
-    name,
-    arguments: JSON.stringify(args),
   });
 }
 
@@ -542,30 +532,39 @@ function github() {
   return { handler, posted, reviews, patches };
 }
 
+/** One model request's `input`, the part `asks` reads: an array of items or a plain string. */
+const ProviderInput = Schema.Struct({
+  input: Schema.optional(Schema.Union([Schema.Array(Schema.Unknown), Schema.String])),
+});
+
+/** An input item that is a user turn. */
+const UserItem = Schema.Struct({ role: Schema.Literal("user") });
+
 /** Whether a model request's user message is `prompt` (a run this scenario did not script). */
 function asks(init: RequestInit | undefined, prompt: string): boolean {
-  if (typeof init?.body !== "string") return false;
+  const body = init?.body;
+
+  if (!Schema.is(Schema.String)(body)) return false;
+
+  let parsed: unknown;
 
   try {
-    const body: unknown = JSON.parse(init.body);
-
-    if (typeof body !== "object" || body === null || !("input" in body)) return false;
-
-    const input = (body as { input?: unknown }).input;
-
-    return (
-      Array.isArray(input) &&
-      input.some(
-        (item) =>
-          typeof item === "object" &&
-          item !== null &&
-          (item as { role?: unknown }).role === "user" &&
-          JSON.stringify(item).includes(prompt),
-      )
-    );
+    parsed = JSON.parse(body);
   } catch {
     return false;
   }
+
+  const request = Option.getOrUndefined(Schema.decodeUnknownOption(ProviderInput)(parsed));
+
+  if (request === undefined) return false;
+
+  const input = request.input;
+
+  if (input === undefined) return false;
+
+  if (Schema.is(Schema.String)(input)) return input.includes(prompt);
+
+  return input.some((item) => Schema.is(UserItem)(item) && JSON.stringify(item).includes(prompt));
 }
 
 /** The thread's record in `owner`, and the id the session has there. */
@@ -606,6 +605,7 @@ async function selfOf(delivery: GitHubDelivery): Promise<{ id: string; hosted: b
   const record = await threadOf(delivery);
 
   if (record?.publicId) return { id: record.publicId, hosted: true };
+
   if (record?.id !== undefined) return { id: String(record.id), hosted: false };
 
   throw new Error("the thread's record names no session");
@@ -638,6 +638,7 @@ async function toolResults(id: string, hosted: boolean): Promise<ToolFacts[]> {
 async function rowOf(id: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
   const text = await response.text();
+
   const row = Option.getOrUndefined(
     Schema.decodeUnknownOption(Schema.fromJsonString(SavedSession))(text),
   );
@@ -657,9 +658,11 @@ async function rowOf(id: string) {
 async function listedAs(id: string) {
   const response = await SELF.fetch("https://worker/api/sessions", { headers });
   const text = await response.text();
+
   const body = Option.getOrUndefined(
     Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(SavedSession)))(text),
   );
+
   const own = body?.find((session) => session.id === id);
 
   return {
@@ -747,6 +750,7 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
         };
 
   const githubCalls = github();
+
   const steps: Step[] = capabilities(otherId).map((capability) => ({
     call: { name: capability.call.name, arguments: capability.call.arguments },
   }));
@@ -824,6 +828,7 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
 
   const raw = await toolResults(self.id, self.hosted);
   const child = spawnedChild(raw);
+
   const results = raw.map((fact) => ({
     tool: fact.tool,
     isError: fact.isError,

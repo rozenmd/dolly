@@ -1207,9 +1207,11 @@ it("delivers a worker's report to its parent once, and refuses any other session
 
   // The child was told plainly that it cannot reach that session: the one `send_to_session` a
   // session object is offered addresses its own children and its parent, and `other` is neither.
+  // `other` exists here, so the refusal is `send`'s sentence for a session out of reach — what a
+  // worker hosted in `owner` gets for the same call (`reach` resolves `other`, then refuses).
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 10_000 })
-    .toContain(`No task/session with id \`${other}\``);
+    .toContain(`\`${other}\` is not a task this session spawned or its parent.`);
 
   // The report arrived in the parent's transcript exactly once, with the server's evidence.
   const reports = async () =>

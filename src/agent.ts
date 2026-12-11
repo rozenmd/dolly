@@ -7461,19 +7461,8 @@ export class Agent extends DurableObject<Env> {
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
 
-    if (home !== sessionObjectName(publicId))
+    if (home !== sessionObjectName(publicId) || (!created && !edge))
       return { ok: false, error: noSuchSession(String(toId)) };
-
-    // The records name its object, so the session exists: a sender that may not reach it is refused
-    // in `send`'s words, and a name whose records are all absent is no session at all.
-    if (!created && !edge)
-      return {
-        ok: false,
-        error:
-          origin !== undefined || parent !== undefined
-            ? notOwnTask(String(toId))
-            : noSuchSession(String(toId)),
-      };
 
     const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
       requestId: decoded.requestId,
