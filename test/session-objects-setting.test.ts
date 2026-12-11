@@ -12,6 +12,8 @@ import {
   storedSessionObjects,
   type SessionObjectsSetting,
 } from "../src/session-remote";
+import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
+import { SESSION_ORIGIN_PREFIX } from "../src/session-origin";
 import { headers, signIn } from "./session";
 
 /**
@@ -28,6 +30,9 @@ import { headers, signIn } from "./session";
  */
 
 const owner = () => env.AGENT.getByName("owner");
+
+/** A stored OAuth credential, as the composer's start reads one: an unsigned token, no request. */
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 /** A shape this build already reads as off: `parents` is not a list of session ids. */
 type MalformedStoredValue = { enabled: boolean; parents: string };
@@ -74,6 +79,18 @@ const put = (body: SessionObjectsBody) =>
 /** The stored value, read straight out of `owner`'s key-value storage. */
 function readRaw() {
   return runInDurableObject(owner(), (_, state) => state.storage.get<unknown>(SESSION_OBJECTS_KEY));
+}
+
+/** One value in `owner`'s own storage, read directly. */
+function readKey<T>(key: string) {
+  return runInDurableObject(owner(), (_, state) => state.storage.get<T>(key));
+}
+
+/** The keys `owner` holds under one prefix, so a test can say nothing was written. */
+function keysWithPrefix(prefix: string) {
+  return runInDurableObject(owner(), async (_, state) => [
+    ...(await state.storage.list({ prefix })).keys(),
+  ]);
 }
 
 /** Seed the key directly, as a build older or newer than this one would have written it. */
@@ -470,5 +487,57 @@ describe("sessionObjectKindEnabled", () => {
         "automation",
       ),
     ).toBe(true);
+  });
+});
+
+describe("the automation switch", () => {
+  it("moves no start and writes no record: a web start is hosted exactly as with it off", async () => {
+    // A stored credential, so the composer's start resolves the model it would use on a connected
+    // account. No request is made and no model is called: the start below only creates a session.
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put("credential:openai", {
+        type: "oauth",
+        access,
+        refresh: "test-refresh",
+        expires: Date.now() + 30 * 86_400_000,
+      }),
+    );
+
+    // The switch on, written the way the settings route writes it. Nothing in a start reads it, so
+    // these are the two starts that could have moved and did not.
+    expect(await (await put({ enabled: true, automation: true })).json()).toEqual({
+      enabled: true,
+      automation: true,
+    });
+
+    // The web app's composer, through the creator it really calls: the switch that decides a plain
+    // start's home is `web`, which is off, so the session is hosted here and its directory record
+    // says so — the record it has always had.
+    const created = await owner().createSession({});
+
+    if (!("id" in created)) throw new Error(`owner could not create a session: ${created.error}`);
+
+    expect(await readKey<SessionDirRecord>(sessionDirKey(created.id))).toMatchObject({
+      home: "owner",
+      kind: "web",
+    });
+
+    // And nothing of the new kind: no origin record, and no home in an object of its own. The switch
+    // is vocabulary until the change that reads it exists.
+    expect(await keysWithPrefix(SESSION_ORIGIN_PREFIX)).toEqual([]);
+    expect(await keysWithPrefix("home:")).toEqual([]);
+
+    // The creator whose kinds this switch is not still refuses, for a plain start and for an
+    // orchestrator, in its own words: `automation` gates neither.
+    expect(await owner().createWebSession({ model: "gpt-6-luna" })).toEqual({
+      error: "A web session cannot be started in its own object: that switch is off.",
+    });
+    expect(await owner().createWebSession({ model: "gpt-6-luna", orchestrator: true })).toEqual({
+      error: "An orchestrator cannot be started in its own object: that switch is off.",
+    });
+
+    // The stored value is exactly what the PUT sent: turning the switch on rewrote the setting and
+    // nothing else.
+    expect(await readRaw()).toEqual({ enabled: true, automation: true });
   });
 });

@@ -131,6 +131,29 @@ async function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
   return record;
 }
 
+/**
+ * The origin record a later change will write when an automation run gets an object of its own:
+ * `{ kind: "automation", automationId, at }`, in the same put as the home. Nothing in this build
+ * writes one — an automation run is still a conversation in `owner` — so the tests below write it
+ * by hand, exactly as the web record was written before its creation path existed.
+ */
+async function recordAutomationOrigin(
+  publicId: PublicSessionId,
+  automationId = crypto.randomUUID(),
+) {
+  const record = sessionOriginRecord({ kind: "automation", automationId, at: Date.now() });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: record,
+      "homes:any": true,
+    }),
+  );
+
+  return record;
+}
+
 /** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
 function push(publicId: PublicSessionId, seq: number, kind?: string) {
   return owner().sessionFacts({
@@ -581,3 +604,171 @@ it("gives a web session owner created in its own object every server, with no re
     await owner().selfQueryFor({ caller: id, request: { action: "list_sessions" } }),
   ).toMatchObject({ ok: true });
 }, 60_000);
+
+/**
+ * The `automation` origin record (session-origin.ts): the vocabulary this change adds, and the one
+ * record no path writes yet — an automation run is still a conversation in `owner`. Every reader
+ * must answer it exactly as it answers a record it cannot read: refused, or not web. The later
+ * change that creates a run in an object of its own is the change that teaches a reader to accept
+ * it, and these are the tests it has to change to say so: one per reader.
+ */
+it("gives an automation origin record no origin to walk to, at no cost (hostedFrom)", async () => {
+  const id = mintObjectSessionId();
+  const origin = await recordAutomationOrigin(id);
+  const unknown = mintObjectSessionId();
+
+  // What is stored is the record this test wrote, of the kind this build now knows: the answers
+  // below are about that kind, not about a value that failed to decode.
+  expect(await stored("owner", sessionOriginKey(id))).toEqual(origin);
+  expect(origin).toMatchObject({ kind: "automation", automationId: expect.any(String) });
+
+  const spies = await countStorage();
+
+  // The walk `selfQueryFor` (the `dolly` tool) and the MCP scope make: no `child-parent:` to follow,
+  // and an origin record this build does not accept as an origin — the answer an id with nothing
+  // recorded gets, which is what a record of this kind has always answered.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toBeUndefined();
+
+  const counted = {
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+  };
+
+  // The same walk for an id with no records at all, measured on the same spies.
+  expect(
+    await runInDurableObject(owner(), (agent) => agent["hostedFrom"](unknown)),
+  ).toBeUndefined();
+
+  const unknownCounted = {
+    get: spies.get.mock.calls.length - counted.get,
+    put: spies.put.mock.calls.length - counted.put,
+    list: spies.list.mock.calls.length - counted.list,
+  };
+
+  // The parent edge and the origin record: the two keys the walk has always read, the same two an
+  // id with no records costs. The record adds no storage operation, no list and no write.
+  expect(counted).toEqual({ get: 2, put: 0, list: 0 });
+  expect(unknownCounted).toEqual(counted);
+});
+
+it("gives a session whose origin record is an automation no MCP server (workerScope)", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+    }),
+  );
+
+  const id = mintObjectSessionId();
+
+  await recordAutomationOrigin(id);
+
+  // The scope is resolved from the walk above, so a record of this kind resolves to none: not a
+  // narrowed copy of the web answer, the answer an id `owner` cannot place gets.
+  const borrowed = await owner().ownerMcp(id);
+  const unknown = await owner().ownerMcp(mintObjectSessionId());
+
+  expect(borrowed).toEqual(unknown);
+  expect(borrowed.scope).toBe(false);
+  expect(borrowed.servers).toEqual({});
+});
+
+it("treats an automation origin record as no home a message can reach (homedTarget)", async () => {
+  const id = mintObjectSessionId();
+
+  await recordAutomationOrigin(id);
+
+  // The session's own object reports, as it would from the first minute: the push is accepted on the
+  // record (the test below pins that), which is what arms the home checks for this instance.
+  await push(id, 1);
+
+  // The check `Coordination.send` asks `owner` for: a home naming the session's own object plus an
+  // origin record `owner` accepts as web is a session it created itself; this record is not one.
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](id))).toBeUndefined();
+
+  // The same answer at the boundary that asks it: a web-started session may message any session
+  // `owner` created itself, and this is not one of those. The wording is an unknown id's, unchanged.
+  const sender = await createSession();
+
+  expect(
+    await owner().deliverFrom(sender, id, {
+      requestId: crypto.randomUUID(),
+      content: "Hello",
+    }),
+  ).toEqual({ ok: false, error: `No task/session with id \`${id}\`.` });
+
+  // The contrast this refusal is measured against: the web record beside it is a home, so the
+  // refusal above is the record's kind and not a broken fixture.
+  const web = mintObjectSessionId();
+
+  await recordOrigin(web);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](web))).toBe(web);
+});
+
+it("does not let an automation origin record read other sessions (sessionOrigin, originMayReadSessions)", async () => {
+  const id = mintObjectSessionId();
+
+  await recordAutomationOrigin(id);
+
+  // `originMayReadSessions` is what grants the `dolly` tool's session reads, and it is asked with
+  // the origin `hostedFrom` reports: no origin, so the refusal a session of an unknown origin gets.
+  // `sessionOrigin` — the conversation-keyed reader beside it, which never reads this record — gains
+  // no member for this kind either (`SessionOrigin` is untouched), so no path can read the record as
+  // the web app's and the two readers keep answering what they answered before.
+  expect(
+    await owner().selfQueryFor({ caller: id, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+
+  // And a web record still reads, so the refusal is the kind's and not everyone's.
+  const web = mintObjectSessionId();
+
+  await recordOrigin(web);
+
+  expect(
+    await owner().selfQueryFor({ caller: web, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+});
+
+it("refuses an automation origin record where the record is decoded on its own (ownerAutomations)", async () => {
+  const id = mintObjectSessionId();
+
+  await recordAutomationOrigin(id);
+
+  // The call that decodes the record itself before deciding anything (`StoredSessionOrigin`,
+  // unchanged: `kind: "web"` alone): the `automations` tool is not forwarded to a session of this
+  // kind, which is the refusal an id `owner` did not create from the web app gets.
+  expect(await owner().ownerAutomations(id, { action: "list" })).toMatchObject({
+    refused: expect.any(String),
+  });
+});
+
+it("knows the automation kind a later creation will write, and still creates nothing with it", async () => {
+  const id = mintObjectSessionId();
+  const automationId = crypto.randomUUID();
+
+  await recordAutomationOrigin(id, automationId);
+
+  // A push that states the kind its own origin record states is kept, as a web session's is: the
+  // vocabulary reaches the stored facts, and the directory record built from `owner`'s own record
+  // states it too — the two writes a later creation inherits without a change here.
+  expect(await push(id, 1, "automation")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(id))).toMatchObject({
+    kind: "automation",
+  });
+  expect(await recordOf(id)).toEqual({
+    home: sessionObjectNameOf(id),
+    kind: "automation",
+    createdAt: expect.any(Number),
+  });
+
+  // A push that states another kind is dropped, as it is for the web record: a push is
+  // unauthenticated and cannot choose what the session is.
+  const other = mintObjectSessionId();
+
+  await recordAutomationOrigin(other);
+
+  expect(await push(other, 1, "worker")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(other))).not.toHaveProperty("kind");
+  expect(await recordOf(other)).toMatchObject({ kind: "automation" });
+});

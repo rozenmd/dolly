@@ -595,10 +595,10 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
  * change adds — answers undefined, exactly as a value this build cannot read does, so every caller
  * that refuses on an unknown origin refuses on it: the MCP scope (not `web`, so none), the `dolly`
  * tool's session reads (`originMayReadSessions`) and the message reach of a web-started session.
- * The calls that decode the record themselves (`homedTarget`, `publishRemote`, `deliverFrom`,
- * `ownerAutomations`) are refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone.
- * The creation that writes an `automation` record is the change that widens them, one answer at a
- * time, and none of the four moves before then.
+ * The calls that decode the record themselves (`homedTarget`, `deliverFrom`, `ownerAutomations`) are
+ * refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone. The creation that writes
+ * an `automation` record is the change that widens them, one answer at a time, and none of the three
+ * moves before then.
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
   return record?.kind === "web" ? { kind: "web" } : undefined;
