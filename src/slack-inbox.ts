@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 import type { ChiefRecord } from "./chief";
 import { exceptionDetails } from "./diagnostics";
 import { attempt, OperationError } from "./operations";
+import { MAX_SLACK_BYTES } from "./slack-events";
 import {
   pruneSlackChief,
   SLACK_ENTRY_KIND,
@@ -808,16 +809,22 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
 export const slackThreadKey = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 
 /**
+ * The smallest file entry the delivery's schema accepts, serialised with the comma before it:
+ * `{"id":"","name":"","mimetype":"","size":0,"url":""}` is 51 bytes, 52 with its comma.
+ */
+const MIN_SLACK_FILE_ENTRY_BYTES = 52;
+
+/**
  * How many files one event may carry into the chief's object. Slack documents no limit on the files
  * a message event carries, so this is not a policy boundary: it is a number an ADMITTED event can
- * never reach, derived from the body `owner`'s ingress already accepts (`MAX_SLACK_BYTES`, 1 MiB).
- * The smallest file entry the delivery's schema accepts —
- * `{"id":"a","name":"a","mimetype":"a","size":0,"url":"a"}` — is 55 bytes, 56 with the comma before
- * it, so 20,000 entries need at least 1,120,000 bytes: a body over the 1 MiB limit. Every file of
- * every event `owner` admits is therefore carried and named, exactly as main's intake names them;
- * the slice in `slackDeliver` only bounds an object that hands itself a made-up event.
+ * never reach, derived from the body `owner`'s ingress already accepts (`MAX_SLACK_BYTES`, 1 MiB)
+ * and the smallest entry above. 1 MiB admits at most `floor(1,048,576 / 52)` = 20,164 entries, and
+ * this cap is the ceiling of that division (20,165), so it is strictly larger than any body the
+ * ingress lets through. Every file of every event `owner` admits is therefore carried and named,
+ * exactly as main's intake names them; the slice in `slackDeliver` only bounds an object that hands
+ * itself a made-up event.
  */
-export const MAX_SLACK_FILES = 20_000;
+export const MAX_SLACK_FILES = Math.ceil(MAX_SLACK_BYTES / MIN_SLACK_FILE_ENTRY_BYTES);
 
 /** The longest text one event may carry, the slice `owner`'s own intake takes (`handleSlackEvent`). */
 export const MAX_SLACK_TEXT = 16_384;

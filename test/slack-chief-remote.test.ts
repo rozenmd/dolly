@@ -16,6 +16,7 @@ import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { ingress } from "../src/ingress";
 import { homeKey } from "../src/session-home";
 import { SlackChiefThreads } from "../src/slack-chief";
+import { MAX_SLACK_FILES } from "../src/slack-inbox";
 import { SlackIngress } from "../src/slack-ingress";
 import { Live, Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
@@ -937,7 +938,7 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
       () =>
         owner.ownerSlackPrepare(id, {
           ...message,
-          files: Array.from({ length: 20_001 }, (_, index) => ({
+          files: Array.from({ length: MAX_SLACK_FILES + 1 }, (_, index) => ({
             id: `F${index}`,
             name: "cat.png",
             mimetype: "image/png",
