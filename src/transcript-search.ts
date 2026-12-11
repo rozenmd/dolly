@@ -351,7 +351,9 @@ export class TranscriptSearch extends DurableObject<Env> {
    * A push whose `after` is ahead of the stored watermark writes nothing and answers the real
    * watermark with `stored: 0`: storing past the hole would lose the missing parts for good, because
    * the sender believes it has already sent them and a replay of them would land below the new
-   * watermark.
+   * watermark. Its parts must still continue the watermark for it to be answered that way — the
+   * contiguous-run refusal below comes first, so an `after` ahead of the watermark cannot hide a
+   * sequence that is really missing from the parts it carries.
    *
    * The parts ABOVE the watermark must continue it exactly — `watermark + 1`, `watermark + 2`, …,
    * contiguous and ascending, no repeat and no step back. Anything else refuses the whole push and
@@ -411,11 +413,6 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     const watermark = stored?.watermark ?? 0;
 
-    // The sender has acknowledged more than this shard holds: a part between the two was never
-    // stored here, and this push would close the gap with a hole. Write nothing and answer the real
-    // watermark, so the sender replays from it (search-shard.ts's `SearchPush.after`).
-    if (push.after > watermark) return { watermark, stored: 0 };
-
     const fresh = push.parts.filter((part) => part.seq > watermark);
 
     if (!fresh.length) return { watermark, stored: 0 };
@@ -424,10 +421,19 @@ export class TranscriptSearch extends DurableObject<Env> {
     // could never be filled: the watermark would move past it, and a later push of the missing part
     // would arrive at or below the watermark and be dropped for good. This is the one check that
     // stands between a wrong or misbehaving caller and every later genuine push for the session —
-    // the parts' own order is checked before the transaction, the stored watermark only here.
+    // the parts' own order is checked before the transaction, the stored watermark only here. It
+    // runs before the `after` answer below, so an `after` ahead of the watermark cannot pass off a
+    // gapped push as a plain no-write success: the gap is the more specific problem either way.
     const refused = pushRefusal(watermark, fresh);
 
     if (refused !== undefined) return refused;
+
+    // The sender has acknowledged more than this shard holds: a part between the two was never
+    // stored here, and this push would close the gap with a hole. Write nothing and answer the real
+    // watermark, so the sender replays from it (search-shard.ts's `SearchPush.after`). Its parts are
+    // contiguous, so there is nothing wrong with what it carries — only with what it believes is
+    // already here — and the no-write answer is the whole of the correction.
+    if (push.after > watermark) return { watermark, stored: 0 };
 
     let written = 0;
     let writtenBytes = 0;

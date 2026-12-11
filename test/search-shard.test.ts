@@ -513,6 +513,23 @@ it("refuses a jump, a hole or a step back above the watermark, writing nothing",
     error: expect.stringContaining("this push starts at 4"),
   });
 
+  // An `after` ahead of the watermark does not hide the same hole: a sender that believes 3 is
+  // stored here while offering 4 is refused for the missing 3, exactly as one offering 4 with
+  // `after: 2`, so a gapped push is never answered as a plain no-write success.
+  expect(await push({ session: alpha, after: 3, parts: [part(4, "albatross four")] })).toEqual({
+    watermark: 2,
+    stored: 0,
+    error: expect.stringContaining("this push starts at 4"),
+  });
+
+  // The same `after`, with parts that do continue the watermark, stays the no-write answer it was:
+  // there is nothing wrong with what the sender carries, only with what it believes is stored, and
+  // the watermark is how it learns to replay from the right place.
+  expect(await push({ session: alpha, after: 9, parts: [part(3, "albatross three")] })).toEqual({
+    watermark: 2,
+    stored: 0,
+  });
+
   // Duplicate or descending seqs are refused before the shard reads its watermark, by the
   // contract's own strictly increasing rule — including a part a fresh one would repeat the seq of
   // (2 is stored, so a fresh 3 may not be followed by it), which the watermark check alone allows.

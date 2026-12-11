@@ -165,6 +165,11 @@ export type SearchPush = {
    * the missing parts again, and a later replay of them would be below the new watermark and
    * dropped. So such a push writes nothing and answers `{ watermark, stored: 0 }` with the shard's
    * real watermark, and the sender replays from there.
+   *
+   * That answer is for a push whose parts continue the watermark. A push whose parts have a hole (or
+   * a jump) of their own is refused for that instead — `stored: 0` and `error` with the watermark
+   * (SearchPushAnswer) — even when `after` is also ahead, so a gapped push is never passed off as a
+   * plain no-write success.
    */
   after: number;
   /**
