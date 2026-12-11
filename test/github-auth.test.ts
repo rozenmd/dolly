@@ -4,6 +4,8 @@ import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type * as Schema from "effect/Schema";
 import { headers as signedIn, signIn } from "./session";
+import { Auth } from "../src/auth";
+import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
 import { DEVICE_FLOW_DISABLED } from "../src/github-auth";
 
 const keys = await crypto.subtle.generateKey(
@@ -69,7 +71,7 @@ async function due() {
 }
 
 /** Start a device sign-in and approve it on "GitHub" as the given user. */
-async function signInAs(user: { id: number; login: string }) {
+async function signInAs(user: { id: number; login: string }, beforeResult?: () => void) {
   let fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://github.com/login/device/code");
     expect(init?.redirect).toBe("manual");
@@ -110,6 +112,8 @@ async function signInAs(user: { id: number; login: string }) {
     return json(user);
   });
 
+  beforeResult?.();
+
   const result = await poll();
   fetch.mockRestore();
 
@@ -121,6 +125,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -220,9 +225,20 @@ describe("GitHub sign-in", () => {
     const result = await signInAs({ id: 7, login: "octocat" });
     expect(await result.clone().json()).toEqual({ state: "signed_in", login: "octocat" });
     expect(await result.clone().text()).not.toContain("private-user-token");
-    const session = cookie(result, "__Host-dolly-session");
+    const set = result.headers.getSetCookie();
+    const session = cookie(result, RENEWAL_COOKIE);
+
     expect(session).toBeDefined();
-    expect(result.headers.getSetCookie().join("\n")).toMatch(/HttpOnly/);
+    expect(
+      set.find((header) => header.startsWith(`${RENEWAL_COOKIE}=`))?.replace(/^[^=]+=[^;]+/, ""),
+    ).toBe("; Max-Age=2592000; Path=/; Secure; HttpOnly; SameSite=Lax");
+    expect(session?.split("=")[1]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(
+      set.find((header) => header.startsWith(`${ACCESS_COOKIE}=`))?.replace(/^[^=]+=[^;]+/, ""),
+    ).toBe("; Max-Age=600; Path=/; Secure; HttpOnly; SameSite=Strict");
+    expect(cookie(result, ACCESS_COOKIE)?.split("=")[1]).toMatch(
+      /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/,
+    );
 
     const headers = { Cookie: session ?? "" };
     expect((await SELF.fetch("https://worker/api/sessions/missing", { headers })).status).toBe(404);
@@ -244,6 +260,44 @@ describe("GitHub sign-in", () => {
 
     expect(signedOut.status).toBe(200);
     expect((await SELF.fetch("https://worker/api/sessions/missing", { headers })).status).toBe(401);
+
+    // The stated limit: an access cookie copied before sign-out keeps working until it expires,
+    // and the browser that signed out had both cookies cleared on this response.
+    const access = cookie(result, ACCESS_COOKIE) ?? "";
+
+    const replay = await SELF.fetch("https://worker/api/sessions/missing", {
+      headers: { Cookie: access },
+    });
+
+    expect(replay.status).toBe(404);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 10 * 60_000 + 1));
+    expect(
+      (await SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } }))
+        .status,
+    ).toBe(401);
+    vi.useRealTimers();
+  });
+
+  it("sets no cookie when the auth object cannot record the sign-in", async () => {
+    await connectApp();
+
+    const failed = await signInAs({ id: 7, login: "octocat" }, () => {
+      vi.spyOn(Auth.prototype, "register").mockImplementation(async () => {
+        throw new Error("auth object unavailable");
+      });
+    });
+
+    expect(failed.status).toBe(502);
+    expect(await failed.clone().json()).toEqual({ error: "Request failed; check Worker logs" });
+    expect(
+      failed.headers
+        .getSetCookie()
+        .filter(
+          (header) =>
+            header.startsWith(`${ACCESS_COOKIE}=`) || header.startsWith(`${RENEWAL_COOKIE}=`),
+        ),
+    ).toEqual([]);
   });
 
   it("refuses any other GitHub account once dolly has an owner", async () => {
@@ -325,16 +379,28 @@ describe("GitHub sign-in", () => {
 
 it("does not misreport an owner lookup error as a signed-out session", async () => {
   await signIn();
-  // The cookie is valid, but storage can't supply a usable owner record.
+
+  // With no auth record, the renewal falls back to the legacy record in `owner`, where storage
+  // can't supply a usable owner record. That is an outage, not a sign-out.
+  await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+    for (const key of (await state.storage.list({ prefix: "auth:renewal:" })).keys())
+      await state.storage.delete(key);
+  });
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("auth:owner", { id: "invalid" });
   });
+
   const url = "https://worker/api/sessions?scope=active";
-  const failed = await SELF.fetch(url, { headers: signedIn });
+
+  const failed = await SELF.fetch(url, {
+    headers: { Cookie: `${RENEWAL_COOKIE}=test-session-token` },
+  });
+
   expect(failed.status).toBe(502);
   expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
 
   await signIn();
+
   expect((await SELF.fetch(url, { headers: signedIn })).status).toBe(200);
   expect((await SELF.fetch(url)).status).toBe(401);
 });
