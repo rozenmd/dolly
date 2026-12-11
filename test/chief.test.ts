@@ -1392,8 +1392,6 @@ function toolsOf(name: string) {
 }
 
 it("briefs and titles the chief from its own flag, and refuses to rename or archive it there", async () => {
-  // The name is read once per object instance, so it is set before the chief exists: a rename after
-  // that reaches its next start (stated as required later work).
   await rename("Ada");
   await switchChiefOn();
 
@@ -1442,6 +1440,53 @@ it("briefs and titles the chief from its own flag, and refuses to rename or arch
   expect(metadata).toMatchObject({ chief: true });
 }, 90_000);
 
+it("names the chief the moment it is renamed, in the sidebar and in its next briefing", async () => {
+  await rename("Ada");
+  await switchChiefOn();
+
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+
+  // A first turn, so the object holds the name it was created under.
+  const first = mockModel();
+  await send(id, "Who is working on what?");
+  await expect.poll(() => first.length).toBeGreaterThanOrEqual(1);
+  expect(first[0]).toContain("You are Ada, the owner's chief of staff.");
+
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+
+  // The list is `owner`'s own: the chief's row is retitled from the setting it just wrote, without
+  // waiting for the object to push a row built before the rename.
+  expect((await chiefRow(id))?.title).toBe("Grace");
+
+  // The next briefing, in the same object instance, carries the name `owner` pushed on the rename.
+  const next = mockModel();
+  await send(id, "Who is working on what?");
+  await expect.poll(() => next.length).toBeGreaterThanOrEqual(1);
+  expect(next[0]).toContain("You are Grace, the owner's chief of staff.");
+}, 90_000);
+
+it("renames a chief whose object cannot be told, and retitles its row anyway", async () => {
+  // An older object has no `chiefNameChanged`, and a call that fails leaves the same state: the
+  // rename is `owner`'s, the row is `owner`'s, and the briefing picks the name up at the object's
+  // next start (stated as a version-skew limit on the PR).
+  await switchChiefOn();
+
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+
+  expect(await chiefRow(id)).toBeDefined();
+
+  const older = vi.spyOn(Agent.prototype, "chiefNameChanged").mockImplementation(async () => {
+    throw new Error("the object predates this call");
+  });
+
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+  expect((await chiefRow(id))?.title).toBe("Grace");
+
+  older.mockRestore();
+}, 90_000);
+
 it("keeps ask_owner for the chief's workers, and takes it from every other session object's", async () => {
   // A web session in an object of its own, beside the chief: the non-chief parent.
   await owner().setSessionObjects(false, undefined, { chief: true, web: true });
@@ -1486,7 +1531,7 @@ it("keeps ask_owner for the chief's workers, and takes it from every other sessi
   expect(rows.get(delegated)?.workspaceId).not.toBe(rows.get(chief!.session)?.workspaceId);
 }, 90_000);
 
-it("grants the chief in its own object the draft authority, and nothing to another session object", async () => {
+it("grants the chief in its own object the draft authority for either kind of opener, and nothing to another session object", async () => {
   await owner().setSessionObjects(false, undefined, { chief: true, web: true });
 
   const chief = await ensureChief();
@@ -1494,27 +1539,57 @@ it("grants the chief in its own object the draft authority, and nothing to anoth
 
   if ("error" in web) throw new Error(web.error);
 
-  // A pull request another session opened: `owner`'s own claim record, naming a string.
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(pullOwnerKey("octo/app", 7), "some-other-session"),
-  );
+  // The three things a `pr-owner:` claim can be: a public id of a session in an object of its own
+  // (a string), a conversation id of a session `owner` hosts (a number, which is what main's own
+  // `pr-owner:` holds for its own sessions), and no claim at all (a person opened it).
+  const claim = (value?: string | number) =>
+    runInDurableObject(owner(), async (_, state) =>
+      value === undefined
+        ? state.storage.delete(pullOwnerKey("octo/app", 7))
+        : state.storage.put(pullOwnerKey("octo/app", 7), value),
+    );
 
-  // One batched claim read and one record read, for either caller: the chief's grant is inside the
-  // read this call already made.
+  // One batched read, whichever claim: the chief's grant is inside the read this call already
+  // makes, so it costs no operation more than a non-chief caller's refusal does. Main's own chief
+  // is granted a pull request opened by any session, whichever kind opened it, and this answers
+  // the same way for both kinds.
   const count = async (id: string) => {
-    const puts = await countStorage();
+    const ops = await countStorage();
     const granted = await owner().ownerPullAuthority(id, "octo/app", 7);
+    // eslint-disable-next-line no-console
 
-    return { granted, counted: counted(puts) };
+    return { granted, counted: counted(ops) };
   };
 
+  await claim("some-other-session");
+
+  // The chief's grant is decided by the batched read alone: one get, where a non-chief caller needs
+  // the parent read as well.
   expect(await count(chief!.session)).toEqual({
     granted: true,
-    counted: { get: 2, put: 0, list: 0, delete: 0 },
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
   });
   expect(await count(web.publicId)).toEqual({
     granted: false,
     counted: { get: 2, put: 0, list: 0, delete: 0 },
+  });
+
+  await claim(4242);
+
+  expect(await count(chief!.session)).toEqual({
+    granted: true,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+  expect(await count(web.publicId)).toEqual({
+    granted: false,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+
+  await claim();
+
+  expect(await count(chief!.session)).toEqual({
+    granted: false,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
   });
 }, 60_000);
 
@@ -1561,6 +1636,22 @@ it("creates nothing beside a record an older owner wrote, and nothing when a ses
   // Nothing was published: no row, no marker gone, and the record names no conversation.
   expect(await stored("owner", `create-open:${id}`)).toBe(CHIEF_KEY);
   expect((await list()).find((row) => row.id === id)).toBeUndefined();
+
+  // A repair that cannot finish says which creation it was for: the chief's marker is its own key,
+  // so the log names it rather than a `create-open:` value nothing else would explain.
+  const failed = vi.spyOn(Agent.prototype, "begin").mockImplementation(async () => {
+    throw new Error("storage unavailable");
+  });
+
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  await repairNow();
+
+  failed.mockRestore();
+  expect(warned.mock.calls.map((call) => JSON.stringify(call)).join("\n")).toContain(
+    '"claim":"chief:session"',
+  );
+  warned.mockRestore();
 
   // The object answers as this build does: the repair finishes the same creation, same id, flag
   // recorded — and the chief now knows it is one.

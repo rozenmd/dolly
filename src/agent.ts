@@ -4388,7 +4388,11 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
-    const row = remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+    const origin = await this.rowOrigin(publicId);
+    const built = remoteRowAtOrigin(facts, origin);
+    // The chief of staff in an object of its own: its title is the name in `owner`'s settings,
+    // exactly as the list titles it and as the object's own route does (chief.ts).
+    const row = origin.selfChief === true ? { ...built, title: await this.chiefName() } : built;
 
     // A row stored before the ownership gate existed shows what main showed: no summary, no badge.
     if (facts.pullClaimed !== true) return row;
@@ -4438,8 +4442,9 @@ export class Agent extends DurableObject<Env> {
 
     // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
     const recordedParent = recorded.get(remoteParentKey(id)) as string | undefined;
-    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
-    const selfChief = isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id);
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
+    const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
+    const selfChief = isChiefSession(chief, id);
 
     // No parent recorded. `owner`'s own origin record says whether it created this session itself,
     // whose row states the workspace it starts, or whether it knows nothing about this id (a root
@@ -4454,7 +4459,9 @@ export class Agent extends DurableObject<Env> {
     }
 
     const parentId = await this.sidebarParentOf(recordedParent);
-    const chiefChild = isChiefSession(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), parentId);
+    // The same record this call already read: the chief's child keeps `ask_owner`, and no second
+    // read is made for it (chief.ts).
+    const chiefChild = isChiefSession(chief, parentId);
 
     if (chiefChild) return { parentId, chiefChild, ...(selfChief && { selfChief: true as const }) };
 
@@ -5060,7 +5067,9 @@ export class Agent extends DurableObject<Env> {
 
       if (chief === undefined) return "unreadable";
 
-      return await this.runOpenCreation(() => this.startSession({}, "chief"));
+      return await this.runOpenCreation(claimKey, () =>
+        this.rows.scopeOuter("route:other", () => this.startSession({}, "chief")),
+      );
     }
 
     // SAFETY: the marker's value is a claim key and `owner` wrote the claim; `claimedWebCreation`
@@ -5072,7 +5081,7 @@ export class Agent extends DurableObject<Env> {
 
     if (creation === undefined) return "unreadable";
 
-    return await this.runOpenCreation(() => this.createSessionObject(creation));
+    return await this.runOpenCreation(claimKey, () => this.createSessionObject(creation));
   }
 
   /**
@@ -5081,6 +5090,7 @@ export class Agent extends DurableObject<Env> {
    * wedged stays unwatched until it answers.
    */
   private async runOpenCreation(
+    claimKey: string,
     run: () => Promise<{ error: string } | object>,
   ): Promise<"finished" | "open"> {
     try {
@@ -5088,8 +5098,11 @@ export class Agent extends DurableObject<Env> {
 
       return "error" in answered ? "open" : "finished";
     } catch (error) {
+      // The claim the failure was repairing, so a mark that keeps coming back names which creation
+      // it is: the chief's record is one key of its own, not a `create-open:` value.
       console.warn("web_creation_repair_failed", {
         event: "web_creation_repair_failed",
+        claim: claimKey,
         ...exceptionDetails(error),
       });
 
@@ -9601,33 +9614,41 @@ export class Agent extends DurableObject<Env> {
 
     this.rows.count("ownerServices.pullAuthority");
 
-    const claimed = await this.ctx.storage.get<unknown>(pullOwnerKey(repository, number));
-    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(claimed));
-
-    // A conversation-id opener is a session this object hosts, and its parent is hosted here too
-    // (or absent): no session in an object of its own can be it or one hop above it.
-    if (!Schema.is(Schema.String)(opener)) return false;
-
+    // One batched read whichever kind of session opened the pull request: the claim, the record
+    // that says the caller lives in an object of its own, and the chief of staff's record. Main's
+    // draft rule lets a chief change any session's draft state, whichever kind of session opened
+    // it, so the chief's grant may not wait on the opener being a public id: a conversation-id
+    // opener is a session this object hosts, and its parent is hosted here too (or absent), so no
+    // session in an object of its own can be it or one hop above it — but the chief is granted
+    // exactly as main grants it. Batching it costs no operation more.
     const recorded = await this.ctx.storage.get<unknown>([
-      remoteParentKey(opener),
+      pullOwnerKey(repository, number),
       homeKey(id),
-      // The chief of staff's record, in the read this call already makes: main's draft rule lets a
-      // chief change any session's draft state, and a chief in an object of its own is the one case
-      // this object's `pr-owner:` chain cannot reach (chief.ts).
       CHIEF_KEY,
     ]);
+
+    const opener = Option.getOrUndefined(
+      Schema.decodeUnknownOption(PullOwner)(recorded.get(pullOwnerKey(repository, number))),
+    );
+
+    // No Dolly session opened it: a person's pull request, which no session may change. Main
+    // refuses these too.
+    if (opener === undefined) return false;
 
     // The caller must be a session of an object of its own that `owner` minted: a `home:` record
     // naming exactly its object. A missing or rewritten home names no session to grant anything.
     if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
 
-    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
     if (isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id)) return true;
+
+    // A conversation-id opener, and the caller is not the chief: neither it nor one hop above it.
+    if (!Schema.is(Schema.String)(opener)) return false;
 
     if (canonicalSessionId(opener) === id) return true;
 
     // Exactly one hop: the parent the spawn recorded, never a grandparent or a sibling.
-    return recorded.get(remoteParentKey(opener)) === id;
+    return (await this.ctx.storage.get<string>(remoteParentKey(opener))) === id;
   }
 
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
@@ -13615,8 +13636,9 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * The chief of staff's display name, for the object that hosts the chief. The setting lives in
-   * `owner` (`chiefSettings`), so this is one RPC per instance: a rename reaches this session's
-   * next start, not its current briefing (stated as required later work on the PR).
+   * `owner` (`chiefSettings`), so this is one RPC per instance, and a rename is pushed to the
+   * object as it happens (`chiefNameChanged`); an object that misses the push — an older object, or
+   * one whose next start follows a failed call — asks again when it starts.
    */
   private chiefName(): Promise<string> {
     if (this.role !== "session")
@@ -13636,6 +13658,19 @@ export class Agent extends DurableObject<Env> {
     }
 
     return this.chiefNameCopy;
+  }
+
+  /**
+   * A new name for the chief this object hosts, pushed by `owner` on a rename (`setChiefName`), so
+   * the next briefing is named at once instead of at this object's next start. A name this build
+   * cannot read is ignored: the setting in `owner` is the truth, and this is only its copy.
+   */
+  async chiefNameChanged(name: string): Promise<void> {
+    this.sessionOnly();
+
+    const stored = chiefName(name);
+
+    if (stored !== undefined) this.chiefNameCopy = Promise.resolve(stored);
   }
 
   /** The request id of each of a conversation's recent inputs, by the entry it placed. */
@@ -16847,7 +16882,11 @@ export class Agent extends DurableObject<Env> {
       // the chief's own creation as its home. No model can run: nothing is written and the next
       // call tries again, exactly as before.
       if (sessionObjectKindEnabled(await this.sessionObjectsSetting(), "chief")) {
-        const created = await this.startSession({}, "chief");
+        // The same scope the chief gets when `owner` hosts it (`createLocalSession`): the start's
+        // own reads and writes are not charged to whichever route happened to ask for the chief.
+        const created = await this.rows.scopeOuter("route:other", () =>
+          this.startSession({}, "chief"),
+        );
 
         if ("error" in created) return undefined;
 
@@ -16881,6 +16920,19 @@ export class Agent extends DurableObject<Env> {
     return { name: storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)) };
   }
 
+  /**
+   * A chief in an object of its own keeps a copy of its name for its briefing (`chiefName` there).
+   * A rename tells it once, here, so the next briefing carries the new name instead of waiting for
+   * the object to restart. An object from before this call has no such method, and a call that
+   * fails: either way the name is picked up at the object's next start, which is the whole of the
+   * version skew this leaves (a chief `owner` hosts has no copy: it asks for the name it uses).
+   */
+  private async tellChiefName(home: string, name: string) {
+    await this.env.AGENT.getByName(home)
+      .chiefNameChanged(name)
+      .catch(() => undefined);
+  }
+
   /** Rename the chief of staff; undefined when the name is not 1–40 characters without control characters. */
   async setChiefName(input: string) {
     const name = chiefName(input);
@@ -16891,6 +16943,15 @@ export class Agent extends DurableObject<Env> {
 
     // Only the chief's own row shows its name (its title).
     const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+
+    // A chief in an object of its own, and only that shape (its record has no conversation): one
+    // call to its object, on a rename, so its briefing is named at once. A chief `owner` hosts
+    // reads the setting itself, so it costs exactly the read it always cost.
+    if (chief !== undefined && chief.conversation === undefined) {
+      const home = await this.homeOf(chief.session);
+
+      if (home !== undefined) await this.tellChiefName(home, name);
+    }
 
     this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
 
@@ -17395,7 +17456,8 @@ export class Agent extends DurableObject<Env> {
     const ready = this.sessionList.adopt(globals.redaction);
     let built: SessionListSnapshot;
 
-    if (verify) return await this.verifiedSessions(scope, only, globals, now);
+    if (verify)
+      return this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals);
 
     if (!ready || authoritative) {
       // Until the table is filled (first use after a deploy, or a row-shape or secret change)
@@ -17427,7 +17489,29 @@ export class Agent extends DurableObject<Env> {
       ms: this.elapsedMs(started),
     });
 
-    return built;
+    return this.chiefRows(built, globals);
+  }
+
+  /**
+   * The chief of staff's row title, applied to the list `owner` just built: the name is `owner`'s
+   * own setting (`listGlobals` reads it for every request already), so a rename shows at once
+   * instead of waiting for the chief's object to push a row built before it — and the row the chief
+   * hosts itself for is untouched, because its own build already names it with the same string.
+   *
+   * One map over the rows and no read: the chief's row, and only that row, is retitled.
+   */
+  private chiefRows(built: SessionListSnapshot, globals: ListGlobals): SessionListSnapshot {
+    const chief = globals.chief?.session;
+    const title = globals.chiefTitle;
+
+    if (chief === undefined || title === undefined) return built;
+
+    return {
+      ...built,
+      sessions: built.sessions.map((row) =>
+        canonicalSessionId(row.id) === chief ? { ...row, title } : row,
+      ),
+    };
   }
 
   /** The secrets and the chief every row build needs, read once per list request. */
