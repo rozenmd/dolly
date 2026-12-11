@@ -446,9 +446,13 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     ({ childId }) => ({ name: "cancel_task", arguments: { taskId: childId } }),
     // A stranger in an object of its own. A's root is the web app, so a status read of it is
     // allowed ("if every session were hosted in owner") and reaches `owner`'s general rung, made
-    // with A's own id and never with the target's; a stop of it is main's refusal, as it always was.
+    // with A's own id and never with the target's; a stop of it is main's refusal, and asks `owner`
+    // nothing at all — a session in an object of its own is not one `owner` hosts.
     () => ({ name: "task_status", arguments: { taskId: bId } }),
     () => ({ name: "cancel_task", arguments: { taskId: bId } }),
+    // A target `owner` could host as a conversation, which it does not: the one shape a stop from
+    // here asks about, refused from `owner`'s own records and made with A's own id.
+    () => ({ name: "cancel_task", arguments: { taskId: mintPublicId() } }),
     () => ({
       name: "send_to_session",
       arguments: { id: parentAddress, message: "Report to my parent" },
