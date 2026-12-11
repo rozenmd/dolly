@@ -2738,7 +2738,14 @@ it("a sender that never retries is finished after a crash at any step, with one 
     // submits nothing. Before that (the adopt step), it answers 503 — but its body is already in the
     // object, and the sender never retrying still leaves the repair able to finish it.
     if (step !== "after-adopt") expect([200, 202]).toContain(delivered?.status);
-    else expect(delivered?.status).toBe(503);
+    else {
+      expect(delivered?.status).toBe(503);
+
+      // The row does not name the session yet, so no stored begin may run: the body is admitted only
+      // after the normal record-first repair path, never by the failed path.
+      expect((await runsOf(created.id))[0]?.sessionId).toBeUndefined();
+      expect(requests).toHaveLength(0);
+    }
 
     if (step !== "after-adopt") {
       const before = await runsOf(created.id);

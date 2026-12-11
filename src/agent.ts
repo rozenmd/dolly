@@ -18336,8 +18336,10 @@ export class Agent extends DurableObject<Env> {
     const row = state?.runs.find((entry) => entry.key === runKey);
 
     // A row that is not running cannot be begun: this path never begins a stored copy for a run
-    // nothing can list, and never releases one.
-    if (row?.status !== "running") return "open";
+    // nothing can list, and never releases one. A row that does not yet name this session is the
+    // normal repair's to record first: the mutating begun check must not submit a body before the
+    // row names the session it would settle.
+    if (row?.status !== "running" || row.publicId !== publicId) return "open";
 
     const requestId = `automation:${automationId}:${runKey}`;
     const answer = await this.runCreationAnswer(publicId, requestId);
@@ -18345,10 +18347,6 @@ export class Agent extends DurableObject<Env> {
     if ("unknown" in answer) return "unknown";
 
     if ("begun" in answer) {
-      // The row must name this session before anything lists it; if the creation died before its
-      // record, the repair records and publishes it instead.
-      if (row.publicId !== publicId) return "open";
-
       await this.publishRemote(publicId);
       await this.abandonRunMarker(automationId, runKey);
 
@@ -18949,6 +18947,11 @@ export class Agent extends DurableObject<Env> {
       return "left";
     }
 
+    // A running row that does not yet name this session is the normal repair's to record first: the
+    // mutating begun check must not submit a body before the row names the session it would settle.
+    // Counted open, so the next pass runs the record-first path.
+    if (row.publicId !== publicId) return "open";
+
     const answer = await this.runCreationAnswer(answered, requestId);
 
     if ("unknown" in answer) {
@@ -18977,10 +18980,6 @@ export class Agent extends DurableObject<Env> {
     }
 
     if ("begun" in answer) {
-      // The row must name this session before anything lists it: a creation that died before its
-      // record is finished by the normal repair path, which records it first.
-      if (row.publicId !== publicId) return "open";
-
       await this.publishRemote(answered);
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
