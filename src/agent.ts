@@ -628,10 +628,14 @@ type SessionOrigin =
   /**
    * A run of an automation in an object of its own, from `owner`'s `session-origin:` record with
    * `kind: "automation"` (session-origin.ts): the automation whose run this session is, never a
-   * conversation. It is deliberately not `web`: the readers that decide what a web-started session
-   * may reach keep refusing it (`originMayReadSessions`, `webRooted`), and the ones that decide what
-   * a run may use accept it where an `owner`-hosted run's web origin is accepted (`workerScope`
-   * reads the automation's own servers).
+   * conversation. It is deliberately not `web`, and the readers that decide a permission answer it
+   * exactly as they answer a run `owner` hosts: on main such a run is an ownerless conversation with
+   * no GitHub or Slack thread, so `sessionOrigin` reads it as web-started, and every permission
+   * reader accepts this origin where it accepts that one: the `dolly` tool's session reads
+   * (`originMayReadSessions`), the message reach (`deliverFrom`'s sender leg), a non-family sender's
+   * reach to it (`homedTarget`, `deliverFrom`'s target leg) and `task_status`/`wait_for`'s widest leg
+   * (`webRooted`). The readers that decide what a run may use accept it too (`workerScope` reads the
+   * automation's own servers), and every one of them reads `owner`'s own record, never the caller.
    */
   | { kind: "automation"; automationId: string };
 
@@ -644,6 +648,21 @@ type SessionOrigin =
 const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
 /**
+ * The `session-origin:` values that say `owner` created this session itself, with no parent, as the
+ * two target checks read them (`homedTarget`, `deliverFrom`'s target leg): a web start, and a run of
+ * an automation. On main both are sessions a web-rooted session may message — the run is an
+ * ownerless conversation there, and its own conversation reads as web-started — so both records are
+ * one home here, decided from `owner`'s own storage and never from the sender.
+ *
+ * `ownerAutomations` keeps the narrower `StoredSessionOrigin` (`kind: "web"` alone): the
+ * `automations` tool is still refused to a run, as it is to any session of a kind that tool does not
+ * serve, and this decoder must not widen it by accident.
+ */
+const StoredCreatedSessionOrigin = Schema.Struct({
+  kind: Schema.Literals(["web", "automation"]),
+});
+
+/**
  * A forwarded `automations` call `owner` would not act on: the public id the caller claimed is not
  * one of its own web session objects. It is a tag rather than a thrown error, so the refusal
  * crosses the RPC as a value and the session object raises the tool's own error for it there.
@@ -652,15 +671,22 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 /**
  * Whether a session started this way may read other sessions' history (the `dolly` tool's session
- * actions): one started from the web app, or an automatic pull request review, which is read-only
- * and whose thread no one else writes in. Everything else, and an unknown origin, refuses.
+ * actions): one started from the web app, an automatic pull request review (read-only by design,
+ * whose thread no one else writes in), or a run of an automation. Everything else, and an unknown
+ * origin, refuses.
+ *
+ * A run is accepted because on main it is an ownerless conversation with no GitHub or Slack thread,
+ * so `sessionOrigin` reads it as web-started and `mayReadSessions` lets it read — read-only or not
+ * (`dolly` is in `READ_ONLY_TOOLS` and this check has no read-only leg). A run in an object of its
+ * own gets the same answer from `owner`'s own `session-origin:` record; nothing here reads a kind
+ * the caller states.
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
-  // A run of an automation is refused here, and refused for a run `owner` hosts on main too: its
-  // origin is the run's, not the web app's, so it may not read other sessions` history. This is the
-  // same answer for one in an object of its own — decided from `owner`'s own `session-origin:`
-  // record, never from anything the caller says.
-  return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+  return (
+    origin?.kind === "web" ||
+    origin?.kind === "automation" ||
+    (origin?.kind === "github" && origin.review === true)
+  );
 }
 
 /**
@@ -674,12 +700,12 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
  * - the MCP scope accepts it (`workerScope`, which reads the automation's own `mcpServers` from
  *   `owner`'s `AutomationDoc`, so a run in an object of its own gets exactly the servers an
  *   `owner`-hosted run of the same automation gets);
- * - `originMayReadSessions` (the `dolly` tool's session reads), `webRooted` (`statusFrom`'s widest
- *   leg), the message reach (`deliverFrom`) and `homedTarget`/`ownerAutomations` (which decode the
- *   record themselves and still accept `kind: "web"` alone through `StoredSessionOrigin`) keep
- *   refusing it, exactly as they refuse a value this build cannot read. An `owner`-hosted run is
- *   allowed some of those because its own conversation reads as web-started; that gap is required
- *   later work, listed in the change that writes the record.
+ * - every permission reader accepts it, each where it accepts the web origin a run `owner` hosts
+ *   reads as on main: `originMayReadSessions` (the `dolly` tool's session reads), `webRooted`
+ *   (`statusFrom`/`waitFrom`'s widest leg), `deliverFrom`'s sender leg, and `homedTarget` and
+ *   `deliverFrom`'s target leg (which decode the record themselves, through
+ *   `StoredCreatedSessionOrigin`). `ownerAutomations` keeps the narrower `StoredSessionOrigin`
+ *   (`kind: "web"` alone), so the `automations` tool is still refused to a run.
  *
  * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
  * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind, so an
@@ -5950,15 +5976,17 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredCreatedSessionOrigin)(
+        recorded.get(sessionOriginKey(publicId)),
+      ),
     );
 
-    // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
-    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // Both legs are required, as `ownerAutomations` requires them: a creation writes no parent
+    // record and a spawned worker writes no origin, so either alone would refuse this; both
     // together mean a later creation path that gains one record without the other still cannot pass.
     // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
-    // An automation run is refused here on main too: it is not a session any web-started session may
-    // message.
+    // Either kind of record `owner` created itself is one — a web start and a run of an automation —
+    // because a run `owner` hosts is a session any web-rooted session may message on main.
     if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
       return undefined;
 
@@ -6395,10 +6423,11 @@ export class Agent extends DurableObject<Env> {
     const related = targetParent === from || senderParent === to;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
-    // session here, and any session `owner` created itself in an object of its own. An automation
-    // run under a web root changes nothing: `startedFromWeb` never reads the run, so a session
-    // `owner` hosts under one reaches every session, and so does this one.
-    const web = sender?.origin?.kind === "web";
+    // session here, and any session `owner` created itself in an object of its own. A run of an
+    // automation is one of those senders: `owner`-hosted it is an ownerless conversation with no
+    // thread, so `startedFromWeb` reads it as web-started and it reaches every session on main; its
+    // own record says so here, and the origin is `owner`'s, never the caller's claim.
+    const web = sender?.origin?.kind === "web" || sender?.origin?.kind === "automation";
 
     // A read-only session stays within its own family, as `reach`'s rule says. `owner` can read the
     // workspace of a session it hosts; a session in an object of its own keeps its own, and narrows
@@ -6427,13 +6456,15 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredCreatedSessionOrigin)(
+        recorded.get(sessionOriginKey(publicId)),
+      ),
     );
 
     // The home has to name this very object, as `homedTarget` requires. Then either a session
-    // `owner` created itself with no parent — a web start, the one such creation path — or one of
-    // the edges above; a session another session spawned is its parent's, never a web session's. A
-    // run is refused as `homedTarget` refuses it, exactly as a run `owner` hosts is refused.`
+    // `owner` created itself with no parent — a web start or a run of an automation, both sessions a
+    // web-rooted session may message on main — or one of the edges above; a session another session
+    // spawned is its parent's, never a web session's.
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || senderParent === to;
 
@@ -6727,9 +6758,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Whether a session in an object of its own may reach every session, from `owner`'s own records:
-   * the origin the walk through `hostedFrom` ends at is the web app, and a chain ending at a
-   * conversation here is not read-only (a read-only root's workers inherit that, `childWorkspace`,
-   * so this refuses exactly what main's own read-only leg refuses).
+   * the origin the walk through `hostedFrom` ends at is the web app or a run of an automation (on
+   * main such a run is an ownerless conversation with no thread, so it reads as web-started and
+   * reaches every session), and a chain ending at a conversation here is not read-only (a read-only
+   * root's workers inherit that, `childWorkspace`, so this refuses exactly what main's own read-only
+   * leg refuses).
    *
    * The caller's own answer is never asked: inside a session object every adopted conversation is
    * `ownerless` with no thread, so `startedFromWeb` there says yes for a spawned worker too.
@@ -6737,9 +6770,13 @@ export class Agent extends DurableObject<Env> {
   private async webRooted(from: PublicSessionId) {
     const host = await this.hostedFrom(from);
 
-    // An automation run is not web-rooted, here or for a run `owner` hosts on main: its origin is
-    // the run's, so it keeps the family reach every non-web root has.
-    if (host === undefined || host.origin?.kind !== "web") return false;
+    // A run of an automation is web-rooted for the same reason a run `owner` hosts is: on main its
+    // own conversation is `ownerless` with no thread, so `startedFromWeb` (and with it `reachesAll`)
+    // answers true. The read-only veto is not repeated here: it is the caller's own workspace, which
+    // a session object applies before it asks (`statusFrom`/`waitFrom`'s `readOnly`), exactly as
+    // main's `reach` reads it in the object hosting the caller.
+    if (host === undefined || (host.origin?.kind !== "web" && host.origin?.kind !== "automation"))
+      return false;
 
     return !(
       "parent" in host &&
