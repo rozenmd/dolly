@@ -205,7 +205,10 @@ export function evidenceFromTranscript(
     const call = calls.get(message.toolCallId);
     const tool = call?.name ?? message.toolName;
     const what = subject(call, mask);
-    const key = `${tool}::${what}`;
+    // The retry key is matched on the UNMASKED subject: two different commands that only look the
+    // same once a secret in them is masked are not a retry of each other, and keying on the masked
+    // text would report "a later attempt got past this" for a failure nothing retried.
+    const key = `${tool}::${subject(call, unmasked)}`;
     const text = textOf(message.content);
 
     if (tool === "shell" && call?.args.command) {

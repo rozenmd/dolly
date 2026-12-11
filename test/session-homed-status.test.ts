@@ -290,9 +290,9 @@ const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
 const notReachable = (id: string) => `\`${id}\` is not a task this session spawned or its parent.`;
 
 /** A secret `owner` holds: the credential's refresh token, which its redaction list masks. */
-async function seedSecret(secret: string) {
+async function seedSecret(secret: string, provider = "openai") {
   await runInDurableObject(owner(), async (_, state) => {
-    await state.storage.put("credential:openai", {
+    await state.storage.put(`credential:${provider}`, {
       type: "oauth",
       access: ACCESS,
       refresh: secret,
@@ -360,15 +360,6 @@ function failedTurn(input: {
   reply: string;
   error: string;
 }): { kind: string; model: Message[] }[] {
-  const usage = {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-
   const called: Message = {
     role: "assistant",
     content: [
@@ -377,7 +368,7 @@ function failedTurn(input: {
     api: "openai-responses",
     provider: "openai",
     model: MODEL,
-    usage,
+    usage: ZERO_USAGE,
     stopReason: "toolUse",
     timestamp: 0,
   };
@@ -388,7 +379,7 @@ function failedTurn(input: {
     api: "openai-responses",
     provider: "openai",
     model: MODEL,
-    usage,
+    usage: ZERO_USAGE,
     stopReason: "error",
     errorMessage: input.error,
     timestamp: 1,
@@ -408,6 +399,54 @@ function failedTurn(input: {
     { kind: "pi.assistant", model: [called] },
     { kind: "pi.tool-result", model: [result] },
     { kind: "pi.assistant", model: [failed] },
+  ];
+}
+
+/** Usage of a fixture message: nothing billed. */
+const ZERO_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/** One recorded shell call and its result, for the evidence block. */
+function shellEntries(
+  id: string,
+  command: string,
+  result: { isError: boolean; text: string },
+): { kind: string; model: Message[] }[] {
+  return [
+    {
+      kind: "pi.assistant",
+      model: [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id, name: "shell", arguments: { command } }],
+          api: "openai-responses",
+          provider: "openai",
+          model: MODEL,
+          usage: ZERO_USAGE,
+          stopReason: "toolUse",
+          timestamp: 0,
+        },
+      ],
+    },
+    {
+      kind: "pi.tool-result",
+      model: [
+        {
+          role: "toolResult",
+          toolCallId: id,
+          toolName: "shell",
+          content: [{ type: "text", text: result.text }],
+          isError: result.isError,
+          timestamp: 0,
+        },
+      ],
+    },
   ];
 }
 
@@ -739,14 +778,7 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
       api: "openai-responses",
       provider: "openai",
       model: MODEL,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
+      usage: ZERO_USAGE,
       stopReason: "toolUse",
       timestamp: 0,
     });
@@ -1589,6 +1621,42 @@ it("reports a hosted failed turn as failed, masking both the answer and its erro
   expect(transcript).toContain("Error: ");
   expect(transcript).not.toContain(SECRET.slice(0, 4));
 }, 180_000);
+
+it("keeps redaction out of the matching that says a failure was later got past", async () => {
+  const first = "the-first-owner-only-token";
+  const second = "the-second-owner-only-token";
+
+  // Two secrets in the list, so two commands can differ while masking to the same text.
+  await seedSecret(first);
+  await seedSecret(second, "anthropic");
+
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(target);
+
+  // `grep -q <secret> config.env` twice, each with its own secret: the second exits 0 and the first
+  // exited 1, but they are not the same command and nothing retried the failure. Once masked, the
+  // two subjects are identical, so a key built from the masked text would call it a retry.
+  await seedEntries(sessionObjectNameOf(target), conversation, [
+    ...shellEntries("call_first", `grep -q ${first} config.env`, {
+      isError: true,
+      text: "not found",
+    }),
+    ...shellEntries("call_second", `grep -q ${second} config.env`, {
+      isError: false,
+      text: JSON.stringify({ exitCode: 0 }),
+    }),
+  ]);
+
+  const read = await runInDurableObject(object(target), (agent) => agent.status(12));
+
+  if (!("evidence" in read)) throw new Error("no evidence block in the answer");
+
+  // The failure is still listed, with its subject masked before it was clipped.
+  expect(read.evidence).toContain("✗ shell: grep -q [redacted] config.env");
+  expect(read.evidence).not.toContain("a later attempt got past this");
+  expect(read.evidence).not.toContain(first);
+  expect(read.evidence).not.toContain(second);
+}, 90_000);
 
 it("asks owner about a cancel only for an id it could host as a conversation", async () => {
   const caller = await webSessionInObject();
