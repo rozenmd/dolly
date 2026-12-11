@@ -1,5 +1,10 @@
 import { env } from "cloudflare:workers";
-import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import {
+  abortAllDurableObjects,
+  reset,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -9,6 +14,7 @@ import { Agent } from "../src/agent";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import type { PublicSessionId } from "../src/session-id";
+import { TranscriptIndex } from "../src/transcript-index";
 import { TranscriptSearch } from "../src/transcript-search";
 import { SearchQueryAnswerSchema, type SearchStatsAnswer } from "../src/search-shard";
 import {
@@ -634,6 +640,44 @@ it("never advances on an answer it cannot read, nor on a count that is not a num
   await expect.poll(() => stats.mock.calls.length, { timeout: 20_000 }).toBe(2);
 
   expect(await currentOf()).toBeUndefined();
+}, 90_000);
+
+it("retries a turn's local index pass from its alarm, so its text still reaches the object", async () => {
+  await switchWebOn();
+
+  const publicId = created(await createWebSession(crypto.randomUUID()));
+
+  // A secrets read that fails once, the way `ownerSecrets()` can: the turn's index pass writes no
+  // rows at all, so the feed behind it reads an empty backlog and would arm nothing.
+  const broken = vi
+    .spyOn(TranscriptIndex.prototype, "index")
+    .mockRejectedValueOnce(new Error("owner secrets unavailable"));
+
+  await home(publicId).prompt(publicId, "Remember the indigo mortar", crypto.randomUUID());
+
+  // The failure is kept for the alarm rather than swallowed into "nothing new".
+  await expect
+    .poll(async () => runInDurableObject(home(publicId), (agent) => agent["feedIndexRetry"]), {
+      timeout: 20_000,
+    })
+    .toBe(true);
+  expect(broken).toHaveBeenCalledTimes(1);
+  expect((await search("search-1", "indigo")).hits).toEqual([]);
+
+  // One alarm pass, with no second prompt: the index resumes from its own watermark, and the feed
+  // pushes what that pass wrote.
+  await runInDurableObject(home(publicId), async (agent, state) => {
+    agent["feedRetryAt"] = Date.now() - 1;
+    await state.storage.setAlarm(Date.now());
+  });
+
+  expect(await runDurableObjectAlarm(home(publicId))).toBe(true);
+
+  await expect
+    .poll(async () => (await search("search-1", "indigo")).hits.length, { timeout: 30_000 })
+    .toBeGreaterThan(0);
+  expect((await search("search-1", "indigo")).hits[0]).toMatchObject({ session: publicId });
+  expect(await runInDurableObject(home(publicId), (agent) => agent["feedIndexRetry"])).toBe(false);
 }, 90_000);
 
 it("keeps a worker's assignment in the put that first claims it, and never rewrites it", async () => {
