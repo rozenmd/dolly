@@ -15,8 +15,10 @@ import {
 import { headers, signIn } from "./session";
 
 /**
- * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`): additive and inert
- * in this pull request, so these tests are about the shape, not a decision.
+ * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`, `automation`):
+ * additive and inert in this pull request, so these tests are about the shape, not a decision. The
+ * `automation` switch is the one no start reads: it is stored, round-tripped and read back like the
+ * other two, and moves nothing.
  *
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
@@ -36,6 +38,7 @@ type MalformedSwitchValue = {
   parents?: readonly string[];
   web: string;
   orchestrator: number;
+  automation: number;
 };
 
 /** A value a later build might write: a field this build does not know, which decoding ignores. */
@@ -58,6 +61,7 @@ type SessionObjectsBody = {
   parents?: unknown;
   web?: unknown;
   orchestrator?: unknown;
+  automation?: unknown;
   extra?: unknown;
 };
 
@@ -159,6 +163,31 @@ describe("per-kind switches on the settings route", () => {
     expect(await (await get()).json()).toEqual({ enabled: true, web: true, orchestrator: true });
     expect(await readRaw()).toEqual({ enabled: true, web: true, orchestrator: true });
 
+    // The automation switch is stored, answered back and read exactly like the other two, and it is
+    // read by nothing: storing it starts no run and moves no start anywhere.
+    expect(await (await put({ enabled: false, automation: true })).json()).toEqual({
+      enabled: false,
+      automation: true,
+    });
+    expect(await (await get()).json()).toEqual({ enabled: false, automation: true });
+    expect(await readRaw()).toEqual({ enabled: false, automation: true });
+
+    expect(
+      await (await put({ enabled: true, web: true, orchestrator: true, automation: true })).json(),
+    ).toEqual({ enabled: true, web: true, orchestrator: true, automation: true });
+    expect(await (await get()).json()).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+    });
+    expect(await readRaw()).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+    });
+
     // An explicit false is stored as given, as an explicit empty allowlist already is: it and an
     // absent field both mean off.
     expect(await (await put({ enabled: true, web: false })).json()).toEqual({
@@ -173,6 +202,8 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, web: null })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
+    expect((await put({ enabled: true, automation: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, automation: 1 })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
     // A refused body changes nothing.
     expect(await readRaw()).toEqual({ enabled: true, web: false });
@@ -183,14 +214,27 @@ describe("per-kind switches on the settings route", () => {
     // The new switches follow the same rule, so a PUT that omits `web` clears a stored web switch.
     expect(
       await (
-        await put({ enabled: true, parents: [CONVERSATION_ID], web: true, orchestrator: true })
+        await put({
+          enabled: true,
+          parents: [CONVERSATION_ID],
+          web: true,
+          orchestrator: true,
+          automation: true,
+        })
       ).json(),
-    ).toEqual({ enabled: true, parents: [CONVERSATION_ID], web: true, orchestrator: true });
+    ).toEqual({
+      enabled: true,
+      parents: [CONVERSATION_ID],
+      web: true,
+      orchestrator: true,
+      automation: true,
+    });
     expect(await readRaw()).toEqual({
       enabled: true,
       parents: [CONVERSATION_ID],
       web: true,
       orchestrator: true,
+      automation: true,
     });
 
     expect(await (await put({ enabled: true })).json()).toEqual({ enabled: true });
@@ -206,6 +250,15 @@ describe("per-kind switches on the settings route", () => {
     });
     expect(await readRaw()).toEqual({ enabled: true, orchestrator: true });
     expect(await (await get()).json()).toEqual({ enabled: true, orchestrator: true });
+
+    // And the automation switch is cleared on its own too: a PUT that keeps it and omits the other
+    // two leaves it exactly as sent.
+    await put({ enabled: true, web: true, orchestrator: true, automation: true });
+    expect(await (await put({ enabled: true, automation: true })).json()).toEqual({
+      enabled: true,
+      automation: true,
+    });
+    expect(await readRaw()).toEqual({ enabled: true, automation: true });
   });
 });
 
@@ -250,7 +303,23 @@ describe("compatibility of the stored value", () => {
       expect(setting, label).toEqual(await previousBuildSetting(value));
       expect(sessionObjectKindEnabled(setting, "web"), label).toBe(false);
       expect(sessionObjectKindEnabled(setting, "orchestrator"), label).toBe(false);
+      expect(sessionObjectKindEnabled(setting, "automation"), label).toBe(false);
     }
+
+    // The shape an `owner` built before the automation switch existed stores, read by this build:
+    // the field is simply absent, so that switch is off, and every field the value does carry reads
+    // exactly as stored — an older shape, never a malformed one.
+    const beforeTheSwitch = {
+      enabled: true,
+      parents: [URL_ID],
+      web: true,
+      orchestrator: true,
+    };
+
+    await store(beforeTheSwitch);
+
+    expect(await readSetting()).toEqual(beforeTheSwitch);
+    expect(sessionObjectKindEnabled(await readSetting(), "automation")).toBe(false);
   });
 
   it("is read by the previous build as the setting it knew, workers included", async () => {
@@ -261,6 +330,7 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: true,
       orchestrator: true,
+      automation: true,
     };
 
     expect(await previousBuildSetting(withSwitches)).toEqual({
@@ -268,6 +338,12 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
     });
     expect(await previousBuildSetting({ enabled: false, orchestrator: true })).toEqual({
+      enabled: false,
+    });
+    // The rolling-deploy case this change is built for: an `owner` still running a build that knows
+    // the other two switches reads a value carrying `automation` as the setting it knew. Nothing
+    // falls back to off, so no worker spawn changes behaviour for the minutes a deploy overlaps.
+    expect(await previousBuildSetting({ enabled: false, automation: true })).toEqual({
       enabled: false,
     });
 
@@ -288,6 +364,7 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: "yes",
       orchestrator: 1,
+      automation: 1,
     };
 
     await store(malformed);
@@ -299,12 +376,14 @@ describe("compatibility of the stored value", () => {
       parents: [URL_ID],
       web: false,
       orchestrator: false,
+      automation: false,
     });
     expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
 
     // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
+    expect((await put({ enabled: true, automation: "true" })).status).toBe(400);
     // The refused bodies changed nothing.
     expect(await readRaw()).toEqual(malformed);
   });
@@ -312,7 +391,7 @@ describe("compatibility of the stored value", () => {
 
 describe("the setting's cost on owner", () => {
   it("reads storage at most once per instance, never writes on a read and keeps the stored value", async () => {
-    await store({ enabled: true, web: true });
+    await store({ enabled: true, web: true, automation: true });
 
     const spy = await runInDurableObject(owner(), (_, state) => ({
       get: vi.spyOn(state.storage, "get"),
@@ -330,27 +409,28 @@ describe("the setting's cost on owner", () => {
     const settingWrites = () =>
       spy.put.mock.calls.filter((call) => singleKey(call) === SESSION_OBJECTS_KEY).length;
 
-    expect(await (await get()).json()).toEqual({ enabled: true, web: true });
+    expect(await (await get()).json()).toEqual({ enabled: true, web: true, automation: true });
     expect(reads()).toBe(1);
 
     // The second request is answered from the per-instance cache: no storage read, no write, no
     // other key read for the setting.
-    expect(await (await get()).json()).toEqual({ enabled: true, web: true });
+    expect(await (await get()).json()).toEqual({ enabled: true, web: true, automation: true });
     expect(reads()).toBe(1);
     expect(settingWrites()).toBe(0);
 
     // The writer updates that cache too, so a write is not followed by a read.
-    expect(await (await put({ enabled: true, web: true })).json()).toEqual({
+    expect(await (await put({ enabled: true, web: true, automation: true })).json()).toEqual({
       enabled: true,
       web: true,
+      automation: true,
     });
-    expect(await (await get()).json()).toEqual({ enabled: true, web: true });
+    expect(await (await get()).json()).toEqual({ enabled: true, web: true, automation: true });
     expect(reads()).toBe(1);
 
     // No read rewrote the value; it is byte-for-byte what was seeded.
     await spy.get.mockRestore();
     await spy.put.mockRestore();
-    expect(await readRaw()).toEqual({ enabled: true, web: true });
+    expect(await readRaw()).toEqual({ enabled: true, web: true, automation: true });
   });
 });
 
@@ -359,17 +439,36 @@ describe("sessionObjectKindEnabled", () => {
     // Absent and false are both off.
     expect(sessionObjectKindEnabled({ enabled: true }, "web")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true }, "orchestrator")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: true }, "automation")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true, web: false }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: true, automation: false }, "automation")).toBe(
+      false,
+    );
 
     // Each kind's own switch, independent of the other kind and of the worker switch.
     expect(sessionObjectKindEnabled({ enabled: false, web: true }, "web")).toBe(true);
     expect(sessionObjectKindEnabled({ enabled: false, web: true }, "orchestrator")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, web: true }, "automation")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: false, orchestrator: true }, "orchestrator")).toBe(
       true,
     );
     expect(sessionObjectKindEnabled({ enabled: false, orchestrator: true }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, orchestrator: true }, "automation")).toBe(
+      false,
+    );
+    expect(sessionObjectKindEnabled({ enabled: false, automation: true }, "automation")).toBe(true);
+    expect(sessionObjectKindEnabled({ enabled: false, automation: true }, "web")).toBe(false);
+    expect(sessionObjectKindEnabled({ enabled: false, automation: true }, "orchestrator")).toBe(
+      false,
+    );
     expect(
       sessionObjectKindEnabled({ enabled: true, web: true, orchestrator: true }, "orchestrator"),
+    ).toBe(true);
+    expect(
+      sessionObjectKindEnabled(
+        { enabled: true, web: true, orchestrator: true, automation: true },
+        "automation",
+      ),
     ).toBe(true);
   });
 });
