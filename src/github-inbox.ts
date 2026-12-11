@@ -495,11 +495,21 @@ export const REMOTE_HANDOFF_ATTEMPTS = 4;
 const JOIN_BACKOFF_MAX_MS = 60_000;
 
 /**
- * The one stop on that wait, and the only difference from main's unbounded join (which waits on the
- * previous review's task for as long as it lives): after a day, the review is abandoned as superseded
- * and logged, so a task that never ends cannot hold a head for ever.
+ * How many fast asks one review makes before it slows down: 1,440, which is about two days with the
+ * 5 s -> 60 s ramp (the last ~1,426 of them at the 60 s ceiling). The wait is
+ * main's — on the previous review's task, for as long as it lives — so this is not a stop: past it the
+ * delivery logs `github_review_join_slow` once and keeps asking at the ceiling below, for as long as
+ * the previous review is live.
  */
 const JOIN_ATTEMPTS_MAX = 24 * 60;
+
+/**
+ * The slow ceiling a review's join asks at after those 1,440 asks: one `owner` call every five minutes,
+ * 288 a day, for as long as the previous review of the pull request lives. Main's join costs nothing
+ * while it waits (it sleeps on a task); this one is a poll `owner` answers from its own records, so it
+ * is deliberately slow rather than tight.
+ */
+const JOIN_SLOW_MS = 5 * 60_000;
 
 const isCurrent = (review: Review, head: PullHead) =>
   head.open && head.sha === review.sha && head.repository === review.repository;
@@ -512,6 +522,8 @@ type Checkpoint =
        * session in an object: the join within a pull request is `owner`'s record, see `remote`).
        */
       attempts?: number;
+      /** Set once the join has passed its fast phase: it never ends itself, it just asks slower. */
+      slow?: boolean;
     }
   | { phase: "reply"; text: string; attempts: number; verdict?: ReviewVerdict }
   | { phase: "handoff"; text: string; verdict: ReviewVerdict; attempts?: number };
@@ -682,8 +694,9 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
               // request is `owner`'s too: it answers "not yet" while the previous review of the pull
               // request is still live, and this task waits with its own backoff — 5 s doubling to a
               // 60 s ceiling, so one `owner` call a minute per waiting review, and only while two
-              // reviews of one pull request overlap. Main waits on the previous review's task with
-              // no bound; the only stop here is a day, logged, so a lost review cannot wait for ever.
+              // reviews of one pull request overlap. Main waits on the previous review's task with no
+              // bound, and so does this: after a day it logs `github_review_join_slow` once and asks at
+              // a 5-minute ceiling, and it never ends the delivery by itself.
               if ("kind" in event) {
                 const review = event;
 
@@ -697,30 +710,26 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                 if ("notYet" in decision) {
                   const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+                  const slow = task.state.checkpoint.slow === true || attempts > JOIN_ATTEMPTS_MAX;
 
-                  if (attempts > JOIN_ATTEMPTS_MAX) {
-                    yield* Effect.logError({
-                      event: "github_review_join_abandoned",
+                  // One log when the wait passes its fast phase, and never a stop: the delivery ends
+                  // when the previous review ends, the automation is off, or the head moved on.
+                  if (slow && task.state.checkpoint.slow !== true)
+                    yield* Effect.logWarning({
+                      event: "github_review_join_slow",
                       pull: `${review.repository}#${review.number}`,
                       sha: review.sha,
                       attempts,
+                      everyMs: JOIN_SLOW_MS,
                     });
-
-                    return yield* attempt("github.join.abandoned", () =>
-                      runtime.commit(
-                        () => ({
-                          status: "terminal",
-                          outcome: { status: "completed", result: null },
-                        }),
-                        context,
-                      ),
-                    );
-                  }
 
                   return yield* attempt("github.join", () =>
                     runtime.sleepUntil(
-                      Date.now() + Math.min(2 ** (attempts - 1) * 5_000, JOIN_BACKOFF_MAX_MS),
-                      { phase: "deliver", attempts },
+                      Date.now() +
+                        (slow
+                          ? JOIN_SLOW_MS
+                          : Math.min(2 ** (attempts - 1) * 5_000, JOIN_BACKOFF_MAX_MS)),
+                      { phase: "deliver", attempts, ...(slow && { slow: true }) },
                       context,
                     ),
                   );
@@ -774,9 +783,10 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
               }
 
               // The previous review of this pull request may live in an object of its own: its task
-              // is that object's, so `owner` asks it, with the same backoff and the same day-long
-              // stop the remote join uses. A failed or stopped review ends there like any other and
-              // this one proceeds: nothing waits for ever on a review that cannot finish.
+              // is that object's, so `owner` asks it, with the same backoff. THIS half still stops
+              // after a day and ends the delivery with nothing posted (a lost delivery, listed in the
+              // pull request), which is why it is the one join still waiting on its own redesign: an
+              // endless poll on `owner`'s alarm is what the redesign is there to avoid.
               if (previous !== undefined && handoff.previousLive !== undefined) {
                 const thread = previous;
                 const ask = handoff.previousLive;
