@@ -480,8 +480,11 @@ projectsRoutes.get("/api/projects", async (c) => {
  * (`updated_at DESC, number DESC`), with the counts its header shows.
  *
  * The page is the object's own keyset paging: `nextCursor` is opaque, and passing it back as
- * `cursor` continues the traversal without repeating an issue or skipping one. The answer names the
- * project's current code, so a client that used a retired one can correct its URL.
+ * `cursor` continues the traversal. Nothing already returned comes back, because a row only ever
+ * moves up. The order is by last activity, though, so an issue that gains activity while it is
+ * still unread moves above the cursor and this traversal misses it: it is at the top of the next
+ * read from page one. The answer names the project's current code, so a client that used a retired
+ * one can correct its URL.
  */
 projectsRoutes.get("/api/projects/:code/issues", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();
