@@ -27,8 +27,10 @@
  *   from the push, its `createdAt` is when `owner` created it, and it names no parent.
  *
  * `kind` is the creation path that made the session, not a role it can take on later: an
- * orchestrator and the chief of staff are `web` sessions in `owner` like any other, and the
- * `chief:session` key is what names the chief. The kinds this change can tell apart are:
+ * orchestrator and the chief of staff are `web` sessions like any other — `owner` hosts the chief,
+ * and an orchestrator is hosted by `owner` too unless its own switch sent it to an object of its
+ * own — and the `chief:session` key is what names the chief. The kinds this change can tell apart
+ * are:
  *
  * - `kind: "web"` is a session `owner` started — the web app, an orchestrator (`orchestrator: true`
  *   says it was started as one) and the dev seed, which is an ordinary web-app session in a local

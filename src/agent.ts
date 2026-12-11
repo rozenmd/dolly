@@ -958,7 +958,10 @@ export type WebSessionMeta = {
   workspaceId: string;
   speed: Speed;
   autoFallback: boolean;
-  /** Started as an orchestrator. Absent on every session this change can create (see `webCreation`). */
+  /**
+   * Started as an orchestrator (`startSession`'s own `orchestrator` flag), written into the
+   * session's own meta by `begin`: what its object briefs it with and what its row carries.
+   */
   orchestrator?: true;
 } & WebSessionWorker;
 
@@ -1659,8 +1662,10 @@ type CreateWebSession = {
    */
   startedOn?: WebCreationStart;
   /**
-   * Started as an orchestrator. Refused by `createWebSession` in this change: an orchestrator in an
-   * object of its own is a later change, and the switch it is gated by is chosen from this flag.
+   * Started as an orchestrator. `startSession` sends it only for a start that asked to be one, and
+   * `createWebSession` chooses this creation's switch (`orchestrator`, never `web`) from it; it is
+   * written into the session's own meta, so its object briefs it as one, and into `owner`'s origin
+   * record, so the row is listed as one from `owner`'s own evidence.
    */
   orchestrator?: boolean;
 };
@@ -3436,19 +3441,37 @@ export class Agent extends DurableObject<Env> {
     const agreed: SessionObjectKind = "parent" in provenance ? "worker" : provenance.origin.kind;
     const kind = statedKind === agreed ? statedKind : undefined;
 
-    // The row is everything the push said, except the two fields `owner` decides:
+    // The row is everything the push said, except the fields `owner` decides:
     //
     // - a pull request is kept only when `owner`'s own `pr-owner:` record claims it for this
     //   session (`pullClaimed`), so a push can never show one `owner` did not accept;
     // - a pushed `attention: { reason: "pr_ready" }` is dropped: only `owner` computes that badge,
     //   from its own cached read, and a push could otherwise set one it has no record for. Every
-    //   other attention reason is the session's own state and is kept as it was.
+    //   other attention reason is the session's own state and is kept as it was;
+    // - `orchestrator` and the `area` that goes with it are `owner`'s own record's
+    //   (`session-origin:<public id>.orchestrator`, read in the batched get above, never an
+    //   operation more): a session it created itself as an orchestrator is stored as one — and keeps
+    //   the area its object read from the owner's first message, the one thing about it `owner`
+    //   cannot see — and every other row is stored without either, so no push can list a session as
+    //   an orchestrator that `owner` did not start as one. The list, the chief's `list_sessions`
+    //   filter and `dolly`'s session view therefore answer from `owner`'s own record.
     //
     // The facts are otherwise byte for byte what the push said.
     const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
     const claimedRow = pushedPull !== undefined && !pullClaimed ? rowWithoutPull : rest.row;
     const { attention: pushedAttention, ...rowWithoutBadge } = claimedRow;
-    const ownedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
+    const decidedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
+    const { orchestrator: _pushedOrchestrator, area: pushedArea, ...plainRow } = decidedRow;
+    const recordedOrigin = "origin" in provenance ? provenance.origin : undefined;
+    const orchestrated = recordedOrigin?.orchestrator === true;
+
+    const ownedRow = orchestrated
+      ? {
+          ...plainRow,
+          orchestrator: true as const,
+          ...(pushedArea !== undefined && { area: pushedArea }),
+        }
+      : plainRow;
 
     const facts = this.redactFacts(
       {
@@ -4778,23 +4801,21 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Start a web-app session in an object of its own, with no parent. `POST /api/sessions` reaches it
-   * through `startSession`, which runs the whole local body — the workspace it joins, the owner's
-   * defaults, the fallback, the worker settings, its refusals — and hands the resolved start here
-   * only when `owner`'s own `web` switch is on and the start is not an orchestrator. The session it
-   * creates is the session `owner` hosts otherwise: the same body in the response, the same meta,
-   * the same first-prompt-free conversation, in an object of its own.
+   * Start a session the web app asked for in an object of its own, with no parent: a plain one, or
+   * one started as an orchestrator. `POST /api/sessions` reaches it through `startSession`, which
+   * runs the whole local body — the workspace it joins, the owner's defaults, the fallback, the
+   * worker settings, its refusals — and hands the resolved start here only when `owner`'s own switch
+   * for the start's kind is on (`web`, or `orchestrator` for a start that asks to be one). The
+   * session it creates is the session `owner` hosts otherwise: the same body in the response, the
+   * same meta, the same first-prompt-free conversation, in an object of its own — and, for an
+   * orchestrator, the same flag `startSession` records for one it hosts, which its object writes
+   * into its own meta and briefs it from.
    *
-   * The switch is `web` — or `orchestrator` for a start that asks to be one — and it is read and
-   * enforced here too, from this creation's own flag, rather than trusted from the caller: a caller
-   * can never create one with the switch off. The setting is read through `owner`'s per-instance
-   * cache (`sessionObjectsSetting`), so only an instance's first create pays the one storage read,
-   * and a create that is refused writes nothing at all.
-   *
-   * An orchestrator is refused for now, whatever the switch says: one in an object of its own needs
-   * owner decisions this change does not make (the chief it is listed under, the tree it starts).
-   * The flag is still an input, because the switch above is chosen from it; the change that builds
-   * orchestrators turns this refusal into the create. `startSession` never sends one here.
+   * The switch is read and enforced here too, from this creation's own flag, rather than trusted
+   * from the caller: a caller can never create one with its kind's switch off, and neither kind's
+   * switch moves the other. The setting is read through `owner`'s per-instance cache
+   * (`sessionObjectsSetting`), so only an instance's first create pays the one storage read, and a
+   * create that is refused writes nothing at all.
    *
    * The answer carries `finished`: false when the creation was already published and this call is a
    * repeat that wrote nothing, so its caller knows not to repeat a write of its own.
@@ -4822,12 +4843,6 @@ export class Agent extends DurableObject<Env> {
         error: orchestrator
           ? "An orchestrator cannot be started in its own object: that switch is off."
           : "A web session cannot be started in its own object: that switch is off.",
-      };
-
-    if (orchestrator)
-      return {
-        error:
-          "An orchestrator in its own session object is not built yet, so this start made nothing.",
       };
 
     // Nothing in the body is read before the claim is: the model, its effort and the fallback start are
@@ -13371,18 +13386,21 @@ export class Agent extends DurableObject<Env> {
           }),
         } satisfies SessionMetadata;
 
-        // A plain start from the web app, with `owner`'s own `web` switch on: the session lives in
-        // an object of its own, created by the one web creation path. Everything above this line is
-        // the local start's own validation — the workspace it joins, the owner's defaults and
-        // fallback, its refusals — so both homes refuse the same requests in the same words, and
-        // nothing below it runs at all. With the switch off (the steady state until the programme is
-        // finished) this is one in-memory answer and the body below is exactly what main runs. An
-        // orchestrator never takes this path: it stays local until its own change, whatever the
-        // `orchestrator` switch says, because it needs owner decisions this one does not take.
+        // A start from the web app whose kind's switch is on lives in an object of its own, created
+        // by the one web creation path. The kind is the start's own `orchestrator` flag, and its
+        // switch is read from that kind's field alone (`sessionObjectKindEnabled`): the `web` switch
+        // never moves an orchestrator and the `orchestrator` switch never moves a plain start.
+        // Everything above this line is the local start's own validation — the workspace it joins,
+        // the owner's defaults and fallback, its refusals — so both homes refuse the same requests
+        // in the same words, and nothing below it runs at all. With both switches off (the deployed
+        // state) this is one in-memory answer and the body below is exactly what main runs; the
+        // chief of staff (`home: "local"`) never takes this path whatever the switches say.
         if (
           home === "switch" &&
-          input.orchestrator !== true &&
-          sessionObjectKindEnabled(yield* this.startSwitch(), "web")
+          sessionObjectKindEnabled(
+            yield* this.startSwitch(),
+            input.orchestrator === true ? "orchestrator" : "web",
+          )
         ) {
           const created = yield* attempt("session.create.web", () =>
             this.createWebSession({
@@ -13391,6 +13409,10 @@ export class Agent extends DurableObject<Env> {
               thinkingLevel,
               speed,
               autoFallback,
+              // Started as an orchestrator, as the request said: the creation records it with the
+              // session's own meta and in `owner`'s origin record, so the object briefs it and the
+              // sidebar lists it as one without either being asked again.
+              ...(input.orchestrator === true && { orchestrator: true }),
               // The workspace this start creates, or the one it joins: its object writes the
               // checkout, and `owner` keeps no conversation-keyed record of it.
               workspaceId,
