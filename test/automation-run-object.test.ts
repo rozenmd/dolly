@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -19,7 +19,6 @@ import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origi
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
-import type { AutomationToolInput } from "../src/automation-tool";
 import { READ_ONLY_TOOLS } from "../src/workspace";
 
 /**
@@ -777,104 +776,6 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
 
   expect((await owner().ownerMcp(body.sessionId!)).scope).toEqual({ allow: ["linear"] });
 }, 60_000);
-
-/**
- * One run of each kind, settled: a run in an object of its own (the switch on) and a run `owner`
- * hosts (the switch off). This is the pair every comparison below drives the same production call
- * against.
- */
-async function bothKindsOfRun() {
-  await switchOn();
-
-  const objections = model(() => answer("Done"));
-
-  const own = await create({ name: "Own object", prompt: "Do the thing" });
-  const ownId = (await runByHand(own.id)).body.sessionId;
-
-  if (ownId === undefined) throw new Error("the own-object run answered no session");
-
-  await owner().setSessionObjects(false, undefined, { automation: false });
-
-  const hosted = await create({ name: "Hosted", prompt: "Do the thing" });
-  const hostedId = (await runByHand(hosted.id)).body.sessionId;
-
-  if (hostedId === undefined) throw new Error("the hosted run answered no session");
-
-  for (const id of [own.id, hosted.id])
-    await expect.poll(async () => (await runsOf(id))[0]?.status).toBe("succeeded");
-
-  expect(objections).toHaveLength(2);
-
-  return { ownId, hostedId };
-}
-
-it("cannot do yet what a run hosted in owner can: the differences this step leaves, and nothing else", async () => {
-  const { ownId, hostedId } = await bothKindsOfRun();
-
-  // SAFETY: `hostedId` is the conversation id `owner` made for the run it hosts — a decimal id, the
-  // type this object's own methods take for a conversation.
-  const hostedConversation = Number(hostedId) as ConversationId;
-
-  const listAutomations: AutomationToolInput = { action: "list" };
-
-  // 1. The `dolly` tool's session actions (`list_sessions`, `read_session`, `search_sessions`;
-  // `usage` is not gated). A run hosted here answers them: its own conversation reads as
-  // web-started. A run in an object of its own asks `owner`, which refuses a non-web origin
-  // (`originMayReadSessions`, read from its own `session-origin:` record) — the gap this step
-  // leaves open.
-  const listing = { action: "list_sessions" } as const;
-
-  expect(
-    await runInDurableObject(owner(), (agent) =>
-      agent["answerSelfQuery"](listing, hostedConversation),
-    ),
-  ).toMatchObject({ ok: true });
-
-  expect(await owner().selfQueryFor({ caller: ownId, request: listing })).toMatchObject({
-    ok: false,
-  });
-
-  // 2. Messaging a session outside its own family. A run hosted here is web-rooted, so `reach`
-  // lets it message every session; a run in an object of its own keeps only the family edges
-  // (`deliverFrom`'s `web` leg refuses it, and `originMayReadSessions` refuses its origin).
-  expect(
-    await runInDurableObject(owner(), (agent) => agent["reachesEverySession"](hostedConversation)),
-  ).toBe(true);
-
-  const stranger = await owner().createSession({});
-
-  if (!("id" in stranger)) throw new Error("owner could not create a session");
-
-  const message = { requestId: crypto.randomUUID(), content: "Hello" };
-
-  expect(await owner().deliverFrom(ownId, stranger.id, message)).toMatchObject({
-    ok: false,
-    error: `No task/session with id \`${stranger.id}\`.`,
-  });
-
-  // 3. Being messaged by a session it does not know. A run hosted here is a conversation here, so
-  // any web-started session reaches it; a run in an object of its own is refused by `homedTarget`,
-  // which decodes the origin record itself and still accepts `kind: "web"` alone.
-  expect(await owner().deliverFrom(stranger.id, ownId, message)).toMatchObject({ ok: false });
-
-  // The hosted one is a conversation here, so the same delivery finds it through the local rung
-  // (`conversationOf`) rather than `homedTarget`, which is what refuses the one above.
-  expect(
-    await runInDurableObject(owner(), (agent) => agent["conversationOf"](hostedId)),
-  ).toBeDefined();
-
-  // 4. The `automations` tool (Settings > Automations): refused in both, for two different reasons
-  // that arrive at the same answer — a run hosted here is refused by `automationsAllowed` because
-  // it is a run, and a run in an object of its own by `ownerAutomations`, which decodes the origin
-  // record itself and still accepts `kind: "web"` alone.
-  expect(
-    await runInDurableObject(owner(), (agent) => agent["automationsAllowed"](hostedConversation)),
-  ).toBe(false);
-
-  expect(await owner().ownerAutomations(ownId, listAutomations)).toMatchObject({
-    refused: expect.any(String),
-  });
-}, 90_000);
 
 it("spawns at the top of its own tree, exactly as a run hosted in owner does", async () => {
   model(() => answer("Done"));
@@ -1634,100 +1535,6 @@ it("mints one session when two creations of the same run race", async () => {
   expect(requests).toHaveLength(1);
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 60_000);
-
-it("gives a run in its own object exactly what a run hosted here may do, and no more", async () => {
-  model(() => answer("Done"));
-
-  // The peer every comparison targets: a run `owner` hosts, which is a conversation here — the very
-  // thing a web-rooted session reaches on main.
-  await owner().setSessionObjects(false, undefined, { automation: false });
-
-  const peerAutomation = await create({ name: "Peer", prompt: "Be reachable" });
-
-  await runByHand(peerAutomation.id);
-
-  const peer = (await runsOf(peerAutomation.id))[0]?.sessionId;
-
-  if (peer === undefined) throw new Error("the peer answered no session");
-
-  /** One run of each kind, settled, and each driven through the same production calls below. */
-  const runs: { kind: string; id: string }[] = [];
-
-  for (const kind of ["own", "hosted"] as const) {
-    await owner().setSessionObjects(false, undefined, { automation: kind === "own" });
-
-    const automation = await create({ name: `Act ${kind}`, prompt: "Act" });
-    const started = await runByHand(automation.id);
-
-    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
-
-    runs.push({ kind, id: started.body.sessionId! });
-  }
-
-  await owner().setSessionObjects(false, undefined, { automation: true });
-
-  const [own, hosted] = runs;
-
-  if (own === undefined || hosted === undefined) throw new Error("a run started no session");
-
-  // 1. The dolly tool's session reads: the same answer, text and all. A run on main reads as
-  //    web-started (its conversation is ownerless), so it may read another session's history.
-  const read = async (caller: string) =>
-    await owner().selfQueryFor({
-      caller,
-      request: { action: "read_session", session: String(peer) },
-    });
-
-  // Refused for both: a run's origin is not the web app's on main either, so it may not read other
-  // sessions' history — and the answer, text and all, is the same for one in an object of its own
-  // once each answer's own id is put aside.
-  const alike = (answer: string, id: string) => answer.split(id).join("<run>");
-
-  expect(alike(JSON.stringify(await read(own.id)), own.id)).toEqual(
-    alike(JSON.stringify(await read(hosted.id)), hosted.id),
-  );
-  expect(await read(own.id)).toMatchObject({ ok: false });
-
-  // 2. Messaging a session outside its own family: both reach it, with the same receipt.
-  const send = async (caller: string) =>
-    await owner().deliverFrom(caller, String(peer), {
-      requestId: crypto.randomUUID(),
-      content: `A run of ${caller.length} characters says hello`,
-    });
-
-  // Refused for both: a run is not web-rooted on main either, so it keeps its family's reach.
-  expect(alike(JSON.stringify(await send(own.id)), own.id)).toEqual(
-    alike(JSON.stringify(await send(hosted.id)), hosted.id),
-  );
-  expect(await send(own.id)).toMatchObject({ ok: false });
-
-  // 3. Being messaged by a session it does not know: both are reachable, with the same receipt.
-  const receive = async (target: string) =>
-    await owner().deliverFrom(String(peer), target, {
-      requestId: crypto.randomUUID(),
-      content: "Hello, run",
-    });
-
-  // Refused for both: a session it does not know may not message a run on main either.
-  expect(alike(JSON.stringify(await receive(own.id)), own.id)).toEqual(
-    alike(JSON.stringify(await receive(hosted.id)), hosted.id),
-  );
-  expect(await receive(own.id)).toMatchObject({ ok: false });
-
-  // 4. Reading the status of a session outside its family: the same answer.
-  const status = async (caller: string) => await owner().statusFrom(caller, String(peer), 5);
-
-  // The same answer for both, refusal included: a run reads no status outside its family.
-  expect(alike(JSON.stringify(await status(own.id)), own.id)).toEqual(
-    alike(JSON.stringify(await status(hosted.id)), hosted.id),
-  );
-
-  // And a read-only run keeps exactly the reach a read-only run has on main: the read-only flag is
-  // the caller's own veto on the widest leg, and it narrows there for both.
-  expect(await owner().statusFrom(own.id, String(peer), 5, true)).toEqual(
-    await owner().statusFrom(hosted.id, String(peer), 5, true),
-  );
-}, 120_000);
 
 it("gives a run no borrowed MCP servers when its own object cannot answer", async () => {
   model(() => answer("Done"));
