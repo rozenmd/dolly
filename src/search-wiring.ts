@@ -4,6 +4,7 @@ import { redact } from "./diagnostics";
 import { searchShardName } from "./search-assignment";
 import {
   MAX_PARTS_LOOKUPS,
+  MAX_QUERY_HITS,
   SearchPartsAnswerSchema,
   SearchQueryAnswerSchema,
   type SearchHit,
@@ -90,12 +91,20 @@ export const SEARCH_RPC_DEADLINE_MS = 4_000;
 export const PARTS_READS_PER_QUERY = 4;
 
 /**
+ * What one search object answers: its wire contract, as search-shard.ts states it. An object built
+ * before a method existed may not answer it at all, and a broken one may answer anything; the
+ * schemas below are what a caller really trusts, so this type only saves a caller a cast.
+ */
+export type SearchObjectAnswer = SearchQueryAnswer | SearchPartsAnswer;
+
+/**
  * One numbered search object, as much of it as this needs: the two methods it may have. A method an
- * older object does not have is absent, not throwing, and is treated as "it cannot answer".
+ * older object does not have is absent (or rejects when called), and either way that object cannot
+ * answer.
  */
 export type SearchObject = {
-  query?: ((value: SearchQuery) => Promise<unknown>) | undefined;
-  parts?: ((value: SearchParts) => Promise<unknown>) | undefined;
+  query?: ((value: SearchQuery) => Promise<SearchObjectAnswer>) | undefined;
+  parts?: ((value: SearchParts) => Promise<SearchObjectAnswer>) | undefined;
 };
 
 /**
@@ -159,8 +168,9 @@ export async function searchHomed(
     if (page === undefined) return { hits: [], total: 0, partial: true as const };
 
     const shard = names[index]!;
+
     const hits = lists[index]!.map(({ session, hit }): HomedSearchHit => {
-      const key = `${session}\u0000${hit.seq}`;
+      const key = partKey(shard, session, hit.seq);
 
       return {
         session,
@@ -187,25 +197,28 @@ async function ask(
   name: string,
   filter: HomedSearchFilter,
 ): Promise<Page | undefined> {
-  const object = objects.object(name);
-  const query = object?.query;
-
-  if (typeof query !== "function") return undefined;
-
   const request: SearchQuery = {
     match: filter.query,
     ...(filter.session !== undefined && { session: filter.session }),
     ...(filter.since !== undefined && { since: filter.since }),
     ...(filter.until !== undefined && { until: filter.until }),
     roles: [...filter.roles],
-    limit: Math.max(1, Math.min(filter.depth, Number.MAX_SAFE_INTEGER)),
+    // The depth a merged page can reach, clamped to what one object accepts: a request it would
+    // refuse is a request no hit comes back for.
+    limit: Math.max(1, Math.min(filter.depth, MAX_QUERY_HITS)),
     offset: 0,
   };
 
-  let raw: unknown;
+  // One RPC, and an object without `query` makes none: an older object is not a failure, it is a
+  // source with nothing to say, exactly as an unreachable one is.
+  const call = objects.object(name)?.query?.(request);
+
+  if (call === undefined) return undefined;
+
+  let raw: SearchObjectAnswer;
 
   try {
-    raw = await within(Promise.resolve(query.call(object, request)), SEARCH_RPC_DEADLINE_MS);
+    raw = await within(call, SEARCH_RPC_DEADLINE_MS);
   } catch {
     return undefined;
   }
@@ -214,12 +227,9 @@ async function ask(
 
   if (answer === undefined) return undefined;
 
-  // SAFETY: decoded by `SearchQueryAnswerSchema`, which is `SearchQueryAnswer`.
-  const page = answer as SearchQueryAnswer;
+  if (answer.error !== undefined) return { hits: [], total: 0, partial: true };
 
-  if (page.error !== undefined) return { hits: [], total: 0, partial: true };
-
-  return { hits: page.hits, total: page.total, partial: page.partial === true };
+  return { hits: answer.hits, total: answer.total, partial: answer.partial === true };
 }
 
 /**
@@ -242,15 +252,16 @@ async function checkedSnippets(
 
   if (!priority.length) return snippet;
 
-  // The exact keys to read, in priority order: one entry per distinct `(shard, session, seq)`.
+  // The exact keys to read, in priority order: one entry per distinct `(shard, session)`, its
+  // sequences deduplicated and kept in the order the priority list reached them.
   const wanted = new Map<string, { shard: string; session: string; seqs: number[] }>();
 
   for (const { shard, session, hit } of priority) {
-    const key = `${shard}\u0000${session}`;
-    const entry = wanted.get(key) ?? { shard, session, seqs: [] };
+    const group = `${shard}\u0000${session}`;
+    const entry = wanted.get(group) ?? { shard, session, seqs: [] };
 
     if (!entry.seqs.includes(hit.seq)) entry.seqs.push(hit.seq);
-    wanted.set(key, entry);
+    wanted.set(group, entry);
   }
 
   const calls = [...wanted.values()].flatMap(({ shard, session, seqs }) => {
@@ -277,20 +288,29 @@ async function checkedSnippets(
 
   const text = new Map<string, string>();
 
-  for (const answer of answers)
-    for (const part of answer) text.set(`${answer.session}\u0000${part.seq}`, part.text);
+  answers.forEach((parts, index) => {
+    const { shard, session } = reads[index]!;
 
-  for (const { session, hit } of priority) {
-    const whole = text.get(`${session}\u0000${hit.seq}`);
+    for (const part of parts) text.set(partKey(shard, session, part.seq), part.text);
+  });
+
+  for (const { shard, session, hit } of priority) {
+    const whole = text.get(partKey(shard, session, hit.seq));
 
     // Not read (no method, a failed or cut answer, a part that did not fit): withheld.
     if (whole === undefined) continue;
+
     if (redact(whole, secrets) !== whole) continue;
 
-    snippet.set(`${session}\u0000${hit.seq}`, hit.snippet);
+    snippet.set(partKey(shard, session, hit.seq), hit.snippet);
   }
 
   return snippet;
+}
+
+/** One stored part's key: exactly what a hit names (`session`, `seq`), in the object that holds it. */
+function partKey(shard: string, session: string, seq: number): string {
+  return `${shard}\u0000${session}\u0000${seq}`;
 }
 
 /**
@@ -308,30 +328,25 @@ async function readParts(
   session: string,
   seqs: readonly number[],
 ): Promise<readonly { seq: number; text: string }[]> {
-  const object = objects.object(shard);
-  const parts = object?.parts;
+  // A `parts` method an older object does not have is not an answer at all: the call is absent or
+  // rejects, and either way the read failed, which withholds the snippet.
+  const call = objects.object(shard)?.parts?.({ session, seqs: [...seqs] });
 
-  if (typeof parts !== "function") return [];
+  if (call === undefined) return [];
 
-  let raw: unknown;
+  let raw: SearchObjectAnswer;
 
   try {
-    raw = await within(
-      Promise.resolve(parts.call(object, { session, seqs: [...seqs] })),
-      SEARCH_RPC_DEADLINE_MS,
-    );
+    raw = await within(call, SEARCH_RPC_DEADLINE_MS);
   } catch {
     return [];
   }
 
   const answer = Option.getOrUndefined(Schema.decodeUnknownOption(SearchPartsAnswerSchema)(raw));
 
-  if (answer === undefined) return [];
+  if (answer === undefined || answer.error !== undefined) return [];
 
-  // SAFETY: decoded by `SearchPartsAnswerSchema`, which is `SearchPartsAnswer`.
-  const read = answer as SearchPartsAnswer;
-
-  return read.error === undefined ? read.parts : [];
+  return answer.parts;
 }
 
 /**
@@ -362,7 +377,10 @@ function within<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const expiry = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`a search object did not answer within ${ms} ms`)), ms);
+    timer = setTimeout(
+      () => reject(new Error(`a search object did not answer within ${ms} ms`)),
+      ms,
+    );
   });
 
   return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
