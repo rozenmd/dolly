@@ -617,11 +617,22 @@ type SessionOrigin =
   | { kind: "slack"; thread: { channel: string; threadTs: string } };
 
 /**
- * The part of the `session-origin:` value (`session-origin.ts`) this check reads: `owner`'s own web
- * creation writes `kind: "web"`, and a value with no such field, or another kind, does not pass.
- * The record's `at` (and its possible `orchestrator`) are not decoded here, so this says nothing
- * about them.
+ * The part of the `session-origin:` value (`session-origin.ts`) the permission readers decode: a
+ * session `owner` created itself that may be a target of a message, or a sender the automations
+ * tool acts for. `owner`'s own web creation writes `kind: "web"` and its GitHub admission writes
+ * `kind: "github"` (with `review`), and a value with no such field, or another kind, does not pass.
+ * The record's `at` (and a web record's possible `orchestrator`) are not decoded here, so this says
+ * nothing about them.
+ *
+ * Two readers, one per answer they need: a TARGET may be either kind (a web-started session may
+ * message a GitHub session, exactly as it may message one `owner` hosts today), while a SENDER the
+ * automations tool acts for is a web session alone.
  */
+const StoredTargetOrigin = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("web") }),
+  Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean }),
+]);
+
 const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
 /**
@@ -642,25 +653,30 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
 
 /**
  * The origin one of `owner`'s own `session-origin:` records (`session-origin.ts`) names, for the way
- * `hostedFrom` reports where a parentless session came from: the web origin, and nothing else.
+ * `hostedFrom` reports where a parentless session came from: the web origin, and the GitHub one
+ * with the flag that thread has.
  *
- * A record of a kind this build writes no session with yet — `automation`, the vocabulary this
- * change adds — answers undefined, exactly as a value this build cannot read does, so every caller
- * that refuses on an unknown origin refuses on it: the MCP scope (not `web`, so none), the `dolly`
- * tool's session reads (`originMayReadSessions`), the message reach of a web-started session, and
- * `statusFrom`'s widest leg (`webRooted`, so a caller with such a record reads its own family and
- * nothing else). The calls that decode the record themselves (`homedTarget`, `deliverFrom`,
- * `ownerAutomations`) are refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone.
- * The creation that writes an `automation` record is the change that widens them, one answer at a
- * time, and none of those moves before then.
+ * A `github` record answers exactly what a GitHub thread's session `owner` hosts answers
+ * (`sessionOrigin`), so every reader of an origin decides it the same way on either host: the MCP
+ * scope (neither is `web`, so none), the `dolly` tool's session reads (`originMayReadSessions`: a
+ * review may read other sessions' history, a comment thread may not), the message reach of a
+ * web-started session, and `statusFrom`'s widest leg (`webRooted`, so a caller with such a record
+ * reads its own family and nothing else).
+ *
+ * A record of a kind no path writes yet — `automation`, the vocabulary this change adds — answers
+ * undefined, exactly as a value this build cannot read does, so every caller that refuses on an
+ * unknown origin refuses on it. The creation that writes an `automation` record is the change that
+ * widens them, one answer at a time, and none of those moves before then.
  *
  * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
- * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so an
- * `automation` one is accepted there as an unknown value is; session-origin.ts lists them and what
- * the change that writes one has to decide about each.
+ * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so a
+ * `github` or `automation` one is accepted there as an unknown value is; session-origin.ts lists
+ * them and what the change that writes one has to decide about each.
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
-  return record?.kind === "web" ? { kind: "web" } : undefined;
+  if (record?.kind === "web") return { kind: "web" };
+
+  return record?.kind === "github" ? { kind: "github", review: record.review === true } : undefined;
 }
 
 /**
@@ -1675,6 +1691,7 @@ const SESSION_OBJECT_KINDS = {
   web: true,
   worker: true,
   automation: true,
+  github: true,
 } as const satisfies Readonly<Record<SessionObjectKind, true>>;
 
 /**
@@ -3477,8 +3494,8 @@ export class Agent extends DurableObject<Env> {
   /**
    * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
    * creates a worker in its own session object, the parent sessions it is limited to when it
-   * carries an allowlist, and the per-kind switches (`web`, `orchestrator`), off unless stored as
-   * true. Off unless the owner turned it on. It gates NEW sessions that start here, and nothing
+   * carries an allowlist, and the per-kind switches (`web`, `orchestrator`, `chief`, `automation`,
+   * `github`), off unless stored as true. Off unless the owner turned it on. It gates NEW sessions that start here, and nothing
    * else: a session object whose home is recorded stays reachable through `homeOf` (and through the
    * session object's own tools), and keeps spawning into objects of its own, whatever the setting
    * says now. Turning it off later therefore strands nothing and moves no stored data.
@@ -3492,8 +3509,8 @@ export class Agent extends DurableObject<Env> {
   /**
    * Store the session-objects setting. `parents` limits new remote spawns to those parent public
    * ids; omitting it lifts the limit, and an empty list allows none. `kinds` carries the per-kind
-   * switches (`web`, `orchestrator`, `chief`, `automation`), each off when omitted: this writes the
-   * whole value, so an omitted optional field clears a stored one, exactly as `parents` already
+   * switches (`web`, `orchestrator`, `chief`, `automation`, `github`), each off when omitted: this
+   * writes the whole value, so an omitted optional field clears a stored one, exactly as `parents`
    * does. Recorded, so it survives an eviction; no session, home or conversation is written, moved
    * or deleted by changing it either way, and a value stored before the list existed is only
    * replaced by the next call.
@@ -3521,6 +3538,7 @@ export class Agent extends DurableObject<Env> {
       ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
       ...(kinds.chief !== undefined && { chief: kinds.chief === true }),
       ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
+      ...(kinds.github !== undefined && { github: kinds.github === true }),
     };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
@@ -5686,13 +5704,18 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredTargetOrigin)(recorded.get(sessionOriginKey(publicId))),
     );
 
     // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
-    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // record and a spawned worker writes no origin, so either alone would refuse this; both
     // together mean a later creation path that gains one record without the other still cannot pass.
     // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    //
+    // Either parentless kind is a target: `owner` created the session itself, so of the two ways a
+    // message is allowed, this is the one every web-rooted sender's reach already covers for a
+    // session `owner` hosts — a GitHub thread's session here today, a web one, or an automation
+    // run's once one exists.
     if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
       return undefined;
 
@@ -6161,12 +6184,15 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredTargetOrigin)(recorded.get(sessionOriginKey(publicId))),
     );
 
     // The home has to name this very object, as `homedTarget` requires. Then either a session
-    // `owner` created itself with no parent — a web start, the one such creation path — or one of
-    // the edges above; a session another session spawned is its parent's, never a web session's.
+    // `owner` created itself with no parent — a web start or a GitHub delivery, the two such
+    // creation paths — or one of the edges above; a session another session spawned is its parent's,
+    // never a web session's. Who may send stays the sender's own answer above: a web-rooted sender
+    // reaches every session it could reach if `owner` hosted the target, and any other sender keeps
+    // `main`'s family-only reach whatever the target's kind.
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || senderParent === to;
 
@@ -9455,7 +9481,10 @@ export class Agent extends DurableObject<Env> {
    * identity (`this.adopted.publicId`) and never from tool input, and `owner` checks that claim
    * against its own records and nothing else — a `home:` naming this session's object, no
    * `child-parent:` (a spawned worker wrote one), and a `session-origin:` whose kind is `web`,
-   * which only `owner`'s own web creation writes. That is what it can check; it cannot check that
+   * which only `owner`'s own web creation writes. A `github` record is refused here exactly as a
+   * GitHub session `owner` hosts is refused today: the tool is the owner's, and the automations
+   * store it acts on is reachable from a session the owner started from the web app alone. That is
+   * what it can check; it cannot check that
    * the caller really is that object rather than another object naming it, and it cannot see the
    * session's transcript, so the owner-typed-turn rule stays enforced where it always was, on the
    * sender (the tool's execute) before it asks.

@@ -43,6 +43,10 @@
  *   change and nothing writes it: an automation run is still a conversation in `owner`, so this
  *   build only knows the word — a push that states it, or an origin record of that kind, is what a
  *   later creation path's record will be built from.
+ * - `kind: "github"` is a session a GitHub delivery started in an object of its own: one pull
+ *   request's comment thread, or one reviewed head. Like `automation` (and unlike `worker`), it has
+ *   no parent: `owner`'s `session-origin:` record is what its first push is accepted on, and what
+ *   the record's `createdAt` comes from.
  *
  * A new creation path adds a kind; it never changes the meaning of one that exists, so a reader can
  * branch on `kind` without learning about the paths added after it.
@@ -154,6 +158,18 @@ export type SessionDirRecord =
       kind: "automation";
       /** Epoch ms, from `owner`'s origin record, when `owner` created the run's session. */
       createdAt: number;
+    }
+  | {
+      /**
+       * Its own object, named after the public id it was minted with: a session a GitHub delivery
+       * started (a comment thread, or one reviewed head), which has no parent either. Whether it is
+       * a review's session is the origin record's `review` (session-origin.ts); this record says
+       * only where it lives and what it is.
+       */
+      home: SessionObjectHome;
+      kind: "github";
+      /** Epoch ms, from `owner`'s origin record, when `owner` created the session. */
+      createdAt: number;
     };
 
 /** What a write site knows when it writes a record: the rest is derived here, once. */
@@ -185,6 +201,15 @@ export type SessionDirEntry =
        * kind of session `owner` creates with no parent, like a web one, and never a spawned child.
        */
       kind: "automation";
+      publicId: PublicSessionId;
+      createdAt: number;
+    }
+  | {
+      /**
+       * A session a GitHub delivery started, from `owner`'s own `session-origin:` record: a session
+       * `owner` creates with no parent, exactly like a web one, and never a spawned child.
+       */
+      kind: "github";
       publicId: PublicSessionId;
       createdAt: number;
     };

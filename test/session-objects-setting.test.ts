@@ -33,7 +33,10 @@ import { asPublicId } from "./session-id";
  * `previousBuildSetting` is main's worker-only decode (1a4012b), for the direction that predates
  * the per-kind switches entirely. `chiefSkewSetting` (with `chiefSkewWrite` and
  * `chiefSkewBodyAccepts`) is the build one deploy behind for the `chief` switch: main after #353
- * (1345ee0), which knows every switch this file's other tests exercise and not `chief`.
+ * (1345ee0), which knows every switch this file's other tests exercise and not `chief`. The same
+ * three helpers exist for the `github` switch (`githubSkewSetting`, `githubSkewWrite`,
+ * `githubSkewBodyAccepts`), built from main after #356 — the build one deploy behind this one,
+ * which knows `web`, `orchestrator`, `automation` and `chief` and not `github`.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -270,6 +273,80 @@ function chiefSkewWrite(
   };
 }
 
+/**
+ * `storedSessionObjects` exactly as the build one deploy behind this branch has it: main after #356,
+ * which knows `web`, `orchestrator`, `automation` and `chief` and not `github`. That is the decode an
+ * `owner` still rolling over during this deploy runs, and the one a rollback runs. The switch it does
+ * not know is simply absent, so it reads off there — which is why the change that reads `github`
+ * must not rely on a write made in that window.
+ */
+const GithubSkewStoredSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Unknown),
+  orchestrator: Schema.optional(Schema.Unknown),
+  automation: Schema.optional(Schema.Unknown),
+  chief: Schema.optional(Schema.Unknown),
+});
+
+async function githubSkewSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
+  if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
+
+  const decoded = Schema.decodeUnknownOption(GithubSkewStoredSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
+
+  return {
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
+    ...(decoded.value.automation !== undefined && {
+      automation: decoded.value.automation === true,
+    }),
+    ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
+  };
+}
+
+/** That build's PUT body: a strict boolean in each switch it knows, and no `github`. */
+const GithubSkewBody = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Boolean),
+  orchestrator: Schema.optional(Schema.Boolean),
+  automation: Schema.optional(Schema.Boolean),
+  chief: Schema.optional(Schema.Boolean),
+});
+
+/** Whether that build's PUT route accepts a body: `github` is a 400 there, as `chief` is above. */
+function githubSkewBodyAccepts(body: string) {
+  return Option.isSome(
+    Schema.decodeUnknownOption(Schema.fromJsonString(GithubSkewBody), {
+      onExcessProperty: "error",
+    })(body),
+  );
+}
+
+/** That build's `setSessionObjects`, shape only: it writes no `github`, whatever a caller asked. */
+function githubSkewWrite(
+  enabled: boolean,
+  parents: readonly string[] | undefined,
+  kinds: { web?: boolean; orchestrator?: boolean; automation?: boolean; chief?: boolean },
+): SessionObjectsSetting {
+  return {
+    enabled: enabled === true,
+    ...(parents !== undefined && { parents }),
+    ...(kinds.web !== undefined && { web: kinds.web === true }),
+    ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+    ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
+    ...(kinds.chief !== undefined && { chief: kinds.chief === true }),
+  };
+}
+
 /** A stored URL id and a stored conversation id, as an allowlist carries them. */
 const URL_ID = "8c8f2f0a-3c1b-4a5e-9f0d-2d4a6b7c8e9f";
 const CONVERSATION_ID = "42";
@@ -338,6 +415,43 @@ describe("per-kind switches on the settings route", () => {
     expect(await (await get()).json()).toEqual({ enabled: false, chief: true });
     expect(await readRaw()).toEqual({ enabled: false, chief: true });
 
+    // The github switch round-trips too, alone and beside the others: it is stored, answered back
+    // and read exactly as sent. Nothing in this build turns it on, and a start reads it for no kind.
+    expect(await (await put({ enabled: false, github: true })).json()).toEqual({
+      enabled: false,
+      github: true,
+    });
+    expect(await (await get()).json()).toEqual({ enabled: false, github: true });
+    expect(await readRaw()).toEqual({ enabled: false, github: true });
+
+    expect(
+      await (
+        await put({
+          enabled: true,
+          web: true,
+          orchestrator: true,
+          automation: true,
+          chief: true,
+          github: true,
+        })
+      ).json(),
+    ).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+      chief: true,
+      github: true,
+    });
+    expect(await readRaw()).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+      chief: true,
+      github: true,
+    });
+
     // An explicit false is stored as given, as an explicit empty allowlist already is: it and an
     // absent field both mean off.
     expect(await (await put({ enabled: true, web: false })).json()).toEqual({
@@ -356,6 +470,8 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, automation: 1 })).status).toBe(400);
     expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, chief: null })).status).toBe(400);
+    expect((await put({ enabled: true, github: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, github: 1 })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
     // A refused body changes nothing.
     expect(await readRaw()).toEqual({ enabled: true, web: false });
@@ -422,6 +538,21 @@ describe("per-kind switches on the settings route", () => {
       web: true,
     });
     expect(await readRaw()).toEqual({ enabled: true, web: true });
+
+    // The github switch is one more independent switch: kept beside the others, and cleared by the
+    // first PUT that omits it.
+    await put({ enabled: true, web: true, github: true });
+    expect(await (await put({ enabled: true, web: true, github: true })).json()).toEqual({
+      enabled: true,
+      web: true,
+      github: true,
+    });
+    expect(await (await put({ enabled: true, web: true })).json()).toEqual({
+      enabled: true,
+      web: true,
+    });
+    expect(await readRaw()).toEqual({ enabled: true, web: true });
+    expect(sessionObjectKindEnabled(await readSetting(), "github")).toBe(false);
   });
 });
 
@@ -559,6 +690,31 @@ describe("compatibility of the stored value", () => {
     });
     expect(sessionObjectKindEnabled(await readSetting(), "chief")).toBe(false);
 
+    // The build one deploy behind for this PR's `github` switch (main after #356) keeps every switch
+    // it knows and drops only `github`: the value it reads is the setting it knew, so nothing falls
+    // back to off and no worker spawn changes behaviour for the minutes a deploy overlaps.
+    expect(await githubSkewSetting({ ...withSwitches, chief: true, github: true })).toEqual({
+      ...withSwitches,
+      chief: true,
+    });
+    expect(await githubSkewSetting({ enabled: false, github: true })).toEqual({ enabled: false });
+
+    // A rollback is a writer too: that build's route rejects `github` as an unknown key, and its own
+    // writer stores a value with no `github` in it, so the switch reads off here afterwards — the
+    // hazard the setting's doc names: turn the switch on only after a deploy has settled.
+    expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, github: true }))).toBe(false);
+    expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, web: true }))).toBe(true);
+
+    await store(githubSkewWrite(true, [URL_ID], { web: true, chief: true }));
+
+    expect(await readSetting()).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: true,
+      chief: true,
+    });
+    expect(sessionObjectKindEnabled(await readSetting(), "github")).toBe(false);
+
     // The same value read here, and left exactly as stored by both reads: a read rewrites nothing.
     await store(withSwitches);
     expect(await readSetting()).toEqual(withSwitches);
@@ -578,6 +734,7 @@ describe("compatibility of the stored value", () => {
       orchestrator: 1,
       automation: 1,
       chief: "yes",
+      github: "yes",
     };
 
     await store(malformed);
@@ -591,6 +748,7 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       automation: false,
       chief: false,
+      github: false,
     });
     // The base reads the two switches it knows as off — a value it cannot trust is that switch off,
     // never the whole setting — and ignores the field it does not know. Same for the older decoder
@@ -611,12 +769,22 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       automation: false,
     });
+    // And the build one deploy behind for `github` reads its four switches as off and drops `github`.
+    expect(await githubSkewSetting(malformed)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
+      automation: false,
+      chief: false,
+    });
 
     // The PUT stays strict: a switch of the wrong type is a 400, not a stored "off".
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
     expect((await put({ enabled: true, automation: "true" })).status).toBe(400);
     expect((await put({ enabled: true, chief: "true" })).status).toBe(400);
+    expect((await put({ enabled: true, github: "true" })).status).toBe(400);
     // The refused bodies changed nothing.
     expect(await readRaw()).toEqual(malformed);
   });

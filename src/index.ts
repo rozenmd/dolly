@@ -745,7 +745,7 @@ app.put("/api/settings/session-objects", (c) =>
         Effect.mapError(
           () =>
             new InvalidInput({
-              message: `Expected { enabled: boolean, parents?: string[], web?: boolean, orchestrator?: boolean, chief?: boolean, automation?: boolean } with at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
+              message: `Expected { enabled: boolean, parents?: string[], web?: boolean, orchestrator?: boolean, chief?: boolean, automation?: boolean, github?: boolean } with at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
             }),
         ),
       );
@@ -758,6 +758,7 @@ app.put("/api/settings/session-objects", (c) =>
             orchestrator: input.orchestrator,
             chief: input.chief,
             automation: input.automation,
+            github: input.github,
           }),
       );
 
