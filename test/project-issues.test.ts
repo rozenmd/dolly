@@ -42,6 +42,12 @@ function count(sql: SqlStorage, table: string) {
   return sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count;
 }
 
+/** Anything one of the new directory calls answers, for the loop that refuses them by role. */
+type DirectoryAnswer =
+  | Awaited<ReturnType<Projects["listProjects"]>>
+  | Awaited<ReturnType<Projects["resolve"]>>
+  | Awaited<ReturnType<Projects["archiveProject"]>>;
+
 /** The fields a create call can be given on top of its title, author and request id. */
 type Extra = {
   description?: string;
@@ -100,6 +106,7 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
       via TEXT,
       at INTEGER NOT NULL
     )`);
+
     return;
   }
 
@@ -527,16 +534,18 @@ it("moves an issue between statuses, recording who set it and when it was done",
 it("requires a non-empty comment to move an issue to needs you", async () => {
   const { issue } = await newIssue("ACME", "Who signs this off?", NOW);
 
-  const move = (comment?: string) =>
-    call(projectObjectName("ACME"), (object) =>
-      object.updateIssue(NOW + 10, {
-        number: issue.number,
-        status: "needs you",
-        by: "owner",
-        requestId: uuid(),
-        ...(comment === undefined ? {} : { comment }),
-      }),
+  const move = (comment?: string) => {
+    const body: Parameters<Projects["updateIssue"]>[1] = {
+      number: issue.number,
+      status: "needs you",
+      by: "owner",
+      requestId: uuid(),
+    };
+
+    return call(projectObjectName("ACME"), (object) =>
+      object.updateIssue(NOW + 10, comment === undefined ? body : { ...body, comment }),
     );
+  };
 
   // Without a comment the move is refused by field name, and the refusal writes nothing at all.
   await expect(move()).rejects.toThrow(/failed: comment/);
@@ -572,6 +581,7 @@ it("treats a comment as activity even when no field changed, and a no-op as an a
 
   // An update that changes nothing answers the issue as it stands and still claims its request id.
   const requestId = uuid();
+
   const noop = await projectObject("ACME").updateIssue(LATER, {
     number: issue.number,
     by: "owner",
@@ -635,6 +645,7 @@ it("caps what a write may store and refuses ill-formed text by field name", asyn
   // A well-formed emoji round-trips exactly: the answer, a replay and a read agree.
   const requestId = uuid();
   const title = "Follow up \ud83d\ude80";
+
   const created = await projectObject("ACME").createIssue(NOW, {
     title,
     author: "owner",
@@ -900,6 +911,7 @@ it("renames a project's title, clears its description and refuses a reused reque
   });
 
   const requestId = uuid();
+
   const renamed = await directory().updateProject(NOW + 5, {
     code: "acme",
     title: "Acme product",
@@ -980,6 +992,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
   });
 
   const requestId = uuid();
+
   const renamed = await directory().renameProjectCode(NOW + 10, {
     code: "ACME",
     newCode: "zeno",
@@ -1162,7 +1175,7 @@ it("refuses every new method on an object whose role does not serve it", async (
   ).rejects.toThrow(/is a project method/);
 
   // A project object refuses the new directory calls.
-  for (const run of [
+  const directoryCalls: ((object: Projects) => Promise<DirectoryAnswer>)[] = [
     (object: Projects) => object.listProjects({ includeArchived: true }),
     (object: Projects) => object.ensureGeneralProject(NOW, { requestId: uuid() }),
     (object: Projects) =>
@@ -1172,7 +1185,9 @@ it("refuses every new method on an object whose role does not serve it", async (
     (object: Projects) =>
       object.renameProjectCode(NOW, { code: "ACME", newCode: "ZENO", requestId: uuid() }),
     (object: Projects) => object.resolve({ code: "ACME" }),
-  ])
+  ];
+
+  for (const run of directoryCalls)
     await expect(call(projectObjectName("ACME"), run)).rejects.toThrow(/is a directory method/);
 
   // An object with no name has no role, so every new method refuses before reading a body.
