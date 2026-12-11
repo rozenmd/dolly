@@ -18,13 +18,17 @@
  * the web app's `POST /api/sessions` still goes through `startSession`, which hosts its session in
  * `owner` — so a value here is written by that path or by a test, and by nothing else.
  *
- * It is read by three `owner` checks, and by nothing else:
+ * It is read by four `owner` checks, and by nothing else:
  *
  * - the facts push (`Agent.sessionFacts`): a push is accepted when its id has a `home:` naming its
- *   own object and either a recorded parent or this record;
+ *   own object and either a recorded parent or this record; and this record is what tells the push
+ *   that the session has no parent, so the workspace its row states is its own
+ *   (`SessionFacts.ownWorkspace`);
  * - the publication step (`Agent.publishRemote`): a parentless session is published by its creator,
  *   because no parent's registry holds it;
- * - the origin walk (`Agent.hostedFrom`): a parentless session's origin is the one recorded here.
+ * - the origin walk (`Agent.hostedFrom`): a parentless session's origin is the one recorded here;
+ * - the row origin (`Agent.rowOrigin`): a parentless session's row keeps the workspace it states,
+ *   because this record says no parent decides it (`RowOrigin.ownWorkspace`).
  *
  * `owner` trusts this record rather than the caller for the same reason it trusts `child-parent:`:
  * Durable Object RPC carries no caller identity. It is `owner`'s own storage, written only by
