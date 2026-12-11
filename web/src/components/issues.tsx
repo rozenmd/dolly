@@ -7,6 +7,7 @@ import {
   mergeIssues,
   projectChoices,
   projectName,
+  projectNeedsYou,
   readIssuePage,
   readNeedsYou,
   readProjects,
@@ -101,7 +102,11 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         let error = "";
 
         try {
-          count = await readNeedsYou(listed.projects, controller.signal);
+          // Every project's count in the list answer is one request; only an older directory
+          // without counts pays for the one-row pages.
+          count =
+            projectNeedsYou(listed.projects) ??
+            (await readNeedsYou(listed.projects, controller.signal));
         } catch (cause) {
           if (!controller.signal.aborted)
             error = message(cause, "Could not count the issues that need you.");
