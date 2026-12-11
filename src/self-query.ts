@@ -849,6 +849,64 @@ function parseTime(value: string) {
   return /^\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
 }
 
+/**
+ * One hit as `search_sessions` serves it, whichever index answered it. `attached` is omitted for a
+ * hit from a search object: the repositories that session attached are not visible to `owner` for
+ * such a session (the row it pushes carries the primary one only), so the primary repository alone
+ * must not claim its text is public — which is why such a hit's visibility is always "unknown".
+ */
+type SearchAnswerHit = {
+  session: string;
+  title: string;
+  repository: string | null;
+  attached?: string[];
+  visibility: Visibility;
+  kind: SessionKind;
+  entry: number;
+  role: IndexHit["role"];
+  tool?: string;
+  at: string | null;
+  snippet: string;
+};
+
+/** A hit with the time the fusion's last tie-break sorts by; `at` is the same time, formatted. */
+type RankedHit = { hit: SearchAnswerHit; time: number | undefined };
+
+/**
+ * Ask the search objects, one answer per object. The provider is contracted never to throw (a
+ * failed source is reported as `partial`); this keeps one that breaks that from failing the whole
+ * tool call, whose hits from this object's own index are still an answer.
+ */
+async function askHomed(
+  homedSearch: NonNullable<SelfQueryDeps["homedSearch"]>,
+  filter: HomedSearchFilter,
+): Promise<readonly HomedSearchSource[] | undefined> {
+  try {
+    return await homedSearch(filter);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Why a merged answer's total is only a floor: repository and kind are applied after the merge. */
+const FILTERED_TOTAL_NOTE =
+  "repository and kind are applied to the merged hits from each session's row, so total counts only the matches this merge could check: it is a floor, and a later page may find more.";
+
+/** Why a merged answer is short: a source did not answer in full. */
+const FAILED_SOURCE_NOTE =
+  "At least one search object did not answer this query in full, so some of its hits are missing and total is a floor.";
+
+/** Why a request past the merge depth answers from this object's index alone. */
+const DEPTH_NOTE = `Merged results stop at ${MERGE_DEPTH} hits, the most one search object answers at once: past that depth this answers from this object's own index only.`;
+
+/** Why a page lost its lowest-ranked hits. */
+const CAP_NOTE =
+  "The answer passed its character cap, so its lowest-ranked hits were dropped; nextOffset resumes after the last one kept.";
+
+/** What `indexedThrough` and `backfillComplete` do not cover once a search object answered. */
+const INDEXED_NOTE =
+  "indexedThrough and backfillComplete describe this object's own index only: hits a search object answered are not counted in them.";
+
 async function searchSessions(
   request: Extract<SelfQueryRequest, { action: "search_sessions" }>,
   deps: SelfQueryDeps,
