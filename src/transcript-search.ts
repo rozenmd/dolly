@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
 import {
+  MAX_PARTS_LOOKUPS,
   MAX_PUSH_PARTS,
   MAX_PUSH_UNITS,
   MAX_QUERY_ANSWER_CHARS,
@@ -10,12 +11,16 @@ import {
   SEARCH_NAME_RULE,
   SEARCH_SCHEMA_VERSION,
   SearchForgetInput,
+  SearchPartsInput,
   SearchPushInput,
   SearchQueryInput,
   isSearchObjectName,
   type SearchForget,
   type SearchForgetAnswer,
   type SearchHit,
+  type SearchPartText,
+  type SearchParts,
+  type SearchPartsAnswer,
   type SearchPush,
   type SearchPushAnswer,
   type SearchQuery,
@@ -77,19 +82,23 @@ import {
  * by MAX_QUERY_ANSWER_CHARS, and the caller runs that same check on the part's stored text before it
  * shows a snippet. The snippet alone cannot answer it (its «» marks split a secret, and its clip can
  * cut one), so the caller reads the text it needs by the key the hit carries (`session` and `seq`,
- * unique per stored part) — a bounded per-part lookup is the caller step's to add, and no hit can
- * leave here more than a snippet until it does. The shard never decides that a hit is safe.
+ * unique per stored part) — that read is `parts` below, one session and exact sequences, still
+ * bounded and still read-only. Nothing calls it yet: no hit can leave here as more than a snippet,
+ * and a caller that cannot read the whole part withholds the snippet instead of guessing.
  *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
- * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run
- * different versions. Nothing calls this class yet, so no traffic crosses that gap today: the
- * class, its binding and its tables are inert until the feed and the query path arrive. They are
- * still built for it — every answer is plain JSON with room for optional fields, an unknown field
- * in an answer is meant to be ignored, and a later schema version only adds — so that when the
- * callers do arrive, an older writer and a newer shard keep answering each other. `push`'s
- * contiguous-run refusal is the first of those additions: it is an optional `error` on the answer
- * rather than a new answer type, so an older reader of a push answer sees the no-write answer it
- * already handles and retries from the watermark (search-shard.ts states both directions).
+ * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run different
+ * versions. Nothing calls this class yet, so no traffic crosses that gap today: the class, its
+ * binding and its tables are inert until the feed and the query path arrive. They are still built
+ * for it — every answer is plain JSON with room for optional fields, an unknown field in an answer
+ * is meant to be ignored, and a later schema version only adds — so that when the callers do
+ * arrive, an older writer and a newer shard keep answering each other. `push`'s contiguous-run
+ * refusal is the first of those additions: it is an optional `error` on the answer rather than a new
+ * answer type, so an older reader of a push answer sees the no-write answer it already handles and
+ * retries from the watermark (search-shard.ts states both directions). `parts` is the one addition a
+ * shard can be too old for at all: an object built before it has no such method and rejects the
+ * call, which the future caller treats as "snippet withheld" — a read that failed proves nothing
+ * about the text, so the text is not shown. Nothing is built for that direction here.
  */
 
 /** The meta key holding the schema version the tables are at. */
@@ -226,6 +235,20 @@ function queryFailures(value: SearchQuery) {
       : "",
     Option.isNone(Schema.decodeUnknownOption(fields.limit)(value?.limit)) ? "limit" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.offset)(value?.offset)) ? "offset" : "",
+  ].filter((name) => name !== "");
+
+  return failed.length > 0 ? failed.join(", ") : "unknown";
+}
+
+/** Which fields of a parts read fail their own schema: names only, never a sequence list. */
+function partsFailures(value: SearchParts) {
+  const fields = SearchPartsInput.fields;
+
+  const failed = [
+    // A call with nothing at all has none of these fields; reading one must not throw a TypeError
+    // out of the refusal path.
+    Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.seqs)(value?.seqs)) ? "seqs" : "",
   ].filter((name) => name !== "");
 
   return failed.length > 0 ? failed.join(", ") : "unknown";
@@ -725,6 +748,131 @@ export class TranscriptSearch extends DurableObject<Env> {
     });
 
     return { total, hits };
+  }
+
+  /**
+   * Read back the stored text of whole parts by their key, for the caller that has to mask a hit's
+   * snippet with the secrets it holds now.
+   *
+   * A hit names its part (`session` and `seq`) but carries only a clipped, «»-marked snippet. The
+   * text stored here was redacted when it was pushed, and a secret configured since then is in it
+   * but not in that redaction pass; only `owner` holds the current list, so only `owner` can decide
+   * whether a snippet may be shown — and it needs the WHOLE part, because «» marks split a secret
+   * and a clip can cut one. This is that read: each requested part of one session, exactly as it
+   * was pushed, and nothing else.
+   *
+   * Read-only: no row, counter, watermark or `updated_at` moves. Like `query` and `stats` it does
+   * create the tables if this is the first call an instance ever makes (lazy DDL, as every read
+   * does); it stores nothing and counts nothing. It answers only the session it names — the key is
+   * `(session, seq)` and both come from the call — and it takes exact sequences, never a pattern or
+   * a range, because `seqs` is decoded as an array of non-negative integers.
+   *
+   * Bounds: at most MAX_PARTS_LOOKUPS sequences, and at most MAX_QUERY_ANSWER_CHARS of JSON in the
+   * answer. A read that would pass the size bound keeps the parts that fit — whole parts only, in
+   * ascending `seq` order; a text is never clipped, because a clipped part cannot be checked for a
+   * secret — and sets `partial`, so a caller asks for the rest in a smaller batch. A part that does
+   * not exist is simply absent, and is not `partial`: it would never fit either.
+   *
+   * An invalid input is answered, not thrown (`parts` is how a caller learns to withhold a snippet,
+   * so a malformed read must itself come back as a value it can act on). A misnamed object still
+   * throws, as it does for every method: that is not a caller's mistake about the request but a
+   * place that was never a shard.
+   *
+   * NOTHING CALLS THIS YET: `owner` gains no key and no call from this file. The merging step is
+   * later, and it is the step that withholds a snippet whose part it could not read — including on
+   * a shard older than this method, which rejects the call (search-shard.ts's version skew note).
+   */
+  async parts(value: SearchParts): Promise<SearchPartsAnswer> {
+    this.shard();
+
+    // The count is a schema bound too (SearchPartsInput), but it is checked here first so the
+    // refusal can name the limit a caller must respect rather than only the field.
+    const asked = Array.isArray(value?.seqs) ? value.seqs : [];
+
+    if (asked.length > MAX_PARTS_LOOKUPS)
+      return {
+        parts: [],
+        error: `A parts read takes at most ${MAX_PARTS_LOOKUPS} seqs; this one asked for ${asked.length}.`,
+      };
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SearchPartsInput)(value));
+
+    if (input === undefined) return { parts: [], error: `Invalid parts (${partsFailures(value)})` };
+
+    const session = parsePublicId(input.session);
+
+    if (session === undefined)
+      return {
+        parts: [],
+        error: `session is not a public session id: ${JSON.stringify(input.session)}`,
+      };
+
+    // One entry per distinct sequence, in ascending order: a repeat would only spend the answer's
+    // budget on the same text twice, and the order makes what did not come back easy to diff.
+    const seqs = [...new Set(input.seqs)].sort((left, right) => left - right);
+
+    if (!seqs.length) return { parts: [] };
+
+    this.schema();
+
+    return this.partsAnswer(this.storedParts(session, seqs));
+  }
+
+  /**
+   * The requested parts of one session, read by the unique `(session, seq)` key.
+   *
+   * One statement over at most MAX_PARTS_LOOKUPS exact sequences: the planner seeks
+   * `sqlite_autoindex_app_search_text_1`, the index the `UNIQUE (session, seq)` constraint creates,
+   * once per value (`session = ? AND seq = ?`), so this reads the requested rows and nothing else —
+   * no table scan, no scan of the session's stream, and no LIKE or range to widen the key. Rows come
+   * back in `seq` order.
+   */
+  private storedParts(session: string, seqs: readonly number[]) {
+    const placeholders = seqs.map(() => "?").join(", ");
+
+    return this.ctx.storage.sql
+      .exec<{ seq: number; text: string }>(
+        `SELECT seq, text FROM app_search_text
+         WHERE session = ? AND seq IN (${placeholders})
+         ORDER BY seq`,
+        session,
+        ...seqs,
+      )
+      .toArray();
+  }
+
+  /**
+   * What a read answers: at most MAX_QUERY_ANSWER_CHARS of JSON, keeping whole parts from the front
+   * of the ascending list and setting `partial` when one did not fit. The flag's own cost is
+   * reserved up front, so setting it can never take the answer past the bound. No part is ever
+   * clipped to fit: a caller checks the text for secrets, and half a secret does not match, so a
+   * part that does not fit is left out entirely and its snippet is withheld by the caller.
+   */
+  private partsAnswer(rows: readonly { seq: number; text: string }[]): SearchPartsAnswer {
+    const answer: SearchPartsAnswer = { parts: [] };
+    const kept: SearchPartText[] = [];
+
+    // The budget starts from the serialization the answer would have if it were cut, `partial` and
+    // all, so a cut answer is bounded exactly rather than bounded by luck.
+    let used = JSON.stringify({ parts: [], partial: true }).length;
+
+    for (const row of rows) {
+      const part: SearchPartText = { seq: row.seq, text: row.text };
+      // One hit's cost, counted once: the +1 is the comma before it.
+      const cost = JSON.stringify(part).length + 1;
+
+      if (used + cost > MAX_QUERY_ANSWER_CHARS) {
+        answer.partial = true;
+        break;
+      }
+
+      kept.push(part);
+      used += cost;
+    }
+
+    answer.parts = kept;
+
+    return answer;
   }
 
   /**

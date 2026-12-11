@@ -3,16 +3,19 @@ import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 import {
+  MAX_PARTS_LOOKUPS,
   MAX_PUSH_PARTS,
   MAX_PUSH_UNITS,
   MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
   SEARCH_SCHEMA_VERSION,
   SearchForgetAnswerSchema,
+  SearchPartsAnswerSchema,
   SearchPushAnswerSchema,
   SearchQueryAnswerSchema,
   SearchStatsAnswerSchema,
   type SearchPart,
+  type SearchParts,
   type SearchPush,
   type SearchQuery,
 } from "../src/search-shard";
@@ -31,6 +34,7 @@ const shard = (name = "search-0") => env.SEARCH.getByName(name);
 
 const decodePush = Schema.decodeUnknownSync(SearchPushAnswerSchema);
 const decodeQuery = Schema.decodeUnknownSync(SearchQueryAnswerSchema);
+const decodeParts = Schema.decodeUnknownSync(SearchPartsAnswerSchema);
 const decodeForget = Schema.decodeUnknownSync(SearchForgetAnswerSchema);
 const decodeStats = Schema.decodeUnknownSync(SearchStatsAnswerSchema);
 
@@ -65,6 +69,15 @@ async function push(value: SearchPush, name = "search-0") {
 
 async function search(match: string, extra: Partial<SearchQuery> = {}, name = "search-0") {
   return decodeQuery(await shard(name).query({ match, limit: 10, offset: 0, ...extra }));
+}
+
+/**
+ * One read of whole parts by key, through the same RPC surface and storage: the lookup a caller of
+ * `query` makes before it shows a hit's snippet, decoded with the contract so a drifting field fails
+ * here.
+ */
+async function readParts(value: SearchParts, name = "search-0") {
+  return decodeParts(await shard(name).parts(value));
 }
 
 async function forget(session: string, name = "search-0") {
@@ -811,6 +824,200 @@ it("names each hit's part exactly, so a caller can read the text it must mask", 
     expect(same[0]).toMatchObject({ entry: hit.entry, role: "assistant", tool: "schedule_prompt" });
     expect(same[0]!.text).toContain("albatross");
   }
+});
+
+it("reads back whole parts by key, one session only, and writes nothing", async () => {
+  await store(alpha, [
+    part(1, "The albatross colony census began", { entry: 1, at: AT }),
+    part(2, "albatross albatross nests counted", { entry: 2, role: "assistant", at: AT + 60_000 }),
+    part(3, 'schedule_prompt {"prompt":"count the nests"}', {
+      entry: 2,
+      role: "assistant",
+      kind: "toolCall",
+      tool: "schedule_prompt",
+      at: AT + 60_000,
+    }),
+  ]);
+  // The same first sequence under another session: a read must never cross the two.
+  await store(beta, [part(1, "The pangolin rollout is staged", { entry: 1, at: AT })]);
+
+  const before = { stats: await stats(), sessions: await sessionRows(), rows: await storedRows() };
+
+  // The purpose of the read: a hit names its part by (session, seq), and that key resolves to the
+  // whole stored text the snippet only showed a window of — checked here exactly as a caller that
+  // masks a snippet would check it.
+  const [hit] = (await search("census", { session: alpha })).hits;
+
+  expect(hit).toMatchObject({ session: alpha, seq: 1 });
+  expect((await readParts({ session: hit!.session, seqs: [hit!.seq] })).parts).toEqual([
+    { seq: 1, text: "The albatross colony census began" },
+  ]);
+
+  // A round trip in the other request order: parts come back ascending by seq, whole and exact.
+  expect(await readParts({ session: alpha, seqs: [3, 1] })).toEqual({
+    parts: [
+      { seq: 1, text: "The albatross colony census began" },
+      { seq: 3, text: 'schedule_prompt {"prompt":"count the nests"}' },
+    ],
+  });
+
+  // A repeated sequence comes back once, not twice: the answer's budget is spent once per part.
+  expect(await readParts({ session: alpha, seqs: [2, 2, 1] })).toEqual({
+    parts: [
+      { seq: 1, text: "The albatross colony census began" },
+      { seq: 2, text: "albatross albatross nests counted" },
+    ],
+  });
+
+  // A sequence that is not stored is absent: not an error, not a failed call, not `partial`.
+  expect(await readParts({ session: alpha, seqs: [1, 99] })).toEqual({
+    parts: [{ seq: 1, text: "The albatross colony census began" }],
+  });
+  expect(await readParts({ session: alpha, seqs: [99] })).toEqual({ parts: [] });
+
+  // A session with nothing stored, and a request with no sequences, are empty answers.
+  expect(await readParts({ session: gamma, seqs: [1, 2] })).toEqual({ parts: [] });
+  expect(await readParts({ session: alpha, seqs: [] })).toEqual({ parts: [] });
+
+  // Another session's parts are never returned: sequence 1 exists under both ids with different
+  // text, and each read answers only the session it names — canonicalised, as a push stores it.
+  expect(await readParts({ session: alpha.toUpperCase(), seqs: [1] })).toEqual({
+    parts: [{ seq: 1, text: "The albatross colony census began" }],
+  });
+  expect(await readParts({ session: beta, seqs: [1, 2] })).toEqual({
+    parts: [{ seq: 1, text: "The pangolin rollout is staged" }],
+  });
+
+  // Read-only: no row, counter, watermark or `updated_at` moved, so none of the answers above wrote
+  // anything, and the index still agrees with the table it indexes.
+  expect(await stats()).toEqual(before.stats);
+  expect(await sessionRows()).toEqual(before.sessions);
+  expect(await storedRows()).toEqual(before.rows);
+  await integrityCheck();
+});
+
+it("caps one read at its sequence count, naming the limit instead of failing", async () => {
+  const wave = Array.from({ length: MAX_PARTS_LOOKUPS }, (_, index) =>
+    part(index + 1, `albatross note ${index + 1}`, { entry: index + 1 }),
+  );
+
+  await store(alpha, wave);
+
+  // Exactly the cap, with short texts so the size bound has room for all of them: every one comes
+  // back whole, in order, with no `partial`.
+  const all = await readParts({ session: alpha, seqs: wave.map((one) => one.seq) });
+
+  expect(all).toEqual({ parts: wave.map((one) => ({ seq: one.seq, text: one.text })) });
+
+  // One more is refused as an error value naming the limit: the call still succeeds, so a caller
+  // learns it must ask in two batches rather than seeing a failed RPC.
+  const tooMany = await readParts({
+    session: alpha,
+    seqs: Array.from({ length: MAX_PARTS_LOOKUPS + 1 }, (_, index) => index + 1),
+  });
+
+  expect(tooMany).toEqual({
+    parts: [],
+    error: expect.stringContaining(`at most ${MAX_PARTS_LOOKUPS} seqs`),
+  });
+  expect(tooMany).not.toHaveProperty("partial");
+
+  // The refusal read nothing and wrote nothing.
+  expect(await stats()).toMatchObject({ sessions: 1, rows: MAX_PARTS_LOOKUPS });
+});
+
+it("bounds a read by its answer size, keeping whole parts and saying it was cut", async () => {
+  // Three long parts in one push (within the push's unit budget), each far too big to sit beside
+  // another in a 40,000-character answer.
+  const texts = ["first", "second", "third"].map((word) => `${word} ${"note ".repeat(4_000)}`);
+
+  await store(
+    alpha,
+    texts.map((text, index) => part(index + 1, text, { entry: index + 1 })),
+  );
+
+  const answer = await readParts({ session: alpha, seqs: [1, 2, 3] });
+
+  expect(answer.partial).toBe(true);
+  expect(answer.parts.length).toBeGreaterThan(0);
+  expect(answer.parts.length).toBeLessThan(3);
+  expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+
+  // What did come back is the whole stored text, never a clipped one: a caller checks it for a
+  // secret configured since it was pushed, and half a secret does not match.
+  for (const one of answer.parts) expect(one.text).toBe(texts[one.seq - 1]);
+
+  // The rest is one read away, one at a time: what an answer is missing is what to ask again for.
+  const missing = [1, 2, 3].filter((seq) => !answer.parts.some((one) => one.seq === seq));
+
+  expect(missing.length).toBeGreaterThan(0);
+
+  for (const seq of missing)
+    expect(await readParts({ session: alpha, seqs: [seq] })).toEqual({
+      parts: [{ seq, text: texts[seq - 1] }],
+    });
+
+  // A part larger than the whole budget cannot be read back at all: the answer says it was cut and
+  // carries nothing, rather than throwing or returning a piece — so a caller withholds that hit's
+  // snippet, which is safe.
+  const huge = "a".repeat(MAX_QUERY_ANSWER_CHARS + 1);
+
+  await store(beta, [part(1, huge)]);
+
+  expect(await readParts({ session: beta, seqs: [1] })).toEqual({ parts: [], partial: true });
+});
+
+it("answers an invalid read as an error value rather than failing the call", async () => {
+  await store(alpha, [part(1, "albatross census")]);
+
+  // SAFETY: the call carries no argument at all; the boundary must answer, not throw.
+  const nothing = undefined as never;
+
+  expect(await readParts(nothing)).toEqual({
+    parts: [],
+    error: expect.stringContaining("Invalid parts (session, seqs)"),
+  });
+
+  // A session that could not name a session is answered the way a query answers one.
+  expect(await readParts({ session: "owner", seqs: [1] })).toEqual({
+    parts: [],
+    error: expect.stringContaining("public session id"),
+  });
+
+  // Sequences are integers, never a pattern or a range: a string that would mean "1-3" is refused,
+  // not interpreted, and so is anything below zero, not whole, or not a number at all.
+  // SAFETY: seqs is a list of non-negative integers in the contract; these stand in to prove the
+  // boundary refuses a pattern, a fractional number, a negative one and a non-number.
+  for (const seqs of ["1-3", "1,2", ["1", "2"], [1, 2.5], [-1], [Number.NaN], [{}]] as never[]) {
+    expect(await readParts({ session: alpha, seqs })).toEqual({
+      parts: [],
+      error: expect.stringContaining("seqs"),
+    });
+  }
+
+  // A session of the wrong type is refused by the same boundary, not read as a number.
+  // SAFETY: a session is a string; a number stands in to prove the boundary refuses it.
+  expect(await readParts({ session: 7, seqs: [1] } as never)).toEqual({
+    parts: [],
+    error: expect.stringContaining("session"),
+  });
+
+  // Every refusal was an answer, not a failure: the part is still there for the valid read.
+  expect(await readParts({ session: alpha, seqs: [1] })).toEqual({
+    parts: [{ seq: 1, text: "albatross census" }],
+  });
+});
+
+it("refuses a parts read on an object that is not a shard", async () => {
+  expect(await refusal(shard("owner").parts({ session: alpha, seqs: [1] }))).toMatch(
+    /Not a search object/,
+  );
+
+  const nameless = env.SEARCH.get(env.SEARCH.newUniqueId());
+
+  expect(await refusal(nameless.parts({ session: alpha, seqs: [1] }))).toMatch(
+    /Not a search object/,
+  );
 });
 
 it("reports the same total at every paging boundary", async () => {
