@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useState } from "react";
+import { XMarkIcon } from "@heroicons/react/16/solid";
+import {
+  ISSUE_STATUSES,
+  STATUS_TITLES,
+  addIssueComment,
+  changeIssueStatus,
+  parseIssueKey,
+  readIssueThread,
+  type IssueStatus,
+  type IssueThread,
+} from "../lib/issues";
+import { ago } from "../lib/time";
+import { IconButton } from "./ui";
+
+function errorText(cause: unknown, fallback: string) {
+  return cause instanceof Error && cause.message ? cause.message : fallback;
+}
+
+/**
+ * One issue beside the list (or as the whole page on a phone): its thread, a status move and the
+ * comment that move to `needs you` needs. Writes are optimistic and roll back to the exact thread
+ * the panel showed before, so a failed request never leaves a status the server did not take.
+ */
+export function IssueDetail({
+  issueKey,
+  onChanged,
+  onClose,
+}: {
+  issueKey: string;
+  /** A write landed: the list and the sidebar count can refetch. */
+  onChanged: () => void;
+  onClose: () => void;
+}) {
+  const [thread, setThread] = useState<IssueThread | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [comment, setComment] = useState("");
+  const [statusBusy, setStatusBusy] = useState<IssueStatus | null>(null);
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [statusError, setStatusError] = useState("");
+  const [commentError, setCommentError] = useState("");
+  const [reloadVersion, setReloadVersion] = useState(0);
+  const parsed = parseIssueKey(issueKey);
+
+  const load = useCallback(
+    async (signal: AbortSignal) => {
+      const target = parseIssueKey(issueKey);
+
+      if (!target) {
+        setLoading(false);
+
+        return;
+      }
+
+      try {
+        const next = await readIssueThread(target.code, target.number, signal);
+
+        if (!signal.aborted) setThread(next);
+      } catch (cause) {
+        if (!signal.aborted) setError(errorText(cause, "Could not read this issue."));
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    },
+    [issueKey],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    setThread(null);
+    setLoading(true);
+    setError("");
+    void load(controller.signal);
+
+    return () => controller.abort();
+  }, [load, reloadVersion]);
+
+  const move = async (status: IssueStatus) => {
+    if (!thread || !parsed || thread.issue.status === status) return;
+
+    const text = comment.trim();
+
+    if (status === "needs you" && !text) {
+      setStatusError("Add a comment to move this issue to Needs you.");
+
+      return;
+    }
+
+    const before = thread;
+
+    setStatusBusy(status);
+    setStatusError("");
+    setThread({ ...thread, issue: { ...thread.issue, status } });
+
+    try {
+      const next = await changeIssueStatus(parsed.code, parsed.number, status, text || undefined);
+
+      setThread(next);
+      setComment("");
+      onChanged();
+    } catch (cause) {
+      setThread(before);
+      setStatusError(errorText(cause, "Could not move this issue."));
+    } finally {
+      setStatusBusy(null);
+    }
+  };
+
+  const send = async () => {
+    if (!thread || !parsed) return;
+
+    const text = comment.trim();
+
+    if (!text) return;
+
+    setCommentBusy(true);
+    setCommentError("");
+
+    try {
+      const next = await addIssueComment(parsed.code, parsed.number, text);
+
+      setThread(next);
+      setComment("");
+      onChanged();
+    } catch (cause) {
+      setCommentError(errorText(cause, "Could not add the comment."));
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  if (!parsed) {
+    return (
+      <aside className="issue-detail" aria-label="Issue detail">
+        <div className="issue-detail-header">
+          <span className="issue-key">Issue</span>
+          <IconButton label="Close issue" onClick={onClose}>
+            <XMarkIcon />
+          </IconButton>
+        </div>
+        <p className="inline-alert">That issue address is not valid. Use a key like ACME-12.</p>
+      </aside>
+    );
+  }
+
+  return (
+    <aside className="issue-detail" aria-label={`Issue ${issueKey}`}>
+      <div className="issue-detail-header">
+        <div className="issue-detail-heading">
+          <span className="issue-key">{thread?.issue.key ?? issueKey}</span>
+          <h2>{thread?.issue.title ?? "Loading issue"}</h2>
+        </div>
+        <IconButton label="Close issue" onClick={onClose}>
+          <XMarkIcon />
+        </IconButton>
+      </div>
+
+      {error ? (
+        <div className="inline-alert" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setReloadVersion((held) => held + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      ) : loading || !thread ? (
+        <div className="issue-detail-skeleton" aria-label="Loading issue">
+          <span />
+          <span />
+          <span />
+        </div>
+      ) : (
+        <>
+          {thread.issue.description && (
+            <p className="issue-description">{thread.issue.description}</p>
+          )}
+
+          <div className="issue-status" role="group" aria-label="Status">
+            {ISSUE_STATUSES.map((status) => (
+              <button
+                key={status}
+                type="button"
+                className={`issue-status-button ${thread.issue.status === status ? "active" : ""}`}
+                aria-pressed={thread.issue.status === status}
+                disabled={statusBusy !== null}
+                onClick={() => void move(status)}
+              >
+                {STATUS_TITLES[status]}
+              </button>
+            ))}
+          </div>
+
+          {statusError && (
+            <p className="inline-alert" role="alert">
+              {statusError}
+            </p>
+          )}
+
+          {thread.pulls.length > 0 && (
+            <section className="issue-pulls" aria-label="Linked pull requests">
+              <h3>Pull requests</h3>
+              <ul>
+                {thread.pulls.map((pull) => (
+                  <li key={`${pull.repository}#${pull.number}`}>
+                    <a
+                      href={pull.url ?? `https://github.com/${pull.repository}/pull/${pull.number}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {pull.repository}#{pull.number}
+                    </a>
+                    {pull.title && <span className="issue-pull-title">{pull.title}</span>}
+                    {pull.state && <span className="issue-pull-state">{pull.state}</span>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <section className="issue-comments" aria-label="Comments">
+            <h3>Comments</h3>
+            {thread.comments.length === 0 ? (
+              <p className="issue-comments-empty">No comments yet.</p>
+            ) : (
+              <ol>
+                {thread.comments.map((entry) => (
+                  <li key={entry.id} className="issue-comment">
+                    <div className="issue-comment-meta">
+                      <span>
+                        {entry.authorTitle
+                          ? `${entry.author} · ${entry.authorTitle}`
+                          : entry.author}
+                      </span>
+                      <time dateTime={new Date(entry.createdAt).toISOString()}>
+                        {ago(entry.createdAt)}
+                      </time>
+                    </div>
+                    <p>{entry.body}</p>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+
+          <div className="issue-comment-box">
+            <label className="sr-only" htmlFor="issue-comment">
+              Comment
+            </label>
+            <textarea
+              id="issue-comment"
+              aria-label="Comment"
+              placeholder={
+                thread.issue.status === "needs you"
+                  ? "Add a comment, or move this issue"
+                  : "Add a comment"
+              }
+              value={comment}
+              onChange={(event) => setComment(event.target.value)}
+            />
+            {commentError && (
+              <p className="inline-alert" role="alert">
+                {commentError}
+              </p>
+            )}
+            <button
+              type="button"
+              className="primary-button"
+              disabled={commentBusy || !comment.trim()}
+              onClick={() => void send()}
+            >
+              {commentBusy ? "Adding…" : "Add comment"}
+            </button>
+          </div>
+        </>
+      )}
+    </aside>
+  );
+}

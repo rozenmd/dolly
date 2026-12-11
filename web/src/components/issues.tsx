@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { ChevronRightIcon } from "@heroicons/react/16/solid";
 import {
@@ -202,14 +202,20 @@ function writeDoneOpen(open: boolean) {
 export function IssuesView({
   tracker,
   selected,
+  activeKey = "",
   refreshKey = 0,
+  detail,
   onRetry,
 }: {
   tracker: IssueTracker;
   /** The project code the URL names, or "" for all projects. */
   selected: string;
+  /** The issue the detail panel shows, so its list row reads as the current page. */
+  activeKey?: string;
   /** A write elsewhere bumped this; the list refetches without a skeleton over the rows. */
   refreshKey?: number;
+  /** The detail panel itself, when the address names one. */
+  detail?: ReactNode;
   onRetry: () => void;
 }) {
   const [view, setView] = useState<View>({ phase: "loading" });
@@ -367,52 +373,44 @@ export function IssuesView({
     writeDoneOpen(open);
   }
 
+  // The list and the panel share the page: beside each other on a desktop, the panel alone on a
+  // phone. Every state keeps the panel, including a list that failed or has not loaded yet.
+  const layout = (content: ReactNode) => (
+    <div className={`issues-view ${detail ? "issues-with-detail" : ""}`}>
+      <div className="issues-list-pane">{content}</div>
+      {detail}
+    </div>
+  );
+
   if (tracker.enabled === false)
-    return (
-      <div className="issues-view">
-        <div className="empty-state">
-          <p>The issue tracker is off</p>
-          <Link to="/settings/account" className="secondary-button">
-            Settings
-          </Link>
-        </div>
-      </div>
+    return layout(
+      <div className="empty-state">
+        <p>The issue tracker is off</p>
+        <Link to="/settings/account" className="secondary-button">
+          Settings
+        </Link>
+      </div>,
     );
 
   if (tracker.enabled === undefined)
-    return (
-      <div className="issues-view">
-        {tracker.error ? (
-          <IssueAlert message={tracker.error} onRetry={onRetry} />
-        ) : (
-          <IssueSkeleton />
-        )}
-      </div>
+    return layout(
+      tracker.error ? <IssueAlert message={tracker.error} onRetry={onRetry} /> : <IssueSkeleton />,
     );
 
-  if (view.phase === "loading")
-    return (
-      <div className="issues-view">
-        <IssueSkeleton />
-      </div>
-    );
+  if (view.phase === "loading") return layout(<IssueSkeleton />);
 
   if (view.phase === "error")
-    return (
-      <div className="issues-view">
-        <IssueAlert message={view.message} onRetry={() => setReloadVersion((held) => held + 1)} />
-      </div>
+    return layout(
+      <IssueAlert message={view.message} onRetry={() => setReloadVersion((held) => held + 1)} />,
     );
 
   const total = ISSUE_STATUSES.reduce((count, status) => count + view.sections[status].count, 0);
 
   if (total === 0)
-    return (
-      <div className="issues-view">
-        <div className="empty-state">
-          <p>No issues yet</p>
-        </div>
-      </div>
+    return layout(
+      <div className="empty-state">
+        <p>No issues yet</p>
+      </div>,
     );
 
   const now = Date.now();
@@ -429,6 +427,8 @@ export function IssuesView({
           issue={issue}
           projects={projects}
           showProject={effective === ""}
+          project={effective}
+          active={issue.key === activeKey}
           now={now}
         />
       ))}
@@ -504,30 +504,39 @@ export function IssuesView({
     );
   };
 
-  return (
-    <div className="issues-view">
-      <div className="issues-inner">{ISSUE_STATUSES.map(section)}</div>
-    </div>
-  );
+  return layout(<div className="issues-inner">{ISSUE_STATUSES.map(section)}</div>);
 }
 
 function IssueRow({
   issue,
   projects,
   showProject,
+  project,
+  active,
   now,
 }: {
   issue: Issue;
   projects: readonly Project[];
   showProject: boolean;
+  /** The filtered project the row's link keeps in the address, or "" for all projects. */
+  project: string;
+  active: boolean;
   now: number;
 }) {
   return (
-    <li className="issues-row">
-      <span className="issues-key">{issue.key}</span>
-      <span className="issues-title">{issue.title}</span>
-      {showProject && <span className="issues-project">{projectName(projects, issue.code)}</span>}
-      <span className="issues-time">{ago(issue.updatedAt, now)}</span>
+    <li>
+      <Link
+        className={`issues-row ${active ? "active" : ""}`}
+        to="/issues/$key"
+        params={{ key: issue.key }}
+        search={project ? { project } : {}}
+        aria-current={active ? "page" : undefined}
+      >
+        <span className="issues-key">{issue.key}</span>
+        <span className="issues-title">{issue.title}</span>
+        {showProject && <span className="issues-project">{projectName(projects, issue.code)}</span>}
+        <span className="issues-time">{ago(issue.updatedAt, now)}</span>
+      </Link>
     </li>
   );
 }

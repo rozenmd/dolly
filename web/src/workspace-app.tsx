@@ -13,6 +13,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { PinIcon, Sidebar } from "./components/sidebar";
 import { IssueProjectPicker, IssuesView, useIssueTracker } from "./components/issues";
+import { IssueDetail } from "./components/issue-detail";
 import { Composer, Conversation } from "./components/conversation";
 import { IconButton, Input, Modal, RepoBadge } from "./components/ui";
 import { TitleEditor, useTitleEdit } from "./components/title-editor";
@@ -167,8 +168,13 @@ export function WorkspaceApp() {
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
   // The Issues page has its own URL too, so the workspace behind it neither renders nor takes it.
   const issuesOpen = Boolean(useMatch({ from: "/_app/issues/", shouldThrow: false }));
+  const issueMatch = useMatch({ from: "/_app/issues/$key", shouldThrow: false });
+  const issueOpen = Boolean(issueMatch);
+  const issueKey = issueMatch?.params.key ?? "";
   const issuesSearch = useSearch({ from: "/_app/issues/", shouldThrow: false });
-  const atRoot = !feed && !issuesOpen && !routed && !params.workspaceId;
+  const issueSearch = useSearch({ from: "/_app/issues/$key", shouldThrow: false });
+  const issuesArea = issuesOpen || issueOpen;
+  const atRoot = !feed && !issuesArea && !routed && !params.workspaceId;
 
   const selected = nextSelection(
     sessionsReady ? sessions : undefined,
@@ -221,28 +227,29 @@ export function WorkspaceApp() {
   const phone = usePhone();
   // The tracker's switch, projects and `needs you` count: what the sidebar link and badge need.
   const tracker = useIssueTracker(connected, !phone || mobileOpen);
+  const [issuesRefresh, setIssuesRefresh] = useState(0);
+  const issuesSearchProject = issueOpen ? issueSearch?.project : issuesSearch?.project;
 
   const issuesProject =
-    issuesSearch?.project &&
-    tracker.projects.some((project) => project.code === issuesSearch.project)
-      ? issuesSearch.project
+    issuesSearchProject && tracker.projects.some((project) => project.code === issuesSearchProject)
+      ? issuesSearchProject
       : "";
   // Visiting the Issues page refreshes the count once, as the page's own rows load.
 
-  const visitedIssues = useRef(issuesOpen);
+  const visitedIssues = useRef(issuesArea);
 
   useEffect(() => {
-    if (issuesOpen && !visitedIssues.current) tracker.reload();
+    if (issuesArea && !visitedIssues.current) tracker.reload();
 
-    visitedIssues.current = issuesOpen;
-  }, [issuesOpen, tracker.reload]);
+    visitedIssues.current = issuesArea;
+  }, [issuesArea, tracker.reload]);
 
   const shownTitle = (item: { id: string; title: string }) =>
     pendingTitles[item.id]?.title ?? item.title;
 
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
-  const summaryShown = Boolean(session && !feed && !issuesOpen && summary.open);
+  const summaryShown = Boolean(session && !feed && !issuesArea && summary.open);
   // A thread opened beside the conversation, in the summary card, as { in: session, id: thread }.
   const [peek, setPeek] = useState<{ in: string; id: string }>();
   const peeking = summaryShown && !phone && peek?.in === selected ? peek.id : undefined;
@@ -403,7 +410,7 @@ export function WorkspaceApp() {
   const openId = session?.id;
 
   useEffect(() => {
-    if (openId && !feed && !issuesOpen) rememberOpenSession(openId);
+    if (openId && !feed && !issuesArea) rememberOpenSession(openId);
   }, [openId, feed]);
 
   useEffect(() => {
@@ -688,7 +695,7 @@ export function WorkspaceApp() {
   const attentionAt = session?.attention?.at;
 
   useEffect(() => {
-    if (!connected || feed || issuesOpen || !selected || attentionAt === undefined) return;
+    if (!connected || feed || issuesArea || !selected || attentionAt === undefined) return;
 
     updateSessions((current) =>
       current.map((item) => {
@@ -1066,7 +1073,7 @@ export function WorkspaceApp() {
     if (feed) return;
 
     // The Issues page keeps its URL too; the workspace does not render behind it.
-    if (issuesOpen) return;
+    if (issuesArea) return;
 
     if (!selected || !sessions.some((item) => item.id === selected)) return;
 
@@ -1714,7 +1721,7 @@ export function WorkspaceApp() {
   }
 
   const waitingForList = !sessionsReady && sessions.length === 0;
-  const showListRetry = !feed && !issuesOpen && sessions.length === 0 && listFailure?.retrying;
+  const showListRetry = !feed && !issuesArea && sessions.length === 0 && listFailure?.retrying;
   const sessionError = showListRetry ? "" : listFailure?.message;
   const feedback = error || streamError || sessionError || notice;
   // The one answer that is a missing feature, not a failure: a route a session hosted by its own
@@ -1779,7 +1786,7 @@ export function WorkspaceApp() {
           loading={waitingForList}
           open={mobileOpen}
           feed={feed}
-          issuesOpen={issuesOpen}
+          issuesOpen={issuesArea}
           issues={tracker.enabled ? { count: tracker.count } : undefined}
           onSelect={openWorkspace}
           onOpen={select}
@@ -1815,14 +1822,14 @@ export function WorkspaceApp() {
               >
                 <Bars3Icon />
               </IconButton>
-              {session && !feed && !issuesOpen && session.repository && (
+              {session && !feed && !issuesArea && session.repository && (
                 <>
                   <RepoBadge repository={session.repository} />
                   <span className="breadcrumb-repo">{session.repository}</span>
                   <ChevronRightIcon className="breadcrumb-chevron" />
                 </>
               )}
-              {session && !feed && !issuesOpen && parent && (
+              {session && !feed && !issuesArea && parent && (
                 <>
                   <button
                     type="button"
@@ -1835,7 +1842,7 @@ export function WorkspaceApp() {
                   <ChevronRightIcon className="breadcrumb-chevron" />
                 </>
               )}
-              {headerEditing && session && !feed && !issuesOpen ? (
+              {headerEditing && session && !feed && !issuesArea ? (
                 <TitleEditor
                   key={session.id}
                   className="header-title-editor"
@@ -1847,7 +1854,7 @@ export function WorkspaceApp() {
                 />
               ) : (
                 <h1>
-                  {issuesOpen
+                  {issuesArea
                     ? "Issues"
                     : feed
                       ? "Feed"
@@ -1926,7 +1933,7 @@ export function WorkspaceApp() {
           </header>
           <div className="content-layout">
             <div className="conversation-panel">
-              {session && !feed && !issuesOpen && workspace && (
+              {session && !feed && !issuesArea && workspace && (
                 <nav className="workspace-tabs" aria-label="Workspace sessions">
                   {tabs.map((tab) => {
                     // A spawned session open in the workspace lights the tab it was spawned from.
@@ -1960,7 +1967,7 @@ export function WorkspaceApp() {
                   </IconButton>
                 </nav>
               )}
-              {!issuesOpen && feedback && (
+              {!issuesArea && feedback && (
                 <p
                   className={`feedback ${alertFeedback ? "error-text" : ""}`}
                   role={alertFeedback ? "alert" : "status"}
@@ -1968,8 +1975,31 @@ export function WorkspaceApp() {
                   {feedback}
                 </p>
               )}
-              {issuesOpen ? (
-                <IssuesView tracker={tracker} selected={issuesProject} onRetry={tracker.reload} />
+              {issuesArea ? (
+                <IssuesView
+                  tracker={tracker}
+                  selected={issuesProject}
+                  activeKey={issueOpen ? issueKey : ""}
+                  refreshKey={issuesRefresh}
+                  detail={
+                    issueOpen ? (
+                      <IssueDetail
+                        issueKey={issueKey}
+                        onChanged={() => {
+                          setIssuesRefresh((held) => held + 1);
+                          tracker.reload();
+                        }}
+                        onClose={() =>
+                          void navigate({
+                            to: "/issues",
+                            search: issuesProject ? { project: issuesProject } : {},
+                          })
+                        }
+                      />
+                    ) : undefined
+                  }
+                  onRetry={tracker.reload}
+                />
               ) : feed ? (
                 <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
               ) : session ? (
@@ -2139,7 +2169,7 @@ export function WorkspaceApp() {
           />
         )}
       </div>
-      {!feed && !issuesOpen && session && <SessionImagePreview />}
+      {!feed && !issuesArea && session && <SessionImagePreview />}
     </>
   );
 }

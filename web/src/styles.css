@@ -2194,6 +2194,207 @@ code.summary-label {
   height: 40px;
   padding: 0 8px;
   border-top: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+.issues-row:hover,
+.issues-row.active {
+  background: var(--surface-hover);
+}
+/* The list and the detail panel share the width on a desktop, and the panel is the page below it. */
+.issues-view.issues-with-detail {
+  flex-direction: row;
+  padding: 0;
+  overflow: hidden;
+}
+.issues-list-pane {
+  min-width: 0;
+}
+.issues-with-detail .issues-list-pane {
+  flex: 1;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+}
+.issue-detail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 18px;
+  width: 440px;
+  min-height: 0;
+  padding: 24px;
+  border-left: 1px solid var(--line);
+  overflow-y: auto;
+}
+.issue-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.issue-detail-heading {
+  min-width: 0;
+}
+.issue-detail-heading h2 {
+  margin: 4px 0 0;
+  font-size: 20px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.issue-detail .issue-key {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.issue-description {
+  margin: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.issue-status-button {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+}
+.issue-status-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.issue-status-button.active {
+  border-color: var(--blue);
+  background: rgb(59 130 246 / 15%);
+  color: var(--text);
+}
+.issue-status-button:disabled {
+  opacity: 0.6;
+}
+.issue-pulls h3,
+.issue-comments h3 {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.issue-pulls ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.issue-pulls a {
+  color: var(--blue);
+  text-decoration: none;
+}
+.issue-pull-title {
+  display: block;
+  color: var(--text);
+  font-size: 13px;
+}
+.issue-pull-state {
+  color: var(--muted);
+  font-size: 12px;
+}
+.issue-comments ol {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.issue-comment {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.issue-comment:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.issue-comment-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.issue-comment p {
+  margin: 4px 0 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-comments-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.issue-comment-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+.issue-comment-box textarea {
+  min-height: 88px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+.issue-comment-box textarea:focus-visible {
+  border-color: var(--blue);
+  outline: none;
+}
+.issue-comment-box .primary-button {
+  align-self: flex-end;
+}
+.issue-detail .inline-alert {
+  margin: 0;
+}
+.issue-detail-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.issue-detail-skeleton span {
+  height: 16px;
+  border-radius: 6px;
+  background: var(--surface);
+}
+.issue-detail-skeleton span:nth-child(1) {
+  width: 72%;
+}
+.issue-detail-skeleton span:nth-child(2) {
+  width: 100%;
+}
+.issue-detail-skeleton span:nth-child(3) {
+  width: 54%;
+}
+@media (max-width: 959px) {
+  .issues-with-detail .issues-list-pane {
+    display: none;
+  }
+  .issue-detail {
+    width: 100%;
+    border-left: 0;
+  }
 }
 .issues-key {
   grid-area: key;
@@ -2255,6 +2456,13 @@ code.summary-label {
     min-height: 44px;
     padding: 9px 8px;
     row-gap: 2px;
+  }
+  .issue-status-button {
+    min-height: 44px;
+  }
+  .issue-comment-box .primary-button {
+    width: 100%;
+    min-height: 44px;
   }
   .issues-project {
     max-width: 100%;
