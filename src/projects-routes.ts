@@ -1,7 +1,9 @@
 import { Hono, type Context } from "hono";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
+import { rpc } from "./operations";
 import { DIRECTORY, isProjectCode, isProjectObjectName, type IssueStatus } from "./projects";
 import type { Env } from "./env";
 
@@ -76,7 +78,11 @@ const UNAVAILABLE = "The issue tracker is unavailable right now";
  */
 async function trackerOn(c: Context<{ Bindings: Env }>): Promise<boolean> {
   try {
-    return (await c.env.AGENT.getByName("owner").projects()).enabled === true;
+    const setting = await Effect.runPromise(
+      rpc("projects.switch", () => c.env.AGENT.getByName("owner").projects()),
+    );
+
+    return setting.enabled === true;
   } catch (cause) {
     console.error("projects_switch_unreadable", exceptionDetails(cause).message);
 
@@ -108,7 +114,9 @@ async function callProjects<A>(
   run: () => Promise<A>,
 ): Promise<Read<A>> {
   try {
-    return { ok: true, value: await run() };
+    // Through `rpc`, like every other object call: it releases the handle Cloudflare attaches to an
+    // RPC answer and keeps the object's own message, which is what the classification below reads.
+    return { ok: true, value: await Effect.runPromise(rpc(operation, run)) };
   } catch (cause) {
     const details = exceptionDetails(cause);
 
