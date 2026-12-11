@@ -665,6 +665,71 @@ it("finishes a create that died after its claim, from its alarm, across a restar
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
 }, 60_000);
 
+it("finishes an interrupted orchestrator creation as an orchestrator", async () => {
+  // The same failure the test above repairs — a create that died between its claim put and the
+  // session's own setup — for the one kind whose flag has to survive it: the claim, the origin
+  // record and the repaired session's own meta all carry `orchestrator`, and so does its row.
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const requestId = crypto.randomUUID();
+
+  const died = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementationOnce(() =>
+      Promise.resolve({ error: "the session object could not be reached" }),
+    );
+
+  expect(await createWebSession({ requestId, orchestrator: true })).toEqual({
+    error: "the session object could not be reached",
+  });
+
+  died.mockRestore();
+
+  const key = (await keysOf("owner")).find((key) => key.startsWith("home:"));
+
+  if (key === undefined) throw new Error("the claim put wrote no home");
+
+  // SAFETY: `home:` names a public id, as above.
+  const publicId = key.slice("home:".length) as PublicSessionId;
+  const home = sessionObjectNameOf(publicId);
+
+  // Claimed as an orchestrator, before anything else exists: no row, no directory record, no
+  // conversation in its object.
+  expect(await stored("owner", `create:${requestId}`)).toMatchObject({
+    publicId,
+    orchestrator: true,
+  });
+  expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
+    kind: "web",
+    orchestrator: true,
+    at: expect.any(Number),
+  });
+  expect(await owner().remoteFact(publicId)).toBeUndefined();
+  expect(await recordOf(publicId)).toBeUndefined();
+  expect(await conversationsOf(home)).toEqual([]);
+
+  await abortAllDurableObjects();
+
+  // A fresh instance's alarm finishes the creation from the claim, as it does for a web start.
+  await runInDurableObject(owner(), (agent) => agent.alarm());
+
+  await expect
+    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
+    .toBe(true);
+
+  // Finished as the orchestrator it was claimed as: its origin record, the meta its own object wrote
+  // from that claim, its row flag and its directory record.
+  expect(await stored("owner", sessionOriginKey(publicId))).toMatchObject({
+    kind: "web",
+    orchestrator: true,
+  });
+  expect(
+    await stored<SessionMetadata>(home, sessionMetadataKey(await conversationOf(home))),
+  ).toMatchObject({ orchestrator: true });
+  expect((await owner().sessions()).find((row) => row.id === publicId)?.orchestrator).toBe(true);
+  expect(await recordOf(publicId)).toMatchObject({ home, kind: "web", orchestrator: true });
+}, 60_000);
+
 it("keeps the repair armed when a pass cannot finish the creation", async () => {
   await switchWebOn();
 

@@ -1211,6 +1211,65 @@ it("follows the worker it spawned: a no-id session_turn wait watches it and wake
   await expect.poll(async () => (await results()).length, { timeout: 30_000 }).toBe(2);
 }, 120_000);
 
+it("starts the worker it spawns on the orchestrator's worker model, not its own", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  // Two catalogue models, so the model a request really ran on is in the request's own body: the
+  // orchestrator started on `MODEL`, and the worker model its owner set is the other one.
+  const workerModel = "gpt-6-sol";
+  const askedLead: string[] = [];
+  const askedWorker: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const body = new TextDecoder().decode(
+      new Uint8Array(await new Response(init?.body).arrayBuffer()),
+    );
+
+    const model = /"model":"([^"]+)"/.exec(body)?.[1] ?? "no model in the request";
+
+    if (!body.includes("You are an orchestrator")) {
+      askedWorker.push(model);
+
+      return scripted([{ say: "Worker done" }])(input, init);
+    }
+
+    askedLead.push(model);
+
+    if (body.split("function_call_output").length - 1 === 0)
+      return scripted([
+        {
+          call: {
+            name: "spawn_task",
+            arguments: () => ({ prompt: "Do the tiny thing", mode: "ask" }),
+          },
+        },
+      ])(input, init);
+
+    return scripted([{ say: "Spawned" }])(input, init);
+  });
+
+  const id = started(await start({ orchestrator: true, workerModel }));
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Own the API", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The worker the orchestrator spawned really ran…
+  await expect
+    .poll(() => askedWorker.length, { timeout: 30_000, interval: 100 })
+    .toBeGreaterThan(0);
+
+  // …and it ran on the worker model its owner set on the orchestrator, not on the orchestrator's own:
+  // the setting being stored in `session-meta`, and returned by `/settings`, is not the same thing as
+  // a child starting on it.
+  expect(askedWorker).toEqual([workerModel]);
+  expect(askedLead[0]).toBe(MODEL);
+}, 120_000);
+
 it("creates the chief of staff in owner with the web switch on", async () => {
   await switchWeb(true);
 

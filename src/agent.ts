@@ -691,6 +691,15 @@ export type WebBeginConfig = {
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
 
 /**
+ * The longest `area` `owner` keeps from a facts push. An area is the first line of the owner's
+ * first message, which the object hosting the session reads out of its own transcript title — a
+ * string `session-list.ts` already clips to this many characters when it builds that title. `owner`
+ * applies the same bound to whatever a push states, because a push is unauthenticated and this is a
+ * string it stores and lists; a push that states no area is left exactly as it was.
+ */
+const AREA_CHARS = 80;
+
+/**
  * `owner`'s answer to a facts push. `stored` keeps its meaning (the push was kept, so a resend of
  * the same `seq` is not). `woke` is the wake step a `running: false` push owes its parent's
  * `session_turn` wait: absent when no such step ran (a running push, a stale one or a refused
@@ -3454,7 +3463,9 @@ export class Agent extends DurableObject<Env> {
     //   the area its object read from the owner's first message, the one thing about it `owner`
     //   cannot see — and every other row is stored without either, so no push can list a session as
     //   an orchestrator that `owner` did not start as one. The list, the chief's `list_sessions`
-    //   filter and `dolly`'s session view therefore answer from `owner`'s own record.
+    //   filter and `dolly`'s session view therefore answer from `owner`'s own record. The area it
+    //   keeps is held to the bound the object applies to the title it is read from
+    //   (`AREA_CHARS`), because a push is unauthenticated.
     //
     // The facts are otherwise byte for byte what the push said.
     const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
@@ -3469,7 +3480,7 @@ export class Agent extends DurableObject<Env> {
       ? {
           ...plainRow,
           orchestrator: true as const,
-          ...(pushedArea !== undefined && { area: pushedArea }),
+          ...(pushedArea !== undefined && { area: pushedArea.slice(0, AREA_CHARS) }),
         }
       : plainRow;
 
