@@ -579,6 +579,43 @@ it("opens an issue, moves it and comments on it with the owner as author", async
   ]);
 });
 
+it("syncs a rename even when the client's requestId already wrote an issue", async () => {
+  await trackerOn();
+  await newProject("ACME");
+
+  // One client id, spent first on an issue in the project object and then on a rename: the
+  // directory has its own request log, so the rename commits — and the sync that follows must not
+  // be the same id, or the project object would refuse it as another kind and never learn its code.
+  const spent = uuid();
+
+  expect(
+    (await call("POST", "/api/projects/ACME/issues", { title: "One", requestId: spent })).status,
+  ).toBe(201);
+
+  const renamed = await call("POST", "/api/projects/ACME/rename", {
+    newCode: "ZENO",
+    requestId: spent,
+  });
+
+  expect(renamed.status).toBe(200);
+  expect(renamed.body.project).toMatchObject({ code: "ZENO" });
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({
+    code: "ZENO",
+    codeRevision: 1,
+  });
+
+  // A retry replays both calls — the directory's rename and the object's sync — and changes nothing.
+  expect(
+    await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: spent }),
+  ).toEqual(renamed);
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({
+    code: "ZENO",
+    codeRevision: 1,
+  });
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(2);
+  expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "request"))).toBe(2);
+});
+
 it("answers a repeated requestId with one project, one issue and one comment", async () => {
   await trackerOn();
 

@@ -1012,6 +1012,40 @@ projectsRoutes.post("/api/projects/:code/archive", (c) => setArchived(c, true));
 
 projectsRoutes.post("/api/projects/:code/unarchive", (c) => setArchived(c, false));
 
+/** The namespace a rename's internal `setCode` request id is named in: not a client's to choose. */
+const SYNC_NAMESPACE = "dolly/projects/rename-sync";
+
+/**
+ * The request id the rename's `setCode` sync claims: a name-based UUID (version 5) over the object
+ * and the revision the rename answered.
+ *
+ * The client's own `requestId` cannot carry it. A client is free to spend one id on an issue write
+ * and then on a rename, and an id the project object already recorded for another kind would turn a
+ * rename that has already committed in the directory into a 409, with the object never synced and
+ * every retry hitting the same conflict. This id is the same for the same sync — so a retried
+ * rename replays the sync instead of recording a second one — and lives in a namespace no
+ * client-chosen id shares.
+ */
+async function syncRequestId(objectName: string, revision: number): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-1",
+      new TextEncoder().encode(`${SYNC_NAMESPACE}:${objectName}:${revision}`),
+    ),
+  );
+
+  // Version 5 (name-based) and the RFC 4122 variant bits, then the usual 8-4-4-4-12 spelling: the
+  // form both this schema and the object's `RequestId` accept.
+  digest[6] = ((digest[6] ?? 0) & 0x0f) | 0x50;
+  digest[8] = ((digest[8] ?? 0) & 0x3f) | 0x80;
+
+  const hex = Array.from(digest.slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /**
  * `POST /api/projects/:code/rename`: give a project a new code without moving a byte of its data.
  * Numbers, comments and links stay with the object; only the visible id moves, and every retired
@@ -1063,13 +1097,13 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
     if (!isProjectCode(renamed.code) || !isProjectObjectName(renamed.objectName))
       return unreadable(c, "projects.rename");
 
+    const requestId = await syncRequestId(renamed.objectName, answer.value.codeRevision);
+
     const synced = await callWrite("projects.setCode", () =>
       c.env.PROJECTS.getByName(renamed.objectName).setCode(Date.now(), {
         code: renamed.code,
         revision: answer.value.codeRevision,
-        // The caller's own id: a retried rename replays in the directory and replays here too,
-        // rather than recording a second sync.
-        requestId: input.value.requestId,
+        requestId,
       }),
     );
 
