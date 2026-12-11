@@ -5380,16 +5380,27 @@ export class Agent extends DurableObject<Env> {
       // authorisation: `owner` applies it as main's veto — after the two family edges, before the
       // widest one — so a read-only worker still reads its own parent, as main lets it. It is read
       // here, once, and only for an id that could name a session in an object of its own.
-      const owner = this.env.AGENT.getByName("owner");
-      const caller = this.callerName();
       const readOnlyNow = await readOnly();
 
       // `stateOnly` is passed only when it is asked for: a read that does not need it sends the
-      // RPC it always sent, argument for argument.
+      // RPC it always sent, argument for argument. The caller is the object's own stored identity,
+      // written at the call site as every call this object makes to `owner` is
+      // (scripts/session-identity.test.mjs reads it there).
       const answer = readStatusFromAnswer(
-        options.stateOnly === true
-          ? await owner.statusFrom(caller, id, lines, readOnlyNow, true)
-          : await owner.statusFrom(caller, id, lines, readOnlyNow),
+        await (options.stateOnly === true
+          ? this.env.AGENT.getByName("owner").statusFrom(
+              this.callerName(),
+              id,
+              lines,
+              readOnlyNow,
+              true,
+            )
+          : this.env.AGENT.getByName("owner").statusFrom(
+              this.callerName(),
+              id,
+              lines,
+              readOnlyNow,
+            )),
       );
 
       if (answer === undefined) return undefined;
