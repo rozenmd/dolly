@@ -107,6 +107,19 @@ export type SessionFacts = {
    */
   seenAt?: number;
   /**
+   * How the last turn of a run of an automation ended, stated by the object hosting the run
+   * (agent.ts's `recordRunEnd`), so `owner` can settle the run's row (automations.ts's
+   * `settleRunBySession`): the same status, summary and error `AutomationRunTask` records for a run
+   * `owner` hosts, read from the same entry.
+   *
+   * It names no automation and no run: `owner` takes the automation from its own `session-origin:`
+   * record and finds the row by the public id it minted, so a push can only ever settle its own
+   * run. Stored as it stands for repeated stops (a settle that was cut off is repeated), one field
+   * of the value the push already writes, so it costs the push no storage operation. Absent on every
+   * other session's value, and on a run's until its first turn ends.
+   */
+  runEnd?: { status: "succeeded" | "failed"; summary?: string; error?: string };
+  /**
    * Recorded by `owner`, never sent by a session object: this row's `pullRequest` is one `owner`'s
    * own `pr-owner:` record claims for this session (`pullOwned`, agent.ts). A push that names a
    * pull request `owner` has not recorded for it is stored without the ref; when the record does

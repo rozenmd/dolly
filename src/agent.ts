@@ -4,6 +4,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import {
   configure,
   AgentDoc,
+  AssistantEntry,
   createRegistry,
   defineExtension,
   InboxDoc,
@@ -117,6 +118,7 @@ import {
   activeWorkspace,
   isReadOnly,
   READ_ONLY_GITHUB_ACTIONS,
+  READ_ONLY_TOOLS,
   READ_ONLY_REFUSAL,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
@@ -864,6 +866,14 @@ export type RunSessionMeta = {
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
 
 /**
+ * `session-run-end:<conversation>` → the end of the last turn of this object's run of an automation
+ * (`SessionFacts.runEnd`), in this object's own storage: written once the turn ends and read back at
+ * a start, so a restart before the push that carries it still settles the run's row in `owner`.
+ * Nothing else is kept for it, and `owner` keeps none of this.
+ */
+const RUN_END_KEY = (conversationId: ConversationId) => `session-run-end:${conversationId}`;
+
+/**
  * The longest `area` `owner` keeps from a facts push. An area is the first line of the owner's
  * first message, which the object hosting the session reads out of its own transcript title — a
  * string `session-list.ts` already clips to this many characters when it builds that title. `owner`
@@ -913,6 +923,23 @@ const SessionFactsInput = Schema.Struct({
    * `Unknown` so a value of any type costs the push nothing, and never read below.
    */
   pullClaimed: Schema.optional(Schema.Unknown),
+  /**
+   * How the last turn of a run of an automation ended, for the row `owner` settles from it. Decoded
+   * as `Unknown` and narrowed below (`AutomationRunEndSchema`), so a value of any type — or one a
+   * later build sends — costs the push nothing but the field.
+   */
+  runEnd: Schema.optional(Schema.Unknown),
+});
+
+/**
+ * What a run of an automation's object states about the end of its turn: the same fields
+ * `AutomationRunTask` settles a run hosted in `owner` with, from the same entry. `owner` bounds and
+ * masks both strings before it stores them.
+ */
+const AutomationRunEndSchema = Schema.Struct({
+  status: Schema.Literals(["succeeded", "failed"]),
+  summary: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
 });
 
 /**
@@ -1820,6 +1847,13 @@ const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
 const runOpenKey = (automationId: string, runKey: string) =>
   `${RUN_OPEN_PREFIX}${automationId}:${runKey}`;
 
+/**
+ * The most of a run's summary or error that is kept, matching what `AutomationRunTask` keeps for a
+ * run hosted in `owner` (automations.ts's `SUMMARY_CHARS`): a run's own object states the end of its
+ * turn in a facts push, and `owner` bounds what an unauthenticated push can store.
+ */
+const RUN_SUMMARY_CHARS = 1_000;
+
 /** The two halves of a run marker's key, or undefined for a marker this build cannot read. */
 function openedRun(marker: string): { automationId: string; runKey: string } | undefined {
   if (!marker.startsWith(RUN_OPEN_PREFIX)) return undefined;
@@ -2512,6 +2546,12 @@ export class Agent extends DurableObject<Env> {
    * `owner` stores nothing again; any newer change waits behind it.
    */
   private factsWakePending: SessionFacts | undefined;
+  /**
+   * A run of an automation's last turn, as its facts push states it (`SessionFacts.runEnd`): read
+   * back from this object's own storage at a start (`restoreRunEnd`) and recorded when a turn ends
+   * (`recordRunEnd`), so a restart between the turn and the push that carries it loses nothing.
+   */
+  private runEnd: SessionFacts["runEnd"];
   /** Resends of `factsWakePending` so far; bounded so a wake that never lands frees the row. */
   private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
@@ -2577,6 +2617,13 @@ export class Agent extends DurableObject<Env> {
   private webCycleOpen = 0;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
+  /**
+   * The same cycle bookkeeping for the runs of automations that live in objects of their own
+   * (`repairAutomationRuns`): a different prefix, the same deadline and the same one-page-at-a-time
+   * sweep, so one stuck marker cannot starve another.
+   */
+  private runCycleOpen = 0;
+  private runRepairAfter: string | undefined;
 
   private draftWatch() {
     return new DraftWatch(
@@ -3792,7 +3839,9 @@ export class Agent extends DurableObject<Env> {
     // this field without masking it: the only value that can reach the stored facts is a kind this
     // build knows (`web` or `worker`), and no kind's name is secret text. A pushed `pullClaimed` is
     // dropped the same way: `owner` writes that one from its own claim record below.
-    const { kind: stated, pullClaimed: _pushedClaim, ...rest } = pushed;
+    // `runEnd` is read where it is used, and stored nowhere: it is what settles a run's row
+    // (`settleRunFromPush`), not a fact about the session the sidebar serves.
+    const { kind: stated, pullClaimed: _pushedClaim, runEnd: _pushedRunEnd, ...rest } = pushed;
 
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
@@ -3934,6 +3983,15 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    // A run of an automation in an object of its own ends here: its object states the outcome of its
+    // last turn in the push it already sends, and `owner` settles the run's row from its own records —
+    // the automation its `session-origin:` record names (read above, in the same batched get) and the
+    // row that recorded this session's id — never from anything the push says about which run it is.
+    // A stopped push, and a resend of one, so a settle that was cut off is repeated rather than lost;
+    // the settle itself is idempotent and a settled row is left alone.
+    if (recordedOrigin?.kind === "automation" && facts.running !== true)
+      await this.settleRunFromPush(recordedOrigin.automationId, publicId, pushed.runEnd, secrets);
+
     // A push that says the child stopped running is the one signal a parent gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
     // wakes. Every push that says so is handed over, whatever the last one said: a start and an
@@ -3972,6 +4030,55 @@ export class Agent extends DurableObject<Env> {
       return { stored: saved.stored, woke: true };
     } catch {
       return { stored: saved.stored, woke: false };
+    }
+  }
+
+  /**
+   * Settle a run of an automation in an object of its own from the end its object states in a push
+   * (`settleRunBySession`): one commit on the automation's document, made only by the object that
+   * hosts its session, and only while the row is still `running`.
+   *
+   * The strings are the push's, so they are masked with the same secrets the row is and bounded to
+   * the length a run settled here gets (`RUN_SUMMARY_CHARS`): a summary is a model's answer, and a
+   * secret saved since the object's own borrow must not reach a stored run.
+   *
+   * A failure is logged and never fails the push: the facts are already stored, and the object
+   * resends a stopped push until `owner` confirms it, so the settle is retried then.
+   */
+  private async settleRunFromPush(
+    automationId: string,
+    publicId: string,
+    end: unknown,
+    secrets: readonly string[],
+  ) {
+    const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(AutomationRunEndSchema)(end));
+
+    if (parsed === undefined) return;
+
+    const text = (value: string | undefined) =>
+      value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
+
+    try {
+      await this.harness.commit(
+        (tx) =>
+          settleRunBySession(
+            tx,
+            automationId,
+            publicId,
+            {
+              status: parsed.status,
+              ...(parsed.summary !== undefined && { summary: text(parsed.summary) ?? "" }),
+              ...(parsed.error !== undefined && { error: text(parsed.error) ?? "" }),
+            },
+            Date.now(),
+          ),
+        BACKGROUND_CONTEXT,
+      );
+    } catch (error) {
+      console.warn("automation_run_settle_failed", {
+        event: "automation_run_settle_failed",
+        ...exceptionDetails(error),
+      });
     }
   }
 
@@ -4691,6 +4798,11 @@ export class Agent extends DurableObject<Env> {
         : await this.ctx.storage.get<unknown>([...open.values()]);
 
     for (const [marker, claimKey] of open) {
+      // A run of an automation's marker (`create-open:run:`) is its own creation's: its value is a
+      // public id rather than a claim key, and `repairAutomationRuns` finishes it in this same
+      // window. Left exactly as it is here, and counted for nobody.
+      if (marker.startsWith(RUN_OPEN_PREFIX)) continue;
+
       const claim = recorded.get(claimKey);
 
       // SAFETY: the marker's value is a claim key and `owner` wrote the claim; `claimedWebCreation`
@@ -6741,6 +6853,104 @@ export class Agent extends DurableObject<Env> {
           return { ok: true, publicId: adopted.publicId };
         }
 
+        // A run of an automation's begin: its own checkout, the tools it may use, its title and its
+        // own record of what it is a run of, then the first prompt `owner` wrote for it. Nothing in
+        // any of it waits for an answer the way `owner`'s task would: the run *is* this session, and
+        // its object settles its row by the facts it already pushes when its turn ends.
+        if (input.kind === "automation") {
+          const { workspace, tools, keepsAskOwner, start, title, run, meta } = input.config;
+
+          // One commit: where it works, the tools it may use, whether it keeps ask_owner, and the
+          // record its own row and title are built from (`AutomationRunDoc` — the same document
+          // `owner` writes for a run it hosts, so `session-list.ts` needs to know nothing new).
+          // Writing the same values again is the retry, and a run's record is never rewritten.
+          yield* attempt("session.begin.run", () =>
+            this.harness.commit(async (tx) => {
+              const id = adopted.conversation;
+
+              if (workspace) {
+                const state = await tx.doc(ConversationWorkspace, id);
+
+                // Its setup is already written: a repeated begin writes nothing.
+                if (state.config === null) Object.assign(state, workspace);
+              }
+
+              const doc = await tx.doc(AgentDoc, id);
+
+              if (tools) doc.tools = [...tools];
+
+              if (!keepsAskOwner) doc.modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
+
+              const record = await tx.doc(AutomationRunDoc, id);
+
+              if (!record.run)
+                record.run = {
+                  automationId: run.automationId,
+                  name: run.name,
+                  trigger: run.trigger,
+                  mcpServers: [...run.mcpServers],
+                };
+            }, BACKGROUND_CONTEXT),
+          );
+
+          // Its title is the automation's name: written once, and never over one the session has
+          // set for itself since. Its record above is what keeps a model call from titling it,
+          // exactly as it does for a run `owner` hosts (`autoTitle`).
+          yield* attempt("session.begin.run.title", async () => {
+            const key = sessionMetadataKey(adopted.conversation);
+            const existing = await this.ctx.storage.get<SessionMetadata>(key);
+
+            if (existing?.title !== undefined) return;
+
+            await this.ctx.storage.put(key, { ...existing, title } satisfies SessionMetadata);
+          });
+
+          // Its own meta, written once: when `owner` created it and — for an automation with a
+          // checkout — the workspace its row belongs to. A field already there is one the session
+          // has since chosen for itself, and a repeat finds every field present.
+          yield* attempt("session.begin.run.meta", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const key = sessionMetadataKey(adopted.conversation);
+              const existing = await tx.get<SessionMetadata>(key);
+
+              const patch: SessionMetadata = {
+                ...(existing?.createdAt === undefined && { createdAt: meta.createdAt }),
+                ...(existing?.workspaceId === undefined &&
+                  meta.workspaceId !== undefined && { workspaceId: meta.workspaceId }),
+              };
+
+              if (!Object.keys(patch).length) return;
+
+              await tx.put(key, { ...existing, ...patch });
+            }),
+          );
+
+          // The worker start a local spawn records, through the same code: speed, auto-fallback and
+          // — when its model can't run — the fallback it starts on, which is what a run `owner` hosts
+          // gets from `automationStarted`.
+          yield* attempt("session.begin.run.start", () =>
+            this.recordChildStart(adopted.conversation, { spawned: false, ...start }, meta.createdAt),
+          );
+
+          // The first prompt: one input per request id, so a retried create starts one turn and a
+          // repair never starts a second one.
+          yield* attempt("session.begin.run.prompt", () =>
+            conversation.commit(async (tx) => {
+              await conversation.submit(tx, {
+                type: "input",
+                content: input.prompt,
+                requestId: input.requestId,
+                whenBusy: "steer",
+              });
+            }, BACKGROUND_CONTEXT),
+          );
+
+          // Watch its runs from the first prompt, before `owner` publishes it.
+          this.watchOwnRunsOnce();
+
+          return { ok: true, publicId: adopted.publicId };
+        }
+
         const { workspace, tools, keepsAskOwner, start, title } = input.config;
 
         // One commit: where it works, the tools it may use (a read-only parent's allowlist), and
@@ -7221,6 +7431,11 @@ export class Agent extends DurableObject<Env> {
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
     // builds the facts now and only a newer `seq` is stored at the other end.
     this.remoteFactsChanged();
+
+    // A run whose turn ended before an eviction still owes `owner` its end, which this object keeps
+    // in its own storage: one read per instance, and the push that carries it is armed here.
+    if (this.adopted.kind === "automation")
+      void this.restoreRunEnd().catch(() => undefined);
 
     // A run that failed before an eviction still owes `owner` its notice: the record is read back
     // and resent once per instance, with the run key it was queued under.
@@ -8209,6 +8424,70 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** This session's own row, built by the same builder as a local one, with its public id. */
+  /**
+   * Record how a run of an automation's turn ended, in this object's own storage and for the facts
+   * push that follows: the same reading of the answer `AutomationRunTask` makes for a run `owner`
+   * hosts — the assistant messages' text, the last one's stop reason and its error.
+   *
+   * Only a run has any use for it; every other session returns before reading anything. The write is
+   * one key, and the push it arms states it (`SessionFacts.runEnd`); `owner` settles the run's row
+   * from it, using its own records to find which run that is.
+   */
+  private async recordRunEnd(conversationId: ConversationId, answer: EntryId) {
+    if (this.adopted?.kind !== "automation") return;
+
+    const entry = await this.harness.commit(
+      (tx) => tx.entry(AssistantEntry, answer),
+      BACKGROUND_CONTEXT,
+    );
+
+    const messages = (entry?.model ?? []).filter((message) => message.role === "assistant");
+
+    const text = messages
+      .flatMap((message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      )
+      .join("\n")
+      .trim();
+
+    const last = messages.at(-1);
+
+    const end: NonNullable<SessionFacts["runEnd"]> =
+      last?.stopReason === "error" || last?.stopReason === "aborted"
+        ? {
+            status: "failed",
+            error:
+              last.stopReason === "aborted"
+                ? "Stopped"
+                : (last.errorMessage ?? "Model request failed").slice(0, RUN_SUMMARY_CHARS),
+          }
+        : { status: "succeeded", summary: text.slice(0, RUN_SUMMARY_CHARS) };
+
+    await this.ctx.storage.put(RUN_END_KEY(conversationId), end);
+
+    this.runEnd = end;
+    this.remoteFactsChanged();
+  }
+
+  /**
+   * Read back the end of a run's last turn, once per instance: a turn that ended before an eviction
+   * still owes `owner` the settle, and the push that carries it is armed here.
+   */
+  private async restoreRunEnd() {
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.kind !== "automation") return;
+
+    const stored = await this.ctx.storage.get<NonNullable<SessionFacts["runEnd"]>>(
+      RUN_END_KEY(adopted.conversation),
+    );
+
+    if (stored === undefined) return;
+
+    this.runEnd = stored;
+    this.remoteFactsChanged();
+  }
+
   private async buildRemoteFacts(
     adopted: AdoptedSession,
     /**
@@ -8269,6 +8548,9 @@ export class Agent extends DurableObject<Env> {
       // costs no storage operation more than it did (session-directory.ts). An object that adopted
       // before the kind travelled states none, and `owner` reads that as the worker it is.
       ...(adopted.kind !== undefined && { kind: adopted.kind }),
+      // A run of an automation: how its last turn ended, for the row `owner` settles (see
+      // `recordRunEnd`). One field of the value the push already stores.
+      ...(adopted.kind === "automation" && this.runEnd !== undefined && { runEnd: this.runEnd }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)
@@ -8774,6 +9056,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The MCP servers an automation's runs may use, from `owner`'s own `AutomationDoc`: the same answer
+   * `mcpScope` gives a run `owner` hosts of that automation — its own allowlist when it lists
+   * servers, and none at all when it lists none. An automation that is gone allows none.
+   */
+  private async automationRunScope(automationId: string): Promise<InheritedMcpScope> {
+    const automation = (await this.automationState(automationId))?.automation;
+
+    if (automation === undefined) return false;
+
+    return automation.mcpServers.length ? { allow: [...automation.mcpServers] } : false;
+  }
+
+  /**
    * What a session object may use of the owner's MCP servers, resolved here and failing closed: a
    * session object has no origin and no automation run of its own (`sessionOrigin` there always
    * reads "web" and `AutomationRunDoc` is never written), so the answer comes from what `owner`
@@ -8789,12 +9084,19 @@ export class Agent extends DurableObject<Env> {
     const host = await this.hostedFrom(id);
     let scope: InheritedMcpScope = false;
 
+    // A run of an automation in an object of its own: the very servers a run `owner` hosts of the
+    // same automation gets (`mcpScope`), read from `owner`'s own document — none listed means no
+    // server at all, and a read-only automation lists none (`validate` refuses that combination), so
+    // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
+    if (host !== undefined && host.origin?.kind === "automation")
+      scope = await this.automationRunScope(host.origin.automationId);
+
     // Only a session the owner starts from the web app gets MCP: a GitHub- or Slack-started parent
     // can be steered by other people, and a review is read-only. Its automation run, when it has
     // one, decides which servers. A run belongs to a conversation here, and a session `owner`
     // created in its own object has none, so it is scoped as a web-started session with no run: every
     // server.
-    if (host !== undefined && host.origin?.kind === "web") {
+    else if (host !== undefined && host.origin?.kind === "web") {
       const run =
         "parent" in host
           ? (await this.harness.snapshot(AutomationRunDoc, host.parent, BACKGROUND_CONTEXT))?.run
@@ -9955,6 +10257,9 @@ export class Agent extends DurableObject<Env> {
             this.ctx.waitUntil(this.autoTitle(api.conversationId, isReadOnly(state)));
             // Also outside the run: a status line for listings, from state Dolly already keeps.
             this.ctx.waitUntil(this.recordStatus(api.conversationId, run));
+            // And, for a run of an automation, how its turn ended: the row `owner` settles from it
+            // (`SessionFacts.runEnd`). Every other session returns before reading anything.
+            this.ctx.waitUntil(this.recordRunEnd(api.conversationId, run.answer));
             // And the run's new entries into transcript search, from the conversation's watermark.
             // A session object that was given a search shard then feeds those parts to it, in this
             // same chain, once the local pass has written them. Every other object does exactly
@@ -10793,6 +11098,10 @@ export class Agent extends DurableObject<Env> {
         await Effect.runPromise(this.arm(this.harness.wake()));
       },
       now: () => Date.now(),
+      // The `automation` switch: a run whose switch is on is a session in an object of its own,
+      // created by this object from its own records, and one whose switch is off is a conversation
+      // here, exactly as it always was.
+      objectRuns: this.automationObjectRuns(),
     });
     // Automations belong to `owner`, which fires every run from its own alarm: a session object
     // holds none, so it never reads a next wake.
@@ -11609,11 +11918,18 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
+              // A run of an automation that lives in an object of its own is finished in the same
+              // window, and shares this deadline: its markers sit under the same `create-open:`
+              // prefix, so one probe finds either kind and one window retries both.
+              const runs = yield* Effect.promise(() =>
+                this.rows.scope("alarm:automation_runs", () => this.repairAutomationRuns()),
+              );
+
               // A pass never clears the deadline at its end: it takes it at its start (above) and, when
               // its cycle is not finished or not clean, only arms it — `min`, so a create or a probe that
               // armed it while the pass was awaiting its RPCs keeps the deadline it set. A clean cycle
               // therefore leaves whatever was armed during it alone, and an untouched one stays cleared.
-              if (pass.unfinished > 0 || pass.more)
+              if (pass.unfinished > 0 || pass.more || runs.unfinished > 0 || runs.more)
                 this.webRepairAt = Math.min(
                   this.webRepairAt ?? Infinity,
                   now + WEB_CREATION_REPAIR_MS,
@@ -15301,9 +15617,11 @@ export class Agent extends DurableObject<Env> {
       prompt: runPrompt(automation, trigger, at, plan.payload),
       config: {
         ...(automation.workspace !== undefined && {
-          workspace: workspaceConfig(automation.workspace, publicId, {
-            readOnly: automation.readOnly,
-          }),
+          workspace: {
+            config: workspaceConfig(automation.workspace, publicId, {
+              readOnly: automation.readOnly,
+            }),
+          },
         }),
         ...(automation.readOnly && { tools: [...READ_ONLY_TOOLS] }),
         // A run has no parent to report to: it keeps ask_owner, which is what a session `owner`

@@ -534,7 +534,7 @@ export async function recordRunSession(
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
   const run = state?.runs.find((entry) => entry.key === key);
 
-  if (!run) return false;
+  if (!state || !run) return false;
 
   run.publicId = publicId;
 
