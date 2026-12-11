@@ -2817,6 +2817,29 @@ export class Agent extends DurableObject<Env> {
     // own `reachesAll`, which reads every adopted conversation as web-started.
     statusElsewhere: (caller, id, lines, readOnly) =>
       this.statusElsewhere(caller, id, lines, readOnly),
+    // A session object's last rung in `cancel_task`, after `reach` found no child of its own: a
+    // task `owner` hosts that `owner`'s records say this session spawned. `owner` decides from its
+    // own `child-parent:` record and stops it with its children; undefined keeps `reach`'s refusal,
+    // which is main's for every task the caller did not spawn. Absent in `owner`, where `reach` and
+    // the caller's own `Children` document already answer.
+    ...(this.role === "session" && {
+      cancelElsewhere: async (id: string) => {
+        try {
+          const answered = await this.env.AGENT.getByName("owner").cancelFrom(
+            this.callerName(),
+            id,
+          );
+
+          // An `owner` ahead of this build answers a shape this one does not describe: only the
+          // sentence it knows is an answer, and anything else is the refusal it always was.
+          return Schema.is(Schema.String)(answered) ? answered : undefined;
+        } catch {
+          // An `owner` one deploy behind has no `cancelFrom`: `reach`'s refusal, which is what this
+          // id always got. Nothing was stopped anywhere.
+          return undefined;
+        }
+      },
+    }),
     // A session object's last rung in `send`: `owner` keeps the records that decide whether this
     // session may message a name `reach` could not place, and delivers it there or in the object
     // hosting it (`deliverFrom`). Absent in `owner`, where `reach` and `homedTarget` already answer
@@ -6306,7 +6329,12 @@ export class Agent extends DurableObject<Env> {
       parent:
         parent === to.publicId ||
         (to.conversation !== undefined && parent === String(to.conversation)),
-      /** The target's recorded parent is the caller. */
+      /**
+       * The target's recorded parent is the caller. Defence: no creation path of this build puts a
+       * session `owner` hosts under a session in an object of its own (its children are created in
+       * objects of their own), so this leg cannot be reached today — but it is main's edge, and the
+       * creation path that hosts such a child in `owner` must not have to move it.
+       */
       child: child === from,
     };
   }
@@ -6331,6 +6359,54 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.childOfParent(parentPublicId, publicId))) return { ok: false };
 
     return this.stopRemote(publicId);
+  }
+
+  /**
+   * `cancel_task` for a task `owner` hosts, asked by the session in an object of its own that
+   * spawned it: `owner` is the only object whose records can say who the target's parent is, and
+   * main's rule is exactly that — a session stops the tasks it spawned and nothing else.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()` at the call
+   * site), never tool input: Durable Object RPC names no caller, so that rule is what keeps one
+   * object from stopping another's work. The evidence is `owner`'s own record of the target's
+   * parent — `child-parent:<target>`, the one key a spawn from a session in an object of its own
+   * writes with that session's public id — and never anything the caller says about itself.
+   *
+   * Every refusal is main's own sentence for this tool, which is also what the caller answers when
+   * this returns undefined: an unknown target, one that is not the caller's child, the caller
+   * itself, an id of another shape (a bare conversation id is a number in the CALLER's namespace and
+   * is never resolved here), and a deployment that hosts nothing all cost no read at all. The stop
+   * itself is the very path `cancel` runs for a child of a conversation here (`stopTask`), so a
+   * target stops with its own children exactly as it would from its parent's own object.
+   *
+   * A build one deploy behind has no such method and the RPC rejects, which the caller turns into
+   * the same refusal, so neither side's skew throws a tool call or stops anything.
+   */
+  async cancelFrom(fromPublicId: string, toId: string): Promise<string | undefined> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    // In memory first: nothing homed means no session object exists to ask, an own-object id is the
+    // session's own object's business (and `reach` places its children), and a name of any other
+    // shape — a bare conversation id included — is no session `owner` hosts.
+    if (from === undefined || !this.homedRecorded() || !isHostedId(toId)) return undefined;
+
+    const publicId = parsePublicId(toId);
+
+    if (publicId === undefined || publicId === from) return undefined;
+
+    const conversation = await this.conversationOf(publicId);
+
+    if (conversation === undefined) return undefined;
+
+    // Main's rule, from `owner`'s own record: only the session that spawned the task may stop it. A
+    // spawn from a session in an object of its own records that session's public id as the parent.
+    if (!(await this.childOfParent(from, publicId))) return undefined;
+
+    return await Effect.runPromise(
+      this.coordination.stopTask(conversation, String(toId), BACKGROUND_CONTEXT),
+    );
   }
 
   /**
@@ -6501,6 +6577,9 @@ export class Agent extends DurableObject<Env> {
 
     // A session naming itself: `reach`'s widest leg requires the target and the caller to differ,
     // so itself falls through to its refusal — whatever started it and whatever its workspace is.
+    // Defence: a session object's public id is minted 16 characters wide and a hosted one is not,
+    // so the two cannot be equal today; the check costs nothing and keeps main's order (before any
+    // read) if a later mint ever lets one session be both.
     if (publicId === actor.id) return { error: notOwnTask(toId) };
 
     // The name resolved in `owner`'s namespace: a public id (either NanoID length) or a legacy UUID
@@ -6525,7 +6604,7 @@ export class Agent extends DurableObject<Env> {
       // redacted with `owner`'s own secrets before they leave (`hostedStatus`).
       return {
         status: await Effect.runPromise(
-          this.coordination.hostedStatus(conversation, lines, options),
+          this.coordination.hostedStatus(conversation, publicId, lines, options),
         ),
       };
     } catch {

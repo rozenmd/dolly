@@ -896,6 +896,19 @@ export type CoordinationDeps = {
   ) => Promise<RemoteStatus | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
+  /**
+   * `cancel_task` for a task `owner` hosts that `reach` could not place, asked by the session in an
+   * object of its own that spawned it. `owner` decides from its own record of the target's parent
+   * (`child-parent:`, the one thing main's rule needs) and answers in `cancel_task`'s own words;
+   * undefined keeps this object's refusal, which is also main's answer for every task the caller
+   * did not spawn.
+   *
+   * Absent in `owner`: a target it hosts is a conversation here, which `reach` places, and whether
+   * it is the caller's child is the caller's own `Children` document — the same records main reads.
+   * The caller is never an argument: a session object names itself from its own stored identity, as
+   * on every call it makes (scripts/session-identity.test.mjs reads that at the call site).
+   */
+  cancelElsewhere?: (id: string) => Promise<string | undefined>;
   /** A session's link in the web app. */
   link?: (id: string) => Promise<string>;
   /** A session's title, as the sidebar shows it. */
@@ -2470,6 +2483,7 @@ export class Coordination {
   hostedStatus = Effect.fn("Coordination.hosted_status")(function* (
     this: Coordination,
     id: ConversationId,
+    publicId: string,
     lines: number,
     options: { stateOnly?: boolean } = {},
   ) {
@@ -2501,9 +2515,11 @@ export class Coordination {
     const config = workspace?.config;
 
     // The same block a local read renders and a session object computes for itself, so a poll of
-    // either host tells the same story.
+    // either host tells the same story. It is named by the target's PUBLIC id: a session in its own
+    // object is told no `owner`-side conversation number, which names a conversation of this
+    // object's own and nothing the caller ever holds.
     const evidence = formatHandoffEvidence({
-      sessionId: String(id),
+      sessionId: publicId,
       state: evidenceState,
       files: facts.files,
       failures: facts.failures,
@@ -2571,8 +2587,27 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    if (!reached.ok || !reached.child)
+    if (!reached.ok || !reached.child) {
+      const elsewhere = this.deps.cancelElsewhere;
+
+      // A task `owner` hosts that this session spawned: `reach` cannot place a conversation in
+      // another object's storage, and `owner`'s own record of the target's parent is what decides
+      // it (main's rule, unchanged). Asked only for an id that could name one — in memory, so a
+      // deployment that hosts nothing and a bare conversation id cost no RPC — and undefined keeps
+      // this tool's refusal below.
+      if (elsewhere !== undefined && this.deps.elsewhereId?.(id) === true) {
+        // A rung that throws is this tool's refusal, never a failed tool call: an `owner` that
+        // cannot answer is one that did not say this session spawned the target.
+        const answered = yield* Effect.orElseSucceed(
+          attempt("session.cancel_elsewhere", () => elsewhere(id)),
+          () => undefined,
+        );
+
+        if (answered !== undefined) return answered;
+      }
+
       return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
+    }
 
     // A child in its own session object: its runs are that object's, so it stops them itself. It
     // answers whether anything was running; the sessions under it stop with it, as here.
@@ -2589,94 +2624,107 @@ export class Coordination {
         : `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
     }
 
-    const target = reached.target;
+    return yield* this.stopTask(reached.target, id, context);
+  });
 
-    // A child whose own turn ended while one of its children still runs is still cancellable,
-    // and cancelling it stops every session under it — including the ones that run in their own
-    // objects, which the walk hands back by public id instead of adding to the local subtree.
-    const hosted: string[] = [];
+  /**
+   * Stop one task `owner` hosts and everything under it, and answer the sentence `cancel_task` gives
+   * (`Cancelled task …`, `Nothing to cancel on …`, `Nothing was running …`).
+   *
+   * The one path both callers take, so a stop reaches exactly the same runs and reads the same
+   * whether the caller is a conversation here (`cancel`, after `reach` placed its child) or a
+   * session in an object of its own (`cancelFrom`, after `owner`'s own record of the target's
+   * parent said it spawned it).
+   */
+  stopTask(target: ConversationId, id: string, context: Context = BACKGROUND_CONTEXT) {
+    return Effect.gen({ self: this }, function* (this: Coordination) {
+      // A child whose own turn ended while one of its children still runs is still cancellable,
+      // and cancelling it stops every session under it — including the ones that run in their own
+      // objects, which the walk hands back by public id instead of adding to the local subtree.
+      const hosted: string[] = [];
 
-    const ids = yield* attempt("target.subtree", () =>
-      subtreeOf(this.harness, target, context, hosted),
-    );
-
-    const working = yield* attempt("target.working", () =>
-      Promise.all(
-        ids.map((session) => this.harness.commit((tx) => isWorking(tx, session), context)),
-      ),
-    );
-
-    const anyLocal = working.some(Boolean);
-
-    // Local work is aborted first, exactly as before: a remote object that is slow to answer must
-    // not keep a worker here running and writing to a shared checkout.
-    for (const [index, session] of ids.entries()) {
-      if (!working[index]) continue;
-
-      const conversation = yield* attempt("target.open", () =>
-        this.harness.conversation(session, context),
+      const ids = yield* attempt("target.subtree", () =>
+        subtreeOf(this.harness, target, context, hosted),
       );
 
-      if (conversation) {
-        yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
-        yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
-      }
-    }
-
-    // Then the remote children of the subtree, asked their state first in batches of
-    // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
-    // missed): only one its object says is running is stopped. These results only shape the reply.
-    const remote = this.deps.remote;
-    let stopped = 0;
-    let failed = 0;
-
-    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
-      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
-
-      const results = yield* attempt("target.remote_stops", () =>
+      const working = yield* attempt("target.working", () =>
         Promise.all(
-          batch.map(async (publicId) => {
-            if (!remote) return 0;
-
-            // A state-only read: its own object's answer, without its transcript or evidence.
-            let state: RemoteStatus["state"];
-
-            try {
-              state = (await remote.status(publicId, 1, { stateOnly: true })).state;
-            } catch {
-              // Unreachable: try to stop it anyway rather than leave a run behind.
-              state = "running";
-            }
-
-            if (state !== "running") return 0;
-
-            try {
-              return (await remote.stop(publicId)).ok ? 1 : -1;
-            } catch {
-              return -1;
-            }
-          }),
+          ids.map((session) => this.harness.commit((tx) => isWorking(tx, session), context)),
         ),
       );
 
-      for (const result of results) {
-        if (result > 0) stopped++;
+      const anyLocal = working.some(Boolean);
 
-        if (result < 0) failed++;
+      // Local work is aborted first, exactly as before: a remote object that is slow to answer must
+      // not keep a worker here running and writing to a shared checkout.
+      for (const [index, session] of ids.entries()) {
+        if (!working[index]) continue;
+
+        const conversation = yield* attempt("target.open", () =>
+          this.harness.conversation(session, context),
+        );
+
+        if (conversation) {
+          yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
+          yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
+        }
       }
-    }
 
-    const idleRemotes = hosted.length - stopped - failed;
+      // Then the remote children of the subtree, asked their state first in batches of
+      // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
+      // missed): only one its object says is running is stopped. These results only shape the reply.
+      const remote = this.deps.remote;
+      let stopped = 0;
+      let failed = 0;
 
-    if (!anyLocal && stopped === 0 && failed === 0)
-      return hosted.length === 0
-        ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
-        : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
+      for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
+        const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
 
-    if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
+        const results = yield* attempt("target.remote_stops", () =>
+          Promise.all(
+            batch.map(async (publicId) => {
+              if (!remote) return 0;
 
-    return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
-  });
+              // A state-only read: its own object's answer, without its transcript or evidence.
+              let state: RemoteStatus["state"];
+
+              try {
+                state = (await remote.status(publicId, 1, { stateOnly: true })).state;
+              } catch {
+                // Unreachable: try to stop it anyway rather than leave a run behind.
+                state = "running";
+              }
+
+              if (state !== "running") return 0;
+
+              try {
+                return (await remote.stop(publicId)).ok ? 1 : -1;
+              } catch {
+                return -1;
+              }
+            }),
+          ),
+        );
+
+        for (const result of results) {
+          if (result > 0) stopped++;
+
+          if (result < 0) failed++;
+        }
+      }
+
+      const idleRemotes = hosted.length - stopped - failed;
+
+      if (!anyLocal && stopped === 0 && failed === 0)
+        return hosted.length === 0
+          ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
+          : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
+
+      if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
+
+      return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
+    });
+  }
 
   /**
    * Tell a worker's parent that its run died here. A worker reports with send_to_session; one

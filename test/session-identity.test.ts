@@ -96,6 +96,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   // The same decision, for a wait: the caller is the waiter the registration is written for
   // (waitFrom in agent.ts).
   { rpc: "waitFrom", caller: { at: "argument", index: 0 } },
+  // The same session, for a stop: `owner` checks the target's recorded parent against it before
+  // anything is stopped (cancelFrom in agent.ts).
+  { rpc: "cancelFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
@@ -523,6 +526,7 @@ function watch() {
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
     waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
+    cancelFrom: vi.spyOn(Agent.prototype, "cancelFrom"),
   };
 
   const childReport = vi.spyOn(Agent.prototype, "childReport");

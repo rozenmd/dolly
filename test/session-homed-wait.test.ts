@@ -16,30 +16,31 @@ import { Agent } from "../src/agent";
  * every caller/target pair this step covers.
  *
  * Who may wait on whom is exactly who may read the target's status (`task_status`): the wait is
- * resolved and authorised by `owner`'s own records, through the same decision `statusFrom` and
- * `statusInHomedObject` make, so there is no second rule. What this file pins, with both sessions
- * hosted in `owner` where main allowed it:
+ * resolved and authorised by `owner`'s own records, through the same decision `statusFrom`,
+ * `statusInHomedObject` and `statusInHostedConversation` make, so there is no second rule.
  *
- * | waiter                     | target in its own object            | result                     |
- * | -------------------------- | ----------------------------------- | -------------------------- |
- * | a session in `owner`       | a session it may read (web-rooted)  | waits, wakes on its stop   |
- * | a session in its own object | a session it may read (web-rooted) | waits through `waitFrom`   |
- * | either                     | its own child (existing path)       | unchanged (`remote`)       |
- * | either                     | a session it may not read           | `task_status`'s refusal    |
- * | either                     | itself                              | refused, before any read   |
- * | a session in `owner`       | a session `owner` hosts             | reads it here (unchanged)  |
- * | a session in its own object | a session `owner` hosts              | `task_status`'s refusal    |
+ * | waiter                      | target                              | result                     |
+ * | --------------------------- | ----------------------------------- | -------------------------- |
+ * | a session in `owner`        | a session it may read, in an object | waits, wakes on its stop   |
+ * | a session in its own object | a session it may read, in an object | waits through `waitFrom`   |
+ * | either                      | its own child (existing path)       | unchanged (`remote`)       |
+ * | either                      | a session it may not read           | `task_status`'s refusal    |
+ * | either                      | itself                              | refused, before any read   |
+ * | a session in `owner`        | a session `owner` hosts             | reads it here (unchanged)  |
+ * | a session in its own object | a session `owner` hosts             | the same rule, nap-only    |
  *
- * The last two rows are `owner`'s own rule, not this step's: a target `owner` hosts is a
- * conversation there, and a session object cannot read one, so it cannot wait on one either — the
- * same answer `task_status` gives (`No task/session with id …`). Supporting that pairing needs a
- * new read direction for a conversation `owner` hosts, which is a change to who may read whom and
- * therefore a separate decision, not something this file's implementation may assume.
+ * A target `owner` hosts is a conversation there, and `owner` is the only object that can read one
+ * for a session in an object of its own: the decision is the one `task_status` makes for the same
+ * pair (its parity table is in test/session-homed-status.test.ts), so a wait is allowed exactly
+ * where a read is and refused in the same words. Nothing is registered for such a target — `owner`
+ * keeps no wait state, and the target has no object of its own to write one in — so the answer says
+ * `registered: false` and the waiter's own timer naps and re-reads (`HOMED_CHECK_FIRST_MS` and
+ * after). An already idle target wakes at once, and the timeout wording is every other wait's.
  *
- * The registration lives in the WAITED-ON session's own object (`waiters`, one key) and nowhere
- * else: its stop push carries the waiters to `owner`, which forwards the existing wake to each
- * waiter's home and stores nothing. A lost wake is therefore only a delay: the waiter's own task
- * naps and re-reads the target through the same decision (`HOMED_CHECK_FIRST_MS` and after).
+ * The registration for a target that DOES live in an object of its own is written in that object
+ * (`waiters`, one key) and nowhere else: its stop push carries the waiters to `owner`, which
+ * forwards the existing wake to each waiter's home and stores nothing. A lost wake is therefore
+ * only a delay: the waiter's own task naps and re-reads the target through the same decision.
  *
  * Real Durable Objects, real storage and real RPC throughout; the model is the suite's fake.
  */
@@ -889,6 +890,54 @@ it("wakes a wait on a session that is archived while it waits", async () => {
   );
 }, 90_000);
 
+it("waits on a session owner hosts when owner's answer predates `registered`", async () => {
+  const release = holdTurns("Finished without a registration answer");
+
+  const waiter = await webSessionInObject();
+  const conversation = await adoptedConversation(waiter);
+  const target = await webSessionInOwner();
+
+  await startHostedTurn(target.publicId, "Work on the older owner");
+
+  await expect
+    .poll(() => hostedState(waiter, conversation, target.publicId), { timeout: 30_000 })
+    .toBe("running");
+
+  // An `owner` whose `waitFrom` answer predates `registered`: the field is absent, which this build
+  // reads as "not registered" — the nap-only wait, exactly what this pairing does anyway.
+  const original = Agent.prototype.waitFrom;
+
+  vi.spyOn(Agent.prototype, "waitFrom").mockImplementation(async function (
+    this: Agent,
+    ...args: Parameters<typeof original>
+  ) {
+    const answer = await original.apply(this, args);
+
+    return "status" in answer ? { status: answer.status } : answer;
+  });
+
+  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, {
+    session_id: target.publicId,
+  });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  expect(waited.waiting_on).toContain(target.publicId);
+
+  // Nothing is registered anywhere, and the waiter's own timer completes the wait.
+  expect(await stored("owner", "waiters")).toBeUndefined();
+
+  release();
+
+  await expect
+    .poll(() => occurrences(sessionObjectNameOf(waiter), waiter, WAKE), { timeout: 90_000 })
+    .toBe(1);
+
+  expect(JSON.stringify(await home(waiter).transcript(waiter))).toContain(
+    "Finished without a registration answer",
+  );
+}, 180_000);
+
 it("refuses cleanly against an owner and a target one deploy behind", async () => {
   mockFetch(async () => answer("Noted"));
 
@@ -976,16 +1025,51 @@ it("adds no read, no write and no call on any path when nothing is homed", async
   expect(spies.put).not.toHaveBeenCalled();
   expect(documents.mock.calls.map((call) => call[0])).not.toContain(undefined);
 
+  // A session object's questions about a session `owner` hosts cost `owner` nothing at all while
+  // nothing is homed: the status rung, the registration and the stop are each answered from memory
+  // (`homes:any`), in main's words, before any read, any SQL and any document.
+  const caller = mintObjectSessionId();
+  const hostedId = mintPublicId();
+  const deadline = { deadlineAt: Date.now() + 60_000, token: crypto.randomUUID() };
+
+  const direct = await countStorage();
+
+  const commits = await runInDurableObject(owner(), (agent) =>
+    vi.spyOn(agent["harness"], "commit"),
+  );
+
+  // `vi.spyOn` on a method already spied here returns that same spy: measure the documents this
+  // block reads by the change in its count, not by a fresh spy.
+  const documentsBefore = documents.mock.calls.length;
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.statusFrom(caller, hostedId, 12, false)),
+  ).toEqual({ error: unknownSession(hostedId) });
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.waitFrom(caller, hostedId, deadline, false)),
+  ).toEqual({ error: unknownSession(hostedId) });
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.cancelFrom(caller, hostedId)),
+  ).toBeUndefined();
+
+  expect(counted(direct)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
+  expect(commits).not.toHaveBeenCalled();
+  expect(documents.mock.calls.length).toBe(documentsBefore);
+  expect(await stored("owner", "waiters")).toBeUndefined();
+
   // The same inside a session object, for an id that cannot name one of its own: no RPC to
-  // `owner` either, because the shape gate answers in memory first.
+  // `owner` either, because the shape gate answers in memory first. (A fresh spy is the same spy as
+  // `asked`, so the count is measured rather than "never called".)
   const hosted = await webSessionInObject();
   const conversation = await adoptedConversation(hosted);
-  const localAsked = vi.spyOn(Agent.prototype, "waitFrom");
+  const localBefore = asked.mock.calls.length;
 
   expect(
     await waitIn(sessionObjectNameOf(hosted), conversation, { session_id: "not-a-session" }),
   ).toEqual({ error: unknownSession("not-a-session") });
-  expect(localAsked).not.toHaveBeenCalled();
+  expect(asked.mock.calls.length).toBe(localBefore);
 
   // A stop push from a session in its own object that names no waiters (the shape every build
   // before this one sent) reads no `waiters` key in `owner` and writes none: `owner` acts on the
