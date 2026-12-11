@@ -2952,9 +2952,10 @@ export class Agent extends DurableObject<Env> {
    * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
    * creates a worker in its own session object, the parent sessions it is limited to when it
    * carries an allowlist, and the per-kind switches (`web`, `orchestrator`), off unless stored as
-   * true. Off unless the owner turned it on. It gates NEW sessions only. A session object whose
-   * home is recorded stays reachable through `homeOf` (and through the session object's own tools)
-   * whatever it says, so turning it off later strands nothing and moves no stored data.
+   * true. Off unless the owner turned it on. It gates NEW sessions that start here, and nothing
+   * else: a session object whose home is recorded stays reachable through `homeOf` (and through the
+   * session object's own tools), and keeps spawning into objects of its own, whatever the setting
+   * says now. Turning it off later therefore strands nothing and moves no stored data.
    */
   sessionObjects() {
     this.ownerOnly();
@@ -3643,9 +3644,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `Coordination`'s way into a session object (`RemoteSessions` in session-remote.ts), for the
-   * spawn path when the setting is on. `create` is the only method the setting gates: `deliver`,
-   * `status` and `stop` resolve through the recorded home, so a child that was created while the
-   * setting was on stays reachable, stoppable and readable after it is turned off.
+   * spawn path when the setting is on. `create` reaches `owner`'s directory either way, and a spawn
+   * from a session that is already in an object of its own is decided there from `owner`'s own
+   * records, not by the setting: `deliver`, `status` and `stop` resolve through the recorded home,
+   * so a child that was created while the setting was on stays reachable, stoppable and readable
+   * after it is turned off.
    *
    * A session object asks `owner` for every one of them: `owner` is the directory — the only object
    * that mints session objects and records where they live — so a parent that is itself remote has
@@ -4526,9 +4529,8 @@ export class Agent extends DurableObject<Env> {
    *
    * The switch is `web` — or `orchestrator` for a start that asks to be one — and it is read and
    * enforced here, from this creation's own flag, rather than by the caller: a caller can never
-   * create one with the switch off, exactly as `createChildForSessionObject` re-checks the worker
-   * switch for a spawn from a session object. One setting read, cached per instance, on the create
-   * path only, and a create that is refused writes nothing at all.
+   * create one with the switch off. One setting read, cached per instance, on the create path only,
+   * and a create that is refused writes nothing at all.
    *
    * An orchestrator is refused for now, whatever the switch says: one in an object of its own needs
    * owner decisions this change does not make (the chief it is listed under, the tree it starts).
