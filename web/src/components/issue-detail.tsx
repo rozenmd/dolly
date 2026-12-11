@@ -282,6 +282,7 @@ export function IssueDetail({
     );
 
     epicRequest.current = request;
+    pendingEpic.current = epicNumber;
     setEpicBusy(true);
     setEpicError("");
     setThread((held) => (held ? { ...held, issue: { ...held.issue, epicNumber } } : held));
