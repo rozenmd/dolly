@@ -6,6 +6,7 @@ import {
   abortAllDurableObjects,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
@@ -104,6 +105,24 @@ function keys(name: string) {
 
 function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
+}
+
+/**
+ * The keys one storage call names: the single key of `get(key)` / `put(key, value)`, the keys of a
+ * batched get's array, or the entries of a batched put's object — the form `RemoteFacts.save` uses,
+ * so a chief key added to that batch is counted rather than read as `[object Object]`.
+ */
+function storageKeys(call: readonly unknown[]): string[] {
+  const [first, ...rest] = call;
+
+  if (rest.length > 0) return [String(first)];
+
+  if (Schema.is(Schema.String)(first)) return [first];
+
+  if (Array.isArray(first)) return first.map(String);
+
+  // SAFETY: the entries form hands the call one object, whose own keys are the keys it names.
+  return Object.keys(first as object);
 }
 
 /** The public id of a session `owner` created, as the composer would. */
@@ -778,8 +797,7 @@ it("decides a chief's child from the record it already read, in one read and no 
   spy.get.mockClear();
   spy.put.mockClear();
 
-  const names = (call: readonly unknown[]) =>
-    Array.isArray(call[0]) ? call[0].map(String) : [String(call[0])];
+  const names = (call: readonly unknown[]) => storageKeys(call);
 
   const chiefReads = () => spy.get.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
   const chiefWrites = () => spy.put.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));

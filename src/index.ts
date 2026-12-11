@@ -718,9 +718,11 @@ app.put("/api/settings/preferences", (c) =>
  *
  * `web`, `orchestrator` and `chief` are the per-kind switches beside it (session-remote.ts): a
  * session started from the web app that is not an orchestrator, a session started as an
- * orchestrator, and the chief of staff. They are independent of `enabled` and of each other, absent
- * means off, and nothing reads them to make a decision yet. The PUT writes the whole value, so an
- * omitted optional field clears a stored one — the rule `parents` already follows.
+ * orchestrator, and the chief of staff. They are independent of `enabled` and of each other, and
+ * absent means off. `web` and `orchestrator` choose the home a new web start is created in
+ * (`startSession`); nothing reads `chief` yet, so storing it changes nothing. The PUT writes the
+ * whole value, so an omitted optional field clears a stored one — the rule `parents` already
+ * follows.
  */
 app.get("/api/settings/session-objects", (c) =>
   handle(
