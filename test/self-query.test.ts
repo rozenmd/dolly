@@ -1640,7 +1640,11 @@ it("answers the last page before 250 short, and pages locally only past it", asy
   expect(depths).toEqual([250]);
   expect(last.hits).toHaveLength(25);
   expect(last.nextOffset).toBeUndefined();
-  expect(last.partial).toBeUndefined();
+
+  // The cap, not the results, is what stops the walk here: both totals say more matches exist, so
+  // the page says where merged results end instead of looking complete at 250.
+  expect(last).toMatchObject({ partial: true });
+  expect(last.partialNote).toContain("250");
 
   // A limit that does not divide the cap still reaches the hits just before it: the page is merged
   // and comes back short, with `partial`, instead of switching to this object's index.
@@ -2014,11 +2018,17 @@ it("asks for public-only hits and shows a proven one as public", async () => {
   // A search object cannot settle this filter from its push-time snapshot, so it is asked to prove
   // it, and only what it proves is shown: as public, because that is what proving it means.
   expect(asked).toHaveLength(1);
-  expect(asked[0]).toMatchObject({ publicOnly: true, depth: 10 });
+  // A public-only query takes the whole reachable window too: the provider drops hits after the shard
+  // ranked and limited them, so a page-sized window could end before a survivor.
+  expect(asked[0]).toMatchObject({ publicOnly: true, depth: 250 });
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21, 12]);
   expect(answer.hits?.every((hit) => hit.visibility === "public")).toBe(true);
+
+  // The recheck runs after the shard ranked and limited its page, so the total is what this merge
+  // could check — a floor — and the answer says so.
   expect(answer.total).toBe(3);
-  expect(answer.partial).toBeUndefined();
+  expect(answer).toMatchObject({ partial: true });
+  expect(answer.partialNote).toContain("floor");
   expect(answer.privateHits).toBeUndefined();
 });
 
@@ -2123,6 +2133,126 @@ it("never asks a search object for a caller that may not read sessions", async (
 
   expect(denied).toMatchObject({ ok: false });
   expect(asked).not.toHaveBeenCalled();
+});
+
+it("keeps a public-only page from ending at a hit the recheck drops", async () => {
+  // The provider drops a hit whose repository went private AFTER the shard ranked and limited the
+  // page, so a page-sized window would let the survivor behind it be missed entirely.
+  const ranked = [
+    homedSearchHit(HOMED_TWO.id, 41, "now private notes", SEARCH_TIME, 1),
+    homedSearchHit(HOMED_ONE.id, 21, "still public notes", SEARCH_TIME, 2),
+  ];
+
+  const depths: number[] = [];
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    homedSearch: async ({ depth }) => {
+      depths.push(depth);
+
+      return [
+        {
+          hits: ranked.slice(0, depth).filter((hit) => hit.session !== HOMED_TWO.id),
+          total: ranked.length,
+          applied: { publicOnly: true },
+        },
+      ];
+    },
+  });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", visibility: "public", limit: 1 },
+      deps,
+    ),
+  );
+
+  // The window is the whole reachable depth, so the survivor behind the dropped hit is served, and
+  // the total is what this merge could check rather than the shard's pre-recheck count.
+  expect(depths).toEqual([250]);
+  expect(answer.hits?.map((hit) => hit.session)).toEqual([HOMED_ONE.id]);
+  expect(answer.hits?.[0].visibility).toBe("public");
+  expect(answer.total).toBe(1);
+  expect(answer).toMatchObject({ partial: true });
+  expect(answer.partialNote).toContain("floor");
+});
+
+it("drops a proven public hit whose own row's repository is not public", async () => {
+  // The provider can only prove what it re-checked; this object still holds the row, so a hit whose
+  // session's own repository is not public now never reaches a public-only answer.
+  const deps = searchDeps({
+    ...searchFixture(),
+    homedSearch: async () => [
+      {
+        hits: [
+          homedSearchHit(HOMED_ONE.id, 21, "public notes", SEARCH_TIME, 1),
+          homedSearchHit(HOMED_TWO.id, 31, "private notes", SEARCH_TIME, 2),
+        ],
+        total: 2,
+        applied: { publicOnly: true },
+      },
+    ],
+  });
+
+  const answer = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", visibility: "public" }, deps),
+  );
+
+  expect(answer.hits?.map((hit) => hit.session)).toEqual([HOMED_ONE.id]);
+  expect(answer.total).toBe(1);
+});
+
+it("drops a hit its source's repository echo does not cover", async () => {
+  // A source can echo the filter and still answer a hit from elsewhere; the row decides, so a
+  // mismatch never reaches the answer even when the echo claims the filter was applied.
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 11, "local notes")],
+    homedSearch: async () => [
+      {
+        hits: [
+          homedSearchHit(HOMED_ONE.id, 21, "app notes", SEARCH_TIME, 1),
+          homedSearchHit(HOMED_TWO.id, 31, "secret notes", SEARCH_TIME, 2),
+        ],
+        total: 2,
+        applied: { repository: "example-org/app" },
+      },
+    ],
+  });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", repository: "example-org/app" },
+      deps,
+    ),
+  );
+
+  expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
+});
+
+it("counts a repeated part once, whichever source echoes the filter", async () => {
+  const copy = homedSearchHit(HOMED_ONE.id, 21, "one notes", SEARCH_TIME, 7);
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    homedSearch: async () => [
+      { hits: [copy], total: 1 },
+      { hits: [copy], total: 1, applied: { repository: "example-org/app" } },
+    ],
+  });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", repository: "example-org/app" },
+      deps,
+    ),
+  );
+
+  // One hit for the part, and the total is the merged floor: a copy may not claim the part's place
+  // only to be dropped for a filter the copy that follows it would have passed.
+  expect(answer.hits?.map((hit) => hit.entry)).toEqual([21]);
+  expect(answer.total).toBe(1);
+  expect(answer).toMatchObject({ partial: true });
 });
 
 it("searches a session hosted in its own object through the search objects", async () => {

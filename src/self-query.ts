@@ -1005,7 +1005,7 @@ async function askHomed(
  * cannot grow, so nothing beyond it is reachable however the caller pages.
  */
 const FILTERED_TOTAL_NOTE =
-  "repository and kind are applied to the merged hits from each session's row, so total counts only the matches inside the first 250 ranked hits of each index: it is a floor, and no later page reaches further.";
+  "repository, kind and the public-only recheck are applied to the merged hits, so total counts only the matches inside the first 250 ranked hits of each index: it is a floor, and no later page reaches further.";
 
 /** Why a source's hits are missing: it did not confirm it proved the public-only filter. */
 const UNPROVEN_FILTER_NOTE =
@@ -1024,7 +1024,7 @@ const CAP_NOTE =
 
 /** What `indexedThrough` and `backfillComplete` do not cover once a search object answered. */
 const INDEXED_NOTE =
-  "indexedThrough and backfillComplete describe this object's own index only: hits a search object answered are not counted in them.";
+  "indexedThrough and backfillComplete describe this object's own index only: hits a search object answered are not counted in them. A merged total sums each source's own matches, so a part two search objects both hold can be counted twice beyond the page that was merged: treat it as approximate.";
 
 async function searchSessions(
   request: Extract<SelfQueryRequest, { action: "search_sessions" }>,
@@ -1104,7 +1104,7 @@ async function searchSessions(
   // which filters a source applied is only known once it answers, so a repository filter takes that
   // path even though a source may have applied it — and a query that needs none asks for just the
   // page it ends at.
-  const filtered = repository !== undefined || kind !== "all";
+  const filtered = repository !== undefined || kind !== "all" || publicOnly;
   const depth = merging && filtered ? MERGE_DEPTH : Math.min(offset + limit, MERGE_DEPTH);
 
   const partialReasons: string[] = [];
@@ -1244,14 +1244,24 @@ async function searchSessions(
 
     const local: SearchAnswerHit[] = result.hits.map((hit) => localHit(hit));
 
-    const homedLists: SearchAnswerHit[][] = proved.map((source) => {
-      // What this source applied, its own page already satisfies; a repository filter it did not
-      // apply is applied here, from each hit's row. `kind` is always applied here: no source knows a
-      // session's kind.
-      const appliedRepository =
-        repository === undefined || comparedRepository(source.applied?.repository) === repository;
+    // What the ROW says each proving source's sessions are, as of now: a public-only answer needs
+    // the provider's proof AND this object's own record to agree, and unknown is not public.
+    const provedRepositories = publicOnly
+      ? await deps.visibilities([
+          ...new Set(
+            proved.flatMap((source) =>
+              source.hits.flatMap((hit) => {
+                const session = bySession.get(canonicalSessionId(hit.session));
 
-      return source.hits.flatMap((hit) => {
+                return session?.repository ? [session.repository] : [];
+              }),
+            ),
+          ),
+        ])
+      : {};
+
+    const homedLists: SearchAnswerHit[][] = proved.map((source) =>
+      source.hits.flatMap((hit) => {
         const session = bySession.get(canonicalSessionId(hit.session));
 
         // The row is what a merged hit is served from: the provider authorised and masked the hit,
@@ -1259,6 +1269,19 @@ async function searchSessions(
         // title and repository.
         if (session === undefined) return [];
 
+        // A source's `applied` echo decides only what its `total` means. The row is this object's
+        // own record, so every hit is checked against it here whatever the source said — and a
+        // public-only hit also needs the row's repository to be public now, one more line of defence
+        // on the side that holds the records.
+        if (publicOnly && provedRepositories[session.repository] !== "public") return [];
+
+        if (repository !== undefined && (session.repository || "").toLowerCase() !== repository)
+          return [];
+
+        if (kind !== "all" && (kinds.get(session.id) ?? "work") !== kind) return [];
+
+        // A part two sources both answer for is one hit: the first KEPT one holds the slot and only
+        // it counts, so a copy a filter would drop cannot hide the one it would keep or subtract it.
         if (hit.seq !== undefined) {
           const key = `${session.id}:${hit.seq}`;
 
@@ -1271,15 +1294,9 @@ async function searchSessions(
           seen.add(key);
         }
 
-        const answer = homedHit(session, hit, publicOnly);
-
-        if (!appliedRepository && (answer.repository ?? "").toLowerCase() !== repository) return [];
-
-        if (kind !== "all" && answer.kind !== kind) return [];
-
-        return [answer];
-      });
-    });
+        return [homedHit(session, hit, publicOnly)];
+      }),
+    );
 
     // The local index's page is already what those filters leave (its scope narrowed it), so it is
     // not filtered a second time; only a source's page can need it.
@@ -1289,8 +1306,10 @@ async function searchSessions(
       repository !== undefined &&
       !proved.every((source) => comparedRepository(source.applied?.repository) === repository);
 
-    // A filter run here leaves only the merged hits this request could check: a floor.
-    const postFiltered = kind !== "all" || repositoryFiltered;
+    // A filter run here leaves only the merged hits this request could check: a floor. The
+    // public-only recheck is one of them — the provider drops hits after the shard ranked and limited
+    // them, so the shard's own total counts hits that are not here.
+    const postFiltered = kind !== "all" || repositoryFiltered || publicOnly;
 
     total = postFiltered
       ? fused.length
@@ -1315,10 +1334,6 @@ async function searchSessions(
 
     if (asked.malformed || proved.some((source) => source.partial))
       partialReasons.push(FAILED_SOURCE_NOTE);
-
-    // The page runs past the depth every source can be asked: what is missing is not a failure, it
-    // is where merged results stop.
-    if (offset + limit > MERGE_DEPTH) partialReasons.push(DEPTH_NOTE);
   } else if (asksHomed) {
     // `offset` is past the depth a search object can be asked, so there is no merged page: this
     // object's index answers as before, and the answer says what it cannot reach.
@@ -1346,11 +1361,19 @@ async function searchSessions(
   const respond = (kept: SearchAnswerHit[]) => {
     const next = offset + kept.length;
 
+    // The depth, not the results, is what stops this page: matched results continue past the depth
+    // every source can be asked. Say so, so a walk never looks complete at the cap.
+    const stopsAtCap = merging && next >= MERGE_DEPTH && (next < total || next < mergedPageEnd);
+
     const more = merging
       ? kept.length > 0 && next < MERGE_DEPTH && (mergedGrows ? next < total : next < mergedPageEnd)
       : next < total;
 
-    const partialNote = [...partialReasons, merging && trimmed ? CAP_NOTE : undefined]
+    const partialNote = [
+      ...partialReasons,
+      stopsAtCap ? DEPTH_NOTE : undefined,
+      merging && trimmed ? CAP_NOTE : undefined,
+    ]
       .filter((reason) => reason !== undefined)
       .join(" ");
 
@@ -1365,7 +1388,9 @@ async function searchSessions(
       indexedThrough: iso(result.indexedThrough),
       backfillComplete: result.backfillComplete,
       hits: kept,
-      ...((partial !== undefined || (merging && trimmed)) && { partial: true as const }),
+      ...((partial !== undefined || stopsAtCap || (merging && trimmed)) && {
+        partial: true as const,
+      }),
       ...(partialNote && { partialNote }),
       privateHits,
       notes,
