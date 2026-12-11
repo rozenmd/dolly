@@ -8248,6 +8248,11 @@ export class Agent extends DurableObject<Env> {
             conversation.abort(BACKGROUND_CONTEXT, { background: true }),
           );
 
+          // A cancel reaches the session the same way the web's Stop does, so a run here records
+          // its end the same way: `failed`/"Stopped", as `AutomationRunTask.abort` settles one
+          // `owner` hosts.
+          yield* Effect.promise(() => this.recordStoppedRunEnd(adopted.conversation));
+
           stopped = true;
         }
 
@@ -8507,14 +8512,24 @@ export class Agent extends DurableObject<Env> {
     const ended = this.factsRunning === true;
     this.factsRunning = running;
 
-    if (running) this.watchOwnActivity(id);
-    else {
+    if (running) {
+      // A new run: whatever ended before is no longer "the current interrupt".
+      this.interruptedRun = undefined;
+      this.watchOwnActivity(id);
+    } else {
       this.stopOwnActivity();
 
       // A run that actually ended without this session having published: the registry commit
       // precedes the publication, so `owner` can say by now whether the spawn's record landed.
       // The watcher's first reading of an idle graph is not an end and asks nothing.
-      if (ended) void this.healPublication();
+      if (ended) {
+        void this.healPublication();
+
+        // And a run of an automation that ended without an answer never reaches `afterRun`, so its
+        // end is recorded here, from the live document's `runFailure`, exactly as a stop records it.
+        // Guarded by the kind before any call, so every other session pays nothing for this.
+        if (this.adopted?.kind === "automation") this.ctx.waitUntil(this.recordStoppedRunEnd(id));
+      }
     }
 
     this.remoteFactsChanged();
@@ -9519,6 +9534,66 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The end of a run's turn that stopped without an answer, as the task that would have hosted it
+   * states it: `AutomationRunTask`'s abort handler settles `failed`/`Stopped`, and its deliver
+   * phase settles every other unanswered end — a model error, a turn limit, a run whose restarts
+   * ran out — `failed` with "The run ended without an answer".
+   *
+   * `interrupted` is "Interrupt and send now" (`finishInterrupt`): that stops only the generation,
+   * and a run `owner` hosts is not its task's abort then but its deliver phase, reading the
+   * submission's unanswered settlement, so its text is the deliver phase's.
+   */
+  private stoppedRunEnd(reason: string, interrupted: boolean): NonNullable<SessionFacts["runEnd"]> {
+    return {
+      status: "failed",
+      error: reason === "aborted" && !interrupted ? "Stopped" : "The run ended without an answer",
+    };
+  }
+
+  /**
+   * Record the end of an automation run's turn that ended without an answer — the end `afterRun`
+   * never sees, since Pi runs it only for a run that answered — in this object's own storage and
+   * the facts push that follows, exactly as `recordRunEnd` records an answered one.
+   *
+   * Pi's live document says why the run ended (`runFailure`). None means the run answered, or none
+   * ended: an answered run holds `afterRun` from its answer's own commit, so an abort cannot mark it
+   * failed, and its `afterRun` records its own end. Every path that can end a turn unanswered calls
+   * this: a stop (`abort`, the object's `stop` for a cancel), the task graph seeing a run fail, and
+   * a start that finds the end was never written (a restart between the end and the push). `owner`
+   * settles the row once however often this records the same end.
+   */
+  private async recordStoppedRunEnd(
+    conversationId: ConversationId,
+    interrupted = this.interruptedRun === conversationId,
+  ) {
+    if (this.adopted?.kind !== "automation") return false;
+
+    try {
+      const live = await this.harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT);
+
+      if (live?.runFailure === undefined) return false;
+
+      const end = this.stoppedRunEnd(live.runFailure.reason, interrupted);
+
+      await this.ctx.storage.put(RUN_END_KEY(conversationId), end);
+
+      this.runEnd = end;
+      this.remoteFactsChanged();
+
+      return true;
+    } catch (error) {
+      // Best effort, like every other end-of-turn record: the next start reads the live document
+      // again and the settle it owes `owner` is not lost by a failed write or read here.
+      console.warn("automation_run_end_failed", {
+        event: "automation_run_end_failed",
+        ...exceptionDetails(error),
+      });
+
+      return false;
+    }
+  }
+
+  /**
    * Read back the end of a run's last turn, once per instance: a turn that ended before an eviction
    * still owes `owner` the settle, and the push that carries it is armed here.
    */
@@ -9531,10 +9606,22 @@ export class Agent extends DurableObject<Env> {
       RUN_END_KEY(adopted.conversation),
     );
 
-    if (stored === undefined) return;
+    if (stored !== undefined) {
+      this.runEnd = stored;
+      this.remoteFactsChanged();
 
-    this.runEnd = stored;
-    this.remoteFactsChanged();
+      return;
+    }
+
+    // No end is stored: either the run has not ended, or it ended without an answer and the write
+    // above never happened (a restart between the end and the push). `runFailure` tells the two
+    // apart, so the end a run `owner` hosts would already have settled is recorded here. The
+    // interrupt marker still on disk says which text an aborted run gets: that path stops only the
+    // generation, and a run `owner` hosts is settled by its deliver phase then.
+    const interrupted =
+      (await this.ctx.storage.get<boolean>(interruptKey(adopted.conversation))) === true;
+
+    await this.recordStoppedRunEnd(adopted.conversation, interrupted);
   }
 
   private async buildRemoteFacts(
@@ -12623,6 +12710,14 @@ export class Agent extends DurableObject<Env> {
    * labels the calls it cuts off itself.
    */
   private readonly stops = new Map<string, { at: number; calls: Set<string> }>();
+  /**
+   * The conversation whose current run "Interrupt and send now" is stopping (`finishInterrupt`).
+   * That stops only the generation, so the run ends without an answer as far as Pi is concerned,
+   * but a run `owner` hosts is settled by its deliver phase then, not by its task's abort handler:
+   * this is what tells the end-of-run paths here to record the deliver phase's text rather than
+   * "Stopped". Cleared when the next run starts, so it only ever names one turn.
+   */
+  private interruptedRun: ConversationId | undefined;
 
   /**
    * Move `conversationId`'s running foreground shell commands to the background, so an owner's
@@ -20127,9 +20222,17 @@ export class Agent extends DurableObject<Env> {
 
     if (running !== undefined) {
       await this.noteStop(conversationId);
+      // Until the next run starts, every end-of-run path here knows this one was interrupted, not
+      // stopped: the watcher may see the run end before the record below runs.
+      this.interruptedRun = conversationId;
       // The run and the work it owns: running tools are signalled, not waited out.
       await this.harness.abortTask(running, BACKGROUND_CONTEXT);
       await this.harness.waitForTask(running, BACKGROUND_CONTEXT);
+
+      // An interrupt stops only the generation, so a run here ends without Pi's `afterRun` too. A
+      // run `owner` hosts is not aborted as a task by an interrupt: its deliver phase settles the
+      // unanswered submission, which is why this records that phase's text.
+      await this.recordStoppedRunEnd(conversationId, true);
     }
 
     await conversation?.commit(async (tx) => {
@@ -21074,6 +21177,12 @@ export class Agent extends DurableObject<Env> {
         yield* attempt("pi.abort", () =>
           conversation.value.abort(BACKGROUND_CONTEXT, { background: true }),
         );
+
+        // A run of an automation in its own object ends here without Pi's `afterRun` (it runs only
+        // for a run that answered). Its own object records the end the facts push carries, so
+        // `owner` settles the row `failed`/"Stopped" — what `AutomationRunTask.abort` settles for a
+        // run it hosts — instead of leaving the automation's overlap check held for ever.
+        yield* Effect.promise(() => this.recordStoppedRunEnd(conversation.value.id));
 
         return { state: "aborted" };
       }),

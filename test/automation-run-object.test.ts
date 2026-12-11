@@ -77,7 +77,7 @@ function answer(text: string) {
 }
 
 /** The model: every request is recorded and answered by `reply`. */
-function model(reply: (body: string) => Response | Promise<Response>) {
+function model(reply: (body: string, request: Request) => Response | Promise<Response>) {
   const requests: string[] = [];
 
   mockFetch(async (input, init) => {
@@ -90,11 +90,21 @@ function model(reply: (body: string) => Response | Promise<Response>) {
     const body = await request.text();
     requests.push(body);
 
-    return reply(body);
+    return reply(body, request);
   });
 
   return requests;
 }
+
+/** A model response that never arrives, but ends when its request is aborted. */
+const hang = (request: Request) =>
+  new Promise<Response>((_, reject) =>
+    request.signal.addEventListener("abort", () => reject(request.signal.reason)),
+  );
+
+/** What a model answers when it fails: a request no retry or fallback fixes. */
+const failed = () =>
+  new Response(JSON.stringify({ error: { message: "upstream exploded" } }), { status: 400 });
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -164,6 +174,11 @@ async function create(body: { [key: string]: Json }) {
 /** The switch this change reads, and nothing else: the worker switch stays off. */
 async function switchOn() {
   await owner().setSessionObjects(false, undefined, { automation: true });
+}
+
+/** The switch off: a run is a conversation in `owner`, exactly as every run was before this change. */
+async function switchOff() {
+  await owner().setSessionObjects(false, undefined, { automation: false });
 }
 
 /** Run an automation by hand, as Settings > Automations does; a repeat of `requestId` is a retry. */
@@ -1731,3 +1746,215 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
   expect((await runsOf(created.id))[0]).toMatchObject({ sessionId: row.sessionId });
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toHaveLength(1);
 }, 60_000);
+
+it("settles a failed model turn exactly as a run hosted in owner", async () => {
+  const failedTurn = async (own: boolean) => {
+    // A 400 is a model error no retry or fallback fixes: the turn ends without an answer.
+    model(() => failed());
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Failed own object" : "Failed hosted",
+      prompt: "Do the thing",
+    });
+
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    const [row] = await runsOf(automation.id);
+
+    return {
+      status: run.status,
+      duplicate: run.body.duplicate ?? false,
+      recorded: row?.sessionId === sessionId,
+      row: { status: row?.status, error: row?.error },
+    };
+  };
+
+  const own = await failedTurn(true);
+  const hosted = await failedTurn(false);
+
+  // The app's answer, the status and the error text are the ones a run `owner` hosts leaves.
+  expect(own).toEqual(hosted);
+  expect(own.row).toEqual({ status: "failed", error: "The run ended without an answer" });
+  expect(own.recorded).toBe(true);
+}, 90_000);
+
+it("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
+  const stopped = async (own: boolean) => {
+    // The model never answers: the run is working until the stop arrives.
+    const requests = model((_, request) => hang(request));
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Stopped own object" : "Stopped hosted",
+      prompt: "Take forever",
+    });
+
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(1);
+    await expect
+      .poll(async () => (await transcript(sessionId)).includes("Take forever"), { timeout: 10_000 })
+      .toBe(true);
+
+    // The web app's stop: `POST /api/sessions/<id>/abort`, through the Worker route.
+    const answered = await api(`/sessions/${sessionId}/abort`, "POST", {});
+    const body = await answered.json<{ state?: string }>();
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    const [row] = await runsOf(automation.id);
+
+    return { status: answered.status, body, row: { status: row?.status, error: row?.error } };
+  };
+
+  const own = await stopped(true);
+  const hosted = await stopped(false);
+
+  expect(own).toEqual(hosted);
+  expect(own).toEqual({
+    status: 200,
+    body: { state: "aborted" },
+    row: { status: "failed", error: "Stopped" },
+  });
+}, 120_000);
+
+it("releases a stopped run's overlap check, as a run hosted in owner does", async () => {
+  const again = async (own: boolean) => {
+    let calls = 0;
+
+    // The first turn never answers; every later run does.
+    model((_, request) => (calls++ === 0 ? hang(request) : answer("The second run")));
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Overlap own object" : "Overlap hosted",
+      prompt: "Do the thing",
+    });
+
+    const first = await runByHand(automation.id);
+    const sessionId = first.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+    expect((await api(`/sessions/${sessionId}/abort`, "POST", {})).status).toBe(200);
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    // The stopped run no longer holds the automation: the next admission starts its own run.
+    const second = await runByHand(automation.id);
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("succeeded");
+
+    return {
+      second: { status: second.status, duplicate: second.body.duplicate ?? false },
+      statuses: (await runsOf(automation.id)).map((row) => row.status),
+    };
+  };
+
+  const own = await again(true);
+  const hosted = await again(false);
+
+  expect(own).toEqual(hosted);
+  expect(own).toEqual({
+    second: { status: 202, duplicate: false },
+    statuses: ["succeeded", "failed"],
+  });
+}, 120_000);
+
+it("settles a run once, and a later push cannot flip the settled row", async () => {
+  const settledOnce = async (own: boolean) => {
+    model(() => failed());
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Once own object" : "Once hosted",
+      prompt: "Do the thing",
+    });
+
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    const [settled] = await runsOf(automation.id);
+
+    // The web's Stop after the turn failed settles nothing again, and neither does a push that
+    // states a different outcome: the row a run `owner` hosts leaves is the one that stays.
+    const answered = await api(`/sessions/${sessionId}/abort`, "POST", {});
+    const body = await answered.json<{ state?: string }>();
+
+    if (own) {
+      const publicId = publicIdOf(sessionId);
+
+      expect(
+        await owner().sessionFacts({
+          publicId,
+          seq: 50_001,
+          row: {
+            id: publicId,
+            model: MODEL,
+            title: "Once own object",
+            repository: "",
+            updatedAt: Date.now(),
+            archived: false,
+          },
+          running: false,
+          at: Date.now(),
+          runEnd: { status: "succeeded", summary: "A late answer" },
+        }),
+      ).toMatchObject({ stored: true });
+    }
+
+    const [after] = await runsOf(automation.id);
+
+    return {
+      status: answered.status,
+      body,
+      before: { status: settled?.status, error: settled?.error, summary: settled?.summary },
+      after: { status: after?.status, error: after?.error, summary: after?.summary },
+    };
+  };
+
+  const own = await settledOnce(true);
+  const hosted = await settledOnce(false);
+
+  expect(own.status).toBe(200);
+  expect(own.body).toEqual(hosted.body);
+  expect(own.after).toEqual(own.before);
+  expect(own.after).toEqual({
+    status: "failed",
+    error: "The run ended without an answer",
+    summary: undefined,
+  });
+  expect(hosted.after).toEqual(hosted.before);
+}, 90_000);
