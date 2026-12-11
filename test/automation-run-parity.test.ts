@@ -746,6 +746,11 @@ it("starts a run of every kind the same way for permissions: the trigger changes
 
   const target = await webSessionInObject();
 
+  // `webSessionInObject` writes the setting the web kind needs, so the automation switch it replaced
+  // is turned back on before any run is created: otherwise the scheduled and webhook runs start in
+  // `owner`, and this test compares a conversation against an object.
+  await owner().setSessionObjects(false, undefined, { automation: true });
+
   const scheduled = await create({
     name: "Scheduled parity",
     prompt: "List stale pull requests",
@@ -863,6 +868,16 @@ function keysOfCall(args: readonly unknown[]): string[] {
 }
 
 /** What those spies recorded since they were last reset. */
+/**
+ * The numeric cost of one measured call. The key literals `counted` also returns end in the fixture's
+ * own ids (two sessions' records cost the same get with different keys), so parity compares these.
+ */
+function counters(counts: ReturnType<typeof counted>) {
+  const { get, put, delete: gone, list, transaction, exec } = counts;
+
+  return { get, put, delete: gone, list, transaction, exec };
+}
+
 function counted(spies: StorageSpies) {
   return {
     get: spies.get.mock.calls.length,
@@ -946,15 +961,14 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(homes.fromWeb.result).toBe(target);
   expect(homes.fromAutomation.result).toBe(runObject.id);
-  expect(homes.fromAutomation.counts).toEqual(homes.fromWeb.counts);
-  expect(homes.fromWeb.counts).toEqual({
+  expect(counters(homes.fromAutomation.counts)).toEqual(counters(homes.fromWeb.counts));
+  expect(counters(homes.fromWeb.counts)).toEqual({
     get: 1,
     put: 0,
     delete: 0,
     list: 0,
     transaction: 0,
     exec: 0,
-    keys: expect.any(Array),
   });
   expect(homes.fromWeb.counts.keys).toHaveLength(3);
   expect(homes.webCalls).toEqual(homes.automationCalls);
@@ -967,7 +981,7 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(statuses.fromWeb.result).toMatchObject({ status: { state: "idle" } });
   expect(statuses.fromAutomation.result).toEqual(statuses.fromWeb.result);
-  expect(statuses.fromAutomation.counts).toEqual(statuses.fromWeb.counts);
+  expect(counters(statuses.fromAutomation.counts)).toEqual(counters(statuses.fromWeb.counts));
   expect(statuses.webCalls).toEqual(statuses.automationCalls);
 
   // 3. A message's target leg through `deliverFrom`: the target's own record is read in the same
@@ -987,7 +1001,7 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(targets.fromWeb.result).toMatchObject({ ok: true });
   expect(targets.fromAutomation.result).toMatchObject({ ok: true });
-  expect(targets.fromAutomation.counts).toEqual(targets.fromWeb.counts);
+  expect(counters(targets.fromAutomation.counts)).toEqual(counters(targets.fromWeb.counts));
   expect(targets.webCalls).toEqual(targets.automationCalls);
 
   // 4. A message's sender leg through `deliverFrom`: the sender's own origin record is the one the
@@ -1007,7 +1021,7 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(senders.fromWeb.result).toMatchObject({ ok: true });
   expect(senders.fromAutomation.result).toMatchObject({ ok: true });
-  expect(senders.fromAutomation.counts).toEqual(senders.fromWeb.counts);
+  expect(counters(senders.fromAutomation.counts)).toEqual(counters(senders.fromWeb.counts));
   expect(senders.webCalls).toEqual(senders.automationCalls);
 
   // 5. The `dolly` reads, from a session in an object of its own and from one `owner` hosts.
@@ -1020,7 +1034,7 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(reads.fromWeb.result).toMatchObject({ ok: true });
   expect(reads.fromAutomation.result).toMatchObject({ ok: true });
-  expect(reads.fromAutomation.counts).toEqual(reads.fromWeb.counts);
+  expect(counters(reads.fromAutomation.counts)).toEqual(counters(reads.fromWeb.counts));
   expect(reads.webCalls).toEqual(reads.automationCalls);
 
   const hostedReads = await both(
@@ -1036,7 +1050,7 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(hostedReads.fromWeb.result).toMatchObject({ ok: true });
   expect(hostedReads.fromAutomation.result).toMatchObject({ ok: true });
-  expect(hostedReads.fromAutomation.counts).toEqual(hostedReads.fromWeb.counts);
+  expect(counters(hostedReads.fromAutomation.counts)).toEqual(counters(hostedReads.fromWeb.counts));
   expect(hostedReads.webCalls).toEqual(hostedReads.automationCalls);
 
   // 6. And a session of another origin is not made to pay for any of it: a GitHub-rooted sender is
