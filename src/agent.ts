@@ -656,6 +656,10 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
  * and whose thread no one else writes in. Everything else, and an unknown origin, refuses.
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
+  // A run of an automation is refused here, and refused for a run `owner` hosts on main too: its
+  // origin is the run's, not the web app's, so it may not read other sessions` history. This is the
+  // same answer for one in an object of its own — decided from `owner`'s own `session-origin:`
+  // record, never from anything the caller says.
   return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
 }
 
@@ -5592,10 +5596,11 @@ export class Agent extends DurableObject<Env> {
    * The search object a new parentless session takes: the current number, read from `owner`'s own
    * small key at most once per instance.
    *
-   * It is read only by a creation that is about to assign — `createSessionObjectNow`, on the branch
-   * that writes the claim — so a deployment that creates no session in an object of its own (the
-   * setting off, every session `owner` hosts) never reads it, and the alarm's fullness check never has
-   * a number to check. A session that inherits its parent's object never reads it either, and neither
+   * It is read only by a creation that is about to assign — `createSessionObjectNow` (a web start),
+   * on the branch that writes its claim, and `finishAutomationRun` for a run of an automation, both
+   * right before the write that brings the session into being — so a deployment that creates no
+   * session in an object of its own (the setting off, every session `owner` hosts) never reads it,
+   * and the alarm's fullness check never has a number to check. A session that inherits its parent's object never reads it either, and neither
    * does a retry: both have their name already.
    *
    * Absent is SEARCH_SHARD_FIRST, and so is a stored value this build cannot decode: the key is
@@ -5952,6 +5957,8 @@ export class Agent extends DurableObject<Env> {
     // record and a spawned worker writes no web origin, so either alone would refuse this; both
     // together mean a later creation path that gains one record without the other still cannot pass.
     // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    // An automation run is refused here on main too: it is not a session any web-started session may
+    // message.
     if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
       return undefined;
 
@@ -6425,7 +6432,8 @@ export class Agent extends DurableObject<Env> {
 
     // The home has to name this very object, as `homedTarget` requires. Then either a session
     // `owner` created itself with no parent — a web start, the one such creation path — or one of
-    // the edges above; a session another session spawned is its parent's, never a web session's.
+    // the edges above; a session another session spawned is its parent's, never a web session's. A
+    // run is refused as `homedTarget` refuses it, exactly as a run `owner` hosts is refused.`
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || senderParent === to;
 
@@ -6729,6 +6737,8 @@ export class Agent extends DurableObject<Env> {
   private async webRooted(from: PublicSessionId) {
     const host = await this.hostedFrom(from);
 
+    // An automation run is not web-rooted, here or for a run `owner` hosts on main: its origin is
+    // the run's, so it keeps the family reach every non-web root has.
     if (host === undefined || host.origin?.kind !== "web") return false;
 
     return !(
@@ -10032,9 +10042,12 @@ export class Agent extends DurableObject<Env> {
    * The intersection is the rule that keeps an edit from widening a live run: adding a server to the
    * automation grants it to the next run, not to one already working through a body (nor to the
    * children it spawns). Removing one narrows the run at its next borrow, as it does for a run
-   * `owner` hosts. An automation that is gone allows none, and a run whose object cannot answer keeps
-   * the old rule — the definition — because the only edit that could widen it is one made while the
-   * deploy overlaps, and failing closed there would take MCP away from every live run.
+   * `owner` hosts. An automation that is gone allows none.
+   *
+   * A run whose object cannot answer — an object still on a previous build, or an RPC fault — gets
+   * **no** borrowed servers for that call rather than the definition: the definition may hold a
+   * server added after the run began, which is wider than the copy the run was admitted with. A
+   * refusal is one call, and the next call gets past it once the object answers.
    */
   private async automationRunScope(
     automationId: string,
@@ -10046,9 +10059,9 @@ export class Agent extends DurableObject<Env> {
 
     const admitted = await this.admittedServers(publicId);
 
-    const allow = automation.mcpServers.filter(
-      (server) => admitted === undefined || admitted.includes(server),
-    );
+    if (admitted === undefined) return false;
+
+    const allow = automation.mcpServers.filter((server) => admitted.includes(server));
 
     return allow.length ? { allow } : false;
   }

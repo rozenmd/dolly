@@ -1614,3 +1614,192 @@ it("mints one session when two creations of the same run race", async () => {
   expect(requests).toHaveLength(1);
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 60_000);
+
+it("gives a run in its own object exactly what a run hosted here may do, and no more", async () => {
+  model(() => answer("Done"));
+
+  // The peer every comparison targets: a run `owner` hosts, which is a conversation here — the very
+  // thing a web-rooted session reaches on main.
+  await owner().setSessionObjects(false, undefined, { automation: false });
+
+  const peerAutomation = await create({ name: "Peer", prompt: "Be reachable" });
+
+  await runByHand(peerAutomation.id);
+
+  const peer = (await runsOf(peerAutomation.id))[0]?.sessionId;
+
+  if (peer === undefined) throw new Error("the peer answered no session");
+
+  /** One run of each kind, settled, and each driven through the same production calls below. */
+  const runs: { kind: string; id: string }[] = [];
+
+  for (const kind of ["own", "hosted"] as const) {
+    await owner().setSessionObjects(false, undefined, { automation: kind === "own" });
+
+    const automation = await create({ name: `Act ${kind}`, prompt: "Act" });
+    const started = await runByHand(automation.id);
+
+    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+    runs.push({ kind, id: started.body.sessionId! });
+  }
+
+  await owner().setSessionObjects(false, undefined, { automation: true });
+
+  const [own, hosted] = runs;
+
+  if (own === undefined || hosted === undefined) throw new Error("a run started no session");
+
+  // 1. The dolly tool's session reads: the same answer, text and all. A run on main reads as
+  //    web-started (its conversation is ownerless), so it may read another session's history.
+  const read = async (caller: string) =>
+    await owner().selfQueryFor({
+      caller,
+      request: { action: "read_session", session: String(peer) },
+    });
+
+  // Refused for both: a run's origin is not the web app's on main either, so it may not read other
+  // sessions' history — and the answer, text and all, is the same for one in an object of its own
+  // once each answer's own id is put aside.
+  const alike = (answer: string, id: string) => answer.split(id).join("<run>");
+
+  expect(alike(JSON.stringify(await read(own.id)), own.id)).toEqual(
+    alike(JSON.stringify(await read(hosted.id)), hosted.id),
+  );
+  expect(await read(own.id)).toMatchObject({ ok: false });
+
+  // 2. Messaging a session outside its own family: both reach it, with the same receipt.
+  const send = async (caller: string) =>
+    await owner().deliverFrom(caller, String(peer), {
+      requestId: crypto.randomUUID(),
+      content: `A run of ${caller.length} characters says hello`,
+    });
+
+  // Refused for both: a run is not web-rooted on main either, so it keeps its family's reach.
+  expect(alike(JSON.stringify(await send(own.id)), own.id)).toEqual(
+    alike(JSON.stringify(await send(hosted.id)), hosted.id),
+  );
+  expect(await send(own.id)).toMatchObject({ ok: false });
+
+  // 3. Being messaged by a session it does not know: both are reachable, with the same receipt.
+  const receive = async (target: string) =>
+    await owner().deliverFrom(String(peer), target, {
+      requestId: crypto.randomUUID(),
+      content: "Hello, run",
+    });
+
+  // Refused for both: a session it does not know may not message a run on main either.
+  expect(alike(JSON.stringify(await receive(own.id)), own.id)).toEqual(
+    alike(JSON.stringify(await receive(hosted.id)), hosted.id),
+  );
+  expect(await receive(own.id)).toMatchObject({ ok: false });
+
+  // 4. Reading the status of a session outside its family: the same answer.
+  const status = async (caller: string) => await owner().statusFrom(caller, String(peer), 5);
+
+  // The same answer for both, refusal included: a run reads no status outside its family.
+  expect(alike(JSON.stringify(await status(own.id)), own.id)).toEqual(
+    alike(JSON.stringify(await status(hosted.id)), hosted.id),
+  );
+
+  // And a read-only run keeps exactly the reach a read-only run has on main: the read-only flag is
+  // the caller's own veto on the widest leg, and it narrows there for both.
+  expect(await owner().statusFrom(own.id, String(peer), 5, true)).toEqual(
+    await owner().statusFrom(hosted.id, String(peer), 5, true),
+  );
+}, 120_000);
+
+it("gives a run no borrowed MCP servers when its own object cannot answer", async () => {
+  model(() => answer("Done"));
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+      notion: { type: "http", id: "notion-1", url: "https://mcp.notion.example/mcp" },
+    }),
+  );
+
+  await switchOn();
+
+  const automation = await create({ name: "Scope lost", prompt: "Read", mcpServers: ["linear"] });
+  const started = await runByHand(automation.id);
+
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+  const publicId = publicIdOf(started.body.sessionId!);
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // The definition gains a server after the run began: the run's scope never widens, and when the
+  // object cannot answer at all it answers no server rather than the wider definition.
+  expect(
+    (
+      await api(`/automations/${automation.id}`, "PUT", {
+        mcpServers: ["linear", "notion"],
+        accessWas: { readOnly: false, mcpServers: ["linear"], repository: null, ref: null },
+      })
+    ).status,
+  ).toBe(200);
+
+  // The run's own copy is what it gets, never the wider definition.
+  expect((await owner().ownerMcp(publicId)).scope).toEqual({ allow: ["linear"] });
+
+  await runInDurableObject(stub, (agent) => {
+    agent["automationRunServers"] = async () => {
+      throw new Error("the object cannot answer");
+    };
+  });
+
+  expect((await owner().ownerMcp(publicId)).scope).toBe(false);
+
+  // An object built before this method existed: calling it fails the same way.
+  await runInDurableObject(stub, (agent) => {
+    agent["automationRunServers"] = async () => {
+      throw new TypeError("automationRunServers is not a function");
+    };
+  });
+
+  expect((await owner().ownerMcp(publicId)).scope).toBe(false);
+}, 60_000);
+
+it("leaves a run live when its creation's marker cannot be read", async () => {
+  model(() => answer("Done"));
+
+  await switchOn();
+
+  const automation = await create({ name: "Unreadable marker", prompt: "Do the thing" });
+  const requestId = crypto.randomUUID();
+
+  const restore = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => {
+      throw new Error("the claim only");
+    };
+
+    return real;
+  });
+
+  expect((await api(`/automations/${automation.id}/run`, "POST", { requestId })).ok).toBe(false);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["startAutomationRun"] = restore;
+  });
+
+  // The run is past the grace with no id: only its marker could still finish it, and the read of
+  // that marker fails. A failed read is not "no marker" — the run stays live, so a second Run Now is
+  // refused rather than settling it and starting another.
+  await runInDurableObject(owner(), (agent) => {
+    agent["automations"]["host"].objectRuns.marker = async () => {
+      throw new Error("the marker cannot be read");
+    };
+  });
+
+  const later = Date.now() + 10 * 60_000;
+
+  vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  const busy = await runByHand(automation.id);
+
+  expect(busy.body).toEqual({ error: "This automation is already running" });
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+}, 60_000);

@@ -665,8 +665,9 @@ export async function failRun(
 
     // A run settled here never admitted its first prompt: a session that had would have settled its
     // own row from its facts (`settleRunBySession`). The id its creation recorded names a session
-    // nobody can open, so it goes, and with it the request key's copy — a retried delivery must be
-    // able to start the run its last attempt never ran, not be answered with that id.
+    // that was adopted and then never began — no prompt, nothing to list — so it goes, and with it
+    // the request key's copy: a retried delivery must be able to start the run its last attempt never
+    // ran, not be answered with that id.
     delete run.publicId;
 
     const request = Object.hasOwn(state.requests, key) ? state.requests[key] : undefined;
