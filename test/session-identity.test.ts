@@ -69,6 +69,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "ownerDefaults", seam: "defaults", caller: { at: "none" } },
   { rpc: "ownerClaudeTransport", seam: "claudeTransport", caller: { at: "none" } },
   { rpc: "ownerSecrets", seam: "secrets", caller: { at: "none" } },
+  // The chief of staff's display name, for the object that hosts a chief in an object of its own:
+  // one ask per instance, and the setting is the owner's, so nothing in the call names a session.
+  { rpc: "chiefSettings", caller: { at: "none" } },
   { rpc: "ownerGitHub", seam: "github", caller: { at: "none" } },
   { rpc: "ownerAutomations", seam: "automations", caller: { at: "argument", index: 0 } },
   { rpc: "ownerMcp", seam: "mcp", caller: { at: "argument", index: 0 } },

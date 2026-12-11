@@ -61,6 +61,7 @@ const CALLER_FIRST_ARGUMENT = {
  */
 const NOT_A_CALLER_ARGUMENT = {
   // Account-wide answers: nothing in the call names a session.
+  chiefSettings: "no caller: the chief of staff's display name, an owner setting",
   ownerClaudeTransport: "no caller: the owner's Claude transport",
   ownerCoauthor: "no caller: the owner's commit identity",
   ownerConnected: "no caller: the account's connections",

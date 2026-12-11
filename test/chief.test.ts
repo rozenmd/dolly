@@ -10,7 +10,12 @@ import {
   isChiefSession,
   type ChiefRecord,
 } from "../src/chief";
-import { sessionMetadataKey } from "../src/model-defaults";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
+import { homeKey } from "../src/session-home";
+import { sessionOriginKey } from "../src/session-origin";
+import { remoteParentKey } from "../src/session-facts";
+import { Agent } from "../src/agent";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -966,3 +971,220 @@ it("never answers yes for a malformed chief record, or an id that is not one", (
   expect(isChiefConversation(stringSession, 42)).toBe(false);
   expect(isChiefConversation(undefined, undefined)).toBe(false);
 });
+
+// ── A new chief, in an object of its own (`chief` switch) ───────────────────────────────────────
+
+/** The conversations one object's own Pi storage holds. */
+function conversationsOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const page = await agent["harness"].commit(
+      (tx) => tx.scanConversations({}, 10),
+      BACKGROUND_CONTEXT,
+    );
+
+    return page.items.map((record) => String(record.id));
+  });
+}
+
+/** One session object's own conversation id, which its storage keys are written under. */
+async function conversationOf(name: string): Promise<ConversationId> {
+  const conversation = await runInDurableObject(
+    env.AGENT.getByName(name),
+    (agent) => agent["adopted"]?.conversation,
+  );
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  return conversation;
+}
+
+/** Send the push the creation's own coalesced timer would, now. */
+async function pushFacts(name: string) {
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["flushRemoteFacts"]());
+}
+
+/** The switch this track is behind, on and alone: the worker switch and every other kind stay off. */
+async function switchChiefOn() {
+  await owner().setSessionObjects(false, undefined, { chief: true });
+}
+
+/** The chief as `owner` makes it: the record `ensureChief` answers, or undefined when it refuses. */
+function ensureChief() {
+  return runInDurableObject(owner(), (agent) => agent["ensureChief"]());
+}
+
+/** `owner`'s key-value calls from here until the spies are restored, and only its own. */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+}
+
+/** The storage operations those spies recorded, as the counts this change is measured by. */
+function counted(spies: {
+  get: { mock: { calls: readonly unknown[][] } };
+  put: { mock: { calls: readonly unknown[][] } };
+  list: { mock: { calls: readonly unknown[][] } };
+  delete: { mock: { calls: readonly unknown[][] } };
+}) {
+  return {
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+    delete: spies.delete.mock.calls.length,
+  };
+}
+
+/** The keys one `put` call wrote: the entries object it was handed, or the single key. */
+function putKeys(call: readonly unknown[]): string[] {
+  const [first, ...rest] = call;
+
+  if (rest.length > 0) return [String(first)];
+
+  // SAFETY: the entries form hands `put` one object, whose own keys are the keys it writes.
+  return Object.keys(first as object);
+}
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** Every key one object's own key-value storage holds. */
+function keysOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+}
+
+/** The chief's row, once its object's first push has landed. */
+async function chiefRow(id: string) {
+  await expect
+    .poll(async () => (await list()).some((session) => session.id === id), { timeout: 20_000 })
+    .toBe(true);
+
+  return (await list()).find((session) => session.id === id);
+}
+
+it("creates a new chief in an object of its own, in one claim put, behind the `chief` switch", async () => {
+  await switchChiefOn();
+
+  // The object's first push is held, so everything counted below is the creation itself.
+  const held = vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  const puts = await countStorage();
+
+  const record = await ensureChief();
+
+  // The counts first: `stored()` reads `owner`'s storage too, and would be counted.
+  //
+  // The start `startSession` runs settles the model and the owner's defaults (four credential
+  // reads, the Go account's list, one batched defaults read), then the creation reads its claim,
+  // settles them again for what it stores (the same four, the search object a parentless session
+  // takes, the nine-key defaults batch), and `owner`'s own publication reads the three records
+  // that say it made the session. Sixteen reads for a chief nobody asked for by name — the web
+  // creation's own ten, plus `startSession`'s five, plus its record, read before the switch.
+  expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
+    CHIEF_KEY,
+    "credential:openai",
+    "credential:anthropic",
+    "credential:opencode-go",
+    "opencode-go:models",
+    [
+      "settings:default-model",
+      "settings:default-effort",
+      "settings:default-speed",
+      "settings:auto-fallback",
+      "settings:fallback-model",
+      "settings:fallback-effort",
+      "settings:fallback-speed",
+    ],
+    // The creator's own claim read: the record, which names the id it resumes from.
+    CHIEF_KEY,
+    "credential:openai",
+    "credential:anthropic",
+    "credential:opencode-go",
+    "opencode-go:models",
+    "search-shard:current",
+    [
+      "settings:default-model",
+      "settings:default-effort",
+      "settings:default-speed",
+      "settings:auto-fallback",
+      "settings:fallback-model",
+      "settings:fallback-effort",
+      "settings:fallback-speed",
+      "opencode-go:models",
+      "settings:claude-transport",
+    ],
+    // Its publication: no parent's registry holds it, so the two records that say `owner` made it
+    // and its home.
+    remoteParentKey(asPublicId(record!.session)),
+    sessionOriginKey(asPublicId(record!.session)),
+    homeKey(asPublicId(record!.session)),
+  ]);
+  expect(counted(puts)).toEqual({ get: 16, put: 1, list: 0, delete: 1 });
+
+  // SAFETY: a chief's id is minted by `createSessionObjectNow` (`mintObjectSessionId`), so it is a
+  // public id; `homeKey` and `sessionObjectNameOf` are what take one, and `record` is `{session}`.
+  const id = asPublicId(record!.session);
+  const home = sessionObjectNameOf(id);
+
+  // One put of five keys — the claim (the chief's own record), the home, the origin record, the
+  // open marker and the routing gate's flag — and nothing else: no `create:` key, no parent, no
+  // branch list, no per-session record of the search object, no workspace record.
+  expect(puts.put.mock.calls.map(putKeys)).toEqual([
+    [CHIEF_KEY, homeKey(id), sessionOriginKey(id), `create-open:${id}`, "homes:any"],
+  ]);
+
+  // Published, so the marker it wrote is gone: one delete in the session's life.
+  expect(puts.delete.mock.calls.map((call) => call[0])).toEqual([`create-open:${id}`]);
+
+  // Its record is the claim, and the claim is the record: the session and nothing else.
+  expect(record).toEqual({ session: id });
+  expect(id).toHaveLength(16);
+
+  held.mockRestore();
+
+  expect(await stored("owner", CHIEF_KEY)).toEqual({ session: id });
+  expect(await stored("owner", homeKey(id))).toBe(home);
+  expect(await stored("owner", sessionOriginKey(id))).toEqual({
+    kind: "web",
+    at: expect.any(Number),
+  });
+  expect(await stored("owner", "homes:any")).toBe(true);
+
+  const keys = await keysOf("owner");
+
+  expect(keys.filter((key) => key.startsWith("create:"))).toEqual([]);
+  expect(keys.filter((key) => key.startsWith("create-open:"))).toEqual([]);
+  expect(keys).not.toContain(`child-parent:${id}`);
+  expect(keys).not.toContain(`child-branch:${id}`);
+  expect(keys).not.toContain(`session:${id}`);
+  expect(keys).not.toContain(`session-alias:${id}`);
+
+  // Its own object: one conversation, its own meta with the flag its creation settled, and nothing
+  // of `owner`'s.
+  expect(await conversationsOf(home)).toHaveLength(1);
+  expect(
+    await stored<SessionMetadata>(home, sessionMetadataKey(await conversationOf(home))),
+  ).toMatchObject({ chief: true, speed: "standard", autoFallback: true });
+
+  // Nothing is listed before its object reports: the row is that push's.
+  expect((await owner().sessions()).find((row) => row.id === id)).toBeUndefined();
+
+  await pushFacts(home);
+
+  // Marked as the chief and titled by the name in Settings, on the row the list serves: the same
+  // two things `owner` does for a chief it hosts itself.
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true, title: "Dolly", repository: "" });
+  expect(chiefOf(await list())).toHaveLength(1);
+}, 60_000);
