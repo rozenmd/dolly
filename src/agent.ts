@@ -18547,6 +18547,7 @@ export class Agent extends DurableObject<Env> {
       trigger: run.trigger,
       at: origin,
       startedAt,
+      ...(run.publicId !== undefined && { recorded: true as const }),
     });
   }
 
@@ -18564,8 +18565,28 @@ export class Agent extends DurableObject<Env> {
     agent?: IntakeAgent;
     /** Set by the repair, which has no request in hand: a webhook run's body is only in its copy. */
     repair?: true;
+    /** The run's row already names this session (a retry of a recorded delivery). */
+    recorded?: true;
   }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
     const { publicId, automationId, runKey, trigger, at, automation } = plan;
+    const requestId = `automation:${automationId}:${runKey}`;
+
+    // A late retry of an already recorded webhook delivery: the row names this session, so finish
+    // the copy it stored (or a submission already there) instead of asking for a new body. This is
+    // recovery, not a new adoption — no prompt is written — and a genuinely unadopted request (no
+    // copy, no submission) still gives up below.
+    if (plan.repair !== true && trigger === "webhook" && plan.recorded === true) {
+      const answer = await this.runCreationAnswer(publicId, requestId);
+
+      if ("unknown" in answer) return { pending: true };
+
+      if ("begun" in answer) {
+        await this.publishRemote(publicId);
+        await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+        return { publicId };
+      }
+    }
 
     // A repair has no caller: the model is the one this automation would start on now, chosen by the
     // same code a fire goes through.
@@ -18589,7 +18610,6 @@ export class Agent extends DurableObject<Env> {
     // One adoption per run, whatever created it and however often: the object hosts one session, and
     // a repeat of this key answers the conversation it already made.
     const spawnKey = `automation-run:${automationId}:${runKey}`;
-    const requestId = `automation:${automationId}:${runKey}`;
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
     // Everything the begin writes, built before the adoption: for a webhook run the prompt (the

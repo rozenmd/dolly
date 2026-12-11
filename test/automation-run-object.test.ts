@@ -1831,20 +1831,23 @@ it("keeps a wedged creation's stored body and stops the alarm at the bound, then
 
   expect(busy.body).toMatchObject({ error: "This automation is already running" });
 
-  // When the object answers at last, the repair admits the stored body: the same session, one turn,
-  // and the row settles from its facts.
+  // When the object answers at last, a retry of the already recorded delivery recovers the stored
+  // body instead of 503: the same session, one turn, and the row settles from its facts.
   wedged.mockRestore();
 
-  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 0,
-    more: false,
-  });
+  const recovered = await deliver(created.id, secret, '{"issue":"wedged body"}', "delivery-wedged");
+
+  expect(recovered).toEqual({ status: 200, sessionId: id });
 
   await expect
     .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
     .toBe("succeeded");
 
   expect((await runsOf(created.id))[0]?.sessionId).toBe(id);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toEqual([]);
+  expect(
+    (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+  ).toEqual([]);
   expect(requests).toHaveLength(1);
   expect((await transcript(id)).split("wedged body").length - 1).toBe(1);
 }, 120_000);
