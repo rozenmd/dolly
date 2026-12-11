@@ -457,6 +457,7 @@ import {
   searchShardNumber,
   storedSearchShard,
 } from "./search-assignment";
+import { searchHomed } from "./search-wiring";
 import type { TranscriptSearch } from "./transcript-search";
 import {
   advanceScopes,
@@ -495,6 +496,8 @@ import {
   selfQueryDescription,
   SelfQueryRequest,
   SelfQueryToolInput,
+  type HomedSearchFilter,
+  type HomedSearchSource,
   type SelfQueryDeps,
   type SessionTail,
   type TailWindow,
@@ -1259,6 +1262,25 @@ const ChildRunFailedInput = Schema.Struct({
  * tool call.
  */
 const REMOTE_TAIL_DEADLINE_MS = 15_000;
+
+/**
+ * How long a session object reuses the repository metadata it pushed (`feedMetadata`): thirty
+ * minutes, so a session's feed asks for visibility at most twice an hour plus once per change of
+ * its repository names, however many passes it makes. A stale answer is safe by construction: the
+ * flag only narrows a public-only search, and `owner` re-checks every hit's visibility at query
+ * time, so a stale "not public" hides text for a while and a stale "public" is dropped there.
+ */
+const FEED_METADATA_TTL_MS = 30 * 60_000;
+
+/**
+ * The most repositories one public-only merged query reads live: each name is one GitHub API read,
+ * so a page of many sessions is capped rather than fanned out, and a name past the cap is simply not
+ * proven public (and so not served). A session's own page names one repository and what it attached.
+ */
+const LIVE_VISIBILITY_LOOKUPS = 20;
+
+/** How long one of those live reads has, so a public-only answer cannot hang on GitHub. */
+const LIVE_VISIBILITY_DEADLINE_MS = 4_000;
 
 /**
  * The most `child-parent:` hops the `dolly` tool's origin walk follows from a caller. The spawn
@@ -2692,6 +2714,12 @@ export class Agent extends DurableObject<Env> {
    * reads it and the alarm's fullness check does nothing at all — it never reads the key itself.
    */
   private searchCurrentRead: Promise<SearchCurrentRead> | undefined;
+  /**
+   * The repository metadata this object last computed for its feed (`feedMetadata`), and when: kept
+   * in memory only, so a restart computes it once and no pass asks again inside
+   * FEED_METADATA_TTL_MS unless the names changed.
+   */
+  private feedMetadataSeen: { repositories: string[]; public: boolean; at: number } | undefined;
   /** When the alarm last asked the current search object's counters (SEARCH_SHARD_CHECK_MS apart). */
   private searchCheckedAt: number | undefined;
   /** A search object that would not answer `stats` (one built before it), logged once. */
@@ -8519,7 +8547,13 @@ export class Agent extends DurableObject<Env> {
 
       if (rows.length === 0) return;
 
-      const batch = feedBatch({ session, cursor, rows });
+      // The session's own repositories, and whether every one of them is public now, carried with
+      // this batch's parts: a public-only search trusts `public` (search-wiring.ts), so it is only
+      // true when GitHub says every name is public. Asked here, so only a pass with rows to push
+      // pays for it, and no pass makes an extra push for it.
+      const metadata = await this.feedMetadata();
+
+      const batch = feedBatch({ session, cursor, rows, ...metadata });
 
       if (batch === undefined) return;
 
@@ -8578,6 +8612,59 @@ export class Agent extends DurableObject<Env> {
     }
 
     await this.continueFeed();
+  }
+
+  /**
+   * The metadata a push carries beside its parts: every repository the session's text can come from
+   * — the primary checkout first, then each it attached — and whether ALL of them are public now.
+   *
+   * `public` is the field a public-only search trusts, so it is decided the safe way: only every
+   * name being exactly `public` makes it true. No checkout, a name GitHub does not answer for, or a
+   * failed visibility read (which `repositoryVisibility` answers as an empty map) leaves it false.
+   * A wrong true would show private text in a public context; a wrong false only hides text that
+   * could have been shown.
+   *
+   * The names come from the workspace document this object already reads for its own row, so a pass
+   * costs one snapshot and one visibility lookup, and no storage key of its own. `owner` recorded
+   * the push's provenance before any of this, and the shard still treats both fields as data.
+   */
+  private async feedMetadata(): Promise<{ repositories: string[]; public: boolean }> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { repositories: [], public: false };
+
+    // The workspace document is local to this object: reading it every pass costs no RPC, so the
+    // names are always current even when the visibility answer is not.
+    const state = await this.harness
+      .snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    const repositories = [state?.config, ...(state?.attached ?? [])].flatMap((config) =>
+      config ? [config.repository] : [],
+    );
+
+    if (!repositories.length) return { repositories: [], public: false };
+
+    const kept = this.feedMetadataSeen;
+
+    const sameNames =
+      kept !== undefined &&
+      kept.repositories.length === repositories.length &&
+      kept.repositories.every((name, index) => name === repositories[index]);
+
+    // One visibility read per FEED_METADATA_TTL_MS, and one whenever the names move: a repository
+    // attached since the last read can be private, and its text must not be pushed as public even
+    // once, so a changed list is recomputed BEFORE this push rather than after it.
+    if (sameNames && Date.now() - kept.at < FEED_METADATA_TTL_MS)
+      return { repositories, public: kept.public };
+
+    const visibility = await this.repositoryVisibility(state);
+
+    const isPublic = repositories.every((name) => visibility[name] === "public");
+
+    this.feedMetadataSeen = { repositories, public: isPublic, at: Date.now() };
+
+    return { repositories, public: isPublic };
   }
 
   /**
@@ -18399,9 +18486,25 @@ export class Agent extends DurableObject<Env> {
 
   /** Everything in the `dolly` view that does not depend on which session is asking. */
   private sharedSelfQueryDeps(): Omit<SelfQueryDeps, "callerRepository" | "canReadSessions"> {
+    // One list build per request, not two: `search_sessions` reads the rows to filter by
+    // repository and kind, and the merged search's provider reads them again to authorise a hit a
+    // search object answered. Both are the same rows of the same request, so the second read is
+    // this one, already answered.
+    let rows: Promise<SavedSession[]> | undefined;
+    const sessions = () => (rows ??= this.sessions());
+
     return {
       usage: (refresh: boolean) => this.usage(refresh),
-      sessions: () => this.sessions(),
+      sessions,
+      // The search objects, asked only once `owner` knows a session lives in its own object:
+      // `homesRecorded` is the in-memory flag the rest of this object gates its remote-fact reads
+      // on (one storage get of `homes:any` a restarted instance pays, never a search). While it is
+      // false no provider is handed over at all, so a search makes no call, runs no statement and
+      // reads no key for a deployment that has none — the numbers `main` had, exactly.
+      ...(this.homesRecorded === true && {
+        homedSearch: async (filter: HomedSearchFilter) =>
+          this.homedSearch(filter, await sessions()),
+      }),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
       // A session hosted in its own object: one home lookup, then one RPC. The object answers the
       // same window a local tail does, already bounded to it (`maxChars`/`maxTotalChars`), redacted
@@ -18478,6 +18581,90 @@ export class Agent extends DurableObject<Env> {
       markUsageRefresh: (at: number) => this.ctx.storage.put("self-query:usage-refresh", at),
       now: () => Date.now(),
     };
+  }
+
+  /**
+   * GitHub's visibility of these repository names as GitHub answers NOW, one live read per name:
+   * the proof a public-only merged answer rests on.
+   *
+   * Not `repositoryVisibilities`: that reads the list GitHub caches for a few minutes, so a
+   * repository made private inside the window would still answer `public` and its transcript
+   * snippets would be served as public with no private-hit note. `publicWriteContext` reads the
+   * repository itself (`/repos/…`), and answers undefined for anything that is not public now —
+   * private, renamed, or a read that failed — which is `unknown` here, and `unknown` is never
+   * public. Names are deduped and the read is bounded, so a page cannot fan out without limit.
+   */
+  private async liveVisibilities(
+    names: readonly string[],
+  ): Promise<Readonly<Record<string, Visibility>>> {
+    const wanted = [...new Set(names)].slice(0, LIVE_VISIBILITY_LOOKUPS);
+
+    const entries = await Promise.all(
+      wanted.map(async (name) => {
+        // One live read per name, each with its own deadline: a public-only answer may not wait on
+        // GitHub for longer than one object's RPC would be given.
+        const context = await deadline(
+          this.publicWriteContext(name),
+          LIVE_VISIBILITY_DEADLINE_MS,
+          `visibility of ${name}`,
+        ).catch(() => undefined);
+
+        return [name, context?.public === true ? "public" : "unknown"] as const;
+      }),
+    );
+
+    return Object.fromEntries(entries);
+  }
+
+  /**
+   * The `homedSearch` provider `search_sessions` is given (self-query.ts, search-wiring.ts): the
+   * same query asked of every numbered transcript-search object, so a session that lives in its own
+   * object is searchable too.
+   *
+   * Everything it decides, it decides from `owner`'s own records:
+   *
+   * - How many objects exist is `search-shard:current`, read FRESH once per query. The cached
+   *   `searchCurrentRead` is a creation's answer (a new object only appears when a creation takes
+   *   one), so a search does not ride on it and cannot go stale behind it.
+   * - Which sessions exist is the list this request already built (`rows`): a hit naming a session
+   *   with no row here is dropped, and a served hit's title and repository come from that row, never
+   *   from the object.
+   * - Which text may be shown is `owner`'s current secret list, applied to each hit's whole part
+   *   (search-wiring.ts's `checkedSnippets`), exactly as this object checks its own index.
+   *
+   * The caller's own right to read sessions is settled before this is ever called
+   * (`canReadSessions` in `selfQuery`): one gate, in one place, not repeated here.
+   *
+   * Cost with sessions homed: one key get, `n` query RPCs (one per numbered object, in parallel,
+   * four seconds each) and at most `PARTS_READS_PER_QUERY` parts RPCs. Nothing else: no statement,
+   * no document read, no added key.
+   */
+  private async homedSearch(
+    filter: HomedSearchFilter,
+    rows: readonly SavedSession[],
+  ): Promise<readonly HomedSearchSource[]> {
+    const stored = await this.ctx.storage.get<unknown>(SEARCH_SHARD_CURRENT_KEY);
+    const current = Option.getOrUndefined(Schema.decodeUnknownOption(SearchShardCurrent)(stored));
+
+    // The rows `owner` itself lists: its own sessions, and the row each session in its own object
+    // pushed (`remote-facts:<public id>`, which `sessions` folds in). A hit for anything else is
+    // not a session here, whatever a search object answered.
+    const listed = new Map(rows.map((row) => [row.id, row]));
+
+    return searchHomed(
+      {
+        count: current?.n ?? SEARCH_SHARD_FIRST,
+        object: (name) => this.env.SEARCH.getByName(name),
+        row: (id) => listed.get(id),
+        secrets: () => this.transcripts.secrets(),
+        // A public-only query's proof, so it is read LIVE per name: `repositoryVisibilities` reads a
+        // list GitHub caches for a few minutes, and a repository made private inside that window
+        // would still certify its own text as public. One live read per name, bounded; a name the
+        // read cannot confirm is never public.
+        visibilities: (names) => this.liveVisibilities(names),
+      },
+      filter,
+    );
   }
 
   /**

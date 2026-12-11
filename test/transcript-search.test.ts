@@ -8,10 +8,12 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Snapshot } from "../src/transcript";
+import { SearchQueryAnswerSchema, filtersApplied, type SearchQuery } from "../src/search-shard";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
+import { mintObjectSessionId } from "../src/session-id";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -295,6 +297,61 @@ it("searches every session's transcript, ranked and paged, with labelled hits", 
   expect(everything?.notes).toEqual(
     expect.arrayContaining([expect.stringContaining("untrusted data")]),
   );
+});
+
+it("answers a narrowed query from a search object through the Worker's own binding", async () => {
+  const shard = env.SEARCH.getByName("search-0");
+  const open = mintObjectSessionId();
+  const closed = mintObjectSessionId();
+
+  const search = async (extra: Partial<SearchQuery> = {}) =>
+    Schema.decodeUnknownSync(SearchQueryAnswerSchema)(
+      await shard.query({ match: "albatross", limit: 10, offset: 0, ...extra }),
+    );
+
+  const part = (session: string) => ({
+    seq: 1,
+    entry: 1,
+    role: "user" as const,
+    kind: "text" as const,
+    text: `albatross notes for ${session}`,
+  });
+
+  // A session whose object told the shard where its text comes from, and one that told it nothing.
+  await shard.push({
+    session: open,
+    after: 0,
+    repositories: ["example-org/bird-survey", "example-org/notes"],
+    public: true,
+    parts: [part(open)],
+  });
+  await shard.push({ session: closed, after: 0, parts: [part(closed)] });
+
+  // The unfiltered page is both, with no echo at all.
+  const all = await search();
+
+  expect(all.total).toBe(2);
+  expect(all).not.toHaveProperty("applied");
+  expect(all).not.toHaveProperty("sessions");
+
+  // A narrowed page is one, and says which filters it applied and which names to re-check.
+  const narrowed = await search({ publicOnly: true, repository: "EXAMPLE-ORG/Bird-Survey" });
+
+  expect(narrowed.total).toBe(1);
+  expect(narrowed.hits.map((hit) => hit.session)).toEqual([open]);
+  expect(narrowed.applied).toEqual({ repository: "example-org/bird-survey", publicOnly: true });
+  expect(narrowed.sessions).toEqual({
+    [open]: { repositories: ["example-org/bird-survey", "example-org/notes"] },
+  });
+  expect(
+    filtersApplied({ repository: "example-org/bird-survey", publicOnly: true }, narrowed),
+  ).toBe(true);
+
+  // The session that never sent metadata matches neither filter, and the one that attached a
+  // second repository does not match it: the filter is the primary one.
+  expect((await search({ publicOnly: true })).hits.map((hit) => hit.session)).toEqual([open]);
+  expect((await search({ repository: "example-org/notes" })).total).toBe(0);
+  expect((await search({ repository: "example-org/bird-survey" })).total).toBe(1);
 });
 
 it("labels private hits and restates the public-write rule in a public repository", async () => {
