@@ -62,12 +62,6 @@ export const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.
 /** The refresh token every scenario's seeded credential carries. */
 export const REFRESH = "test-refresh";
 
-/**
- * The model a web creation starts on: an OpenAI catalogue model, the only subscription the parity
- * harness seeds (`session-web-creation.test.ts` uses the same one).
- */
-const WEB_SESSION_MODEL = "gpt-6-luna";
-
 /** What one model request tells a scenario: the tool results it saw. */
 type ModelRequest = { readonly outputs: readonly string[] };
 
@@ -182,70 +176,68 @@ export class Home {
   }
 
   /**
-   * Start a session the way the web app's composer does, then send the owner's first message.
+   * Start a session the way the web app's composer does, through the real routes: `POST
+   * /api/sessions`, then the first prompt on `POST /api/sessions/:id/messages`.
    *
-   * The local home runs it with the `web` switch off, so `owner` hosts the session; the object home
-   * turns that switch on, so the same call creates the session in an object of its own. The switch
-   * is `owner`'s own setting either way — a scenario cannot ask for a home.
-   *
-   * This branch creates the session through the creator the composer's route will call
-   * (`createSession`, or `createWebSession` for the object home): `POST /api/sessions` still hosts
-   * every session in `owner`, so there is no route contract to reproduce here. It takes the prompt
-   * and the expected answer its scenarios use and returns nothing; the body and the POST's status
-   * arrive with the change that wires the route to `createWebSession`, and can replace this whole
-   * method then.
+   * The local home runs it with the `web` switch off, so `owner` hosts the session as it does on
+   * main; the object home turns that switch on, so the same POST creates the session in an object of
+   * its own. The switch is `owner`'s own setting either way — a scenario cannot ask for a home.
    *
    * The first prompt is the owner's own words, not a spawn's briefing, so a web session has no
-   * parent: `parent` stays empty and nothing nests its row.
+   * parent: `parent` stays empty and nothing nests its row. The answer is the POST's own, status and
+   * body included, because both homes must produce it alike.
    */
-  async startWeb(content: string, options: { answer?: string } = {}): Promise<void> {
+  async startWeb(
+    content: string,
+    options: { body?: { readonly [key: string]: Schema.Json }; answer?: string } = {},
+  ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
     // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
     // one, which `prepare` left off — a scenario cannot choose a home any other way.
     if (this.home === "session-object")
       await this.owner.setSessionObjects(true, undefined, { web: true });
 
-    if (this.home === "owner") {
-      const created = await this.owner.createSession({});
+    const created = await this.route("POST", "/api/sessions", {
+      requestId: crypto.randomUUID(),
+      ...options.body,
+    });
 
-      if (!("id" in created))
-        throw new Error(`owner refused to create a session: ${created.error}`);
+    const text = await created.text();
+    const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(text));
 
-      this.publicId = created.id;
-      this.hosting = this.owner;
-    } else {
-      const created = await this.owner.createWebSession({
-        requestId: crypto.randomUUID(),
-        model: WEB_SESSION_MODEL,
-      });
+    if (decoded === undefined)
+      throw new Error(`the start answered no JSON object: ${created.status} ${text}`);
 
-      if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
+    if (created.status !== 201) throw new Error(`the start was refused: ${created.status} ${text}`);
 
-      this.publicId = created.publicId;
-      this.hosting = env.AGENT.getByName(sessionObjectNameOf(created.publicId));
-    }
+    const id = decoded["id"];
 
+    if (!Schema.is(Schema.String)(id)) throw new Error(`the start answered no id: ${text}`);
+
+    this.publicId = id;
+    this.hosting =
+      this.home === "owner" ? this.owner : env.AGENT.getByName(sessionObjectNameOf(id));
     this.localId =
       this.home === "owner"
-        ? String(
-            await runInDurableObject(this.owner, async (_, state) => {
-              const conversation = await state.storage.get(`session:${this.publicId}`);
-
-              if (conversation === undefined)
-                throw new Error(`owner holds no conversation for ${this.publicId}`);
-
-              return conversation;
-            }),
-          )
+        ? await this.ownerConversation(id)
         : String(
             await runInDurableObject(
               this.hosting,
-              // SAFETY: as in `start`: a session object's adoption record is its own `AdoptedSession`,
-              // and the conversation it names is a Pi conversation id.
+              // SAFETY: a session object's adoption record is that object's own `AdoptedSession`
+              // (agent.ts), and the conversation it names is a Pi conversation id.
               (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
             ),
           );
 
-    await this.prompt(content, options);
+    const sent = await this.route("POST", `/api/sessions/${id}/messages`, {
+      content,
+      requestId: crypto.randomUUID(),
+    });
+
+    if (sent.status !== 202) throw new Error(`the first prompt was refused: ${sent.status}`);
+
+    await this.settled(options.answer);
+
+    return { status: created.status, body: decoded };
   }
 
   /** Send one more message to the session, through the object that hosts it. */
@@ -537,6 +529,17 @@ export class Home {
     );
 
     return Option.isNone(parsed) ? undefined : sidebarRow(parsed.value);
+  }
+
+  /** The conversation id `owner` records for one of its own sessions, under `session:<public id>`. */
+  private async ownerConversation(publicId: string): Promise<string> {
+    const id = await runInDurableObject(this.owner, (_, state) =>
+      state.storage.get(`session:${publicId}`),
+    );
+
+    if (id === undefined) throw new Error(`owner holds no conversation for ${publicId}`);
+
+    return String(id);
   }
 
   private async parentsConversation(): Promise<string> {

@@ -697,6 +697,10 @@ export type ApiBody = {
   /** A session's new title, as the owner typed it; the server trims and checks it. */
   title?: string;
   content?: string;
+  /**
+   * A message's own idempotency key, and on `POST /sessions` the start's: a retried request that
+   * carries the same one is the same turn, or the same session, never a second one.
+   */
   requestId?: string;
   /** When a scheduled message is sent, as ISO 8601. */
   at?: string;
