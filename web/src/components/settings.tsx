@@ -34,7 +34,7 @@ import { Picker } from "./picker";
 import { Input, Modal } from "./ui";
 import { UsageLimits } from "./usage";
 import { SLACK_SENDER_RULE, slackSenderHelp } from "../../../src/slack-message";
-import { readTrackerSetting, writeTrackerSetting } from "../lib/issues";
+import { announceTrackerSetting, readTrackerSetting, writeTrackerSetting } from "../lib/issues";
 
 type Connected = Extract<AuthState["github"], { connected: true }>;
 
@@ -230,6 +230,7 @@ function IssueTrackerSetting() {
 
     try {
       setEnabled(await writeTrackerSetting(wanted));
+      announceTrackerSetting();
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : "Could not save the issue tracker setting.",

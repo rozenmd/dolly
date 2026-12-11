@@ -199,6 +199,69 @@ test(
 
       await page.setViewportSize({ width: 1280, height: 900 });
 
+      // A projects read that started before the switch write must not overwrite the newer answer.
+      // Hold the first read, turn the tracker on, announce the switch, release the newer answer,
+      // then release the older one: the link must stay.
+      let firstStarted!: () => void;
+      let secondStarted!: () => void;
+
+      const firstRead = new Promise<void>((resolve) => {
+        firstStarted = resolve;
+      });
+
+      const secondRead = new Promise<void>((resolve) => {
+        secondStarted = resolve;
+      });
+
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+
+      let projectsCalls = 0;
+
+      await page.route("**/api/projects", async (route) => {
+        projectsCalls += 1;
+
+        if (projectsCalls === 1) {
+          firstStarted();
+          await firstGate;
+
+          return route.fulfill({ status: 404, json: { error: "Tracker off." } });
+        }
+
+        if (projectsCalls === 2) {
+          secondStarted();
+          await secondGate;
+
+          return route.fulfill({ json: { projects: [] } });
+        }
+
+        const body = await text("/projects").catch(() => "");
+
+        if (body) return route.fulfill({ headers: { "content-type": "application/json" }, body });
+
+        return route.fulfill({ status: 404, json: { error: "Tracker off." } });
+      });
+      await page.goto("/");
+      await expect(page.locator("#workspace-navigation")).toBeVisible({ timeout: 15_000 });
+      await firstRead;
+      await setTracker(true);
+      await page.evaluate(() => window.dispatchEvent(new Event("dolly:issue-tracker-changed")));
+      await secondRead;
+      releaseSecond();
+      await expect(page.locator('a[href="/issues"]')).toBeVisible({ timeout: 15_000 });
+      releaseFirst();
+      await sleep(500);
+      await expect(page.locator('a[href="/issues"]')).toBeVisible();
+      await setTracker(false);
+
       // The switch starts off, turns on through Settings, and the route answers from then on.
       await open(page, "/settings/account", "#issue-tracker");
 
@@ -221,7 +284,23 @@ test(
 
       const issuesLink = page.locator('a[href="/issues"]');
 
-      await expect(issuesLink).toBeVisible({ timeout: 15_000 });
+      try {
+        await expect(issuesLink).toBeVisible({ timeout: 15_000 });
+      } catch (cause) {
+        console.log("TRACKER TRACE", {
+          url: page.url(),
+          projects: await text("/projects").catch(() => "unavailable"),
+          dialogOpen: await page.locator("dialog[open]").count(),
+          links: await page.locator('a[href="/issues"]').count(),
+          sidebar: await page
+            .locator("#workspace-navigation")
+            .textContent()
+            .catch(() => "none"),
+        });
+
+        throw cause;
+      }
+
       await expect(issuesLink).toHaveText(/Issues\s*3 need you/);
 
       await issuesLink.click();
