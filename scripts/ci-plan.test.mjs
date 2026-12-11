@@ -71,7 +71,7 @@ test("CI planner does not use imports to select dynamic Worker/DO entrypoints", 
       jobs.some((job) => job.suite === suite && job.mode === "full"),
       suite,
     );
-  assert.equal(jobs.filter((job) => job.suite === "root").length, 3);
+  assert.equal(jobs.filter((job) => job.suite === "root").length, 2);
   assert.equal(jobs.filter((job) => job.suite === "sandbox").length, 2);
 });
 
@@ -92,7 +92,7 @@ test("CI planner runs everything for configs, non-imported and generated inputs"
     const result = plan();
     assert.equal(result.full, true, path);
     assert.ok(result.matrix.include.some((job) => job.suite === "claude-bridge"));
-    assert.equal(result.matrix.include.length, 15);
+    assert.equal(result.matrix.include.length, 14);
     assert.ok(result.matrix.include.every((job) => job.mode === "full"));
   }
 });
@@ -108,7 +108,7 @@ test("CI planner fails safe for missing history, main and merge queue", (t) => {
   ]) {
     const result = plan(event, base);
     assert.equal(result.full, true);
-    assert.equal(result.matrix.include.length, 15);
+    assert.equal(result.matrix.include.length, 14);
   }
 });
 
