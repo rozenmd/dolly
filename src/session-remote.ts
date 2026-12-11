@@ -134,7 +134,15 @@ export type SessionObjectsSetting = {
   web?: boolean;
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
-  /** A run of an automation: the one switch no start reads yet. */
+  /**
+   * A run of an automation: the one switch no start reads yet.
+   *
+   * A write of it can land in the window a deploy overlaps: a PUT handled by this build can reach an
+   * `owner` still on the previous build, whose decode does not know the field — it stores the setting
+   * without `automation` and answers 200 with what it stored, so the switch can be absent although the
+   * PUT asked for it. Nothing reads it yet, so no behaviour differs; the change that does read it must
+   * not rely on a write made in that window.
+   */
   automation?: boolean;
 };
 

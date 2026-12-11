@@ -21,12 +21,27 @@
  * switch is off is hosted in `owner` and writes no such record.
  *
  * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
- * is still a conversation in `owner`. Every reader below decides what it may act on by decoding the
- * `web` shape strictly (`StoredSessionOrigin` in agent.ts), so a record of the `automation` kind is
- * refused exactly as a value this build does not know is — one shape is added at a time, and the
- * creation that writes it follows with the reads that must accept it.
+ * is still a conversation in `owner`. The readers split in two, and only the first group refuses a
+ * record of a kind it does not accept:
  *
- * It is read by four `owner` checks, and by nothing else:
+ * - **Permission readers**, which decide what a session may do or reach with another, accept the
+ *   `web` shape alone (`StoredSessionOrigin` in agent.ts decodes it, or `originFromRecord` narrows
+ *   to it) and so refuse an `automation` record exactly as they refuse a value this build cannot
+ *   read: `hostedFrom` (and, through the origin it reports, `workerScope`, `originMayReadSessions`
+ *   and the local `sessionOrigin`/`mayReadSessions` rule they mirror), `homedTarget`, `deliverFrom`
+ *   and `ownerAutomations`. `sessionOrigin` itself never reads this record: it answers for a
+ *   conversation in `owner`, and a session in an object of its own has none there.
+ * - **Presence readers**, which only need to know that `owner` created this session itself, take any
+ *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
+ *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`
+ *   (`RowOrigin.ownWorkspace`), `remoteOwnWorkspace` (a workspace still on its way) and
+ *   `createChildForSessionObject` (a parentless session is at the top of a tree: depth 0). A record
+ *   of the `automation` kind is accepted by all five today, exactly as an unknown value is, so the
+ *   change that first writes one must decide each of them — whether the run's row states its own
+ *   workspace, whether it may spawn, and at what depth — before it ships. Nothing is reachable
+ *   meanwhile: nothing writes such a record.
+ *
+ * The checks it is read by, and nothing else:
  *
  * - the facts push (`Agent.sessionFacts`): a push is accepted when its id has a `home:` naming its
  *   own object and either a recorded parent or this record; and this record is what tells the push

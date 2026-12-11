@@ -599,6 +599,11 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
  * refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone. The creation that writes
  * an `automation` record is the change that widens them, one answer at a time, and none of the three
  * moves before then.
+ *
+ * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
+ * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so an
+ * `automation` one is accepted there as an unknown value is; session-origin.ts lists them and what
+ * the change that writes one has to decide about each.
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
   return record?.kind === "web" ? { kind: "web" } : undefined;

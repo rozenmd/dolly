@@ -154,6 +154,44 @@ async function recordAutomationOrigin(
   return record;
 }
 
+/**
+ * A session `owner` started from the web app in an object of its own, through the real creator: the
+ * one kind of session that may message any session `owner` created itself, so it is the sender a
+ * target's own record is decided on (an `owner`-hosted sender is refused before that check).
+ */
+async function webSessionInObject() {
+  await owner().setSessionObjects(false, undefined, { web: true });
+
+  const created = await owner().createWebSession({ model: MODEL });
+
+  if ("error" in created) throw new Error(`the web creation was refused: ${created.error}`);
+
+  return created.publicId;
+}
+
+/**
+ * One `createChildForSessionObject` call, as a session object's `Coordination` sends it: the strings
+ * and the depth are what `owner`'s directory decision reads, and the workspace is the document the
+ * caller built (never used by a create that is refused).
+ */
+function childCreate(parentPublicId: string, depth: number) {
+  return {
+    spawnKey: crypto.randomUUID(),
+    parentPublicId,
+    model: MODEL,
+    prompt: "Do the child's thing",
+    requestId: crypto.randomUUID(),
+    workspace: {
+      checkout: { kind: "none" as const },
+      keepsAskOwner: false,
+      start: {},
+      title: "Child",
+    },
+    mode: "default",
+    depth,
+  };
+}
+
 /** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
 function push(publicId: PublicSessionId, seq: number, kind?: string) {
   return owner().sessionFacts({
@@ -481,6 +519,34 @@ it("stores a push's kind only when owner's own records agree with it", async () 
   expect(await stored<SessionFacts>("owner", remoteFactsKey(agreeing))).toMatchObject({
     kind: "web",
   });
+
+  // `automation` is a kind this build knows, and no session it hosts is one: a worker's push and a
+  // web session's push that state it are dropped by the same agreement, so the vocabulary reaching
+  // this build's `SESSION_OBJECT_KINDS` cannot make a push rename a session `owner` did not create
+  // as an automation run.
+  const stating = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(stating)]: sessionObjectNameOf(stating),
+      [remoteParentKey(stating)]: "2",
+      "homes:any": true,
+    }),
+  );
+
+  expect(await push(stating, 1, "automation")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(stating))).not.toHaveProperty("kind");
+  expect(await recordOf(stating)).toMatchObject({ kind: "worker" });
+
+  const webStating = mintObjectSessionId();
+
+  await recordOrigin(webStating);
+
+  expect(await push(webStating, 1, "automation")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(webStating))).not.toHaveProperty(
+    "kind",
+  );
+  expect(await recordOf(webStating)).toMatchObject({ kind: "web" });
 });
 
 it("walks a worker's ancestry through a parentless parent to the web origin", async () => {
@@ -607,10 +673,15 @@ it("gives a web session owner created in its own object every server, with no re
 
 /**
  * The `automation` origin record (session-origin.ts): the vocabulary this change adds, and the one
- * record no path writes yet — an automation run is still a conversation in `owner`. Every reader
- * must answer it exactly as it answers a record it cannot read: refused, or not web. The later
- * change that creates a run in an object of its own is the change that teaches a reader to accept
- * it, and these are the tests it has to change to say so: one per reader.
+ * record no path writes yet — an automation run is still a conversation in `owner`.
+ *
+ * The readers that decide a permission refuse it exactly as they refuse a record they cannot read
+ * (`hostedFrom` and what it feeds, `homedTarget`, `deliverFrom`, `ownerAutomations`), and the ones
+ * that read the record for its presence accept it by presence, as they accept any record `owner`
+ * wrote (`rowOrigin`, `createChildForSessionObject`, `sessionFacts`, the push-kind agreement). Both
+ * are pinned here, one test per reader, because the later change that creates a run in an object of
+ * its own is the change that has to decide each of them and change the test to say so. None of it is
+ * reachable today: nothing writes a record of this kind.
  */
 it("gives an automation origin record no origin to walk to, at no cost (hostedFrom)", async () => {
   const id = mintObjectSessionId();
@@ -686,17 +757,6 @@ it("treats an automation origin record as no home a message can reach (homedTarg
   // origin record `owner` accepts as web is a session it created itself; this record is not one.
   expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](id))).toBeUndefined();
 
-  // The same answer at the boundary that asks it: a web-started session may message any session
-  // `owner` created itself, and this is not one of those. The wording is an unknown id's, unchanged.
-  const sender = await createSession();
-
-  expect(
-    await owner().deliverFrom(sender, id, {
-      requestId: crypto.randomUUID(),
-      content: "Hello",
-    }),
-  ).toEqual({ ok: false, error: `No task/session with id \`${id}\`.` });
-
   // The contrast this refusal is measured against: the web record beside it is a home, so the
   // refusal above is the record's kind and not a broken fixture.
   const web = mintObjectSessionId();
@@ -704,6 +764,86 @@ it("treats an automation origin record as no home a message can reach (homedTarg
   await recordOrigin(web);
 
   expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](web))).toBe(web);
+});
+
+it("delivers to a web origin record and refuses an automation one (deliverFrom)", async () => {
+  // Both legs at the boundary that decides a target: the sender is a web session in an object of
+  // its own, which `deliverFrom` reads as the web app's, so the target's own record is what the
+  // answer is decided on. A sender `owner` hosts is refused before the target's record is read at
+  // all, and that version of this test passed whatever the target held.
+  const sender = await webSessionInObject();
+  const webTarget = await webSessionInObject();
+  const automation = mintObjectSessionId();
+
+  await recordAutomationOrigin(automation);
+
+  // The object hosts that session, as the creation that writes such a record would have made it. An
+  // object that has not adopted is answered "no such session" whatever its record says (`deliver`'s
+  // own no-session answer is translated), so without this the assertion below could not tell a
+  // refused record from an accepted one.
+  const adopted = await env.AGENT.getByName(sessionObjectNameOf(automation)).adopt({
+    publicId: automation,
+    spawnKey: crypto.randomUUID(),
+    model: MODEL,
+  });
+
+  if ("error" in adopted) throw new Error(`the object refused the adoption: ${adopted.error}`);
+
+  // Every run a delivery starts is answered by the fake provider, so nothing reaches a network.
+  mockFetch(async () => answer("Noted"));
+
+  const message = () => ({ requestId: crypto.randomUUID(), content: "Hello from the session" });
+
+  // The new kind is refused where an unknown id is: the target's record is read, and the message is
+  // not handed to the object that hosts it. A build that accepted the record would deliver, and this
+  // equality fails on the `ok: true` it would answer.
+  expect(await owner().deliverFrom(sender, automation, message())).toEqual({
+    ok: false,
+    error: `No task/session with id \`${automation}\`.`,
+  });
+
+  // A web record is a target, and the delivery reaches the object hosting it — the answer comes from
+  // that object, not from this object's refusal. This is the leg the assertion above is measured
+  // against.
+  expect(await owner().deliverFrom(sender, webTarget, message())).toMatchObject({ ok: true });
+}, 60_000);
+
+it("accepts an automation origin record by presence where the answer is not a permission (rowOrigin, createChildForSessionObject)", async () => {
+  const id = mintObjectSessionId();
+  const automationId = crypto.randomUUID();
+
+  await recordAutomationOrigin(id, automationId);
+
+  // `rowOrigin` reads the record to know that this is a session `owner` created itself, whatever its
+  // kind: any record makes the row keep the workspace it states (`RowOrigin.ownWorkspace`), exactly
+  // as a web record does. That is today's answer for a record of this kind, and the step that writes
+  // one decides whether it is still the answer it wants.
+  expect(await runInDurableObject(owner(), (agent) => agent["rowOrigin"](id))).toEqual({
+    chiefChild: false,
+    ownWorkspace: true,
+  });
+
+  const web = mintObjectSessionId();
+
+  await recordOrigin(web);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["rowOrigin"](web))).toEqual(
+    await runInDurableObject(owner(), (agent) => agent["rowOrigin"](id)),
+  );
+
+  // `createChildForSessionObject` reads the same record by presence to place the parent at the top
+  // of a tree: a parentless session spawns from depth 0. A create claiming one hop out is refused in
+  // the words that name the depth the record settles, so this answer is the record's — a record no
+  // build treated as parentless would take the worker branch and expect depth 1 instead.
+  const refused = (publicId: string) =>
+    `A session in its own object spawns from at least one hop out, and one \`owner\` created itself with no parent spawns from the top. \`${publicId}\` is recorded at 0, so a create cannot claim 1.`;
+
+  expect(await owner().createChildForSessionObject(childCreate(id, 1))).toEqual({
+    error: refused(id),
+  });
+  expect(await owner().createChildForSessionObject(childCreate(web, 1))).toEqual({
+    error: refused(web),
+  });
 });
 
 it("does not let an automation origin record read other sessions (sessionOrigin, originMayReadSessions)", async () => {
