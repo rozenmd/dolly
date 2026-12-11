@@ -199,6 +199,8 @@ function countTaskScans(publicId: string) {
     const counts = { scans: 0 };
     const original = harness.conversation.bind(harness);
 
+    // SAFETY: the replacement has the harness's own `conversation` signature; it opens the same
+    // conversation and returns it unchanged, with only its commit wrapped.
     harness.conversation = (async (id: ConversationId, context) => {
       const conversation = await original(id, context);
 
@@ -210,6 +212,9 @@ function countTaskScans(publicId: string) {
         commit(async (tx) => {
           const scan = tx.scanTasks.bind(tx);
 
+          // SAFETY: `tx` is the library's own Tx for this commit; `scanTasks` is the method the
+          // delivery under test calls, and the replacement calls the bound original with the same
+          // arguments.
           (tx as { scanTasks: typeof scan }).scanTasks = (...args: Parameters<typeof scan>) => {
             counts.scans += 1;
 
@@ -271,18 +276,16 @@ it("delivers a web session's message from its own object into a session owner ho
 
   // The trap this rung must not lean on: inside its own object the sender's adopted conversation
   // reads as web-started whatever spawned it, because it is ownerless and has no thread.
+  const senderConversation = await adoptedConversation(sender);
+
   expect(
-    await runInDurableObject(object(sender), (agent) =>
-      startedFromWeb(agent, agent["adopted"]?.conversation as ConversationId),
-    ),
+    await runInDurableObject(object(sender), (agent) => startedFromWeb(agent, senderConversation)),
   ).toBe(true);
 
   const message = "A message only this test sends";
   const deliveryId = "tool:object-to-owner";
 
-  expect(
-    await send(sender, { id: target.publicId, message, deliveryId }),
-  ).toEqual({
+  expect(await send(sender, { id: target.publicId, message, deliveryId })).toEqual({
     ok: true,
     deliveryId,
     status: "started",
@@ -350,14 +353,14 @@ it("lets a session in its own object reply to the session that messaged it", asy
 
   // The reply is the new rung: the first session's own `reach` cannot name a conversation in
   // `owner`, so `owner` resolves it from its own records and delivers there.
-  expect(await send(first, { id: second.publicId, message: reply, deliveryId: "tool:reply" })).toEqual(
-    {
-      ok: true,
-      deliveryId: "tool:reply",
-      status: "started",
-      message: "It was idle, so the message started a new turn.",
-    },
-  );
+  expect(
+    await send(first, { id: second.publicId, message: reply, deliveryId: "tool:reply" }),
+  ).toEqual({
+    ok: true,
+    deliveryId: "tool:reply",
+    status: "started",
+    message: "It was idle, so the message started a new turn.",
+  });
 
   const transcript = await transcriptOf("owner", String(second.conversation));
 
@@ -374,10 +377,10 @@ it("lets a spawned worker in its own object whose root is web reach a session, a
   // The worker's own object reads its adopted conversation as web-started (the same trap). `owner`
   // decides the reach from the chain it recorded: the worker, then the web conversation that
   // spawned it. A worker `owner` hosts with the same root may message any session, so this one does.
+  const workerConversation = await adoptedConversation(worker);
+
   expect(
-    await runInDurableObject(object(worker), (agent) =>
-      startedFromWeb(agent, agent["adopted"]?.conversation as ConversationId),
-    ),
+    await runInDurableObject(object(worker), (agent) => startedFromWeb(agent, workerConversation)),
   ).toBe(true);
 
   expect(await send(worker, { id: target.publicId, message, deliveryId: "tool:worker" })).toEqual({
@@ -593,9 +596,9 @@ it("refuses unknown ids, ids whose records do not match, and another session's w
     }),
   );
 
-  expect(await send(sender, { id: elsewheres, message, deliveryId: "tool:worker-elsewhere" })).toEqual(
-    { ok: false, error: REFUSAL(elsewheres) },
-  );
+  expect(
+    await send(sender, { id: elsewheres, message, deliveryId: "tool:worker-elsewhere" }),
+  ).toEqual({ ok: false, error: REFUSAL(elsewheres) });
 
   // A target whose creation is still in flight: its home and origin are written, its object has
   // not adopted the session yet. Nothing can be delivered to a name like that, and `owner` refuses
@@ -684,9 +687,9 @@ it("costs one refused RPC and no write when owner's records place no target", as
 
   const spies = await countStorage();
 
-  expect(await send(sender, { id: target, message: "Nobody is here", deliveryId: "tool:miss" })).toEqual(
-    { ok: false, error: REFUSAL(target) },
-  );
+  expect(
+    await send(sender, { id: target, message: "Nobody is here", deliveryId: "tool:miss" }),
+  ).toEqual({ ok: false, error: REFUSAL(target) });
 
   // The sender's own origin (its `child-parent:` and `session-origin:` records), the two edges in
   // one batched read, the alias, and the target's three records in one batched read. No write.
@@ -768,7 +771,8 @@ it("accepts a target object's answer with no status, and uses one when it is the
     ok: true,
     deliveryId: "tool:new-target",
     status: "steered",
-    message: "It is mid-run, so the message is folded into its current turn at the next stopping point.",
+    message:
+      "It is mid-run, so the message is folded into its current turn at the next stopping point.",
   });
 
   // Neither was delivered for real: the object's own `deliver` answers were the fake ones.

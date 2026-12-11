@@ -1359,6 +1359,9 @@ const DeliverFromMessage = Schema.Struct({
   automated: Schema.optional(Schema.Literal(true)),
 });
 
+/** The message `deliverFrom` receives: typed at the boundary, and decoded before anything uses it. */
+type DeliverFromInput = typeof DeliverFromMessage.Type;
+
 /**
  * What a session object's `deliver` may answer `deliverFrom`. A build one deploy behind answers
  * `{ ok: true }` with no status, and that is a delivery: the receipt it has always given for a
@@ -5154,7 +5157,7 @@ export class Agent extends DurableObject<Env> {
   async deliverFrom(
     fromPublicId: string,
     toId: string,
-    message: unknown,
+    message: DeliverFromInput,
   ): Promise<DeliverFromAnswer> {
     this.ownerOnly();
 
@@ -5245,7 +5248,9 @@ export class Agent extends DurableObject<Env> {
     // object's words rather than read as a delivery. An object one deploy behind answers `{ ok: true
     // }` with no status — the receipt it has always given for a delivery handed to an object, `sent`
     // — and that is accepted.
-    const answer = Option.getOrUndefined(Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered));
+    const answer = Option.getOrUndefined(
+      Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered),
+    );
 
     if (answer === undefined || (answer.ok === true && answer.status === undefined))
       return answer === undefined
@@ -5288,7 +5293,9 @@ export class Agent extends DurableObject<Env> {
       const { connected, goModels } = await Effect.runPromise(this.modelAccess);
       const agent = await conversation.agent(BACKGROUND_CONTEXT);
       const model = agent.model?.modelId;
-      const refused = model === undefined ? undefined : modelUnavailable(model, connected, goModels);
+
+      const refused =
+        model === undefined ? undefined : modelUnavailable(model, connected, goModels);
 
       if (refused) return { ok: false, error: refused };
     } catch {
@@ -6378,7 +6385,11 @@ export class Agent extends DurableObject<Env> {
               whenBusy: input.whenBusy ?? "steer",
             });
 
-            return busy === undefined ? undefined : busy ? ("steered" as const) : ("started" as const);
+            return busy === undefined
+              ? undefined
+              : busy
+                ? ("steered" as const)
+                : ("started" as const);
           }, BACKGROUND_CONTEXT),
         );
 

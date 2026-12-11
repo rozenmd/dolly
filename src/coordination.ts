@@ -2008,7 +2008,9 @@ export class Coordination {
         // failed run, so a delivery call that fails is a refusal it is told, not a failed tool call.
         return yield* attempt("session.homed_deliver", () =>
           this.deliverToObject(caller, input, homed, "Session"),
-        ).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })));
+        ).pipe(
+          Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+        );
 
       // A session object's last rung: `owner` keeps the records that decide whether this session may
       // message a name `reach` cannot place here, and delivers it there or in the object hosting it.

@@ -1156,6 +1156,8 @@ it("delivers a worker's report to its parent once, and refuses any other session
     await agent["harness"].commit(async (tx) => {
       const threads = await tx.doc(GitHubThreads);
 
+      // SAFETY: `conversationOf` reads the `session:<public id>` alias, which `owner` writes as a
+      // conversation id, so the string is one.
       threads.threads["octo/app#1"] = { id: Number(parentName) as ConversationId, events: {} };
     }, BACKGROUND_CONTEXT);
   });
