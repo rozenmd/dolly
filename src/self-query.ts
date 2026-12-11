@@ -1,7 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { PUBLIC_WRITE_RULE, type Visibility } from "./repository-privacy";
-import { comparedRepository } from "./search-shard";
 import { fuseByRank, MERGE_DEPTH } from "./search-merge";
 import type { SavedSession } from "./session-contracts";
 import { canonicalSessionId, isLocalConversationId, parsePublicId } from "./session-id";
@@ -275,8 +274,9 @@ export type HomedSearchHit = {
  * what the filter leaves. A field is present only when that guarantee holds for every hit; absent,
  * the hits are treated as UNFILTERED, whichever filter was asked for.
  *
- * The values are the compared forms (`search-shard.ts`'s `comparedRepository`): a repository is
- * trimmed and lower-cased, and echoed only when it is the one this source was asked to narrow to.
+ * `repository` is informational only. The merge applies that filter from each hit's row whatever an
+ * echo says (a source's own count cannot be exact for a filter it did not answer, and an older
+ * provider echoes it without narrowing), so a repository-filtered total is always a floor.
  */
 export type HomedSearchApplied = {
   /** The repository every hit here is in, trimmed and lower-cased as it was compared. */
@@ -326,9 +326,10 @@ export type HomedSearchFilter = {
   session?: string;
   /**
    * Only hits whose session's repository is this one, trimmed and lower-cased as the local filter
-   * is (`search-shard.ts`'s `comparedRepository`). A source that applied it echoes it in
-   * `applied.repository`, which makes its `total` exact for the filter; a source that does not is
-   * filtered by `search_sessions` after the merge instead, and then `total` is only a floor.
+   * is (`search-shard.ts`'s `comparedRepository`). This provider never sends it — a search object
+   * narrowing on its own metadata would hide every session indexed before that metadata existed —
+   * so `search_sessions` applies it from each hit's row after the merge and a repository-filtered
+   * total is always a floor.
    */
   repository?: string;
   /**
@@ -378,8 +379,9 @@ export interface SelfQueryDeps {
   /**
    * The same query asked of the numbered transcript-search objects that hold the sessions living in
    * their own object (`search-shard.ts`'s `query`), one answer per object, for the text this
-   * object's index does not have. NOTHING SUPPLIES IT YET: with it absent `search_sessions` answers
-   * from this object's index alone, byte for byte as it did before.
+   * object's index does not have. `owner` supplies it when it knows a session lives in its own
+   * object; with it absent `search_sessions` answers from this object's index alone, byte for byte
+   * as it did before.
    *
    * The provider is responsible for everything that makes a hit safe to show, and this module
    * trusts it:
@@ -1302,14 +1304,12 @@ async function searchSessions(
     // not filtered a second time; only a source's page can need it.
     const fused = fuseByRank([local, ...homedLists]);
 
-    const repositoryFiltered =
-      repository !== undefined &&
-      !proved.every((source) => comparedRepository(source.applied?.repository) === repository);
-
     // A filter run here leaves only the merged hits this request could check: a floor. The
     // public-only recheck is one of them — the provider drops hits after the shard ranked and limited
-    // them, so the shard's own total counts hits that are not here.
-    const postFiltered = kind !== "all" || repositoryFiltered || publicOnly;
+    // them, so the shard's own total counts hits that are not here. `repository` is one too, whatever
+    // a source echoes: the filter is decided from each hit's row here, and a source's own count
+    // cannot be exact for a filter it did not answer.
+    const postFiltered = kind !== "all" || repository !== undefined || publicOnly;
 
     total = postFiltered
       ? fused.length

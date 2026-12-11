@@ -1798,7 +1798,7 @@ it("says where merged results stop for a hosted session asked past them", async 
   expect(answer.partialNote).toContain("250");
 });
 
-it("takes a source's repository filter as applied, with an exact total", async () => {
+it("decides a repository filter from the merged hits, whatever a source echoes", async () => {
   const asked: HomedSearchFilter[] = [];
 
   const deps = searchDeps({
@@ -1824,12 +1824,14 @@ it("takes a source's repository filter as applied, with an exact total", async (
     ),
   );
 
-  // The filter a source applied is passed in the same form the local filter uses, its hits need no
-  // second pass here, and its total counts exactly what the filter leaves.
+  // The filter reaches the provider in the same form the local filter uses, but its echo decides
+  // nothing here: the row decides every hit, and the source's own count cannot be exact for a filter
+  // it did not answer, so the total is the merged floor and the answer says so.
   expect(asked[0].repository).toBe("example-org/app");
   expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
-  expect(answer.total).toBe(5);
-  expect(answer.partial).toBeUndefined();
+  expect(answer.total).toBe(2);
+  expect(answer).toMatchObject({ partial: true });
+  expect(answer.partialNote).toContain("floor");
 });
 
 it("still post-filters kind when a source applied the repository filter", async () => {
