@@ -13,15 +13,16 @@ import type { Env } from "./env";
  *
  * Every route is read-only. It reads the directory object named `projects` and, through the
  * directory's `resolve`, one `project-<CODE>` object; nothing here creates, updates or archives a
- * project, an issue, a comment or a link. The tracker's data never passes through `owner`, whose
- * only part in these routes is the switch: the Worker asks `owner` whether the tracker is on
- * (`trackerOn`) and calls `Projects` directly for everything else.
+ * project, an issue, a comment or a link. `owner` is not on the path at all: the switch that turns
+ * these routes on lives in the directory's own `meta` table, so a tracker request costs `owner`
+ * nothing, and `Projects` is called directly for everything a route answers.
  *
- * Off, the tracker does not exist: every path under `/api/projects` is the app's plain 404 and no
- * `Projects` object is named. On, a bad code, number, cursor, status or limit is a 400 answered
- * before any object is asked, a missing project or issue is a 404, and an object that cannot answer
- * (a storage failure, or an object still running a previous version for a few minutes after a
- * deploy) is a 503 — never a 500, and never a stack.
+ * Off, the tracker does not exist: every path under `/api/projects` answers exactly what a path the
+ * Worker does not know answers, after one read-only call on the directory and none at all on a
+ * `project-<CODE>` object. On, a bad code, number, cursor, status or limit is a 400 answered before
+ * any object is asked, a missing project or issue is a 404, and an object that cannot answer (a
+ * storage failure, or an object still running a previous version for a few minutes after a deploy)
+ * is a 503 — never a 500, and never a stack.
  *
  * Answers carry stored text exactly as it was stored: no masking, trimming or escaping here. No
  * issue text is logged, either.
@@ -57,37 +58,45 @@ const CURSOR_RULE = "Expected a cursor this route answered";
 
 const STATUS_RULE = "Expected status=needs-you, in-review or done";
 
-const LIMIT_RULE = `Expected limit from 1 to ${ISSUE_PAGE_MAX}`;
+const LIMIT_RULE = `Expected a limit of at least 1 (it is clamped at ${ISSUE_PAGE_MAX})`;
 
 const ARCHIVED_RULE = "Expected archived=1";
-
-/** The refusal a tracker route answers when the switch is off: the tracker does not exist. */
-const NOT_FOUND = { error: "Not found" } as const;
 
 /** What a route answers when an object could not answer: a 503, never a 500 with a stack. */
 const UNAVAILABLE = "The issue tracker is unavailable right now";
 
-/**
- * Whether the tracker's routes answer: the stored switch, read from `owner` — where every setting
- * lives — once per request to `/api/projects…` and never anywhere else. No other route reads it, so
- * no other request pays for it.
- *
- * A read that fails (a storage failure, an `owner` still running a version without the switch)
- * leaves the tracker off: it can only be on if it says so, and a broken read must not answer a
- * tracker request at all. That is the same 404 as a switch that is off, so nothing leaks from it.
- */
-async function trackerOn(c: Context<{ Bindings: Env }>): Promise<boolean> {
-  try {
-    const setting = await Effect.runPromise(
-      rpc("projects.switch", () => c.env.AGENT.getByName("owner").projects()),
-    );
+/** The directory object: the one call every tracker request starts at. */
+const directory = (c: Context<{ Bindings: Env }>) => c.env.PROJECTS.getByName(DIRECTORY);
 
-    return setting.enabled === true;
+/**
+ * The switch, from one directory call: only `true` is on. Exported so a test can pin what an object
+ * from the build before the switch existed (which has no `settings` method at all) and a call that
+ * fails read as: off.
+ */
+export async function trackerSwitch(
+  run: () => Promise<{ readonly enabled?: boolean }>,
+): Promise<boolean> {
+  try {
+    return (await run()).enabled === true;
   } catch (cause) {
+    // A directory that cannot answer leaves the tracker off: it exists only when it says it is on,
+    // and an object still running the previous code has no `settings` to ask.
     console.error("projects_switch_unreadable", exceptionDetails(cause).message);
 
     return false;
   }
+}
+
+/**
+ * Whether the tracker's routes answer: one read-only call on the directory object, and nothing
+ * else. `owner` is not asked — the switch is in the directory's own `meta` table — so a tracker
+ * request adds no work to `owner` at all, and no other route reads the switch, so no other request
+ * pays for it either.
+ */
+async function trackerOn(c: Context<{ Bindings: Env }>): Promise<boolean> {
+  return trackerSwitch(() =>
+    Effect.runPromise(rpc("projects.settings", () => directory(c).settings())),
+  );
 }
 
 /** What one call on a `Projects` object answered, or the refusal the route answers with. */
@@ -191,7 +200,11 @@ const AnsweredProject = Schema.Struct({
  * an answer whose fields this build cannot read is refused here, before it reaches a client.
  * Exported so a test can pin both halves of that.
  */
-export const ProjectsAnswer = Schema.Struct({ projects: Schema.Array(AnsweredProject) });
+export const ProjectsAnswer = Schema.Struct({
+  projects: Schema.Array(AnsweredProject),
+  /** The tracker's switch: absent from an answer written before it existed, and then off. */
+  enabled: Schema.optional(Schema.Boolean),
+});
 
 export type ProjectView = {
   readonly code: string;
@@ -295,12 +308,25 @@ export type IssuePageView = {
   readonly nextCursor: string | null;
 };
 
-/** A page of issues as this API answers it: the reader's only decision is the opaque cursor. */
-export function issuePageViews(answer: typeof IssuePageAnswer.Type): IssuePageView {
+/**
+ * One issue as this API answers it. Its `code` and `key` are built from the directory's current
+ * code, not from the copy the project object keeps for display: between a rename and the sync that
+ * reaches that object its own answer still spells the retired code, and one answer must never mix
+ * two codes (`ZENO` in the envelope and `ACME-1` in a row).
+ */
+function issueView(issue: typeof IssuePageAnswer.Type.issues[number], code: string) {
+  return { ...issue, code, key: `${code}-${issue.number}` };
+}
+
+/** A page of issues as this API answers it: every id under the current code, and the cursor. */
+export function issuePageViews(
+  answer: typeof IssuePageAnswer.Type,
+  code: string,
+): IssuePageView {
   const { counts, nextAfter } = answer;
 
   return {
-    issues: answer.issues,
+    issues: answer.issues.map((issue) => issueView(issue, code)),
     ...(counts !== undefined && { counts }),
     nextCursor: nextAfter === undefined || nextAfter === null ? null : encodeCursor(nextAfter),
   };
@@ -326,10 +352,13 @@ export type IssueThreadView = {
   readonly nextCommentId: number | null;
 };
 
-/** One issue and its thread as this API answers it. */
-export function issueThreadViews(answer: typeof ThreadAnswer.Type): IssueThreadView {
+/** One issue and its thread as this API answers it, with the issue's id under the current code. */
+export function issueThreadViews(
+  answer: typeof ThreadAnswer.Type,
+  code: string,
+): IssueThreadView {
   return {
-    issue: answer.issue,
+    issue: issueView(answer.issue, code),
     comments: answer.comments,
     pulls: answer.pulls ?? [],
     nextCommentId: answer.nextAfter ?? null,
@@ -353,7 +382,7 @@ async function resolveProject(
   code: string,
 ): Promise<Read<{ readonly code: string; readonly objectName: string }>> {
   const read = await callProjects("project.resolve", "Project not found", () =>
-    c.env.PROJECTS.getByName(DIRECTORY).resolve({ code }),
+    directory(c).resolve({ code }),
   );
 
   if (!read.ok) return read;
@@ -428,16 +457,11 @@ function issuePageQuery(c: Context<{ Bindings: Env }>):
  * request id every time it is called, so a GET that called it would append a write per read.
  */
 projectsRoutes.get("/api/projects", async (c) => {
-  if (!(await trackerOn(c))) return c.json(NOT_FOUND, 404);
-
-  const archived = archivedQuery(c);
-
-  if ("error" in archived) return c.json({ error: archived.error }, 400);
-
+  // One call answers both the list and the switch. It always asks for archived rows and filters
+  // them here, so an object that does not know the argument (step 1 took none and listed every row)
+  // answers this route the same way a current one does.
   const read = await callProjects("projects.list", "Not found", () =>
-    c.env.PROJECTS.getByName(DIRECTORY).listProjects({
-      includeArchived: archived.includeArchived,
-    }),
+    directory(c).listProjects({ includeArchived: true }),
   );
 
   if (!read.ok) return c.json({ error: read.error }, read.status);
@@ -445,6 +469,14 @@ projectsRoutes.get("/api/projects", async (c) => {
   const decoded = Schema.decodeUnknownOption(ProjectsAnswer)(read.value);
 
   if (Option.isNone(decoded)) return unreadable(c, "projects.list");
+
+  // Off — an object from the build before the switch existed answers no `enabled` at all — is the
+  // unmatched-path answer, decided before the query is read: what does not exist parses nothing.
+  if (decoded.value.enabled !== true) return c.notFound();
+
+  const archived = archivedQuery(c);
+
+  if ("error" in archived) return c.json({ error: archived.error }, 400);
 
   return c.json({ projects: projectViews(decoded.value, archived.includeArchived) });
 });
@@ -458,7 +490,7 @@ projectsRoutes.get("/api/projects", async (c) => {
  * project's current code, so a client that used a retired one can correct its URL.
  */
 projectsRoutes.get("/api/projects/:code/issues", async (c) => {
-  if (!(await trackerOn(c))) return c.json(NOT_FOUND, 404);
+  if (!(await trackerOn(c))) return c.notFound();
 
   const code = c.req.param("code");
 
@@ -482,7 +514,7 @@ projectsRoutes.get("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(decoded)) return unreadable(c, "issues.list");
 
-  const answered = issuePageViews(decoded.value);
+  const answered = issuePageViews(decoded.value, project.value.code);
 
   return c.json({
     code: project.value.code,
@@ -500,7 +532,7 @@ projectsRoutes.get("/api/projects/:code/issues", async (c) => {
  * `nextCommentId` is the comment id such a page would start after, or null when there is no more.
  */
 projectsRoutes.get("/api/projects/:code/issues/:number", async (c) => {
-  if (!(await trackerOn(c))) return c.json(NOT_FOUND, 404);
+  if (!(await trackerOn(c))) return c.notFound();
 
   const code = c.req.param("code");
   const number = c.req.param("number");
@@ -529,7 +561,7 @@ projectsRoutes.get("/api/projects/:code/issues/:number", async (c) => {
 
   if (Option.isNone(decoded)) return unreadable(c, "issue.read");
 
-  const answered = issueThreadViews(decoded.value);
+  const answered = issueThreadViews(decoded.value, project.value.code);
 
   return c.json({
     code: project.value.code,
