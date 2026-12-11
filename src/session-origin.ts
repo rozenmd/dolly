@@ -17,14 +17,15 @@
  * session and no record, and a retried create finds its claim and writes nothing twice.
  *
  * It is written by the one creation path that makes such a session: `owner.createWebSession` →
- * `createSessionObjectNow` (agent.ts), in the same put as the home, and — for a GitHub delivery —
- * the admission path's own marker transaction (`admitGitHub` in github-inbox.ts), which writes the
- * same three keys in one `ctx.storage.transaction`. `POST /api/sessions` reaches the web path
- * through `startSession` when `owner`'s own switch for the start's kind is on — `web` for a plain
- * start, `orchestrator` for one started as an orchestrator — and a start whose kind's switch is off
- * is hosted in `owner` and writes no such record. The github path runs only when the setting's
- * `github` switch is on, and only for the first delivery of a thread: a thread that already has a
- * session, in `owner` or in an object, takes today's path and writes nothing.
+ * `createSessionObjectNow` (agent.ts), in the same put as the home. `POST /api/sessions` reaches
+ * that path through `startSession` when `owner`'s own switch for the start's kind is on — `web` for
+ * a plain start, `orchestrator` for one started as an orchestrator — and a start whose kind's
+ * switch is off is hosted in `owner` and writes no such record.
+ *
+ * The `github` shape is vocabulary in this change and no path writes it yet: the GitHub admission
+ * path that creates such a session (a thread's first delivery, behind the setting's `github`
+ * switch) is a later stage of this branch. Until it lands, a `github` record is one this build can
+ * read and no build writes.
  *
  * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
  * is still a conversation in `owner`. The readers split in two, and only the first group refuses a

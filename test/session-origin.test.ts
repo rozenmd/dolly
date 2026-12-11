@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src/session-directory";
@@ -1111,4 +1113,39 @@ it("accepts a github origin record by presence where the answer is not a permiss
   });
 
   await expect(owner().publishRemote(review)).resolves.toBeUndefined();
+});
+
+/**
+ * The deploy window for a `github` record: the previous build's decoder of the `session-origin:`
+ * value, copied here as it is on main — `kind: "web"` and nothing else — so the assertions below
+ * measure the build that would actually run during the first minutes of a deploy rather than a
+ * guess. It is the decode `homedTarget`, `deliverFrom`'s target leg and `ownerAutomations` make,
+ * and `originFromRecord` narrows the same way in every reader behind `hostedFrom`.
+ */
+const OlderStoredOrigin = Schema.Struct({ kind: Schema.Literal("web") });
+
+it("reads a github record as an unknown origin on a build one deploy behind (version skew)", async () => {
+  const review = mintObjectSessionId();
+  const record = await recordGitHubOrigin(review, true);
+
+  // The record this build writes, and the older build's answer: not an origin it knows, exactly as
+  // it answers a value it cannot read. Nothing is misread as web, and nothing is half-accepted.
+  expect(record).toEqual({ kind: "github", review: true, at: expect.any(Number) });
+  expect(Option.isNone(Schema.decodeUnknownOption(OlderStoredOrigin)(record))).toBe(true);
+  expect(Option.isSome(Schema.decodeUnknownOption(OlderStoredOrigin)({ kind: "web", at: 1 }))).toBe(
+    true,
+  );
+
+  // What that costs in the window, from `owner`'s own records: the older build's target leg refuses
+  // the session as a message target, and its automations check refuses it — both the refusal an id
+  // it cannot place gets, never a widened one. This build's answers are the test above's.
+  //
+  // The first push arms the home checks, as the tests above do; it is accepted on the record (the
+  // record is one this build reads, whatever the older build makes of it).
+  await push(review, 1, "github");
+
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](review))).toBe(review);
+  expect(await owner().ownerAutomations(review, { action: "list" })).toMatchObject({
+    refused: expect.any(String),
+  });
 });

@@ -70,7 +70,10 @@
  *
  * Kinds with no public id get no record, because this mints none: a locally spawned child
  * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
- * automation run, an automatic review and a GitHub thread are not sessions with a public id yet.
+ * automation run is not a session with a public id yet. An automatic review and a GitHub `/dolly`
+ * comment thread are conversations in `owner` today, with a decimal id and no record; a GitHub
+ * session started behind the setting's `github` switch is one `owner` mints a public id for, and
+ * this record says `github` for it (a later stage of this branch).
  * Sessions created before this exists have no record either: there is no backfill, no sweep and no
  * read-path repair here (those are later, batched steps), so a reader must treat "no record" as
  * "not written yet", never as "no such session".

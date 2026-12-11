@@ -55,6 +55,7 @@ type MalformedSwitchValue = {
   orchestrator: number;
   automation: number;
   chief: string;
+  github: string;
 };
 
 /** A value a later build might write: a field this build does not know, which decoding ignores. */
@@ -79,6 +80,7 @@ type SessionObjectsBody = {
   orchestrator?: unknown;
   automation?: unknown;
   chief?: unknown;
+  github?: unknown;
   extra?: unknown;
 };
 
