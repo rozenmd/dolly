@@ -133,19 +133,6 @@ export type HomedSearchObjects = {
   visibilities: (names: readonly string[]) => Promise<Readonly<Record<string, Visibility>>>;
 };
 
-/**
- * The two filters `search_sessions` can hand a search object (self-query.ts's
- * `HomedSearchFilter`): the repository, and public-only. Read through one widening so this file
- * compiles whether or not the interface names them yet, and applies them the moment it does: a
- * request that names neither is a plain query, exactly as before.
- */
-type FilteredHomedSearch = HomedSearchFilter & {
-  /** The primary repository a hit must be in, compared case-insensitively. */
-  repository?: string;
-  /** Only hits whose session's text is public NOW by `owner`'s own records and lookups. */
-  publicOnly?: boolean;
-};
-
 /** One hit that survived authorisation, with the object that answered it and its part's key. */
 type Candidate = {
   /** The object that answered, by name: the shard a `parts` read goes to. */
@@ -176,11 +163,8 @@ export async function searchHomed(
   objects: HomedSearchObjects,
   filter: HomedSearchFilter,
 ): Promise<readonly HomedSearchSource[]> {
-  // SAFETY: the two optional fields are the contract's (see `FilteredHomedSearch`); a filter that
-  // carries neither is the interface this module has always taken.
-  const asked = filter as FilteredHomedSearch;
-  const repository = comparedRepository(asked.repository);
-  const publicOnly = asked.publicOnly === true;
+  const repository = comparedRepository(filter.repository);
+  const publicOnly = filter.publicOnly === true;
   const count = Number.isSafeInteger(objects.count) ? Math.max(0, objects.count) : 0;
   const names = Array.from({ length: count }, (_, index) => searchShardName(index + 1));
 
@@ -190,6 +174,10 @@ export async function searchHomed(
   // from its own row and from every repository name the object echoed. One batched lookup for the
   // whole query; a query that is not public-only answers with no lookup and no set.
   const publicSessions = publicOnly ? await publicNow(objects, pages) : undefined;
+
+  // How many of each page's hits this module dropped: a source whose `total` was counted by the
+  // object alone cannot claim that total when hits are missing from it.
+  const dropped = pages.map(() => 0);
 
   // A hit is served only for a session `owner` itself lists a row for: the objects' pages are
   // ranked lists of parts of sessions, not a directory, and the title and repository a merged hit
@@ -208,13 +196,18 @@ export async function searchHomed(
       const session = canonicalSessionId(hit.session);
       const row = objects.row(session);
 
-      if (row === undefined) return [];
+      const keep =
+        row !== undefined &&
+        (publicSessions === undefined || publicSessions.has(session)) &&
+        // A repository filter is answered from `owner`'s row, never from the object: an older
+        // object does not apply it, and the row is what the merged hit is served from anyway.
+        (repository === undefined || comparedRepository(row.repository) === repository);
 
-      if (publicSessions !== undefined && !publicSessions.has(session)) return [];
+      if (!keep) {
+        dropped[index] = (dropped[index] ?? 0) + 1;
 
-      // A repository filter is answered from `owner`'s row, never from the object: an older object
-      // does not apply it, and the row is what the merged hit is served from anyway.
-      if (repository !== undefined && comparedRepository(row.repository) !== repository) return [];
+        return [];
+      }
 
       return [{ shard, session, hit }];
     });
@@ -237,6 +230,7 @@ export async function searchHomed(
 
       return {
         session,
+        seq: hit.seq,
         entry: hit.entry,
         role: hit.role,
         ...(hit.tool !== undefined && { tool: hit.tool }),
@@ -245,7 +239,22 @@ export async function searchHomed(
       };
     });
 
-    return { hits, total: page.total, ...(page.partial && { partial: true as const }) };
+    // What this source guarantees: a page the object itself narrowed keeps an exact `total` for the
+    // filter, and every hit left in it was re-checked here. A filter the object did not apply makes
+    // its `total` a floor, so it is not echoed (`HomedSearchApplied`).
+    const applied = {
+      ...(repository !== undefined &&
+        filtersApplied({ repository: filter.repository }, page) && { repository }),
+      ...(publicOnly &&
+        filtersApplied({ publicOnly: true }, page) && { publicOnly: true as const }),
+    };
+
+    return {
+      hits,
+      total: page.total,
+      ...(page.partial && { partial: true as const }),
+      ...(Object.keys(applied).length > 0 && { applied }),
+    };
   });
 }
 
@@ -260,14 +269,11 @@ async function ask(
   name: string,
   filter: HomedSearchFilter,
 ): Promise<Page | undefined> {
-  // SAFETY: the two filters are the contract's optional fields (see `FilteredHomedSearch`).
-  const asked = filter as FilteredHomedSearch;
-
   const request: SearchQuery = {
     match: filter.query,
     ...(filter.session !== undefined && { session: filter.session }),
-    ...(asked.repository !== undefined && { repository: asked.repository }),
-    ...(asked.publicOnly === true && { publicOnly: true }),
+    ...(filter.repository !== undefined && { repository: filter.repository }),
+    ...(filter.publicOnly === true && { publicOnly: true }),
     ...(filter.since !== undefined && { since: filter.since }),
     ...(filter.until !== undefined && { until: filter.until }),
     roles: [...filter.roles],

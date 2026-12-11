@@ -849,6 +849,7 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     // Count what each hit costs once, so a full page is one pass, not one serialization per hit.
     let used = JSON.stringify(answer).length + 1;
+
     const kept: SearchHit[] = [];
     const echoed = new Map<string, SearchSessionMeta>();
 

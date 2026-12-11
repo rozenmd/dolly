@@ -244,6 +244,19 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
 
 const hitsOf = (answer: Answer) => answer.hits ?? [];
 
+/** One hit as a search object answers it: the fields a page carries, and its part's key. */
+function hit(session: string, seq: number, snippet: string) {
+  return {
+    session,
+    seq,
+    entry: seq,
+    role: "user" as const,
+    time: Date.now(),
+    snippet,
+    rank: -1,
+  };
+}
+
 it("makes no call and reads no key while nothing homed exists", async () => {
   const caller = await webCaller();
 
@@ -500,23 +513,119 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   expect(stuck.reply.partial).toBe(true);
 }, 20_000);
 
-it("asks no search object for a public-only request", async () => {
+it("asks every object for a public-only request, and serves only what it can prove", async () => {
   const caller = await webCaller();
-  const id = mintObjectSessionId();
+  const proved = mintObjectSessionId();
+  const unproven = mintObjectSessionId();
+  const privateRow = mintObjectSessionId();
 
-  await objects(1);
-  await home(id);
-  await push("search-1", id, [{ entry: 3, text: "a public needle" }]);
+  await objects(2);
+  await home(proved, factsFor(proved, "Public notes", "example-org/public"));
+  await home(unproven, factsFor(unproven, "Unproven notes", "example-org/public"));
+  await home(privateRow, factsFor(privateRow, "Private notes", "example-org/secret"));
+  await push("search-1", proved, [{ entry: 3, text: "a public needle" }]);
+  await push("search-1", privateRow, [{ entry: 5, text: "a private needle" }]);
 
-  const { counts, reply } = await search(
+  // The objects are asked with `publicOnly`, and each answer says which filter it applied.
+  queries
+    // `search-1` applied it, and echoes the session's names as a public-only page must.
+    .mockResolvedValueOnce({
+      hits: [hit(proved, 3, "a public needle"), hit(privateRow, 5, "a private needle")],
+      total: 2,
+      applied: { publicOnly: true },
+      sessions: {
+        [proved]: { repositories: ["example-org/public"] },
+        [privateRow]: { repositories: ["example-org/public"] },
+      },
+    })
+    // `search-2` is an older object: it ignored the filter, so none of its hits may be served.
+    .mockResolvedValueOnce({
+      hits: [hit(unproven, 7, "an unproven needle")],
+      total: 1,
+    });
+  reads.mockResolvedValue({ parts: [] });
+
+  // GitHub's answer now: the public repository is public, the private one is not.
+  await runInDurableObject(owner(), (agent) => {
+    agent["repositoryVisibilities"] = async (names: readonly string[]) =>
+      Object.fromEntries(
+        names.map((name) => [name, name === "example-org/public" ? "public" : "private"]),
+      );
+  });
+
+  const { reply, counts } = await search(
     { action: "search_sessions", query: "needle", visibility: "public" },
     caller,
   );
 
   expect(reply.ok).toBe(true);
-  expect(counts.query).toBe(0);
-  expect(counts.parts).toBe(0);
-  expect(counts.shardKey).toBe(0);
+  // Both objects were asked, with the filter named.
+  expect(counts.query).toBe(2);
+  expect(JSON.stringify(queries.mock.calls)).toContain('"publicOnly":true');
+  // One hit is proved public; the row whose repository is private now is dropped even though its
+  // object echoed the filter, and the older object's unfiltered page contributes nothing.
+  expect(hitsOf(reply).map((hit) => hit.session)).toEqual([proved]);
+  expect(reply.partial).toBe(true);
+});
+
+it("drops a hit when a repository name the answer lists is private now", async () => {
+  const caller = await webCaller();
+  const id = mintObjectSessionId();
+
+  await objects(1);
+  await home(id, factsFor(id, "Notes", "example-org/public"));
+  await push("search-1", id, [{ entry: 3, text: "a public needle" }]);
+
+  queries.mockResolvedValueOnce({
+    hits: [hit(id, 3, "a public needle")],
+    total: 1,
+    applied: { publicOnly: true },
+    // The primary is public; a repository attached since the row was pushed is not.
+    sessions: { [id]: { repositories: ["example-org/public", "example-org/secret"] } },
+  });
+  reads.mockResolvedValue({ parts: [] });
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["repositoryVisibilities"] = async (names: readonly string[]) =>
+      Object.fromEntries(
+        names.map((name) => [name, name === "example-org/public" ? "public" : "private"]),
+      );
+  });
+
+  const { reply } = await search(
+    { action: "search_sessions", query: "needle", visibility: "public" },
+    caller,
+  );
+
+  expect(hitsOf(reply)).toEqual([]);
+});
+
+it("serves a repository-filtered hit only when owner's own row agrees", async () => {
+  const caller = await webCaller();
+  const inside = mintObjectSessionId();
+  const outside = mintObjectSessionId();
+
+  await objects(1);
+  await home(inside, factsFor(inside, "Inside", "example-org/wanted"));
+  await home(outside, factsFor(outside, "Outside", "example-org/other"));
+  await push("search-1", inside, [{ entry: 3, text: "a wanted needle" }]);
+  await push("search-1", outside, [{ entry: 5, text: "another wanted needle" }]);
+
+  // An older object: it applied neither the repository filter nor anything else.
+  queries.mockResolvedValueOnce({
+    hits: [hit(inside, 3, "a wanted needle"), hit(outside, 5, "another wanted needle")],
+    total: 2,
+  });
+  reads.mockResolvedValue({ parts: [] });
+
+  const { reply } = await search(
+    { action: "search_sessions", query: "needle", repository: "example-org/wanted" },
+    caller,
+  );
+
+  expect(hitsOf(reply).map((hit) => hit.session)).toEqual([inside]);
+  // SAFETY: the request named the repository, so the merged hit carries the row's own.
+  expect(hitsOf(reply)[0]?.repository).toBe("example-org/wanted");
 });
 
 it("serves an older object's page in today's shape, and ignores a field it does not know", async () => {
@@ -555,4 +664,80 @@ it("serves an older object's page in today's shape, and ignores a field it does 
 
   expect(hit).toMatchObject({ session: id, entry: 21, role: "assistant" });
   expect(hit?.snippet).toBe("…a needle…");
+});
+
+/**
+ * The metadata a batch carries beside its parts (`feedMetadata`, agent.ts): every repository the
+ * session's text can come from, primary first, and `public` only when GitHub says all of them are
+ * public now. The workspace document and GitHub's answer are stubbed because this reads two things
+ * only a live checkout and a live GitHub connection provide; nothing else about the helper is.
+ */
+async function feedMetadata(
+  repositories: readonly string[] | undefined,
+  visibility: Readonly<Record<string, string>> | undefined,
+) {
+  return runInDurableObject(owner(), async (agent) => {
+    // SAFETY: this object hosts no session, so nothing else reads the adoption record: the helper
+    // takes the conversation from it and nothing more.
+    agent["adopted"] = { conversation: 1 } as never;
+
+    // SAFETY: the document below is the two fields `feedMetadata` reads of a workspace state (its
+    // checkouts' repository names); the rest of the state is what a live checkout would add.
+    agent["harness"].snapshot = (async () =>
+      repositories === undefined
+        ? undefined
+        : {
+            config: repositories.length ? { repository: repositories[0], ref: "main" } : null,
+            attached: repositories
+              .slice(1)
+              .map((repository) => ({ repository, ref: "main", networkHosts: [], branch: "b" })),
+          }) as never;
+
+    // SAFETY: GitHub's answer for those names is exactly what `repositoryVisibility` returns: a
+    // record of visibilities, empty when it cannot say.
+    agent["repositoryVisibility"] = async () => (visibility ?? {}) as never;
+
+    return agent["feedMetadata"]();
+  });
+}
+
+it("calls a batch public only when every repository it names is public now", async () => {
+  const allPublic = await feedMetadata(["example-org/one", "example-org/two"], {
+    "example-org/one": "public",
+    "example-org/two": "public",
+  });
+
+  expect(allPublic).toEqual({
+    repositories: ["example-org/one", "example-org/two"],
+    public: true,
+  });
+
+  // The primary is public; a repository it attached is not.
+  expect(
+    await feedMetadata(["example-org/public", "example-org/secret"], {
+      "example-org/public": "public",
+      "example-org/secret": "private",
+    }),
+  ).toEqual({ repositories: ["example-org/public", "example-org/secret"], public: false });
+});
+
+it("never calls a batch public when the primary is private, unknown or unreadable", async () => {
+  const cases = [
+    // A private primary checkout.
+    { visibility: { "example-org/app": "private" } },
+    // GitHub does not answer for it, which is not public.
+    { visibility: { "example-org/app": "unknown" } },
+    // The visibility read failed: `repositoryVisibility` answers an empty map.
+    { visibility: undefined },
+  ];
+
+  for (const { visibility } of cases)
+    expect(await feedMetadata(["example-org/app"], visibility)).toEqual({
+      repositories: ["example-org/app"],
+      public: false,
+    });
+
+  // No checkout at all names nothing and is never public.
+  expect(await feedMetadata([], {})).toEqual({ repositories: [], public: false });
+  expect(await feedMetadata(undefined, {})).toEqual({ repositories: [], public: false });
 });
