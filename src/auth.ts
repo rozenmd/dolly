@@ -68,12 +68,14 @@ const Registration = Schema.Struct({
 });
 
 /** Which fields of a sign-in payload fail their own schema: names only, never a token or a login. */
-function failedFields(value: unknown) {
-  const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+function failedFields(value: Partial<typeof Registration.Encoded>) {
+  const { token, ownerId, login } = Registration.fields;
 
-  const failed = Object.entries(Registration.fields)
-    .filter(([name, field]) => Option.isNone(Schema.decodeUnknownOption(field)(record[name])))
-    .map(([name]) => name);
+  const failed = [
+    Option.isNone(Schema.decodeUnknownOption(token)(value.token)) ? "token" : "",
+    Option.isNone(Schema.decodeUnknownOption(ownerId)(value.ownerId)) ? "ownerId" : "",
+    Option.isNone(Schema.decodeUnknownOption(login)(value.login)) ? "login" : "",
+  ].filter((name) => name !== "");
 
   return failed.length > 0 ? failed.join(", ") : "unknown";
 }

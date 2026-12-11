@@ -434,13 +434,29 @@ async function legacySession(token: string, ownerId = 7, expires = Date.now() + 
   });
 }
 
+/**
+ * The answers the previous version gave, which the current types no longer describe: a sign-in
+ * without the owner id, and a session without the owner id or the expiry. The fields the types
+ * declare but the values lack are exactly what this test is about.
+ */
+type PreviousPollAnswer = {
+  state: "signed_in";
+  login: string;
+  session: string;
+  ownerId: number;
+};
+
+type PreviousSessionAnswer = { login: string; ownerId: number; expires: number };
+
 describe("a sign-in across a deploy, while `owner` still runs the previous version", () => {
   // What the previous `poll` answered: the login and the session token, with no owner id. It also
   // stored the token as the legacy record `legacySession` writes.
-  const previousAnswer = (token: string) =>
-    ({ state: "signed_in", login: "octocat", session: token }) as unknown as Awaited<
-      ReturnType<Agent["authPoll"]>
-    >;
+  const previousAnswer = (token: string) => {
+    // SAFETY: the previous version's answer, deliberately missing the owner id this type declares.
+    const answer = { state: "signed_in", login: "octocat", session: token } as PreviousPollAnswer;
+
+    return answer;
+  };
 
   async function startFlow() {
     vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => json(deviceCode));
@@ -483,8 +499,9 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
 
     expect(adopted.status).toBe(200);
     expect(await adopted.clone().json()).toMatchObject({ user: { login: "octocat" } });
-    expect(adopted.headers.getSetCookie().some((value) => value.startsWith(`${ACCESS_COOKIE}=`)))
-      .toBe(true);
+    expect(
+      adopted.headers.getSetCookie().some((value) => value.startsWith(`${ACCESS_COOKIE}=`)),
+    ).toBe(true);
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
       expect((await state.storage.list({ prefix: "auth:renewal:" })).size).toBe(1);
     });
@@ -520,10 +537,10 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
     const token = `legacy-${"c".repeat(36)}`;
     await legacySession(token);
 
-    // The previous `authSession` answered the login alone: no owner id, no expiry.
-    vi.spyOn(Agent.prototype, "authSession").mockResolvedValue({
-      login: "octocat",
-    } as unknown as Awaited<ReturnType<Agent["authSession"]>>);
+    // SAFETY: the previous `authSession` answered the login alone: no owner id, no expiry.
+    const previous = { login: "octocat" } as PreviousSessionAnswer;
+
+    vi.spyOn(Agent.prototype, "authSession").mockResolvedValue(previous);
 
     const duringDeploy = await SELF.fetch("https://worker/api/auth", {
       headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
