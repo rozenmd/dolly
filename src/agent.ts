@@ -413,8 +413,15 @@ import {
   reportTotals,
   type RowsAllReport,
   type RowsAllSession,
-  type RowsTotals,
+  type RowsObjectTotals,
 } from "./rows-meter";
+import {
+  listTables,
+  measureKv,
+  measureTable,
+  type StorageAsk,
+  type StorageReport,
+} from "./storage-report";
 import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -16165,14 +16172,18 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The same window's totals, summed in the object that counted them, for the owner-only
-   * `GET /api/debug/rows/all` route: fifty sessions' reports would be a lot of data to hand back
-   * only to add it up, so the aggregate asks for the sum instead and never moves a report.
+   * The same window's totals and the same object's database size, both summed/read in the object
+   * that counted them, for the owner-only `GET /api/debug/rows/all` route: fifty sessions' reports
+   * would be a lot of data to hand back only to add it up, so the aggregate asks for the sum instead
+   * and never moves a report. The size comes from the same `sql.databaseSize` property the report
+   * carries, so a session object that answers this costs no statement for it either.
    */
-  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsTotals> {
+  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsObjectTotals> {
     this.sessionOnly();
 
-    return reportTotals(await this.rows.report(hours, at));
+    const report = await this.rows.report(hours, at);
+
+    return { totals: reportTotals(report), databaseSize: report.databaseSize };
   }
 
   /**
@@ -16182,6 +16193,10 @@ export class Agent extends DurableObject<Env> {
    * them. Each object is asked a batch at a time (`ROWS_ALL_PARALLEL`) and one that fails is listed
    * with its error, never thrown. It runs only when the route is called: no timer, no alarm, and
    * nothing is stored. With nothing homed it reads no `home:` key at all (`remoteSessionIds`).
+   *
+   * Each entry also carries that object's own `databaseSize`, so one call says how full every object
+   * is; the sizes stay separate because the platform's limit applies per object, so summing them
+   * would mean nothing.
    */
   async allRowsReport(hours: number): Promise<RowsAllReport> {
     this.ownerOnly();
@@ -16206,6 +16221,52 @@ export class Agent extends DurableObject<Env> {
     for (const session of sessions) if ("totals" in session) addTotals(total, session.totals);
 
     return { hours, owner, sessions, total, truncated: homes.length > chosen.length };
+  }
+
+  /**
+   * One object's SQLite storage for the owner-only `GET /api/debug/storage` route: the used bytes of
+   * its database, the tables it holds, and — when the request names one — what that one table or key
+   * prefix stores (storage-report.ts). `undefined` means the object holds no such table, which the
+   * route answers with a 404 rather than an empty measure.
+   *
+   * Nothing here runs unless the route is called: no timer, no alarm, nothing stored and nothing
+   * written. One table or one key prefix per request keeps the answer bounded to what was asked.
+   *
+   * Its statements run inside `rows.withoutFlush`, so they are counted like any other but never
+   * close the meter's window: on an otherwise idle object a diagnostic read would otherwise be the
+   * write that persists the hour's aggregate (rows-meter.ts), and a read-only route must not write.
+   */
+  async storageReport(ask: StorageAsk): Promise<StorageReport | undefined> {
+    this.ownerOnly();
+
+    const now = new Date().toISOString();
+    const sql = this.rows.sql;
+    const databaseSize = sql.databaseSize;
+    const tables = this.rows.withoutFlush(() => listTables(sql));
+
+    if (ask.table !== undefined) {
+      const name = ask.table;
+
+      // Only a table this object actually holds: a name from the request never reaches SQL first.
+      if (!tables.some((table) => table.name === name)) return undefined;
+
+      return {
+        now,
+        databaseSize,
+        tables,
+        table: this.rows.withoutFlush(() => measureTable(sql, name, ask.bytes === true)),
+      };
+    }
+
+    if (ask.kv !== undefined)
+      return {
+        now,
+        databaseSize,
+        tables,
+        kv: await measureKv(this.ctx.storage, ask.kv, ask.after),
+      };
+
+    return { now, databaseSize, tables };
   }
 
   /**
@@ -16260,20 +16321,20 @@ export class Agent extends DurableObject<Env> {
     at: number,
   ): Promise<RowsAllSession> {
     try {
-      const totals = await deadline(
+      const answer = await deadline(
         this.sessionTotals(id, hours, at),
         ROWS_ALL_TIMEOUT_MS,
         `the session object for \`${id}\``,
       );
 
-      return { id, totals };
+      return { id, totals: answer.totals, databaseSize: answer.databaseSize };
     } catch (error) {
       return { id, error: exceptionDetails(error).message };
     }
   }
 
-  /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
-  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsTotals> {
+  /** The totals-and-size RPC itself: what `sessionRows` reads, and what its deadline races. */
+  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsObjectTotals> {
     return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 
