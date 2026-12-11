@@ -12,6 +12,7 @@ import { mintPublicId } from "../src/session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { reportTotals, type RowsReport } from "../src/rows-meter";
 import { SavedSession } from "../src/session-contracts";
+import { pullSummaryKey } from "../src/pull-summary";
 import { HistoryPage, PromptIndex, Snapshot } from "../src/transcript";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers } from "./session";
@@ -249,16 +250,114 @@ it("serves a homed session's row from its own object, field for field what owner
     const delta = (key: string) => (after[key] ?? 0) - (before[key] ?? 0);
 
     // `owner` answered no row for any of the three reads, was asked for the object's row origin once,
-    // and each read masked with one fresh list, and no second, borrowed one.
+    // and each read masked with one fresh list, and no second, borrowed one. The row names no pull
+    // request, so `owner` was never asked for one either: a PR-less read costs no such RPC.
     expect(delta("remoteSessionRow")).toBe(0);
     expect(delta("ownerServices.rowOrigin")).toBe(1);
     expect(delta("ownerServices.secrets")).toBe(3);
+    expect(delta("ownerServices.rowPull")).toBe(0);
 
     // What `owner` answers for the same session, serialised the way the route serialises its own.
     const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
 
     expect(ownerRow).toBeDefined();
     expect(JSON.parse(bodies[0] ?? "null")).toEqual(JSON.parse(JSON.stringify(ownerRow)));
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+/**
+ * The other half of the row route's cost: a row that *does* name a pull request asks `owner` for
+ * its cached GitHub read (`OwnerServices.rowPull`), once per request — never cached, because the
+ * readiness it answers expires — and merges it exactly as `owner.remoteSessionRow` does. The
+ * session's own storage never holds `pull-summary:`, so the merge can only come from that answer.
+ */
+it("asks owner once per row read for a pull request's cached read", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Hello from the worker" }]));
+
+    await home.start("Say hello", { answer: "Hello from the worker" });
+
+    const conversation = home.localConversationId();
+
+    const pull = {
+      repository: "octocat/project",
+      number: 12,
+      url: "https://github.com/octocat/project/pull/12",
+    };
+
+    // What a real open writes: the session's own record of the pull request, `owner`'s claim on it
+    // (the only thing that lets a push keep it) and the cached read the list would have stored.
+    await runInDurableObject(home.stub, (_, state) =>
+      state.storage.put(`session-created-pr:${conversation}`, pull),
+    );
+    await runInDurableObject(ownerStub(), (_, state) =>
+      state.storage.put({
+        [`pr-owner:${pull.repository}#${pull.number}`]: home.publicId,
+        [pullSummaryKey(pull)]: {
+          summary: { state: "open", title: "Change" },
+          checked: Date.now(),
+        },
+      }),
+    );
+
+    // The push is what `owner` merges for the list, and `remoteSessionRow` reads the same facts.
+    await home.stub.refreshSidebarFacts();
+
+    await expect
+      .poll(async () => (await ownerStub().remoteFact(home.publicId))?.row.pullRequest?.number, {
+        timeout: 30_000,
+        interval: 100,
+      })
+      .toBe(pull.number);
+
+    const counted = async () => {
+      await runInDurableObject(ownerStub(), (agent) => agent["rows"].flush());
+
+      const report = await home.route("GET", "/api/debug/rows?hours=1");
+
+      expect(report.status).toBe(200);
+
+      // SAFETY: the body is the debug route's own `RowsReport` (rows-meter.ts).
+      return reportTotals((await report.json()) as RowsReport).calls;
+    };
+
+    const before = await counted();
+    const bodies: string[] = [];
+
+    for (let read = 0; read < 2; read++) {
+      const response = await home.route("GET", `/api/sessions/${home.publicId}/row`);
+
+      expect(response.status).toBe(200);
+      bodies.push(await response.text());
+    }
+
+    const after = await counted();
+    const delta = (key: string) => (after[key] ?? 0) - (before[key] ?? 0);
+
+    // One ask per read, never one cached for the instance: the readiness behind it expires.
+    expect(delta("ownerServices.rowPull")).toBe(2);
+
+    // The cached read came from `owner`: the object has none of its own to merge.
+    expect(
+      await runInDurableObject(home.stub, (_, state) => state.storage.get(pullSummaryKey(pull))),
+    ).toBeUndefined();
+    expect(JSON.parse(bodies[0] ?? "null")).toMatchObject({
+      pullRequest: { ...pull, state: "open", title: "Change" },
+    });
+
+    // And the route equals `owner`'s reference answer for the same facts and cached read.
+    const ownerRow = await ownerStub().remoteSessionRow(home.publicId);
+
+    expect(ownerRow).toBeDefined();
+    expect(JSON.parse(bodies[0] ?? "null")).toEqual(JSON.parse(JSON.stringify(ownerRow)));
+    expect(new Set(bodies).size).toBe(1);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

@@ -10,6 +10,7 @@ import type { McpGrant, McpServerBinding } from "./mcp";
 import type { StoredDefaults } from "./model-defaults";
 import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
+import type { RowPull, RowPullRef } from "./pull-summary";
 import type { RowOrigin } from "./session-facts";
 
 /** What a session object asks `owner` for and gets no answer to yet. */
@@ -105,6 +106,20 @@ export interface OwnerServices {
    * answer, so nothing but the answer travels.
    */
   rowOrigin(publicId: string): Promise<RowOrigin>;
+  /**
+   * The pull-request half of this session's sidebar row (`pull-summary.ts`'s `RowPull`) for the ref
+   * the row it just built names: the cached GitHub read `owner` holds for that ref, and the instant
+   * a fresh read found it ready. `owner` answers only when its own `pr-owner:` record names this
+   * session for that ref, from one batched get of that record and that ref's cached read; an
+   * unclaimed ref answers `claimed: false` and the row drops the reference, exactly as the list
+   * drops one, so a route never shows a pull request the list would not. Asked per row request,
+   * and only when
+   * the row names a pull request — never for one that names none — and never kept: a readiness
+   * expires (`READY_FRESH_MS`), so a copy held for the instance's life would outlive the badge it
+   * decides. The session object applies the answer to the row it built from its own conversation,
+   * so its route shows what the list does (once the facts push naming that ref has landed).
+   */
+  rowPull(publicId: string, pull: RowPullRef): Promise<RowPull>;
 }
 
 /**

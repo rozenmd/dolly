@@ -1,9 +1,11 @@
 import { createPrivateKey } from "node:crypto";
+import { runInDurableObject } from "cloudflare:test";
 import { expect } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { branchFor } from "../src/workspace";
-import { connectApp, forEachHome, scripted, whoIs } from "./parity";
+import { AUTOMATIC_REVIEW_MARKER } from "../src/github-review";
+import { connectApp, forEachHome, ownerStub, scripted, whoIs } from "./parity";
 
 /**
  * Parity for the services a session calls that live outside its own object: the GitHub App and its
@@ -108,6 +110,59 @@ async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       number: 8,
       node_id: "PR_node_8",
       html_url: `https://github.com/${repository}/pull/8`,
+    });
+  }
+
+  // The cached read the sidebar keeps (`pullRequestSummary` in github.ts): the pull request's
+  // state and title, and whether a fresh read finds it ready to merge. One query, answered only
+  // for this scenario's pull request.
+  if (method === "POST" && path === "/graphql") {
+    const text = String(init?.body ?? "");
+
+    if (!text.includes("statusCheckRollup"))
+      throw new Error("the fake GraphQL API only answers the pull request summary query");
+
+    const head = "a".repeat(40);
+
+    return Response.json({
+      data: {
+        repository: {
+          pullRequest: {
+            state: "OPEN",
+            isDraft: false,
+            title: "A parity pull request",
+            additions: 3,
+            deletions: 1,
+            changedFiles: 2,
+            headRefOid: head,
+            mergeable: "MERGEABLE",
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      contexts: {
+                        checkRunCountsByState: [{ state: "SUCCESS", count: 1 }],
+                        statusContextCountsByState: [],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+            reviews: {
+              nodes: [
+                {
+                  author: { login: `${app.slug}[bot]`, __typename: "Bot" },
+                  body: AUTOMATIC_REVIEW_MARKER,
+                  commit: { oid: head },
+                },
+              ],
+            },
+            reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+          },
+        },
+      },
     });
   }
 
@@ -318,12 +373,37 @@ forEachHome(
 
     await home.start("Open a pull request", { answer: "Opened" });
 
-    const view = await home.ownerView();
+    // A session object's push has to carry the pull request before the list can refresh the cached
+    // GitHub read for its row. In `owner` the row is built from the session's own storage.
+    if (home.home === "session-object")
+      await expect
+        .poll(async () => (await home.ownerView()).facts?.pullRequest ?? null, { timeout: 30_000 })
+        .not.toBeNull();
+
+    // The list is what refreshes `pull-summary:` (`refreshPullsFrom` in agent.ts); the row route
+    // then reads the cached state and readiness the list stored.
+    const listed = await home.route("GET", "/api/sessions");
+
+    expect(listed.status).toBe(200);
+
+    await expect
+      .poll(
+        () => runInDurableObject(ownerStub(), (agent) => agent["pullSummaryRefresh"] === undefined),
+        { timeout: 30_000, interval: 100 },
+      )
+      .toBe(true);
+
+    // The opened pull request registers a CI wait on its checks, and a row whose status waits on
+    // CI shows no `pr_ready` badge. End it: the fake's settle window is not what this scenario is
+    // about, and the route rebuilds the status as the owner's move.
+    await home.stub.cancelCiWait(home.publicId);
 
     // The sidebar row the web app shows for the session, once it names the pull request: the row is
     // what a person sees, and it is built from the session's transcript locally and from its pushed
     // facts when it lives elsewhere.
-    const row = await home.row((settled) => settled.pullRequest !== undefined);
+    const row = await home.row((settled) => settled.attention?.reason === "pr_ready");
+
+    const view = await home.ownerView();
 
     const observation = {
       results: await home.toolResults(),
@@ -334,11 +414,18 @@ forEachHome(
       // Whether `owner` armed the draft sweep for it: the sweep is `owner`'s work whatever hosts the
       // session (#314 records the claim there and sets the deadline).
       draftWatch: view.draftWatch,
-      // What the row says the session opened.
+      // What the row says the session opened, with the cached GitHub read merged over it: the
+      // state and title the list shows, and the ready badge owner alone can decide.
       pulled:
         row.pullRequest === undefined
           ? null
-          : { repository: row.pullRequest.repository, number: row.pullRequest.number },
+          : {
+              repository: row.pullRequest.repository,
+              number: row.pullRequest.number,
+              state: row.pullRequest.state ?? null,
+              title: row.pullRequest.title ?? null,
+            },
+      attention: row.attention?.reason ?? null,
     };
 
     // Read the ownership facts first, then leave nothing running: the sweep is `owner`'s work.
@@ -360,7 +447,13 @@ forEachHome(
       ]);
       expect(observation.owners).toEqual({ "pr-owner:example/project#8": "the session" });
       expect(observation.draftWatch).toBe(true);
-      expect(observation.pulled).toEqual({ repository, number: 8 });
+      expect(observation.pulled).toEqual({
+        repository,
+        number: 8,
+        state: "open",
+        title: "A parity pull request",
+      });
+      expect(observation.attention).toBe("pr_ready");
     },
   },
 );
