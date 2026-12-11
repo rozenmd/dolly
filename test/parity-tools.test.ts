@@ -1,8 +1,25 @@
-import { expect } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
+import { runInDurableObject } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Schema from "effect/Schema";
+import { Agent } from "../src/agent";
+import { AutomationIndex } from "../src/automations";
+import { AUTOMATION_TOOL_REFUSAL } from "../src/automation-tool";
 import { parseSessionMessage } from "../src/child-report-message";
 import { Snapshot } from "../src/transcript";
-import { expiredCredential, forEachHome, Home, messageText, scripted } from "./parity";
+import { homeKey } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
+import { sessionOriginKey } from "../src/session-origin";
+import type { PublicSessionId } from "../src/session-id";
+import {
+  expiredCredential,
+  forEachHome,
+  Home,
+  messageText,
+  prepare,
+  scripted,
+  type Observation,
+} from "./parity";
 
 /**
  * Parity for the tools a session calls: the same tool call, in a worker hosted in `owner` and in a
@@ -15,6 +32,10 @@ import { expiredCredential, forEachHome, Home, messageText, scripted } from "./p
  * transcript is written by `owner`, so a report from an adopted worker has to reach it too).
  *
  * GitHub and MCP live in test/parity-services.test.ts: each is one more outbound protocol to fake.
+ *
+ * The automations tool is the one that may act only in a session the owner started from the web app
+ * (`startWeb`), not in a worker: its parity runs compare a web session hosted in `owner` with one
+ * hosted in its own object, which is what `startWeb` creates.
  */
 
 forEachHome(
@@ -254,6 +275,414 @@ forEachHome(
     },
   },
 );
+
+/**
+ * A spawned worker cannot manage the owner's automations, in either home: the rule is the same one
+ * the tool has always had (a session the owner started from the web app), and this is the
+ * case where a session object's own records would otherwise answer it wrongly — its local
+ * conversation has no parent to find and no GitHub or Slack thread, so the origin walk there would
+ * call every worker a web session.
+ */
+forEachHome(
+  "a worker cannot use the automations tool",
+  async (home) => {
+    home.script(
+      scripted([
+        { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+        { say: "Refused" },
+      ]),
+    );
+
+    await home.start("List the automations", { answer: "Refused" });
+
+    return { results: await toolFacts(home) };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation.results).toEqual([
+        {
+          tool: "automations",
+          isError: true,
+          text: expect.stringContaining(AUTOMATION_TOOL_REFUSAL),
+        },
+      ]);
+    },
+  },
+);
+
+/**
+ * The claim `owner` checks on the forwarded call: a public id it cannot confirm as one of its own
+ * web session objects is tagged as refused, and the forwarding seam raises it as the tool's own
+ * error rather than a successful `{error}` answer.
+ */
+it("refuses an automations claim owner cannot confirm", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  home.script(scripted([{ say: "Ready" }]));
+
+  await home.start("Say ready", { answer: "Ready" });
+
+  // A spawned worker in its own object: `owner` has a home and a parent record for it, and no web
+  // origin.
+  expect(await home.owner.ownerAutomations(home.publicId, { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+
+  // A real session `owner` minted itself, but hosted in `owner`: it has no home record at all.
+  expect(await home.owner.ownerAutomations(home.parent, { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+
+  // An id of the right shape it never minted.
+  expect(await home.owner.ownerAutomations("abcdefgh12345678", { action: "list" })).toEqual({
+    refused: AUTOMATION_TOOL_REFUSAL,
+  });
+}, 60_000);
+
+/**
+ * A claim `owner` cannot confirm fails the tool exactly as the tool's own refusal does: the
+ * forwarding seam raises owner's `refused` tag as the tool's own error, so the call is a failed
+ * tool result rather than a successful `{error}` answer.
+ */
+it("fails the automations tool when owner cannot confirm the session's claim", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  home.script(
+    scripted([
+      { say: "Ready" },
+      { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+      { say: "Refused" },
+    ]),
+  );
+
+  await home.startWeb("Say ready", { answer: "Ready" });
+
+  // The object still holds the web session it adopted; `owner`'s own record of that creation is
+  // gone, so the id the tool forwards can no longer be confirmed.
+  await runInDurableObject(home.owner, (_, state) =>
+    // SAFETY: `startWeb` set `publicId` from the id `createWebSession` minted, a `PublicSessionId`.
+    state.storage.delete(sessionOriginKey(home.publicId as PublicSessionId)),
+  );
+
+  await home.prompt("List the automations", { answer: "Refused" });
+
+  expect(await toolFacts(home)).toEqual([
+    {
+      tool: "automations",
+      isError: true,
+      text: expect.stringContaining(AUTOMATION_TOOL_REFUSAL),
+    },
+  ]);
+}, 60_000);
+
+/**
+ * Every action of the automations tool, from a web session in each home, against the one store
+ * `owner` fires from. A session object's own store is never read or written: the call runs in
+ * `owner`, and its own harness holds no automation document (checked below, in the one-home test).
+ */
+forEachHome(
+  "the automations tool lists and saves in owner's store",
+  async (home) => {
+    home.script(
+      scripted([
+        { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({
+              action: "create",
+              name: "Nightly",
+              prompt: "Check the open pull requests for stale ones",
+              schedule: "0 9 * * 1-5",
+              timeZone: "UTC",
+              webhook: true,
+            }),
+          },
+        },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({ action: "read", id: automationId(home, 0) }),
+          },
+        },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({
+              action: "update",
+              id: automationId(home, 0),
+              name: "Nightly v2",
+            }),
+          },
+        },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({ action: "delete", id: automationId(home, 0) }),
+          },
+        },
+        { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({
+              action: "create",
+              name: "Reviewer",
+              prompt: "Review the pull request",
+            }),
+          },
+        },
+        {
+          call: {
+            name: "automations",
+            arguments: () => ({ action: "run", id: automationId(home, 1) }),
+          },
+        },
+        { say: "Done" },
+      ]),
+    );
+
+    await home.startWeb("Set up and run an automation", { answer: "Done" });
+
+    const results = await home.toolResults();
+    // The run starts a session in `owner`, whose id is a per-home conversation id: compare that it
+    // named one and that the run was not a duplicate, not which one.
+    const run: unknown = JSON.parse(results.at(-1)?.text ?? "{}");
+
+    return {
+      results: results.slice(0, -1).map(({ tool, isError, text }) => ({ tool, isError, text })),
+      run: {
+        started:
+          Schema.is(Schema.Struct({ sessionId: Schema.String, duplicate: Schema.Boolean }))(run) &&
+          run.duplicate === false,
+      },
+      // The same view Settings > Automations reads, from `owner`: the automation that survived is
+      // there, and the webhook URL it carries (with its secret) was never in a tool result.
+      ownerAutomations: await ownerAutomationNames(home),
+      webhookSecrets: results.filter(({ text }) => text.includes("secret=")).length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      // The tool's outputs are JSON values in the observation; the run's is compared by its facts.
+      const results = observedToolFacts(observation);
+
+      // Eight results: list, create, read, update, delete, list, create, run. The run is compared
+      // by its facts above; the other seven are the tool's own output, unchanged from `owner`.
+      expect(results).toHaveLength(7);
+      expect(results[0]).toEqual({
+        tool: "automations",
+        isError: false,
+        text: expect.stringContaining('"automations":[]'),
+      });
+      expect(results[1]).toEqual({
+        tool: "automations",
+        isError: false,
+        text: expect.stringContaining('"name":"Nightly"'),
+      });
+      expect(results[1]?.text).toContain('"webhook":true');
+      expect(results[2]?.text).toContain('"schedule":"0 9 * * 1-5"');
+      expect(results[3]?.text).toContain('"name":"Nightly v2"');
+      expect(results[4]).toEqual({
+        tool: "automations",
+        isError: false,
+        text: '{"deleted":true}',
+      });
+      expect(results[5]?.text).toContain('"automations":[]');
+      expect(results[6]?.text).toContain('"name":"Reviewer"');
+      expect(observation.run).toEqual({ started: true });
+      expect(observation.ownerAutomations).toEqual(["Reviewer"]);
+      expect(observation.webhookSecrets).toBe(0);
+    },
+  },
+);
+
+/**
+ * The session object's own store stays empty: `owner` holds the only automations, and the tool's
+ * call never writes the index or a definition beside the conversation that asked.
+ */
+it("keeps a session object's own automations store empty", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  home.script(
+    scripted([
+      {
+        call: {
+          name: "automations",
+          arguments: () => ({
+            action: "create",
+            name: "Nightly",
+            prompt: "Check the open pull requests for stale ones",
+            schedule: "0 9 * * 1-5",
+          }),
+        },
+      },
+      { say: "Saved" },
+    ]),
+  );
+
+  await home.startWeb("Add a nightly automation", { answer: "Saved" });
+
+  const own = await runInDurableObject(home.stub, (agent) =>
+    agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT),
+  );
+
+  expect(own).toBeUndefined();
+  expect(await ownerAutomationNames(home)).toEqual(["Nightly"]);
+}, 60_000);
+
+/**
+ * `owner`-hosted sessions are unchanged: the tool calls the store's own method, exactly as it did
+ * before the borrow existed, and makes no RPC. A session object makes exactly one per tool call,
+ * and `owner` reads the claim in one batched three-key `get` inside it.
+ */
+it("takes no owner RPC from a session hosted in owner, and one claim read per call from a session object", async () => {
+  // The owner home: one tool call, and the method a session object's RPC would reach is never
+  // entered — the store is called directly.
+  await prepare("owner");
+
+  const hosted = new Home("owner");
+
+  const forwarded = vi.spyOn(Agent.prototype, "ownerAutomations");
+
+  hosted.script(
+    scripted([
+      { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+      { say: "Listed" },
+    ]),
+  );
+
+  await hosted.startWeb("List the automations", { answer: "Listed" });
+
+  expect(await toolFacts(hosted)).toEqual([
+    {
+      tool: "automations",
+      isError: false,
+      text: expect.stringContaining('"automations":[]'),
+    },
+  ]);
+  expect(forwarded).not.toHaveBeenCalled();
+
+  // The session-object home: the same one call, forwarded once — the RPC is the only added work.
+  vi.restoreAllMocks();
+  await prepare("session-object");
+
+  const adopted = new Home("session-object");
+
+  const rpc = vi.spyOn(Agent.prototype, "ownerAutomations");
+
+  adopted.script(
+    scripted([
+      { say: "Ready" },
+      { call: { name: "automations", arguments: () => ({ action: "list" }) } },
+      { say: "Listed" },
+    ]),
+  );
+
+  // Create and settle the session first, so the measured call is the tool's alone.
+  await adopted.startWeb("Say ready", { answer: "Ready" });
+
+  // The keys the claim check reads, as `owner` stores them: the home it minted, the parent record
+  // a spawn would have written (absent here), and the web origin it wrote.
+  const claim = [
+    homeKey(adopted.publicId),
+    remoteParentKey(adopted.publicId),
+    // SAFETY: `startWeb` set `publicId` from the id `createWebSession` minted, a `PublicSessionId`.
+    sessionOriginKey(adopted.publicId as PublicSessionId),
+  ];
+
+  const reads = await runInDurableObject(adopted.owner, (_, state) =>
+    vi.spyOn(state.storage, "get"),
+  );
+
+  reads.mockClear();
+
+  await adopted.prompt("List the automations", { answer: "Listed" });
+
+  expect(await toolFacts(adopted)).toEqual([
+    {
+      tool: "automations",
+      isError: false,
+      text: expect.stringContaining('"automations":[]'),
+    },
+  ]);
+  expect(rpc).toHaveBeenCalledTimes(1);
+  expect(batchedReads(reads, claim)).toBe(1);
+}, 120_000);
+
+/** How many of a storage `get` spy's calls read exactly `keys` in one batch. */
+function batchedReads(
+  spy: { mock: { calls: readonly unknown[][] } },
+  keys: readonly string[],
+): number {
+  return spy.mock.calls.filter((call) => {
+    const [read] = call;
+
+    return (
+      Array.isArray(read) && read.length === keys.length && keys.every((key) => read.includes(key))
+    );
+  }).length;
+}
+
+/** The tool results a scenario reported, as the fact the baselines assert on. */
+function observedToolFacts(
+  observation: Observation,
+): { tool: string; isError: boolean; text: string }[] {
+  const results = observation.results;
+
+  if (!Array.isArray(results)) return [];
+
+  return results.flatMap((result) =>
+    Schema.is(Schema.Struct({ tool: Schema.String, isError: Schema.Boolean, text: Schema.String }))(
+      result,
+    )
+      ? [result]
+      : [],
+  );
+}
+
+/** The ids of the automations the tool created, in the order the provider first saw them. */
+function automationIds(home: Home): string[] {
+  const ids: string[] = [];
+
+  for (const request of home.modelRequests)
+    for (const output of request.outputs) {
+      const parsed: unknown = JSON.parse(output);
+
+      if (Schema.is(Schema.Struct({ id: Schema.String }))(parsed) && !ids.includes(parsed.id))
+        ids.push(parsed.id);
+    }
+
+  return ids;
+}
+
+/** One created automation's id, as the scripted tool call has to name it. */
+function automationId(home: Home, index: number): string {
+  const id = automationIds(home)[index];
+
+  if (id === undefined) throw new Error(`the tool has created no automation at index ${index}`);
+
+  return id;
+}
+
+/** The names Settings > Automations lists in `owner`, through the route the web app reads. */
+async function ownerAutomationNames(home: Home): Promise<string[]> {
+  const response = await home.route("GET", "/api/automations");
+
+  if (response.status !== 200) throw new Error(`GET /api/automations answered ${response.status}`);
+
+  const parsed = Schema.decodeUnknownSync(
+    Schema.Struct({ automations: Schema.Array(Schema.Struct({ name: Schema.String })) }),
+  )(await response.json());
+
+  return parsed.automations.map((automation) => automation.name);
+}
 
 /** The tool results the model was handed, reduced to the facts a comparison is about. */
 async function toolFacts(home: Home) {

@@ -317,6 +317,7 @@ import {
   unanswered,
   AUTOMATION_TOOL_REFUSAL,
   AutomationToolInput,
+  type AutomationToolResult,
   automationPatch,
   automationToolDescription,
   listOutput,
@@ -547,6 +548,21 @@ type SessionOrigin =
   | { kind: "web" }
   | { kind: "github"; review: boolean }
   | { kind: "slack"; thread: { channel: string; threadTs: string } };
+
+/**
+ * The part of the `session-origin:` value (`session-origin.ts`) this check reads: `owner`'s own web
+ * creation writes `kind: "web"`, and a value with no such field, or another kind, does not pass.
+ * The record's `at` (and its possible `orchestrator`) are not decoded here, so this says nothing
+ * about them.
+ */
+const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
+
+/**
+ * A forwarded `automations` call `owner` would not act on: the public id the caller claimed is not
+ * one of its own web session objects. It is a tag rather than a thrown error, so the refusal
+ * crosses the RPC as a value and the session object raises the tool's own error for it there.
+ */
+const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 /**
  * Whether a session started this way may read other sessions' history (the `dolly` tool's session
@@ -2722,6 +2738,7 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
+      automations: (input) => this.automationAction(input),
       mcp: async (publicId) =>
         await readBorrowedMcp(this.ctx.storage, await this.workerScope(publicId)),
       mcpRefresh: (publicId, name, binding) => this.refreshWorkerGrant(publicId, name, binding),
@@ -2788,6 +2805,22 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
+      automations: async (input) => {
+        const answer = await owner().ownerAutomations(this.callerName(), input);
+
+        // A claim `owner` could not confirm is raised here, where the tool's own refusal is raised,
+        // so the forward is a failed tool result rather than a successful `{error}` answer.
+        if (Schema.is(RefusedAutomations)(answer))
+          throw new OperationError({
+            operation: "automations.refused",
+            message: answer.refused,
+            details: null,
+          });
+
+        // SAFETY: not a refusal, so this is exactly the JSON `ownerAutomations` answered with; the
+        // RPC stub's type only wraps a serializable value.
+        return answer as AutomationToolResult;
+      },
       mcp: (publicId) => owner().ownerMcp(publicId),
       mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
       coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
@@ -6645,6 +6678,64 @@ export class Agent extends DurableObject<Env> {
     return this.papercuts.logOnce(parsed.key, input);
   }
 
+  /**
+   * The `automations` tool's one call, from a session object: every automation lives in `owner`'s
+   * store and is fired by `owner`'s alarm, so the call runs here and the caller's own empty store is
+   * never read or written. The answer is the tool's output, built exactly as an `owner`-hosted
+   * session's is (`automation-tool.ts`), with the webhook URL's secret dropped by `forModel` before
+   * it is built, so it never crosses the RPC.
+   *
+   * `publicId` is claimed by the calling object, as in `ownerMcp`: Durable Object RPC carries no
+   * caller identity, so `owner` checks the claim against its own records and nothing else — a
+   * `home:` naming this session's object, no `child-parent:` (a spawned worker wrote one), and a
+   * `session-origin:` whose kind is `web`, which only `owner`'s own web creation writes. That is
+   * what it can check; it cannot check that the caller really is that object rather than another
+   * object naming it, and it cannot see the session's transcript, so the owner-typed-turn rule
+   * stays enforced where it always was, on the sender (the tool's execute) before it asks. A
+   * per-session token would bind the first; none exists yet.
+   *
+   * A claim this cannot confirm is answered with the `refused` tag — never with an ordinary tool
+   * result — and the forwarding seam raises it as the tool's own refusal, so the forwarded call
+   * fails rather than answering a successful `{error}` result.
+   */
+  async ownerAutomations(
+    publicId: string,
+    input: AutomationToolInput,
+  ): Promise<AutomationToolResult | { refused: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.automations");
+
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return { refused: AUTOMATION_TOOL_REFUSAL };
+
+    // One batched read of `owner`'s own records: the home it recorded when it minted the session,
+    // the parent a spawn recorded (absent for a session `owner` created itself), and the origin
+    // record of that creation. Nothing is taken from the caller beyond the id it names: the two
+    // stored values are compared as `owner` wrote them, and the origin record is decoded for the
+    // one field this check reads.
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(id),
+      remoteParentKey(id),
+      sessionOriginKey(id),
+    ]);
+
+    const home = recorded.get(homeKey(id));
+    const parent = recorded.get(remoteParentKey(id));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(id))),
+    );
+
+    // The `child-parent:` leg is defence in depth: a web creation writes no parent record and a
+    // spawned worker writes no web origin, so either check alone would refuse this; both together
+    // mean a later creation path that gains one record without the other still cannot pass.
+    if (home !== sessionObjectName(id) || parent !== undefined || origin === undefined)
+      return { refused: AUTOMATION_TOOL_REFUSAL };
+
+    return this.automationAction(Schema.decodeUnknownSync(AutomationToolInput)(input));
+  }
+
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
   ownerGitHub() {
     this.ownerOnly();
@@ -7677,7 +7768,12 @@ export class Agent extends DurableObject<Env> {
           });
 
         return {
-          output: [{ type: "text", text: JSON.stringify(await this.automationAction(parsed)) }],
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify(await this.ownerServices.automations(parsed)),
+            },
+          ],
         };
       },
     } satisfies ToolRegistration;
@@ -13030,6 +13126,14 @@ export class Agent extends DurableObject<Env> {
    * steers may manage them, and a run may not rewrite automations, its own included.
    */
   private async automationsAllowed(id: ConversationId) {
+    // A session object decides this from the record it adopted and its own workspace: the
+    // conversation it hosts is `ownerless`, so `startedFromWeb` would answer `web` for a spawned
+    // worker too (it has no GitHub or Slack thread here to say otherwise) and the spawned check
+    // below would find no parent. Only the `web` creation `owner` minted itself has no parent; an
+    // object adopted before the kind travelled is a worker, and refuses.
+    if (this.role === "session")
+      return this.adopted?.kind === "web" && !(await this.isReadOnly(id));
+
     if ((await this.isReadOnly(id)) || !(await this.startedFromWeb(id))) return false;
 
     // A spawned session works from text its parent wrote, which may be review feedback from

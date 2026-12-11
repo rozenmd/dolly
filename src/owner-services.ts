@@ -1,5 +1,6 @@
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
+import type { AutomationToolInput, AutomationToolResult } from "./automation-tool";
 import type { ClaudeTransport } from "./claude-code";
 import { OAUTH_MINIMUM_VALIDITY_MS } from "./credential-refresh";
 import type { GitIdentity } from "./git-identity";
@@ -61,6 +62,17 @@ export interface OwnerServices {
    * to read the App with and never write a copy of.
    */
   github(): Promise<GitHubAppState>;
+  /**
+   * The `automations` tool's one call (automation-tool.ts), run against the store every automation
+   * lives in: `owner` holds it and fires from it, so a session object forwards there instead of
+   * reading or writing its own empty per-object store. In role `owner` this is the store's own
+   * method, called directly and with nothing added; a session object's call is
+   * `owner.ownerAutomations` with the public id it was spawned under, whose records `owner` checks
+   * before it acts (agent.ts). A claim it cannot confirm is tagged in that answer, and the
+   * forwarding seam raises it as the tool's own refusal, so the call fails rather than succeeding
+   * with an `{error}` result.
+   */
+  automations(input: AutomationToolInput): Promise<AutomationToolResult>;
   /**
    * The MCP servers and grants `owner` holds, reduced for the session object `publicId` (mcp-borrowed.ts):
    * only the servers that session may use, each with its static headers, and each grant with its

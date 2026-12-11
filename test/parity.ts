@@ -62,6 +62,12 @@ export const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.
 /** The refresh token every scenario's seeded credential carries. */
 export const REFRESH = "test-refresh";
 
+/**
+ * The model a web creation starts on: an OpenAI catalogue model, the only subscription the parity
+ * harness seeds (`session-web-creation.test.ts` uses the same one).
+ */
+const WEB_SESSION_MODEL = "gpt-6-luna";
+
 /** What one model request tells a scenario: the tool results it saw. */
 type ModelRequest = { readonly outputs: readonly string[] };
 
@@ -173,6 +179,73 @@ export class Home {
           );
 
     await this.settled(options.answer);
+  }
+
+  /**
+   * Start a session the way the web app's composer does, then send the owner's first message.
+   *
+   * The local home runs it with the `web` switch off, so `owner` hosts the session; the object home
+   * turns that switch on, so the same call creates the session in an object of its own. The switch
+   * is `owner`'s own setting either way — a scenario cannot ask for a home.
+   *
+   * This branch creates the session through the creator the composer's route will call
+   * (`createSession`, or `createWebSession` for the object home): `POST /api/sessions` still hosts
+   * every session in `owner`, so there is no route contract to reproduce here. It takes the prompt
+   * and the expected answer its scenarios use and returns nothing; the body and the POST's status
+   * arrive with the change that wires the route to `createWebSession`, and can replace this whole
+   * method then.
+   *
+   * The first prompt is the owner's own words, not a spawn's briefing, so a web session has no
+   * parent: `parent` stays empty and nothing nests its row.
+   */
+  async startWeb(content: string, options: { answer?: string } = {}): Promise<void> {
+    // The switch, from `owner`'s own setting: on for the object home, and untouched for the local
+    // one, which `prepare` left off — a scenario cannot choose a home any other way.
+    if (this.home === "session-object")
+      await this.owner.setSessionObjects(true, undefined, { web: true });
+
+    if (this.home === "owner") {
+      const created = await this.owner.createSession({});
+
+      if (!("id" in created))
+        throw new Error(`owner refused to create a session: ${created.error}`);
+
+      this.publicId = created.id;
+      this.hosting = this.owner;
+    } else {
+      const created = await this.owner.createWebSession({
+        requestId: crypto.randomUUID(),
+        model: WEB_SESSION_MODEL,
+      });
+
+      if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
+
+      this.publicId = created.publicId;
+      this.hosting = env.AGENT.getByName(sessionObjectNameOf(created.publicId));
+    }
+
+    this.localId =
+      this.home === "owner"
+        ? String(
+            await runInDurableObject(this.owner, async (_, state) => {
+              const conversation = await state.storage.get(`session:${this.publicId}`);
+
+              if (conversation === undefined)
+                throw new Error(`owner holds no conversation for ${this.publicId}`);
+
+              return conversation;
+            }),
+          )
+        : String(
+            await runInDurableObject(
+              this.hosting,
+              // SAFETY: as in `start`: a session object's adoption record is its own `AdoptedSession`,
+              // and the conversation it names is a Pi conversation id.
+              (agent) => (agent["adopted"] as { conversation: number } | undefined)?.conversation,
+            ),
+          );
+
+    await this.prompt(content, options);
   }
 
   /** Send one more message to the session, through the object that hosts it. */
@@ -605,6 +678,9 @@ export async function prepare(home: ParityHome): Promise<void> {
     }),
   );
 
+  // The session-object home keeps the worker spawns `start` runs on; `startWeb` turns the web
+  // creation's own switch on when a scenario starts one, so the owner home, and a scenario that
+  // only spawns, stay as `prepare` left them.
   await ownerStub().setSessionObjects(home === "session-object");
 }
 
