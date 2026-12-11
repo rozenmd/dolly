@@ -1,0 +1,961 @@
+import { env } from "cloudflare:workers";
+import {
+  SELF,
+  abortAllDurableObjects,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { Agent } from "../src/agent";
+import { homeKey } from "../src/session-home";
+import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
+import { headers, signIn } from "./session";
+import { mockFetch } from "./titles";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
+
+/**
+ * The repair of an automation run's creation in an object of its own: what `owner`'s alarm pass does
+ * with a `create-open:run:` marker whose creation died, and what the run's own object is asked
+ * (`sessionBegun`) before anything is settled or released (agent.ts's `repairAutomationRuns`,
+ * `abandonAutomationRun`, `releaseRun` and `sessionBegun`).
+ *
+ * Everything runs through the production paths — the real API, `owner` and the session objects, the
+ * real alarm, Pi's durable documents — with only the model's HTTP answer faked and the one crash a
+ * test needs put in place. The scenarios are the acceptance criteria of asking the run's object
+ * before releasing its id:
+ *
+ * - a creation that died after its `begin` is finished by the repair alone: one session, published,
+ *   its row and `publicId` kept, one model turn and one admitted body;
+ * - a sender's retry before or after that repair is a duplicate of the same session;
+ * - an object that cannot answer — a fault, or a build without the method — releases nothing and is
+ *   asked again on the next pass;
+ * - a creation that died before its `begin` is settled failed, and the sender's retry then runs its
+ *   body exactly once;
+ * - a manual run and a scheduled fire whose crash is the same are finished by the repair, because
+ *   their prompt never depended on a sender;
+ * - a run stopped from the web settles exactly as a run `owner` hosts, stopped the same way;
+ * - with the `automation` switch off, a run asks nothing and writes none of these keys.
+ *
+ * The patches are on prototypes (the objects share this isolate, vitest.config.ts's `isolate: false`)
+ * and every one is restored, so nothing this file does can be seen by the file after it.
+ */
+
+const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** An OpenAI catalogue model, so a run's own model calls go through the fake provider. */
+const MODEL = "gpt-6-luna";
+
+/** The body a crashed delivery carries: one token in it, so the transcript counts submissions. */
+const WEBHOOK_BODY = '{"issue":"the-one-webhook-body"}';
+const WEBHOOK_TOKEN = "the-one-webhook-body";
+
+/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_repair",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_repair", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_repair",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A model response that never arrives, but ends when its request is aborted. */
+const hang = (request: Request) =>
+  new Promise<Response>((_, reject) =>
+    request.signal.addEventListener("abort", () => reject(request.signal.reason)),
+  );
+
+/** The model: every request is recorded and answered by `reply`. */
+function model(reply: (body: string, request: Request) => Response | Promise<Response>) {
+  const requests: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+
+    if (url.origin !== "https://chatgpt.com" && url.origin !== "https://api.openai.com")
+      throw new Error(`Unexpected request ${request.method} ${url.href}`);
+
+    const body = await request.text();
+    requests.push(body);
+
+    return reply(body, request);
+  });
+
+  return requests;
+}
+
+/** Answers held past the end of a test by its own failure, released when it is over. */
+const heldReleases: (() => void)[] = [];
+
+/**
+ * A model whose answer the test gives: the first turn stays in flight, exactly as a run that is
+ * working does, until `release`. A second turn would be a second request, so one request is one turn.
+ */
+function heldModel() {
+  let release: (text: string) => void = () => {};
+
+  const answered = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+
+  const requests = model(async () => answer(await answered));
+
+  heldReleases.push(() => release("Released by the harness"));
+
+  return {
+    requests,
+    release: (text: string) => release(text),
+  };
+}
+
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+
+const api = (path: string, method = "GET", body?: Json) =>
+  SELF.fetch(`https://worker/api${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** The public id a run answered with, proven to be one rather than cast (session-id.ts). */
+const publicIdOf = (sessionId: string) => asPublicId(sessionId);
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** Every key one object's own key-value storage holds. */
+function keysOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+}
+
+/** The open markers of every creation `owner` has in flight, `create-open:run:` ones included. */
+async function openMarkers() {
+  return (await keysOf("owner")).filter((key) => key.startsWith("create-open:"));
+}
+
+/** The run history one automation reports, as the API shapes it. */
+async function runsOf(id: string) {
+  const response = await api(`/automations/${id}`);
+
+  expect(response.status).toBe(200);
+
+  const view = await response.json<{
+    runs: {
+      status: string;
+      sessionId?: string;
+      summary?: string;
+      error?: string;
+      trigger: string;
+    }[];
+  }>();
+
+  return view.runs;
+}
+
+/** The newest row of one run: every test here runs an automation once, or twice, newest first. */
+const runOf = async (id: string) => (await runsOf(id))[0];
+
+/** The sessions a sidebar lists under a run's title. */
+async function listedSessions(title: string) {
+  return (await owner().sessions()).filter((row) => row.title === title);
+}
+
+/**
+ * The row of the one session a run's publication listed, once the object's own push has landed: the
+ * push is asynchronous, so this waits for it rather than reading the list once.
+ */
+async function published(title: string) {
+  await expect.poll(async () => (await listedSessions(title)).length, { timeout: 10_000 }).toBe(1);
+
+  return await listedSessions(title);
+}
+
+async function create(body: { [key: string]: Json }) {
+  const response = await api("/automations", "POST", body);
+
+  expect(response.status).toBe(201);
+
+  return await response.json<{ id: string; name: string; webhookPath?: string }>();
+}
+
+/** The `automation` switch of `settings:session-objects`, and nothing else. */
+async function switchOn() {
+  await owner().setSessionObjects(false, undefined, { automation: true });
+}
+
+async function switchOff() {
+  await owner().setSessionObjects(false, undefined, { automation: false });
+}
+
+/** Run an automation by hand, as Settings > Automations does; a repeat of `requestId` is a retry. */
+async function runByHand(id: string, requestId = crypto.randomUUID()) {
+  const response = await api(`/automations/${id}/run`, "POST", { requestId });
+  const body = await response.json<{ sessionId?: string; duplicate?: boolean; error?: string }>();
+
+  return { status: response.status, body, requestId };
+}
+
+const transcript = async (id: string) => (await api(`/sessions/${id}`)).text();
+
+/** The secret of an automation's webhook URL, as the ingress Worker calls it. */
+function secretOf(webhookPath: string | undefined) {
+  const secret = new URL(`https://ingress${webhookPath ?? ""}`).searchParams.get("secret");
+
+  if (secret === null) throw new Error("the automation has no webhook secret");
+
+  return secret;
+}
+
+/** Set the isolate's clock to `at` and fire `owner`'s alarm, as Settings > Automations' schedule does. */
+async function alarmAt(at: number) {
+  vi.spyOn(Date, "now").mockImplementation(() => at);
+  await runDurableObjectAlarm(owner());
+}
+
+/** Sign in and connect ChatGPT, valid for a month from the (possibly simulated) clock. */
+async function connect() {
+  await signIn();
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+}
+
+/** One webhook delivery, exactly as the ingress Worker makes it. */
+async function deliver(id: string, secret: string, payload: string, delivery: string) {
+  return await owner().automationWebhook(id, secret, payload, delivery);
+}
+
+/** A delivery whose creation may crash before it answers: what it answered, or nothing if it threw. */
+async function deliverThatMayCrash(id: string, secret: string, payload: string, delivery: string) {
+  try {
+    return await deliver(id, secret, payload, delivery);
+  } catch {
+    return undefined;
+  }
+}
+
+const markerOf = (automationId: string, runKey: string) =>
+  `create-open:run:${automationId}:${runKey}`;
+
+/** `owner`'s alarm repair, one pass, as the alarm runs it. */
+const repair = () => runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]());
+
+/** A pass that repaired nothing it could act on: what an object that cannot answer leaves. */
+const NOTHING_REPAIRED = { unfinished: 0, more: false };
+
+/** Whether the run's own object holds the committed submission of its first prompt. */
+async function stubBegun(automationId: string, publicId: string, runKey: string) {
+  return await env.AGENT.getByName(sessionObjectNameOf(publicId)).sessionBegun(
+    `automation:${automationId}:${runKey}`,
+  );
+}
+
+/** What one call rejected with, so a test can name the error instead of expecting a throw. */
+async function rejectedWith(promise: Promise<unknown>) {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+
+  throw new Error("the call was expected to reject");
+}
+
+/**
+ * A creation that dies right after its first prompt was admitted, before its publication: the marker
+ * stays, the row names its session, and the body is in the run's conversation.
+ */
+function crashAfterBegin() {
+  return vi.spyOn(Agent.prototype, "publishRemote").mockImplementation(async () => {
+    throw new Error("crash after begin");
+  });
+}
+
+/** A creation that dies at its `begin`: the adoption and the row's own record happened. */
+function crashAtBegin() {
+  return vi.spyOn(Agent.prototype, "begin").mockImplementation(async () => {
+    throw new Error("crash at begin");
+  });
+}
+
+/**
+ * The creator's own first step, for the one crash a prototype spy cannot leave behind: a creation
+ * that died after its adoption and before its row recorded the session.
+ */
+async function crashAfterAdopt() {
+  return await runInDurableObject(owner(), (agent) => {
+    const real = agent["finishAutomationRun"];
+
+    // SAFETY: the test copy mirrors the creator's own first step for the plan it is handed, so it
+    // leaves exactly the state a crash after that step does.
+    agent["finishAutomationRun"] = async (plan: {
+      publicId: string;
+      automationId: string;
+      runKey: string;
+    }) => {
+      await env.AGENT.getByName(sessionObjectNameOf(plan.publicId)).adopt({
+        publicId: plan.publicId,
+        spawnKey: `automation-run:${plan.automationId}:${plan.runKey}`,
+        model: MODEL,
+        thinkingLevel: "medium",
+        kind: "automation",
+      });
+
+      throw new Error("crash after adopt");
+    };
+
+    return real;
+  });
+}
+
+/** Put the creator back. */
+async function restoreCreator(real: Awaited<ReturnType<typeof crashAfterAdopt>>) {
+  await runInDurableObject(owner(), (agent) => {
+    agent["finishAutomationRun"] = real;
+  });
+}
+
+/**
+ * One webhook run whose creation dies after its begin, with the model held: the crash's own state,
+ * as the tests below then leave it to the repair, a retry, or both.
+ */
+async function crashedWebhookRun(name: string, delivery: string) {
+  const model = heldModel();
+
+  await switchOn();
+
+  const created = await create({ name, prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath);
+
+  const crash = crashAfterBegin();
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, WEBHOOK_BODY, delivery))?.status ?? 0,
+  ).not.toBe(200);
+
+  crash.mockRestore();
+
+  const [row] = await runsOf(created.id);
+
+  if (row?.sessionId === undefined) throw new Error("the crash left the row no session");
+
+  return {
+    created,
+    secret,
+    runKey: `webhook:${delivery}`,
+    publicId: publicIdOf(row.sessionId),
+    model,
+  };
+}
+
+beforeEach(connect);
+
+afterEach(async () => {
+  for (const release of heldReleases.splice(0)) release();
+
+  vi.restoreAllMocks();
+  await abortAllDurableObjects();
+});
+
+/**
+ * A. The repair alone finishes a webhook run whose creation died after its begin: the run keeps its
+ * row and its id, the session becomes visible under the run's title, the marker goes, and the one
+ * admitted body runs exactly once.
+ */
+it("finishes a webhook run the repair alone finds, keeping its row, its id and its one turn", async () => {
+  const { created, runKey, publicId, model } = await crashedWebhookRun(
+    "Repair alone",
+    "delivery-alone",
+  );
+
+  const marker = markerOf(created.id, runKey);
+
+  // The crash left exactly what this change is about: the body is admitted, the row names the
+  // session, the marker is open, and nothing is listed yet.
+  expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+  expect(await stored("owner", marker)).toBe(publicId);
+  expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
+  expect(await listedSessions("Repair alone")).toEqual([]);
+  expect(model.requests).toHaveLength(1);
+
+  // The repair alone, with no retry from the sender.
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+  // The id is kept, not released: the row still names the same session, which is still working.
+  expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+
+  // The marker goes and the session is published: it is listed under the run's title.
+  expect(await stored("owner", marker)).toBeUndefined();
+  expect(await openMarkers()).toEqual([]);
+
+  const listed = await published("Repair alone");
+
+  expect(listed[0]).toMatchObject({
+    id: publicId,
+    title: "Repair alone",
+    automationRun: { id: created.id, name: "Repair alone" },
+  });
+
+  // One model turn, and the one admitted body is in the conversation once.
+  expect(await stubBegun(created.id, publicId, runKey)).toBe(true);
+  expect(model.requests).toHaveLength(1);
+  expect((await transcript(publicId)).split(WEBHOOK_TOKEN).length - 1).toBe(1);
+
+  // The run then ends as any run whose turn ends does: its own facts settle the row it kept.
+  model.release("Finished by the repair");
+
+  await expect
+    .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+    .toBe("succeeded");
+
+  expect(await runOf(created.id)).toMatchObject({
+    status: "succeeded",
+    summary: "Finished by the repair",
+    sessionId: publicId,
+  });
+  expect(await runsOf(created.id)).toHaveLength(1);
+  expect(model.requests).toHaveLength(1);
+}, 60_000);
+
+/**
+ * B. The sender's retry, whether it arrives before the repair or after it, is answered as a duplicate
+ * of the same session: the body was admitted once, so it runs once.
+ */
+it("answers a crashed webhook delivery's retry as a duplicate, before the repair and after it", async () => {
+  for (const when of ["before", "after"] as const) {
+    const name = `Retry ${when}`;
+
+    const { created, secret, runKey, publicId, model } = await crashedWebhookRun(
+      name,
+      "delivery-retry",
+    );
+
+    if (when === "after") expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+    const retried = await deliver(created.id, secret, WEBHOOK_BODY, "delivery-retry");
+
+    // The same session, and no new run: the retry did not begin a second turn.
+    expect(retried).toEqual({ status: 200, sessionId: publicId });
+    expect(model.requests).toHaveLength(1);
+    expect(await runsOf(created.id)).toHaveLength(1);
+    expect(await runOf(created.id)).toMatchObject({ sessionId: publicId });
+
+    model.release("Answered once");
+
+    await expect
+      .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+      .toBe("succeeded");
+
+    // One session for one run, listed once, and the body submitted once.
+    expect(await runOf(created.id)).toMatchObject({ status: "succeeded", sessionId: publicId });
+    expect(await published(name)).toHaveLength(1);
+    expect(await stubBegun(created.id, publicId, runKey)).toBe(true);
+    expect(model.requests).toHaveLength(1);
+    expect((await transcript(publicId)).split(WEBHOOK_TOKEN).length - 1).toBe(1);
+
+    await abortAllDurableObjects();
+  }
+}, 120_000);
+
+/**
+ * C. The run's object cannot answer when the repair asks (`sessionBegun` throws): nothing is settled
+ * or released — row, id, marker, home and origin are exactly as the crash left them — and a later
+ * pass, with the object answering, finishes it as A does.
+ */
+it("releases nothing while the run's object cannot answer, and finishes it on a later pass", async () => {
+  const { created, runKey, publicId, model } = await crashedWebhookRun(
+    "Cannot answer",
+    "delivery-unreachable",
+  );
+
+  const marker = markerOf(created.id, runKey);
+  const crashed = await runOf(created.id);
+  const home = await stored("owner", homeKey(publicId));
+  const origin = await stored<SessionOriginRecord>("owner", sessionOriginKey(publicId));
+
+  if (crashed === undefined) throw new Error("the crash left no row");
+
+  expect(await stored("owner", marker)).toBe(publicId);
+  expect(origin).toMatchObject({ kind: "automation", automationId: created.id });
+
+  // An object that cannot say whether the prompt was admitted: an RPC fault, or one still on a build
+  // that cannot answer. Nothing may be released on an unknown.
+  const unreachable = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+    throw new Error("this object cannot answer");
+  });
+
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+  // Nothing settled, nothing released, nothing published: every record is what the crash left.
+  expect(await runOf(created.id)).toMatchObject(crashed);
+  expect(await stored("owner", marker)).toBe(publicId);
+  expect(await stored("owner", homeKey(publicId))).toBe(home);
+  expect(await stored("owner", sessionOriginKey(publicId))).toEqual(origin);
+  expect(await openMarkers()).toEqual([marker]);
+  expect(await listedSessions("Cannot answer")).toEqual([]);
+  expect(model.requests).toHaveLength(1);
+
+  unreachable.mockRestore();
+
+  // The next pass, with the object answering, finishes the same creation: one session, published,
+  // its row and its id kept.
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+  expect(await stored("owner", marker)).toBeUndefined();
+  expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+  expect(await stored("owner", homeKey(publicId))).toBe(home);
+  expect(await stored("owner", sessionOriginKey(publicId))).toEqual(origin);
+
+  const listed = await published("Cannot answer");
+
+  expect(listed[0]).toMatchObject({ id: publicId });
+
+  // The repair asked again and was told the prompt is in the conversation, so it submitted nothing
+  // more: the run has one turn, and the body once.
+  expect(await stubBegun(created.id, publicId, runKey)).toBe(true);
+  expect(model.requests).toHaveLength(1);
+  expect((await transcript(publicId)).split(WEBHOOK_TOKEN).length - 1).toBe(1);
+
+  model.release("Finished later");
+
+  await expect
+    .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+    .toBe("succeeded");
+
+  expect(await runOf(created.id)).toMatchObject({ status: "succeeded", sessionId: publicId });
+  expect(await runsOf(created.id)).toHaveLength(1);
+}, 60_000);
+
+/**
+ * D. The run's object is an older build, with no `sessionBegun` at all: the call rejects with a
+ * TypeError, which `owner` must read as "cannot say" — nothing is released, and the outcome is the
+ * same as C's while the method is missing.
+ */
+it("releases nothing when the run's object predates sessionBegun and the call is a TypeError", async () => {
+  const { created, runKey, publicId, model } = await crashedWebhookRun(
+    "Older build",
+    "delivery-older",
+  );
+
+  const marker = markerOf(created.id, runKey);
+  const requestId = `automation:${created.id}:${runKey}`;
+  const home = await stored("owner", homeKey(publicId));
+  const origin = await stored<SessionOriginRecord>("owner", sessionOriginKey(publicId));
+
+  expect(await stored("owner", marker)).toBe(publicId);
+
+  // An object built before the method existed answers the call with a TypeError, because there is
+  // nothing there to call. Removing the method from the prototype makes the runtime's own RPC shim
+  // reject a promise nobody awaits (`getDurableObjectRPCProperty`), which is a test artefact and not
+  // what a previous build's object answers, so the missing call is modelled the way the runtime
+  // answers one: the call itself rejects, with a TypeError.
+  const older = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+    throw new TypeError("sessionBegun is not a function");
+  });
+
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  try {
+    expect(await rejectedWith(stub.sessionBegun(requestId))).toBeInstanceOf(TypeError);
+
+    // `owner` reads that as an object that cannot say: the repair settles nothing and releases
+    // nothing, and the marker stays for the next pass.
+    expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+    expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+    expect(await stored("owner", marker)).toBe(publicId);
+    expect(await stored("owner", homeKey(publicId))).toBe(home);
+    expect(await stored("owner", sessionOriginKey(publicId))).toEqual(origin);
+    expect(await listedSessions("Older build")).toEqual([]);
+    expect(model.requests).toHaveLength(1);
+  } finally {
+    older.mockRestore();
+  }
+
+  // With the method back, the next pass finishes the creation it left: the same row and id, one turn.
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  expect(await stored("owner", marker)).toBeUndefined();
+
+  const listed = await published("Older build");
+
+  expect(listed[0]).toMatchObject({ id: publicId });
+
+  model.release("Finished after an upgrade");
+
+  await expect
+    .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+    .toBe("succeeded");
+
+  expect(await runOf(created.id)).toMatchObject({ status: "succeeded", sessionId: publicId });
+  expect(model.requests).toHaveLength(1);
+}, 60_000);
+
+/**
+ * E. A webhook run whose creation died after its adoption, before its begin: nothing stores the
+ * body, so the repair settles the row failed and releases the id — and the sender's retry, which
+ * carries the body, runs it exactly once, leaving no second session listed.
+ */
+it("settles a webhook run that died before its begin, and its retry runs the body once", async () => {
+  const requests = model(() => answer("Ran on the retry"));
+
+  await switchOn();
+
+  const created = await create({ name: "Died before begin", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath);
+  const delivery = "delivery-early";
+  const marker = markerOf(created.id, `webhook:${delivery}`);
+
+  const real = await crashAfterAdopt();
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, WEBHOOK_BODY, delivery))?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(real);
+
+  // The crash: the session was adopted and the marker minted an id, but the row names no session and
+  // nothing about the run is visible.
+  const minted = await stored<string>("owner", marker);
+
+  expect(minted).toHaveLength(16);
+  expect(await runOf(created.id)).toMatchObject({ status: "running" });
+  expect((await runOf(created.id))?.sessionId).toBeUndefined();
+  expect(await listedSessions("Died before begin")).toEqual([]);
+  expect(requests).toEqual([]);
+
+  // The repair cannot finish a webhook run whose body is not stored: it settles the row failed and
+  // releases the id, so the sender's retry starts the run its body belongs to.
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+  expect(await runOf(created.id)).toMatchObject({
+    status: "failed",
+    error: "A webhook run's creation cannot be finished without its body",
+  });
+  expect((await runOf(created.id))?.sessionId).toBeUndefined();
+  expect(await stored("owner", marker)).toBeUndefined();
+  expect(await openMarkers()).toEqual([]);
+  expect(await listedSessions("Died before begin")).toEqual([]);
+  expect(requests).toEqual([]);
+
+  // The sender's retry has the body, so it runs it — once, in a session of its own, and it is the
+  // only one listed.
+  const retried = await deliver(created.id, secret, WEBHOOK_BODY, delivery);
+
+  expect(retried.status).toBe(202);
+
+  const sessionId = retried.sessionId;
+
+  expect(sessionId).toHaveLength(16);
+  expect(sessionId).not.toBe(minted);
+
+  await expect
+    .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+    .toBe("succeeded");
+
+  expect(await runOf(created.id)).toMatchObject({ status: "succeeded", sessionId });
+  expect(requests).toHaveLength(1);
+  expect((await transcript(sessionId!)).split(WEBHOOK_TOKEN).length - 1).toBe(1);
+
+  const listed = await published("Died before begin");
+
+  expect(listed[0]).toMatchObject({ id: sessionId });
+}, 60_000);
+
+/**
+ * F. The crash is not a webhook's: a manual run and a scheduled fire carry their prompt in the
+ * automation, so the repair finishes either of them without a sender, with one turn.
+ */
+it("finishes a manual run and a scheduled fire whose creation died after its begin", async () => {
+  for (const trigger of ["manual", "schedule"] as const) {
+    const model = heldModel();
+    const name = `Repair ${trigger}`;
+    const start = Date.UTC(2031, 6, 1, 6, 0);
+    const due = Date.UTC(2031, 6, 1, 9, 0);
+
+    if (trigger === "schedule") {
+      // Signed in at the simulated time, so the browser session and the ChatGPT login outlive it.
+      vi.spyOn(Date, "now").mockImplementation(() => start);
+      await connect();
+    }
+
+    await switchOn();
+
+    const created =
+      trigger === "manual"
+        ? await create({ name, prompt: "Do the thing" })
+        : await create({ name, prompt: "Do the thing", schedule: "0 9 * * *", timeZone: "UTC" });
+
+    const crash = crashAfterBegin();
+
+    if (trigger === "manual") expect((await runByHand(created.id)).status).toBe(502);
+    else await alarmAt(due + 30_000);
+
+    crash.mockRestore();
+
+    // The crash left the run recorded, its first prompt admitted and nothing published.
+    const crashed = await runOf(created.id);
+
+    if (crashed === undefined) throw new Error("the crash left no row");
+
+    expect(crashed).toMatchObject({ status: "running", trigger });
+
+    const publicId = publicIdOf(crashed.sessionId ?? "");
+    const open = await openMarkers();
+
+    expect(open).toHaveLength(1);
+    expect(await stored("owner", open[0]!)).toBe(publicId);
+    expect(await listedSessions(name)).toEqual([]);
+    expect(model.requests).toHaveLength(1);
+
+    // The repair finishes it from the automation's own prompt: one session, published, row and id kept.
+    expect(await repair()).toEqual(NOTHING_REPAIRED);
+
+    expect(await openMarkers()).toEqual([]);
+    expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+
+    const listed = await published(name);
+
+    expect(listed[0]).toMatchObject({ id: publicId, title: name });
+
+    model.release("Done by the repair");
+
+    await expect
+      .poll(async () => (await runOf(created.id))?.status, { timeout: 10_000 })
+      .toBe("succeeded");
+
+    expect(await runOf(created.id)).toMatchObject({ status: "succeeded", sessionId: publicId });
+    expect(await runsOf(created.id)).toHaveLength(1);
+    expect(model.requests).toHaveLength(1);
+
+    await abortAllDurableObjects();
+  }
+}, 120_000);
+
+/**
+ * G. A run in its own object, stopped from the web with the route the app posts to, settles exactly
+ * as a run `owner` hosts that is stopped the same way: the turn stops, and the row's status and error
+ * and the app's answer are the same for both.
+ *
+ * `it.fails` because it does not: the session stops (its own push says `running: false`) but the run's
+ * row is never settled. The object records how a run ended only in the generation's `afterRun` hook
+ * (agent.ts:11368), which Pi runs for a run that answered and never for an abort — while a run `owner`
+ * hosts settles `failed`/`Stopped` through `AutomationRunTask.abort` (automations.ts). Reported, not
+ * fixed here: this file owns no source.
+ */
+it.fails("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
+  const stopped = async (own: boolean) => {
+    // The model never answers: the run is working until the stop arrives.
+    const requests = model((_, request) => hang(request));
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const name = own ? "Stopped own object" : "Stopped hosted";
+    const automation = await create({ name, prompt: "Take forever" });
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(1);
+    await expect
+      .poll(async () => (await transcript(sessionId)).includes("Take forever"), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+
+    // The web app's stop: `POST /api/sessions/<id>/abort`, through the Worker route.
+    const answered = await api(`/sessions/${sessionId}/abort`, "POST", {});
+    const body = await answered.json<{ state?: string }>();
+
+    try {
+      await expect
+        .poll(async () => (await runOf(automation.id))?.status, { timeout: 5_000 })
+        .toBe("failed");
+    } catch {
+      throw new Error(
+        `${name}: abort answered ${answered.status} ${JSON.stringify(body)}, row ${JSON.stringify(await runOf(automation.id))}, listed ${JSON.stringify((await owner().sessions()).filter((entry) => entry.id === sessionId))}`,
+      );
+    }
+
+    const row = await runOf(automation.id);
+
+    return {
+      status: answered.status,
+      body,
+      row: { status: row?.status, error: row?.error },
+      requests: requests.length,
+    };
+  };
+
+  const own = await stopped(true);
+  const hosted = await stopped(false);
+
+  // The run in its own object ends the way the one in `owner` does, and the app is told the same.
+  expect(own).toEqual(hosted);
+  expect(own).toEqual({
+    status: 200,
+    body: { state: "aborted" },
+    row: { status: "failed", error: "Stopped" },
+    requests: 1,
+  });
+}, 90_000);
+
+/** A list's own options, whose prefix is the key prefix the call reads. */
+const ListOptions = Schema.Struct({ prefix: Schema.String });
+
+/**
+ * The keys one storage call names, from its first argument: a key, a list of keys, a list's prefix,
+ * or a record written in one put (whose own keys are the storage keys).
+ */
+const KeysArgument = Schema.Union([
+  Schema.String,
+  Schema.Array(Schema.String),
+  ListOptions,
+  Schema.Record(Schema.String, Schema.Unknown),
+]);
+
+function keysOfCall(args: readonly unknown[]): string[] {
+  const first = Option.getOrUndefined(Schema.decodeUnknownOption(KeysArgument)(args[0]));
+
+  if (first === undefined) return [];
+
+  if (Schema.is(Schema.String)(first)) return [first];
+
+  if (Schema.is(ListOptions)(first)) return [first.prefix];
+
+  return Array.isArray(first) ? first : Object.keys(first);
+}
+
+/**
+ * The key-value calls every object makes, counted from here on. The storage prototype is shared by
+ * every object in this isolate, which is what makes one patch see every call the run makes, wherever
+ * it is made.
+ */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const prototype = Object.getPrototypeOf(state.storage);
+
+    return {
+      get: vi.spyOn(prototype, "get"),
+      put: vi.spyOn(prototype, "put"),
+      delete: vi.spyOn(prototype, "delete"),
+      list: vi.spyOn(prototype, "list"),
+    };
+  });
+}
+
+type StorageSpies = Awaited<ReturnType<typeof countStorage>>;
+
+/** Start the spies from zero, so one run's keys are what is measured. */
+function resetCounts(spies: StorageSpies) {
+  for (const spy of [spies.get, spies.put, spies.delete, spies.list]) spy.mockClear();
+}
+
+/** The keys of an own-object run's creation that one call named. */
+function ownObjectKeys(spies: StorageSpies) {
+  return [spies.get, spies.put, spies.delete, spies.list]
+    .flatMap((spy) => spy.mock.calls)
+    .flatMap((args) => keysOfCall(args))
+    .filter(
+      (key) =>
+        key.startsWith("create-open:run:") ||
+        key.startsWith("home:") ||
+        key.startsWith("session-origin:"),
+    );
+}
+
+/**
+ * H. With the `automation` switch off a run is a conversation in `owner`: it asks no object whether
+ * its prompt was admitted, and touches none of the keys a run in its own object writes. The control at
+ * the end proves the spies can see those calls, so the zero is the switch, not the measurement.
+ */
+it("asks nothing and writes none of an own-object run's keys with the automation switch off", async () => {
+  model(() => answer("Done"));
+
+  await switchOff();
+
+  const begun = vi.spyOn(Agent.prototype, "sessionBegun");
+  const spies = await countStorage();
+
+  const automation = await create({ name: "Switch off", prompt: "Do the thing" });
+
+  resetCounts(spies);
+
+  const run = await runByHand(automation.id);
+
+  expect(run.status).toBe(202);
+
+  await expect
+    .poll(async () => (await runOf(automation.id))?.status, { timeout: 10_000 })
+    .toBe("succeeded");
+
+  // No object was asked whether a prompt was admitted: there is no creation to finish.
+  expect(begun).not.toHaveBeenCalled();
+  expect(ownObjectKeys(spies)).toEqual([]);
+
+  expect(
+    (await keysOf("owner")).filter(
+      (key) =>
+        key.startsWith("create-open:run:") ||
+        key.startsWith("home:") ||
+        key.startsWith("session-origin:"),
+    ),
+  ).toEqual([]);
+
+  // The control: a creation that did die asks the run's object, through the same spy, which is what
+  // the zero above says the switch-off run never did.
+  begun.mockClear();
+
+  await switchOn();
+
+  const hooked = await create({ name: "Switched on", prompt: "Triage", webhook: true });
+  const secret = secretOf(hooked.webhookPath);
+  const crash = crashAtBegin();
+
+  expect(
+    (await deliverThatMayCrash(hooked.id, secret, WEBHOOK_BODY, "delivery-control"))?.status ?? 0,
+  ).not.toBe(200);
+
+  crash.mockRestore();
+
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  expect(begun).toHaveBeenCalled();
+}, 60_000);
