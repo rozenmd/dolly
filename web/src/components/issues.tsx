@@ -223,6 +223,9 @@ export function IssuesView({
   const [reloadVersion, setReloadVersion] = useState(0);
   const loads = useRef(0);
   const live = useRef(true);
+  // The selection whose rows are on screen; refreshing the same one keeps them rather than
+  // flashing the skeleton between a write and its answer.
+  const shown = useRef("");
   const projects = tracker.projects;
   const projectsKey = projects.map((project) => project.code).join(",");
   const projectsRef = useRef(projects);
@@ -245,8 +248,12 @@ export function IssuesView({
       const chosen = effective ? current.filter((project) => project.code === effective) : current;
 
       const seq = ++loads.current;
+      const selection = `${effective}|${projectsKey}`;
 
-      setView({ phase: "loading" });
+      if (shown.current !== selection) {
+        shown.current = selection;
+        setView({ phase: "loading" });
+      }
 
       try {
         const loaded = await Promise.all(
