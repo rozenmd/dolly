@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import { headers, signIn } from "../session";
-import { ACCESS_COOKIE } from "../../src/auth-cookie";
+import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
 import { chatgptProvider } from "../../src/chatgpt-login";
 
 it("serves the rendered workspace at the Worker root and its real bundled assets", async () => {
@@ -174,5 +174,39 @@ it("does not expose backend handlers outside /api", async () => {
   for (const path of ["/health", "/setup/github/callback", `/setup/github/${"a".repeat(43)}`]) {
     const response = await SELF.fetch(`https://worker${path}`);
     expect(response.status).toBe(404);
+  }
+});
+
+it("probe: adopt through the built Worker", async () => {
+  const token = `previous${"B".repeat(35)}`;
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
+  );
+
+  const key = btoa(String.fromCharCode(...digest))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("auth:owner", { id: 1, login: "octocat" });
+    await state.storage.put(`auth:session:${key}`, {
+      ownerId: 1,
+      expires: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+  });
+
+  // Probe B: touch the auth object from the test context first.
+  await runInDurableObject(env.AUTH.getByName("auth"), async () => {});
+
+  const headers = { Cookie: `${RENEWAL_COOKIE}=${token}` };
+  const nav = await SELF.fetch("https://worker/", {
+    headers: { ...headers, "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
+  });
+  console.log("PROBE nav", nav.status, nav.headers.getSetCookie().map((v) => v.slice(0, 26)));
+
+  for (const path of ["/api/sessions?scope=active", "/api/auth"]) {
+    const response = await SELF.fetch(`https://worker${path}`, { headers });
+    console.log("PROBE", path, response.status, (await response.clone().text()).slice(0, 90));
   }
 });
