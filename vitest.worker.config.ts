@@ -26,6 +26,7 @@ export default defineConfig({
           AGENT: { className: "Agent", useSQLite: true },
           AUTH: { className: "Auth", useSQLite: true },
           PROJECTS: { className: "Projects", useSQLite: true },
+          SEARCH: { className: "TranscriptSearch", useSQLite: true },
           SANDBOX: { className: "Sandbox", useSQLite: true },
           CLAUDE_CODE: { className: "ClaudeCode", useSQLite: true },
         },

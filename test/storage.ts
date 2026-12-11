@@ -23,6 +23,7 @@ export async function resetStorage() {
     env.AGENT,
     env.AUTH,
     env.PROJECTS,
+    env.SEARCH,
     env.SANDBOX,
     env.CLAUDE_CODE,
   ];

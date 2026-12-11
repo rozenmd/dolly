@@ -10,6 +10,7 @@ export {
   Agent,
   Auth,
   Projects,
+  TranscriptSearch,
   Sandbox,
   GitHubIngress,
   SlackIngress,
