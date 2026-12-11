@@ -251,8 +251,8 @@ export type SearchPush = {
    * session object that does not read its workspace — which is NOT the same as an empty list: a
    * session whose metadata was never pushed matches neither a repository nor a public-only filter.
    *
-   * At most MAX_SESSION_REPOSITORIES names, each non-empty, compared case-insensitively; a repeat is
-   * stored once. It describes the whole SESSION, not this push: the shard keeps one metadata row per
+   * At most MAX_SESSION_REPOSITORIES names of at most 200 characters each, compared
+   * case-insensitively; a repeat is stored once. It describes the whole SESSION, not this push: the shard keeps one metadata row per
    * session (transcript-search.ts, `app_search_session_meta`), and the newest push that carries
    * metadata replaces it, so a name pushed now filters the parts pushed before it too.
    *
@@ -682,7 +682,7 @@ export const SearchPushInput = Schema.Struct({
   // an empty name is a caller's mistake, and a list over the bound is refused rather than cut
   // (MAX_SESSION_REPOSITORIES).
   repositories: Schema.optional(
-    Schema.Array(Schema.String.check(Schema.isMinLength(1))).check(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))).check(
       Schema.isMaxLength(MAX_SESSION_REPOSITORIES),
     ),
   ),

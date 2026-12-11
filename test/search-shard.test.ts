@@ -8,14 +8,18 @@ import {
   MAX_PUSH_UNITS,
   MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
+  MAX_SESSION_REPOSITORIES,
   SEARCH_SCHEMA_VERSION,
   SearchForgetAnswerSchema,
   SearchPartsAnswerSchema,
   SearchPushAnswerSchema,
+  SearchPushInput,
   SearchQueryAnswerSchema,
   SearchStatsAnswerSchema,
+  filtersApplied,
   type SearchPart,
   type SearchParts,
+  type SearchQueryAnswer,
   type SearchPush,
   type SearchQuery,
 } from "../src/search-shard";
@@ -153,6 +157,26 @@ async function sessionRows(name = "search-0") {
       .exec<SessionRow>(
         `SELECT session, watermark, row_count, byte_count, updated_at
          FROM app_search_session ORDER BY session`,
+      )
+      .toArray(),
+  );
+}
+
+type SessionMetaRow = {
+  session: string;
+  primary_repository: string | null;
+  repositories: string;
+  public: number;
+  updated_at: number;
+};
+
+/** The shard's per-session metadata: the rows `repository` and `publicOnly` are filtered on. */
+async function sessionMeta(name = "search-0") {
+  return runInDurableObject(shard(name), (_, state) =>
+    state.storage.sql
+      .exec<SessionMetaRow>(
+        `SELECT session, primary_repository, repositories, public, updated_at
+         FROM app_search_session_meta ORDER BY session`,
       )
       .toArray(),
   );
@@ -1464,4 +1488,486 @@ it("ignores an unknown field and refuses a wrong type", async () => {
     rows: 1,
     textBytes: bytes("albatross census"),
   });
+});
+
+it("stores a session's repositories once, and filters by its primary one", async () => {
+  await store(
+    alpha,
+    [
+      part(1, "albatross census", { entry: 1, at: AT }),
+      part(2, "albatross nests", { entry: 2, at: AT + 1_000 }),
+    ],
+    {
+      repository: "example-org/bird-survey",
+      repositories: ["example-org/bird-survey", "example-org/notes"],
+      public: true,
+    },
+  );
+
+  // beta's primary is secret-app; bird-survey is one it ATTACHED, and an attached repository does
+  // not match the filter (search_sessions filters on the session's row, its primary).
+  await store(beta, [part(1, "albatross policy", { at: AT })], {
+    repositories: ["example-org/secret-app", "example-org/bird-survey"],
+  });
+
+  // One row per session, not per part: alpha pushed two parts and has one metadata row.
+  const meta = await sessionMeta();
+  const row = (session: string) => meta.find((item) => item.session === session);
+
+  expect(meta).toHaveLength(2);
+  expect(row(alpha)).toMatchObject({
+    session: alpha,
+    primary_repository: "example-org/bird-survey",
+    public: 1,
+  });
+  expect(JSON.parse(row(alpha)!.repositories)).toEqual([
+    "example-org/bird-survey",
+    "example-org/notes",
+  ]);
+  expect(row(beta)).toMatchObject({
+    session: beta,
+    primary_repository: "example-org/secret-app",
+    public: 0,
+  });
+
+  // The primary repository, compared case-insensitively, as search_sessions compares one.
+  expect((await search("albatross", { repository: "example-org/bird-survey" })).total).toBe(2);
+  expect((await search("albatross", { repository: "EXAMPLE-ORG/Bird-Survey" })).total).toBe(2);
+  expect((await search("albatross", { repository: "example-org/secret-app" })).total).toBe(1);
+
+  // An attached repository matches nothing, and a session that declared no public flag does not.
+  expect((await search("albatross", { repository: "example-org/notes" })).total).toBe(0);
+  expect(
+    (await search("albatross", { repository: "example-org/bird-survey", publicOnly: true })).total,
+  ).toBe(2);
+
+  // The per-part columns are still written from the older singular field: no stored row changed.
+  expect(
+    (await storedRows())
+      .filter((row) => row.session === alpha)
+      .every((row) => row.repository === "example-org/bird-survey"),
+  ).toBe(true);
+});
+
+it("takes the newest push's metadata, so a stale repository or public flag is corrected", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+
+  expect((await search("albatross", { publicOnly: true })).total).toBe(1);
+
+  // A later push — new parts, same session — replaces the metadata for the WHOLE session, including
+  // the parts pushed before it.
+  await store(alpha, [part(2, "albatross two")], {
+    repositories: ["example-org/app", "example-org/secret"],
+    public: false,
+  });
+
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(2);
+
+  // A push that carries no fresh part can still correct it: metadata is about the session, so it
+  // lands, answers the watermark, and stores nothing to count.
+  expect(
+    await push({
+      session: alpha,
+      after: 2,
+      repositories: ["example-org/other"],
+      public: true,
+      parts: [],
+    }),
+  ).toEqual({ watermark: 2, stored: 0 });
+
+  const corrected = await search("albatross", { publicOnly: true });
+
+  expect(corrected.total).toBe(2);
+  expect(corrected.sessions).toEqual({ [alpha]: { repositories: ["example-org/other"] } });
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { repository: "example-org/other" })).total).toBe(2);
+
+  // A push that names no repository replaces the list with unknown; it does not keep the old one.
+  await store(alpha, [part(3, "albatross three")], { public: false });
+
+  expect(await sessionMeta()).toEqual([
+    {
+      session: alpha,
+      primary_repository: null,
+      repositories: "[]",
+      public: 0,
+      updated_at: expect.any(Number),
+    },
+  ]);
+  expect((await search("albatross", { repository: "example-org/other" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross")).total).toBe(3);
+});
+
+it("never matches a filter for a session whose metadata was never pushed or is unknown", async () => {
+  // gamma: an older sender's push, with none of the metadata fields.
+  await store(gamma, [part(1, "albatross gamma")]);
+  // delta: an explicit empty list with public true — a flag with nothing to be about.
+  await store(delta, [part(1, "albatross delta")], { repositories: [], public: true });
+  // alpha: names that trim to nothing.
+  await store(alpha, [part(1, "albatross alpha")], { repositories: ["   "], public: true });
+
+  expect((await search("albatross")).total).toBe(3);
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+
+  for (const session of [gamma, delta, alpha]) {
+    expect((await search("albatross", { session, repository: "example-org/app" })).total).toBe(0);
+    expect((await search("albatross", { session, publicOnly: true })).total).toBe(0);
+    expect((await search("albatross", { session })).total).toBe(1);
+  }
+
+  // An unknown session has no metadata row at all; the two that declared one stored it as unknown.
+  const meta = await sessionMeta();
+
+  expect(meta.map((row) => row.session).sort()).toEqual([alpha, delta].sort());
+  expect(meta.every((row) => row.primary_repository === null && row.public === 0)).toBe(true);
+});
+
+it("carries metadata on a push with no parts, and forgets it with the session", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+
+  // Metadata for a session that holds no part at all: the row is written, the watermark is the
+  // answer, and neither the session nor the row counters move.
+  expect(
+    await push({
+      session: beta,
+      after: 0,
+      repositories: ["example-org/secret-app"],
+      public: false,
+      parts: [],
+    }),
+  ).toEqual({ watermark: 0, stored: 0 });
+
+  expect(await stats()).toMatchObject({ sessions: 1, rows: 1 });
+  expect((await sessionMeta()).map((row) => row.session).sort()).toEqual([alpha, beta].sort());
+
+  // A forget removes the metadata with the text it described.
+  expect(await forget(alpha)).toEqual({ removed: 1 });
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await sessionMeta()).map((row) => row.session)).toEqual([beta]);
+
+  // A session that holds metadata and no part still has that metadata removed.
+  expect(await forget(beta)).toEqual({ removed: 0 });
+  expect(await sessionMeta()).toEqual([]);
+
+  // A later push without metadata does not revive a forgotten session's filters.
+  await store(alpha, [part(1, "albatross again")]);
+
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross")).total).toBe(1);
+});
+
+it("echoes the filters it applied, so a caller can tell a narrowed page from an old shard's", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+  });
+  await store(beta, [part(1, "albatross two")], {
+    repositories: ["example-org/secret-app"],
+    public: false,
+  });
+
+  const plain = await search("albatross");
+
+  expect(plain).not.toHaveProperty("applied");
+  expect(plain).not.toHaveProperty("sessions");
+
+  const byRepository = await search("albatross", { repository: "EXAMPLE-ORG/App" });
+
+  expect(byRepository.applied).toEqual({ repository: "example-org/app" });
+  expect(byRepository.hits.map((hit) => hit.session)).toEqual([alpha]);
+  // Only a public-only page echoes names: nothing else needs re-checking.
+  expect(byRepository).not.toHaveProperty("sessions");
+
+  const publicOnly = await search("albatross", { publicOnly: true, repository: "example-org/app" });
+
+  expect(publicOnly.applied).toEqual({ repository: "example-org/app", publicOnly: true });
+  expect(publicOnly.sessions).toEqual({
+    [alpha]: { repositories: ["example-org/app", "example-org/notes"] },
+  });
+
+  // A page with no hit still echoes the filter it applied, with nothing to re-check.
+  expect(await search("nothingmatches", { publicOnly: true })).toMatchObject({
+    hits: [],
+    total: 0,
+    applied: { publicOnly: true },
+    sessions: {},
+  });
+
+  // publicOnly: false asks for nothing, so nothing is narrowed and nothing is echoed.
+  const notFiltered = await search("albatross", { publicOnly: false });
+
+  expect(notFiltered).not.toHaveProperty("applied");
+  expect(notFiltered.total).toBe(2);
+
+  // A blank repository is no filter at all, exactly as search_sessions reads one.
+  expect(await search("albatross", { repository: "   " })).not.toHaveProperty("applied");
+
+  // The helper a caller checks: asked and echoed is narrowed; a page without the echo is not.
+  expect(filtersApplied({}, plain)).toBe(true);
+  expect(filtersApplied({ repository: "EXAMPLE-ORG/App" }, byRepository)).toBe(true);
+  expect(filtersApplied({ repository: "example-org/app", publicOnly: true }, publicOnly)).toBe(
+    true,
+  );
+  expect(filtersApplied({ publicOnly: false }, plain)).toBe(true);
+  expect(filtersApplied({ repository: "example-org/app" }, plain)).toBe(false);
+  expect(filtersApplied({ publicOnly: true }, byRepository)).toBe(false);
+  expect(
+    filtersApplied({ repository: "example-org/app" }, { applied: { repository: "example-org/x" } }),
+  ).toBe(false);
+  const empty: SearchQueryAnswer = { hits: [], total: 0 };
+
+  expect(filtersApplied({ publicOnly: true }, empty)).toBe(false);
+});
+
+it("bounds the public-only echo by the answer size, cutting hits and saying it was cut", async () => {
+  // A maximum-length list of repository names, for several sessions: the echo alone would pass the
+  // answer's character cap, so hits have to give way.
+  const name = (session: number, index: number) =>
+    `example-org/${session}${String(index).padStart(2, "0")}-${"x".repeat(178)}`;
+
+  const sessions = [
+    alpha,
+    beta,
+    gamma,
+    delta,
+    "k3n8m2v7q5x2",
+    "k3n8m2v7q5x3",
+    "k3n8m2v7q5x4",
+    "k3n8m2v7q5x5",
+  ];
+
+  for (const [index, session] of sessions.entries())
+    await store(session, [part(1, `albatross ${index}`)], {
+      repositories: Array.from({ length: MAX_SESSION_REPOSITORIES }, (_, at) => name(index, at)),
+      public: true,
+    });
+
+  const answer = await search("albatross", { publicOnly: true });
+  const echoed = answer.sessions ?? {};
+
+  expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  expect(answer.partial).toBe(true);
+  expect(answer.hits.length).toBeGreaterThan(0);
+  expect(answer.hits.length).toBeLessThan(sessions.length);
+  expect(answer.total).toBe(sessions.length);
+
+  // Every hit served carries the names its caller has to re-check, and no entry is for a cut hit.
+  expect(Object.keys(echoed).sort()).toEqual(answer.hits.map((hit) => hit.session).sort());
+
+  for (const hit of answer.hits)
+    expect(echoed[hit.session]?.repositories).toHaveLength(MAX_SESSION_REPOSITORIES);
+});
+
+it("upgrades a version-1 store in place: adds the metadata table, keeps every row, filters nothing it was not told", async () => {
+  const name = "search-v1";
+  const text = "albatross before the metadata";
+  const byteCount = bytes(text);
+
+  // The shape a version-1 build left: the three tables, its recorded version, one part with the
+  // per-part repository and public columns, and its counters. No metadata table exists.
+  await runInDurableObject(shard(name), (_, state) => {
+    const sql = state.storage.sql;
+
+    sql.exec(`CREATE TABLE app_search_meta (key TEXT PRIMARY KEY, value TEXT)`);
+    sql.exec(`INSERT INTO app_search_meta (key, value) VALUES ('schema-version', '1')`);
+    sql.exec(
+      `INSERT INTO app_search_meta (key, value) VALUES ('rows', '1'), ('text-bytes', '${byteCount}'), ('sessions', '1')`,
+    );
+    sql.exec(`CREATE TABLE app_search_text (
+      id INTEGER PRIMARY KEY, session TEXT NOT NULL, entry INTEGER NOT NULL, seq INTEGER NOT NULL,
+      role TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT, at INTEGER, repository TEXT,
+      public INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE (session, seq))`);
+    sql.exec(`CREATE VIRTUAL TABLE app_search_fts USING fts5(
+      text, content = 'app_search_text', content_rowid = 'id', tokenize = 'porter unicode61')`);
+    sql.exec(`CREATE TABLE app_search_session (
+      session TEXT PRIMARY KEY, watermark INTEGER NOT NULL, row_count INTEGER NOT NULL,
+      byte_count INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    sql.exec(
+      `INSERT INTO app_search_text (id, session, entry, seq, role, kind, tool, at, repository, public, text)
+       VALUES (1, ?, 1, 1, 'user', 'text', NULL, NULL, 'example-org/app', 1, ?)`,
+      alpha,
+      text,
+    );
+    sql.exec(`INSERT INTO app_search_fts (rowid, text) VALUES (1, ?)`, text);
+    sql.exec(
+      `INSERT INTO app_search_session (session, watermark, row_count, byte_count, updated_at)
+       VALUES (?, 1, 1, ?, 1)`,
+      alpha,
+      byteCount,
+    );
+  });
+
+  // The build that opens it moves the recorded version up, creates the metadata table, and leaves
+  // every stored row exactly as it was.
+  expect(await stats(name)).toMatchObject({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 1,
+    textBytes: byteCount,
+  });
+  expect((await storedRows(name))[0]).toMatchObject({
+    text,
+    repository: "example-org/app",
+    public: 1,
+  });
+
+  // The per-part columns a version-1 build wrote are not a metadata row: the shard was never told
+  // about the session as a whole, so neither filter claims anything about it.
+  expect((await search("albatross", {}, name)).total).toBe(1);
+  expect((await search("albatross", { repository: "example-org/app" }, name)).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true }, name)).total).toBe(0);
+
+  // The next push that carries metadata covers the whole session, the part pushed before it too.
+  await push(
+    {
+      session: alpha,
+      after: 1,
+      repositories: ["example-org/app"],
+      public: true,
+      parts: [part(2, "albatross after the metadata", { entry: 2 })],
+    },
+    name,
+  );
+
+  expect((await search("albatross", { repository: "example-org/app" }, name)).total).toBe(2);
+  expect((await search("albatross", { publicOnly: true }, name)).total).toBe(2);
+  expect(await sessionMeta(name)).toHaveLength(1);
+});
+
+it("accepts a newer sender's metadata on a build that predates it, and reads an older shard's answer as unfiltered", async () => {
+  // The boundary a build before the metadata knew: decoding it drops the fields it does not know,
+  // so a newer sender's push is accepted — never refused — and stored as that build stores any push.
+  const OlderPush = Schema.Struct({
+    session: Schema.String,
+    after: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    repository: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+    public: Schema.optional(Schema.Boolean),
+    parts: Schema.Array(
+      Schema.Struct({
+        seq: Schema.Int,
+        entry: Schema.Int,
+        role: Schema.String,
+        kind: Schema.String,
+        text: Schema.String,
+      }),
+    ),
+  });
+
+  const newer = {
+    session: alpha,
+    after: 0,
+    repository: "example-org/app",
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+    parts: [part(1, "albatross")],
+  };
+
+  expect(Schema.decodeUnknownSync(OlderPush)(newer)).not.toHaveProperty("repositories");
+  expect(Schema.decodeUnknownSync(SearchPushInput)(newer).repositories).toEqual([
+    "example-org/app",
+    "example-org/notes",
+  ]);
+
+  // The same for a query: an older shard ignores the filters and answers every match, so its page
+  // carries no echo. filtersApplied — not the answer's shape — is what tells the caller.
+  const OlderQuery = Schema.Struct({
+    match: Schema.String,
+    limit: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+    offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  });
+
+  const filtered = {
+    match: "albatross",
+    repository: "example-org/app",
+    publicOnly: true,
+    limit: 10,
+    offset: 0,
+  };
+
+  expect(Schema.decodeUnknownSync(OlderQuery)(filtered)).toEqual({
+    match: "albatross",
+    limit: 10,
+    offset: 0,
+  });
+
+  // Its answer is the version-1 shape, which this build still decodes — and the helper says it is
+  // not narrowed, so the caller applies the filters itself and keeps the total a floor.
+  const older: SearchQueryAnswer = { hits: [], total: 3 };
+
+  expect(decodeQuery(older)).toEqual({ hits: [], total: 3 });
+  expect(filtersApplied(filtered, older)).toBe(false);
+
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+  await store(beta, [part(1, "albatross two")], { repositories: ["example-org/secret-app"] });
+
+  const narrowed = await search("albatross", { repository: "example-org/app" });
+
+  expect(filtersApplied(filtered, narrowed)).toBe(false);
+  expect(filtersApplied({ repository: "example-org/app" }, narrowed)).toBe(true);
+});
+
+it("refuses metadata it could not store whole, and stores an accepted list once", async () => {
+  const full = Array.from(
+    { length: MAX_SESSION_REPOSITORIES },
+    (_, index) => `example-org/repo-${index}`,
+  );
+
+  await expect(
+    push({
+      session: alpha,
+      after: 0,
+      repositories: [...full, "example-org/one-too-many"],
+      parts: [part(1, "albatross")],
+    }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  await expect(
+    push({ session: alpha, after: 0, repositories: [""], parts: [part(1, "albatross")] }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  await expect(
+    push({
+      session: alpha,
+      after: 0,
+      repositories: [`example-org/${"x".repeat(200)}`],
+      parts: [part(1, "albatross")],
+    }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  // A refused push stores nothing at all: no part, no metadata row, no counter. (The tables are
+  // created by the first call that reaches storage, so read them through one.)
+  expect(await stats()).toMatchObject({ sessions: 0, rows: 0, textBytes: 0 });
+  expect(await storedRows()).toEqual([]);
+  expect(await sessionMeta()).toEqual([]);
+
+  // A list at the bound is accepted, and a repeat — in any case — is stored once.
+  expect(
+    await push({
+      session: alpha,
+      after: 0,
+      repositories: [...full.slice(0, MAX_SESSION_REPOSITORIES - 1), full[0]!.toUpperCase()],
+      public: true,
+      parts: [part(1, "albatross")],
+    }),
+  ).toEqual({ watermark: 1, stored: 1 });
+
+  // SAFETY: the push above stored this shard's names as a JSON array of strings; anything else
+  // would have failed the push's own schema.
+  const stored = JSON.parse((await sessionMeta())[0]!.repositories) as string[];
+
+  expect(stored).toHaveLength(MAX_SESSION_REPOSITORIES - 1);
+  expect(stored[0]).toBe("example-org/repo-0");
 });
