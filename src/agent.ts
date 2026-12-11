@@ -849,6 +849,21 @@ export type AdoptInput = {
    * never fail a spawn with one.
    */
   searchShard?: string;
+  /**
+   * A webhook run's first prompt, kept in this object from the adoption on: the delivery's body is
+   * the one thing `owner` cannot rebuild, so it is handed over before `owner` can answer the sender.
+   * Written write-if-absent in the same transaction as the adoption (and on a repeated adoption,
+   * before answering); the object answers `pending: true` only once it is stored. An object that
+   * does not know this field ignores it and answers without `pending`, which is how `owner` knows to
+   * use the inline begin an older object needs.
+   */
+  pendingBegin?: {
+    requestId: string;
+    prompt: string;
+    at: number;
+    deadlineAt?: number;
+    config: RunBeginConfig;
+  };
 };
 
 /**
@@ -909,6 +924,23 @@ export type BeginInput =
        */
       deadline?: number;
       config: RunBeginConfig;
+    }
+  | {
+      /**
+       * An automation run's begin from the prompt its own object already stores (`pending-begin:`):
+       * no prompt and no config cross the RPC again, because the object kept both when it adopted
+       * the run. A webhook creation with this build's object uses it, and so does the repair, which
+       * can therefore admit the body after the request that carried it is gone — also past the
+       * creation window. The request id still deduplicates: a submission already committed is not
+       * submitted again.
+       */
+      kind: "automation";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      /** The run's first prompt, idempotency key `automation:<automation id>:<run key>`. */
+      requestId: string;
+      /** The object uses the copy it stored at adoption, not a prompt sent here. */
+      stored: true;
     };
 
 /**
@@ -1812,6 +1844,26 @@ const HOME_PAGE = 1_000;
 /** A session object's own keys: its record of the adoption, in its own storage only. */
 const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
+
+/**
+ * A run's first prompt, kept in the run's own object from the instant it is adopted: the one part of
+ * a webhook run's begin that cannot be rebuilt from `owner`'s records (the body), so the object can
+ * admit it after the request that carried it is gone. Written only for a webhook run, whether the
+ * adoption is new or was already made; write-if-absent, so the first accepted body for one request id
+ * is the one that runs. It is deleted once the submission commits.
+ */
+const STORED_BEGIN_PREFIX = "pending-begin:";
+const storedBeginKey = (requestId: string) => `${STORED_BEGIN_PREFIX}${requestId}`;
+type StoredBegin = {
+  /** The fully rendered first prompt: the automation's own text and the delivery's body. */
+  prompt: string;
+  /** The run's origin instant, from `owner`'s clock. */
+  at: number;
+  /** The inline begin's deadline for an older object; the stored begin needs none. */
+  deadlineAt?: number;
+  /** The setup the begin writes before its prompt: no secret, only names and paths. */
+  config: RunBeginConfig;
+};
 
 /**
  * This session's spawn depth, in its own storage: one hop further out than its parent. Written once,
@@ -7711,6 +7763,71 @@ export class Agent extends DurableObject<Env> {
     // `automation:<automationId>:<runKey>`, and the library keeps one record per request id, so this
     // says exactly "the prompt is in the conversation" — not "the publication ran" (which is what
     // the adoption record's `begun` says, and which is false in the very window `owner` asks about).
+    return await this.submissionCommitted(conversation, request);
+  }
+
+  /**
+   * Finish a webhook run's creation from the prompt this object stored at adoption: `owner` calls it
+   * when the request that carried the body is gone (a retry, or the repair), so the body runs once
+   * without the sender. `begun: true` means the submission is committed (just now, or already);
+   * `begun: false` means there is neither a stored copy nor a committed submission, the only answer
+   * that lets `owner` release the run after its window. A throw is an object that cannot say.
+   *
+   * A stored copy is always begun, whatever its age: the body is durable, and the request id means a
+   * concurrent begin cannot admit it twice. The copy is deleted after the submission commits; a crash
+   * between the two leaves it, and the committed submission makes the next call submit nothing.
+   */
+  async finishStoredBegin(requestId: string): Promise<{ begun: boolean }> {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+    const request = canonicalSessionId(requestId.trim());
+
+    if (adopted === undefined || request.length === 0 || request.length > 500)
+      return { begun: false };
+
+    const key = storedBeginKey(request);
+    const stored = await this.ctx.storage.get<StoredBegin>(key);
+
+    if (stored === undefined)
+      return { begun: await this.submissionCommitted(adopted.conversation, request) };
+
+    const answer = await this.begin({
+      kind: "automation",
+      spawnKey: adopted.spawnKey,
+      requestId: request,
+      stored: true,
+    });
+
+    if ("error" in answer) {
+      // A concurrent begin may have submitted and deleted the copy between this call's read and its
+      // own: the committed submission is the same answer, and a retry must not be an unknown.
+      if (await this.submissionCommitted(adopted.conversation, request)) return { begun: true };
+
+      throw new Error(answer.error);
+    }
+
+    await this.ctx.storage.delete(key);
+
+    return { begun: true };
+  }
+
+  /** Drop a stored first prompt without beginning it: part 3's fallback, not used by this build. */
+  async discardStoredBegin(requestId: string): Promise<void> {
+    this.sessionOnly();
+
+    const request = canonicalSessionId(requestId.trim());
+
+    if (request.length === 0 || request.length > 500) return;
+
+    await this.ctx.storage.delete(storedBeginKey(request));
+  }
+
+  /** Whether this object's conversation already holds the submission for `request`. */
+  private async submissionCommitted(
+    conversation: AdoptedSession["conversation"],
+    request: string,
+  ): Promise<boolean> {
     const submission = await this.harness.commit(
       async (tx) => await tx.submissionByRequest(conversation, request),
       BACKGROUND_CONTEXT,
@@ -8184,6 +8301,42 @@ export class Agent extends DurableObject<Env> {
    * after it, so a retried or interrupted adoption still ends with exactly one conversation.
    * Idempotent on `spawnKey`: a second call answers with the same conversation and creates nothing.
    */
+  /** The validated record a hand-off stores, or undefined when it names no request id. */
+  private pendingBeginRecord(
+    pending: AdoptInput["pendingBegin"],
+  ): { requestId: string; record: StoredBegin } | undefined {
+    if (pending === undefined) return undefined;
+
+    const requestId = canonicalSessionId(pending.requestId.trim());
+
+    if (requestId.length === 0 || requestId.length > 500) return undefined;
+
+    return {
+      requestId,
+      record: {
+        prompt: pending.prompt,
+        at: pending.at,
+        ...(pending.deadlineAt !== undefined && { deadlineAt: pending.deadlineAt }),
+        config: pending.config,
+      },
+    };
+  }
+
+  /** Store a hand-off on an already adopted object, write-if-absent; true when a copy exists. */
+  private async storePendingBegin(pending: AdoptInput["pendingBegin"]): Promise<boolean> {
+    const prepared = this.pendingBeginRecord(pending);
+
+    if (prepared === undefined) return false;
+
+    return await this.ctx.storage.transaction(async (tx) => {
+      const key = storedBeginKey(prepared.requestId);
+
+      if ((await tx.get<StoredBegin>(key)) === undefined) await tx.put(key, prepared.record);
+
+      return true;
+    });
+  }
+
   adopt(input: AdoptInput) {
     // Serialised: a second call (a retry, or a concurrent spawn) waits for the first, then finds
     // its completed record rather than creating a conversation of its own.
@@ -8219,9 +8372,20 @@ export class Agent extends DurableObject<Env> {
             // it for good, so a retry cannot rename what the session is. An object first adopted by
             // a build that predates the field has none, and it is a worker — the only kind there was
             // (session-directory.ts).
-            return recorded.spawnKey === input.spawnKey
-              ? { publicId: recorded.publicId, conversationId: String(recorded.conversation) }
-              : { error: `This object already hosts ${recorded.publicId}` };
+            if (recorded.spawnKey !== input.spawnKey)
+              return { error: `This object already hosts ${recorded.publicId}` };
+
+            // A webhook retry hands its body again: it is stored if the first attempt did not get
+            // that far, and the answer says so before `owner` may acknowledge the sender.
+            const pending = yield* attempt("session.adopt.pending", () =>
+              this.storePendingBegin(input.pendingBegin),
+            );
+
+            return {
+              publicId: recorded.publicId,
+              conversationId: String(recorded.conversation),
+              ...(pending && { pending: true as const }),
+            };
           }
 
           // An adoption interrupted between recording the intent and recording the conversation: the
@@ -8293,6 +8457,11 @@ export class Agent extends DurableObject<Env> {
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
           };
 
+          // A webhook run's body is written with the adoption, in the same transaction that makes
+          // this object host the session: after that commit the prompt has a durable copy, so
+          // `owner` may acknowledge the sender even if the request that carried it dies.
+          const pendingBegin = this.pendingBeginRecord(input.pendingBegin);
+
           // The completed record replaces the intent in one write: an object either hosts a session
           // or is adopting one, never both, and a second start reads the same record back. Its depth
           // (one hop further out than its parent) lands in that same write and nowhere else, so no
@@ -8303,6 +8472,15 @@ export class Agent extends DurableObject<Env> {
               await tx.delete(ADOPTING_KEY);
 
               if (input.parentDepth !== undefined) await tx.put(DEPTH_KEY, input.parentDepth + 1);
+
+              if (pendingBegin !== undefined) {
+                const key = storedBeginKey(pendingBegin.requestId);
+
+                // Write-if-absent: the first body accepted for this request id is the one that
+                // runs, whatever a later hand-off for the same delivery says.
+                if ((await tx.get<StoredBegin>(key)) === undefined)
+                  await tx.put(key, pendingBegin.record);
+              }
             }),
           );
 
@@ -8310,7 +8488,11 @@ export class Agent extends DurableObject<Env> {
           // children registry holds it, so an object that only adopts cannot show a row.
           this.adopted = record;
 
-          return { publicId: record.publicId, conversationId: String(conversation.id) };
+          return {
+            publicId: record.publicId,
+            conversationId: String(conversation.id),
+            ...(pendingBegin !== undefined && { pending: true as const }),
+          };
         }),
       ),
     );
@@ -8483,7 +8665,36 @@ export class Agent extends DurableObject<Env> {
         // any of it waits for an answer the way `owner`'s task would: the run *is* this session, and
         // its object settles its row by the facts it already pushes when its turn ends.
         if (input.kind === "automation") {
-          const { workspace, tools, keepsAskOwner, start, title, run, meta } = input.config;
+          // A webhook run's begin may come from the copy its object stored at adoption: no prompt
+          // and no config cross the RPC again, and the copy is deleted once the submission commits.
+          // An older `owner` sends the prompt itself, exactly as before.
+          let prompt: string;
+          let deadline: number | undefined;
+          let config: RunBeginConfig;
+          let storedKey: string | undefined;
+
+          if ("stored" in input && input.stored === true) {
+            const key = storedBeginKey(input.requestId);
+            const stored = yield* attempt("session.begin.stored", () =>
+              this.ctx.storage.get<StoredBegin>(key),
+            );
+
+            if (stored === undefined) return { error: "This run's stored first prompt is gone" };
+
+            prompt = stored.prompt;
+            // A stored body is already durable: it is admitted whatever the clock says, and its
+            // request id means no concurrent begin can submit it twice. The copy's `deadlineAt` is
+            // only for the inline path an older object uses.
+            deadline = undefined;
+            config = stored.config;
+            storedKey = key;
+          } else if ("prompt" in input) {
+            prompt = input.prompt;
+            deadline = input.deadline;
+            config = input.config;
+          } else return { error: "This begin names no prompt" };
+
+          const { workspace, tools, keepsAskOwner, start, title, run, meta } = config;
 
           // One commit: where it works, the tools it may use, whether it keeps ask_owner, and the
           // record its own row and title are built from (`AutomationRunDoc` — the same document
@@ -8568,11 +8779,11 @@ export class Agent extends DurableObject<Env> {
           // so the row and marker stay for the repair.
           const admitted = yield* attempt("session.begin.run.prompt", () =>
             conversation.commit(async (tx) => {
-              if (input.deadline !== undefined && Date.now() > input.deadline) return false;
+              if (deadline !== undefined && Date.now() > deadline) return false;
 
               await conversation.submit(tx, {
                 type: "input",
-                content: input.prompt,
+                content: prompt,
                 requestId: input.requestId,
                 whenBusy: "steer",
               });
@@ -8583,6 +8794,11 @@ export class Agent extends DurableObject<Env> {
 
           if (!admitted)
             return { error: "The run's creation deadline passed before its first prompt" };
+
+          // The submission is committed: the stored copy has done its job. A crash between the two
+          // leaves it, and the submission check means the next begin submits nothing.
+          if (storedKey !== undefined)
+            yield* attempt("session.begin.stored.delete", () => this.ctx.storage.delete(storedKey));
 
           // Watch its runs from the first prompt, before `owner` publishes it.
           this.watchOwnRunsOnce();
@@ -11122,12 +11338,46 @@ export class Agent extends DurableObject<Env> {
       // build): the current text is `The RPC receiver does not implement "sessionBegun".`, and an
       // older one says `does not implement the method "...".` A TypeError thrown from inside the
       // method is an object that has it but did not answer, exactly like any other fault.
-      const missing =
-        error instanceof TypeError &&
-        (error.message.includes("does not implement the method") ||
-          error.message.includes('does not implement "'));
+      return { unknown: this.isMissingRpc(error) ? "unsupported" : "unreachable" };
+    }
+  }
 
-      return { unknown: missing ? "unsupported" : "unreachable" };
+  /** Whether a rejection is the runtime's own "this object does not implement that method". */
+  private isMissingRpc(error: unknown): boolean {
+    return (
+      error instanceof TypeError &&
+      (error.message.includes("does not implement the method") ||
+        error.message.includes('does not implement "'))
+    );
+  }
+
+  /**
+   * Whether a run's object records its first prompt, or keeps one to admit: `finishStoredBegin`
+   * begins a stored copy (and deletes it once the submission commits), and answers begun for a
+   * submission already there. `none` is the only answer that lets `owner` release the run, and only
+   * after its window. An object of a previous build has no such method: its `sessionBegun` answer is
+   * used instead, since it has no stored copies. Any other failure is an unknown, never released.
+   */
+  private async runCreationAnswer(
+    publicId: PublicSessionId,
+    requestId: string,
+  ): Promise<
+    { begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" }
+  > {
+    try {
+      const answer = await this.env.AGENT.getByName(
+        sessionObjectName(publicId),
+      ).finishStoredBegin(requestId);
+
+      return answer.begun ? { begun: true } : { none: true };
+    } catch (error) {
+      if (!this.isMissingRpc(error)) return { unknown: "unreachable" };
+
+      const old = await this.runSessionBegun(publicId, requestId);
+
+      if ("unknown" in old) return old;
+
+      return old.begun ? { begun: true } : { none: true };
     }
   }
 
@@ -18071,7 +18321,7 @@ export class Agent extends DurableObject<Env> {
   private async releaseRun(
     automationId: string,
     runKey: string,
-  ): Promise<"released" | "kept" | "unknown"> {
+  ): Promise<"released" | "kept" | "unknown" | "open"> {
     const publicId = await this.runMarker(automationId, runKey);
 
     if (publicId === undefined) {
@@ -18080,16 +18330,39 @@ export class Agent extends DurableObject<Env> {
       return "released";
     }
 
-    const answer = await this.runSessionBegun(publicId, `automation:${automationId}:${runKey}`);
+    const state = await this.automationState(automationId);
+    const row = state?.runs.find((entry) => entry.key === runKey);
+
+    // A row that is not running cannot be begun: this path never begins a stored copy for a run
+    // nothing can list, and never releases one.
+    if (row?.status !== "running") return "open";
+
+    const requestId = `automation:${automationId}:${runKey}`;
+    const answer = await this.runCreationAnswer(publicId, requestId);
 
     if ("unknown" in answer) return "unknown";
 
-    if (answer.begun) {
+    if ("begun" in answer) {
+      // The row must name this session before anything lists it; if the creation died before its
+      // record, the repair records and publishes it instead.
+      if (row.publicId !== publicId) return "open";
+
       await this.publishRemote(publicId);
       await this.abandonRunMarker(automationId, runKey);
 
       return "kept";
     }
+
+    // Only an explicit "no stored copy and no submission" releases, and only once every creation
+    // that could still begin has given up. A younger marker stays: the delivery's body is stored,
+    // and a release now would let a retry start a second run beside a begin still in flight.
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+    if (
+      origin === undefined ||
+      Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+    )
+      return "open";
 
     await this.abandonRunMarker(automationId, runKey);
 
@@ -18148,8 +18421,8 @@ export class Agent extends DurableObject<Env> {
    * that died converge on the one session:
    *
    * 1. the run's row (`AutomationRun`) in the automation's document says what it is: its trigger and
-   *    when it was admitted. A row that is gone, an automation that is gone, and — for the repair
-   *    only — a webhook run, whose body nothing stores, are refusals;
+   *    when it was admitted. A row that is gone, an automation that is gone, and a webhook run of an
+   *    object that stores no copy of its body, are refusals;
    * 2. the public id: the row's own `publicId` (recorded below, step 4) or the open marker's value
    *    (step 3), and a freshly minted 16-character id when neither exists. Two creates for one run
    *    therefore mint one session, whatever they interleave on;
@@ -18205,11 +18478,6 @@ export class Agent extends DurableObject<Env> {
     // never settle it again. The marker is dropped by whoever settled it.
     if (run.status !== "running") return { error: "This run is no longer running" };
 
-    // Nothing stores a webhook body, so a run of one whose begin never happened cannot be finished:
-    // its sender was never acknowledged, and its own retry starts the run it asked for.
-    if (request.repair === true && run.trigger === "webhook")
-      return { error: "A webhook run's creation cannot be finished without its body" };
-
     // Armed before the put: after it the session exists, and a crash before anything else runs no
     // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
     // is the one that finishes it (they share the `create-open:` prefix on purpose).
@@ -18263,12 +18531,21 @@ export class Agent extends DurableObject<Env> {
       await this.armWebCreationRepair();
     }
 
+    // The run's origin instant: the row's first `at`, from the `session-origin` record written with
+    // the session, not the `at` a re-claimed row got. A creation that passed the creation window
+    // must not begin, and the deadline a webhook run carries is measured from here.
+    const origin =
+      minted || run.trigger !== "webhook"
+        ? run.at
+        : ((await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId)))?.at ??
+          run.at);
+
     return this.finishAutomationRun({
       ...request,
       publicId,
       automation: state.automation,
       trigger: run.trigger,
-      at: run.at,
+      at: origin,
       startedAt,
     });
   }
@@ -18285,6 +18562,8 @@ export class Agent extends DurableObject<Env> {
     automation: Automation;
     payload?: string;
     agent?: IntakeAgent;
+    /** Set by the repair, which has no request in hand: a webhook run's body is only in its copy. */
+    repair?: true;
   }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
     const { publicId, automationId, runKey, trigger, at, automation } = plan;
 
@@ -18297,20 +18576,88 @@ export class Agent extends DurableObject<Env> {
     // One adoption per run, whatever created it and however often: the object hosts one session, and
     // a repeat of this key answers the conversation it already made.
     const spawnKey = `automation-run:${automationId}:${runKey}`;
+    const requestId = `automation:${automationId}:${runKey}`;
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
-    const adopted = await stub.adopt({
-      publicId,
-      spawnKey,
-      model: agent.model.modelId,
-      thinkingLevel: agent.thinkingLevel,
-      kind: "automation",
-      // Its search object, exactly as a parentless web session's creation takes one: the name is
-      // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
-      // precedes the session), and a retry or the repair that finds the adoption already made leaves
-      // it alone.
-      searchShard: await this.currentSearchShard(),
-    });
+    // Everything the begin writes, built before the adoption: for a webhook run the prompt (the
+    // body) and its setup are handed over with the adoption, so the sender may be answered before
+    // the begin happens and the repair can admit the body without the request that carried it.
+    const prompt = runPrompt(automation, trigger, at, plan.payload);
+    const config: RunBeginConfig = {
+      ...(automation.workspace !== undefined && {
+        workspace: {
+          config: workspaceConfig(automation.workspace, publicId, {
+            readOnly: automation.readOnly,
+          }),
+        },
+      }),
+      ...(automation.readOnly && { tools: [...READ_ONLY_TOOLS] }),
+      // A run has no parent to report to: it keeps ask_owner, which is what a session `owner` starts
+      // has, and the owner may answer it.
+      keepsAskOwner: true,
+      start: {
+        spawned: false,
+        ...(agent.startedOn !== undefined && {
+          startedOn: agent.startedOn,
+          fallbackTarget: {
+            model: agent.startedOn.to,
+            speed: agent.startedOn.speed,
+          },
+        }),
+      },
+      title: automation.name,
+      run: {
+        automationId,
+        name: automation.name,
+        trigger,
+        mcpServers: [...automation.mcpServers],
+      },
+      // The run's own instant, from the row the claim wrote: a repair writes the same one, so a
+      // third repeat of `begin` finds every field present and the sidebar's row cannot move.
+      meta: {
+        createdAt: at,
+        ...(automation.workspace !== undefined && { workspaceId: crypto.randomUUID() }),
+      },
+    };
+    // The inline begin's deadline, on `owner`'s clock, measured from the run's origin: a webhook
+    // body a retry could run again must not be admitted after the creation window. A stored begin
+    // needs none — its body is already durable, and the repair may admit it late.
+    const deadlineAt = trigger === "webhook" ? at + RUN_CREATION_WINDOW_MS : undefined;
+    const pendingBegin =
+      trigger === "webhook" && plan.payload !== undefined
+        ? { requestId, prompt, at, ...(deadlineAt !== undefined && { deadlineAt }), config }
+        : undefined;
+
+    let adopted;
+
+    try {
+      adopted = await stub.adopt({
+        publicId,
+        spawnKey,
+        model: agent.model.modelId,
+        thinkingLevel: agent.thinkingLevel,
+        kind: "automation",
+        // Its search object, exactly as a parentless web session's creation takes one: the name is
+        // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
+        // precedes the session), and a retry or the repair that finds the adoption already made
+        // leaves it alone.
+        searchShard: await this.currentSearchShard(),
+        ...(pendingBegin !== undefined && { pendingBegin }),
+      });
+    } catch (error) {
+      // An adoption that threw may still have committed the copy (the throw can come after the
+      // transaction): the marker stays so a retry or the repair can finish it. Never a 500.
+      console.warn("automation_run_adopt_failed", {
+        event: "automation_run_adopt_failed",
+        automationId,
+        runKey,
+        ...exceptionDetails(error),
+      });
+
+      await this.armWebCreationRepair();
+
+      return { error: "The session object could not adopt the run" };
+    }
 
     if ("error" in adopted) {
       await this.armWebCreationRepair();
@@ -18318,30 +18665,106 @@ export class Agent extends DurableObject<Env> {
       return { error: adopted.error ?? "The session object refused the adoption" };
     }
 
-    // The row records the session before anything is visible: every later step reads the id from
-    // here, so a crash after this point is finished rather than started again. A row that went away
-    // (a deletion, history that moved on) means nothing will ever list this session: it is never
-    // begun or published, and its marker goes.
-    const recorded = await this.harness.commit(
-      (tx) => recordRunSession(tx, automationId, runKey, publicId),
-      BACKGROUND_CONTEXT,
-    );
+    // Only this build's object answers `pending`: it stored the body before answering, so the
+    // delivery is safe from here. An older object answers without it and keeps the inline path.
+    const stored = adopted.pending === true;
+
+    let recorded: boolean;
+
+    try {
+      // The row records the session before anything is visible: every later step reads the id from
+      // here, so a crash after this point is finished rather than started again. A row that went
+      // away (a deletion, history that moved on) means nothing will ever list this session.
+      recorded = await this.harness.commit(
+        (tx) => recordRunSession(tx, automationId, runKey, publicId),
+        BACKGROUND_CONTEXT,
+      );
+    } catch (error) {
+      // The commit may have landed before its answer was lost: read the row back, and a record that
+      // names this session is a success — the delivery is safe and must not be answered as failed.
+      const after = await this.automationState(automationId);
+      const row = after?.runs.find((entry) => entry.key === runKey);
+
+      if (row?.publicId !== publicId) {
+        console.warn("automation_run_record_failed", {
+          event: "automation_run_record_failed",
+          automationId,
+          runKey,
+          ...exceptionDetails(error),
+        });
+
+        await this.armWebCreationRepair();
+
+        return { error: "The run's record could not be written" };
+      }
+
+      recorded = true;
+    }
 
     if (!recorded) {
       // The row is gone or already settled: nothing will list this session, so nothing may begin or
-      // publish it — the marker goes, and the session the put made stays unreferenced.
-      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      // publish it. A stored copy is never silently dropped: it stays with its marker, which the
+      // repair leaves; an older object's marker goes as before.
+      if (!stored) await this.ctx.storage.delete(runOpenKey(automationId, runKey));
 
       return { error: "The automation no longer records this run" };
     }
 
-    // Past its limit a webhook creation must not begin: the repair may already have found the run
-    // "not begun" and be about to release its row, and the body this would admit is the one the
-    // sender's retry then runs in a second run. It stops as a delivery that has not run, leaving the
-    // marker for the repair — the sender's retry finishes this creation with its body instead. A
-    // retry is measured from its own start but bounded by the marker's age, so one resumed after the
-    // window cannot begin either. A manual or scheduled run needs no such guard: its prompt is
-    // rebuilt under the same request id, so a repeat admits one turn and never a second.
+    // A repair of a webhook run cannot use a request's body: the object's copy is the body. Ask the
+    // object to admit it (also past the window); "none" is the only answer that lets the caller
+    // release, and `abandonAutomationRun` still applies the age bound before it does.
+    if (plan.repair === true && trigger === "webhook") {
+      const answer = await this.runCreationAnswer(publicId, requestId);
+
+      if ("unknown" in answer)
+        return { error: "The run's object could not say whether its body was admitted" };
+
+      if ("none" in answer)
+        return { error: "A webhook run's creation cannot be finished without its body" };
+
+      await this.publishRemote(publicId);
+      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+      return { publicId };
+    }
+
+    // This build's object stored the body with the adoption: from here the delivery is safe, so it
+    // is answered as admitted even if the begin cannot finish. The repair begins it from the copy.
+    if (stored) {
+      try {
+        const begun = await stub.begin({ kind: "automation", spawnKey, requestId, stored: true });
+
+        if (!("error" in begun)) {
+          await this.publishRemote(publicId);
+          await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+          return { publicId };
+        }
+
+        console.warn("automation_run_stored_begin_failed", {
+          event: "automation_run_stored_begin_failed",
+          automationId,
+          runKey,
+          error: begun.error,
+        });
+      } catch (error) {
+        console.warn("automation_run_stored_begin_failed", {
+          event: "automation_run_stored_begin_failed",
+          automationId,
+          runKey,
+          ...exceptionDetails(error),
+        });
+      }
+
+      await this.armWebCreationRepair();
+
+      return { publicId };
+    }
+
+    // A webhook creation of an older object (no `pending` answer) has no stored body: keep the
+    // inline begin and its deadline, and give up past the stall/window as before. A manual or
+    // scheduled run needs no such guard: its prompt is rebuilt under the same request id, so a
+    // repeat admits one turn and never a second.
     if (
       trigger === "webhook" &&
       (Date.now() - plan.startedAt > RUN_CREATION_STALL_MS ||
@@ -18352,49 +18775,10 @@ export class Agent extends DurableObject<Env> {
     const begun = await stub.begin({
       kind: "automation",
       spawnKey,
-      requestId: `automation:${automationId}:${runKey}`,
-      prompt: runPrompt(automation, trigger, at, plan.payload),
-      // The run's own deadline, on `owner`'s clock: a webhook run's body is the one a retry could
-      // run again, so its begin must refuse to submit once the creation window is past — even when
-      // the RPC took that long to reach its commit. A manual or scheduled run needs none: its prompt
-      // is rebuilt under the same request id, so a repeat admits one turn and never a second.
-      ...(trigger === "webhook" && { deadline: at + RUN_CREATION_WINDOW_MS }),
-      config: {
-        ...(automation.workspace !== undefined && {
-          workspace: {
-            config: workspaceConfig(automation.workspace, publicId, {
-              readOnly: automation.readOnly,
-            }),
-          },
-        }),
-        ...(automation.readOnly && { tools: [...READ_ONLY_TOOLS] }),
-        // A run has no parent to report to: it keeps ask_owner, which is what a session `owner`
-        // starts has, and the owner may answer it.
-        keepsAskOwner: true,
-        start: {
-          spawned: false,
-          ...(agent.startedOn !== undefined && {
-            startedOn: agent.startedOn,
-            fallbackTarget: {
-              model: agent.startedOn.to,
-              speed: agent.startedOn.speed,
-            },
-          }),
-        },
-        title: automation.name,
-        run: {
-          automationId,
-          name: automation.name,
-          trigger,
-          mcpServers: [...automation.mcpServers],
-        },
-        // The run's own instant, from the row the claim wrote: a repair writes the same one, so a
-        // third repeat of `begin` finds every field present and the sidebar's row cannot move.
-        meta: {
-          createdAt: at,
-          ...(automation.workspace !== undefined && { workspaceId: crypto.randomUUID() }),
-        },
-      },
+      requestId,
+      prompt,
+      ...(deadlineAt !== undefined && { deadline: deadlineAt }),
+      config,
     });
 
     if ("error" in begun) {
@@ -18511,24 +18895,25 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Give up on one run's creation: settle its row as failed (the sender was never acknowledged) and
-   * remove the marker. A session that has already pushed facts published itself, so only the marker
-   * goes — the row is its own object's to settle.
+   * Give up on one run's creation: settle its row as failed and remove the marker, but only when the
+   * run's own object says there is neither a stored copy of its first prompt nor a committed
+   * submission — the one answer that makes a release safe — and only once every creation that could
+   * still begin has given up (the window and one stall). A stored copy is never released: it is
+   * begun, also past the window, so the delivery's body runs once without its sender. A row that is
+   * no longer running cannot begin anything: a submission already committed is published, but a
+   * stored copy is left alone, never begun for a run nothing can list.
    *
    * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
    * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
-   * an object that does not implement `sessionBegun` (a previous build, which will not answer until
-   * it is upgraded), or an object that has it but has not answered once the marker is past
+   * an object that does not implement the begun answers (a previous build, which will not answer
+   * until it is upgraded), or an object that has them but has not answered once the marker is past
    * RUN_CREATION_UNANSWERED_MS. A `left` marker is kept and its row stays as it is until that object
    * answers; the alarm stops asking for it, and a later creation's probe looks again.
    *
-   * An unknown is never released: the first prompt may already have committed — the begin deadline
-   * stops a late first submission, not one that landed before the object went quiet — and releasing
-   * the row would let the sender's retry start a second run and submit the body again. Only an
-   * explicit "not begun" releases. A younger not-begun marker is left until the window and one stall
-   * have passed: between the record and the begin the creation may still be in flight. The marker's
-   * time is its own, from the `session-origin` record written with it, on `owner`'s clock; past that
-   * window any creation that could still begin has given up (the creating path checks both).
+   * An unknown is never released: the first prompt may already have committed, and releasing the row
+   * would let the sender's retry start a second run and submit the body again. Only an explicit
+   * "nothing stored and nothing submitted" releases. The marker's time is its own, from the
+   * `session-origin` record written with it, on `owner`'s clock.
    */
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
@@ -18539,23 +18924,38 @@ export class Agent extends DurableObject<Env> {
 
     if (answered === undefined) return "left";
 
-    // A creation whose session recorded that `owner` committed it admitted its first prompt: it is
-    // published and kept, and the marker goes, so a sender's retry is a duplicate and submits
-    // nothing. No origin read on that path.
-    const answer = await this.runSessionBegun(
-      answered,
-      `automation:${run.automationId}:${run.runKey}`,
-    );
+    const requestId = `automation:${run.automationId}:${run.runKey}`;
+    const state = await this.automationState(run.automationId);
+    const row = state?.runs.find((entry) => entry.key === run.runKey);
+
+    // A rooted row: only a running one may begin. A prompt already committed is published (the body
+    // ran); a stored copy is left exactly where it is — never begun for a run nothing can list, never
+    // released.
+    if (row?.status !== "running") {
+      const begun = await this.runSessionBegun(answered, requestId);
+
+      if (!("unknown" in begun) && begun.begun) {
+        await this.publishRemote(answered);
+        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+        return "settled";
+      }
+
+      return "left";
+    }
+
+    const answer = await this.runCreationAnswer(answered, requestId);
 
     if ("unknown" in answer) {
       const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
       const age = origin === undefined ? undefined : Date.now() - origin.at;
 
       // Never released on an unknown: the prompt may already be committed, and a retry must not run
-      // the body a second time. Only an explicit "not begun" releases. A method the object does not
-      // have is a previous build: it cannot answer until it is upgraded, so it is left at once (not
-      // counted; a later creation's probe looks again). An object that has the method but did not
-      // answer may be transiently wedged, so it is asked until the unanswered bound and left then.
+      // the body a second time. Only an explicit "nothing stored and nothing submitted" releases. A
+      // method the object does not have is a previous build: it cannot answer until it is upgraded,
+      // so it is left at once (not counted; a later creation's probe looks again). An object that
+      // has the method but did not answer may be transiently wedged, so it is asked until the
+      // unanswered bound and left then.
       if (answer.unknown === "unreachable" && age !== undefined && age < RUN_CREATION_UNANSWERED_MS)
         return "open";
 
@@ -18571,7 +18971,11 @@ export class Agent extends DurableObject<Env> {
       return "left";
     }
 
-    if (answer.begun) {
+    if ("begun" in answer) {
+      // The row must name this session before anything lists it: a creation that died before its
+      // record is finished by the normal repair path, which records it first.
+      if (row.publicId !== publicId) return "open";
+
       await this.publishRemote(answered);
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
@@ -18586,15 +18990,12 @@ export class Agent extends DurableObject<Env> {
     )
       return "open";
 
-    // Past the window and one stall no creation that could still begin is left: settle the row and
-    // drop the marker.
+    // Past the window and one stall no creation that could still begin is left, and the object says
+    // nothing is stored and nothing was submitted: settle the row and drop the marker.
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
 
     if (!published) {
-      const state = await this.automationState(run.automationId);
-      const row = state?.runs.find((entry) => entry.key === run.runKey);
-
-      if (row?.status === "running")
+      if (row.status === "running")
         await this.harness.commit(
           (tx) => failRun(tx, run.automationId, run.runKey, row.trigger, error, Date.now()),
           BACKGROUND_CONTEXT,

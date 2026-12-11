@@ -24,7 +24,9 @@ import {
   RUN_CREATION_STALL_MS,
   RUN_CREATION_UNANSWERED_MS,
   RUN_CREATION_WINDOW_MS,
+  type AdoptInput,
   type BeginInput,
+  type RunBeginConfig,
 } from "../src/agent";
 import { READ_ONLY_TOOLS } from "../src/workspace";
 
@@ -1439,22 +1441,18 @@ it("never begins a webhook creation that stalled past its limit, and runs its bo
     "delivery-stalled",
   );
 
-  expect(stalled).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
-  expect(requests).toEqual([]);
+  // The body was stored with the adoption before the slow record commit, so the delivery is
+  // accepted; the stored begin ignores the inline limit, because the body is already durable.
+  expect(stalled.status).toBe(202);
+  expect(stalled.sessionId).toBeDefined();
 
   const [claimed] = await runsOf(created.id);
 
-  // The claim, its row and its marker are exactly as the creation left them: nothing admitted the
-  // body, and the repair will release them only once the marker is old enough.
-  expect(claimed).toMatchObject({ status: "running" });
-  expect(claimed?.sessionId).toHaveLength(16);
-  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
-    1,
-  );
+  expect(claimed?.sessionId).toBe(stalled.sessionId);
 
   await restoreCommit(commit);
 
-  // The sender's retry carries the body: it finishes the same creation, and the body runs once.
+  // The sender's retry carries the same body: it is the delivery's duplicate, and the body runs once.
   const retried = await deliver(
     created.id,
     secret,
@@ -1469,8 +1467,13 @@ it("never begins a webhook creation that stalled past its limit, and runs its bo
     .toBe("succeeded");
 
   expect(requests).toHaveLength(1);
-  expect((await runsOf(created.id))[0]?.sessionId).toBe(claimed?.sessionId);
-  expect((await transcript(claimed!.sessionId!)).split("the stalled body").length - 1).toBe(1);
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(stalled.sessionId);
+  expect((await transcript(stalled.sessionId!)).split("the stalled body").length - 1).toBe(1);
+  expect(
+    (await keysOf(sessionObjectNameOf(stalled.sessionId!))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toEqual([]);
 }, 90_000);
 
 it("starts a manual run and a scheduled fire whose creation outlasts the webhook limit", async () => {
@@ -1567,7 +1570,7 @@ it("keeps the alarm coming back for a young webhook marker until its repair may 
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 90_000);
 
-it("keeps a stalled delivery's claim live past the grace for every kind of next admission", async () => {
+it("accepts a stalled delivery once its body is stored, and keeps its claim live for every next admission", async () => {
   let now = Date.UTC(2032, 2, 1, 0, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1575,7 +1578,11 @@ it("keeps a stalled delivery's claim live past the grace for every kind of next 
   // Signed in at the simulated time, so the login outlives the fire.
   await connect();
 
-  const requests = model(() => answer("Ran"));
+  // The first delivery's run never answers, so its claim is still live while the later admissions
+  // look at it; the second delivery's run answers normally.
+  const requests = model((body, request) =>
+    body.includes("delivery b body") ? answer("Ran b") : hang(request),
+  );
 
   await switchOn();
 
@@ -1592,9 +1599,12 @@ it("keeps a stalled delivery's claim live past the grace for every kind of next 
     now += RUN_CREATION_STALL_MS + 1_000;
   });
 
+  // The record commit takes the creation past the stall, but the body was stored with the adoption
+  // first: the delivery is accepted, not answered with a retry.
   const stalled = await deliver(created.id, secret, '{"issue":"delivery a body"}', "delivery-a");
 
-  expect(stalled).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+  expect(stalled.status).toBe(202);
+  expect(stalled.sessionId).toBeDefined();
 
   await restoreCommit(commit);
 
@@ -1604,11 +1614,9 @@ it("keeps a stalled delivery's claim live past the grace for every kind of next 
   if (id === undefined) throw new Error("the stalled creation recorded no session");
 
   expect(a).toMatchObject({ status: "running" });
-  expect(requests).toEqual([]);
 
-  // Past the 60 s grace its adopted session answers idle; its creation's marker is open, so it is
-  // still being created. A manual run, the runAt fire and another delivery all see it live: none may
-  // settle its row (which would keep the id) while its body has not been admitted.
+  // Past the 60 s grace its adopted session answers idle while its first turn runs; its body was
+  // admitted, so a manual run and the runAt fire see it live and do not start beside it.
   now = Date.UTC(2032, 2, 1, 0, 1, 10);
 
   const manual = await runByHand(created.id);
@@ -1636,35 +1644,15 @@ it("keeps a stalled delivery's claim live past the grace for every kind of next 
 
   expect(still).toMatchObject({ status: "running" });
 
-  // The repair may release it once the window and one stall have passed: the row fails with no id,
-  // and the delivery's own retry then starts the run its body belongs to, exactly once.
-  now = Date.UTC(2032, 2, 1, 0, 4, 0);
-
-  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 0,
-    more: false,
-  });
-
-  const [released] = (await runsOf(created.id)).filter((run) => run.status === "failed");
-
-  expect(released).toMatchObject({ status: "failed" });
-  expect(released?.sessionId).toBeUndefined();
-
+  // The delivery's own retry carries the same body: it is a duplicate of the run already admitted,
+  // and submits nothing more.
   const retried = await deliver(created.id, secret, '{"issue":"delivery a body"}', "delivery-a");
 
-  expect(retried.status).toBe(202);
-  expect(retried.sessionId).not.toBe(id);
-
-  await expect
-    .poll(
-      async () =>
-        (await runsOf(created.id)).find((run) => run.sessionId === retried.sessionId)?.status,
-      { timeout: 20_000 },
-    )
-    .toBe("succeeded");
+  expect(retried.status).toBe(200);
+  expect(retried.sessionId).toBe(id);
 
   expect(requests).toHaveLength(2);
-  expect((await transcript(retried.sessionId!)).split("delivery a body").length - 1).toBe(1);
+  expect((await transcript(id)).split("delivery a body").length - 1).toBe(1);
 }, 120_000);
 
 it("refuses a webhook begin whose commit lands past the creation deadline, and runs the body once later", async () => {
@@ -1680,6 +1668,18 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
 
   const created = await create({ name: "Late begin", prompt: "Triage", webhook: true });
   const secret = secretOf(created.webhookPath!);
+
+  // An object of the previous build: it ignores the hand-off and answers without `pending`, so this
+  // creation keeps the inline begin and the deadline that guards it.
+  const realAdopt = Agent.prototype.adopt;
+  const older = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    const { pendingBegin: _pending, ...previous } = input;
+
+    return realAdopt.call(this, previous);
+  });
 
   const commit = await slowCreation(() => {
     now += RUN_CREATION_STALL_MS + 1_000;
@@ -1707,7 +1707,8 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
     this: Agent,
     input: BeginInput,
   ) {
-    if (input.kind === "automation" && input.deadline === lateDeadline) now = lateDeadline + 60_000;
+    if (input.kind === "automation" && "deadline" in input && input.deadline === lateDeadline)
+      now = lateDeadline + 60_000;
 
     return realBegin.call(this, input);
   });
@@ -1752,9 +1753,10 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
   expect((await transcript(retried.sessionId!)).split("late body").length - 1).toBe(1);
 
   begin.mockRestore();
+  older.mockRestore();
 }, 120_000);
 
-it("keeps a wedged creation's claim and stops the alarm at the bound, then releases it when the object answers", async () => {
+it("keeps a wedged creation's stored body and stops the alarm at the bound, then runs it once when the object answers", async () => {
   let now = Date.UTC(2032, 4, 1, 0, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1768,16 +1770,24 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
   const created = await create({ name: "Wedged", prompt: "Triage", webhook: true });
   const secret = secretOf(created.webhookPath!);
 
-  const commit = await slowCreation(() => {
-    now += RUN_CREATION_STALL_MS + 1_000;
+  // The first begin fails after the body was stored with the adoption: the delivery is accepted,
+  // and the copy stays with its marker for the repair to admit.
+  const realBegin = Agent.prototype.begin;
+  const broken = vi.spyOn(Agent.prototype, "begin").mockImplementation(function (
+    this: Agent,
+    input: BeginInput,
+  ) {
+    if (input.kind === "automation" && "stored" in input && input.stored === true)
+      throw new Error("the first begin failed");
+
+    return realBegin.call(this, input);
   });
 
-  expect(await deliver(created.id, secret, '{"issue":"wedged body"}', "delivery-wedged")).toEqual({
-    status: 503,
-    error: "This delivery has not run yet; retry it",
-  });
+  const accepted = await deliver(created.id, secret, '{"issue":"wedged body"}', "delivery-wedged");
 
-  await restoreCommit(commit);
+  expect(accepted.status).toBe(202);
+
+  broken.mockRestore();
 
   const [claimed] = await runsOf(created.id);
   const id = claimed?.sessionId;
@@ -1786,7 +1796,7 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
 
   // The object has the method but never answers it: a plain TypeError from inside it, not the
   // runtime's "does not implement" rejection.
-  const wedged = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+  const wedged = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
     throw new TypeError("this object cannot answer");
   });
 
@@ -1798,8 +1808,8 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
   expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeDefined();
 
-  // Four windows on, the object has still not answered: the prompt may already be committed, so the
-  // claim is kept — releasing it would let the delivery's retry run the body again. The pass stops
+  // Four windows on, the object has still not answered: its stored copy and the marker are kept —
+  // the body is durable and releasing it would let the delivery's retry run it again. The pass stops
   // counting the marker, so the alarm stops asking.
   now = Date.UTC(2032, 4, 1, 0, 10, 1);
 
@@ -1809,6 +1819,9 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
     1,
   );
+  expect(
+    (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+  ).toHaveLength(1);
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
 
   // The row is still the claim: a manual run does not start beside it.
@@ -1816,8 +1829,8 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
 
   expect(busy.body).toMatchObject({ error: "This automation is already running" });
 
-  // When the object answers at last (a deploy, a restart) the normal window releases it: the prompt
-  // never began, so the row fails with no id and a manual run starts normally.
+  // When the object answers at last, the repair admits the stored body: the same session, one turn,
+  // and the row settles from its facts.
   wedged.mockRestore();
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
@@ -1825,20 +1838,13 @@ it("keeps a wedged creation's claim and stops the alarm at the bound, then relea
     more: false,
   });
 
-  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
-  expect((await runsOf(created.id))[0]?.sessionId).toBeUndefined();
-
-  const manual = await runByHand(created.id);
-
-  expect(manual.status).toBe(202);
-
   await expect
-    .poll(async () => (await runsOf(created.id)).find((run) => run.trigger === "manual")?.status, {
-      timeout: 20_000,
-    })
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
     .toBe("succeeded");
 
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(id);
   expect(requests).toHaveLength(1);
+  expect((await transcript(id)).split("wedged body").length - 1).toBe(1);
 }, 120_000);
 
 it("never releases a begun creation, even past the unanswered bound", async () => {
@@ -2257,7 +2263,7 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
   // An object that has the method but does not answer (an RPC fault): the repair releases nothing,
   // settles nothing, leaves the marker — and counts it as unfinished, so the alarm comes back to ask
   // again until the unanswered bound.
-  const unreachable = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+  const unreachable = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
     throw new Error("this object cannot say");
   });
 
@@ -2596,3 +2602,314 @@ it("settles an answered run whose end was lost to a restart, from the conversati
   expect(own.row).toEqual({ status: "succeeded", summary: "The summary both sides keep" });
   expect(own.after).toEqual(own.row);
 }, 150_000);
+
+/** An object's stub and name for a freshly minted public id, without `owner`'s creation path. */
+function objectFor(publicId: string) {
+  const name = sessionObjectNameOf(publicId as Parameters<typeof sessionObjectNameOf>[0]);
+
+  return { name, stub: env.AGENT.getByName(name) };
+}
+
+/** A new public id, in the shape the session objects are named with. */
+const minted = () => asPublicId(crypto.randomUUID().replaceAll("-", "").slice(0, 16));
+
+/** A run's begin config, for an object called without `owner`'s creation path. */
+function runConfig(automationId: string): RunBeginConfig {
+  return {
+    keepsAskOwner: true,
+    start: { spawned: false },
+    title: "Old owner",
+    run: { automationId, name: "Old owner", trigger: "webhook", mcpServers: [] },
+    meta: { createdAt: Date.now() },
+  };
+}
+
+it("an old owner's inline automation begin writes no stored copy, and submits once", async () => {
+  model(() => answer("Old owner run"));
+
+  const publicId = minted();
+  const { name, stub } = objectFor(publicId);
+  const spawnKey = crypto.randomUUID();
+  const adopted = await stub.adopt({ publicId, spawnKey, model: MODEL });
+
+  if ("error" in adopted) throw new Error(adopted.error);
+
+  const automationId = crypto.randomUUID();
+  const requestId = `automation:${automationId}:webhook:delivery-old`;
+  const begin = {
+    kind: "automation" as const,
+    spawnKey,
+    requestId,
+    prompt: "OLD OWNER BODY",
+    config: runConfig(automationId),
+  };
+
+  expect(await stub.begin(begin)).toEqual({ ok: true, publicId });
+
+  // The object of this build accepted the previous build's shape: no hand-off was written, so no
+  // stored copy exists to leak, and the prompt went in through the inline path.
+  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toEqual([]);
+
+  const committed = await runInDurableObject(stub, (agent) => {
+    const conversation = agent["adopted"]?.conversation;
+
+    if (conversation === undefined) throw new Error("the object adopted no conversation");
+
+    return agent["harness"].commit(
+      (tx) => tx.submissionByRequest(conversation, requestId),
+      BACKGROUND_CONTEXT,
+    );
+  });
+
+  expect(committed).toBeDefined();
+
+  // A repeat of the begin is the same request id: one submission, no second turn.
+  expect(await stub.begin(begin)).toEqual({ ok: true, publicId });
+}, 60_000);
+
+/** Crash a webhook creation at one step, returning the function that puts the real path back. */
+async function crashWebhookAt(step: "after-adopt" | "after-record" | "after-begin") {
+  return await runInDurableObject(owner(), (agent) => {
+    const harness = agent["harness"];
+    const realCommit = harness.commit.bind(harness);
+    const realPublish = agent["publishRemote"];
+
+    if (step === "after-begin") {
+      agent["publishRemote"] = async () => {
+        throw new Error("crash after begin");
+      };
+
+      return () => {
+        agent["publishRemote"] = realPublish;
+      };
+    }
+
+    harness.commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+      if (String(work).includes("recordRunSession")) {
+        if (step === "after-adopt") throw new Error("crash after adopt");
+
+        await realCommit(work, context);
+
+        throw new Error("crash after record");
+      }
+
+      return realCommit(work, context);
+    };
+
+    return () => {
+      harness.commit = realCommit;
+    };
+  });
+}
+
+it("a sender that never retries is finished after a crash at any step, with one submission", async () => {
+  for (const step of ["after-adopt", "after-record", "after-begin"] as const) {
+    const requests = model(() => answer(`One ${step}`));
+
+    await switchOn();
+
+    const created = await create({ name: `Never ${step}`, prompt: `Triage ${step}`, webhook: true });
+    const secret = secretOf(created.webhookPath!);
+    const token = `never-${step}-body`;
+    const delivery = `delivery-never-${step}`;
+
+    const restore = await crashWebhookAt(step);
+    const delivered = await deliverThatMayCrash(created.id, secret, `{"issue":"${token}"}`, delivery);
+
+    await restore();
+
+    // The delivery is safe once the row records the session: it answers 2xx and a retry still
+    // submits nothing. Before that (the adopt step), it answers 503 — but its body is already in the
+    // object, and the sender never retrying still leaves the repair able to finish it.
+    if (step !== "after-adopt") expect([200, 202]).toContain(delivered?.status);
+    else expect(delivered?.status).toBe(503);
+
+    if (step !== "after-adopt") {
+      const before = await runsOf(created.id);
+      const id = before[0]?.sessionId;
+
+      const retried = await deliver(created.id, secret, `{"issue":"${token}"}`, delivery);
+
+      expect(retried).toEqual({ status: 200, sessionId: id });
+    }
+
+    // No sender retry for the 503 path: the repair alone finishes the creation from the stored copy.
+    await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]());
+
+    await expect
+      .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+      .toBe("succeeded");
+
+    const [row] = await runsOf(created.id);
+    const id = row?.sessionId;
+
+    if (id === undefined) throw new Error(`the ${step} crash left no session id`);
+
+    expect(requests).toHaveLength(1);
+    expect((await transcript(id)).split(token).length - 1).toBe(1);
+    expect(
+      (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+    ).toEqual([]);
+
+    const again = await deliver(created.id, secret, `{"issue":"${token}"}`, delivery);
+
+    expect(again).toEqual({ status: 200, sessionId: id });
+    expect(requests).toHaveLength(1);
+
+    await abortAllDurableObjects();
+  }
+}, 180_000);
+
+it("keeps a stored body and never begins it when the automation is deleted after its adoption", async () => {
+  const requests = model(() => answer("Deleted automation"));
+
+  await switchOn();
+
+  const created = await create({ name: "Deleted", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // The stored begin fails after the adoption and record: the body stays in the object with its
+  // marker, and no failed path releases it.
+  const realBegin = Agent.prototype.begin;
+  const broken = vi.spyOn(Agent.prototype, "begin").mockImplementation(function (
+    this: Agent,
+    input: BeginInput,
+  ) {
+    if (input.kind === "automation" && "stored" in input && input.stored === true)
+      throw new Error("the first begin failed");
+
+    return realBegin.call(this, input);
+  });
+
+  const accepted = await deliver(created.id, secret, '{"issue":"orphan body"}', "delivery-orphan");
+
+  expect(accepted.status).toBe(202);
+
+  broken.mockRestore();
+
+  const [row] = await runsOf(created.id);
+  const id = row?.sessionId;
+
+  if (id === undefined) throw new Error("the crash left no session");
+
+  const name = sessionObjectNameOf(id);
+  const marker = `create-open:run:${created.id}:webhook:delivery-orphan`;
+
+  expect(await stored("owner", marker)).toBe(id);
+  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toHaveLength(1);
+
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  // Nothing can list a run of an automation that is gone: the repair never begins the stored body
+  // (no row would settle it) and never releases it — the copy and its marker stay.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect(await stored("owner", marker)).toBe(id);
+  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toHaveLength(1);
+  expect(requests).toHaveLength(0);
+}, 90_000);
+
+it("does not release a stalled creation's id while its begin can still land", async () => {
+  let now = Date.UTC(2032, 6, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Landed once"));
+
+  await switchOn();
+
+  const created = await create({ name: "No release", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-late-race";
+  const marker = `create-open:run:${created.id}:webhook:${delivery}`;
+
+  // Hold every stored begin in flight: the row is recorded, the marker is open, and the body's turn
+  // has not been submitted yet. A second (the failed path's) call parks too, so the test can look at
+  // the row while both are in flight.
+  let release: () => void = () => {};
+  let parkedCalls = 0;
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const realBegin = Agent.prototype.begin;
+  const parked = vi.spyOn(Agent.prototype, "begin").mockImplementation(async function (
+    this: Agent,
+    input: BeginInput,
+  ) {
+    if (input.kind === "automation" && "stored" in input && input.stored === true) {
+      parkedCalls += 1;
+      await held;
+    }
+
+    return realBegin.call(this, input);
+  });
+
+  const inFlight = deliver(created.id, secret, '{"issue":"late race body"}', delivery);
+
+  // Wait until the row records the session, while the begin is still parked.
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.sessionId, { timeout: 10_000 })
+    .toBeDefined();
+
+  const [row] = await runsOf(created.id);
+  const id = row?.sessionId;
+
+  if (id === undefined) throw new Error("the row recorded no session");
+
+  // The failed path finds a creation that can still begin: it must not release the id, settle the
+  // row, or drop the marker. (On cb5617c this returned "released" and deleted the id.) It parks on
+  // the same stored begin, so it is started without awaiting.
+  const releasing = runInDurableObject(owner(), (agent) =>
+    agent["releaseRun"](created.id, `webhook:${delivery}`),
+  );
+
+  await expect.poll(() => parkedCalls, { timeout: 10_000 }).toBe(2);
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
+  expect(await stored("owner", marker)).toBe(id);
+
+  // The stored copy has the rendered prompt (the delivery's body is part of it) and no secret: the
+  // automation's webhook secret is never in the run's object.
+  const copy = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(id)),
+    async (_, state) => {
+      const pending = [...(await state.storage.list()).entries()].filter(([key]) =>
+        key.startsWith("pending-begin:"),
+      );
+
+      return pending.map(([, value]) => value);
+    },
+  );
+
+  expect(copy).toHaveLength(1);
+  expect(JSON.stringify(copy)).toContain("late race body");
+  expect(JSON.stringify(copy)).not.toContain(secret);
+  expect(JSON.stringify(copy)).not.toContain("webhookSecret");
+
+  release();
+
+  const outcome = await releasing;
+
+  expect(outcome).not.toBe("released");
+
+  const answered = await inFlight;
+
+  expect([200, 202]).toContain(answered.status);
+
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(id);
+  expect(requests).toHaveLength(1);
+  expect((await transcript(id)).split("late race body").length - 1).toBe(1);
+
+  parked.mockRestore();
+}, 120_000);

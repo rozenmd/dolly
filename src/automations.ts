@@ -912,7 +912,10 @@ export type AutomationObjectRuns = {
    * admitted its first prompt (it is published, the row and id stay, and the sender's retry is a
    * duplicate), `unknown` when the object cannot say — and then nothing may be settled or released.
    */
-  abandon: (automationId: string, runKey: string) => Promise<"released" | "kept" | "unknown">;
+  abandon: (
+    automationId: string,
+    runKey: string,
+  ) => Promise<"released" | "kept" | "unknown" | "open">;
   /**
    * Whether the session behind `publicId` is still running, or undefined when its object cannot be
    * asked. One status read, paid only for a run that may have outlived its row.

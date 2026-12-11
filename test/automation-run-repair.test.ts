@@ -528,7 +528,7 @@ it("releases nothing while the run's object cannot answer, and finishes it on a 
   // An object that cannot say whether the prompt was admitted: an RPC fault, or one still on a build
   // that cannot answer. Nothing may be released on an unknown — and the pass reports the marker as
   // unfinished, so the alarm comes back to ask again.
-  const unreachable = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+  const unreachable = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
     throw new Error("this object cannot answer");
   });
 
@@ -613,7 +613,10 @@ it("releases nothing when the run's object predates sessionBegun and the call is
   // reject a promise nobody awaits (`getDurableObjectRPCProperty`), which is a test artefact and not
   // what a previous build's object answers, so the missing call is modelled the way the runtime
   // answers one: the call itself rejects, with a TypeError.
-  const older = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+  const older = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
+    throw new TypeError('The RPC receiver does not implement the method "finishStoredBegin".');
+  });
+  const olderBegun = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
     throw new TypeError('The RPC receiver does not implement the method "sessionBegun".');
   });
 
@@ -637,6 +640,9 @@ it("releases nothing when the run's object predates sessionBegun and the call is
 
     // The current runtime's wording too, without "the method": the same rejection, read the same way.
     older.mockImplementation(async () => {
+      throw new TypeError('The RPC receiver does not implement "finishStoredBegin".');
+    });
+    olderBegun.mockImplementation(async () => {
       throw new TypeError('The RPC receiver does not implement "sessionBegun".');
     });
 
@@ -965,7 +971,7 @@ it("asks nothing and writes none of an own-object run's keys with the automation
 
   await switchOff();
 
-  const begun = vi.spyOn(Agent.prototype, "sessionBegun");
+  const begun = vi.spyOn(Agent.prototype, "finishStoredBegin");
   const spies = await countStorage();
 
   const automation = await create({ name: "Switch off", prompt: "Do the thing" });
@@ -1009,9 +1015,9 @@ it("asks nothing and writes none of an own-object run's keys with the automation
 
   crash.mockRestore();
 
-  // The control's crash never began its session, and its marker is young: the repair asks the object
-  // through the same spy, releases nothing, and reports the marker unfinished.
-  expect(await repair()).toEqual({ unfinished: 1, more: false });
+  // The control's crash left its stored body with its marker: the repair asks the object through the
+  // same spy and admits it, so the marker is finished rather than left open.
+  expect(await repair()).toEqual({ unfinished: 0, more: false });
   expect(begun).toHaveBeenCalled();
 }, 60_000);
 
