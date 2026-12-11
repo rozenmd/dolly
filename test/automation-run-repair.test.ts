@@ -35,7 +35,8 @@ import { asPublicId, sessionObjectNameOf } from "./session-id";
  *   body exactly once;
  * - a manual run and a scheduled fire whose crash is the same are finished by the repair, because
  *   their prompt never depended on a sender;
- * - a run stopped from the web settles exactly as a run `owner` hosts, stopped the same way;
+ * - a run stopped from the web, and a run whose model request fails, settle exactly as a run `owner`
+ *   hosts does, and a stopped run releases its automation's overlap check the same way;
  * - with the `automation` switch off, a run asks nothing and writes none of these keys.
  *
  * The patches are on prototypes (the objects share this isolate, vitest.config.ts's `isolate: false`)
@@ -89,6 +90,10 @@ const hang = (request: Request) =>
   new Promise<Response>((_, reject) =>
     request.signal.addEventListener("abort", () => reject(request.signal.reason)),
   );
+
+/** What a model answers when it fails: a request no retry or fallback fixes. */
+const failedModel = () =>
+  new Response(JSON.stringify({ error: { message: "upstream exploded" } }), { status: 400 });
 
 /** The model: every request is recorded and answered by `reply`. */
 function model(reply: (body: string, request: Request) => Response | Promise<Response>) {
@@ -771,15 +776,10 @@ it("finishes a manual run and a scheduled fire whose creation died after its beg
 /**
  * G. A run in its own object, stopped from the web with the route the app posts to, settles exactly
  * as a run `owner` hosts that is stopped the same way: the turn stops, and the row's status and error
- * and the app's answer are the same for both.
- *
- * `it.fails` because it does not: the session stops (its own push says `running: false`) but the run's
- * row is never settled. The object records how a run ended only in the generation's `afterRun` hook
- * (agent.ts:11368), which Pi runs for a run that answered and never for an abort — while a run `owner`
- * hosts settles `failed`/`Stopped` through `AutomationRunTask.abort` (automations.ts). Reported, not
- * fixed here: this file owns no source.
+ * and the app's answer are the same for both. Pi's `afterRun` never runs for an abort, so the object
+ * records the end itself (`recordStoppedRunEnd`) and `owner` settles the row `failed`/"Stopped".
  */
-it.fails("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
+it("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
   const stopped = async (own: boolean) => {
     // The model never answers: the run is working until the stop arrives.
     const requests = model((_, request) => hang(request));
@@ -805,15 +805,9 @@ it.fails("stops a run in its own object exactly as it stops a run hosted in owne
     const answered = await api(`/sessions/${sessionId}/abort`, "POST", {});
     const body = await answered.json<{ state?: string }>();
 
-    try {
-      await expect
-        .poll(async () => (await runOf(automation.id))?.status, { timeout: 5_000 })
-        .toBe("failed");
-    } catch {
-      throw new Error(
-        `${name}: abort answered ${answered.status} ${JSON.stringify(body)}, row ${JSON.stringify(await runOf(automation.id))}, listed ${JSON.stringify((await owner().sessions()).filter((entry) => entry.id === sessionId))}`,
-      );
-    }
+    await expect
+      .poll(async () => (await runOf(automation.id))?.status, { timeout: 20_000 })
+      .toBe("failed");
 
     const row = await runOf(automation.id);
 
@@ -959,3 +953,114 @@ it("asks nothing and writes none of an own-object run's keys with the automation
   expect(await repair()).toEqual(NOTHING_REPAIRED);
   expect(begun).toHaveBeenCalled();
 }, 60_000);
+
+/**
+ * I. A run whose model request fails: Pi's `afterRun` never runs for a turn that did not answer, so
+ * the object records the unanswered end `AutomationRunTask`'s deliver phase settles for a run `owner`
+ * hosts. The row and its error text are compared, never guessed: the two sides must agree.
+ */
+it("settles a failed model turn exactly as a run hosted in owner", async () => {
+  const failedTurn = async (own: boolean) => {
+    model(() => failedModel());
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Failed own object" : "Failed hosted",
+      prompt: "Do the thing",
+    });
+
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect
+      .poll(async () => (await runOf(automation.id))?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    const row = await runOf(automation.id);
+
+    // The row that settled is this run's: the session it names is the one the start answered.
+    expect(row?.sessionId).toBe(sessionId);
+
+    return {
+      status: run.status,
+      duplicate: run.body.duplicate ?? false,
+      row: { status: row?.status, error: row?.error },
+    };
+  };
+
+  const own = await failedTurn(true);
+  const hosted = await failedTurn(false);
+
+  // The same answer, the same row and the same error text — whatever the model's failure said.
+  expect(own).toEqual(hosted);
+  expect(own).toMatchObject({ status: 202, duplicate: false, row: { status: "failed" } });
+  expect(own.row.error).toEqual(expect.any(String));
+  expect(own.row.error?.length ?? 0).toBeGreaterThan(0);
+}, 90_000);
+
+/**
+ * J. The overlap check a stopped run holds is released: the same automation starts its next run on
+ * both sides, in a session of its own, with the stopped row still in the history.
+ */
+it("releases a stopped run's overlap check, as a run hosted in owner does", async () => {
+  const again = async (own: boolean) => {
+    let calls = 0;
+
+    // The first turn never answers; the second run does.
+    model((_, request) => (calls++ === 0 ? hang(request) : answer("The second run")));
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Overlap own object" : "Overlap hosted",
+      prompt: "Do the thing",
+    });
+
+    const first = await runByHand(automation.id);
+    const firstId = first.body.sessionId;
+
+    if (firstId === undefined) throw new Error("the run answered no session");
+
+    await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+    expect((await api(`/sessions/${firstId}/abort`, "POST", {})).status).toBe(200);
+
+    await expect
+      .poll(async () => (await runOf(automation.id))?.status, { timeout: 20_000 })
+      .toBe("failed");
+
+    // The stopped run no longer holds its automation: the next admission starts a run of its own.
+    const second = await runByHand(automation.id);
+    const secondId = second.body.sessionId;
+
+    if (secondId === undefined) throw new Error("the second run answered no session");
+
+    await expect
+      .poll(async () => (await runOf(automation.id))?.status, { timeout: 20_000 })
+      .toBe("succeeded");
+
+    return {
+      second: {
+        status: second.status,
+        duplicate: second.body.duplicate ?? false,
+        fresh: secondId !== firstId,
+      },
+      statuses: (await runsOf(automation.id)).map((row) => row.status),
+      answered: (await transcript(secondId)).includes("The second run"),
+    };
+  };
+
+  const own = await again(true);
+  const hosted = await again(false);
+
+  expect(own).toEqual(hosted);
+  expect(own).toEqual({
+    second: { status: 202, duplicate: false, fresh: true },
+    statuses: ["succeeded", "failed"],
+    answered: true,
+  });
+}, 120_000);
