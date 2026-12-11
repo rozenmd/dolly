@@ -2454,6 +2454,7 @@ it("tells the PR once when a session in its own object is read-only, and sends i
 it("adds no storage operation or object RPC to a hand-off for a session owner hosts", async () => {
   // The deployed state: no session has a home, so the setting is off and every session is here.
   const id = await opener();
+
   const conversation = String(
     await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
       state.storage.get<number>(`session:${id}`),
@@ -2486,6 +2487,7 @@ it("adds no storage operation or object RPC to a hand-off for a session owner ho
     };
 
     const owner = await agent["pullOwner"](repository, 8);
+
     const decision = {
       reads: get.mock.calls.map((call) => call[0]),
       put: put.mock.calls.length,

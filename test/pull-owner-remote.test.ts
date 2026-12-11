@@ -1220,6 +1220,7 @@ it("nudges a parent in its own object through owner's records, once", async () =
 
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
   const nudge = `[Draft pull request watch] ${repository}#${number}`;
 
   // Ask up the ladder a pass at a time: the session rung nudges the grandchild in its own object,
@@ -1262,6 +1263,7 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
 
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
   const nudge = `[Draft pull request watch] ${repository}#${number}`;
 
   // The parent's object admits the message, then its answer is lost on the way back, as an object
