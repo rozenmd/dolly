@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { ChevronRightIcon } from "@heroicons/react/16/solid";
 import {
   ISSUE_STATUSES,
+  ISSUE_TRACKER_CHANGED,
   STATUS_TITLES,
   mergeIssues,
   projectChoices,
@@ -146,6 +147,16 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   const reloadRef = useRef(reload);
 
   reloadRef.current = reload;
+
+  useEffect(() => {
+    if (!connected) return;
+
+    const changed = () => setVersion((value) => value + 1);
+
+    window.addEventListener(ISSUE_TRACKER_CHANGED, changed);
+
+    return () => window.removeEventListener(ISSUE_TRACKER_CHANGED, changed);
+  }, [connected]);
 
   useEffect(() => {
     if (!connected || state.enabled !== true) return;

@@ -207,6 +207,14 @@ export async function readTrackerSetting(signal?: AbortSignal): Promise<boolean>
   return trackerSetting(await request("/settings/projects", undefined, signal));
 }
 
+/** Fired after the Settings switch writes: a mounted tracker reloads and drops older answers. */
+export const ISSUE_TRACKER_CHANGED = "dolly:issue-tracker-changed";
+
+/** Announce a switch write to any mounted tracker state. */
+export function announceTrackerSetting() {
+  window.dispatchEvent(new Event(ISSUE_TRACKER_CHANGED));
+}
+
 /** `PUT /api/settings/projects`, which answers the switch as the directory stored it. */
 export async function writeTrackerSetting(enabled: boolean): Promise<boolean> {
   return trackerSetting(await request("/settings/projects", { enabled }, undefined, "PUT"));
