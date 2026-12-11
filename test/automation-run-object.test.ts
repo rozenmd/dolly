@@ -21,8 +21,8 @@ import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
 import {
   Agent,
-  RUN_CREATION_ABANDON_MS,
   RUN_CREATION_STALL_MS,
+  RUN_CREATION_UNANSWERED_MS,
   RUN_CREATION_WINDOW_MS,
   type BeginInput,
 } from "../src/agent";
@@ -1754,7 +1754,7 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
   begin.mockRestore();
 }, 120_000);
 
-it("releases a wedged creation at the abandon bound, freeing the row for a manual run", async () => {
+it("keeps a wedged creation's claim and stops the alarm at the bound, then releases it when the object answers", async () => {
   let now = Date.UTC(2032, 4, 1, 0, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1784,12 +1784,13 @@ it("releases a wedged creation at the abandon bound, freeing the row for a manua
 
   if (id === undefined) throw new Error("the stalled creation recorded no session");
 
-  // The object has the method but never answers it: wedged, not slow.
+  // The object has the method but never answers it: a plain TypeError from inside it, not the
+  // runtime's "does not implement" rejection.
   const wedged = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
-    throw new Error("this object is wedged");
+    throw new TypeError("this object cannot answer");
   });
 
-  // The first pass past the window keeps asking: the marker is not old enough to abandon.
+  // The first pass past the window keeps asking: the marker is not old enough to leave.
   now = Date.UTC(2032, 4, 1, 0, 3, 31);
 
   await runDurableObjectAlarm(owner());
@@ -1797,20 +1798,36 @@ it("releases a wedged creation at the abandon bound, freeing the row for a manua
   expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeDefined();
 
-  // Four windows on, the object has still not answered: the creation is abandoned. The row fails
-  // with no id, the marker goes, and the alarm stops asking.
+  // Four windows on, the object has still not answered: the prompt may already be committed, so the
+  // claim is kept — releasing it would let the delivery's retry run the body again. The pass stops
+  // counting the marker, so the alarm stops asking.
   now = Date.UTC(2032, 4, 1, 0, 10, 1);
 
   await runDurableObjectAlarm(owner());
 
-  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
-  expect((await runsOf(created.id))[0]?.sessionId).toBeUndefined();
-  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
+    1,
+  );
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
 
+  // The row is still the claim: a manual run does not start beside it.
+  const busy = await runByHand(created.id);
+
+  expect(busy.body).toMatchObject({ error: "This automation is already running" });
+
+  // When the object answers at last (a deploy, a restart) the normal window releases it: the prompt
+  // never began, so the row fails with no id and a manual run starts normally.
   wedged.mockRestore();
 
-  // The row is free: a manual run of the same automation starts and answers normally.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
+  expect((await runsOf(created.id))[0]?.sessionId).toBeUndefined();
+
   const manual = await runByHand(created.id);
 
   expect(manual.status).toBe(202);
@@ -1822,9 +1839,9 @@ it("releases a wedged creation at the abandon bound, freeing the row for a manua
     .toBe("succeeded");
 
   expect(requests).toHaveLength(1);
-}, 90_000);
+}, 120_000);
 
-it("never releases a begun creation, even past the abandon bound", async () => {
+it("never releases a begun creation, even past the unanswered bound", async () => {
   model(() => answer("Admitted once"));
 
   await switchOn();
@@ -1848,7 +1865,7 @@ it("never releases a begun creation, even past the abandon bound", async () => {
 
   const start = Date.now();
 
-  vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_ABANDON_MS + 60_000);
+  vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_UNANSWERED_MS + 60_000);
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 0,
@@ -2237,17 +2254,12 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
 
   if (row?.sessionId === undefined) throw new Error("the run recorded no session");
 
-  // An object that cannot say whether the prompt was admitted (a previous build, an RPC fault): the
-  // repair releases nothing, settles nothing, leaves the marker for the next pass — and counts it as
-  // unfinished, so the alarm comes back to ask again.
-  await runInDurableObject(
-    env.AGENT.getByName(sessionObjectNameOf(publicIdOf(row.sessionId))),
-    (agent) => {
-      agent["sessionBegun"] = async () => {
-        throw new Error("this object cannot say");
-      };
-    },
-  );
+  // An object that has the method but does not answer (an RPC fault): the repair releases nothing,
+  // settles nothing, leaves the marker — and counts it as unfinished, so the alarm comes back to ask
+  // again until the unanswered bound.
+  const unreachable = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+    throw new Error("this object cannot say");
+  });
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 1,
@@ -2256,6 +2268,8 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
 
   expect((await runsOf(created.id))[0]).toMatchObject({ sessionId: row.sessionId });
   expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toHaveLength(1);
+
+  unreachable.mockRestore();
 }, 60_000);
 
 it("settles a failed model turn exactly as a run hosted in owner", async () => {

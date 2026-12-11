@@ -10,8 +10,8 @@ import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import {
   Agent,
-  RUN_CREATION_ABANDON_MS,
   RUN_CREATION_STALL_MS,
+  RUN_CREATION_UNANSWERED_MS,
   RUN_CREATION_WINDOW_MS,
 } from "../src/agent";
 import { homeKey } from "../src/session-home";
@@ -543,6 +543,22 @@ it("releases nothing while the run's object cannot answer, and finishes it on a 
   expect(await listedSessions("Cannot answer")).toEqual([]);
   expect(model.requests).toHaveLength(1);
 
+  // Past the unanswered bound, with the object still rejecting: the prompt may already be committed
+  // (it is, in this crash), so the claim is never released. The pass stops counting the marker, so
+  // the alarm stops asking, and every record stays exactly as the crash left it.
+  const start = Date.now();
+
+  vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_UNANSWERED_MS + 1_000);
+
+  expect(await repair()).toEqual({ unfinished: 0, more: false });
+  expect(await runOf(created.id)).toMatchObject(crashed);
+  expect(await stored("owner", marker)).toBe(publicId);
+  expect(await stored("owner", homeKey(publicId))).toBe(home);
+  expect(await stored("owner", sessionOriginKey(publicId))).toEqual(origin);
+  expect(await openMarkers()).toEqual([marker]);
+  expect(await listedSessions("Cannot answer")).toEqual([]);
+  expect(model.requests).toHaveLength(1);
+
   unreachable.mockRestore();
 
   // The next pass, with the object answering, finishes the same creation: one session, published,
@@ -598,7 +614,7 @@ it("releases nothing when the run's object predates sessionBegun and the call is
   // what a previous build's object answers, so the missing call is modelled the way the runtime
   // answers one: the call itself rejects, with a TypeError.
   const older = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
-    throw new TypeError("sessionBegun is not a function");
+    throw new TypeError('The RPC receiver does not implement the method "sessionBegun".');
   });
 
   const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
@@ -606,10 +622,11 @@ it("releases nothing when the run's object predates sessionBegun and the call is
   try {
     expect(await rejectedWith(stub.sessionBegun(requestId))).toBeInstanceOf(TypeError);
 
-    // `owner` reads that as an object that cannot say: the repair settles nothing and releases
-    // nothing, the marker stays for the next pass, and the pass reports it unfinished so the alarm
-    // comes back.
-    expect(await repair()).toEqual({ unfinished: 1, more: false });
+    // `owner` reads that as an object that cannot answer: the repair settles nothing and releases
+    // nothing. A method the object does not have cannot answer until it is upgraded, so the marker is
+    // left at once and counted for nobody — the alarm stops, and a later creation's probe looks
+    // again.
+    expect(await repair()).toEqual({ unfinished: 0, more: false });
 
     expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
     expect(await stored("owner", marker)).toBe(publicId);
@@ -618,13 +635,12 @@ it("releases nothing when the run's object predates sessionBegun and the call is
     expect(await listedSessions("Older build")).toEqual([]);
     expect(model.requests).toHaveLength(1);
 
-    // Past the abandon bound an object without the method is still never released on age: it is a
-    // build without the begin deadline, so a queued begin there could still admit the body. The row
-    // stays stuck until the object answers — but the pass stops counting the marker, so the alarm
-    // stops asking for ever.
+    // Past the unanswered bound an object without the method is still never released: it is a build
+    // without the begin deadline, so its prompt may already be committed. The row stays stuck until
+    // the object answers — but the pass stops counting the marker, so the alarm stops asking.
     const start = Date.now();
 
-    vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_ABANDON_MS + 1_000);
+    vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_UNANSWERED_MS + 1_000);
 
     expect(await repair()).toEqual({ unfinished: 0, more: false });
     expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });

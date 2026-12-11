@@ -2378,13 +2378,14 @@ export const RUN_CREATION_STALL_MS = 30_000;
 export const RUN_CREATION_WINDOW_MS = 120_000;
 
 /**
- * How old a run marker must be before a session object that has `sessionBegun` but never answers it
- * (wedged, not slow) is given up on as an abandoned creation: four creation windows, eight minutes.
- * Several windows past the begin deadline, so a begin still in flight for that object is one this
- * build refuses; an object on a build without the deadline is never released on age (see
- * `abandonAutomationRun`).
+ * How long the repair keeps asking a session object that never answers `sessionBegun` (wedged, not
+ * slow) before it leaves the marker alone: four creation windows, eight minutes. The marker is never
+ * released on that unknown — the first prompt may already have committed, and releasing would let a
+ * sender's retry run the body again — but past this age it stops being counted, so the alarm stops
+ * asking instead of waking every window for ever. A later create or an instance start probes the
+ * prefix again, and the row is released then if the object answers "not begun".
  */
-export const RUN_CREATION_ABANDON_MS = 4 * RUN_CREATION_WINDOW_MS;
+export const RUN_CREATION_UNANSWERED_MS = 4 * RUN_CREATION_WINDOW_MS;
 
 /**
  * How many `create:` claims one repair pass reads and finishes. A pass continues where the last one
@@ -10387,9 +10388,16 @@ export class Agent extends DurableObject<Env> {
         begun: await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId),
       };
     } catch (error) {
-      // The runtime rejects a method a previous build does not have with a TypeError (the repair
-      // test models it the same way); any other fault is an object that has it but did not answer.
-      return { unknown: error instanceof TypeError ? "unsupported" : "unreachable" };
+      // Only the runtime's own "does not implement" rejection means the method is absent (a previous
+      // build): the current text is `The RPC receiver does not implement "sessionBegun".`, and an
+      // older one says `does not implement the method "...".` A TypeError thrown from inside the
+      // method is an object that has it but did not answer, exactly like any other fault.
+      const missing =
+        error instanceof TypeError &&
+        (error.message.includes("does not implement the method") ||
+          error.message.includes('does not implement "'));
+
+      return { unknown: missing ? "unsupported" : "unreachable" };
     }
   }
 
@@ -17261,21 +17269,18 @@ export class Agent extends DurableObject<Env> {
    *
    * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
    * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
-   * or an object that reports `sessionBegun` missing (a build without the begin deadline) once the
-   * marker is past RUN_CREATION_ABANDON_MS. A `left` marker is kept and its row stays as it is until
-   * that object answers; the alarm stops asking for it.
+   * an object that does not implement `sessionBegun` (a previous build, which will not answer until
+   * it is upgraded), or an object that has it but has not answered once the marker is past
+   * RUN_CREATION_UNANSWERED_MS. A `left` marker is kept and its row stays as it is until that object
+   * answers; the alarm stops asking for it, and a later creation's probe looks again.
    *
-   * A younger marker is not this pass's to give up on: between the record that named the session and
-   * the begin, the creation may still be in flight, and releasing the row would let the sender's
-   * retry claim a second run whose body the first creation could still admit. The time is the
-   * marker's own, from the `session-origin` record written with it, on `owner`'s clock; past the
-   * window and one stall, any creation that could still begin has given up (the creating path checks
-   * both). An object that has `sessionBegun` but never answers it (wedged, not slow) is released at
-   * RUN_CREATION_ABANDON_MS instead: several windows past the 120 s begin deadline, so a begin still
-   * in flight for it is one this build refuses. An object that reports the method missing is a build
-   * without that deadline; its queued begin could still admit the body, so it is never released on
-   * age — the row stays stuck until the object answers (the next deploy), and the alarm stops asking
-   * once the marker is past the bound.
+   * An unknown is never released: the first prompt may already have committed — the begin deadline
+   * stops a late first submission, not one that landed before the object went quiet — and releasing
+   * the row would let the sender's retry start a second run and submit the body again. Only an
+   * explicit "not begun" releases. A younger not-begun marker is left until the window and one stall
+   * have passed: between the record and the begin the creation may still be in flight. The marker's
+   * time is its own, from the `session-origin` record written with it, on `owner`'s clock; past that
+   * window any creation that could still begin has given up (the creating path checks both).
    */
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
@@ -17298,37 +17303,43 @@ export class Agent extends DurableObject<Env> {
       const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
       const age = origin === undefined ? undefined : Date.now() - origin.at;
 
-      if (answer.unknown === "unsupported")
-        return age !== undefined && age >= RUN_CREATION_ABANDON_MS ? "left" : "open";
+      // Never released on an unknown: the prompt may already be committed, and a retry must not run
+      // the body a second time. Only an explicit "not begun" releases. A method the object does not
+      // have is a previous build: it cannot answer until it is upgraded, so it is left at once (not
+      // counted; a later creation's probe looks again). An object that has the method but did not
+      // answer may be transiently wedged, so it is asked until the unanswered bound and left then.
+      if (answer.unknown === "unreachable" && age !== undefined && age < RUN_CREATION_UNANSWERED_MS)
+        return "open";
 
-      if (age === undefined || age < RUN_CREATION_ABANDON_MS) return "open";
-
-      // A wedged object is given up on as abandoned: the run's sender gets a fresh run on its
-      // retry, and the row stops blocking it.
-      console.warn("automation_run_abandoned", {
-        event: "automation_run_abandoned",
+      console.warn("automation_run_unanswered", {
+        event: "automation_run_unanswered",
         automationId: run.automationId,
         runKey: run.runKey,
         publicId,
         age,
+        reason: answer.unknown,
       });
-    } else if (answer.begun) {
+
+      return "left";
+    }
+
+    if (answer.begun) {
       await this.publishRemote(answered);
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
       return "settled";
-    } else {
-      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
-
-      if (
-        origin === undefined ||
-        Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
-      )
-        return "open";
     }
 
-    // Past the window and one stall — or, for a wedged object, past the abandon bound — no creation
-    // that could still begin is left: settle the row and drop the marker.
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+
+    if (
+      origin === undefined ||
+      Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+    )
+      return "open";
+
+    // Past the window and one stall no creation that could still begin is left: settle the row and
+    // drop the marker.
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
 
     if (!published) {
