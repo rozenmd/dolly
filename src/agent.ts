@@ -68,7 +68,12 @@ import {
   type ChiefRecord,
 } from "./chief";
 import { orchestratorNote } from "./orchestrator";
-import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./child-report";
+import {
+  formatHandoffEvidence,
+  evidenceFromTranscript,
+  lastReply,
+  lastReplyTail,
+} from "./child-report";
 import { workerReportMessage } from "./child-report-message";
 import {
   REMOTE_CHILD_PLACEHOLDER,
@@ -677,6 +682,22 @@ function isHomedId(id: string) {
   const publicId = parsePublicId(id);
 
   return publicId !== undefined && isObjectSessionId(publicId);
+}
+
+/**
+ * Whether `id` has the shape of a session `owner` hosts as a conversation rather than one in an
+ * object of its own: a public id of the 12-character form `mintPublicId` is the only mint of (a
+ * legacy UUID is the same cohort), in its canonical case. Pure and in memory, so a status read
+ * refuses a bare conversation id without asking `owner` about a number it handed out itself.
+ *
+ * The complement is not `isHomedId`: an id that is neither — a decimal conversation id, a string
+ * of another length — names no session `owner` can be asked about by a session in an object of its
+ * own, because a conversation id is local to the object that minted it.
+ */
+function isHostedId(id: string) {
+  const publicId = parsePublicId(id);
+
+  return publicId !== undefined && !isObjectSessionId(publicId);
 }
 
 /** `task_status`'s transcript window, as the tool's own schema bounds it: 1 to 50 lines. */
@@ -2254,18 +2275,6 @@ const STOP_WINDOW_MS = 60_000;
 /** How much of a session's transcript one status read scans, newest first, for its evidence. */
 const EVIDENCE_SCAN_ENTRIES = 2_000;
 
-/** How much of a session's last answer `status` carries back to `owner`. */
-const ASSISTANT_TAIL_CHARS = 600;
-
-/** The end of a session's last answer, clipped, saying how much came before it. */
-function lastReplyTail(text: string) {
-  const trimmed = text.trim();
-
-  return trimmed.length <= ASSISTANT_TAIL_CHARS
-    ? trimmed
-    : `[… ${trimmed.length - ASSISTANT_TAIL_CHARS} earlier characters omitted …]\n${trimmed.slice(-ASSISTANT_TAIL_CHARS)}`;
-}
-
 /** Why a shell command an owner's message moved to the background returned early. */
 const SHELL_STEER_NOTE =
   "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
@@ -2828,13 +2837,43 @@ export class Agent extends DurableObject<Env> {
     homedPossible: (id) => this.homedPossible(id),
     homedTarget: (id) => this.homedTarget(id),
     // The same gate's shape half alone, which a session object can answer too: an id that cannot
-    // name a session in an object of its own must cost it no RPC to `owner` and no read.
-    homedId: (id) => isHomedId(id),
-    // `task_status` for a target in an object of its own that `reach` did not place: `owner` decides
-    // from its own records, and a session object relays the question to `owner` — never answering it
-    // from its own `reachesAll`, which reads every adopted conversation as web-started.
+    // name a session the elsewhere rung answers for must cost it no RPC to `owner` and no read.
+    elsewhereId: (id) => this.elsewherePossible(id),
+    // `task_status` for a target that `reach` did not place: a session in an object of its own, or
+    // — from a session object — one `owner` hosts as a conversation. `owner` decides from its own
+    // records, and a session object relays the question to `owner` — never answering it from its
+    // own `reachesAll`, which reads every adopted conversation as web-started.
     statusElsewhere: (caller, id, lines, readOnly) =>
       this.statusElsewhere(caller, id, lines, readOnly),
+    // A session object's last rung in `cancel_task`, after `reach` found no child of its own: a
+    // task `owner` hosts that `owner`'s records say this session spawned. `owner` decides from its
+    // own `child-parent:` record and stops it with its children; undefined keeps `reach`'s refusal,
+    // which is main's for every task the caller did not spawn. Absent in `owner`, where `reach` and
+    // the caller's own `Children` document already answer.
+    ...(this.role === "session" && {
+      cancelElsewhere: async (id: string) => {
+        // Nothing to ask: only a session `owner` hosts as a conversation can be one this object
+        // never spawned. An id of the caller's own shape names a session that runs in an object of
+        // its own — this one, its child, or nothing it spawned — which `reach` decides here and
+        // `owner` refuses before reading anything, so main spent no call and this one spends none.
+        if (!isHostedId(id)) return undefined;
+
+        try {
+          const answered = await this.env.AGENT.getByName("owner").cancelFrom(
+            this.callerName(),
+            id,
+          );
+
+          // An `owner` ahead of this build answers a shape this one does not describe: only the
+          // sentence it knows is an answer, and anything else is the refusal it always was.
+          return Schema.is(Schema.String)(answered) ? answered : undefined;
+        } catch {
+          // An `owner` one deploy behind has no `cancelFrom`: `reach`'s refusal, which is what this
+          // id always got. Nothing was stopped anywhere.
+          return undefined;
+        }
+      },
+    }),
     // A session object's last rung in `send`: `owner` keeps the records that decide whether this
     // session may message a name `reach` could not place, and delivers it there or in the object
     // hosting it (`deliverFrom`). Absent in `owner`, where `reach` and `homedTarget` already answer
@@ -5675,6 +5714,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Whether `id` could name a session `Coordination.statusElsewhere` answers for, from memory in
+   * either role: the one `owner` hosts as a conversation (`isHostedId`) or one in an object of its
+   * own (`isHomedId`). In `owner` only the latter: a session it hosts is a conversation here, which
+   * `reach` places before this rung is ever asked, so widening it there would only make a miss read
+   * `homedRecorded` twice. In a session object either, because `owner` is the one object whose
+   * records can place a target — and a call that names neither shape costs it no RPC at all, which
+   * is what a deployment that hosts nothing sees.
+   */
+  private elsewherePossible(id: string) {
+    return isHomedId(id) || (this.role === "session" && isHostedId(id));
+  }
+
+  /**
    * The in-memory half of `homedPossible` and of every read that follows it: this object is
    * `owner`, and it has recorded a home at all (`homes:any` is written with the first one and never
    * cleared). False costs the caller nothing — no read and no RPC — which is what a deployment with
@@ -5832,7 +5884,7 @@ export class Agent extends DurableObject<Env> {
   ): Promise<
     { homed: string; status: RemoteStatus; registered: boolean } | { error: string } | undefined
   > {
-    if (!this.homedPossibleForWait(id)) return undefined;
+    if (!this.elsewherePossibleForWait(id)) return undefined;
 
     const target = parsePublicId(id);
 
@@ -5900,7 +5952,7 @@ export class Agent extends DurableObject<Env> {
     lines: number,
     options: { stateOnly?: boolean },
   ): Promise<RemoteStatus | undefined> {
-    if (!this.homedPossibleForWait(publicId)) return undefined;
+    if (!this.elsewherePossibleForWait(publicId)) return undefined;
 
     const answer = await this.statusElsewhere(
       caller,
@@ -5914,14 +5966,19 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether `id` could name a session in an object of its own on this deployment, answered from
-   * memory in either role: the 16-character shape (never a read), and in `owner` also that it has
-   * recorded a home at all. A session object answers the shape alone — its own records say nothing
-   * about other objects, so `owner` is the one that decides — and an id that fails this costs it no
-   * RPC, which is what a deployment with no session object sees on every path.
+   * Whether `id` could name a target this wait's authorising read answers for on this deployment,
+   * answered from memory in either role. In `owner`: it has recorded a home at all, and the id has
+   * the 16-character shape a session of its own is minted with (a session `owner` hosts is a
+   * conversation its own `reach` places first). In a session object: any public id, because the
+   * read it makes also answers for a session `owner` hosts as a conversation (`statusFrom`'s hosted
+   * rung) and only `owner`'s own records can place one — its own say nothing about any other
+   * session. An id that fails this costs no read and no RPC, which is what a deployment that hosts
+   * nothing, or a name that is no session at all, sees on every path.
    */
-  private homedPossibleForWait(id: string) {
-    return isHomedId(id) && (this.role === "session" || this.homedRecorded());
+  private elsewherePossibleForWait(id: string) {
+    if (this.role === "session") return parsePublicId(id) !== undefined;
+
+    return isHomedId(id) && this.homedRecorded();
   }
 
   /**
@@ -6147,14 +6204,9 @@ export class Agent extends DurableObject<Env> {
     // created itself, and the origin walk for a spawned one.
     const sender = await this.hostedFrom(from);
 
-    // The edges `owner` wrote when it minted the two homes, in one batched read: its record of the
-    // sender's parent and of the target's. A parent's own registry can forget a child
-    // (`pruneChildren`); this record cannot.
-    const edges = await this.ctx.storage.get<string>([remoteParentKey(from), remoteParentKey(to)]);
-
-    const senderParent = edges.get(remoteParentKey(from));
-    const targetParent = edges.get(remoteParentKey(to));
-    const related = targetParent === from || senderParent === to;
+    // The edges `owner` wrote when it minted the two homes, in one batched read (`familyEdges`).
+    const edges = await this.familyEdges(from, { publicId: to });
+    const related = edges.parent || edges.child;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
     // session here, and any session `owner` created itself in an object of its own. An automation
@@ -6196,7 +6248,7 @@ export class Agent extends DurableObject<Env> {
     // `owner` created itself with no parent — a web start, the one such creation path — or one of
     // the edges above; a session another session spawned is its parent's, never a web session's.
     const created = parent === undefined && origin !== undefined;
-    const edge = parent === from || senderParent === to;
+    const edge = parent === from || edges.parent;
 
     if (home !== sessionObjectName(publicId) || (!created && !edge))
       return { ok: false, error: noSuchSession(String(toId)) };
@@ -6286,6 +6338,42 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The two family edges `owner` recorded for a session in an object of its own and the session it
+   * asks about, in one batched read of `child-parent:`: the parent of `from`, and the parent of the
+   * target. A parent's own registry can forget a child (`pruneChildren`); this record cannot, which
+   * is why both `deliverFrom` and a status read of a session `owner` hosts take the edge from here.
+   *
+   * `to` is the target's public id and, when `owner` hosts it as a conversation, the conversation id
+   * it is hosted under: a spawn from a session `owner` hosts records the parent's ADDRESS
+   * (`addressOf`), which is that conversation id, so the parent's own leg has to know both names a
+   * session has. `deliverFrom` passes the name it was handed and no conversation, which is the
+   * comparison it has always made.
+   */
+  private async familyEdges(from: string, to: { publicId: string; conversation?: ConversationId }) {
+    const edges = await this.ctx.storage.get<string>([
+      remoteParentKey(from),
+      remoteParentKey(to.publicId),
+    ]);
+
+    const parent = edges.get(remoteParentKey(from));
+    const child = edges.get(remoteParentKey(to.publicId));
+
+    return {
+      /** The caller's recorded parent is the target: by the public id it is named by, or by the conversation `owner` hosts it under. */
+      parent:
+        parent === to.publicId ||
+        (to.conversation !== undefined && parent === String(to.conversation)),
+      /**
+       * The target's recorded parent is the caller. Defence: no creation path of this build puts a
+       * session `owner` hosts under a session in an object of its own (its children are created in
+       * objects of their own), so this leg cannot be reached today — but it is main's edge, and the
+       * creation path that hosts such a child in `owner` must not have to move it.
+       */
+      child: child === from,
+    };
+  }
+
+  /**
    * Whether the session `publicId` names — one `owner` hosts, by its conversation id or its stored
    * alias — is read-only, from the workspace document `owner` keeps for it. A session that lives in
    * an object of its own has no workspace here (`isObjectSessionId` answers before the alias read),
@@ -6308,19 +6396,76 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * `task_status` for a session in an object of its own, asked by another session in an object of
-   * its own: the generalisation of `remoteChildStatus`, which answers only for a session's own
-   * children. `owner` is the only object that keeps the records saying where a session lives
-   * (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it may reach
-   * every session, so a session object relays the whole read through it.
+   * `cancel_task` for a task `owner` hosts, asked by the session in an object of its own that
+   * spawned it: `owner` is the only object whose records can say who the target's parent is, and
+   * main's rule is exactly that — a session stops the tasks it spawned and nothing else.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()` at the call
+   * site), never tool input: Durable Object RPC names no caller, so that rule is what keeps one
+   * object from stopping another's work. The evidence is `owner`'s own record of the target's
+   * parent — `child-parent:<target>`, the one key a spawn from a session in an object of its own
+   * writes with that session's public id — and never anything the caller says about itself.
+   *
+   * Every refusal is main's own sentence for this tool, which is also what the caller answers when
+   * this returns undefined: an unknown target, one that is not the caller's child, the caller
+   * itself, an id of another shape (a bare conversation id is a number in the CALLER's namespace and
+   * is never resolved here), and a deployment that hosts nothing all cost no read at all. The stop
+   * itself is the very path `cancel` runs for a child of a conversation here (`stopTask`), so a
+   * target stops with its own children exactly as it would from its parent's own object.
+   *
+   * A build one deploy behind has no such method and the RPC rejects, which the caller turns into
+   * the same refusal, so neither side's skew throws a tool call or stops anything.
+   */
+  async cancelFrom(fromPublicId: string, toId: string): Promise<string | undefined> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    // In memory first: nothing homed means no session object exists to ask, an own-object id is the
+    // session's own object's business (and `reach` places its children), and a name of any other
+    // shape — a bare conversation id included — is no session `owner` hosts.
+    if (from === undefined || !this.homedRecorded() || !isHostedId(toId)) return undefined;
+
+    const publicId = parsePublicId(toId);
+
+    if (publicId === undefined || publicId === from) return undefined;
+
+    const conversation = await this.conversationOf(publicId);
+
+    if (conversation === undefined) return undefined;
+
+    // Main's rule, from `owner`'s own record: only the session that spawned the task may stop it. A
+    // spawn from a session in an object of its own records that session's public id as the parent.
+    if (!(await this.childOfParent(from, publicId))) return undefined;
+
+    return await Effect.runPromise(
+      this.coordination.stopTask(conversation, String(toId), BACKGROUND_CONTEXT),
+    );
+  }
+
+  /**
+   * `task_status` for a session that `Coordination.reach` could not place, asked by another session
+   * in an object of its own: the generalisation of `remoteChildStatus`, which answers only for a
+   * session's own children. `owner` is the only object that keeps the records saying where a
+   * session lives (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it
+   * may reach every session, so a session object relays the whole read through it.
+   *
+   * Two targets are answered, and both by the rule `Coordination.reach` applies when every session
+   * is hosted here:
+   *
+   * - a session in an object of its own (`statusInHomedObject`), from its `home:` record and its
+   *   own object's answer;
+   * - a session `owner` hosts as a conversation (`statusInHostedConversation`), from the same
+   *   records and this object's own storage. Main allowed that pairing all along — both sessions
+   *   were conversations here — and the read is the one a caller `owner` hosts gets, in the shape a
+   *   session object's own answer carries.
    *
    * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
    * input: Durable Object RPC names no caller, so that rule is what keeps one object from reading
-   * as another. `owner` then decides from its own records alone — the same rule
-   * `Coordination.reach` applies when both sessions are hosted here, so a caller reaches its own
+   * as another. `owner` then decides from its own records alone — the caller reaches its own
    * children, its own parent, and any session at all only when it is web-rooted and not read-only
-   * (`statusInHomedObject`, `webRooted`) — and never from anything the caller says about itself,
-   * because a session object reads every adopted conversation as web-started.
+   * (`webRooted`) — and never from anything the caller says about itself, because a session object
+   * reads every adopted conversation as web-started.
    *
    * A refusal is a value, not a throw: the target may not exist, may belong to another session's
    * tree, or may be a create still adopting its object. A build one deploy behind has no such
@@ -6347,12 +6492,17 @@ export class Agent extends DurableObject<Env> {
     // unknown, and nothing is read.
     if (from === undefined) return { error: noSuchSession(toId) };
 
-    return await this.statusInHomedObject(
-      toId,
-      { id: from, mayReachAll: () => this.webRooted(from) },
-      lines,
-      { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) },
-    );
+    const actor = { id: from, mayReachAll: () => this.webRooted(from) };
+    const options = { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) };
+
+    // A session `owner` hosts as a conversation first: in memory that rung answers nothing at all
+    // for an own-object id, for a bare conversation id or while no session is homed, and the read
+    // below then answers exactly what it answered before this rung existed.
+    const hosted = await this.statusInHostedConversation(toId, actor, clampLines(lines), options);
+
+    if (hosted !== undefined) return hosted;
+
+    return await this.statusInHomedObject(toId, actor, lines, options);
   }
 
   /**
@@ -6360,12 +6510,17 @@ export class Agent extends DurableObject<Env> {
    * lives in one too: the registration half of the wait, and the same decision `statusFrom` makes.
    *
    * `owner` is the only object that keeps the records saying who may read whom, so it decides here
-   * exactly as it does for `task_status` (`statusInHomedObject`: the two family edges, then the
-   * read-only veto, then the widest leg — the caller's root is the web app), and answers the
-   * target's state. Only a running target is registered as a waiter, and that is a write in the
-   * TARGET's own object (`registerWaiter`), named by the caller's own stored identity; `owner`
-   * stores nothing of it, and there is no second rule anywhere: a wait is allowed exactly where a
-   * status read is.
+   * exactly as it does for `task_status` (`statusInHomedObject`, `statusInHostedConversation`: the
+   * two family edges, then the read-only veto, then the widest leg — the caller's root is the web
+   * app), and answers the target's state. Only a running target is registered as a waiter, and that
+   * is a write in the TARGET's own object (`registerWaiter`), named by the caller's own stored
+   * identity; `owner` stores nothing of it, and there is no second rule anywhere: a wait is allowed
+   * exactly where a status read is.
+   *
+   * A target `owner` hosts as a conversation has no object of its own to register in, and `owner`
+   * keeps no wait state: the answer says `registered: false` and nothing is written anywhere, so
+   * the waiter's own timer is what completes that wait — one nap at a time, through the same read
+   * (`homedWaitStatus`), until the target is no longer running or the wait times out.
    *
    * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
    * input — Durable Object RPC names no caller, so that rule is what keeps one object from waiting
@@ -6384,15 +6539,26 @@ export class Agent extends DurableObject<Env> {
 
     if (from === undefined) return { error: noSuchSession(toId) };
 
+    const actor = { id: from, mayReachAll: () => this.webRooted(from) };
+
+    // A target `owner` hosts as a conversation: the same authorisation, and the target's state, but
+    // there is nothing to register it in — and `owner` keeps no wait state at all — so the answer
+    // says so and the waiter naps instead. Written nowhere, and refused exactly where a status read
+    // is refused.
+    const hosted = await this.statusInHostedConversation(toId, actor, 1, {
+      readOnly: readOnly === true,
+      stateOnly: true,
+    });
+
+    if (hosted !== undefined) return "status" in hosted ? { ...hosted, registered: false } : hosted;
+
     // The authorising read is `statusFrom`'s own, argument for argument: the same answer, so a
     // target `task_status` refuses is refused here too (an unpublished session included) and
     // nothing is written for it.
-    const answer = await this.statusInHomedObject(
-      toId,
-      { id: from, mayReachAll: () => this.webRooted(from) },
-      1,
-      { readOnly: readOnly === true, stateOnly: true },
-    );
+    const answer = await this.statusInHomedObject(toId, actor, 1, {
+      readOnly: readOnly === true,
+      stateOnly: true,
+    });
 
     if ("error" in answer) return answer;
 
@@ -6407,6 +6573,80 @@ export class Agent extends DurableObject<Env> {
       target === undefined ? false : await this.registerHomedWaiter(target, from, registration);
 
     return { ...answer, registered };
+  }
+
+  /**
+   * The read `statusFrom` and `waitFrom` make for a target `owner` hosts as a conversation, asked by
+   * a session that lives in an object of its own: the rule `Coordination.reach` applies when both
+   * sessions are hosted here, decided from `owner`'s own records and nothing the caller says, and
+   * the target's status from its own storage (`Coordination.hostedStatus`).
+   *
+   * Undefined is "not this rung's question", decided in memory before anything is read:
+   *
+   * - nothing is homed at all (`homedRecorded`): no session object exists, so no such caller can be
+   *   asking, and the caller's own rung answers exactly what it answered before this one existed;
+   * - the id is not one `owner` hosts (`isHostedId`): an own-object id has its own rung, and a bare
+   *   conversation id is a number the CALLER's object minted, which names some other conversation
+   *   here — `conversationOf` would resolve it in this object's namespace, so it is refused, never
+   *   resolved.
+   *
+   * The order is main's (`reach`): a session naming itself is refused before any read; then the two
+   * family edges `owner` wrote (`familyEdges`, which knows both names a session has); then, outside
+   * them, the widest leg — the caller's root origin is the web app (`webRooted`) — with the caller's
+   * own read-only flag as the veto main applies there, read last because only this object can read
+   * it and it may only refuse. Nothing resolves to a conversation here is `noSuchSession`; anything
+   * that resolves but this caller may not read is `notOwnTask`, in main's words.
+   */
+  private async statusInHostedConversation(
+    toId: string,
+    actor: { id: PublicSessionId; mayReachAll: () => Promise<boolean> },
+    lines: number,
+    options: { stateOnly?: boolean; readOnly?: boolean },
+  ): Promise<{ status: RemoteStatus } | { error: string } | undefined> {
+    if (!this.homedRecorded() || !isHostedId(toId)) return undefined;
+
+    const publicId = parsePublicId(toId);
+
+    if (publicId === undefined) return undefined;
+
+    // A session naming itself: `reach`'s widest leg requires the target and the caller to differ,
+    // so itself falls through to its refusal — whatever started it and whatever its workspace is.
+    // Defence: a session object's public id is minted 16 characters wide and a hosted one is not,
+    // so the two cannot be equal today; the check costs nothing and keeps main's order (before any
+    // read) if a later mint ever lets one session be both.
+    if (publicId === actor.id) return { error: notOwnTask(toId) };
+
+    // The name resolved in `owner`'s namespace: a public id (either NanoID length) or a legacy UUID
+    // alias, and one this object hosts as a conversation. An id with no alias and no conversation
+    // names nothing here.
+    const conversation = await this.conversationOf(publicId);
+
+    if (conversation === undefined) return { error: noSuchSession(toId) };
+
+    const family = await this.familyEdges(actor.id, { publicId, conversation });
+
+    if (
+      !family.parent &&
+      !family.child &&
+      (options.readOnly === true || !(await actor.mayReachAll()))
+    )
+      return { error: notOwnTask(toId) };
+
+    try {
+      // One read of this object's own storage: the state a local `task_status` reads for it, and —
+      // unless the caller asked for the state alone — its title, evidence and transcript tail, all
+      // redacted with `owner`'s own secrets before they leave (`hostedStatus`).
+      return {
+        status: await Effect.runPromise(
+          this.coordination.hostedStatus(conversation, publicId, lines, options),
+        ),
+      };
+    } catch {
+      // A conversation this object cannot read (one that vanished under the id, a failed scan) is
+      // main's unknown-session refusal, never a failed tool call: `task_status` for a local target
+      // answers the same when its conversation cannot be opened.
+      return { error: noSuchSession(toId) };
+    }
   }
 
   /**
@@ -7720,7 +7960,14 @@ export class Agent extends DurableObject<Env> {
           this.harness.snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT),
         );
 
-        const facts = evidenceFromTranscript(entries);
+        // The list this object masks its own titles and transcripts with, read BEFORE anything is
+        // extracted or clipped: this answer leaves the object (to `owner`, another session's
+        // `task_status`, a wake, a failed-run notice), and a secret cut at one of the limits below
+        // no longer matches the stored value, so its fragment would be served.
+        const secrets = yield* this.secrets();
+        const masked = (text: string) => redact(text, secrets);
+
+        const facts = evidenceFromTranscript(entries, masked);
 
         const state = working
           ? ("running" as const)
@@ -7728,26 +7975,38 @@ export class Agent extends DurableObject<Env> {
             ? ("error" as const)
             : ("idle" as const);
 
-        const secrets = yield* this.secrets();
         const config = workspace?.config;
 
-        const evidence = formatHandoffEvidence({
-          sessionId: adopted.publicId,
-          // The evidence block's own states: a session that is not running and did not fail is done.
-          state: working ? "running" : facts.lastRunError ? "error" : "done",
-          files: facts.files,
-          failures: facts.failures,
-          commands: facts.commands,
-          git: facts.git,
-          turns: facts.turns,
-          ...(facts.pr !== undefined && { pr: facts.pr }),
-          ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
-          ...(config && { branch: config.branch, repository: config.repository }),
-          ...(workspace?.sharedWith !== undefined && { shared: true }),
-        });
+        // Masked before the formatter clips it, and again after, exactly as the hosted read does
+        // (Coordination.hostedStatus): `redact` matches whole values only.
+        const evidence = redact(
+          formatHandoffEvidence({
+            sessionId: adopted.publicId,
+            // The evidence block's own states: a session that is not running and did not fail is done.
+            state: working ? "running" : facts.lastRunError ? "error" : "done",
+            files: facts.files.map(masked),
+            failures: facts.failures.map((failure) => ({
+              tool: masked(failure.tool),
+              what: masked(failure.what),
+              errorTail: masked(failure.errorTail),
+              laterPassed: failure.laterPassed,
+            })),
+            commands: facts.commands.map(masked),
+            git: facts.git.map(masked),
+            turns: facts.turns,
+            ...(facts.pr !== undefined && { pr: masked(facts.pr) }),
+            ...(facts.lastRunError !== undefined && { lastRunError: masked(facts.lastRunError) }),
+            ...(config && { branch: masked(config.branch), repository: masked(config.repository) }),
+            ...(workspace?.sharedWith !== undefined && { shared: true }),
+          }),
+          secrets,
+        );
 
         const reply = lastReply(entries);
-        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50))).split("\n");
+
+        const tailLines = transcriptTail(entries, Math.max(1, Math.min(lines, 50)), masked).split(
+          "\n",
+        );
 
         // How its last turn stopped, and what it said: what a parent's wake needs to say "failed" or
         // "cancelled" rather than "finished". A local wake reads the same two fields off its own
@@ -7775,9 +8034,11 @@ export class Agent extends DurableObject<Env> {
           ...(metadata?.title !== undefined && { title: metadata.title }),
           ...(stopped !== undefined && { stopped }),
           ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
-          ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
-          tail: tailLines.map((line) => redact(line, secrets)),
-          evidence: redact(evidence, secrets),
+          // Masked before the reply is clipped, as the tail is: a secret at the 600-character
+          // cutoff would otherwise be served as a fragment.
+          ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
+          tail: tailLines,
+          evidence,
         } satisfies RemoteStatus;
       }),
     );
