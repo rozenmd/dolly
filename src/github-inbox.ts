@@ -1440,6 +1440,15 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
           created: false,
         };
 
+      // A record whose `publicId` names no session names no host at all: it is dropped here, so the
+      // thread takes `owner`'s own path below and is recovered (with a conversation), instead of
+      // failing every delivery to it for ever.
+      if (
+        state.threads[key]?.id === undefined &&
+        parsePublicId(state.threads[key]?.publicId ?? "") === undefined
+      )
+        delete state.threads[key];
+
       let thread = state.threads[key];
       // Whether this delivery is the thread's first: only then did `configure` run, so only then
       // does the intake agent's model become the session's own.

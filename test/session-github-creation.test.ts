@@ -536,6 +536,50 @@ it("gives one thread one session when two deliveries create it at once", async (
   ]);
 }, 60_000);
 
+it("begins a session another delivery's marker minted, under that marker's own key", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const publicId = mintObjectSessionId();
+
+  // The window the two-comment race opens: 11's marker and home are on disk, and 12 arrives before
+  // the thread's record exists. 12 adopts 11's claim — and must begin the session under 11's own
+  // spawn key, the marker that minted it, not its own: the object refuses a second one, which would
+  // answer a comment that should be delivered with a failure instead.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [markerKey(first)]: { publicId, delivery: first, model: MODEL, review: false, at: Date.now() },
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: sessionOriginRecord({ kind: "github", review: false, at: Date.now() }),
+      "homes:any": true,
+    });
+  });
+
+  // 11's own creation has already adopted the object, under 11's spawn key.
+  expect(
+    await env.AGENT.getByName(sessionObjectNameOf(publicId)).adopt({
+      publicId,
+      spawnKey: markerKey(first),
+      model: MODEL,
+      kind: "github",
+    }),
+  ).toMatchObject({ publicId });
+
+  expect(await create(second)).toMatchObject({ publicId, finished: true });
+
+  // The object hosts exactly one session, and both deliveries name it.
+  expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
+
+  const thread = await runInDurableObject(owner(), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads[githubThreadKey(second)]),
+  );
+
+  expect(thread?.publicId).toBe(publicId);
+}, 60_000);
+
 it("drops the keys a creation minted when the thread already names another session", async () => {
   await switchGitHubOn();
 
@@ -807,6 +851,91 @@ it("takes what waited when a webhook's own retry finishes the creation", async (
   expect(
     await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second))),
   ).toBeUndefined();
+}, 60_000);
+
+it("delivers a waiting marker written after the thread's last drain, from the repair alone", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const publicId = created(await create(first));
+  const object = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // No event of the thread follows this one, so nothing but the repair can take it.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(githubWaitingKey(githubThreadKey(first), deliveryKey(second)), {
+      thread: githubThreadKey(first),
+      publicId,
+      delivery: second,
+      at: Date.now(),
+    }),
+  );
+
+  const warned: string[] = [];
+  const spy = vi.spyOn(console, "warn").mockImplementation((event: unknown) => {
+    warned.push(String(event));
+  });
+
+  await repair();
+
+  spy.mockRestore();
+
+  const record = await runInDurableObject(object, (agent) =>
+    agent["harness"].snapshot(GitHubDeliveries, BACKGROUND_CONTEXT).then((state) => state?.deliveries),
+  );
+
+  // The creation itself does not deliver its event; the repair takes the waiting one only.
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(second)]);
+  expect(await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second)))).toBeUndefined();
+
+  // A wait record is not a creation this build cannot read: the repair never says it is.
+  expect(warned).not.toContain("web_creation_unreadable");
+}, 60_000);
+
+it("drops a waiting marker it cannot read, and still delivers the ones after it", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const third = comment(13);
+  const publicId = created(await create(first));
+
+  const unreadable = githubWaitingKey(githubThreadKey(first), deliveryKey(comment(99)));
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(unreadable, "not a waiting delivery");
+    await state.storage.put(githubWaitingKey(githubThreadKey(first), deliveryKey(second)), {
+      thread: githubThreadKey(first),
+      publicId,
+      delivery: second,
+      at: Date.now() - 1,
+    });
+    await state.storage.put(githubWaitingKey(githubThreadKey(first), deliveryKey(third)), {
+      thread: githubThreadKey(first),
+      publicId,
+      delivery: third,
+      at: Date.now(),
+    });
+  });
+
+  const warned: string[] = [];
+  const spy = vi.spyOn(console, "warn").mockImplementation((event: unknown) => {
+    warned.push(String(event));
+  });
+
+  await repair();
+
+  spy.mockRestore();
+
+  const record = await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(publicId)), (agent) =>
+    agent["harness"].snapshot(GitHubDeliveries, BACKGROUND_CONTEXT).then((state) => state?.deliveries),
+  );
+
+  // The two deliveries were taken, in arrival order; the marker nothing can deliver is gone, logged
+  // once, and did not block them.
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(second), deliveryKey(third)]);
+  expect(await stored("owner", unreadable)).toBeUndefined();
+  expect(warned.filter((event) => event === "github_waiting_unreadable")).toHaveLength(1);
 }, 60_000);
 
 it("reads a marker a build cannot decode as a creation it does not run", async () => {

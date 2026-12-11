@@ -1539,6 +1539,38 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
 
   expect(hosted?.publicId).toBe(thread?.publicId);
   expect(Object.keys(hosted?.events ?? {})).toEqual(["123", "124"]);
+
+  // A record this build cannot read names no session: instead of refusing every delivery to the
+  // thread for ever, it is dropped and the thread is recovered as one `owner` hosts.
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads["example/project#3"] = { publicId: "not-a-session", events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        comment: { ...payload.comment, id: 125, body: "/dolly Recover the thread" },
+      })
+    ).status,
+  ).toBe(202);
+
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(2);
+  expect(posted[1]).toContain("Read it.");
+
+  const recovered = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(recovered?.id).toBeDefined();
+  expect(recovered?.publicId).toBeUndefined();
+  expect(Object.keys(recovered?.events ?? {})).toEqual(["125"]);
 }, 60_000);
 
 it("reviews a pull request from a session in its own object, prompt and hand-off in owner", async () => {

@@ -175,6 +175,7 @@ import {
   GitHubDeliverySchema,
   GitHubDeliveries,
   GitHubThreads,
+  claimedGitHubWaiting,
   GITHUB_WAITING_PREFIX,
   GITHUB_WAITINGS_MAX,
   githubWaitingKey,
@@ -2842,6 +2843,8 @@ export class Agent extends DurableObject<Env> {
   private readonly pendingRowReads = new PendingRowReads();
   /** Thread records whose `publicId` names no session, logged once (they fall back to `owner`). */
   private readonly unreadableGitHubThreads = new Set<string>();
+  /** Waiting markers this build cannot read, logged once each (see `drainGitHubWaiting`). */
+  private readonly unreadableGitHubWaiting = new Set<string>();
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
@@ -5206,6 +5209,15 @@ export class Agent extends DurableObject<Env> {
         : await this.ctx.storage.get<unknown>(claimKeys);
 
     for (const [marker, value] of open) {
+      // A delivery that arrived before its session existed waits under its own marker: the repair
+      // drains its thread, so a marker written after the thread's last drain (or one whose drain
+      // died) is still delivered instead of waiting for the thread's next event.
+      if (!Predicate.isString(value) && marker.startsWith(GITHUB_WAITING_PREFIX)) {
+        await this.repairGitHubWaiting(marker, value);
+
+        continue;
+      }
+
       // A GitHub creation's marker holds the creation itself: finish it from its own record, with
       // the same steps a first delivery runs (adopt, begin, publish, delete this marker).
       if (!Predicate.isString(value)) {
@@ -5988,6 +6000,12 @@ export class Agent extends DurableObject<Env> {
     plan: GitHubSessionCreation,
     claim: GitHubSessionClaim,
   ): Promise<{ publicId: PublicSessionId } | { error: string }> {
+    // The marker the claim was written under — its thread and its own delivery. A creation that
+    // adopted ANOTHER delivery's claim (two comments of one pull request arriving together) begins
+    // the session that marker minted, and both `adopt` and `begin` are keyed on it: the object
+    // refuses a second spawn key for a session it already hosts.
+    const spawnKey = githubClaimKey(githubThreadKey(claim.delivery), deliveryKey(claim.delivery));
+
     // The marker is `owner`'s own record of an id it minted, and `adopt` refuses anything that is
     // not the public id its object is named for; a value that is not one names no object here.
     const publicId = parsePublicId(claim.publicId);
@@ -5999,7 +6017,7 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = await stub.adopt({
       publicId,
-      spawnKey: plan.spawnKey,
+      spawnKey,
       model: claim.model,
       ...(claim.thinkingLevel !== undefined && {
         thinkingLevel: normalizeEffort(claim.model, claim.thinkingLevel),
@@ -6018,7 +6036,7 @@ export class Agent extends DurableObject<Env> {
 
     const begun = await stub.begin({
       kind: "github",
-      spawnKey: plan.spawnKey,
+      spawnKey,
       config: githubBeginConfig(plan, publicId),
     });
 
@@ -13967,6 +13985,11 @@ export class Agent extends DurableObject<Env> {
           delivery: event,
           at: Date.now(),
         } satisfies GitHubWaiting);
+
+        // Nothing else is guaranteed to look at this marker again: the drain of this thread may have
+        // run before the put landed, so the repair is what finishes it (the next successful delivery
+        // or creation drains it too).
+        await this.armWebCreationRepair();
       }
 
       return { status: 202 as const, id: publicId, duplicate: false, created };
@@ -14012,6 +14035,42 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Finish one waiting marker (`create-open-github-wait:…`): drain the thread it names, so the
+   * delivery it holds is taken by its session. A marker this build cannot read cannot be delivered
+   * by any build — it holds no delivery — so it is logged once and removed: left in place it would
+   * be listed by every repair pass and answered for nobody.
+   */
+  private async repairGitHubWaiting(
+    marker: string,
+    value: GitHubWaiting | GitHubSessionClaim | string | undefined,
+  ) {
+    const waiting = claimedGitHubWaiting(value);
+
+    if (waiting === undefined) {
+      if (this.unreadableGitHubWaiting.has(marker)) return;
+
+      this.unreadableGitHubWaiting.add(marker);
+
+      console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
+
+      await this.ctx.storage.delete(marker);
+
+      return;
+    }
+
+    try {
+      await this.drainGitHubWaiting(waiting.thread);
+    } catch (error) {
+      this.webCycleOpen += 1;
+
+      console.warn("web_creation_repair_failed", {
+        event: "web_creation_repair_failed",
+        ...exceptionDetails(error),
+      });
+    }
+  }
+
+  /**
    * Deliver the events that waited for this thread's session (the creation window), oldest first.
    *
    * Each one goes through `deliverGitHubObject` — the object's own dedupe answers a delivery it
@@ -14021,14 +14080,34 @@ export class Agent extends DurableObject<Env> {
    * adoption stops the drain: the next success or the repair continues it.
    */
   private async drainGitHubWaiting(key: string) {
-    const waiting = await this.ctx.storage.list<GitHubWaiting>({
+    const waiting = await this.ctx.storage.list<GitHubWaiting | GitHubSessionClaim | string>({
       prefix: `${GITHUB_WAITING_PREFIX}${key}:`,
       limit: GITHUB_WAITINGS_MAX,
     });
 
-    const ordered = [...waiting.entries()].sort(([, left], [, right]) => left.at - right.at);
+    // Newest last: a value this build cannot read sorts first, and is dropped below.
+    const read = [...waiting.entries()].sort(
+      ([, left], [, right]) =>
+        (claimedGitHubWaiting(left)?.at ?? 0) - (claimedGitHubWaiting(right)?.at ?? 0),
+    );
 
-    for (const [marker, record] of ordered) {
+    for (const [marker, value] of read) {
+      const record = claimedGitHubWaiting(value);
+
+      // A marker this build cannot read holds no delivery: it cannot be drained by anyone, so it is
+      // logged once and removed, and the deliveries after it still go (never blocking the rest).
+      if (record === undefined) {
+        if (!this.unreadableGitHubWaiting.has(marker)) {
+          this.unreadableGitHubWaiting.add(marker);
+
+          console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
+        }
+
+        await this.ctx.storage.delete(marker);
+
+        continue;
+      }
+
       const answered = await this.deliverGitHubObject(
         record.delivery,
         record.publicId,
