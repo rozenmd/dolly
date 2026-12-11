@@ -107,17 +107,6 @@ async function home(id: PublicSessionId, facts = factsFor(id, "A session in its 
   });
 }
 
-/** `owner`'s row for a session whose object never pushed one: a home, and no facts. */
-async function homeOnly(id: PublicSessionId) {
-  await runInDurableObject(owner(), async (agent, state) => {
-    agent["homesRecorded"] = true;
-    await state.storage.put({
-      "homes:any": true,
-      [`home:${id}`]: sessionObjectName(id),
-    });
-  });
-}
-
 /** How many numbered search objects exist: `search-shard:current`, as a creation writes it. */
 async function objects(n: number) {
   await runInDurableObject(owner(), (_, state) =>
@@ -155,6 +144,7 @@ async function webCaller(): Promise<ConversationId> {
   expect(created.ok).toBe(true);
 
   const { id } = await created.json<{ id: string }>();
+
   const conversation = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<number>(`session:${id}`),
   );
@@ -228,6 +218,7 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
     };
 
     const deps = agent["selfQueryDeps"](caller);
+
     const reply = Schema.decodeUnknownSync(Answer)(
       merged
         ? await selfQuery(request, deps)
@@ -298,6 +289,7 @@ it("adds one key read, n query RPCs and one parts RPC per session, and nothing e
     caller,
     false,
   );
+
   const withProvider = await search({ action: "search_sessions", query: "needle" }, caller, true);
 
   expect(withProvider.reply.ok).toBe(true);
@@ -357,11 +349,12 @@ it("returns nothing and asks nothing for a caller that may not read sessions", a
   await home(id);
   await push("search-1", id, [{ entry: 3, text: "a needle" }]);
 
-  // A conversation this object does not host: `canReadSessions` refuses it, before any RPC.
-  const { reply, counts } = await search(
-    { action: "search_sessions", query: "needle" },
-    987_654 as ConversationId,
-  );
+  // A conversation this object does not host: `canReadSessions` refuses it, before any RPC. The
+  // number is the type's own (a conversation id is a decimal integer), and no conversation has it.
+  // SAFETY: `ConversationId` is a decimal integer, which this literal is.
+  const stranger = 987_654 as ConversationId;
+
+  const { reply, counts } = await search({ action: "search_sessions", query: "needle" }, stranger);
 
   expect(reply.ok).toBe(false);
   expect(reply.error).toContain("only available to sessions started from the Dolly web app");
@@ -478,7 +471,11 @@ it("contributes nothing from an object that fails, times out or answers a malfor
 
   // `search-1` is asked first, so each of these replaces exactly its answer: a malformed value, a
   // clean error, and a call that never settles. The other object answers for real every time.
-  queries.mockResolvedValueOnce({ hits: "not a page", total: 0 } as never);
+  // SAFETY: a page whose `hits` is not an array is exactly the malformed answer this test is about,
+  // and the wire schema is what refuses it.
+  const malformedAnswer = { hits: "not a page", total: 0 } as never;
+
+  queries.mockResolvedValueOnce(malformedAnswer);
 
   const malformed = await search({ action: "search_sessions", query: "needle" }, caller);
 
@@ -531,7 +528,9 @@ it("serves an older object's page in today's shape, and ignores a field it does 
 
   // An object built before today's fields: the answer today's shape asks for, plus one this build
   // has never heard of, which must be ignored rather than refused.
-  queries.mockResolvedValueOnce({
+  // SAFETY: the extra fields are what an answer this build cannot fully know looks like; the wire
+  // schema ignores them, which is the property under test.
+  const older = {
     hits: [
       {
         session: id,
@@ -546,7 +545,9 @@ it("serves an older object's page in today's shape, and ignores a field it does 
     ],
     total: 1,
     laterField: "ignored",
-  } as never);
+  } as never;
+
+  queries.mockResolvedValueOnce(older);
   reads.mockResolvedValueOnce({ parts: [{ seq: 1, text: "a needle in the text" }] });
 
   const { reply } = await search({ action: "search_sessions", query: "needle" }, caller);
