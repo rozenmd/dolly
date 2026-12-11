@@ -34,6 +34,7 @@ import { Picker } from "./picker";
 import { Input, Modal } from "./ui";
 import { UsageLimits } from "./usage";
 import { SLACK_SENDER_RULE, slackSenderHelp } from "../../../src/slack-message";
+import { readTrackerSetting, writeTrackerSetting } from "../lib/issues";
 
 type Connected = Extract<AuthState["github"], { connected: true }>;
 
@@ -197,7 +198,76 @@ export function AccountSettings() {
       </div>
       {alert}
       <ChiefName />
+      <IssueTrackerSetting />
     </Section>
+  );
+}
+
+/** The tracker's one switch: its routes exist only while it is on, and it starts off. */
+function IssueTrackerSetting() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    readTrackerSetting(controller.signal).then(setEnabled, (cause) => {
+      if (!controller.signal.aborted)
+        setError(
+          cause instanceof Error ? cause.message : "Could not load the issue tracker setting.",
+        );
+    });
+
+    return () => controller.abort();
+  }, []);
+
+  async function toggle(wanted: boolean) {
+    const before = enabled ?? false;
+
+    setPending(true);
+    setError("");
+
+    try {
+      setEnabled(await writeTrackerSetting(wanted));
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "Could not save the issue tracker setting.",
+      );
+
+      // Leave the switch where the server says it is; a second read that fails keeps the last value.
+      try {
+        setEnabled(await readTrackerSetting());
+      } catch {
+        setEnabled(before);
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <>
+      <label className="connection-row">
+        <span className="connection-label">
+          Issue tracker
+          <span className="muted">Projects and issues inside Dolly. Off by default.</span>
+        </span>
+        <input
+          id="issue-tracker"
+          type="checkbox"
+          className="switch"
+          checked={enabled ?? false}
+          disabled={enabled === null || pending}
+          onChange={(event) => void toggle(event.target.checked)}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+    </>
   );
 }
 

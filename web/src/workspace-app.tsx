@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useMatch, useNavigate, useParams } from "@tanstack/react-router";
+import { useMatch, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { Bars3Icon, ChevronRightIcon, LinkIcon } from "@heroicons/react/16/solid";
@@ -12,6 +12,7 @@ import {
   PlusIcon,
 } from "@heroicons/react/24/outline";
 import { PinIcon, Sidebar } from "./components/sidebar";
+import { IssueProjectPicker, IssuesView, useIssueTracker } from "./components/issues";
 import { Composer, Conversation } from "./components/conversation";
 import { IconButton, Input, Modal, RepoBadge } from "./components/ui";
 import { TitleEditor, useTitleEdit } from "./components/title-editor";
@@ -164,7 +165,10 @@ export function WorkspaceApp() {
   // The feed has its own URL, /feed, so it survives reloads and can be linked to. Read from the
   // route match, not the location, so it changes in step with `params` on back/forward.
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
-  const atRoot = !feed && !routed && !params.workspaceId;
+  // The Issues page has its own URL too, so the workspace behind it neither renders nor takes it.
+  const issuesOpen = Boolean(useMatch({ from: "/_app/issues/", shouldThrow: false }));
+  const issuesSearch = useSearch({ from: "/_app/issues/", shouldThrow: false });
+  const atRoot = !feed && !issuesOpen && !routed && !params.workspaceId;
 
   const selected = nextSelection(
     sessionsReady ? sessions : undefined,
@@ -213,13 +217,30 @@ export function WorkspaceApp() {
   const indexing = useRef<string>(undefined);
   const before = snapshot?.before;
   const connected = Boolean(auth?.user);
+  // The tracker's switch, projects and `needs you` count: what the sidebar link and badge need.
+  const tracker = useIssueTracker(connected);
+
+  const issuesProject =
+    issuesSearch?.project &&
+    tracker.projects.some((project) => project.code === issuesSearch.project)
+      ? issuesSearch.project
+      : "";
+  // Visiting the Issues page refreshes the count once, as the page's own rows load.
+
+  const visitedIssues = useRef(issuesOpen);
+
+  useEffect(() => {
+    if (issuesOpen && !visitedIssues.current) tracker.reload();
+
+    visitedIssues.current = issuesOpen;
+  }, [issuesOpen, tracker.reload]);
 
   const shownTitle = (item: { id: string; title: string }) =>
     pendingTitles[item.id]?.title ?? item.title;
 
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
-  const summaryShown = Boolean(session && !feed && summary.open);
+  const summaryShown = Boolean(session && !feed && !issuesOpen && summary.open);
   const phone = usePhone();
   // A thread opened beside the conversation, in the summary card, as { in: session, id: thread }.
   const [peek, setPeek] = useState<{ in: string; id: string }>();
@@ -381,7 +402,7 @@ export function WorkspaceApp() {
   const openId = session?.id;
 
   useEffect(() => {
-    if (openId && !feed) rememberOpenSession(openId);
+    if (openId && !feed && !issuesOpen) rememberOpenSession(openId);
   }, [openId, feed]);
 
   useEffect(() => {
@@ -666,7 +687,7 @@ export function WorkspaceApp() {
   const attentionAt = session?.attention?.at;
 
   useEffect(() => {
-    if (!connected || feed || !selected || attentionAt === undefined) return;
+    if (!connected || feed || issuesOpen || !selected || attentionAt === undefined) return;
 
     updateSessions((current) =>
       current.map((item) => {
@@ -1042,6 +1063,9 @@ export function WorkspaceApp() {
 
     // The feed keeps its own URL while a session stays selected behind it.
     if (feed) return;
+
+    // The Issues page keeps its URL too; the workspace does not render behind it.
+    if (issuesOpen) return;
 
     if (!selected || !sessions.some((item) => item.id === selected)) return;
 
@@ -1689,7 +1713,7 @@ export function WorkspaceApp() {
   }
 
   const waitingForList = !sessionsReady && sessions.length === 0;
-  const showListRetry = !feed && sessions.length === 0 && listFailure?.retrying;
+  const showListRetry = !feed && !issuesOpen && sessions.length === 0 && listFailure?.retrying;
   const sessionError = showListRetry ? "" : listFailure?.message;
   const feedback = error || streamError || sessionError || notice;
   // The one answer that is a missing feature, not a failure: a route a session hosted by its own
@@ -1754,6 +1778,8 @@ export function WorkspaceApp() {
           loading={waitingForList}
           open={mobileOpen}
           feed={feed}
+          issuesOpen={issuesOpen}
+          issues={tracker.enabled ? { count: tracker.count } : undefined}
           onSelect={openWorkspace}
           onOpen={select}
           onArchive={(id) => void toggleArchiveWorkspace(id)}
@@ -1768,6 +1794,7 @@ export function WorkspaceApp() {
           }}
           onClose={() => setMobileOpen(false)}
           onFeed={() => setMobileOpen(false)}
+          onIssues={() => setMobileOpen(false)}
           onScope={onScope}
           archivedCount={archivedCount}
         />
@@ -1787,14 +1814,14 @@ export function WorkspaceApp() {
               >
                 <Bars3Icon />
               </IconButton>
-              {session && !feed && session.repository && (
+              {session && !feed && !issuesOpen && session.repository && (
                 <>
                   <RepoBadge repository={session.repository} />
                   <span className="breadcrumb-repo">{session.repository}</span>
                   <ChevronRightIcon className="breadcrumb-chevron" />
                 </>
               )}
-              {session && !feed && parent && (
+              {session && !feed && !issuesOpen && parent && (
                 <>
                   <button
                     type="button"
@@ -1807,7 +1834,7 @@ export function WorkspaceApp() {
                   <ChevronRightIcon className="breadcrumb-chevron" />
                 </>
               )}
-              {headerEditing && session && !feed ? (
+              {headerEditing && session && !feed && !issuesOpen ? (
                 <TitleEditor
                   key={session.id}
                   className="header-title-editor"
@@ -1819,66 +1846,86 @@ export function WorkspaceApp() {
                 />
               ) : (
                 <h1>
-                  {feed ? "Feed" : session ? shownTitle(session) || "Untitled session" : "dolly"}
+                  {issuesOpen
+                    ? "Issues"
+                    : feed
+                      ? "Feed"
+                      : session
+                        ? shownTitle(session) || "Untitled session"
+                        : "dolly"}
                 </h1>
               )}
             </div>
             <div className="header-actions">
-              {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
-              {session && !feed && !session.chief && !headerEditing && (
-                <IconButton
-                  ref={headerRenameButton}
-                  label="Rename session"
-                  onClick={() => {
-                    renaming.current = session.id;
-                    headerRename.start(shownTitle(session));
-                  }}
-                >
-                  <PencilSquareIcon />
-                </IconButton>
-              )}
-              {session && !feed && session.parentId && !parent?.chief && (
-                <IconButton
-                  label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
-                  aria-pressed={Boolean(session.kept)}
-                  className={session.kept ? "pressed" : ""}
-                  onClick={() => void toggleKept(session.id)}
-                >
-                  <InboxArrowDownIcon />
-                </IconButton>
-              )}
-              {session &&
-                !feed &&
-                workspaceRow &&
-                !workspaceRow.archived &&
-                !workspaceRow.chief &&
-                !workspaceRow.orchestrator && (
-                  <IconButton
-                    label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
-                    aria-pressed={Boolean(workspaceRow.pinnedAt)}
-                    className={workspaceRow.pinnedAt ? "pressed" : ""}
-                    onClick={() => void togglePinWorkspace(workspaceRow.id)}
-                  >
-                    <PinIcon />
+              {issuesOpen ? (
+                tracker.enabled === true && (
+                  <IssueProjectPicker
+                    projects={tracker.projects}
+                    selected={issuesProject}
+                    onSelect={(code) =>
+                      void navigate({ to: "/issues", search: code ? { project: code } : {} })
+                    }
+                  />
+                )
+              ) : (
+                <>
+                  {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
+                  {session && !feed && !session.chief && !headerEditing && (
+                    <IconButton
+                      ref={headerRenameButton}
+                      label="Rename session"
+                      onClick={() => {
+                        renaming.current = session.id;
+                        headerRename.start(shownTitle(session));
+                      }}
+                    >
+                      <PencilSquareIcon />
+                    </IconButton>
+                  )}
+                  {session && !feed && session.parentId && !parent?.chief && (
+                    <IconButton
+                      label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
+                      aria-pressed={Boolean(session.kept)}
+                      className={session.kept ? "pressed" : ""}
+                      onClick={() => void toggleKept(session.id)}
+                    >
+                      <InboxArrowDownIcon />
+                    </IconButton>
+                  )}
+                  {session &&
+                    !feed &&
+                    workspaceRow &&
+                    !workspaceRow.archived &&
+                    !workspaceRow.chief &&
+                    !workspaceRow.orchestrator && (
+                      <IconButton
+                        label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
+                        aria-pressed={Boolean(workspaceRow.pinnedAt)}
+                        className={workspaceRow.pinnedAt ? "pressed" : ""}
+                        onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                      >
+                        <PinIcon />
+                      </IconButton>
+                    )}
+                  {session && !feed && !session.chief && (
+                    <IconButton
+                      label={session.archived ? "Restore session" : "Archive session"}
+                      onClick={() => toggleArchive(session.id)}
+                    >
+                      {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
+                    </IconButton>
+                  )}
+                  <IconButton label="New session" onClick={() => newSession()}>
+                    <PlusIcon />
                   </IconButton>
-                )}
-              {session && !feed && !session.chief && (
-                <IconButton
-                  label={session.archived ? "Restore session" : "Archive session"}
-                  onClick={() => toggleArchive(session.id)}
-                >
-                  {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
-                </IconButton>
+                  {session && !feed && <SessionSummaryToggle summary={summary} />}
+                </>
               )}
-              <IconButton label="New session" onClick={() => newSession()}>
-                <PlusIcon />
-              </IconButton>
-              {session && !feed && <SessionSummaryToggle summary={summary} />}
             </div>
           </header>
           <div className="content-layout">
             <div className="conversation-panel">
-              {session && !feed && workspace && (
+              {session && !feed && !issuesOpen && workspace && (
                 <nav className="workspace-tabs" aria-label="Workspace sessions">
                   {tabs.map((tab) => {
                     // A spawned session open in the workspace lights the tab it was spawned from.
@@ -1912,7 +1959,7 @@ export function WorkspaceApp() {
                   </IconButton>
                 </nav>
               )}
-              {feedback && (
+              {!issuesOpen && feedback && (
                 <p
                   className={`feedback ${alertFeedback ? "error-text" : ""}`}
                   role={alertFeedback ? "alert" : "status"}
@@ -1920,7 +1967,9 @@ export function WorkspaceApp() {
                   {feedback}
                 </p>
               )}
-              {feed ? (
+              {issuesOpen ? (
+                <IssuesView tracker={tracker} selected={issuesProject} onRetry={tracker.reload} />
+              ) : feed ? (
                 <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
               ) : session ? (
                 <>
@@ -2089,7 +2138,7 @@ export function WorkspaceApp() {
           />
         )}
       </div>
-      {!feed && session && <SessionImagePreview />}
+      {!feed && !issuesOpen && session && <SessionImagePreview />}
     </>
   );
 }

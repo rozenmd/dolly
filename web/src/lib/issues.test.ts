@@ -1,0 +1,206 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  ISSUE_STATUSES,
+  STATUS_QUERIES,
+  STATUS_TITLES,
+  countsFor,
+  issuePage,
+  mergeIssues,
+  needsYouTotal,
+  projectChoices,
+  projectList,
+  sectionFromPages,
+  type Issue,
+  type IssuePage,
+  type Project,
+} from "./issues";
+
+const project = (code: string, title: string, archived = false): Project => ({
+  code,
+  title,
+  description: null,
+  archived,
+  createdAt: 1_700_000_000_000,
+});
+
+const issue = (fields: Partial<Issue> & { code: string; number: number }): Issue => ({
+  key: `${fields.code}-${fields.number}`,
+  epicNumber: null,
+  title: `Issue ${fields.number}`,
+  description: null,
+  status: "needs you",
+  statusBy: null,
+  author: "owner",
+  authorTitle: null,
+  createdAt: 1_700_000_000_000,
+  updatedAt: 1_700_000_000_000,
+  doneAt: null,
+  ...fields,
+});
+
+const page = (fields: Partial<IssuePage> & { code: string }): IssuePage => ({
+  issues: [],
+  nextCursor: null,
+  ...fields,
+});
+
+const counts = (needsYou: number, inReview: number, done: number) => ({
+  needsYou,
+  inReview,
+  done,
+  epics: 0,
+});
+
+describe("issue tracker wire mapping", () => {
+  it("reads the projects list the API answers, archived flag included", () => {
+    const projects = projectList(
+      JSON.stringify({
+        projects: [
+          {
+            code: "ACME",
+            title: "Acme",
+            description: "The main one",
+            archived: false,
+            createdAt: 10,
+          },
+          {
+            code: "BOLT",
+            title: "Bolt",
+            description: null,
+            archived: true,
+            createdAt: 20,
+          },
+        ],
+      }),
+    );
+
+    expect(projects.map((value) => [value.code, value.archived])).toEqual([
+      ["ACME", false],
+      ["BOLT", true],
+    ]);
+  });
+
+  it("maps a page of issues with its counts and next cursor exactly as the API spells them", () => {
+    const decoded = issuePage(
+      JSON.stringify({
+        code: "ACME",
+        issues: [
+          {
+            number: 128,
+            code: "ACME",
+            key: "ACME-128",
+            epicNumber: null,
+            title: "Fix the login redirect",
+            description: null,
+            status: "needs you",
+            statusBy: "owner",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_050_000,
+            doneAt: null,
+          },
+        ],
+        counts: { needsYou: 3, inReview: 1, done: 2, epics: 0 },
+        nextCursor: "cursor-1",
+      }),
+    );
+
+    expect(decoded.issues[0]).toMatchObject({
+      key: "ACME-128",
+      status: "needs you",
+      updatedAt: 1_700_000_050_000,
+    });
+    expect(decoded.counts).toEqual({ needsYou: 3, inReview: 1, done: 2, epics: 0 });
+    expect(decoded.nextCursor).toBe("cursor-1");
+  });
+
+  it("uses the stored status spellings and their query spellings", () => {
+    expect(ISSUE_STATUSES).toEqual(["needs you", "in review", "done"]);
+    expect(STATUS_QUERIES).toEqual({
+      "needs you": "needs-you",
+      "in review": "in-review",
+      done: "done",
+    });
+    expect(STATUS_TITLES).toEqual({
+      "needs you": "Needs you",
+      "in review": "In review",
+      done: "Done",
+    });
+  });
+});
+
+describe("issue list sections", () => {
+  it("merges projects by last activity and sums the whole-project counts", () => {
+    const section = sectionFromPages("needs you", [
+      page({
+        code: "ACME",
+        issues: [
+          issue({ code: "ACME", number: 1, updatedAt: 300 }),
+          issue({ code: "ACME", number: 2, updatedAt: 100 }),
+        ],
+        counts: counts(4, 2, 1),
+        nextCursor: "acme-next",
+      }),
+      page({
+        code: "BOLT",
+        issues: [issue({ code: "BOLT", number: 1, updatedAt: 200 })],
+        counts: counts(2, 0, 3),
+      }),
+    ]);
+
+    expect(section.issues.map((row) => row.key)).toEqual(["ACME-1", "BOLT-1", "ACME-2"]);
+    expect(section.count).toBe(6);
+    expect(section.cursors).toEqual({ ACME: "acme-next" });
+  });
+
+  it("orders equal activity by issue number, newest first", () => {
+    expect(
+      mergeIssues([
+        [
+          issue({ code: "ACME", number: 2, updatedAt: 5 }),
+          issue({ code: "ACME", number: 9, updatedAt: 5 }),
+        ],
+      ]).map((row) => row.key),
+    ).toEqual(["ACME-9", "ACME-2"]);
+  });
+
+  it("counts a status from the counts, falling back to the rows an older object answered", () => {
+    const withCounts = page({ code: "ACME", counts: counts(7, 3, 2), issues: [] });
+
+    const withoutCounts = page({
+      code: "BOLT",
+      issues: [issue({ code: "BOLT", number: 1 }), issue({ code: "BOLT", number: 2 })],
+    });
+
+    expect(countsFor([withCounts, withoutCounts], "needs you")).toBe(9);
+    expect(countsFor([withCounts, withoutCounts], "in review")).toBe(3);
+    expect(countsFor([withCounts, withoutCounts], "done")).toBe(2);
+  });
+
+  it("counts the sidebar badge from one-row pages by their counts", () => {
+    expect(
+      needsYouTotal([
+        page({
+          code: "ACME",
+          issues: [issue({ code: "ACME", number: 1 })],
+          counts: counts(3, 0, 0),
+        }),
+        page({ code: "BOLT", counts: counts(0, 0, 0) }),
+      ]),
+    ).toBe(3);
+
+    // An older object answers no counts: its one-row page still names one issue.
+    expect(
+      needsYouTotal([page({ code: "ACME", issues: [issue({ code: "ACME", number: 1 })] })]),
+    ).toBe(1);
+  });
+
+  it("lists every project after All projects, spelled CODE · Name", () => {
+    expect(projectChoices([project("ACME", "Acme"), project("BOLT", "Bolt")])).toEqual([
+      { value: "", label: "All projects" },
+      { value: "ACME", label: "ACME · Acme" },
+      { value: "BOLT", label: "BOLT · Bolt" },
+    ]);
+  });
+});

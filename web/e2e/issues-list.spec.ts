@@ -1,0 +1,380 @@
+import * as Schema from "effect/Schema";
+import { test } from "vite-plus/test";
+import { CdpConnection } from "./browser/cdp";
+import { expect } from "./browser/expect";
+import { Page, sleep } from "./browser/page";
+import { startTestWorker } from "./browser/setup";
+
+/**
+ * The issue tracker's screens against a production build of the test Worker, with fixtures made
+ * through the real write API in the spec: the Settings switch, the sidebar link and its `needs you`
+ * badge, the three list sections, the project picker, Done's remembered state, paging, the phone
+ * layout, and the switch turned off again.
+ *
+ * The Worker is started from this process with the local sign-in fixture (`DOLLY_DEV_SIGNED_IN`),
+ * so the page and these requests are the owner without a GitHub sign-in. No API is intercepted:
+ * every project, issue, count and settings answer is the real Worker's.
+ */
+
+const ProjectsAnswer = Schema.Struct({
+  projects: Schema.Array(
+    Schema.Struct({ code: Schema.String, title: Schema.String, archived: Schema.Boolean }),
+  ),
+});
+
+const SettingsAnswer = Schema.Struct({ enabled: Schema.Boolean });
+
+const CreatedProject = Schema.Struct({ project: Schema.Struct({ code: Schema.String }) });
+
+const CreatedIssue = Schema.Struct({
+  issue: Schema.Struct({ key: Schema.String, title: Schema.String }),
+});
+
+/** A body the tracker's write routes accept: every field is a string or a boolean. */
+type WriteBody = Readonly<Record<string, string | boolean>>;
+
+const decodeProjects = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(ProjectsAnswer))(text).projects;
+
+const decodeSettings = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(SettingsAnswer))(text);
+
+const decodeProject = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(CreatedProject))(text).project;
+
+const decodeIssue = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssue))(text).issue;
+
+const uuid = () => crypto.randomUUID();
+
+const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/** A six-letter code no current or archived project holds. */
+function newCode(prefix: string, taken: ReadonlySet<string>) {
+  for (;;) {
+    const code =
+      prefix +
+      Array.from({ length: 5 }, () => letters[Math.floor(Math.random() * letters.length)]).join("");
+
+    if (!taken.has(code)) return code;
+  }
+}
+
+/** Close the first-run model dialog, when the seeded owner has no model connected. */
+async function dismissDialog(page: Page) {
+  const close = page.locator('button[aria-label="Close dialog"]');
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if ((await close.count()) > 0) {
+      await close.click();
+
+      return;
+    }
+
+    await sleep(100);
+  }
+}
+
+async function open(page: Page, path: string, ready: string) {
+  await page.goto(path);
+  await expect(page.locator(ready)).toBeVisible({ timeout: 15_000 });
+  await dismissDialog(page);
+}
+
+async function selectProject(page: Page, label: string) {
+  await page.locator("#issues-project").click();
+  await expect(page.getByRole("option", { name: label, exact: true })).toBeVisible();
+  await page.getByRole("option", { name: label, exact: true }).click();
+}
+
+test(
+  "the issue tracker list, picker, badge and switch work against the real Worker",
+  { timeout: 180_000 },
+  async () => {
+    const previous = process.env.DOLLY_DEV_SIGNED_IN;
+    let worker: Awaited<ReturnType<typeof startTestWorker>>;
+    let connection: CdpConnection | undefined;
+    let page: Page | undefined;
+
+    process.env.DOLLY_DEV_SIGNED_IN = "1";
+
+    try {
+      worker = await startTestWorker();
+    } finally {
+      if (previous === undefined) delete process.env.DOLLY_DEV_SIGNED_IN;
+      else process.env.DOLLY_DEV_SIGNED_IN = previous;
+    }
+
+    const base = worker.url;
+
+    async function text(path: string, init: RequestInit = {}) {
+      const response = await fetch(new URL(`/api${path}`, base), init);
+
+      if (!response.ok)
+        throw new Error(
+          `${init.method ?? "GET"} ${path} answered ${response.status}: ${await response.text()}`,
+        );
+
+      return response.text();
+    }
+
+    const write = (method: "POST" | "PUT", path: string, body: WriteBody) =>
+      text(path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    const setting = async () => decodeSettings(await text("/settings/projects"));
+
+    const setTracker = (enabled: boolean) => write("PUT", "/settings/projects", { enabled });
+
+    const listProjects = async (archived: boolean) =>
+      decodeProjects(await text(`/projects${archived ? "?archived=1" : ""}`));
+
+    const createProject = async (code: string, title: string) =>
+      decodeProject(await write("POST", "/projects", { code, title, requestId: uuid() }));
+
+    const archive = (code: string) =>
+      write("POST", `/projects/${code}/archive`, { requestId: uuid() });
+
+    const createIssue = async (code: string, title: string, status: string) =>
+      decodeIssue(
+        await write("POST", `/projects/${code}/issues`, {
+          title,
+          status,
+          requestId: uuid(),
+        }),
+      );
+
+    try {
+      // Start from a known switch and no live project: earlier runs (or the local preview's
+      // storage) must not change the counts this spec asserts.
+      await setTracker(true);
+
+      const existing = await listProjects(true);
+      const taken = new Set(existing.map((project) => project.code));
+
+      for (const project of existing) if (!project.archived) await archive(project.code);
+
+      const acme = newCode("A", taken);
+      const bolt = newCode("B", taken);
+
+      taken.add(acme);
+      taken.add(bolt);
+      await createProject(acme, "Acme");
+      await createProject(bolt, "Bolt");
+
+      const acmeNeeds = [
+        await createIssue(acme, "Fix the login redirect", "needs you"),
+        await createIssue(acme, "Show the export button on phones", "needs you"),
+      ];
+
+      const acmeReview = await createIssue(acme, "Cache the project list", "in review");
+
+      const acmeDone = [
+        await createIssue(acme, "Remove the old flag", "done"),
+        await createIssue(acme, "Update the setup docs", "done"),
+      ];
+
+      const boltNeeds = await createIssue(bolt, "Retry a failed webhook", "needs you");
+      const boltDone = await createIssue(bolt, "Drop the legacy route", "done");
+
+      await setTracker(false);
+
+      const endpoint = process.env.BROWSER_WS_ENDPOINT;
+
+      if (!endpoint) throw new Error("The browser suite did not provide a DevTools endpoint");
+
+      connection = await CdpConnection.connect(endpoint, process.env.BROWSER_CDP_TOKEN);
+      page = await Page.create(connection, process.env.E2E_PAGE_URL ?? worker.url, worker.url);
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      // The switch starts off, turns on through Settings, and the route answers from then on.
+      await open(page, "/settings/account", "#issue-tracker");
+
+      const toggle = page.locator("#issue-tracker");
+
+      const toggleChecked = (input: HTMLElement) =>
+        input instanceof HTMLInputElement && input.checked;
+
+      const toggleReady = (input: HTMLElement) =>
+        input instanceof HTMLInputElement && !input.disabled;
+
+      await expect.poll(async () => await toggle.evaluate(toggleReady)).toBe(true);
+      expect(await toggle.evaluate(toggleChecked)).toBe(false);
+      await toggle.click();
+      await expect.poll(async () => (await setting()).enabled).toBe(true);
+      await expect.poll(async () => await toggle.evaluate(toggleChecked)).toBe(true);
+
+      // The link and its count appear only while the tracker is on.
+      await open(page, "/", "#workspace-navigation");
+
+      const issuesLink = page.getByRole("link", { name: /Issues/ });
+
+      await expect(issuesLink).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('[aria-label="3 issues need you"]')).toBeVisible();
+
+      await issuesLink.click();
+      await expect(page).toHaveURL(/\/issues$/);
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await dismissDialog(page);
+
+      // The three sections, their whole-project counts, and the rows All projects merges.
+      await expect(
+        page.locator('section[aria-labelledby="issues-needs-you"] .issues-heading'),
+      ).toHaveText("Needs you 3");
+      await expect(
+        page.locator('section[aria-labelledby="issues-in-review"] .issues-heading'),
+      ).toHaveText("In review 1");
+      await expect(
+        page.locator('section[aria-labelledby="issues-done"] .issues-heading'),
+      ).toHaveText("Done 3");
+
+      const needsRows = page.locator('section[aria-labelledby="issues-needs-you"] .issues-row');
+      const doneRows = page.locator('section[aria-labelledby="issues-done"] .issues-row');
+
+      await expect(needsRows).toHaveCount(3);
+      await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(boltNeeds.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[0]!.key, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeReview.title, { exact: true })).toBeVisible();
+
+      for (let index = 0; index < 3; index += 1) {
+        const row = await needsRows.nth(index).textContent();
+
+        expect(row).toMatch(/Acme|Bolt/);
+      }
+
+      // Done is collapsed and remembered in this browser; reloading keeps it open.
+      const doneToggle = page.locator(".issues-collapse");
+
+      await expect(doneToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(page.getByText(acmeDone[0]!.title, { exact: true })).not.toBeVisible();
+
+      await doneToggle.click();
+      await expect(doneToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(page.getByText(acmeDone[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(boltDone.title, { exact: true })).toBeVisible();
+      await expect(doneRows).toHaveCount(3);
+
+      await page.reload();
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await dismissDialog(page);
+      await expect(page.locator(".issues-collapse")).toHaveAttribute("aria-expanded", "true");
+      await expect(page.getByText(acmeDone[0]!.title, { exact: true })).toBeVisible();
+
+      // The picker filters the list and keeps its choice in the URL across a reload.
+      await selectProject(page, `${acme} · Acme`);
+      await expect(page).toHaveURL(new RegExp(`\\?project=${acme}$`));
+      await expect(
+        page.locator('section[aria-labelledby="issues-needs-you"] .issues-heading'),
+      ).toHaveText("Needs you 2");
+      await expect(page.locator(".issues-project")).toHaveCount(0);
+      await expect(page.getByText(boltNeeds.title, { exact: true })).toHaveCount(0);
+
+      await page.reload();
+      await expect(page.locator("#issues-project")).toHaveAttribute("data-value", acme, {
+        timeout: 15_000,
+      });
+      await dismissDialog(page);
+      await expect(
+        page.locator('section[aria-labelledby="issues-needs-you"] .issues-heading'),
+      ).toHaveText("Needs you 2");
+
+      // A new project with 51 Done issues proves the 50-row page and its Show more button.
+      const paging = newCode("P", taken);
+
+      await createProject(paging, "Paging");
+
+      for (let number = 0; number < 51; number += 1)
+        await createIssue(paging, `Paged issue ${number + 1}`, "done");
+
+      await page.reload();
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await dismissDialog(page);
+      await selectProject(page, `${paging} · Paging`);
+      await expect(
+        page.locator('section[aria-labelledby="issues-done"] .issues-heading'),
+      ).toHaveText("Done 51");
+
+      const pagedRows = page.locator('section[aria-labelledby="issues-done"] .issues-row');
+
+      await expect(pagedRows).toHaveCount(50);
+
+      const more = page.locator('section[aria-labelledby="issues-done"] .issues-more');
+
+      await expect(more).toBeVisible();
+      await more.click();
+      await expect(pagedRows).toHaveCount(51, { timeout: 10_000 });
+      await expect(more).toHaveCount(0);
+
+      // On a phone each row is at least 44px and stacks the title under the key and time.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.reload();
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await dismissDialog(page);
+      await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
+
+      const layout = await pagedRows.first().evaluate((row) => {
+        const key = row.querySelector(".issues-key");
+        const title = row.querySelector(".issues-title");
+        const time = row.querySelector(".issues-time");
+
+        if (!key || !title || !time) return null;
+
+        const box = row.getBoundingClientRect();
+        const keyBox = key.getBoundingClientRect();
+        const titleBox = title.getBoundingClientRect();
+        const timeBox = time.getBoundingClientRect();
+
+        return {
+          height: box.height,
+          width: box.width,
+          listWidth: row.parentElement?.getBoundingClientRect().width ?? 0,
+          keyTop: keyBox.top,
+          timeTop: timeBox.top,
+          titleTop: titleBox.top,
+        };
+      });
+
+      if (!layout) throw new Error("A Done row did not have its key, title and time");
+
+      expect(layout.height).toBeGreaterThanOrEqual(44);
+      expect(Math.abs(layout.keyTop - layout.timeTop)).toBeLessThan(4);
+      expect(layout.titleTop).toBeGreaterThan(layout.keyTop + 8);
+      expect(layout.width).toBeGreaterThanOrEqual(layout.listWidth - 1);
+
+      // Off means the link is gone and the page says how to turn it back on.
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await open(page, "/settings/account", "#issue-tracker");
+
+      const closing = page!.locator("#issue-tracker");
+
+      await expect.poll(async () => await closing.evaluate(toggleReady)).toBe(true);
+      await expect.poll(async () => await closing.evaluate(toggleChecked)).toBe(true);
+      await closing.click();
+      await expect.poll(async () => (await setting()).enabled).toBe(false);
+
+      await open(page, "/", "#workspace-navigation");
+      await sleep(1_000);
+      await expect(page.getByRole("link", { name: /Issues/ })).toHaveCount(0);
+
+      await open(page, "/issues", ".empty-state");
+      await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Settings", exact: true })).toHaveAttribute(
+        "href",
+        "/settings/account",
+      );
+    } finally {
+      // Leave the tracker off: this spec's last act is the switch, and a failed run must not leave
+      // every later local run with a tracker it did not expect.
+      await setTracker(false).catch(() => {});
+      await page?.close().catch(() => {});
+      connection?.close();
+      await worker.stop();
+    }
+  },
+);

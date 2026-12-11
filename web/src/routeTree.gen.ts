@@ -21,6 +21,7 @@ import { Route as SettingsGithubRouteImport } from './routes/settings/github'
 import { Route as SettingsModelsRouteImport } from './routes/settings/models'
 import { Route as SettingsRepositoriesRouteImport } from './routes/settings/repositories'
 import { Route as SettingsSlackRouteImport } from './routes/settings/slack'
+import { Route as AppIssuesIndexRouteImport } from './routes/_app/issues.index'
 import { Route as AppSessionSessionIdRouteImport } from './routes/_app/session.$sessionId'
 import { Route as AppWorkspaceWorkspaceIdIndexRouteImport } from './routes/_app/workspace.$workspaceId.index'
 import { Route as AppWorkspaceWorkspaceIdSessionSessionIdRouteImport } from './routes/_app/workspace.$workspaceId.session.$sessionId'
@@ -84,6 +85,11 @@ const SettingsSlackRoute = SettingsSlackRouteImport.update({
   path: '/slack',
   getParentRoute: () => SettingsRoute,
 } as any)
+const AppIssuesIndexRoute = AppIssuesIndexRouteImport.update({
+  id: '/issues/',
+  path: '/issues/',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSessionSessionIdRoute = AppSessionSessionIdRouteImport.update({
   id: '/session/$sessionId',
   path: '/session/$sessionId',
@@ -115,6 +121,7 @@ export interface FileRoutesByFullPath {
   '/settings/slack': typeof SettingsSlackRoute
   '/settings/': typeof SettingsIndexRoute
   '/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/issues/': typeof AppIssuesIndexRoute
   '/workspace/$workspaceId/': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -130,6 +137,7 @@ export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/issues': typeof AppIssuesIndexRoute
   '/workspace/$workspaceId': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -148,6 +156,7 @@ export interface FileRoutesById {
   '/_app/': typeof AppIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/_app/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/_app/issues/': typeof AppIssuesIndexRoute
   '/_app/workspace/$workspaceId/': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/_app/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -166,6 +175,7 @@ export interface FileRouteTypes {
     | '/settings/slack'
     | '/settings/'
     | '/session/$sessionId'
+    | '/issues/'
     | '/workspace/$workspaceId/'
     | '/workspace/$workspaceId/session/$sessionId'
   fileRoutesByTo: FileRoutesByTo
@@ -181,6 +191,7 @@ export interface FileRouteTypes {
     | '/'
     | '/settings'
     | '/session/$sessionId'
+    | '/issues'
     | '/workspace/$workspaceId'
     | '/workspace/$workspaceId/session/$sessionId'
   id:
@@ -198,6 +209,7 @@ export interface FileRouteTypes {
     | '/_app/'
     | '/settings/'
     | '/_app/session/$sessionId'
+    | '/_app/issues/'
     | '/_app/workspace/$workspaceId/'
     | '/_app/workspace/$workspaceId/session/$sessionId'
   fileRoutesById: FileRoutesById
@@ -293,6 +305,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsSlackRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/_app/issues/': {
+      id: '/_app/issues/'
+      path: '/issues'
+      fullPath: '/issues/'
+      preLoaderRoute: typeof AppIssuesIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/session/$sessionId': {
       id: '/_app/session/$sessionId'
       path: '/session/$sessionId'
@@ -321,6 +340,7 @@ interface AppRouteChildren {
   AppFeedRoute: typeof AppFeedRoute
   AppIndexRoute: typeof AppIndexRoute
   AppSessionSessionIdRoute: typeof AppSessionSessionIdRoute
+  AppIssuesIndexRoute: typeof AppIssuesIndexRoute
   AppWorkspaceWorkspaceIdIndexRoute: typeof AppWorkspaceWorkspaceIdIndexRoute
   AppWorkspaceWorkspaceIdSessionSessionIdRoute: typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -329,6 +349,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppFeedRoute: AppFeedRoute,
   AppIndexRoute: AppIndexRoute,
   AppSessionSessionIdRoute: AppSessionSessionIdRoute,
+  AppIssuesIndexRoute: AppIssuesIndexRoute,
   AppWorkspaceWorkspaceIdIndexRoute: AppWorkspaceWorkspaceIdIndexRoute,
   AppWorkspaceWorkspaceIdSessionSessionIdRoute:
     AppWorkspaceWorkspaceIdSessionSessionIdRoute,

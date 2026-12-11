@@ -1,0 +1,533 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { ChevronRightIcon } from "@heroicons/react/16/solid";
+import {
+  ISSUE_STATUSES,
+  STATUS_TITLES,
+  mergeIssues,
+  projectChoices,
+  projectName,
+  readIssuePage,
+  readNeedsYou,
+  readProjects,
+  sectionFromPages,
+  type Issue,
+  type IssueStatus,
+  type Project,
+  type Section,
+} from "../lib/issues";
+import { ago } from "../lib/time";
+import { Picker } from "./picker";
+
+/** One page of issues per section, and per project when "All projects" is selected. */
+const PAGE = 50;
+
+/** Where this browser remembers whether the Done section is open. */
+const DONE_KEY = "dolly.issues.done.v1";
+
+/** What the sidebar and the Issues page know about the tracker before they ask for issues. */
+export type IssueTracker = {
+  /** Undefined until a load answers; false is the tracker's switch being off. */
+  readonly enabled: boolean | undefined;
+  readonly projects: readonly Project[];
+  /** `needs you` issues across every non-archived project, for the sidebar badge. */
+  readonly count: number;
+  readonly error: string;
+  readonly loading: boolean;
+  readonly reload: () => void;
+};
+
+function message(cause: unknown, fallback: string) {
+  return cause instanceof Error ? cause.message : fallback;
+}
+
+/**
+ * The projects and the `needs you` count the sidebar needs.
+ *
+ * One request for the project list and one small page per project for its count: the API has no
+ * cross-project list, so the badge is the only way to know across projects without fetching every
+ * issue. It loads when the app is signed in and again when the Issues page is visited (the caller
+ * does that), and never polls.
+ */
+export function useIssueTracker(connected: boolean): IssueTracker {
+  const [state, setState] = useState<{
+    enabled: boolean | undefined;
+    projects: readonly Project[];
+    count: number;
+    error: string;
+    loading: boolean;
+  }>({ enabled: undefined, projects: [], count: 0, error: "", loading: false });
+
+  const [version, setVersion] = useState(0);
+  const loads = useRef(0);
+
+  useEffect(() => {
+    if (!connected) return;
+
+    const controller = new AbortController();
+    const seq = ++loads.current;
+
+    setState((held) => ({ ...held, loading: true, error: "" }));
+
+    void (async () => {
+      try {
+        const listed = await readProjects(controller.signal);
+
+        if (seq !== loads.current || controller.signal.aborted) return;
+
+        if (!listed.enabled) {
+          setState({ enabled: false, projects: [], count: 0, error: "", loading: false });
+
+          return;
+        }
+
+        let count = 0;
+        let error = "";
+
+        try {
+          count = await readNeedsYou(listed.projects, controller.signal);
+        } catch (cause) {
+          if (!controller.signal.aborted)
+            error = message(cause, "Could not count the issues that need you.");
+        }
+
+        if (seq !== loads.current || controller.signal.aborted) return;
+
+        setState({ enabled: true, projects: listed.projects, count, error, loading: false });
+      } catch (cause) {
+        if (seq !== loads.current || controller.signal.aborted) return;
+
+        // Keep what a previous answer said: an outage does not turn the tracker off.
+        setState((held) => ({
+          ...held,
+          loading: false,
+          error: message(cause, "Could not load the issue tracker."),
+        }));
+      }
+    })();
+
+    return () => controller.abort();
+  }, [connected, version]);
+
+  const reload = useCallback(() => setVersion((value) => value + 1), []);
+
+  return { ...state, reload };
+}
+
+/** The project picker in the Issues header: every non-archived project after "All projects". */
+export function IssueProjectPicker({
+  projects,
+  selected,
+  onSelect,
+  disabled = false,
+}: {
+  projects: readonly Project[];
+  selected: string;
+  onSelect: (code: string) => void;
+  disabled?: boolean;
+}) {
+  const choices = projectChoices(projects);
+  const label = choices.find((choice) => choice.value === selected)?.label ?? "All projects";
+
+  return (
+    <Picker
+      id="issues-project"
+      label="Project"
+      className="issues-project-picker"
+      align="end"
+      value={selected}
+      options={choices}
+      disabled={disabled}
+      onChange={onSelect}
+      trigger={<span>{label}</span>}
+    />
+  );
+}
+
+type SectionState = Section & {
+  readonly loading: boolean;
+  readonly error: string;
+};
+
+type View =
+  | { readonly phase: "loading" }
+  | { readonly phase: "error"; readonly message: string }
+  | { readonly phase: "ready"; readonly sections: Readonly<Record<IssueStatus, SectionState>> };
+
+function emptySections(): Record<IssueStatus, SectionState> {
+  const section = (): SectionState => ({
+    issues: [],
+    count: 0,
+    cursors: {},
+    loading: false,
+    error: "",
+  });
+
+  return { "needs you": section(), "in review": section(), done: section() };
+}
+
+function readDoneOpen() {
+  try {
+    return localStorage.getItem(DONE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeDoneOpen(open: boolean) {
+  try {
+    localStorage.setItem(DONE_KEY, String(open));
+  } catch {
+    // Private mode or a full quota: the section still opens for this visit.
+  }
+}
+
+/** The Issues page's content: three sections of the selected project's issues. */
+export function IssuesView({
+  tracker,
+  selected,
+  onRetry,
+}: {
+  tracker: IssueTracker;
+  /** The project code the URL names, or "" for all projects. */
+  selected: string;
+  onRetry: () => void;
+}) {
+  const [view, setView] = useState<View>({ phase: "loading" });
+  const [doneOpen, setDoneOpen] = useState(readDoneOpen);
+  const loads = useRef(0);
+  const live = useRef(true);
+  const projects = tracker.projects;
+
+  const effective =
+    selected && projects.some((project) => project.code === selected) ? selected : "";
+
+  useEffect(
+    () => () => {
+      live.current = false;
+    },
+    [],
+  );
+
+  const load = useCallback(
+    async (signal: AbortSignal) => {
+      const chosen = effective
+        ? projects.filter((project) => project.code === effective)
+        : projects;
+
+      const seq = ++loads.current;
+
+      setView({ phase: "loading" });
+
+      try {
+        const loaded = await Promise.all(
+          ISSUE_STATUSES.map(async (status) => {
+            const pages = await Promise.all(
+              chosen.map((project) => readIssuePage(project.code, status, undefined, signal, PAGE)),
+            );
+
+            return [
+              status,
+              { ...sectionFromPages(status, pages), loading: false, error: "" },
+            ] as const;
+          }),
+        );
+
+        if (seq !== loads.current || signal.aborted || !live.current) return;
+
+        const sections = emptySections();
+
+        for (const [status, section] of loaded) sections[status] = section;
+
+        setView({ phase: "ready", sections });
+      } catch (cause) {
+        if (seq !== loads.current || signal.aborted || !live.current) return;
+
+        setView({ phase: "error", message: message(cause, "Could not load issues.") });
+      }
+    },
+    [effective, projects],
+  );
+
+  useEffect(() => {
+    if (tracker.enabled !== true) return;
+
+    const controller = new AbortController();
+
+    void load(controller.signal);
+
+    return () => controller.abort();
+  }, [load, tracker.enabled]);
+
+  async function showMore(status: IssueStatus) {
+    if (view.phase !== "ready") return;
+
+    const section = view.sections[status];
+    const cursors = Object.entries(section.cursors);
+
+    if (cursors.length === 0 || section.loading) return;
+
+    const seq = loads.current;
+
+    setView((held) =>
+      held.phase === "ready"
+        ? {
+            ...held,
+            sections: {
+              ...held.sections,
+              [status]: { ...held.sections[status], loading: true, error: "" },
+            },
+          }
+        : held,
+    );
+
+    try {
+      const pages = await Promise.all(
+        cursors.map(([code, cursor]) => readIssuePage(code, status, cursor, undefined, PAGE)),
+      );
+
+      if (seq !== loads.current || !live.current) return;
+
+      setView((held) => {
+        if (held.phase !== "ready") return held;
+
+        const current = held.sections[status];
+        const issues = mergeIssues([current.issues, ...pages.map((page) => page.issues)]);
+        const next = { ...current.cursors };
+
+        for (const [index, [code]] of cursors.entries()) {
+          const cursor = pages[index]?.nextCursor;
+
+          if (cursor) next[code] = cursor;
+          else delete next[code];
+        }
+
+        return {
+          ...held,
+          sections: {
+            ...held.sections,
+            [status]: {
+              issues,
+              count: Math.max(current.count, issues.length),
+              cursors: next,
+              loading: false,
+              error: "",
+            },
+          },
+        };
+      });
+    } catch (cause) {
+      if (seq !== loads.current || !live.current) return;
+
+      setView((held) =>
+        held.phase === "ready"
+          ? {
+              ...held,
+              sections: {
+                ...held.sections,
+                [status]: {
+                  ...held.sections[status],
+                  loading: false,
+                  error: message(cause, "Could not load more issues."),
+                },
+              },
+            }
+          : held,
+      );
+    }
+  }
+
+  function toggleDone() {
+    const open = !doneOpen;
+
+    setDoneOpen(open);
+    writeDoneOpen(open);
+  }
+
+  if (tracker.enabled === false)
+    return (
+      <div className="issues-view">
+        <div className="empty-state">
+          <p>The issue tracker is off</p>
+          <Link to="/settings/account" className="secondary-button">
+            Settings
+          </Link>
+        </div>
+      </div>
+    );
+
+  if (tracker.enabled === undefined)
+    return (
+      <div className="issues-view">
+        {tracker.error ? (
+          <IssueAlert message={tracker.error} onRetry={onRetry} />
+        ) : (
+          <IssueSkeleton />
+        )}
+      </div>
+    );
+
+  if (view.phase === "loading")
+    return (
+      <div className="issues-view">
+        <IssueSkeleton />
+      </div>
+    );
+
+  if (view.phase === "error")
+    return (
+      <div className="issues-view">
+        <IssueAlert message={view.message} onRetry={onRetry} />
+      </div>
+    );
+
+  const total = ISSUE_STATUSES.reduce((count, status) => count + view.sections[status].count, 0);
+
+  if (total === 0)
+    return (
+      <div className="issues-view">
+        <div className="empty-state">
+          <p>No issues yet</p>
+        </div>
+      </div>
+    );
+
+  const now = Date.now();
+
+  const rows = (status: IssueStatus) => (
+    <ul
+      className="issues-list"
+      id={status === "done" ? "issues-done-list" : undefined}
+      hidden={status === "done" && !doneOpen}
+    >
+      {view.sections[status].issues.map((issue) => (
+        <IssueRow
+          key={issue.key}
+          issue={issue}
+          projects={projects}
+          showProject={effective === ""}
+          now={now}
+        />
+      ))}
+    </ul>
+  );
+
+  const more = (status: IssueStatus) => {
+    const section = view.sections[status];
+
+    if (Object.keys(section.cursors).length === 0) return null;
+
+    return (
+      <>
+        <button
+          type="button"
+          className="secondary-button issues-more"
+          disabled={section.loading}
+          onClick={() => void showMore(status)}
+        >
+          Show more
+        </button>
+        {section.error && (
+          <p role="alert" className="error-text issues-more-error">
+            {section.error}
+          </p>
+        )}
+      </>
+    );
+  };
+
+  const section = (status: IssueStatus) => {
+    const counted = (
+      <span
+        className="thread-count"
+        aria-label={`${view.sections[status].count} ${
+          view.sections[status].count === 1 ? "issue" : "issues"
+        }`}
+      >
+        {view.sections[status].count}
+      </span>
+    );
+
+    return (
+      <section
+        className="issues-section"
+        key={status}
+        aria-labelledby={`issues-${status.replace(" ", "-")}`}
+      >
+        <h2 className="issues-heading" id={`issues-${status.replace(" ", "-")}`}>
+          {status === "done" ? (
+            <button
+              type="button"
+              className="thread-caption issues-collapse"
+              aria-expanded={doneOpen}
+              aria-controls="issues-done-list"
+              onClick={toggleDone}
+            >
+              <ChevronRightIcon
+                className={`thread-fold ${doneOpen ? "open" : ""}`}
+                aria-hidden="true"
+              />
+              <span>{STATUS_TITLES[status]}</span> {counted}
+            </button>
+          ) : (
+            <>
+              {STATUS_TITLES[status]} {counted}
+            </>
+          )}
+        </h2>
+        {rows(status)}
+        {status !== "done" || doneOpen ? more(status) : null}
+      </section>
+    );
+  };
+
+  return (
+    <div className="issues-view">
+      <div className="issues-inner">{ISSUE_STATUSES.map(section)}</div>
+    </div>
+  );
+}
+
+function IssueRow({
+  issue,
+  projects,
+  showProject,
+  now,
+}: {
+  issue: Issue;
+  projects: readonly Project[];
+  showProject: boolean;
+  now: number;
+}) {
+  return (
+    <li className="issues-row">
+      <span className="issues-key">{issue.key}</span>
+      <span className="issues-title">{issue.title}</span>
+      {showProject && <span className="issues-project">{projectName(projects, issue.code)}</span>}
+      <span className="issues-time">{ago(issue.updatedAt, now)}</span>
+    </li>
+  );
+}
+
+function IssueAlert({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="issues-inner">
+      <div className="inline-alert" role="alert">
+        <span>{message}</span>
+        <button type="button" className="secondary-button" onClick={onRetry}>
+          Retry
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function IssueSkeleton() {
+  return (
+    <div className="issues-inner issues-loading" role="status" aria-label="Loading issues">
+      {[70, 55, 82, 64, 76, 52, 68].map((width) => (
+        <span key={width} className="sidebar-skeleton" style={{ width: `${width}%` }} />
+      ))}
+    </div>
+  );
+}

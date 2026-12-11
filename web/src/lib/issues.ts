@@ -1,0 +1,239 @@
+import * as Schema from "effect/Schema";
+import { request, RequestError } from "./api";
+
+/**
+ * The issue tracker's read side in the web app: the wire shapes of `GET /api/projects` and
+ * `GET /api/projects/:code/issues` (src/projects-routes.ts), the queries the pages ask, and the
+ * mapping from those answers to the list the Issues page draws.
+ *
+ * A project's issues are one keyset page per status: the API has no cross-project list, so "All
+ * projects" is one request per project, merged here by last activity. The counts a page carries are
+ * for the whole project, which is what the sidebar badge sums: one small page per project is enough
+ * to count every `needs you` issue without walking the list.
+ */
+
+/** The tracker's three statuses as the object stores them, which is how an issue answers. */
+export type IssueStatus = "needs you" | "in review" | "done";
+
+/** The statuses in the order the Issues page shows them. */
+export const ISSUE_STATUSES: readonly IssueStatus[] = ["needs you", "in review", "done"];
+
+/** The title each section shows. */
+export const STATUS_TITLES: Readonly<Record<IssueStatus, string>> = {
+  "needs you": "Needs you",
+  "in review": "In review",
+  done: "Done",
+};
+
+/** The query spelling of each stored status (src/projects-routes.ts `STATUSES`). */
+export const STATUS_QUERIES: Readonly<Record<IssueStatus, string>> = {
+  "needs you": "needs-you",
+  "in review": "in-review",
+  done: "done",
+};
+
+const ProjectRecord = Schema.Struct({
+  code: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  archived: Schema.Boolean,
+  createdAt: Schema.Finite,
+});
+
+export type Project = typeof ProjectRecord.Type;
+
+const ProjectsAnswer = Schema.Struct({ projects: Schema.Array(ProjectRecord) });
+
+/** One project as `GET /api/projects` answers it, in the order the directory listed them. */
+export function projectList(text: string): readonly Project[] {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectsAnswer))(text).projects;
+}
+
+const IssueRecord = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  epicNumber: Schema.NullOr(Schema.Finite),
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["needs you", "in review", "done"]),
+  statusBy: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  doneAt: Schema.NullOr(Schema.Finite),
+});
+
+export type Issue = typeof IssueRecord.Type;
+
+const CountsRecord = Schema.Struct({
+  needsYou: Schema.Finite,
+  inReview: Schema.Finite,
+  done: Schema.Finite,
+  epics: Schema.Finite,
+});
+
+export type IssueCounts = typeof CountsRecord.Type;
+
+const IssuePageAnswer = Schema.Struct({
+  code: Schema.String,
+  issues: Schema.Array(IssueRecord),
+  /** Absent from an object older than the header's counts; every current one answers it. */
+  counts: Schema.optional(CountsRecord),
+  nextCursor: Schema.NullOr(Schema.String),
+});
+
+/** One page of one project's issues, with the counts for the whole project when it answered them. */
+export type IssuePage = typeof IssuePageAnswer.Type;
+
+/** One page of one project's issues as the API answered it, its ids under the project's code now. */
+export function issuePage(text: string): IssuePage {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssuePageAnswer))(text);
+}
+
+/** The number a page's whole-project counts give one status. */
+export function countOf(counts: IssueCounts, status: IssueStatus): number {
+  if (status === "needs you") return counts.needsYou;
+
+  if (status === "in review") return counts.inReview;
+
+  return counts.done;
+}
+
+/**
+ * How many issues of one status the pages cover. A page's counts are for its whole project, so they
+ * are exact even when the page itself holds one row; a page from an object that answered no counts
+ * falls back to the rows it did answer.
+ */
+export function countsFor(pages: readonly IssuePage[], status: IssueStatus): number {
+  return pages.reduce(
+    (total, page) =>
+      total +
+      (page.counts
+        ? countOf(page.counts, status)
+        : page.issues.filter((issue) => issue.status === status).length),
+    0,
+  );
+}
+
+/**
+ * The sidebar badge: every `needs you` issue across the projects asked about. The pages it sums are
+ * requested with `status=needs-you&limit=1`, so the rows alone cannot count them; the counts can,
+ * and the fallback only matters for an object that answers no counts at all.
+ */
+export function needsYouTotal(pages: readonly IssuePage[]): number {
+  return countsFor(pages, "needs you");
+}
+
+/** Every issue the lists hold, newest last activity first, with the API's number tie-break. */
+export function mergeIssues(lists: readonly (readonly Issue[])[]): Issue[] {
+  return lists
+    .flatMap((issues) => issues)
+    .sort(
+      (left, right) =>
+        right.updatedAt - left.updatedAt ||
+        right.number - left.number ||
+        left.code.localeCompare(right.code),
+    );
+}
+
+/** One section's rows, its whole-project count, and the next cursor each project's page named. */
+export type Section = {
+  readonly issues: readonly Issue[];
+  readonly count: number;
+  readonly cursors: Readonly<Record<string, string>>;
+};
+
+/** The section one status's first pages make: rows merged across projects, counts summed. */
+export function sectionFromPages(status: IssueStatus, pages: readonly IssuePage[]): Section {
+  return {
+    issues: mergeIssues(pages.map((page) => page.issues)),
+    count: countsFor(pages, status),
+    cursors: Object.fromEntries(
+      pages.flatMap((page) => (page.nextCursor ? [[page.code, page.nextCursor] as const] : [])),
+    ),
+  };
+}
+
+export type ProjectChoice = { readonly value: string; readonly label: string };
+
+/** The project picker's options: every non-archived project, after "All projects". */
+export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
+  return [
+    { value: "", label: "All projects" },
+    ...projects.map((project) => ({
+      value: project.code,
+      label: `${project.code} · ${project.title}`,
+    })),
+  ];
+}
+
+/** The project's name for an issue row, or its code when the list no longer holds it. */
+export function projectName(projects: readonly Project[], code: string): string {
+  return projects.find((project) => project.code === code)?.title ?? code;
+}
+
+/** The settings answer once decoded: whether the tracker's routes are on. */
+export function trackerSetting(text: string): boolean {
+  return Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ enabled: Schema.Boolean })),
+  )(text).enabled;
+}
+
+/** `GET /api/settings/projects`. */
+export async function readTrackerSetting(signal?: AbortSignal): Promise<boolean> {
+  return trackerSetting(await request("/settings/projects", undefined, signal));
+}
+
+/** `PUT /api/settings/projects`, which answers the switch as the directory stored it. */
+export async function writeTrackerSetting(enabled: boolean): Promise<boolean> {
+  return trackerSetting(await request("/settings/projects", { enabled }, undefined, "PUT"));
+}
+
+/** The projects the tracker lists, or an off answer from the routes' unmatched-path 404. */
+export async function readProjects(
+  signal?: AbortSignal,
+): Promise<
+  { readonly enabled: false } | { readonly enabled: true; readonly projects: readonly Project[] }
+> {
+  try {
+    return { enabled: true, projects: projectList(await request("/projects", undefined, signal)) };
+  } catch (cause) {
+    if (cause instanceof RequestError && cause.status === 404) return { enabled: false };
+
+    throw cause;
+  }
+}
+
+/** One page of one project's issues, in the activity order the API keeps. */
+export async function readIssuePage(
+  code: string,
+  status: IssueStatus,
+  cursor?: string,
+  signal?: AbortSignal,
+  limit = 50,
+): Promise<IssuePage> {
+  const query = new URLSearchParams({ status: STATUS_QUERIES[status], limit: String(limit) });
+
+  if (cursor) query.set("cursor", cursor);
+
+  return issuePage(
+    await request(`/projects/${encodeURIComponent(code)}/issues?${query}`, undefined, signal),
+  );
+}
+
+/**
+ * The `needs you` count across projects, one small page each. The pages are asked for one row: their
+ * `counts.needsYou` is the whole project's count, so the row is never what the badge adds up.
+ */
+export async function readNeedsYou(
+  projects: readonly Project[],
+  signal?: AbortSignal,
+): Promise<number> {
+  const pages = await Promise.all(
+    projects.map((project) => readIssuePage(project.code, "needs you", undefined, signal, 1)),
+  );
+
+  return needsYouTotal(pages);
+}

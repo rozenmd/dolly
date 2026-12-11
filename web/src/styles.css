@@ -2135,6 +2135,132 @@ code.summary-label {
   white-space: nowrap;
 }
 
+/* Issues: the tracker's read-only list, one section per status and one row per issue. */
+.issues-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+}
+.issues-inner {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+}
+.issues-loading {
+  display: flex;
+  flex-direction: column;
+}
+.issues-section {
+  margin-bottom: 18px;
+}
+.issues-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 4px;
+  color: var(--faint);
+  font-size: 12px;
+  font-weight: 500;
+}
+.issues-heading .thread-count {
+  font-size: 12px;
+}
+/* The Done heading is its section's collapse control; the other two are plain headings. */
+.issues-collapse {
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.issues-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* The list's own display would otherwise win over the hidden attribute while Done is collapsed. */
+.issues-list[hidden] {
+  display: none;
+}
+.issues-row {
+  display: grid;
+  grid-template-areas: "key title project time";
+  grid-template-columns: 80px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 12px;
+  height: 40px;
+  padding: 0 8px;
+  border-top: 1px solid var(--line);
+}
+.issues-key {
+  grid-area: key;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-title {
+  grid-area: title;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-project {
+  grid-area: project;
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-time {
+  grid-area: time;
+  justify-self: end;
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.issues-more {
+  margin: 8px 8px 0;
+}
+.issues-more-error {
+  margin: 8px;
+}
+@media (max-width: 760px) {
+  .issues-view {
+    padding: 12px 12px 24px;
+  }
+  /* Two lines: key and time first, then the title, with the whole row a 44px tap target. */
+  .issues-row {
+    grid-template-areas:
+      "key project time"
+      "title title title";
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    height: auto;
+    min-height: 44px;
+    padding: 9px 4px;
+    row-gap: 2px;
+  }
+  .issues-project {
+    max-width: 100%;
+  }
+  .issues-title {
+    display: -webkit-box;
+    overflow: hidden;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+}
+
 /* Dialogs */
 .modal {
   width: calc(100% - 32px);
