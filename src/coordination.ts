@@ -266,6 +266,14 @@ export function messageNotTaken(id: string) {
   return `\`${id}\` did not take the message.`;
 }
 
+/**
+ * What `cancel_task` answers for a target this session may not stop: main's own sentence, and the
+ * answer whether this object's records place the target or `owner`'s do.
+ */
+function cancelRefusal(id: string) {
+  return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
+}
+
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
@@ -813,6 +821,36 @@ export type CoordinationDeps = {
    * nothing for a message that names nothing (and a target `owner` hosts pays nothing at all).
    */
   homedPossible?: (id: string) => boolean;
+  /**
+   * Whether `id` has the 16-character shape a public id `owner` creates in an object of its own has
+   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere`/`stopElsewhere`
+   * ask it before they ask `owner` anything, so an id that cannot name such a session costs no RPC
+   * and no read — including inside a session object, where `homedPossible` answers false by design.
+   */
+  homedId?: (id: string) => boolean;
+  /**
+   * `task_status` for a target that lives in an object of its own, when `reach` did not place it:
+   * the "if every session were hosted in `owner`" rule, decided by the object that keeps the
+   * records. `owner` answers it here from its own `home:`/`child-parent:`/`session-origin:` rows;
+   * a session object relays it to `owner` (`statusFrom`), the only object that keeps them, so no
+   * permission ever rests on a session object's own `reachesAll` — which reads every adopted
+   * conversation as web-started. Undefined leaves `reach`'s refusal, and so does an `{ error }`.
+   */
+  statusElsewhere?: (
+    caller: ConversationId,
+    id: string,
+    lines: number,
+  ) => Promise<RemoteStatus | { error: string } | undefined>;
+  /**
+   * `cancel_task` for a target in an object of its own, when `reach` did not place it: the same
+   * rung one tool over, and the same rule — `owner`'s records say whether `caller` spawned it, which
+   * is the only thing main lets `cancel_task` stop. Undefined or `{ error }` leaves `cancel`'s own
+   * sentence, which is `main`'s.
+   */
+  stopElsewhere?: (
+    caller: ConversationId,
+    id: string,
+  ) => Promise<{ stopped: boolean } | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -2199,7 +2237,21 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    if (!reached.ok) return { ok: false as const, error: reached.error };
+    // A target in an object of its own that this object's records do not place: `owner`'s records
+    // decide, as they would if every session were hosted here (see `statusElsewhere`). The refusal
+    // when they do not is this object's own — main's — whether the target is unknown or out of
+    // reach.
+    if (!reached.ok) {
+      const elsewhere = yield* attempt("session.status_elsewhere", () =>
+        this.statusElsewhere(caller, id, lines, context),
+      );
+
+      if (elsewhere === undefined) return { ok: false as const, error: reached.error };
+
+      if ("error" in elsewhere) return { ok: false as const, error: elsewhere.error };
+
+      return this.remoteStatusText(id, elsewhere);
+    }
 
     // A child in its own session object: its transcript, its workspace and its runs are there, so
     // the object hosting it is the only one that can say what it is doing. The state and the tail
@@ -2215,32 +2267,8 @@ export class Coordination {
         };
 
       const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
-      const child = reached.child;
-      const state = REMOTE_STATES[status.state];
-      const named = titleOf(child);
 
-      const meta = [
-        status.state,
-        ...(child?.mode ? [child.mode] : []),
-        ...(child ? [child.model] : []),
-        ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
-      ];
-
-      const parts = [
-        `Task \`${target}\` — *${state}* (${status.state})`,
-        `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${target}\`\n   ${meta.join(" · ")}`,
-      ];
-
-      if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
-
-      // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
-      if (status.evidence) parts.push(status.evidence);
-
-      parts.push(
-        `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
-      );
-
-      return { ok: true as const, text: parts.join("\n"), state, title: named };
+      return this.remoteStatusText(target, status, reached.child);
     }
 
     const target = reached.target;
@@ -2292,6 +2320,95 @@ export class Coordination {
     return { ok: true as const, text: parts.join("\n"), state, title: named ?? "" };
   });
 
+  /**
+   * `task_status`'s text for a target in an object of its own, from that object's own answer.
+   *
+   * `child` is this object's own record of the target, when it has one (a child it spawned): the
+   * mode, the model and the creation instant are the parent's facts, and only a child has them. A
+   * target this object knows by id alone (`statusElsewhere`) shows what its own object answered —
+   * state, title, evidence and transcript tail — and nothing the answer never carried, so a status
+   * read of a session hosted elsewhere is a clearly labelled subset of the local one.
+   */
+  private remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
+    const state = REMOTE_STATES[status.state];
+    const named = child === undefined ? (status.title ?? "") : titleOf(child);
+
+    const meta = [
+      status.state,
+      ...(child?.mode ? [child.mode] : []),
+      ...(child ? [child.model] : []),
+      ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
+    ];
+
+    const parts = [
+      `Task \`${id}\` — *${state}* (${status.state})`,
+      `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${id}\`\n   ${meta.join(" · ")}`,
+    ];
+
+    if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
+
+    // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
+    if (status.evidence) parts.push(status.evidence);
+
+    parts.push(
+      `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
+    );
+
+    return { ok: true as const, text: parts.join("\n"), state, title: named };
+  }
+
+  /**
+   * The target in an object of its own that `reach` did not place, read through the rung that keeps
+   * the records (`CoordinationDeps.statusElsewhere`): `owner`'s own in `owner`, and `owner` asked
+   * from a session object, where nothing but `owner` has them.
+   *
+   * Two gates come first, and both refuse for nothing. The in-memory shape gate is the one `homed`
+   * asks for a message, so an id that cannot name a session in an object of its own costs no read
+   * and no RPC — which is what a deployment that hosts nothing sees. The second is main's own
+   * read-only rule, applied where the caller's workspace lives: a read-only session stays within its
+   * own family, and this rung only ever reaches outside it, so no read-only session gains a reach
+   * `reach` refuses it. A rung that fails is a refusal in this object's words, never a failed call.
+   */
+  private async statusElsewhere(
+    caller: ConversationId,
+    id: string,
+    lines: number,
+    context: Context,
+  ): Promise<RemoteStatus | { error: string } | undefined> {
+    const elsewhere = this.deps.statusElsewhere;
+
+    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
+
+    try {
+      if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)))
+        return undefined;
+
+      return await elsewhere(caller, id, lines);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The `cancel_task` half of {@link statusElsewhere}: the target in an object of its own that
+   * `reach` did not place, asked of the rung that keeps the records. No read-only gate here, because
+   * main's cancel has none either: a read-only session may stop the tasks it spawned.
+   */
+  private async stopElsewhere(
+    caller: ConversationId,
+    id: string,
+  ): Promise<{ stopped: boolean } | { error: string } | undefined> {
+    const elsewhere = this.deps.stopElsewhere;
+
+    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
+
+    try {
+      return await elsewhere(caller, id);
+    } catch {
+      return undefined;
+    }
+  }
+
   cancel = Effect.fn("Coordination.cancel")(function* (
     this: Coordination,
     caller: ConversationId,
@@ -2300,8 +2417,20 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    if (!reached.ok || !reached.child)
-      return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
+    // A target in an object of its own that this object's records do not place: `owner`'s records
+    // decide whether this caller may stop it, exactly as main's rule does — only a session the
+    // caller spawned — and the answer is main's sentence either way (see `stopElsewhere`).
+    if (!reached.ok) {
+      const stopped = yield* attempt("session.stop_elsewhere", () =>
+        this.stopElsewhere(caller, id),
+      );
+
+      return stopped !== undefined && "stopped" in stopped && stopped.stopped
+        ? `Cancelled task \`${id}\`.`
+        : cancelRefusal(id);
+    }
+
+    if (!reached.child) return cancelRefusal(id);
 
     // A child in its own session object: its runs are that object's, so it stops them itself. It
     // answers whether anything was running; the sessions under it stop with it, as here.

@@ -74,12 +74,17 @@ import {
   SESSION_OBJECTS_KEY,
   sessionObjectKindEnabled,
   sessionObjectParents,
+  readStatusAnswer,
+  readStatusFromAnswer,
+  readStopFromAnswer,
   storedSessionObjects,
   type RemoteChildConfig,
   type RemoteSessions,
   type RemoteStatus,
   type SessionObjectsSetting,
   type SessionObjectSwitchKind,
+  type StatusFromAnswer,
+  type StopFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
 import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
@@ -583,6 +588,37 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
   return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+}
+
+/**
+ * Whether `id` has the shape of a session `owner` creates in an object of its own: the 16-character
+ * public id `mintObjectSessionId` is the only mint of (session-id.ts), in its canonical case. Pure
+ * and in memory, so `Coordination` can ask it in either role before it spends a read or an RPC on an
+ * id that cannot be one — inside a session object too, where `homedPossible` answers false by design
+ * because its own records say nothing.
+ */
+function isHomedId(id: string) {
+  const publicId = parsePublicId(id);
+
+  return publicId !== undefined && isObjectSessionId(publicId);
+}
+
+/** The refusal `task_status` gives a target this deployment's records do not place: main's words. */
+function unknownSession(id: string) {
+  return `No task/session with id \`${id}\`.`;
+}
+
+/**
+ * The refusal `task_status` gives a target it does place but this caller may not reach: main's
+ * words from `Coordination.reach`, so the same target reads the same way in either home.
+ */
+function unreachableSession(id: string) {
+  return `\`${id}\` is not a task this session spawned or its parent.`;
+}
+
+/** `task_status`'s transcript window, as the tool's own schema bounds it: 1 to 50 lines. */
+function clampLines(lines: number) {
+  return Number.isFinite(lines) ? Math.max(1, Math.min(Math.trunc(lines), 50)) : 12;
 }
 
 /**
@@ -2444,6 +2480,15 @@ export class Agent extends DurableObject<Env> {
     // that cannot name a session in an object of its own costs no read at all.
     homedPossible: (id) => this.homedPossible(id),
     homedTarget: (id) => this.homedTarget(id),
+    // The same gate's shape half alone, which a session object can answer too: an id that cannot
+    // name a session in an object of its own must cost it no RPC to `owner` and no read.
+    homedId: (id) => isHomedId(id),
+    // `task_status` and `cancel_task` for a target in an object of its own that `reach` did not
+    // place: `owner` decides from its own records, and a session object relays the question to
+    // `owner` — never answering it from its own `reachesAll`, which reads every adopted
+    // conversation as web-started.
+    statusElsewhere: (caller, id, lines) => this.statusElsewhere(caller, id, lines),
+    stopElsewhere: (caller, id) => this.stopElsewhere(caller, id),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -4886,13 +4931,17 @@ export class Agent extends DurableObject<Env> {
    * otherwise), so an answer there would let any adopted worker message every session.
    */
   private homedPossible(id: string) {
-    if (this.role !== "owner") return false;
+    return this.homedRecorded() && isHomedId(id);
+  }
 
-    if (this.homesRecorded !== true) return false;
-
-    const publicId = parsePublicId(id);
-
-    return publicId !== undefined && isObjectSessionId(publicId);
+  /**
+   * The in-memory half of `homedPossible` and of every read that follows it: this object is
+   * `owner`, and it has recorded a home at all (`homes:any` is written with the first one and never
+   * cleared). False costs the caller nothing — no read and no RPC — which is what a deployment with
+   * the setting off, and so nothing hosted anywhere, sees on every path that reaches a rung.
+   */
+  private homedRecorded() {
+    return this.role === "owner" && this.homesRecorded === true;
   }
 
   /**
@@ -4936,6 +4985,90 @@ export class Agent extends DurableObject<Env> {
       return undefined;
 
     return publicId;
+  }
+
+  /**
+   * `Coordination.statusElsewhere` in either role: the target in an object of its own that the
+   * caller's own `reach` did not place.
+   *
+   * `owner` answers it from its own records — where the target lives, the two family edges, and
+   * whether the caller may reach every session — with `statusInHomedObject`, the same function
+   * `statusFrom` runs for a session object. A session object cannot: it keeps none of those
+   * records, and its own `reachesAll` reads every adopted conversation as web-started, so it relays
+   * the whole question to `owner` and reads the answer defensively. Undefined leaves main's refusal,
+   * which is what an `owner` behind this build (no `statusFrom`), an answer this build cannot read,
+   * and a caller `owner`'s records do not place all get.
+   */
+  private async statusElsewhere(
+    caller: ConversationId,
+    id: string,
+    lines: number,
+  ): Promise<RemoteStatus | { error: string } | undefined> {
+    if (this.role === "owner") {
+      const answer = await this.statusInHomedObject(
+        id,
+        {
+          // A conversation here: the address a child of it records as its parent, and the caller's
+          // own state for the widest leg.
+          id: this.addressOf(caller),
+          mayReachAll: () => this.reachesEverySession(caller),
+        },
+        lines,
+        {},
+      );
+
+      return "error" in answer ? answer : answer.status;
+    }
+
+    try {
+      const answer = readStatusFromAnswer(
+        await this.env.AGENT.getByName("owner").statusFrom(this.callerName(), id, lines),
+      );
+
+      if (answer === undefined) return undefined;
+
+      return "error" in answer ? { error: answer.error } : answer.status;
+    } catch {
+      // An `owner` one deploy behind has no `statusFrom`, so the RPC rejects: main's own refusal,
+      // not a failed tool call.
+      return undefined;
+    }
+  }
+
+  /**
+   * `Coordination.stopElsewhere` in either role: `cancel_task` on a target the caller's own `reach`
+   * did not place.
+   *
+   * `owner` answers nothing for a conversation it hosts: the only target `cancel_task` may stop is
+   * one the caller spawned, and `reach` already answered for those (its registry, or the
+   * `child-parent:` record), so one it could not place is one this session did not spawn. A session
+   * object asks `owner` (`stopFrom`), which applies `cancel_task`'s own rule from its record.
+   */
+  private async stopElsewhere(
+    caller: ConversationId,
+    id: string,
+  ): Promise<{ stopped: boolean } | { error: string } | undefined> {
+    if (this.role === "owner") return undefined;
+
+    try {
+      return readStopFromAnswer(
+        await this.env.AGENT.getByName("owner").stopFrom(this.callerName(), id),
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Main's last leg of `Coordination.reach` for a conversation here, in its own order: the caller's
+   * workspace is writable, and what started it — the root of its chain of parents — is the web app.
+   * The same two legs `homed` applies before it reads a home for a message.
+   */
+  private async reachesEverySession(caller: ConversationId) {
+    return (
+      !isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)) &&
+      (await this.startedFromWeb(caller).catch(() => false))
+    );
   }
 
   /**
@@ -5057,6 +5190,160 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.childOfParent(parentPublicId, publicId))) return { ok: false };
 
     return this.stopRemote(publicId);
+  }
+
+  /**
+   * `task_status` for a session in an object of its own, asked by another session in an object of
+   * its own: the generalisation of `remoteChildStatus`, which answers only for a session's own
+   * children. `owner` is the only object that keeps the records saying where a session lives
+   * (`home:`), where it came from (`child-parent:`, `session-origin:`) and whether it may reach
+   * every session, so a session object relays the whole read through it.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()`), never tool
+   * input: Durable Object RPC names no caller, so that rule is what keeps one object from reading
+   * as another. `owner` then decides from its own records alone — the same rule
+   * `Coordination.reach` applies when both sessions are hosted here, so a caller reaches its own
+   * children, its own parent, and any session at all only when it is web-rooted and not read-only
+   * (`statusInHomedObject`, `webRooted`) — and never from anything the caller says about itself,
+   * because a session object reads every adopted conversation as web-started.
+   *
+   * A refusal is a value, not a throw: the target may not exist, may belong to another session's
+   * tree, or may be a create still adopting its object. A build one deploy behind has no such
+   * method at all and the RPC rejects, which the caller turns into the same refusal in its own
+   * words, so neither side's skew throws a tool call.
+   */
+  async statusFrom(
+    fromPublicId: string,
+    toId: string,
+    lines: number,
+    options?: { stateOnly?: boolean },
+  ): Promise<StatusFromAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+
+    // A caller that is not a session of this deployment names nothing: the target is answered as
+    // unknown, and nothing is read.
+    if (from === undefined) return { error: unknownSession(toId) };
+
+    return await this.statusInHomedObject(
+      toId,
+      { id: from, mayReachAll: () => this.webRooted(from) },
+      lines,
+      options ?? {},
+    );
+  }
+
+  /**
+   * `cancel_task` for a session in an object of its own, asked by another one: the same relay, with
+   * `cancel_task`'s narrower rule. Main only ever lets a session stop a task it spawned
+   * (`Coordination.cancel`), so that is the whole of the authorisation here: the `child-parent:`
+   * record `owner` wrote when it minted the child's home, one batched read with the home itself. A
+   * target that spawned nothing here is refused, in the value, with nothing written.
+   *
+   * An answer this build does not know (an `owner` ahead of it) is read as undefined by the caller
+   * (`readStopFromAnswer`), and an `owner` behind it has no method at all: either way the tool
+   * answers main's own sentence rather than throwing.
+   */
+  async stopFrom(fromPublicId: string, toId: string): Promise<StopFromAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+    const to = parsePublicId(toId);
+
+    if (from === undefined || to === undefined || !this.homedRecorded() || !isHomedId(toId))
+      return { error: unknownSession(toId) };
+
+    const records = await this.ctx.storage.get<string>([homeKey(to), remoteParentKey(to)]);
+
+    // A home that names the object its id names, as `homedTarget` requires: a record written for
+    // something else, or a create that never recorded one, names no session this object may stop.
+    if (records.get(homeKey(to)) !== sessionObjectName(to)) return { error: unknownSession(toId) };
+
+    if (records.get(remoteParentKey(to)) !== from) return { error: unreachableSession(toId) };
+
+    const stopped = await this.stopRemote(to);
+
+    return { stopped: stopped.ok };
+  }
+
+  /**
+   * The read `statusFrom` and `owner`'s own `task_status` rung share: the target `toId` names in an
+   * object of its own, when `owner`'s records place it and `actor` may reach it, or the refusal main
+   * gives. This is the function a later `wait_for` step needs for the same target (its remote
+   * `status` callback in `CiWaiter` is this read without the authorisation).
+   *
+   * The in-memory gate comes first, as `homedPossible` has it for a message: `owner` has recorded a
+   * home at all and the id has the shape one is minted with, so a deployment that hosts nothing —
+   * the deployed state, with the setting off — costs no read and no RPC on any path that reaches
+   * here. Then ONE batched read of the home and both parent edges, and only then the caller's
+   * last leg (`mayReachAll`, asked last because it is the most expensive and the widest).
+   */
+  private async statusInHomedObject(
+    toId: string,
+    actor: { id: string; mayReachAll: () => Promise<boolean> },
+    lines: number,
+    options: { stateOnly?: boolean },
+  ): Promise<{ status: RemoteStatus } | { error: string }> {
+    const to = parsePublicId(toId);
+
+    if (to === undefined || !this.homedRecorded() || !isHomedId(toId))
+      return { error: unknownSession(toId) };
+
+    const records = await this.ctx.storage.get<string>([
+      homeKey(to),
+      remoteParentKey(to),
+      remoteParentKey(actor.id),
+    ]);
+
+    // Unknown, mismatched and half-created are one answer, main's: the home has to name the object
+    // its id names, as `sessionFacts` and `homedTarget` require, or there is no session there.
+    if (records.get(homeKey(to)) !== sessionObjectName(to)) return { error: unknownSession(toId) };
+
+    // The three edges `Coordination.reach` knows, in its order: a child it spawned, its parent, and
+    // — for a session that may reach every session, and never itself — any other session.
+    const family =
+      records.get(remoteParentKey(to)) === actor.id ||
+      records.get(remoteParentKey(actor.id)) === to;
+
+    if (actor.id !== to && !family && !(await actor.mayReachAll()))
+      return { error: unreachableSession(toId) };
+
+    try {
+      // The owner-side read itself: one RPC to the object the home names, which is also what
+      // `remoteChildStatus` forwards to. `stateOnly` is passed through for a children list, and the
+      // answer is read through the same guard a relayed one is: a target object one deploy behind
+      // answers without a field this build knows, and one ahead may answer a shape it does not.
+      const status = readStatusAnswer(await this.remoteStatus(to, clampLines(lines), options));
+
+      return status === undefined ? { error: unknownSession(toId) } : { status };
+    } catch {
+      // An object that cannot answer (a create still adopting it, a restarting object) or an
+      // answer this build cannot read is main's unknown-session refusal, never a failed call.
+      return { error: unknownSession(toId) };
+    }
+  }
+
+  /**
+   * Whether a session in an object of its own may reach every session, from `owner`'s own records:
+   * the origin the walk through `hostedFrom` ends at is the web app, and a chain ending at a
+   * conversation here is not read-only (a read-only root's workers inherit that, `childWorkspace`,
+   * so this refuses exactly what main's own read-only leg refuses).
+   *
+   * The caller's own answer is never asked: inside a session object every adopted conversation is
+   * `ownerless` with no thread, so `startedFromWeb` there says yes for a spawned worker too.
+   */
+  private async webRooted(from: PublicSessionId) {
+    const host = await this.hostedFrom(from);
+
+    if (host === undefined || host.origin?.kind !== "web") return false;
+
+    return !(
+      "parent" in host &&
+      isReadOnly(
+        await this.harness.snapshot(ConversationWorkspace, host.parent, BACKGROUND_CONTEXT),
+      )
+    );
   }
 
   /**
