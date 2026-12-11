@@ -1,14 +1,17 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
-import { afterEach, beforeEach, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { sessionObjectNameOf } from "./session-id";
+import { Agent } from "../src/agent";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { homeKey } from "../src/session-home";
-import { GitHubThreads, githubThreadKey } from "../src/github-inbox";
-import type { GitHubDelivery } from "../src/github-webhook";
+import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-inbox";
+import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
+import { sessionObjectName } from "../src/session-id";
+import type { TaskId } from "@earendil-works/pi-durable";
 
 /**
  * The two calls a GitHub delivery's session makes to `owner` when it lives in an object of its own:
@@ -137,6 +140,125 @@ it("skips a review whose automation is off, as main's own deliver phase does", a
   expect(await owner().githubPrompt(mintObjectSessionId(), review("b".repeat(40)))).toEqual({
     error: expect.stringContaining("is not the session of this GitHub thread."),
   });
+});
+
+it("waits for the previous review of the pull request while its own object still runs it", async () => {
+  const previous = review("a".repeat(40));
+  const current = review("b".repeat(40));
+
+  const previousSession = mintObjectSessionId();
+  const currentSession = mintObjectSessionId();
+
+  await recordHome(currentSession);
+  await recordThread(current, currentSession);
+
+  // The previous review's session is an object of its own, and its delivery is a real task in that
+  // object — still live, because nothing here lets a turn end quickly.
+  const previousObject = env.AGENT.getByName(sessionObjectName(previousSession));
+
+  let delivery: TaskId<null> | undefined;
+
+  await runInDurableObject(previousObject, (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+
+      const task = await tx.createTask(agent["sessionGithubTask"], previous, {
+        conversationId: conversation.id,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      const state = await tx.doc(GitHubDeliveries);
+
+      state.deliveries[deliveryKey(previous)] = { task, at: Date.now() };
+      delivery = task;
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // `owner`'s own records: the previous review's thread, and this review's thread naming it as the
+  // review it follows.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(previous)] = {
+        publicId: previousSession,
+        events: {},
+        at: Date.now() - 1_000,
+      };
+      state.threads[githubThreadKey(current)] = {
+        publicId: currentSession,
+        events: {},
+        at: Date.now(),
+        previous: githubThreadKey(previous),
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // The join: the previous review of this pull request is still running in its object, so this
+  // review is not given its prompt yet.
+  expect(await owner().githubPrompt(currentSession, current)).toEqual({ notYet: true });
+
+  // The owner stops that session's turn: its delivery ends (aborted), which is how a stopped or
+  // failed review ends — never by staying live for ever.
+  if (delivery === undefined) throw new Error("the previous review's delivery was not recorded");
+
+  const running = delivery;
+
+  await runInDurableObject(previousObject, (agent) =>
+    agent["harness"].abortTask(running, BACKGROUND_CONTEXT),
+  );
+
+  // Once that delivery ends — however it ends — the next review proceeds: nothing is skipped, and
+  // nothing runs twice.
+  await expect
+    .poll(() => previousObject.githubDeliveryLive(deliveryKey(previous)), { timeout: 40_000 })
+    .toEqual({ live: false });
+
+  expect(await owner().githubPrompt(currentSession, current)).toEqual({ skip: "disabled" });
+}, 120_000);
+
+it("waits when the previous review's object cannot answer, and proceeds once it can", async () => {
+  const previous = review("c".repeat(40));
+  const current = review("d".repeat(40));
+
+  const previousSession = mintObjectSessionId();
+  const currentSession = mintObjectSessionId();
+
+  await recordHome(currentSession);
+  await recordThread(current, currentSession);
+
+  // The previous review has no delivery in its object at all: it ended, and its record is gone.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(previous)] = {
+        publicId: previousSession,
+        events: {},
+        at: Date.now() - 1_000,
+      };
+      state.threads[githubThreadKey(current)] = {
+        publicId: currentSession,
+        events: {},
+        at: Date.now(),
+        previous: githubThreadKey(previous),
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // An object that cannot answer — an older build without the method, or one that is unreachable —
+  // is "not yet": the review has not run, and asking again never runs it twice.
+  const silent = vi
+    .spyOn(Agent.prototype, "githubDeliveryLive")
+    .mockRejectedValue(new Error("The RPC receiver does not implement the method"));
+
+  expect(await owner().githubPrompt(currentSession, current)).toEqual({ notYet: true });
+
+  silent.mockRestore();
+
+  // And once it answers that nothing is running, the review proceeds.
+  expect(await owner().githubPrompt(currentSession, current)).toEqual({ skip: "disabled" });
 });
 
 it("runs a posted review's hand-off in owner for the session its thread records", async () => {
