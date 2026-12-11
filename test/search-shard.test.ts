@@ -3,8 +3,8 @@ import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 import {
-  MAX_PUSH_BYTES,
   MAX_PUSH_PARTS,
+  MAX_PUSH_UNITS,
   MAX_QUERY_HITS,
   SEARCH_SCHEMA_VERSION,
   SearchForgetAnswerSchema,
@@ -37,6 +37,7 @@ const decodeStats = Schema.decodeUnknownSync(SearchStatsAnswerSchema);
 const alpha = "k3n8m2v7q5x1";
 const beta = "b7t4r9w2z6c5";
 const gamma = "g2x9h5j3l8p4";
+const delta = "d5w1s9r4t7y3";
 
 /** A fixed instant, so a time filter is decided by the test and not by when it ran. */
 const AT = Date.UTC(2026, 0, 1);
@@ -366,6 +367,15 @@ it("stores a push's parts and advances the watermark", async () => {
       }),
     ]),
   );
+
+  // A hit carries the whole part beside its snippet: the caller checks it against the secrets that
+  // exist now before showing anything, which a highlighted fragment cannot answer.
+  expect(
+    (await search("nests", { session: alpha })).hits.find((one) => one.entry === 5),
+  ).toMatchObject({
+    text: "Counted three albatross nests",
+    snippet: "Counted three albatross «nests»",
+  });
 });
 
 it("stores a repeated push once, and ignores parts at or below the watermark", async () => {
@@ -387,9 +397,26 @@ it("stores a repeated push once, and ignores parts at or below the watermark", a
     }),
   ).toEqual({ watermark: 3, stored: 1 });
 
-  // A caller whose acknowledged sequence is ahead of the shard makes it skip nothing.
+  // A push whose `after` is past the shard's watermark would close a hole the sender never fills:
+  // it believes sequences below `after` are stored here. Nothing is written and the answer carries
+  // the shard's real watermark, so the sender replays from it.
   expect(await push({ session: alpha, after: 9, parts: [part(4, "albatross four")] })).toEqual({
+    watermark: 3,
+    stored: 0,
+  });
+  expect((await storedRows()).map((row) => row.text)).toEqual([
+    "albatross one",
+    "albatross two",
+    "albatross three",
+  ]);
+
+  // Replaying from the watermark it was given fills the gap; the next push continues from there.
+  expect(await push({ session: alpha, after: 3, parts: [part(4, "albatross four")] })).toEqual({
     watermark: 4,
+    stored: 1,
+  });
+  expect(await push({ session: alpha, after: 4, parts: [part(5, "albatross five")] })).toEqual({
+    watermark: 5,
     stored: 1,
   });
 
@@ -398,12 +425,19 @@ it("stores a repeated push once, and ignores parts at or below the watermark", a
     "albatross two",
     "albatross three",
     "albatross four",
+    "albatross five",
   ]);
-  expect((await search("albatross")).total).toBe(4);
+  expect((await search("albatross")).total).toBe(5);
   expect(await stats()).toMatchObject({
     sessions: 1,
-    rows: 4,
-    textBytes: bytes("albatross one", "albatross two", "albatross three", "albatross four"),
+    rows: 5,
+    textBytes: bytes(
+      "albatross one",
+      "albatross two",
+      "albatross three",
+      "albatross four",
+      "albatross five",
+    ),
   });
 
   // Nothing was written twice, so the index still agrees with its table.
@@ -424,32 +458,35 @@ it("refuses more parts or more text than one push may carry", async () => {
     push({ session: beta, after: 0, parts: [...full, part(MAX_PUSH_PARTS + 1, "one too many")] }),
   ).rejects.toThrow(/at most 64 parts/);
 
-  // Exactly 64 KiB of text fits; one more byte does not, and multi-byte text is measured in
-  // UTF-8 bytes rather than characters.
-  expect(
-    await push({ session: beta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES))] }),
-  ).toEqual({
+  // The budget is counted in UTF-16 code units, the measure the existing index clips a part in, so
+  // one maximum-sized part always fits: 32,000 CJK characters are 96,000 UTF-8 bytes and go in.
+  const clipped = part(1, "漢".repeat(32_000));
+
+  expect(await push({ session: gamma, after: 0, parts: [clipped] })).toEqual({
     watermark: 1,
     stored: 1,
   });
+
+  // Exactly 65,536 code units fit; one more does not, whatever its UTF-8 size.
+  expect(
+    await push({ session: beta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_UNITS))] }),
+  ).toEqual({ watermark: 1, stored: 1 });
   await expect(
-    push({ session: gamma, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES + 1))] }),
-  ).rejects.toThrow(/at most 65536 bytes of text \(64 KiB\)/);
-  await expect(
-    push({ session: gamma, after: 0, parts: [part(1, "é".repeat(MAX_PUSH_BYTES / 2 + 1))] }),
-  ).rejects.toThrow(/at most 65536 bytes of text/);
+    push({ session: delta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_UNITS + 1))] }),
+  ).rejects.toThrow(/at most 65536 UTF-16 code units/);
 
   // A push must also arrive in order: the watermark is only meaningful if it moves forward.
   await expect(
     push({ session: gamma, after: 0, parts: [part(2, "two"), part(1, "one")] }),
   ).rejects.toThrow(/strictly increasing/);
 
-  // Nothing a refused push carried was stored: only the two accepted pushes are counted.
+  // Nothing a refused push carried was stored: only the three accepted pushes are counted, and the
+  // byte counter still counts UTF-8 bytes.
   expect(await stats()).toEqual({
     schemaVersion: SEARCH_SCHEMA_VERSION,
-    sessions: 2,
-    rows: 1 + MAX_PUSH_PARTS,
-    textBytes: MAX_PUSH_BYTES + bytes(...full.map((item) => item.text)),
+    sessions: 3,
+    rows: MAX_PUSH_PARTS + 2,
+    textBytes: bytes(...full.map((item) => item.text)) + MAX_PUSH_UNITS + 96_000,
   });
 });
 
@@ -502,6 +539,17 @@ it("ranks the obvious best match first and marks the match in its snippet", asyn
 
   expect(untimed.hits[0]).not.toHaveProperty("tool");
   expect(untimed.hits.every((hit) => hit.time !== undefined)).toBe(true);
+
+  // The snippet is a window; the text is the whole part, however long it is, because that is what
+  // the caller's read-time secret check has to read.
+  const long = `albatross ${"filler ".repeat(200)}`;
+
+  await store(gamma, [part(1, long)]);
+
+  const carried = (await search("albatross", { session: gamma })).hits[0]!;
+
+  expect(carried.text).toBe(long);
+  expect(carried.text.length).toBeGreaterThan(carried.snippet.length);
 });
 
 it("filters by session, repository, role, time range and public", async () => {

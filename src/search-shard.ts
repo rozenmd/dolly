@@ -21,6 +21,11 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   object into a shape it does not store: an unknown field is ignored and a wrong type is refused.
  * - The limits below are part of the contract, so a sender can size a push before it makes one and
  *   a caller knows how deep a page may go.
+ * - A hit carries the whole indexed part beside its snippet, because the caller — `owner` — masks at
+ *   read time with the secrets it holds now and cannot do that from a highlighted fragment.
+ * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
+ *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
+ *   policy and must not sort by it.
  *
  * Nothing calls these methods yet: this is the object and its contract, not the feed from session
  * objects and not the `search_sessions` path in `owner`. The rule that picks which shard a session
@@ -49,11 +54,14 @@ export function isSearchObjectName(name: string): boolean {
 export const MAX_PUSH_PARTS = 64;
 
 /**
- * The most text one `push` may carry, summed over its parts and measured in UTF-8 bytes (the same
- * measure the shard counts stored text in): 64 KiB. Refused as a whole, so a push is all or
- * nothing.
+ * The most text one `push` may carry, summed over its parts: 65,536 UTF-16 code units, the measure
+ * the existing index clips a part in, so one maximum part always fits. `entryParts`
+ * (transcript-index.ts) keeps at most 32,000 code units of user, assistant or summary text and 8,000
+ * of tool text; counting this budget in bytes instead would refuse a legitimate part of CJK or
+ * emoji text (32,000 CJK characters are 96,000 UTF-8 bytes), and a sender could not even retry it in
+ * smaller batches. Refused as a whole, so a push is all or nothing.
  */
-export const MAX_PUSH_BYTES = 64 * 1024;
+export const MAX_PUSH_UNITS = 64 * 1024;
 
 /**
  * The most hits one `query` may return, and the deepest match a call may reach: a page that would
@@ -107,8 +115,13 @@ export type SearchPush = {
   /**
    * The last sequence the sender had acknowledged. The stored watermark decides what is written —
    * rows at or below it are ignored — so a retry, a duplicate delivery or a push that overtook an
-   * older one cannot store a part twice. A value ahead of the stored watermark says the sender
-   * believes the shard holds more than it does; the answer's `watermark` is the truth.
+   * older one cannot store a part twice.
+   *
+   * A value *ahead* of the stored watermark says the sender believes the shard holds sequences it
+   * does not. Writing this push's parts would close the gap with a hole: the sender would never send
+   * the missing parts again, and a later replay of them would be below the new watermark and
+   * dropped. So such a push writes nothing and answers `{ watermark, stored: 0 }` with the shard's
+   * real watermark, and the sender replays from there.
    */
   after: number;
   /**
@@ -160,7 +173,16 @@ export type SearchQuery = {
   offset: number;
 };
 
-/** One ranked hit, already safe to show: its snippet marks the matched words with «». */
+/**
+ * One ranked hit: the whole indexed part, and a snippet of it whose matched words are marked with «».
+ *
+ * The text is NOT already safe to show. The shard stores text the sender redacted when it was
+ * indexed, and a secret configured since then is in the stored text but not in any redaction pass;
+ * only the caller holds the owner's current secret list (`owner`). So a hit carries the whole part,
+ * not just the fragment, and the caller checks it before showing anything — the same check `owner`
+ * makes on its own index (`redact(text, secrets) === text`, else `SNIPPET_WITHHELD`,
+ * transcript-index.ts) — and strips the text from whatever it returns.
+ */
 export type SearchHit = {
   /** The public id of the session the part belongs to. */
   session: string;
@@ -175,8 +197,18 @@ export type SearchHit = {
   /** A window of the text around the match, matched words wrapped in «…», clipped as today. */
   snippet: string;
   /**
-   * FTS5's bm25 score for the hit: lower (more negative) is a better match, which is the order
-   * hits arrive in. Reported so a caller can merge several shards' pages by the same ranking.
+   * The whole indexed part, unclipped and unhighlighted, for the caller's read-time masking (see
+   * the type's own note). Never shown to a reader as it stands: a caller either withholds the
+   * snippet or returns its own redaction of the text.
+   */
+  text: string;
+  /**
+   * FTS5's bm25 score **within this shard's own statistics**: lower (more negative) is a better
+   * match, and that is the order a page arrives in. It is not comparable across shards — bm25
+   * counts the corpus's document frequencies and average document length, so the same rows split
+   * over two shards score differently from the same rows in one — and a caller merging several
+   * shards' pages must apply an explicit fusion policy (interleaving by time, or reranking from
+   * shared statistics once that exists) rather than sorting the merged list by this number.
    */
   rank: number;
 };
@@ -289,6 +321,7 @@ export const SearchHitSchema = Schema.Struct({
   tool: Schema.optional(Schema.String),
   time: Schema.optional(Schema.Number),
   snippet: Schema.String,
+  text: Schema.String,
   rank: Schema.Number,
 });
 

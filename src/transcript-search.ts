@@ -3,8 +3,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
 import {
-  MAX_PUSH_BYTES,
   MAX_PUSH_PARTS,
+  MAX_PUSH_UNITS,
   MAX_QUERY_HITS,
   SEARCH_NAME_RULE,
   SEARCH_SCHEMA_VERSION,
@@ -65,6 +65,11 @@ import { SEARCH_ROLES, SNIPPET_CHARS, quoteQuery, type SearchRole } from "./tran
  * snippet when one matches (`SNIPPET_WITHHELD`, transcript-index.ts). Moving masking in here would
  * mean copying the secret list into every shard, which is what today's design avoids.
  *
+ * So a hit answers with the WHOLE indexed part beside its snippet (`SearchHit.text`, search-shard.ts)
+ * and the caller runs that same check on it before showing anything: a highlighted snippet cannot be
+ * checked (its marks split a secret), and clipping loses the rest of the text. The shard never
+ * decides that a hit is safe; it only hands the caller what the decision needs.
+ *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
  * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run
  * different versions. Nothing calls this class yet, so no traffic crosses that gap today: the
@@ -115,6 +120,7 @@ type HitRow = {
   tool: string | null;
   at: number | null;
   snippet: string;
+  text: string;
   rank: number;
 };
 
@@ -305,8 +311,14 @@ export class TranscriptSearch extends DurableObject<Env> {
    * rows, the FTS index, the session's watermark, the counters — so a failure stores nothing and a
    * later push resumes from the last sequence that is really there.
    *
+   * A push whose `after` is ahead of the stored watermark writes nothing and answers the real
+   * watermark with `stored: 0`: storing past the hole would lose the missing parts for good, because
+   * the sender believes it has already sent them and a replay of them would land below the new
+   * watermark.
+   *
    * The limits are refused here, naming the limit: at most MAX_PUSH_PARTS parts, at most
-   * MAX_PUSH_BYTES (64 KiB) of text measured in UTF-8 bytes, strictly increasing `seq`.
+   * MAX_PUSH_UNITS (65,536) UTF-16 code units of text — the unit `entryParts` clips a part in, so one
+   * maximum part always fits — and strictly increasing `seq`.
    */
   async push(value: SearchPush): Promise<SearchPushAnswer> {
     this.shard();
@@ -322,11 +334,11 @@ export class TranscriptSearch extends DurableObject<Env> {
         `A push carries at most ${MAX_PUSH_PARTS} parts; this one carries ${input.parts.length}.`,
       );
 
-    const bytes = input.parts.reduce((total, part) => total + textBytes(part.text), 0);
+    const units = input.parts.reduce((total, part) => total + part.text.length, 0);
 
-    if (bytes > MAX_PUSH_BYTES)
+    if (units > MAX_PUSH_UNITS)
       throw new Error(
-        `A push carries at most ${MAX_PUSH_BYTES} bytes of text (${MAX_PUSH_BYTES / 1024} KiB); this one carries ${bytes}.`,
+        `A push carries at most ${MAX_PUSH_UNITS} UTF-16 code units of text (the unit the index clips parts in); this one carries ${units}.`,
       );
 
     for (let index = 1; index < input.parts.length; index += 1)
@@ -352,6 +364,12 @@ export class TranscriptSearch extends DurableObject<Env> {
       .toArray()[0];
 
     const watermark = stored?.watermark ?? 0;
+
+    // The sender has acknowledged more than this shard holds: a part between the two was never
+    // stored here, and this push would close the gap with a hole. Write nothing and answer the real
+    // watermark, so the sender replays from it (search-shard.ts's `SearchPush.after`).
+    if (push.after > watermark) return { watermark, stored: 0 };
+
     const fresh = push.parts.filter((part) => part.seq > watermark);
 
     if (!fresh.length) return { watermark, stored: 0 };
@@ -547,7 +565,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     // results, so the total falls out of it; otherwise count the matches (once) for `total`.
     const rows = sql
       .exec<HitRow>(
-        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at,
+        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at, t.text,
           snippet(app_search_fts, 0, '«', '»', '…', 48) AS snippet,
           bm25(app_search_fts) AS rank
          ${from}
@@ -583,6 +601,8 @@ export class TranscriptSearch extends DurableObject<Env> {
               ? row.role
               : "assistant",
         snippet: clip(row.snippet, SNIPPET_CHARS),
+        // The caller masks at read time with the secrets it holds now, which needs the whole part.
+        text: row.text,
         rank: row.rank,
       };
 
