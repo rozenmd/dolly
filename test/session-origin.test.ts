@@ -697,7 +697,10 @@ it("answers where a run of an automation came from, at no cost (hostedFrom)", as
   // so the answer is `owner`'s own origin record — a run of the automation it names. The permission
   // readers downstream still refuse it (`originMayReadSessions`), which its own test pins.
   expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toEqual({
-    origin: { kind: "automation", automationId: origin.automationId },
+    origin: {
+      kind: "automation",
+      automationId: origin.kind === "automation" ? origin.automationId : "",
+    },
   });
 
   const counted = {

@@ -726,10 +726,15 @@ export async function recordEventRun(
 type RunSession = { conversationId: ConversationId } | { publicId: string };
 
 /** The public id or conversation id a run's session is known by. */
-function sessionNameOf(session: { conversationId?: ConversationId; publicId?: string } | undefined) {
+function sessionNameOf(
+  session: { conversationId?: ConversationId; publicId?: string } | undefined,
+) {
   if (session === undefined) return undefined;
 
-  return session.publicId ?? (session.conversationId === undefined ? undefined : String(session.conversationId));
+  return (
+    session.publicId ??
+    (session.conversationId === undefined ? undefined : String(session.conversationId))
+  );
 }
 
 /**
@@ -742,9 +747,7 @@ function admitted(state: State, key: string, trigger: Trigger) {
   const run = state.runs.find(
     (entry) =>
       entry.key === key &&
-      (trigger !== "webhook" ||
-        entry.conversationId !== undefined ||
-        entry.publicId !== undefined),
+      (trigger !== "webhook" || entry.conversationId !== undefined || entry.publicId !== undefined),
   );
 
   const recorded = run ?? (Object.hasOwn(state.requests, key) ? state.requests[key] : undefined);
@@ -1070,7 +1073,8 @@ async function admit(
     return { status: "started", conversationId: conversation.id };
   }, BACKGROUND_CONTEXT);
 
-  if (claim.status === "started") return { status: "started", conversationId: claim.conversationId };
+  if (claim.status === "started")
+    return { status: "started", conversationId: claim.conversationId };
 
   if (claim.status !== "claimed") return claim;
 
@@ -1401,6 +1405,22 @@ export class Automations {
   }
 
   /**
+   * The session one admission names, for its answer: the run it started, the run a duplicate already
+   * started (from its row or request key, or — in the window before either records it — the open
+   * marker of a run in an object of its own), or the live run that made it `busy`. Undefined for a
+   * fire that started nothing, which answers with no session at all.
+   */
+  private async admittedSession(id: string, key: string, admission: Admission) {
+    if (admission.status === "started")
+      return "conversationId" in admission ? String(admission.conversationId) : admission.publicId;
+
+    if (admission.status === "duplicate")
+      return await this.duplicateSession(id, key, admission.sessionId);
+
+    return admission.status === "busy" ? admission.sessionId : undefined;
+  }
+
+  /**
    * Liveness of every run of `state` that lives in an object of its own, asked before an admission
    * claims a new fire: an object cannot be asked inside the commit, and a row left `running` by a
    * session that stopped reporting must not block its automation for ever.
@@ -1440,10 +1460,9 @@ export class Automations {
 
   /** Settle a run whose session could not be created: one commit, and nothing else written. */
   private async failed(id: string, key: string, trigger: Trigger, at: number, error: string) {
-    await this.host.harness().commit(
-      (tx) => failRun(tx, id, key, trigger, error, at),
-      BACKGROUND_CONTEXT,
-    );
+    await this.host
+      .harness()
+      .commit((tx) => failRun(tx, id, key, trigger, error, at), BACKGROUND_CONTEXT);
   }
 
   /** Run now, by hand. Retrying the same request returns the same run. */
@@ -1489,12 +1508,7 @@ export class Automations {
       if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, state.automation, agent);
 
-      const sessionId =
-        admission.status === "started"
-          ? "conversationId" in admission
-            ? String(admission.conversationId)
-            : admission.publicId
-          : await this.duplicateSession(id, key, admission.sessionId);
+      const sessionId = await this.admittedSession(id, key, admission);
 
       return {
         ...(sessionId !== undefined && { sessionId }),
@@ -1605,14 +1619,7 @@ export class Automations {
       if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, automation, agent);
 
-      const sessionId =
-        admission.status === "started"
-          ? "conversationId" in admission
-            ? String(admission.conversationId)
-            : admission.publicId
-          : admission.status === "duplicate"
-            ? await this.duplicateSession(id, key, admission.sessionId)
-            : undefined;
+      const sessionId = await this.admittedSession(id, key, admission);
 
       return {
         status: admission.status === "started" ? 202 : 200,
@@ -1664,7 +1671,15 @@ export class Automations {
 
       const admission = await admit(
         this.host.harness(),
-        { id, revision: state.revision, agent, trigger: "schedule", key: `schedule:${due}`, at: now, due },
+        {
+          id,
+          revision: state.revision,
+          agent,
+          trigger: "schedule",
+          key: `schedule:${due}`,
+          at: now,
+          due,
+        },
         await this.admissionRuntime(state),
       );
 

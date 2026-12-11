@@ -93,7 +93,6 @@ import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationDoc,
-  AutomationIndex,
   AutomationPatch,
   AutomationRunDoc,
   AutomationRunTask,
@@ -3990,7 +3989,12 @@ export class Agent extends DurableObject<Env> {
     // A stopped push, and a resend of one, so a settle that was cut off is repeated rather than lost;
     // the settle itself is idempotent and a settled row is left alone.
     if (recordedOrigin?.kind === "automation" && facts.running !== true)
-      await this.settleRunFromPush(recordedOrigin.automationId, publicId, pushed.runEnd, secrets);
+      await this.settleRunFromPush(
+        recordedOrigin.automationId,
+        publicId,
+        Option.getOrUndefined(Schema.decodeUnknownOption(AutomationRunEndSchema)(pushed.runEnd)),
+        secrets,
+      );
 
     // A push that says the child stopped running is the one signal a parent gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
@@ -4048,11 +4052,9 @@ export class Agent extends DurableObject<Env> {
   private async settleRunFromPush(
     automationId: string,
     publicId: string,
-    end: unknown,
+    parsed: typeof AutomationRunEndSchema.Type | undefined,
     secrets: readonly string[],
   ) {
-    const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(AutomationRunEndSchema)(end));
-
     if (parsed === undefined) return;
 
     const text = (value: string | undefined) =>
@@ -6929,7 +6931,11 @@ export class Agent extends DurableObject<Env> {
           // — when its model can't run — the fallback it starts on, which is what a run `owner` hosts
           // gets from `automationStarted`.
           yield* attempt("session.begin.run.start", () =>
-            this.recordChildStart(adopted.conversation, { spawned: false, ...start }, meta.createdAt),
+            this.recordChildStart(
+              adopted.conversation,
+              { spawned: false, ...start },
+              meta.createdAt,
+            ),
           );
 
           // The first prompt: one input per request id, so a retried create starts one turn and a
@@ -7434,8 +7440,7 @@ export class Agent extends DurableObject<Env> {
 
     // A run whose turn ended before an eviction still owes `owner` its end, which this object keeps
     // in its own storage: one read per instance, and the push that carries it is armed here.
-    if (this.adopted.kind === "automation")
-      void this.restoreRunEnd().catch(() => undefined);
+    if (this.adopted.kind === "automation") void this.restoreRunEnd().catch(() => undefined);
 
     // A run that failed before an eviction still owes `owner` its notice: the record is read back
     // and resent once per instance, with the run key it was queued under.
@@ -15427,7 +15432,9 @@ export class Agent extends DurableObject<Env> {
   /** The automation's document, or undefined when it is gone: a read that cannot fail a caller. */
   private async automationState(id: string) {
     try {
-      return (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined;
+      return (
+        (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined
+      );
     } catch {
       // A retired document (`Automations.remove`) is not readable any more, which is exactly "gone".
       return undefined;
@@ -15522,7 +15529,8 @@ export class Agent extends DurableObject<Env> {
     const open = run.publicId ?? (await this.ctx.storage.get<string>(markerKey));
     const publicId = open === undefined ? mintObjectSessionId() : parsePublicId(open);
 
-    if (publicId === undefined) return { error: "The run's recorded session id is not a public id" };
+    if (publicId === undefined)
+      return { error: "The run's recorded session id is not a public id" };
 
     if (open === undefined) {
       // Armed before the put: after it the session exists, and a crash before anything else runs no
@@ -15695,7 +15703,10 @@ export class Agent extends DurableObject<Env> {
 
       this.runRepairAfter = undefined;
       this.runCycleOpen = 0;
-      this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
+      this.webRepairAt = Math.min(
+        this.webRepairAt ?? Infinity,
+        Date.now() + WEB_CREATION_REPAIR_MS,
+      );
 
       return { unfinished: 1, more: true };
     }
@@ -15717,7 +15728,11 @@ export class Agent extends DurableObject<Env> {
       if (run === undefined) continue;
 
       try {
-        const answered = await this.startAutomationRun({ automationId: run.automationId, runKey: run.runKey, repair: true });
+        const answered = await this.startAutomationRun({
+          automationId: run.automationId,
+          runKey: run.runKey,
+          repair: true,
+        });
 
         if ("error" in answered) await this.abandonAutomationRun(run, publicId, answered.error);
       } catch (error) {

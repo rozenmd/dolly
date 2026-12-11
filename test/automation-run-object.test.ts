@@ -1,20 +1,19 @@
 import { env } from "cloudflare:workers";
-import {
-  SELF,
-  abortAllDurableObjects,
-  runDurableObjectAlarm,
-  runInDurableObject,
-} from "cloudflare:test";
+import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
-import { sessionObjectNameOf } from "./session-id";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
-import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
+import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { recordRunSession } from "../src/automations";
+import type { AutomationToolInput } from "../src/automation-tool";
 
 /**
  * An automation's run in a session object of its own, behind `settings:session-objects`'s
@@ -102,6 +101,9 @@ const api = (path: string, method = "GET", body?: Json) =>
 
 const owner = () => env.AGENT.getByName("owner");
 
+/** The public id a run answered with, proven to be one rather than cast (session-id.ts). */
+const publicIdOf = (sessionId: string) => asPublicId(sessionId);
+
 /** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
@@ -150,23 +152,30 @@ async function runByHand(id: string, requestId = crypto.randomUUID()) {
 
 const transcript = async (id: string) => (await api(`/sessions/${id}`)).text();
 
+/** A list's own options, whose prefix is the key prefix the call reads. */
+const ListOptions = Schema.Struct({ prefix: Schema.String });
+
 /**
- * The key names one storage call names, from its first argument: a key, a list of keys, a record
- * written in one put (whose own keys are the storage keys), or a list's prefix.
+ * The keys one storage call names, from its first argument: a key, a list of keys, a list's prefix,
+ * or a record written in one put (whose own keys are the storage keys).
  */
+const KeysArgument = Schema.Union([
+  Schema.String,
+  Schema.Array(Schema.String),
+  ListOptions,
+  Schema.Record(Schema.String, Schema.Unknown),
+]);
+
 function keysOfCall(args: readonly unknown[]): string[] {
-  const [first] = args;
+  const first = Option.getOrUndefined(Schema.decodeUnknownOption(KeysArgument)(args[0]));
 
-  if (typeof first === "string") return [first];
-  if (Array.isArray(first)) return first.filter((key): key is string => typeof key === "string");
+  if (first === undefined) return [];
 
-  if (typeof first === "object" && first !== null) {
-    if ("prefix" in first) return [String((first as { prefix: string }).prefix)];
+  if (Schema.is(Schema.String)(first)) return [first];
 
-    return Object.keys(first);
-  }
+  if (Schema.is(ListOptions)(first)) return [first.prefix];
 
-  return [];
+  return Array.isArray(first) ? first : Object.keys(first);
 }
 
 /** The runtime's key-value calls on `owner`'s storage, from here until the spies are restored. */
@@ -217,12 +226,14 @@ it("creates a run by hand in an object of its own, records it on the row, and se
 
   if (sessionId === undefined) throw new Error("the run answered no session");
 
+  const publicId = publicIdOf(sessionId);
+
   // A 16-character own-object id: the one mint every session in its own object is created with.
   expect(sessionId).toHaveLength(16);
-  expect(await stored("owner", homeKey(sessionId))).toBe(sessionObjectNameOf(sessionId));
+  expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
 
   // `owner`'s own record of where the session came from names the automation, not a conversation.
-  expect(await stored<SessionOriginRecord>("owner", sessionOriginKey(sessionId))).toEqual({
+  expect(await stored<SessionOriginRecord>("owner", sessionOriginKey(publicId))).toEqual({
     kind: "automation",
     automationId: automation.id,
     at: expect.any(Number),
@@ -234,23 +245,27 @@ it("creates a run by hand in an object of its own, records it on the row, and se
 
   // Nothing is visible before its creator recorded it: the row records the session the moment it
   // exists, before its first prompt is begun.
-  await expect.poll(async () => (await runsOf(automation.id))[0]).toMatchObject({
-    status: "succeeded",
-    sessionId,
-    summary: "Nothing stale today",
-  });
+  await expect
+    .poll(async () => (await runsOf(automation.id))[0])
+    .toMatchObject({
+      status: "succeeded",
+      sessionId,
+      summary: "Nothing stale today",
+    });
 
   // Every key `owner` holds for this run is a record every own-object session has: the home and the
   // origin the creation writes, and the two the first push writes for any such session. No key of
   // any other kind, and nothing that outlives the session it describes.
-  const added = (await keysOf("owner")).filter((key) => !before.has(key) && key.includes(sessionId));
+  const added = (await keysOf("owner")).filter(
+    (key) => !before.has(key) && key.includes(sessionId),
+  );
 
   expect(added.sort()).toEqual(
     [
-      homeKey(sessionId),
-      sessionOriginKey(sessionId),
+      homeKey(publicId),
+      sessionOriginKey(publicId),
       remoteFactsKey(sessionId),
-      sessionDirKey(sessionId),
+      sessionDirKey(publicId),
     ].sort(),
   );
 
@@ -267,7 +282,7 @@ it("creates a run by hand in an object of its own, records it on the row, and se
   const text = await transcript(sessionId);
 
   expect(text).toContain("List stale pull requests");
-  expect(text).toContain("[Automation \\\"Digest\\\", manual run at");
+  expect(text).toContain('[Automation \\"Digest\\", manual run at');
   expect(requests).toHaveLength(1);
 
   // A duplicate delivery answers the same session and starts nothing more.
@@ -291,8 +306,9 @@ it("writes no new key of any kind for a run with the switch off, and costs it no
 
   const keys = await keysOf("owner");
 
-  expect(keys.filter((key) => key.startsWith("create-open:") || key.startsWith("session-origin:")))
-    .toEqual([]);
+  expect(
+    keys.filter((key) => key.startsWith("create-open:") || key.startsWith("session-origin:")),
+  ).toEqual([]);
 
   await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
 
@@ -320,22 +336,26 @@ it("adds exactly one put and one delete to a run's creation, and lists nothing o
     ...spies.list.mock.calls.map((args) => ({ op: "list", args })),
   ].map((call) => ({ op: call.op, keys: keysOfCall(call.args) }));
 
+  const publicId = publicIdOf(sessionId);
+
   // The creation's one put: the four keys every own-object creation writes, in one storage call.
   const creation = seen.filter(
-    (call) => call.op === "put" && call.keys.includes(homeKey(sessionId)),
+    (call) => call.op === "put" && call.keys.includes(homeKey(publicId)),
   );
 
   expect(creation).toHaveLength(1);
   expect(creation[0]?.keys).toEqual([
-    homeKey(sessionId),
-    sessionOriginKey(sessionId),
+    homeKey(publicId),
+    sessionOriginKey(publicId),
     `create-open:run:${automation.id}:${(creation[0]?.keys[2] ?? "").slice(`create-open:run:${automation.id}:`.length)}`,
     "homes:any",
   ]);
 
   // And the marker's one delete, once it is published.
   expect(
-    seen.filter((call) => call.op === "delete" && call.keys.some((key) => key.startsWith("create-open:run:"))),
+    seen.filter(
+      (call) => call.op === "delete" && call.keys.some((key) => key.startsWith("create-open:run:")),
+    ),
   ).toHaveLength(1);
 
   // No list anywhere near the creation's keys: the repair's prefix is only ever read by the alarm.
@@ -376,6 +396,14 @@ it("adds exactly one put and one delete to a run's creation, and lists nothing o
   expect(spies.put.mock.calls.length).toBeGreaterThan(0);
 }, 40_000);
 
+/** The claim a web creation stores, as the previous build's repair decodes it before finishing one. */
+const PreviousWebClaim = Schema.Struct({
+  publicId: Schema.String,
+  model: Schema.String,
+  createdAt: Schema.Number,
+  workspaceId: Schema.String,
+});
+
 /**
  * The previous build's repair page, copied: one bounded list of the marker prefix, one batched read
  * of the values as claim keys, and a claim decoded with the shape a web creation stores. Copied
@@ -385,21 +413,16 @@ it("adds exactly one put and one delete to a run's creation, and lists nothing o
 async function previousRepairPage() {
   const page = await runInDurableObject(owner(), async (_, state) => {
     const open = await state.storage.list<string>({ prefix: "create-open:", limit: 8 });
+
     const recorded =
       open.size === 0 ? new Map<string, unknown>() : await state.storage.get([...open.values()]);
 
     const finished: string[] = [];
 
     for (const [marker, claimKey] of open) {
-      const claim = recorded.get(claimKey);
-
-      // `claimedWebCreation` in the previous build: a value that is not a stored web claim (no
-      // `publicId` string and no `model` string) is not a creation it can finish.
-      const readable =
-        typeof claim === "object" &&
-        claim !== null &&
-        typeof (claim as { publicId?: unknown }).publicId === "string" &&
-        typeof (claim as { model?: unknown }).model === "string";
+      // `claimedWebCreation` in the previous build: a value that is not a stored web claim (its
+      // `publicId` and `model` strings, and the rest of the shape) is not a creation it can finish.
+      const readable = Schema.is(PreviousWebClaim)(recorded.get(claimKey));
 
       if (!readable) continue;
 
@@ -422,18 +445,23 @@ it("leaves a run's open marker alone in the previous build's repair, and finishe
   // A creation that dies right after the put: `finishAutomationRun` is where adopt, the row's
   // record, the first prompt and the publication happen, so throwing there leaves exactly the state
   // a crash between the put and the adoption does.
-  await runInDurableObject(owner(), (agent) => {
+  const restore = await runInDurableObject(owner(), (agent) => {
+    const real = agent["finishAutomationRun"];
+
     agent["finishAutomationRun"] = async () => {
       throw new Error("crash after the put");
     };
+
+    return real;
   });
 
   expect(
-    (await api(`/automations/${automation.id}/run`, "POST", { requestId: crypto.randomUUID() })).status,
+    (await api(`/automations/${automation.id}/run`, "POST", { requestId: crypto.randomUUID() }))
+      .status,
   ).toBe(502);
 
   await runInDurableObject(owner(), (agent) => {
-    delete (agent as unknown as { finishAutomationRun?: unknown }).finishAutomationRun;
+    agent["finishAutomationRun"] = restore;
   });
 
   // The claim is committed and the session exists; nothing is published, and the row has no id yet.
@@ -462,10 +490,12 @@ it("leaves a run's open marker alone in the previous build's repair, and finishe
     more: false,
   });
 
-  await expect.poll(async () => (await runsOf(automation.id))[0]).toMatchObject({
-    status: "succeeded",
-    summary: "Finished by the repair",
-  });
+  await expect
+    .poll(async () => (await runsOf(automation.id))[0])
+    .toMatchObject({
+      status: "succeeded",
+      summary: "Finished by the repair",
+    });
 
   const [run] = await runsOf(automation.id);
 
@@ -483,7 +513,10 @@ it("finishes a creation that died after its adoption, its record, and its first 
 
     const automation = await create({ name: `Crash ${step}`, prompt: `Do ${step}` });
 
-    await runInDurableObject(owner(), (agent) => {
+    const restore = await runInDurableObject(owner(), (agent) => {
+      const realFinish = agent["finishAutomationRun"];
+      const realPublish = agent["publishRemote"];
+
       if (step === "after-begin") {
         // Everything through the first prompt happens, and the publication is where this dies: the
         // marker stays, `begun` is never set in the object, and nothing pushes a row.
@@ -491,7 +524,7 @@ it("finishes a creation that died after its adoption, its record, and its first 
           throw new Error("crash after begin");
         };
 
-        return;
+        return { realFinish, realPublish };
       }
 
       // SAFETY: the test copy mirrors the creator's own steps for the plan it is handed, so it leaves
@@ -521,6 +554,8 @@ it("finishes a creation that died after its adoption, its record, and its first 
 
         throw new Error(`crash ${step}`);
       };
+
+      return { realFinish, realPublish };
     });
 
     expect(
@@ -529,8 +564,8 @@ it("finishes a creation that died after its adoption, its record, and its first 
     ).toBe(502);
 
     await runInDurableObject(owner(), (agent) => {
-      delete (agent as unknown as { finishAutomationRun?: unknown }).finishAutomationRun;
-      delete (agent as unknown as { publishRemote?: unknown }).publishRemote;
+      agent["finishAutomationRun"] = restore.realFinish;
+      agent["publishRemote"] = restore.realPublish;
     });
 
     const before = await runsOf(automation.id);
@@ -611,6 +646,12 @@ async function bothKindsOfRun() {
 it("cannot do yet what a run hosted in owner can: the differences this step leaves, and nothing else", async () => {
   const { ownId, hostedId } = await bothKindsOfRun();
 
+  // SAFETY: `hostedId` is the conversation id `owner` made for the run it hosts — a decimal id, the
+  // type this object's own methods take for a conversation.
+  const hostedConversation = Number(hostedId) as ConversationId;
+
+  const listAutomations: AutomationToolInput = { action: "list" };
+
   // 1. The `dolly` tool's session actions (`list_sessions`, `read_session`, `search_sessions`;
   // `usage` is not gated). A run hosted here answers them: its own conversation reads as
   // web-started. A run in an object of its own asks `owner`, which refuses a non-web origin
@@ -620,7 +661,7 @@ it("cannot do yet what a run hosted in owner can: the differences this step leav
 
   expect(
     await runInDurableObject(owner(), (agent) =>
-      agent["answerSelfQuery"](listing, Number(hostedId) as never),
+      agent["answerSelfQuery"](listing, hostedConversation),
     ),
   ).toMatchObject({ ok: true });
 
@@ -632,9 +673,7 @@ it("cannot do yet what a run hosted in owner can: the differences this step leav
   // lets it message every session; a run in an object of its own keeps only the family edges
   // (`deliverFrom`'s `web` leg refuses it, and `originMayReadSessions` refuses its origin).
   expect(
-    await runInDurableObject(owner(), (agent) =>
-      agent["reachesEverySession"](Number(hostedId) as never),
-    ),
+    await runInDurableObject(owner(), (agent) => agent["reachesEverySession"](hostedConversation)),
   ).toBe(true);
 
   const stranger = await owner().createSession({});
@@ -664,12 +703,10 @@ it("cannot do yet what a run hosted in owner can: the differences this step leav
   // it is a run, and a run in an object of its own by `ownerAutomations`, which decodes the origin
   // record itself and still accepts `kind: "web"` alone.
   expect(
-    await runInDurableObject(owner(), (agent) =>
-      agent["automationsAllowed"](Number(hostedId) as never),
-    ),
+    await runInDurableObject(owner(), (agent) => agent["automationsAllowed"](hostedConversation)),
   ).toBe(false);
 
-  expect(await owner().ownerAutomations(ownId, { action: "list" } as never)).toMatchObject({
+  expect(await owner().ownerAutomations(ownId, listAutomations)).toMatchObject({
     refused: expect.any(String),
   });
 }, 90_000);
@@ -705,7 +742,7 @@ it("spawns at the top of its own tree, exactly as a run hosted in owner does", a
   expect(spawned).toMatchObject({ publicId: expect.any(String) });
 
   // Its own row says where the session came from, so the child's row joins the run's workspace.
-  expect(
-    await runInDurableObject(owner(), (agent) => agent["hostedFrom"](publicId)),
-  ).toEqual({ origin: { kind: "automation", automationId: automation.id } });
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](publicId))).toEqual({
+    origin: { kind: "automation", automationId: automation.id },
+  });
 }, 60_000);
