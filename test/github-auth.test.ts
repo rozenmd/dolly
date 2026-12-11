@@ -4,6 +4,7 @@ import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type * as Schema from "effect/Schema";
 import { headers as signedIn, signIn } from "./session";
+import { Agent } from "../src/agent";
 import { Auth } from "../src/auth";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
 import { DEVICE_FLOW_DISABLED } from "../src/github-auth";
@@ -279,7 +280,7 @@ describe("GitHub sign-in", () => {
     vi.useRealTimers();
   });
 
-  it("sets no cookie when the auth object cannot record the sign-in", async () => {
+  it("sets no cookie and ends the attempt, truthfully, when the auth object cannot record it", async () => {
     await connectApp();
 
     const failed = await signInAs({ id: 7, login: "octocat" }, () => {
@@ -288,8 +289,14 @@ describe("GitHub sign-in", () => {
       });
     });
 
-    expect(failed.status).toBe(502);
-    expect(await failed.clone().json()).toEqual({ error: "Request failed; check Worker logs" });
+    // 403 is what the sign-in screen treats as over, so the person reads this instead of a retry
+    // that can only answer "the code expired": the poll already exchanged the device code.
+    expect(failed.status).toBe(403);
+    expect(await failed.clone().json()).toEqual({
+      error: "GitHub approved the sign-in, but dolly could not record it. Sign in again.",
+    });
+    // No credential reaches the browser, and the consumed device flow is cleared: the next attempt
+    // starts a new sign-in rather than polling a code that is gone.
     expect(
       failed.headers
         .getSetCookie()
@@ -298,6 +305,11 @@ describe("GitHub sign-in", () => {
             header.startsWith(`${ACCESS_COOKIE}=`) || header.startsWith(`${RENEWAL_COOKIE}=`),
         ),
     ).toEqual([]);
+    expect(
+      failed.headers
+        .getSetCookie()
+        .filter((header) => header.startsWith("__Host-dolly-github-device=")),
+    ).toEqual(["__Host-dolly-github-device=; Max-Age=0; Path=/; Secure"]);
   });
 
   it("refuses any other GitHub account once dolly has an owner", async () => {
@@ -403,4 +415,139 @@ it("does not misreport an owner lookup error as a signed-out session", async () 
 
   expect((await SELF.fetch(url, { headers: signedIn })).status).toBe(200);
   expect((await SELF.fetch(url)).status).toBe(401);
+});
+
+/** The record `owner` wrote for a sign-in before the `auth` object existed. */
+async function legacySession(token: string, ownerId = 7, expires = Date.now() + 86_400_000) {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
+  );
+
+  const key = btoa(String.fromCharCode(...digest))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("auth:owner", { id: ownerId, login: "octocat" });
+    await state.storage.put(`auth:session:${key}`, { ownerId, expires });
+  });
+}
+
+describe("a sign-in across a deploy, while `owner` still runs the previous version", () => {
+  // What the previous `poll` answered: the login and the session token, with no owner id. It also
+  // stored the token as the legacy record `legacySession` writes.
+  const previousAnswer = (token: string) =>
+    ({ state: "signed_in", login: "octocat", session: token }) as unknown as Awaited<
+      ReturnType<Agent["authPoll"]>
+    >;
+
+  async function startFlow() {
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => json(deviceCode));
+
+    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    vi.restoreAllMocks();
+
+    const value = cookie(start, "__Host-dolly-github-device");
+
+    if (!value) throw new Error("The device cookie was not set");
+
+    return value;
+  }
+
+  const poll = (device: string) =>
+    SELF.fetch("https://worker/api/auth/github", { headers: { Cookie: device } });
+
+  it("records the sign-in through the renewal credential, which the next request copies", async () => {
+    await connectApp();
+    const token = `legacy-${"a".repeat(36)}`;
+    await legacySession(token);
+
+    const device = await startFlow();
+    // SAFETY: the old answer the route must still accept; no owner id is part of it.
+    vi.spyOn(Agent.prototype, "authPoll").mockResolvedValue(previousAnswer(token));
+
+    const signedIn = await poll(device);
+
+    expect(signedIn.status).toBe(200);
+    expect(await signedIn.clone().json()).toEqual({ state: "signed_in", login: "octocat" });
+    expect(cookie(signedIn, RENEWAL_COOKIE)).toBe(`__Host-dolly-session=${token}`);
+    expect(cookie(signedIn, ACCESS_COOKIE)).toBeUndefined();
+
+    vi.restoreAllMocks();
+
+    // The browser's next request copies the legacy record into the auth object and signs in.
+    const adopted = await SELF.fetch("https://worker/api/auth", {
+      headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
+    });
+
+    expect(adopted.status).toBe(200);
+    expect(await adopted.clone().json()).toMatchObject({ user: { login: "octocat" } });
+    expect(adopted.headers.getSetCookie().some((value) => value.startsWith(`${ACCESS_COOKIE}=`)))
+      .toBe(true);
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect((await state.storage.list({ prefix: "auth:renewal:" })).size).toBe(1);
+    });
+  });
+
+  it("fails closed when that token is not a sign-in `owner` recorded", async () => {
+    await connectApp();
+    const token = `legacy-${"b".repeat(36)}`;
+
+    const device = await startFlow();
+    // SAFETY: the old answer the route must still accept; no owner id is part of it.
+    vi.spyOn(Agent.prototype, "authPoll").mockResolvedValue(previousAnswer(token));
+
+    const signedIn = await poll(device);
+
+    expect(cookie(signedIn, RENEWAL_COOKIE)).toBe(`__Host-dolly-session=${token}`);
+
+    vi.restoreAllMocks();
+
+    // No record behind it, so the browser is signed out — the sign-in screen, not an error.
+    const refused = await SELF.fetch("https://worker/api/auth", {
+      headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
+    });
+
+    expect(refused.status).toBe(200);
+    expect(await refused.json()).toMatchObject({ user: null });
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect((await state.storage.list({ prefix: "auth:renewal:" })).size).toBe(0);
+    });
+  });
+
+  it("keeps a signed-in browser's credential when `owner` answers the older lookup", async () => {
+    const token = `legacy-${"c".repeat(36)}`;
+    await legacySession(token);
+
+    // The previous `authSession` answered the login alone: no owner id, no expiry.
+    vi.spyOn(Agent.prototype, "authSession").mockResolvedValue({
+      login: "octocat",
+    } as unknown as Awaited<ReturnType<Agent["authSession"]>>);
+
+    const duringDeploy = await SELF.fetch("https://worker/api/auth", {
+      headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
+    });
+
+    // Not a sign-out: `owner` could not be read in the shape this version understands.
+    expect(duringDeploy.status).toBe(502);
+    expect(duringDeploy.headers.getSetCookie()).toEqual([]);
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      expect((await state.storage.list({ prefix: "auth:session:" })).size).toBe(1);
+    });
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect((await state.storage.list({ prefix: "auth:revoked:" })).size).toBe(0);
+      expect((await state.storage.list({ prefix: "auth:renewal:" })).size).toBe(0);
+    });
+
+    vi.restoreAllMocks();
+
+    // The same cookie signs in once `owner` runs this version: nothing was lost in between.
+    const afterDeploy = await SELF.fetch("https://worker/api/auth", {
+      headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
+    });
+
+    expect(afterDeploy.status).toBe(200);
+    expect(await afterDeploy.json()).toMatchObject({ user: { login: "octocat" } });
+  });
 });

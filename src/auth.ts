@@ -67,6 +67,17 @@ const Registration = Schema.Struct({
   login: Owner.fields.login,
 });
 
+/** Which fields of a sign-in payload fail their own schema: names only, never a token or a login. */
+function failedFields(value: unknown) {
+  const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+
+  const failed = Object.entries(Registration.fields)
+    .filter(([name, field]) => Option.isNone(Schema.decodeUnknownOption(field)(record[name])))
+    .map(([name]) => name);
+
+  return failed.length > 0 ? failed.join(", ") : "unknown";
+}
+
 type Owner = typeof Owner.Type;
 
 type Renewal = typeof Renewal.Type;
@@ -83,7 +94,9 @@ export type Renewed =
       readonly expiresAt: number;
     }
   | { readonly state: "none" }
-  | { readonly state: "owner-mismatch" };
+  | { readonly state: "owner-mismatch" }
+  /** `owner` answered in a shape this object does not understand: could not check, not a no. */
+  | { readonly state: "unavailable" };
 
 function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes))
@@ -225,7 +238,7 @@ export class Auth extends DurableObject<Env> {
     const at = instant(now);
     const input = Schema.decodeUnknownOption(Registration)(value);
 
-    if (Option.isNone(input)) throw new Error("Invalid sign-in");
+    if (Option.isNone(input)) throw new Error(`Invalid sign-in (${failedFields(value)})`);
 
     const remembered = await this.rememberOwner({
       id: input.value.ownerId,
@@ -298,19 +311,32 @@ export class Auth extends DurableObject<Env> {
 
   /**
    * A browser that signed in before this object existed: copy its record from `owner` once. The
-   * legacy read also refuses and deletes a legacy record that is expired or belongs to another
-   * owner, exactly as the per-request check used to.
+   * legacy read also refuses a legacy record that is expired or belongs to another owner, exactly
+   * as the per-request check used to.
+   *
+   * `owner` answers `null` for a sign-in it does not have — a credential that really is unknown.
+   * An answer that is neither that nor the record this reads is an `owner` object still running the
+   * version before this one, whose `authSession` returned the login alone: that is "could not
+   * check", so it fails the request with nothing written, deleted or tombstoned and the browser
+   * keeps its credential for the next one.
    */
   private async adopt(now: number, token: string, hash: string): Promise<Renewed> {
+    const raw = await this.env.AGENT.getByName("owner").authSession(token);
+
+    if (raw === null) return { state: "none" };
+
     const legacy = Schema.decodeUnknownOption(
       Schema.Struct({
         login: Owner.fields.login,
         ownerId: Owner.fields.id,
         expires: Instant,
       }),
-    )(await this.env.AGENT.getByName("owner").authSession(token));
+    )(raw);
 
-    if (Option.isNone(legacy) || legacy.value.expires <= now) return { state: "none" };
+    // Never the value: it is a sign-in record.
+    if (Option.isNone(legacy)) return { state: "unavailable" };
+
+    if (legacy.value.expires <= now) return { state: "none" };
 
     const remembered = await this.rememberOwner({
       id: legacy.value.ownerId,
