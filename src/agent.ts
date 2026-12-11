@@ -948,8 +948,9 @@ type SessionClaim = {
 type ClaimRead = SessionClaim | string;
 
 /**
- * The claim in such a read, when the value there is one: a string is the assignment read beside it
- * and names no claim, so a creator that finds one there treats the key as unclaimed.
+ * The claim in such a read, when the value there is one: a value of any other type names no claim
+ * (nothing in this build writes one to a claim key), so a creator that finds one treats the key as
+ * unclaimed — which a creation can always do, since it is the only writer of that key.
  */
 function claimedSession(value: ClaimRead | undefined): SessionClaim | undefined {
   return Predicate.isString(value) ? undefined : value;
