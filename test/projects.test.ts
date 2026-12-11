@@ -40,7 +40,7 @@ function count(sql: SqlStorage, table: string) {
 const ZERO_COUNTS = { needsYou: 0, inReview: 0, done: 0, epics: 0 };
 
 it("creates the schema once and survives a second initialisation", async () => {
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
 
   const schema = () =>
     inObject("projects", (sql) => ({
@@ -83,7 +83,7 @@ it("creates the schema once and survives a second initialisation", async () => {
 
 it("decides each object's role from its name, and refuses a name it does not use", async () => {
   // The directory answers directory methods.
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
 
   // A project object answers project methods.
   await expect(projectObject("ACME").describe()).resolves.toEqual({
@@ -223,7 +223,7 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
     }),
   ).resolves.toEqual(first);
 
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [first.project] });
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [first.project], enabled: false });
 
   expect(
     await inObject("projects", (sql) => ({
@@ -363,7 +363,7 @@ it("refuses codes that are not 3 to 6 letters, or are reserved", async () => {
     ).rejects.toThrow(/reserved project code/);
 
   // A refused claim leaves nothing behind: no project row and no request row.
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
   expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
 });
 
