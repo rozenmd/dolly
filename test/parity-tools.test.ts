@@ -806,7 +806,9 @@ forEachHome(
     };
   },
   {
-    // No gap in the owner home: both sessions are conversations there, so the message arrives.
+    // No gap: a session in an object of its own asks `owner`, which decides from its own records
+    // and delivers through the same local path or the target's own object (`deliverFrom`), so the
+    // receipt and the delivery are the owner home's.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -817,25 +819,6 @@ forEachHome(
       ]);
       expect(observation.received).toBe(true);
     },
-    // Recorded gap: a web session in an object of its own cannot name another one. The rung that
-    // lets a web-app session message a session `owner` created itself in another object lives in
-    // `Coordination.send` (`homedTarget`), and only `owner` answers it: the sender here is in a
-    // session object, where its adopted conversation reads as web-started, so `send` still refuses a
-    // name it cannot place. Messages FROM a session in its own object are a later step; this records
-    // the answer this branch gives, nothing else.
-    expectedGap: () => ({
-      reason: "a web session in its own object cannot reach another one with send_to_session",
-      expect: {
-        results: [
-          {
-            tool: "send_to_session",
-            isError: false,
-            text: "No task/session with id `<target>`.",
-          },
-        ],
-        received: false,
-      },
-    }),
   },
 );
 

@@ -5167,8 +5167,15 @@ export class Agent extends DurableObject<Env> {
     const related = targetParent === from || senderParent === to;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
-    // session here, and any session `owner` created itself in an object of its own.
-    const web = sender?.origin?.kind === "web";
+    // session here, and any session `owner` created itself in an object of its own. A root that
+    // carries an automation run is not a session the owner typed in — the distinction `workerScope`
+    // makes — so it keeps main's family-only reach rather than a web root's.
+    const run =
+      sender !== undefined && "parent" in sender
+        ? (await this.harness.snapshot(AutomationRunDoc, sender.parent, BACKGROUND_CONTEXT))?.run
+        : undefined;
+
+    const web = sender?.origin?.kind === "web" && run == null;
 
     // A read-only session stays within its own family, as `reach`'s rule says. `owner` can read the
     // workspace of a session it hosts; a session in an object of its own keeps its own, and narrows

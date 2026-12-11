@@ -45,6 +45,7 @@ const CALLER_FIRST_ARGUMENT = {
   ownerRowPull: "the session whose pull request claim is being checked",
   ownsChild: "the claimed parent of a relayed child call",
   recordsChild: "the session asking whether its parent's registry holds it",
+  deliverFrom: "the claimed sender of a relayed delivery",
   remoteChildDeliver: "the claimed parent of a relayed delivery",
   remoteChildStatus: "the claimed parent of a relayed status read",
   remoteChildStop: "the claimed parent of a relayed stop",
