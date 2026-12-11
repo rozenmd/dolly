@@ -210,18 +210,21 @@ async function ask(
   };
 
   // One RPC, and an object without `query` makes none: an older object is not a failure, it is a
-  // source with nothing to say, exactly as an unreachable one is.
-  const call = objects.object(name)?.query?.(request);
-
-  if (call === undefined) return undefined;
-
-  let raw: SearchObjectAnswer;
+  // source with nothing to say, exactly as an unreachable one is. The call is inside the try
+  // because an object that does not implement it may refuse it either way — a rejection or a
+  // synchronous throw at the stub — and both mean the same thing here.
+  let raw: SearchObjectAnswer | undefined;
 
   try {
-    raw = await within(call, SEARCH_RPC_DEADLINE_MS);
+    raw = await within(
+      objects.object(name)?.query?.(request) ?? Promise.resolve(undefined),
+      SEARCH_RPC_DEADLINE_MS,
+    );
   } catch {
     return undefined;
   }
+
+  if (raw === undefined) return undefined;
 
   const answer = Option.getOrUndefined(Schema.decodeUnknownOption(SearchQueryAnswerSchema)(raw));
 
@@ -329,18 +332,20 @@ async function readParts(
   seqs: readonly number[],
 ): Promise<readonly { seq: number; text: string }[]> {
   // A `parts` method an older object does not have is not an answer at all: the call is absent or
-  // rejects, and either way the read failed, which withholds the snippet.
-  const call = objects.object(shard)?.parts?.({ session, seqs: [...seqs] });
-
-  if (call === undefined) return [];
-
-  let raw: SearchObjectAnswer;
+  // refuses (a rejection, or a throw at the stub), and either way the read failed, which withholds
+  // the snippet.
+  let raw: SearchObjectAnswer | undefined;
 
   try {
-    raw = await within(call, SEARCH_RPC_DEADLINE_MS);
+    raw = await within(
+      objects.object(shard)?.parts?.({ session, seqs: [...seqs] }) ?? Promise.resolve(undefined),
+      SEARCH_RPC_DEADLINE_MS,
+    );
   } catch {
     return [];
   }
+
+  if (raw === undefined) return [];
 
   const answer = Option.getOrUndefined(Schema.decodeUnknownOption(SearchPartsAnswerSchema)(raw));
 

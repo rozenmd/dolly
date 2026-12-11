@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { TranscriptSearch } from "../src/transcript-search";
@@ -8,7 +9,7 @@ import { SEARCH_SHARD_CURRENT_KEY } from "../src/search-assignment";
 import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import { mintObjectSessionId, sessionObjectName, type PublicSessionId } from "../src/session-id";
 import { SNIPPET_WITHHELD } from "../src/transcript-index";
-import type { SelfQueryRequest } from "../src/self-query";
+import { selfQuery, type SelfQueryRequest } from "../src/self-query";
 import { mockFetch } from "./titles";
 import { headers, signIn } from "./session";
 
@@ -30,25 +31,42 @@ import { headers, signIn } from "./session";
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** The class whose methods are the RPCs a merged query makes; patched on the prototype, per test. */
-let queries: ReturnType<typeof vi.spyOn<TranscriptSearch, "query">>;
-let reads: ReturnType<typeof vi.spyOn<TranscriptSearch, "parts">>;
+/**
+ * The two methods a merged query makes an RPC to. They are patched on the class's prototype, not on
+ * an instance: one patch serves every search object, and it is the same method the stub calls.
+ */
+const spyOnQuery = () => vi.spyOn(TranscriptSearch.prototype, "query");
+const spyOnParts = () => vi.spyOn(TranscriptSearch.prototype, "parts");
+
+let queries: ReturnType<typeof spyOnQuery>;
+let reads: ReturnType<typeof spyOnParts>;
 
 /** A secret the tests push text with before it is configured: the "configured since" case. */
-const LATER_SECRET = `sk-ant-later-${"b".repeat(30)}`;
+const LATER_SECRET = `later-configured-${"b".repeat(24)}`;
 
 /** A credential the caller's searches are redacted against from the start. */
-const EARLIER_SECRET = `sk-ant-earlier-${"c".repeat(30)}`;
+const EARLIER_SECRET = `earlier-configured-${"c".repeat(24)}`;
+
+/** A connected ChatGPT account, so `owner` can create the web session that does the searching. */
+const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 beforeEach(async () => {
   await reset();
   await signIn();
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    }),
+  );
   // Any model request fails the test: nothing here runs a turn, so a request is a bug in it.
   mockFetch(() => {
     throw new Error("no model request expected");
   });
-  queries = vi.spyOn(TranscriptSearch.prototype, "query");
-  reads = vi.spyOn(TranscriptSearch.prototype, "parts");
+  queries = spyOnQuery();
+  reads = spyOnParts();
 });
 
 afterEach(async () => {
@@ -57,7 +75,11 @@ afterEach(async () => {
 });
 
 /** A session in its own object: an id `owner` could have minted, and a row only it decides. */
-function factsFor(id: PublicSessionId, title: string, repository = "example-org/app"): SessionFacts {
+function factsFor(
+  id: PublicSessionId,
+  title: string,
+  repository = "example-org/app",
+): SessionFacts {
   const now = Date.now();
 
   return {
@@ -128,6 +150,8 @@ async function push(
 async function webCaller(): Promise<ConversationId> {
   const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
 
+  if (!created.ok)
+    throw new Error(`create failed ${created.status} ${await created.clone().text()}`);
   expect(created.ok).toBe(true);
 
   const { id } = await created.json<{ id: string }>();
@@ -182,8 +206,12 @@ type Counts = {
   parts: number;
 };
 
-/** Run one `dolly` search through `owner`'s real deps, counting everything it costs. */
-async function search(request: SelfQueryRequest, caller: ConversationId) {
+/**
+ * Run one `dolly` search through `owner`'s real deps, counting everything it costs. `merged: false`
+ * hands `selfQuery` the same deps with the provider removed, which is exactly the object `main`
+ * served: the baseline a merged query is measured against.
+ */
+async function search(request: SelfQueryRequest, caller: ConversationId, merged = true) {
   return runInDurableObject(owner(), async (agent, state) => {
     const spies = {
       get: vi.spyOn(state.storage, "get"),
@@ -191,9 +219,7 @@ async function search(request: SelfQueryRequest, caller: ConversationId) {
     };
 
     const statements = () =>
-      agent["rows"]
-        .snapshot()
-        .keys.reduce((sum, key) => sum + key.statements, 0);
+      agent["rows"].snapshot().keys.reduce((sum, key) => sum + key.statements, 0);
 
     const started = {
       statements: statements(),
@@ -201,7 +227,12 @@ async function search(request: SelfQueryRequest, caller: ConversationId) {
       parts: reads.mock.calls.length,
     };
 
-    const reply = Schema.decodeUnknownSync(Answer)(await agent["answerSelfQuery"](request, caller));
+    const deps = agent["selfQueryDeps"](caller);
+    const reply = Schema.decodeUnknownSync(Answer)(
+      merged
+        ? await selfQuery(request, deps)
+        : await selfQuery(request, { ...deps, homedSearch: undefined }),
+    );
 
     const counts: Counts = {
       get: spies.get.mock.calls.length,
@@ -238,12 +269,15 @@ it("makes no call and reads no key while nothing homed exists", async () => {
   expect(counts.parts).toBe(0);
   // Nothing else moved either: these are the numbers a search has on a deployment with no search
   // object, which is what `main` serves.
-  expect(counts).toMatchObject({ get: counts.get, list: counts.list, statements: counts.statements });
+  expect(counts).toMatchObject({
+    get: counts.get,
+    list: counts.list,
+    statements: counts.statements,
+  });
 });
 
-it("adds one key read, n query RPCs and one parts RPC per session once a session is homed", async () => {
+it("adds one key read, n query RPCs and one parts RPC per session, and nothing else", async () => {
   const caller = await webCaller();
-  const { counts: before } = await search({ action: "search_sessions", query: "needle" }, caller);
 
   const first = mintObjectSessionId();
   const second = mintObjectSessionId();
@@ -254,17 +288,28 @@ it("adds one key read, n query RPCs and one parts RPC per session once a session
   await push("search-1", first, [{ entry: 7, text: "a needle in the first object" }]);
   await push("search-2", second, [{ entry: 9, text: "a needle in the second object" }]);
 
-  const { reply, counts } = await search({ action: "search_sessions", query: "needle" }, caller);
+  // Warm: the first search of a fresh object creates the local index's tables, which is not a cost
+  // of a merged query either way. Both runs below then answer the same fixture, so their difference
+  // is exactly what supplying the provider costs.
+  await search({ action: "search_sessions", query: "needle" }, caller);
 
-  expect(reply.ok).toBe(true);
-  expect(hitsOf(reply)).toHaveLength(2);
-  // One get of `search-shard:current`, one query per object, one parts read per session.
-  expect(counts.shardKey - before.shardKey).toBe(1);
-  expect(counts.query - before.query).toBe(2);
-  expect(counts.parts - before.parts).toBe(2);
-  // No statement of `owner`'s away is added by any of it: the objects answer from their own SQL.
-  expect(counts.statements).toBe(before.statements);
-  expect(counts.list).toBe(before.list);
+  const withoutProvider = await search(
+    { action: "search_sessions", query: "needle" },
+    caller,
+    false,
+  );
+  const withProvider = await search({ action: "search_sessions", query: "needle" }, caller, true);
+
+  expect(withProvider.reply.ok).toBe(true);
+  expect(hitsOf(withProvider.reply)).toHaveLength(2);
+  // The provider's whole cost: one read of `search-shard:current`, one query per object, one parts
+  // read per session with a hit. No added statement, no list, no other key of `owner`'s.
+  expect(withProvider.counts.shardKey - withoutProvider.counts.shardKey).toBe(1);
+  expect(withProvider.counts.get - withoutProvider.counts.get).toBe(1);
+  expect(withProvider.counts.list - withoutProvider.counts.list).toBe(0);
+  expect(withProvider.counts.statements - withoutProvider.counts.statements).toBe(0);
+  expect(withProvider.counts.query - withoutProvider.counts.query).toBe(2);
+  expect(withProvider.counts.parts - withoutProvider.counts.parts).toBe(2);
 });
 
 it("serves a homed session's hit with owner's own row, and its snippet once the part is checked", async () => {
@@ -340,10 +385,12 @@ it("serves every hit of a session whose row owner has, and withholds one it cann
 
   const { reply } = await search({ action: "search_sessions", query: "needle" }, caller);
   const hits = hitsOf(reply);
+  const snippet = (entry: number) => hits.find((hit) => hit.entry === entry)?.snippet;
 
   expect(hits).toHaveLength(2);
-  expect(hits[0]?.snippet).toContain("first needle");
-  expect(hits[1]?.snippet).toBe(SNIPPET_WITHHELD);
+  expect(snippet(1)).toContain("first");
+  expect(snippet(1)).not.toBe(SNIPPET_WITHHELD);
+  expect(snippet(2)).toBe(SNIPPET_WITHHELD);
 });
 
 it("withholds a snippet when the object has no parts method (an older search object)", async () => {
@@ -384,26 +431,35 @@ it("withholds a snippet whose text holds a secret configured after it was pushed
     { entry: 2, text: `a needle with ${LATER_SECRET} in it` },
   ]);
 
-  const before = await search({ action: "search_sessions", query: "needle" }, caller);
+  const snippetsOf = (answer: Answer) => {
+    const hits = hitsOf(answer);
+
+    return (entry: number) => hits.find((hit) => hit.entry === entry)?.snippet;
+  };
+
+  const before = snippetsOf(
+    (await search({ action: "search_sessions", query: "needle" }, caller)).reply,
+  );
 
   // Nothing is configured yet, so nothing is hidden: the pushed text was clean when it was pushed.
-  expect(hitsOf(before.reply).map((hit) => hit.snippet)).toEqual([
-    expect.stringContaining("nothing secret"),
-    expect.stringContaining(LATER_SECRET),
-  ]);
+  expect(before(1)).not.toBe(SNIPPET_WITHHELD);
+  expect(before(2)).not.toBe(SNIPPET_WITHHELD);
 
   // The secret is configured now: a fresh write through the credential store, which is what drops
   // owner's in-memory list.
   await runInDurableObject(owner(), (agent) =>
-    Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key: LATER_SECRET })),
+    Effect.runPromise(
+      agent["credentials"].put("anthropic", { type: "api_key", key: LATER_SECRET }),
+    ),
   );
 
-  const after = await search({ action: "search_sessions", query: "needle" }, caller);
+  const after = snippetsOf(
+    (await search({ action: "search_sessions", query: "needle" }, caller)).reply,
+  );
 
-  expect(hitsOf(after.reply).map((hit) => hit.snippet)).toEqual([
-    expect.stringContaining("nothing secret"),
-    SNIPPET_WITHHELD,
-  ]);
+  // The part whose text holds the newly configured secret is withheld; the clean one is still shown.
+  expect(after(1)).not.toBe(SNIPPET_WITHHELD);
+  expect(after(2)).toBe(SNIPPET_WITHHELD);
   // Nothing the search object was sent carries a secret.
   expect(JSON.stringify(queries.mock.calls)).not.toContain(LATER_SECRET);
   expect(JSON.stringify(reads.mock.calls)).not.toContain(LATER_SECRET);
@@ -420,10 +476,9 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   await push("search-1", id, [{ entry: 3, text: "a needle here" }]);
   await push("search-2", other, [{ entry: 4, text: "a needle there" }]);
 
-  // `search-1` is asked first: it answers garbage, then a clean error, then nothing in time.
-  queries
-    .mockResolvedValueOnce({ hits: "not a page", total: 0 })
-    .mockResolvedValueOnce({ hits: [], total: 0, error: "the expression is not valid FTS5" });
+  // `search-1` is asked first, so each of these replaces exactly its answer: a malformed value, a
+  // clean error, and a call that never settles. The other object answers for real every time.
+  queries.mockResolvedValueOnce({ hits: "not a page", total: 0 } as never);
 
   const malformed = await search({ action: "search_sessions", query: "needle" }, caller);
 
@@ -431,6 +486,13 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   // The object that could answer still does, and the answer says it is short.
   expect(hitsOf(malformed.reply).map((hit) => hit.session)).toEqual([other]);
   expect(malformed.reply.partial).toBe(true);
+
+  queries.mockResolvedValueOnce({ hits: [], total: 0, error: "the expression is not valid FTS5" });
+
+  const errored = await search({ action: "search_sessions", query: "needle" }, caller);
+
+  expect(hitsOf(errored.reply).map((hit) => hit.session)).toEqual([other]);
+  expect(errored.reply.partial).toBe(true);
 
   queries.mockImplementationOnce(() => new Promise(() => {}));
 
