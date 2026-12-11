@@ -1,0 +1,803 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import * as Schema from "effect/Schema";
+import { expect, it } from "vite-plus/test";
+import {
+  MAX_PUSH_BYTES,
+  MAX_PUSH_PARTS,
+  MAX_QUERY_HITS,
+  SEARCH_SCHEMA_VERSION,
+  SearchForgetAnswerSchema,
+  SearchPushAnswerSchema,
+  SearchQueryAnswerSchema,
+  SearchStatsAnswerSchema,
+  type SearchPart,
+  type SearchPush,
+  type SearchQuery,
+} from "../src/search-shard";
+
+/**
+ * The dedicated transcript-search object (src/transcript-search.ts), through its real RPC surface
+ * and its real SQLite storage.
+ *
+ * Nothing calls it in production yet: these tests are the first callers, so they push the text a
+ * session object will push (already redacted and clipped there) and check what the shard stores,
+ * ranks, filters, pages and forgets. Every answer is decoded with the contract in
+ * src/search-shard.ts, so a field that drifts out of the wire shape fails here.
+ */
+
+const shard = (name = "search-0") => env.SEARCH.getByName(name);
+
+const decodePush = Schema.decodeUnknownSync(SearchPushAnswerSchema);
+const decodeQuery = Schema.decodeUnknownSync(SearchQueryAnswerSchema);
+const decodeForget = Schema.decodeUnknownSync(SearchForgetAnswerSchema);
+const decodeStats = Schema.decodeUnknownSync(SearchStatsAnswerSchema);
+
+/** Public session ids, made up: 12 lower-case characters over `0-9a-z`, never all digits. */
+const alpha = "k3n8m2v7q5x1";
+const beta = "b7t4r9w2z6c5";
+const gamma = "g2x9h5j3l8p4";
+
+/** A fixed instant, so a time filter is decided by the test and not by when it ran. */
+const AT = Date.UTC(2026, 0, 1);
+
+const encoder = new TextEncoder();
+
+/** The UTF-8 bytes of these texts: the measure the shard counts and limits pushes in. */
+const bytes = (...texts: readonly string[]) =>
+  texts.reduce((total, text) => total + encoder.encode(text).length, 0);
+
+/** One searchable part, as the object that hosted the session would push it. */
+const part = (seq: number, text: string, fields: Partial<SearchPart> = {}): SearchPart => ({
+  seq,
+  entry: 1,
+  role: "user",
+  kind: "text",
+  text,
+  ...fields,
+});
+
+async function push(value: SearchPush, name = "search-0") {
+  return decodePush(await shard(name).push(value));
+}
+
+async function search(match: string, extra: Partial<SearchQuery> = {}, name = "search-0") {
+  return decodeQuery(await shard(name).query({ match, limit: 10, offset: 0, ...extra }));
+}
+
+async function forget(session: string, name = "search-0") {
+  return decodeForget(await shard(name).forget({ session }));
+}
+
+async function stats(name = "search-0") {
+  return decodeStats(await shard(name).stats());
+}
+
+/**
+ * The message a call was refused with. Caught here rather than with `expect(call).rejects`,
+ * because a Durable Object RPC rejection is otherwise reported again at isolate level, and this
+ * call is the one thing the test is checking.
+ */
+async function refusal<A>(call: Promise<A>) {
+  try {
+    await call;
+
+    return "the call resolved";
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/** A session's parts in one push from a fresh watermark. */
+async function store(
+  session: string,
+  parts: readonly SearchPart[],
+  extra: Partial<SearchPush> = {},
+  name = "search-0",
+) {
+  return push({ session, after: 0, parts, ...extra }, name);
+}
+
+type StoredRow = {
+  session: string;
+  entry: number;
+  seq: number;
+  role: string;
+  kind: string;
+  tool: string | null;
+  at: number | null;
+  repository: string | null;
+  public: number;
+  text: string;
+};
+
+/** The shard's text rows, read from its own SQLite. */
+async function storedRows(name = "search-0") {
+  return runInDurableObject(shard(name), (_, state) =>
+    state.storage.sql
+      .exec<StoredRow>(
+        `SELECT session, entry, seq, role, kind, tool, at, repository, public, text
+         FROM app_search_text ORDER BY session, seq`,
+      )
+      .toArray(),
+  );
+}
+
+type SessionRow = {
+  session: string;
+  watermark: number;
+  row_count: number;
+  byte_count: number;
+  updated_at: number;
+};
+
+/** The shard's per-session rows, which a forget reads instead of scanning. */
+async function sessionRows(name = "search-0") {
+  return runInDurableObject(shard(name), (_, state) =>
+    state.storage.sql
+      .exec<SessionRow>(
+        `SELECT session, watermark, row_count, byte_count, updated_at
+         FROM app_search_session ORDER BY session`,
+      )
+      .toArray(),
+  );
+}
+
+/** Ask FTS5 whether the index still agrees with the table it indexes. */
+async function integrityCheck(name = "search-0") {
+  await runInDurableObject(shard(name), (_, state) => {
+    state.storage.sql.exec(`INSERT INTO app_search_fts (app_search_fts) VALUES ('integrity-check')`);
+  });
+}
+
+/**
+ * Two sessions' worth of parts, as the feed from session objects will push them: one session in a
+ * public repository, one in a private one, with user text, assistant text, a tool call, a tool
+ * result and a compaction summary.
+ */
+async function seedCorpus() {
+  await store(
+    alpha,
+    [
+      part(1, "The albatross colony census began", { entry: 1, at: AT }),
+      part(2, "albatross albatross albatross nests counted", {
+        entry: 2,
+        role: "assistant",
+        at: AT + 60_000,
+      }),
+      part(3, 'schedule_prompt {"prompt":"check the pelican count"}', {
+        entry: 2,
+        role: "assistant",
+        kind: "toolCall",
+        tool: "schedule_prompt",
+        at: AT + 60_000,
+      }),
+      part(4, "scheduled the pelican recount", {
+        entry: 2,
+        role: "toolResult",
+        kind: "toolResult",
+        tool: "schedule_prompt",
+        at: AT + 60_000,
+      }),
+      part(5, "compacted: pelicans roosting notes", {
+        entry: 1,
+        role: "compaction",
+        kind: "summary",
+        at: AT + 120_000,
+      }),
+    ],
+    { repository: "example-org/bird-survey", public: true },
+  );
+
+  await store(
+    beta,
+    [
+      part(1, "The pangolin rollout is staged", { entry: 1, at: AT + 600_000 }),
+      part(2, "pangolin docs published; albatross policy noted", {
+        entry: 2,
+        role: "assistant",
+        at: AT + 660_000,
+      }),
+    ],
+    { repository: "example-org/secret-app" },
+  );
+}
+
+it("creates its tables once, with a schema version, and answers empty counters", async () => {
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 0,
+    rows: 0,
+    textBytes: 0,
+  });
+
+  await store(alpha, [part(1, "the albatross colony")]);
+
+  // Every later call finds the version already written rather than adding another one.
+  const version = await runInDurableObject(shard(), (_, state) =>
+    state.storage.sql
+      .exec<{ value: string }>(
+        `SELECT value FROM app_search_meta WHERE key = 'schema-version' ORDER BY key`,
+      )
+      .toArray(),
+  );
+
+  expect(version).toEqual([{ value: String(SEARCH_SCHEMA_VERSION) }]);
+  expect(await stats()).toMatchObject({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 1,
+  });
+
+  // A new instance (an eviction, a deploy) creates nothing again, and loses nothing.
+  await abortAllDurableObjects();
+
+  expect(await stats()).toMatchObject({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 1,
+  });
+  expect((await search("albatross")).hits).toHaveLength(1);
+});
+
+it("accepts search- names only, and refuses every method on any other", async () => {
+  const accepted = ["search-0", "search-a", `search-${"a".repeat(48)}`, "search-night-shard-2"];
+
+  for (const name of accepted) expect(await stats(name)).toMatchObject({ sessions: 0, rows: 0 });
+
+  const refused = [
+    "owner",
+    "search",
+    "search-",
+    `search-${"a".repeat(49)}`,
+    "search-Upper",
+    "search-a_b",
+    "session-k3n8m2v7q5x1",
+  ];
+
+  for (const name of refused) {
+    const stub = shard(name);
+
+    expect(await refusal(stub.stats())).toMatch(/Not a search object/);
+    expect(
+      await refusal(stub.push({ session: alpha, after: 0, parts: [part(1, "x")] })),
+    ).toMatch(/Not a search object/);
+    expect(await refusal(stub.query({ match: "x", limit: 1, offset: 0 }))).toMatch(
+      /Not a search object/,
+    );
+    expect(await refusal(stub.forget({ session: alpha }))).toMatch(/Not a search object/);
+  }
+});
+
+it("stores a push's parts and advances the watermark", async () => {
+  const pushed = await push({
+    session: alpha.toUpperCase(),
+    after: 0,
+    repository: "example-org/bird-survey",
+    public: true,
+    parts: [
+      part(1, "The albatross colony census began", { entry: 4, at: AT }),
+      part(2, 'schedule_prompt {"prompt":"count the albatross nests"}', {
+        entry: 4,
+        role: "assistant",
+        kind: "toolCall",
+        tool: "schedule_prompt",
+        at: AT,
+      }),
+      part(3, "Counted three albatross nests", { entry: 5, role: "assistant", at: AT + 1 }),
+    ],
+  });
+
+  expect(pushed).toEqual({ watermark: 3, stored: 3 });
+
+  // The public id is stored in its canonical lower-case form, whatever case the caller used.
+  expect(await storedRows()).toEqual([
+    {
+      session: alpha,
+      entry: 4,
+      seq: 1,
+      role: "user",
+      kind: "text",
+      tool: null,
+      at: AT,
+      repository: "example-org/bird-survey",
+      public: 1,
+      text: "The albatross colony census began",
+    },
+    {
+      session: alpha,
+      entry: 4,
+      seq: 2,
+      role: "assistant",
+      kind: "toolCall",
+      tool: "schedule_prompt",
+      at: AT,
+      repository: "example-org/bird-survey",
+      public: 1,
+      text: 'schedule_prompt {"prompt":"count the albatross nests"}',
+    },
+    {
+      session: alpha,
+      entry: 5,
+      seq: 3,
+      role: "assistant",
+      kind: "text",
+      tool: null,
+      at: AT + 1,
+      repository: "example-org/bird-survey",
+      public: 1,
+      text: "Counted three albatross nests",
+    },
+  ]);
+
+  const stored = bytes(
+    "The albatross colony census began",
+    'schedule_prompt {"prompt":"count the albatross nests"}',
+    "Counted three albatross nests",
+  );
+
+  expect(await sessionRows()).toEqual([
+    {
+      session: alpha,
+      watermark: 3,
+      row_count: 3,
+      byte_count: stored,
+      updated_at: expect.any(Number),
+    },
+  ]);
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 3,
+    textBytes: stored,
+  });
+
+  // The pushed text is searchable as itself, with its session, entry and time.
+  expect((await search("nests")).hits).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ session: alpha, entry: 5, role: "assistant", time: AT + 1 }),
+      expect.objectContaining({ session: alpha, entry: 4, role: "toolCall", tool: "schedule_prompt" }),
+    ]),
+  );
+});
+
+it("stores a repeated push once, and ignores parts at or below the watermark", async () => {
+  const first: SearchPush = {
+    session: alpha,
+    after: 0,
+    parts: [part(1, "albatross one"), part(2, "albatross two")],
+  };
+
+  expect(await push(first)).toEqual({ watermark: 2, stored: 2 });
+  expect(await push(first)).toEqual({ watermark: 2, stored: 0 });
+
+  // A push that overlaps keeps only what is new: the part at the watermark is not stored again.
+  expect(
+    await push({
+      session: alpha,
+      after: 2,
+      parts: [part(2, "albatross two again"), part(3, "albatross three")],
+    }),
+  ).toEqual({ watermark: 3, stored: 1 });
+
+  // A caller whose acknowledged sequence is ahead of the shard makes it skip nothing.
+  expect(await push({ session: alpha, after: 9, parts: [part(4, "albatross four")] })).toEqual({
+    watermark: 4,
+    stored: 1,
+  });
+
+  expect((await storedRows()).map((row) => row.text)).toEqual([
+    "albatross one",
+    "albatross two",
+    "albatross three",
+    "albatross four",
+  ]);
+  expect((await search("albatross")).total).toBe(4);
+  expect(await stats()).toMatchObject({
+    sessions: 1,
+    rows: 4,
+    textBytes: bytes("albatross one", "albatross two", "albatross three", "albatross four"),
+  });
+
+  // Nothing was written twice, so the index still agrees with its table.
+  await integrityCheck();
+});
+
+it("refuses more parts or more text than one push may carry", async () => {
+  const full = Array.from({ length: MAX_PUSH_PARTS }, (_, index) =>
+    part(index + 1, `part ${index + 1}`),
+  );
+
+  expect(await push({ session: alpha, after: 0, parts: full })).toEqual({
+    watermark: MAX_PUSH_PARTS,
+    stored: MAX_PUSH_PARTS,
+  });
+
+  await expect(
+    push({ session: beta, after: 0, parts: [...full, part(MAX_PUSH_PARTS + 1, "one too many")] }),
+  ).rejects.toThrow(/at most 64 parts/);
+
+  // Exactly 64 KiB of text fits; one more byte does not, and multi-byte text is measured in
+  // UTF-8 bytes rather than characters.
+  expect(await push({ session: beta, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES))] })).toEqual({
+    watermark: 1,
+    stored: 1,
+  });
+  await expect(
+    push({ session: gamma, after: 0, parts: [part(1, "a".repeat(MAX_PUSH_BYTES + 1))] }),
+  ).rejects.toThrow(/at most 65536 bytes of text \(64 KiB\)/);
+  await expect(
+    push({ session: gamma, after: 0, parts: [part(1, "é".repeat(MAX_PUSH_BYTES / 2 + 1))] }),
+  ).rejects.toThrow(/at most 65536 bytes of text/);
+
+  // A push must also arrive in order: the watermark is only meaningful if it moves forward.
+  await expect(
+    push({ session: gamma, after: 0, parts: [part(2, "two"), part(1, "one")] }),
+  ).rejects.toThrow(/strictly increasing/);
+
+  // Nothing a refused push carried was stored: only the two accepted pushes are counted.
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 2,
+    rows: 1 + MAX_PUSH_PARTS,
+    textBytes: MAX_PUSH_BYTES + bytes(...full.map((item) => item.text)),
+  });
+});
+
+it("searches with the syntax the existing search accepts: a word, a phrase, OR, NOT and a prefix", async () => {
+  await seedCorpus();
+
+  expect((await search("pangolin")).total).toBe(2);
+  expect((await search("pangolin")).hits.map((hit) => hit.session)).toEqual([beta, beta]);
+  expect((await search('"pangolin rollout"')).hits.map((hit) => hit.session)).toEqual([beta]);
+  expect((await search('"rollout pangolin"')).total).toBe(0);
+
+  // OR widens, but a part that holds both words is one hit, not two: four parts match either word.
+  expect((await search("pangolin OR albatross")).total).toBe(4);
+
+  // NOT narrows; prefix* reaches a word's longer forms.
+  expect((await search("pelican")).total).toBe(3);
+  expect((await search("pelican NOT compaction")).total).toBe(2);
+  expect((await search("nest*")).total).toBe(1);
+  expect((await search('"no such phrase"')).total).toBe(0);
+});
+
+it("ranks the obvious best match first and marks the match in its snippet", async () => {
+  await seedCorpus();
+
+  const { hits, total } = await search("albatross");
+
+  // Mirrors the pinned cases: test/transcript-search.test.ts ("searches every session's
+  // transcript, ranked and paged") ranks the session that mentions the word three times first, and
+  // test/transcript-index.test.ts ("indexes a turn's text, tool calls and tool results when it
+  // ends") pins a snippet that marks the match. The shard must agree with both.
+  expect(total).toBe(3);
+  expect(hits[0]).toMatchObject({
+    session: alpha,
+    entry: 2,
+    role: "assistant",
+    time: AT + 60_000,
+    snippet: expect.stringContaining("«albatross»"),
+  });
+  expect(new Set(hits.slice(1).map((hit) => hit.session))).toEqual(new Set([alpha, beta]));
+  expect(hits.slice(1).every((hit) => hit.snippet.includes("«albatross»"))).toBe(true);
+
+  // Ranked best first: bm25 lower (more negative) is better, and the order follows it.
+  const ranks = hits.map((hit) => hit.rank);
+
+  expect(ranks).toEqual(ranks.toSorted((left, right) => left - right));
+  expect(hits[0]!.rank).toBeLessThan(hits[1]!.rank);
+
+  // A hit only carries the fields that part had: no tool, no time where the sender had none.
+  const untimed = await search("albatross", { session: beta });
+
+  expect(untimed.hits[0]).not.toHaveProperty("tool");
+  expect(untimed.hits.every((hit) => hit.time !== undefined)).toBe(true);
+});
+
+it("filters by session, repository, role, time range and public", async () => {
+  await seedCorpus();
+
+  expect((await search("pangolin", { session: beta })).total).toBe(2);
+  expect((await search("pangolin", { session: gamma })).total).toBe(0);
+
+  // A repository is matched case-insensitively, as `search_sessions` matches one.
+  expect((await search("pangolin", { repository: "example-org/secret-app" })).total).toBe(2);
+  expect((await search("pangolin", { repository: "EXAMPLE-ORG/Secret-App" })).total).toBe(2);
+  expect((await search("pangolin", { repository: "example-org/bird-survey" })).total).toBe(0);
+
+  // `tool` is tool calls *and* their results; `assistant` is its text alone; compaction is a role.
+  expect(
+    (await search("pelican", { roles: ["tool"] })).hits.map((hit) => hit.role).sort(),
+  ).toEqual(["toolCall", "toolResult"]);
+  expect((await search("pelican", { roles: ["compaction"] })).total).toBe(1);
+  expect((await search("albatross", { roles: ["assistant"] })).total).toBe(2);
+
+  // since and until are inclusive epoch milliseconds.
+  expect((await search("pangolin", { since: AT + 600_000 })).total).toBe(2);
+  expect((await search("pangolin", { since: AT + 600_001 })).total).toBe(1);
+  expect((await search("pangolin", { until: AT + 600_000 })).total).toBe(1);
+
+  // beta never declared its text public, so it is not public: the sender's flag decides.
+  expect((await search("pangolin", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(2);
+});
+
+it("reports the same total at every paging boundary", async () => {
+  await store(
+    alpha,
+    [1, 2, 3, 4, 5].map((seq) => part(seq, `albatross note ${seq}`, { entry: seq })),
+  );
+
+  const pages = [
+    { limit: 10, offset: 0 },
+    { limit: 5, offset: 0 },
+    { limit: 2, offset: 0 },
+    { limit: 2, offset: 2 },
+    { limit: 2, offset: 4 },
+    { limit: 1, offset: 5 },
+    { limit: 2, offset: 6 },
+  ];
+
+  const answered = [];
+
+  for (const { limit, offset } of pages) {
+    const answer = await search("albatross", { limit, offset });
+
+    answered.push([limit, offset, answer.total, answer.hits.length]);
+  }
+
+  // Mirrors test/transcript-search-reads.test.ts ("reports the same total at every paging
+  // boundary"): a short page ends the results, a full page counts them, and a page past the end
+  // still reports the real total rather than its offset.
+  expect(answered).toEqual([
+    [10, 0, 5, 5],
+    [5, 0, 5, 5],
+    [2, 0, 5, 2],
+    [2, 2, 5, 2],
+    [2, 4, 5, 1],
+    [1, 5, 5, 0],
+    [2, 6, 5, 0],
+  ]);
+
+  // Walking the pages visits every hit once, in one stable order.
+  const whole = await search("albatross", { limit: 10, offset: 0 });
+  const walked: number[] = [];
+
+  for (const offset of [0, 2, 4]) {
+    const page = await search("albatross", { limit: 2, offset });
+
+    walked.push(...page.hits.map((hit) => hit.entry));
+  }
+
+  expect(walked).toEqual(whole.hits.map((hit) => hit.entry));
+  expect(new Set(walked).size).toBe(5);
+  expect(whole.hits).toHaveLength(whole.total);
+});
+
+it("returns at most 250 results per call and answers the page that would pass it short", async () => {
+  const wave = Array.from({ length: MAX_PUSH_PARTS }, (_, index) =>
+    part(index + 1, `albatross in wave ${index + 1}`),
+  );
+
+  // 256 matches: four full pushes.
+  for (let round = 0; round < 4; round += 1)
+    await push({
+      session: alpha,
+      after: round * MAX_PUSH_PARTS,
+      parts: wave.map((item, index) => ({ ...item, seq: round * MAX_PUSH_PARTS + index + 1 })),
+    });
+
+  const deepest = await search("albatross", { limit: MAX_QUERY_HITS, offset: 0 }, "search-0");
+
+  expect(deepest.total).toBe(256);
+  expect(deepest.partial).toBeUndefined();
+  expect(deepest.hits).toHaveLength(MAX_QUERY_HITS);
+
+  // A page that would pass the cap is cut to what is left of it, and says so; the total is still
+  // the whole count, so a caller knows how much it did not see. The existing search does the same
+  // at its own cap: it drops hits past the response limit and leaves `nextOffset` to resume
+  // (src/self-query.ts, searchSessions).
+  const past = await search("albatross", { limit: 100, offset: 200 });
+
+  expect(past.total).toBe(256);
+  expect(past.hits).toHaveLength(MAX_QUERY_HITS - 200);
+  expect(past.partial).toBe(true);
+
+  const beyond = await search("albatross", { limit: 10, offset: MAX_QUERY_HITS });
+
+  expect(beyond).toMatchObject({ hits: [], total: 256, partial: true });
+
+  // A limit above the cap is refused by the contract, as `search_sessions` refuses one above its
+  // own (MAX_HITS in src/self-query.ts).
+  expect(
+    await refusal(shard().query({ match: "albatross", limit: MAX_QUERY_HITS + 1, offset: 0 })),
+  ).toMatch(/Invalid query \(limit\)/);
+});
+
+it("answers a malformed expression cleanly instead of failing the call", async () => {
+  await seedCorpus();
+
+  // An unbalanced quote is not valid FTS5: every word is searched again as a literal phrase, as
+  // `search_sessions` does with a malformed query today (TranscriptIndex.search).
+  const malformed = await search('albatross "colony');
+
+  expect(malformed.quoted).toBe(true);
+  expect(malformed.error).toBeUndefined();
+  expect(malformed.hits.map((hit) => hit.session)).toEqual([alpha]);
+
+  // A bare `*` is FTS5's "unknown special query": searched again with the star quoted, which is a
+  // literal word and matches nothing.
+  const star = await search("*");
+
+  expect(star).toMatchObject({ hits: [], total: 0, quoted: true });
+  expect(star.error).toBeUndefined();
+
+  // An expression the index cannot run even with every word quoted is still answered, not thrown.
+  const unsearchable = await search("\u0000");
+
+  expect(unsearchable).toMatchObject({ hits: [], total: 0 });
+  expect(unsearchable.error).toContain("not valid FTS5 syntax");
+
+  // No expression at all is answered, not thrown.
+  expect(await search("   ")).toMatchObject({ hits: [], total: 0, error: "match is required." });
+
+  // A session id that could not name a session is answered the same way.
+  expect(await search("albatross", { session: "owner" })).toMatchObject({
+    hits: [],
+    total: 0,
+    error: expect.stringContaining("public session id"),
+  });
+});
+
+it("keeps counters that match what was pushed", async () => {
+  await store(alpha, [part(1, "albatross one"), part(2, "albatross two")]);
+  await store(beta, [part(1, "pangolin one")]);
+  await push({ session: alpha, after: 2, parts: [part(3, "albatross three")] });
+
+  const total = bytes("albatross one", "albatross two", "pangolin one", "albatross three");
+
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 2,
+    rows: 4,
+    textBytes: total,
+  });
+
+  // The per-session counters, which forget reads instead of scanning the rows.
+  expect(await sessionRows()).toEqual([
+    {
+      session: beta,
+      watermark: 1,
+      row_count: 1,
+      byte_count: bytes("pangolin one"),
+      updated_at: expect.any(Number),
+    },
+    {
+      session: alpha,
+      watermark: 3,
+      row_count: 3,
+      byte_count: bytes("albatross one", "albatross two", "albatross three"),
+      updated_at: expect.any(Number),
+    },
+  ]);
+
+  // And the total is the text that is really stored.
+  expect((await storedRows()).reduce((sum, row) => sum + bytes(row.text), 0)).toBe(total);
+});
+
+it("forgets one session, and leaves every other one and the counters right", async () => {
+  await store(alpha, [part(1, "albatross one"), part(2, "albatross two")], {
+    repository: "example-org/bird-survey",
+    public: true,
+  });
+  await store(beta, [part(1, "pangolin one")]);
+
+  expect(await forget(alpha)).toEqual({ removed: 2 });
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 1,
+    textBytes: bytes("pangolin one"),
+  });
+  expect(await sessionRows()).toEqual([
+    {
+      session: beta,
+      watermark: 1,
+      row_count: 1,
+      byte_count: bytes("pangolin one"),
+      updated_at: expect.any(Number),
+    },
+  ]);
+
+  // The forgotten session is unsearchable, even by name; the other one is untouched.
+  expect((await search("albatross")).total).toBe(0);
+  expect((await search("albatross", { session: alpha })).total).toBe(0);
+  expect((await search("pangolin")).total).toBe(1);
+
+  // No delete is left behind for a row that is already gone.
+  await integrityCheck();
+
+  // Forgetting again removes nothing and moves no counter.
+  expect(await forget(alpha)).toEqual({ removed: 0 });
+  expect(await stats()).toMatchObject({ sessions: 1, rows: 1 });
+
+  // Its text can be pushed again afterwards, as a session that starts over would.
+  expect(await store(alpha, [part(1, "albatross returns")])).toEqual({ watermark: 1, stored: 1 });
+  expect(await stats()).toMatchObject({ sessions: 2, rows: 2 });
+});
+
+it("keeps two shards' rows apart", async () => {
+  await store(alpha, [part(1, "albatross in the first shard")], {}, "search-a");
+  await store(alpha, [part(1, "albatross in the second shard")], {}, "search-b");
+
+  expect((await search("albatross", {}, "search-a")).hits.map((hit) => hit.snippet)).toEqual([
+    "«albatross» in the first shard",
+  ]);
+  expect((await search("albatross", {}, "search-b")).hits.map((hit) => hit.snippet)).toEqual([
+    "«albatross» in the second shard",
+  ]);
+
+  // One shard's forget does not touch the other's rows or counters.
+  expect(await forget(alpha, "search-a")).toEqual({ removed: 1 });
+  expect(await stats("search-a")).toMatchObject({ sessions: 0, rows: 0, textBytes: 0 });
+  expect(await stats("search-b")).toMatchObject({
+    sessions: 1,
+    rows: 1,
+    textBytes: bytes("albatross in the second shard"),
+  });
+});
+
+it("ignores an unknown field and refuses a wrong type", async () => {
+  // A sender from a later build may carry a field this build does not know: it is ignored.
+  // SAFETY: the extra field is deliberately outside the contract; decoding drops it.
+  const ahead = {
+    session: alpha,
+    after: 0,
+    parts: [part(1, "albatross census")],
+    shardHint: "search-9",
+  } as never;
+
+  expect(await push(ahead)).toEqual({ watermark: 1, stored: 1 });
+
+  // SAFETY: the extra field is deliberately outside the query contract; decoding drops it.
+  const explaining = { match: "albatross", limit: 10, offset: 0, explain: true } as never;
+
+  expect(decodeQuery(await shard().query(explaining))).toMatchObject({ total: 1 });
+
+  // A field this build knows, with the wrong type, is refused and stores nothing.
+  // SAFETY: parts must be an array; a string stands in to prove the boundary refuses it.
+  const notParts = { session: alpha, after: 0, parts: "not parts" } as never;
+
+  await expect(push(notParts)).rejects.toThrow(/Invalid push \(parts\)/);
+
+  // SAFETY: a session is a string; a number stands in to prove the boundary refuses it.
+  const numberedSession = { session: 7, after: 0, parts: [part(1, "x")] } as never;
+
+  await expect(push(numberedSession)).rejects.toThrow(/Invalid push \(session\)/);
+
+  // SAFETY: a role is one of four names; an unknown one stands in to prove the boundary refuses it.
+  const unknownPartRole = {
+    session: alpha,
+    after: 0,
+    parts: [{ ...part(1, "x"), role: "system" }],
+  } as never;
+
+  await expect(push(unknownPartRole)).rejects.toThrow(/Invalid push \(parts\)/);
+
+  // SAFETY: a limit is a number; a string stands in to prove the boundary refuses it.
+  const stringLimit = { match: "albatross", limit: "ten", offset: 0 } as never;
+
+  expect(await refusal(shard().query(stringLimit))).toMatch(/Invalid query \(limit\)/);
+
+  // SAFETY: a role filter is one of the four roles; an unknown one proves the boundary refuses it.
+  const unknownRole = { match: "albatross", limit: 10, offset: 0, roles: ["system"] } as never;
+
+  expect(await refusal(shard().query(unknownRole))).toMatch(/Invalid query \(roles\)/);
+
+  expect(await stats()).toMatchObject({
+    sessions: 1,
+    rows: 1,
+    textBytes: bytes("albatross census"),
+  });
+});

@@ -88,12 +88,14 @@ const SESSIONS_KEY = "sessions";
 
 /**
  * What makes an FTS5 statement fail on its syntax: the messages `owner`'s index treats as "search
- * again with every word quoted" (transcript-index.ts).
+ * again with every word quoted" (transcript-index.ts:375), plus `unknown special query`, which is
+ * what FTS5 answers a bare `*` with — an expression the owner's pattern misses, so a `*` query
+ * fails there today. A malformed expression always gets a clean answer here.
  */
-const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated/i;
+const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated|unknown special query/i;
 
 /**
- * The role clauses a query uses, mirrored from `ROLE_CLAUSES` (src/transcript-index.ts:443-448):
+ * The role clauses a query uses, mirrored from `ROLE_CLAUSES` (src/transcript-index.ts:433-441):
  * `tool` is tool calls *and* their results, and `assistant` is its text alone, because a tool call
  * row is also an assistant row.
  */
@@ -225,7 +227,7 @@ export class TranscriptSearch extends DurableObject<Env> {
       sql.exec(
         `CREATE INDEX IF NOT EXISTS app_search_text_by_session ON app_search_text (session, entry)`,
       );
-      // Mirrors owner's external-content index (src/transcript-index.ts:265-270): the same
+      // Mirrors owner's external-content index (src/transcript-index.ts:176-181): the same
       // tokenizer and content table shape, so bm25 ranking and snippets behave identically.
       sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS app_search_fts USING fts5(
         text,
@@ -489,7 +491,7 @@ export class TranscriptSearch extends DurableObject<Env> {
   /**
    * One ranked page and its total.
    *
-   * The SQL mirrors `searchIndex` in src/transcript-index.ts:352-410 line for line — the same
+   * The SQL mirrors `searchIndex` in src/transcript-index.ts:460-525 line for line — the same
    * `JOIN app_search_text ON id = rowid`, the same `WHERE app_search_fts MATCH ?` plus filters, the
    * same `ORDER BY bm25(app_search_fts), t.at DESC, t.id DESC`, the same
    * `snippet(app_search_fts, 0, '«', '»', '…', 48)`, and the same "a short page is the end,
