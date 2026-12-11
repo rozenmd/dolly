@@ -7022,10 +7022,11 @@ export class Agent extends DurableObject<Env> {
    * with — never what the automation's definition says now. Undefined when this object hosts no run.
    */
   /**
-   * Whether this session's own record says `owner` committed it (`begun`, written by the publication
-   * step): `owner` asks before it settles a creation it could not finish, so a run whose first prompt
-   * was admitted is published and kept rather than released and started again. Answers from the
-   * committed submission the library keeps for that id; no write.
+   * Whether this run's first prompt is committed, from the submission the library keeps for its
+   * request id: `owner` asks before it settles a creation it could not finish, so a run whose first
+   * prompt was admitted is published and kept rather than released and started again. The adoption
+   * record's `begun` is the publication mark and is false in exactly that window, so it is not read
+   * here. No write.
    */
   async sessionBegun(requestId: string): Promise<boolean> {
     this.sessionOnly();
