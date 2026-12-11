@@ -1757,7 +1757,7 @@ it("treats a malformed provider answer as a failed source", async () => {
     // The source that broke its contract costs its own hits, not the call: this object's index is
     // still served, and the answer says it is partial.
     expect(searched).toMatchObject({ ok: true, partial: true, total: 1 });
-    expect(searched.partialNote).toContain("did not answer this query in full");
+    expect(searched.partialNote).toContain("Some results may be missing");
     expect(searched.hits?.map((hit) => hit.entry)).toEqual([11]);
   }
 });
@@ -1928,7 +1928,7 @@ it("marks a merged answer partial when a search object does not answer", async (
   const answer = searchAnswer(await selfQuery({ action: "search_sessions", query: "notes" }, deps));
 
   expect(answer).toMatchObject({ ok: true, partial: true, total: 2 });
-  expect(answer.partialNote).toContain("did not answer this query in full");
+  expect(answer.partialNote).toContain("Some results may be missing");
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21]);
 
   // A provider that throws breaks its own contract; it is one failed source, not a failed call.
@@ -1956,6 +1956,9 @@ it("drops a merged hit whose session has no row here", async () => {
           homedSearchHit(HOMED_ONE.id, 21, "one notes"),
         ],
         total: 2,
+        // The object answered and counted both hits; the row this object has no session for is the
+        // one that makes the source short, which is what the provider now reports.
+        partial: true,
       },
     ],
   });
@@ -1964,6 +1967,12 @@ it("drops a merged hit whose session has no row here", async () => {
 
   expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
   expect(JSON.stringify(answer)).not.toContain("ghost");
+
+  // Short for this reason reads exactly like short for a failed source: the note says results may be
+  // missing, never which session or why.
+  expect(answer).toMatchObject({ partial: true });
+  expect(answer.partialNote).toContain("Some results may be missing");
+  expect(answer.partialNote).not.toContain("ghost");
 });
 
 it("serves a withheld snippet as the provider left it", async () => {

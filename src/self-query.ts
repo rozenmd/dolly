@@ -1013,9 +1013,14 @@ const FILTERED_TOTAL_NOTE =
 const UNPROVEN_FILTER_NOTE =
   "A search object did not confirm it applied the public-only filter, so none of its hits are shown: unproven is not public.";
 
-/** Why a merged answer is short: a source did not answer in full. */
+/**
+ * Why a merged answer is short: a source could not back its own count — a search object did not
+ * answer in full, or a hit it returned was dropped here for naming no session this object lists.
+ * Both leave hits inside a total that are not in the answer, and the caller is told the same thing
+ * without learning which: something the answer was counted from is missing.
+ */
 const FAILED_SOURCE_NOTE =
-  "At least one search object did not answer this query in full, so some of its hits are missing and total is a floor.";
+  "Some results may be missing: a search object did not answer this query in full, or one of its hits could not be confirmed here, so total is a floor.";
 
 /** Why a request past the merge depth answers from this object's index alone. */
 const DEPTH_NOTE = `Merged results stop at ${MERGE_DEPTH} hits, the most one search object answers at once: past that depth this answers from this object's own index only.`;
