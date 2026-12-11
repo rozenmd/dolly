@@ -21,6 +21,14 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   object into a shape it does not store: an unknown field is ignored and a wrong type is refused.
  * - The limits below are part of the contract, so a sender can size a push before it makes one and
  *   a caller knows how deep a page may go.
+ * - A session's stored parts are a SEQUENCE, and a push has to continue it: the parts above the
+ *   session's stored watermark must be exactly the next sequences (`watermark + 1`, `watermark + 2`,
+ *   …). A push with a hole, a repeat or a step back above the watermark is refused as a whole —
+ *   nothing written, and an answer carrying the watermark to replay from — because accepting it
+ *   would move the watermark past a part that was never stored, and a later genuine push of that
+ *   part would then be dropped as a repeat. The shard cannot tell who is pushing (its own id names
+ *   the shard, not the sender), so `session` on a push is unchecked data by construction, and this
+ *   rule — not the caller's identity — is what keeps a session's sequence whole.
  * - A hit is its clipped snippet and its metadata, never the whole indexed part: an answer carries
  *   at most MAX_QUERY_ANSWER_CHARS of JSON. Because the shard masks nothing, a caller that shows a
  *   snippet must read that part's stored text and mask it with the secrets it holds now — so a hit
@@ -34,6 +42,22 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  * objects and not the `search_sessions` path in `owner`. The rule that picks which shard a session
  * pushes to is a later step and is deliberately not decided here, which is why a shard is named by
  * a pattern rather than one fixed name.
+ *
+ * VERSION SKEW. Nothing calls `push` yet, so no caller sends a gap today: the class, its binding and
+ * its tables are inert until the feed arrives, and the first caller is written against this rule.
+ * Around a deploy the Worker, `owner` and a shard can still run different versions for a few
+ * minutes, so each direction of this change is stated:
+ *
+ * - An older shard, built before the rule, stores a contiguous push exactly as this build does: the
+ *   same rows and FTS entries, the same watermark, the same counters and the same
+ *   `{ watermark, stored }` answer, with no `error` field. Every push a correct caller makes is
+ *   contiguous, so the two versions agree on all of them.
+ * - A newer shard answering an older reader is why `SearchPushAnswer.error` is an optional field
+ *   rather than a new answer type: an older reader ignores a field it does not know, sees
+ *   `{ watermark, stored: 0 }` — the no-write answer it already handles for a repeat or for a push
+ *   whose `after` is ahead of the watermark — and retries from that watermark. Nothing is written on
+ *   either side and the hole is never stored, so a sender that keeps offering one keeps being
+ *   refused: a safe dead end, never a watermark moved past a missing part.
  */
 
 /**
@@ -120,9 +144,13 @@ export type SearchPart = {
 /**
  * A push: the parts a session indexed after the sequence it had acknowledged.
  *
- * `session` is data here, never an authorisation: the caller will be the object that hosted the
- * session, passing its own identity, and a later step decides how a shard knows that. Its shape is
- * checked against session-id.ts, so anything that could not name a session is refused.
+ * `session` is data here, never an authorisation, and it is unchecked by construction: a shard knows
+ * only its own name (`this.ctx.id`), never which caller is pushing, so nothing in this contract can
+ * prove the sender hosted the session it names. What keeps an index coherent is the sequence instead
+ * — the parts above a session's watermark must be exactly the next ones (`parts` below) — so a wrong
+ * or misbehaving caller cannot move a watermark past a part that was never stored. Its shape is
+ * checked against session-id.ts, so anything that could not name a session is refused before storage
+ * is touched; whether a caller may push for that session is a later step's question.
  */
 export type SearchPush = {
   /** The pushing session's public id (session-id.ts). */
@@ -137,6 +165,11 @@ export type SearchPush = {
    * the missing parts again, and a later replay of them would be below the new watermark and
    * dropped. So such a push writes nothing and answers `{ watermark, stored: 0 }` with the shard's
    * real watermark, and the sender replays from there.
+   *
+   * That answer is for a push whose parts continue the watermark. A push whose parts have a hole (or
+   * a jump) of their own is refused for that instead — `stored: 0` and `error` with the watermark
+   * (SearchPushAnswer) — even when `after` is also ahead, so a gapped push is never passed off as a
+   * plain no-write success.
    */
   after: number;
   /**
@@ -154,16 +187,46 @@ export type SearchPush = {
    * caller exposing a hit to a reader must re-check the session's current visibility itself.
    */
   public?: boolean;
-  /** At most MAX_PUSH_PARTS, at most MAX_PUSH_UNITS of text, `seq` strictly increasing. */
+  /**
+   * At most MAX_PUSH_PARTS, at most MAX_PUSH_UNITS of text, `seq` strictly increasing.
+   *
+   * The parts above the session's stored watermark must be exactly its next sequences: `watermark +
+   * 1`, `watermark + 2`, … with no hole, no repeat and no step back. Parts at or below the watermark
+   * are ignored (a retry, a duplicated delivery or an overtaken push stores nothing twice), so one
+   * push may carry both old and fresh parts — but the fresh run is all or nothing. A hole, a jump or
+   * a step back in it refuses the whole push, writing nothing, because the watermark would move past
+   * a sequence no later push is allowed to store: that part would be lost for good.
+   *
+   * A refusal answers `stored: 0` and an `error` naming what the shard expected, with the watermark
+   * to replay from (SearchPushAnswer); a push whose parts are all at or below the watermark, and one
+   * with no parts at all, answer the watermark with `stored: 0` and no error. The shard checks this,
+   * not the caller: nothing else about a push proves who sent it (the session id is unchecked data).
+   */
   parts: readonly SearchPart[];
 };
 
-/** What a push stored: the watermark after it, and how many parts it wrote (0 for a repeat). */
+/**
+ * What a push stored: the watermark after it, and how many parts it wrote (0 for a repeat).
+ */
 export type SearchPushAnswer = {
   /** The highest sequence this session's stored parts reach; 0 when none are stored. */
   watermark: number;
   /** Parts written by this call. Rows already at or below the watermark are not counted. */
   stored: number;
+  /**
+   * Present only when the push was REFUSED: it did not continue the stored sequence
+   * (`SearchPush.parts`), so nothing was written and `stored` is 0. `watermark` is what the shard
+   * holds, and it is the sequence a sender replays from.
+   *
+   * A refusal is an answer, not a failed call — the call arrived, was understood, and says what a
+   * sender can act on — the way a query's `error` answers an expression the index cannot run.
+   * Absent on success: parts written, a push that only repeated stored ones, or an empty probe.
+   *
+   * It is an optional field on the existing answer rather than a new answer type, so an older
+   * reader ignores it, sees `{ watermark, stored: 0 }` and retries from the watermark — the same
+   * no-write answer it already handles for a repeat. Nothing was written either way.
+   */
+  error?: string;
 };
 
 /** A query: one FTS5 MATCH expression over the shard's text, with the existing search's filters. */
@@ -358,6 +421,7 @@ export const SearchForgetInput = Schema.Struct({ session: Schema.String });
 export const SearchPushAnswerSchema = Schema.Struct({
   watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   stored: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  error: Schema.optional(Schema.String),
 });
 
 /** One hit, as a caller reads it: the fields a hit carries today, and room for more. */
