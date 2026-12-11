@@ -9,6 +9,7 @@ import { SEARCH_SHARD_CURRENT_KEY } from "../src/search-assignment";
 import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import { mintObjectSessionId, sessionObjectName, type PublicSessionId } from "../src/session-id";
 import { SNIPPET_WITHHELD } from "../src/transcript-index";
+import type { SearchParts } from "../src/search-shard";
 import { selfQuery, type SelfQueryRequest } from "../src/self-query";
 import { mockFetch } from "./titles";
 import { headers, signIn } from "./session";
@@ -30,6 +31,9 @@ import { headers, signIn } from "./session";
  */
 
 const owner = () => env.AGENT.getByName("owner");
+
+/** The repository-read cap a public-only query is bounded by (agent.ts's constant). */
+const LIVE_VISIBILITY_LOOKUPS = 20;
 
 /**
  * The two methods a merged query makes an RPC to. They are patched on the class's prototype, not on
@@ -545,12 +549,15 @@ it("asks every object for a public-only request, and serves only what it can pro
     });
   reads.mockResolvedValue({ parts: [] });
 
-  // GitHub's answer now: the public repository is public, the private one is not.
+  // GitHub's live answer now: the public repository is public, the private one is not. The cached
+  // list says every one is public, which must not be enough to certify anything.
   await runInDurableObject(owner(), (agent) => {
     agent["repositoryVisibilities"] = async (names: readonly string[]) =>
-      Object.fromEntries(
-        names.map((name) => [name, name === "example-org/public" ? "public" : "private"]),
-      );
+      Object.fromEntries(names.map((name) => [name, "public"]));
+    agent["publicWriteContext"] = async (repository: string) =>
+      repository === "example-org/public"
+        ? { public: true as const, repositories: [] }
+        : { public: false as const };
   });
 
   const { reply, counts } = await search(
@@ -586,10 +593,10 @@ it("drops a hit when a repository name the answer lists is private now", async (
   reads.mockResolvedValue({ parts: [] });
 
   await runInDurableObject(owner(), (agent) => {
-    agent["repositoryVisibilities"] = async (names: readonly string[]) =>
-      Object.fromEntries(
-        names.map((name) => [name, name === "example-org/public" ? "public" : "private"]),
-      );
+    agent["publicWriteContext"] = async (repository: string) =>
+      repository === "example-org/public"
+        ? { public: true as const, repositories: [] }
+        : { public: false as const };
   });
 
   const { reply } = await search(
@@ -672,6 +679,56 @@ it("serves an older object's page in today's shape, and ignores a field it does 
  * public now. The workspace document and GitHub's answer are stubbed because this reads two things
  * only a live checkout and a live GitHub connection provide; nothing else about the helper is.
  */
+/**
+ * The workspace document `feedMetadata` reads: the repository names of each of its checkouts, which
+ * is all of a real one it touches. A live checkout's other fields are not part of this.
+ */
+function workspaceDocument(repositories: readonly string[]) {
+  // SAFETY: `feedMetadata` reads `config.repository` and `attached[].repository` and nothing else of
+  // a workspace state, so these fields are the whole document as far as it is concerned.
+  return {
+    config: repositories.length ? { repository: repositories[0], ref: "main" } : null,
+    attached: repositories
+      .slice(1)
+      .map((repository) => ({ repository, ref: "main", networkHosts: [], branch: "b" })),
+  } as never;
+}
+
+/**
+ * One session object's `feedMetadata` calls, in order, with the visibility read counted: the point
+ * of the cache is that many passes inside the window cost one read.
+ */
+async function feedMetadataPasses(
+  names: readonly (readonly string[])[],
+  visibility: Readonly<Record<string, string>> | undefined,
+) {
+  return runInDurableObject(owner(), async (agent) => {
+    let reads = 0;
+    const answers: { repositories: string[]; public: boolean }[] = [];
+
+    // SAFETY: this object hosts no session, so nothing else reads the adoption record. The kept
+    // answer starts empty: an instance keeps it between passes, which is the behaviour under test.
+    agent["adopted"] = { conversation: 1 } as never;
+    agent["feedMetadataSeen"] = undefined;
+
+    agent["repositoryVisibility"] = async () => {
+      reads += 1;
+
+      // SAFETY: GitHub's answer for these names is exactly what `repositoryVisibility` returns: a
+      // record of visibilities, empty when it cannot say.
+      return (visibility ?? {}) as never;
+    };
+
+    for (const repositories of names) {
+      agent["harness"].snapshot = async () => workspaceDocument(repositories);
+
+      answers.push(await agent["feedMetadata"]());
+    }
+
+    return { answers, reads };
+  });
+}
+
 async function feedMetadata(
   repositories: readonly string[] | undefined,
   visibility: Readonly<Record<string, string>> | undefined,
@@ -746,18 +803,21 @@ it("never calls a batch public when the primary is private, unknown or unreadabl
  * The dep's own contract with `search_sessions`: what each source says it applied, and a total that
  * is never overstated. Called directly, because that is the boundary the merge trusts.
  */
-async function sources(filter: { query: string; repository?: string; publicOnly?: true }) {
+async function sources(
+  filter: { query: string; repository?: string; publicOnly?: true },
+  depth = 10,
+) {
   return runInDurableObject(owner(), async (agent) => {
     const rows = await agent["sessions"]();
 
     return agent["homedSearch"](
-      { roles: ["user", "assistant", "tool", "compaction"], depth: 10, ...filter },
+      { roles: ["user", "assistant", "tool", "compaction"], depth, ...filter },
       rows,
     );
   });
 }
 
-it("echoes a filter only when the object proved it, and says so when it dropped a hit", async () => {
+it("never asks an object for a repository filter, and decides it from owner's row", async () => {
   const inside = mintObjectSessionId();
   const outside = mintObjectSessionId();
 
@@ -765,7 +825,7 @@ it("echoes a filter only when the object proved it, and says so when it dropped 
   await home(inside, factsFor(inside, "Inside", "example-org/wanted"));
   await home(outside, factsFor(outside, "Outside", "example-org/other"));
 
-  // The object echoes the repository filter, and its page carries a hit whose row is elsewhere.
+  // The page carries a hit whose row is elsewhere, and one the row agrees with.
   queries.mockResolvedValueOnce({
     hits: [hit(inside, 1, "inside"), hit(outside, 2, "outside")],
     total: 2,
@@ -773,21 +833,256 @@ it("echoes a filter only when the object proved it, and says so when it dropped 
   });
   reads.mockResolvedValue({ parts: [] });
 
-  const [echoed] = await sources({ query: "needle", repository: "example-org/wanted" });
+  const [source] = await sources({ query: "needle", repository: "example-org/wanted" });
 
-  // The row that disagreed is gone, the filter is echoed, and the total is a floor, not a claim.
-  expect(echoed?.hits.map((hit) => hit.session)).toEqual([inside]);
-  expect(echoed?.applied).toEqual({ repository: "example-org/wanted" });
-  expect(echoed?.partial).toBe(true);
+  // The request never named the repository: a shard narrowing on its own metadata would hide a
+  // session the row says is in it, which no answer could even report.
+  expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
+  // The row that disagreed is gone, and nothing claims the filter was applied: `total` is a floor.
+  expect(source?.hits.map((hit) => hit.session)).toEqual([inside]);
+  expect(source?.applied).toBeUndefined();
+});
 
-  // An object that applied nothing is not echoed: its hits are filtered here instead.
-  queries.mockResolvedValueOnce({
-    hits: [hit(inside, 1, "inside"), hit(outside, 2, "outside")],
-    total: 2,
+it("checks every hit of a session-scoped query on one object, however deep the page", async () => {
+  const id = mintObjectSessionId();
+
+  await objects(1);
+  await home(id);
+
+  // 250 parts (the deepest page a search object answers) in ONE session, pushed as its feed would:
+  // 64 parts a push, each continuing the last.
+  for (let start = 0; start < 250; start += 64) {
+    const size = Math.min(64, 250 - start);
+
+    await env.SEARCH.getByName("search-1").push({
+      session: id,
+      after: start,
+      repository: "example-org/app",
+      parts: Array.from({ length: size }, (_, index) => ({
+        seq: start + index + 1,
+        entry: start + index + 1,
+        role: "user" as const,
+        kind: "text" as const,
+        at: Date.now(),
+        text: `part ${start + index + 1} mentions the needle`,
+      })),
+    });
+  }
+
+  const [source] = await sources({ query: "needle" }, 250);
+
+  // Everything the object answered was checked: 250 parts is four `parts` calls of 64.
+  expect(source?.hits.length).toBeGreaterThan(64);
+  expect(source?.hits.every((hit) => hit.snippet !== SNIPPET_WITHHELD)).toBe(true);
+  expect(reads.mock.calls.length).toBeLessThanOrEqual(4);
+  expect(reads.mock.calls.length).toBeGreaterThan(1);
+}, 20_000);
+
+it("withholds every snippet past the bound, and shows none it did not read", async () => {
+  const sessions = Array.from({ length: 10 }, () => mintObjectSessionId());
+
+  await objects(1);
+
+  for (const [index, id] of sessions.entries()) {
+    await home(id, factsFor(id, `Session ${index}`));
+    await push("search-1", id, [{ entry: index + 1, text: "a needle in this session" }]);
+  }
+
+  // Ten sessions in one object's page: the bound is eight calls, one session each.
+  const [source] = await sources({ query: "needle" });
+  const withheld = (source?.hits ?? []).filter((hit) => hit.snippet === SNIPPET_WITHHELD);
+  const shown = (source?.hits ?? []).filter((hit) => hit.snippet !== SNIPPET_WITHHELD);
+
+  expect(source?.hits).toHaveLength(10);
+  expect(reads.mock.calls.length).toBe(8);
+  expect(shown).toHaveLength(8);
+  expect(withheld).toHaveLength(2);
+
+  // The parts each call asked for, by session and sequence: what was really read back.
+  const read = new Set(
+    reads.mock.calls.flatMap((call) => {
+      const [value] = call;
+
+      // SAFETY: the spy wraps the real method, so its first argument is the `SearchParts` the
+      // provider built.
+      const parts = value as SearchParts | undefined;
+
+      return (parts?.seqs ?? []).map((seq) => `${parts?.session}:${seq}`);
+    }),
+  );
+
+  const wasRead = (hit: { session: string; seq?: number }) =>
+    hit.seq !== undefined && read.has(`${hit.session}:${hit.seq}`);
+
+  // Every shown snippet is one whose part was read back, and the two the bound left out are not.
+  expect(shown.every(wasRead)).toBe(true);
+  expect(withheld.every((hit) => !wasRead(hit))).toBe(true);
+}, 20_000);
+
+it("asks for visibility once inside the window, and again when the names or the window move", async () => {
+  const visibility = { "example-org/one": "public", "example-org/two": "public" };
+
+  // Three passes with rows inside thirty minutes: one lookup, and the same answer three times.
+  const steady = await feedMetadataPasses(
+    [["example-org/one"], ["example-org/one"], ["example-org/one"]],
+    visibility,
+  );
+
+  expect(steady.reads).toBe(1);
+  expect(steady.answers).toEqual([
+    { repositories: ["example-org/one"], public: true },
+    { repositories: ["example-org/one"], public: true },
+    { repositories: ["example-org/one"], public: true },
+  ]);
+
+  // A repository attached since the last read recomputes BEFORE that push: its text must never be
+  // pushed as public once, so the pass that first sees the private name already answers false.
+  const attached = await feedMetadataPasses(
+    [["example-org/one"], ["example-org/one", "example-org/two"]],
+    { "example-org/one": "public", "example-org/two": "private" },
+  );
+
+  expect(attached.reads).toBe(2);
+  expect(attached.answers).toEqual([
+    { repositories: ["example-org/one"], public: true },
+    { repositories: ["example-org/one", "example-org/two"], public: false },
+  ]);
+});
+
+it("recomputes a kept answer once its window has passed, and never before", async () => {
+  const { answers, reads } = await runInDurableObject(owner(), async (agent) => {
+    let reads = 0;
+
+    // SAFETY: this object hosts no session, so nothing else reads the adoption record.
+    agent["adopted"] = { conversation: 1 } as never;
+
+    agent["harness"].snapshot = async () => workspaceDocument(["example-org/one"]);
+
+    agent["repositoryVisibility"] = async () => {
+      reads += 1;
+
+      // SAFETY: a visibility record for the name is exactly what the read returns.
+      return { "example-org/one": "public" } as never;
+    };
+
+    const answers = [await agent["feedMetadata"]()];
+
+    // The kept answer moves back past its window: the next pass reads again.
+    // SAFETY: a pass above has just stored the kept answer.
+    const kept = agent["feedMetadataSeen"]!;
+
+    kept.at -= 31 * 60_000;
+    answers.push(await agent["feedMetadata"]());
+
+    return { answers, reads };
   });
 
-  const [unproved] = await sources({ query: "needle", repository: "example-org/wanted" });
+  expect(reads).toBe(2);
+  expect(answers.map((answer) => answer.public)).toEqual([true, true]);
+});
 
-  expect(unproved?.hits.map((hit) => hit.session)).toEqual([inside]);
-  expect(unproved?.applied).toBeUndefined();
+it("drops a public-only hit when the fresh visibility read fails, or the cap leaves it unread", async () => {
+  const caller = await webCaller();
+  const failed = mintObjectSessionId();
+
+  await objects(1);
+  await home(failed, factsFor(failed, "Notes", "example-org/one"));
+  await push("search-1", failed, [{ entry: 3, text: "a public needle" }]);
+
+  queries.mockResolvedValue({
+    hits: [hit(failed, 3, "a public needle")],
+    total: 1,
+    applied: { publicOnly: true },
+    sessions: { [failed]: { repositories: ["example-org/one"] } },
+  });
+  reads.mockResolvedValue({ parts: [] });
+
+  // The cached list answers public; the live read throws, so nothing can be proven.
+  await runInDurableObject(owner(), (agent) => {
+    agent["repositoryVisibilities"] = async (names: readonly string[]) =>
+      Object.fromEntries(names.map((name) => [name, "public"]));
+    agent["publicWriteContext"] = async () => {
+      throw new Error("GitHub is unreachable");
+    };
+  });
+
+  const unread = await search(
+    { action: "search_sessions", query: "needle", visibility: "public" },
+    caller,
+  );
+
+  expect(hitsOf(unread.reply)).toEqual([]);
+
+  // More names than the cap: the session whose name falls past it is never certified.
+  const many = Array.from({ length: LIVE_VISIBILITY_LOOKUPS + 1 }, () => mintObjectSessionId());
+
+  const lookups: string[] = [];
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    agent["homesRecorded"] = true;
+
+    for (const id of many)
+      await state.storage.put({
+        "homes:any": true,
+        [remoteFactsKey(id)]: factsFor(id, "Notes", `example-org/need-${id}`),
+      });
+
+    agent["publicWriteContext"] = async (repository: string) => {
+      lookups.push(repository);
+
+      return { public: true as const, repositories: [] };
+    };
+  });
+
+  queries.mockResolvedValue({
+    hits: many.map((id, index) => hit(id, index + 1, "a public needle")),
+    total: many.length,
+    applied: { publicOnly: true },
+    sessions: Object.fromEntries(
+      many.map((id) => [id, { repositories: [`example-org/need-${id}`] }]),
+    ),
+  });
+
+  const [source] = await sources({ query: "needle", publicOnly: true }, 250);
+
+  // At most the cap in live reads, and no more hits than it could prove.
+  expect(lookups.length).toBeLessThanOrEqual(LIVE_VISIBILITY_LOOKUPS);
+  expect(source?.hits.length).toBeLessThan(many.length);
+  expect(source?.partial).toBe(true);
+}, 20_000);
+
+it("finds a session indexed before metadata existed through a repository filter", async () => {
+  const caller = await webCaller();
+  const old = mintObjectSessionId();
+
+  await objects(1);
+  await home(old, factsFor(old, "Old notes", "example-org/wanted"));
+
+  // Pushed the way the feed on main pushed: parts only, no repositories and no public flag.
+  await env.SEARCH.getByName("search-1").push({
+    session: old,
+    after: 0,
+    parts: [
+      {
+        seq: 1,
+        entry: 4,
+        role: "user" as const,
+        kind: "text" as const,
+        at: Date.now(),
+        text: "a needle from before the metadata",
+      },
+    ],
+  });
+
+  const { reply } = await search(
+    { action: "search_sessions", query: "needle", repository: "example-org/wanted" },
+    caller,
+  );
+
+  // The object was never asked to narrow, so the session it indexed without metadata is still found
+  // and `owner`'s row is what decides the filter.
+  expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
+  expect(hitsOf(reply).map((hit) => hit.session)).toEqual([old]);
+  // Nothing claims the filter was applied, so the total is a floor and the answer says so.
+  expect(reply.partial).toBe(true);
 });

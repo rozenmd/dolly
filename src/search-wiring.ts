@@ -63,12 +63,18 @@ import { SNIPPET_WITHHELD } from "./transcript-index";
  * most PARTS_READS_PER_QUERY `parts` RPCs, each for one session and at most MAX_PARTS_LOOKUPS
  * sequences. Nothing else: no statement, no document read, no key of `owner`'s own.
  *
- * PARTS_READS_PER_QUERY × MAX_PARTS_LOOKUPS is 256, above the deepest merged page a search object
- * can answer (MAX_QUERY_HITS = 250), so a query one object answers has every hit of a servable page
- * checked. When several objects answer, their hits are checked round-robin — the first hit of every
- * list, then the second of every list, the order the fusion draws a page from — and whatever the
- * bound leaves unread is served with its snippet withheld. That is the only way a hit loses its
- * snippet by budget rather than by a secret; it is never dropped.
+ * Which parts are read is decided in the order the fusion draws a page in: the first hit of every
+ * list, then the second of every list, and so on (a hit appears in one list, so that is exactly
+ * reciprocal-rank order, ties broken by list). `search_sessions` fuses only after this returns, so
+ * the page it serves is a slice of that order — `[offset, offset + limit)`, at most `limit` hits —
+ * and the bound therefore falls on hits no page of this query is likely to reach.
+ *
+ * The bound is 8 calls of 64 sequences: 512 parts, twice the deepest page a search object can answer
+ * (MAX_QUERY_HITS = 250). A session-scoped query — one object, one session, up to 250 hits — is
+ * therefore checked in full with four calls, and a page whose hits come from up to eight sessions is
+ * checked in full. Past the bound NOTHING is shown unchecked: a hit whose part was not read back is
+ * served with its snippet withheld (SNIPPET_WITHHELD), exactly as one whose read failed. It keeps
+ * its place in the answer; only its text may not be shown.
  *
  * ## Version skew
  *
@@ -90,11 +96,12 @@ export const SEARCH_RPC_DEADLINE_MS = 4_000;
 
 /**
  * The most `parts` reads one merged query makes, each for one session and at most
- * MAX_PARTS_LOOKUPS sequences. Four calls of 64 is 256 parts: one more than the deepest page a
- * search object answers (MAX_QUERY_HITS, 250), so a query one object answers can check every hit
- * that page could serve. A hit past the bound is served with its snippet withheld, never dropped.
+ * MAX_PARTS_LOOKUPS sequences: 8 × 64 = 512 parts, twice the deepest page a search object answers
+ * (MAX_QUERY_HITS, 250). A session-scoped query is checked in full, and so is any page drawn from up
+ * to eight sessions. A hit past the bound is served with its snippet WITHHELD — never shown
+ * unchecked, and never dropped.
  */
-export const PARTS_READS_PER_QUERY = 4;
+export const PARTS_READS_PER_QUERY = 8;
 
 /**
  * What one search object answers: its wire contract, as search-shard.ts states it. An object built
@@ -240,12 +247,12 @@ export async function searchHomed(
       };
     });
 
-    // What this source guarantees: a page the object itself narrowed keeps an exact `total` for the
-    // filter, and every hit left in it was re-checked here. A filter the object did not apply makes
-    // its `total` a floor, so it is not echoed (`HomedSearchApplied`).
+    // What this source guarantees: every hit left in it was re-checked here, and a public-only page
+    // the object itself narrowed keeps an exact `total` for that filter. `repository` is never
+    // echoed — it was never asked of the object (see `ask`), so its `total` is always a floor and
+    // `search_sessions` applies the filter to the merged hits, which it does when the echo is
+    // absent (`HomedSearchApplied`).
     const applied = {
-      ...(repository !== undefined &&
-        filtersApplied({ repository: filter.repository }, page) && { repository }),
       ...(publicOnly &&
         filtersApplied({ publicOnly: true }, page) && { publicOnly: true as const }),
     };
@@ -278,7 +285,10 @@ async function ask(
   const request: SearchQuery = {
     match: filter.query,
     ...(filter.session !== undefined && { session: filter.session }),
-    ...(filter.repository !== undefined && { repository: filter.repository }),
+    // `repository` is deliberately NOT sent: a shard narrows on the metadata (and, for parts pushed
+    // before that metadata existed, on the push's own name), so asking it to would hide a session
+    // `owner`'s row says is in the requested repository — a silent miss, and one the answer could
+    // not even report as short. The row decides here instead, and the total is a floor.
     ...(filter.publicOnly === true && { publicOnly: true }),
     ...(filter.since !== undefined && { since: filter.since }),
     ...(filter.until !== undefined && { until: filter.until }),
