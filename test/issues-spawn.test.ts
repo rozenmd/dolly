@@ -56,7 +56,7 @@ async function spawnWithIssue(home: Home, issue: string | undefined) {
     ]),
   );
 
-  await home.prompt("Spawn it", { answer: "Spawned" });
+  await home.prompt(issue === undefined ? "Spawn it" : `Spawn ${issue}`, { answer: "Spawned" });
 
   const result = (await home.toolResults()).filter((entry) => entry.tool === "spawn_task").at(-1);
 
@@ -96,8 +96,10 @@ it("links a spawned session to the issue its spawn names", async () => {
     await newProject("ACME", home.publicId);
 
     const issue = await newIssue("ACME", "Spawn from here");
+    const read = vi.spyOn(Projects.prototype, "getIssue");
     const spawned = await spawnWithIssue(home, "ACME-1");
 
+    expect(read).toHaveBeenCalledTimes(1);
     expect(spawned.isError).toBe(false);
     expect(spawned.child).toBeTruthy();
     expect(spawned.text).toContain("is linked to this session");
@@ -171,6 +173,34 @@ it("keeps the spawn when the issue cannot be linked, and says why", async () => 
     expect(ro.text).toContain("was not linked");
     expect(ro.text).toContain("read-only");
 
+    await expect(projectObject("ACME").getIssue({ number: 1 })).resolves.toMatchObject({
+      issue: { sessionId: null },
+    });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("says an issue number does not exist, rather than the tracker being unavailable", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject("ACME", home.publicId);
+    await newIssue("ACME", "Spawn from here");
+
+    const missing = await spawnWithIssue(home, "ACME-99");
+
+    expect(missing.isError).toBe(false);
+    expect(missing.child).toBeTruthy();
+    expect(missing.text).toContain("was not found");
+    expect(missing.text).not.toContain("unavailable");
     await expect(projectObject("ACME").getIssue({ number: 1 })).resolves.toMatchObject({
       issue: { sessionId: null },
     });

@@ -2787,8 +2787,8 @@ export class Coordination {
                     parent: api.conversationId,
                     issue: input.issue,
                     child: result.taskId,
-                    // The spawn's own key is a session id, not a UUID; a fresh one is enough
-                    // because a second link to the same child is already the row's answer.
+                    // The task id is a session id, not a UUID, so it cannot be the request id.
+                    // A fresh UUID is enough: the link is already the issue's current answer.
                     requestId: crypto.randomUUID(),
                   })
                   .catch(() => ({

@@ -188,6 +188,9 @@ async function callProjects<A>(
 
     if (MISSING.test(details.message)) return { ok: false, status: 404, error: missing };
 
+    if (details.message.includes("The general project is archived"))
+      return { ok: false, status: 503, error: details.message };
+
     console.error("projects_read_failed", operation, details.message);
 
     return { ok: false, status: 503, error: UNAVAILABLE };
@@ -257,6 +260,11 @@ async function callWrite<A>(
     if (CONFLICT.test(message)) return { ok: false, status: 409, error: message };
 
     if (INVALID_INPUT.test(message)) return { ok: false, status: 400, error: message };
+
+    // An archived general project is a state the owner can fix (unarchive it in Settings), not an
+    // outage; say so instead of collapsing it into the generic unavailable answer.
+    if (message.includes("The general project is archived"))
+      return { ok: false, status: 503, error: message };
 
     console.error("projects_write_failed", operation, message);
 
@@ -916,14 +924,18 @@ async function listedSetting(
 }
 
 /**
- * The general project behind an "on" answer: one fixed-request-id write, so the first request after
- * deploy writes one project row and one request row in the directory, and every later request is a
- * replay that writes nothing. A failure is a 503 and the switch is not reported on; the next
- * request tries again because the failed transaction wrote no marker.
+ * The general project behind an "on" answer: the internal bootstrap, which records its marker in
+ * the directory's `meta` (never in the clients' request log), so the first request after deploy
+ * writes one project row and one bootstrap marker and every later request writes nothing. A failure
+ * is a 503 and the switch is not reported on; the next request tries again because the failed
+ * transaction wrote no marker.
  */
 async function ensureGeneral(c: Context<{ Bindings: Env }>): Promise<true | Refused> {
   const general = await callWrite("projects.ensureGeneral", () =>
-    directory(c).ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST }),
+    directory(c).ensureGeneralProject(Date.now(), {
+      requestId: GENERAL_BOOTSTRAP_REQUEST,
+      bootstrap: true,
+    }),
   );
 
   if (!general.ok) return general;

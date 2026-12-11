@@ -1040,6 +1040,8 @@ it("refuses a comment on an epic that does not exist, and an item kind it does n
 });
 
 it("creates the general project once and keeps GEN reserved", async () => {
+  await directory().setSettings({ enabled: true });
+
   const requestId = uuid();
 
   const first = await directory().ensureGeneralProject(NOW, {
@@ -1586,6 +1588,8 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   await expect(directory().listProjects({ includeArchived: true })).resolves.toMatchObject({
     projects: [{ code: "ACME" }],
   });
+
+  await directory().setSettings({ enabled: true });
 
   await expect(
     directory().ensureGeneralProject(NOW + 2, { requestId: uuid() }),

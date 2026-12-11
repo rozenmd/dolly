@@ -14,7 +14,7 @@ import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { remoteParentKey } from "../src/session-facts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers } from "./session";
-import { forEachHome, Home, prepare, scripted } from "./parity";
+import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./parity";
 
 /**
  * The `issues` tool through the real paths (agent.ts, src/issues-tool.ts, src/projects.ts): a
@@ -63,7 +63,7 @@ function members() {
 }
 
 /** One scripted model round that asks for `issues` with `args`, then answers. */
-function issueCall(args: { readonly [key: string]: string | number | null }, answer: string) {
+function issueCall(args: ToolArguments, answer: string) {
   return scripted([{ call: { name: "issues", arguments: () => args } }, { say: answer }]);
 }
 
@@ -347,6 +347,80 @@ it("refuses a GitHub-started session with no tracker call at all", async () => {
   }
 });
 
+it("refuses an automatic review for reads and writes with no tracker call", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        const threads = await tx.doc(GitHubThreads);
+
+        // SAFETY: `localId` is the conversation id `owner` hosts for this session.
+        threads.threads["review:rozenmd/dolly#1@deadbeef"] = {
+          id: Number(home.localId) as ConversationId,
+          events: {},
+        };
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    home.script(issueCall({ action: "projects" }, "Refused"));
+    await home.prompt("What is there?", { answer: "Refused" });
+
+    const read = await issueResult(home);
+
+    expect(read.isError).toBe(true);
+    expect(read.text).toContain("only sessions started from the web app may");
+    expect(access).not.toHaveBeenCalled();
+
+    home.script(issueCall({ action: "create", title: "Review", requestId: uuid() }, "Refused"));
+    await home.prompt("File it", { answer: "Refused" });
+
+    const write = await issueResult(home);
+
+    expect(write.isError).toBe(true);
+    expect(write.text).toContain("only sessions started from the web app may");
+    expect(access).not.toHaveBeenCalled();
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("resolves an owned project before a member row written under GEN", async () => {
+  await trackerOn();
+
+  const orchestrator = mintPublicId();
+  const worker = mintPublicId();
+
+  const first = await directory().issuesAccess({
+    actor: worker,
+    ancestors: [orchestrator],
+    write: true,
+  });
+
+  expect(first).toMatchObject({ enabled: true, code: "GEN" });
+
+  await newProject("ORCH", orchestrator);
+
+  const second = await directory().issuesAccess({
+    actor: worker,
+    ancestors: [orchestrator],
+    write: false,
+  });
+
+  expect(second).toMatchObject({ enabled: true, code: "ORCH" });
+  expect(await members()).toEqual([{ public_id: worker, project: "GEN", via: "general" }]);
+});
+
 it("resolves a depth-2 worker through its stored family chain, not through tool input", async () => {
   await prepare("owner");
 
@@ -507,6 +581,168 @@ it("redacts a configured secret before it reaches a project object", async () =>
     expect(stored).toHaveLength(1);
     expect(stored[0]).not.toContain(secret);
     expect(stored[0]).toContain("[redacted");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("masks every string in every tool answer, including text stored over HTTP", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "sk-ant-answer-secret-0123456789";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    // Written through the HTTP route before the credential existed: the tool must mask it on the
+    // way out, because the stored text cannot have been redacted then.
+    const created = await SELF.fetch("https://worker/api/projects/ACME/issues", {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        title: `HTTP ${secret}`,
+        description: `${"a".repeat(180)}${secret} ZQX after the cut`,
+        requestId: uuid(),
+      }),
+    });
+
+    expect(created.status).toBe(201);
+
+    const described = await SELF.fetch("https://worker/api/projects/ACME", {
+      method: "PATCH",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ description: `Project ${secret}`, requestId: uuid() }),
+    });
+
+    expect(described.status).toBe(200);
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    home.script(issueCall({ action: "list", project: "ACME" }, "Listed"));
+    await home.prompt("List it", { answer: "Listed" });
+
+    const list = await issueResult(home);
+    const listText = list.text;
+
+    // SAFETY: the list answer's `issues` is the array of issue records src/projects.ts describes.
+    const listed = list.body.issues as { description: string | null }[];
+    const listDescription = listed[0]?.description ?? "";
+
+    expect(listText).not.toContain(secret);
+    expect(listText).not.toContain("ZQX");
+    expect(listDescription).toContain("[redacted");
+    expect(listDescription.length).toBeLessThanOrEqual(200);
+
+    home.script(issueCall({ action: "get", project: "ACME", number: 1 }, "Got"));
+    await home.prompt("Get it", { answer: "Got" });
+
+    const got = await issueResult(home);
+
+    expect(got.text).not.toContain(secret);
+    expect(got.text).toContain("[redacted");
+    // SAFETY: the get answer's `issue` is the issue record src/projects.ts describes.
+    const issue = got.body.issue as { description: string | null };
+    expect(issue.description).toContain("[redacted");
+
+    home.script(issueCall({ action: "projects" }, "Projects"));
+    await home.prompt("Projects?", { answer: "Projects" });
+
+    const projects = await issueResult(home);
+
+    expect(projects.text).not.toContain(secret);
+    expect(projects.text).toContain("[redacted");
+
+    home.script(
+      issueCall(
+        {
+          action: "create",
+          title: `Echo ${secret}`,
+          description: `Echo body ${secret}`,
+          requestId: uuid(),
+        },
+        "Created",
+      ),
+    );
+    await home.prompt("Create it", { answer: "Created" });
+
+    const echo = await issueResult(home);
+
+    expect(echo.text).not.toContain(secret);
+    expect(echo.text).toContain("[redacted");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("pages list with nextAfter and clips descriptions after masking", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    await projectObject("ACME").createIssue(Date.now(), {
+      title: "Long",
+      description: "x".repeat(400),
+      author: "owner",
+      requestId: uuid(),
+    });
+
+    home.script(
+      scripted([
+        { call: { name: "issues", arguments: () => ({ action: "list", project: "ACME" }) } },
+        {
+          call: {
+            name: "issues",
+            arguments: () => ({
+              action: "list",
+              project: "ACME",
+              after: { updatedAt: 0, number: 1 },
+            }),
+          },
+        },
+        { say: "Paged" },
+      ]),
+    );
+
+    await home.prompt("Page it", { answer: "Paged" });
+
+    const results = await home.toolResults();
+
+    // SAFETY: every successful tracker result is one JSON object (agent.ts stringifies the
+    // tracker's answer), so parsing a successful result yields that object's fields.
+    const answers = results
+      .filter((entry) => entry.tool === "issues" && !entry.isError)
+      .map((entry) => JSON.parse(entry.text) as { readonly [key: string]: Schema.Json });
+
+    // SAFETY: the list answer's `issues` is the array of issue records src/projects.ts describes.
+    const first = answers[0]?.issues as {
+      description: string | null;
+      descriptionClipped?: boolean;
+    }[];
+
+    // SAFETY: a list past the cursor is the same page shape, with no rows.
+    const second = answers[1]?.issues as unknown[];
+
+    expect(first).toHaveLength(1);
+    expect(first[0]?.description).toHaveLength(200);
+    expect(first[0]?.descriptionClipped).toBe(true);
+    expect(second).toEqual([]);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
