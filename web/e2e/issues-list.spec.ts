@@ -503,7 +503,7 @@ test(
       // The epic pill filters to the issue assigned to it; All epics clears it.
       const epicPill = page.locator(".issue-epic").nth(1);
 
-      await expect(epicPill).toContainText(acmeEpic.key);
+      await expect(epicPill).toContainText(`${acme}-E${acmeEpic.number}`);
       await expect(page.locator(".issue-epic-status").first()).toHaveText("Needs you");
       await epicPill.click();
       await expect(needsHeading).toHaveText("Needs you 1");

@@ -812,7 +812,7 @@ export function IssuesView({
               title={`${epic.title} · ${epic.status}`}
               onClick={() => setEpicKey(epicKey === epic.key ? "" : epic.key)}
             >
-              <span className="issue-epic-key">{epic.key}</span>
+              <span className="issue-epic-key">{epicDisplayKey(epic)}</span>
               <span className="issue-epic-title">{epic.title}</span>
               <span className={`issue-epic-status ${statusClass(epic.status)}`}>
                 {statusTitle(epic.status)}

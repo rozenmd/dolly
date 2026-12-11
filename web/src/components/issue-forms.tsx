@@ -6,6 +6,7 @@ import {
   createEpic,
   createIssue,
   createProject,
+  epicDisplayKey,
   renameProject,
   stableRequest,
   updateEpic,
@@ -372,7 +373,7 @@ export function IssueFormModal({
                   <option value="">No epic</option>
                   {projectEpics.map((entry) => (
                     <option key={entry.key} value={entry.number}>
-                      {entry.key} · {entry.title}
+                      {epicDisplayKey(entry)} · {entry.title}
                     </option>
                   ))}
                 </select>
