@@ -313,15 +313,21 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   // published, and the three reads its own publication makes (no parent's registry to check, its origin
   // record, its home). The batched settings read is the new session object borrowing `owner`'s defaults
   // when it starts (`remoteDefaults`), which is that object's own cost, not the creation's.
+  //
+  // Two reads are the search assignment's (search-assignment.ts): the claim is now the one-key batched
+  // form the parent's assignment joins when a spawn has one, and a new parentless session reads the
+  // current number once — the extra key this creation costs, and the only one.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
     // The claim first: a repeat answers it before anything is validated.
-    `create:${requestId}`,
+    [`create:${requestId}`],
     // The model's subscription, settled as `startSession` settles it: three credentials (one
     // connected, two not) and the Go account's model list.
     "credential:openai",
     "credential:anthropic",
     "credential:opencode-go",
     "opencode-go:models",
+    // The object this session's feed pushes to, decided before the claim records it.
+    "search-shard:current",
     [
       "settings:default-model",
       "settings:default-effort",
@@ -337,7 +343,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     sessionOriginKey(publicId),
     homeKey(publicId),
   ]);
-  expect(counted(puts)).toEqual({ get: 9, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
 
   /** Every recorded call, in the order the runtime made them: vitest numbers all spies together. */
   const sequence = () =>
@@ -366,12 +372,12 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
       .sort((left, right) => left.order - right.order)
       .map((event) => event.text);
 
-  // One put of five keys — the claim, the home, the origin record, the open marker and the routing
-  // gate's flag — then the adoption, the session's own setup, the publication its creator owes it, and
-  // the marker's removal. No `child-parent:` and no `child-branch:`, because a web session has no parent
-  // and no spawn.
+  // One put of six keys — the claim, the home, the search object its feed pushes to, the origin record,
+  // the open marker and the routing gate's flag — then the adoption, the session's own setup, the
+  // publication its creator owes it, and the marker's removal. No `child-parent:` and no
+  // `child-branch:`, because a web session has no parent and no spawn.
   expect(sequence()).toEqual([
-    `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
+    `put create:${requestId},${homeKey(publicId)},search-shard:${publicId},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
     `adopt ${publicId}`,
     // The claim key is the spawn key: the one durable name a create of this kind has.
     `begin create:${requestId}`,
@@ -380,7 +386,8 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   ]);
 
   // What that put stored: the claim a repeat and the repair finish the creation from, the home the
-  // routing gate reads, and `owner`'s own record that it created this session itself.
+  // routing gate reads, the search object its feed pushes to, and `owner`'s own record that it created
+  // this session itself.
   expect(await stored("owner", `create:${requestId}`)).toEqual({
     publicId,
     model: MODEL,
@@ -398,8 +405,11 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     workspaceId: expect.any(String),
     speed: "standard",
     autoFallback: true,
+    // The claim's own copy of the assignment, in the same value a retry reads: no second write.
+    searchShard: "search-1",
   });
   expect(await stored("owner", homeKey(publicId))).toBe(home);
+  expect(await stored("owner", `search-shard:${publicId}`)).toBe("search-1");
   expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
     kind: "web",
     at: expect.any(Number),
@@ -496,7 +506,7 @@ it("claims and begins an orchestrator in one put, with the flag in both records"
 
   // One put, and the same reads and the same single put a plain web creation makes: the kind adds
   // no storage operation to the creation, and nothing is written before the acknowledgement.
-  expect(counted(puts)).toEqual({ get: 9, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
 
   // The claim a repeat or a repair rebuilds it from carries the flag, so a retried start is the
   // same orchestrator — never a plain one, and never a second session.
