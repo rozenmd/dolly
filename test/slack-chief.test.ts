@@ -236,7 +236,13 @@ function fake() {
         ? (worker.shift() ?? text("Worker done"))
         : (chief.shift() ?? text("Done"));
 
-      const stream = await (await reply(body)).text();
+      const answered = await reply(body);
+
+      // A provider refusal is the model client's to read: pass it through as the answer it is, so a
+      // failed request is a failed turn here exactly as on the wire.
+      if (!answered.ok) return answered;
+
+      const stream = await answered.text();
       const id = /"id":"(msg_[^"]+)"/.exec(stream)?.[1];
 
       if (isWorker && id) workerIds.add(id);
@@ -647,8 +653,9 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   for (const method of ["log", "error", "warn", "info"] as const)
     vi.spyOn(console, method).mockImplementation(capture);
 
-  // The shape a later step writes for a chief in a session object of its own: no conversation for a
-  // delivery task to run in (chief.ts).
+  // A record naming no conversation and no home `owner` minted for it: a chief in an object of its
+  // own whose object this `owner` has no record of (chief.ts). One with a home is delivered to that
+  // object instead (test/slack-chief-remote.test.ts).
   const session = "AbCdEfGhIjKlMnOp";
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -667,10 +674,164 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   // No :eyes: on the message and no reply in its thread: it never reached a session.
   expect(posted.map((call) => call.method)).not.toContain("reactions.add");
   expect(replies()).toHaveLength(0);
-  // The logged refusal is the intake's own, with the record it could not deliver to.
-  expect(logged.join("\n")).toContain("chief-record-without-conversation");
+  // The logged refusal is the intake's own, with the record it could not deliver to: no
+  // conversation here, and no object of its own that `owner` recorded a home for either.
+  expect(logged.join("\n")).toContain("chief-record-without-home");
   expect(logged.join("\n")).not.toContain("requires options.conversationId");
 });
+
+it("posts a failed model request in the thread, and clears :eyes:", async () => {
+  const { posted, replies, chief } = fake();
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+  await chiefRecord();
+
+  // A model request the provider refuses: the turn ends failed, as a provider outage makes it.
+  chief.push(() => Response.json({ error: { message: "Model unavailable" } }, { status: 400 }));
+
+  await dm("900.1", "hello");
+
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(1);
+
+  const [post] = replies();
+
+  expect(post?.body).toMatchObject({ channel: "D0DM", thread_ts: "900.1" });
+  expect(String(post?.body.text)).toContain("Run failed");
+
+  // :eyes: came off, exactly as after an answer.
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes", "reactions.remove:eyes"]);
+}, 90_000);
+
+it("leaves a stopped turn as it is: no reply, and :eyes: still on (main's behaviour)", async () => {
+  // MEASURED, and pinned so the two homes cannot drift: when a Slack-started turn is stopped from
+  // the web app, today's chief posts nothing in the thread and leaves the :eyes: reaction on — the
+  // delivery task is gone, and the run-end relay only runs for a turn that answered. A chief in its
+  // own object does the same (test/slack-chief-remote.test.ts asserts the same two things). Fixing
+  // it here would change the chief `owner` hosts, so it is not this PR's to change.
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+
+  const { posted, replies, chief, chiefBodies } = fake();
+
+  chief.push(async () => {
+    await opened;
+
+    return claude({ text: "Late answer" });
+  });
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const record = await chiefRecord();
+  const id = String(record?.session);
+
+  await dm("901.1", "hello");
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBe(1);
+
+  // Stopped from the web app, as the stop button does: the stop waits for the turn it stops, so it
+  // is sent while the answer is still held and the answer is released as it goes.
+  const stopping = SELF.fetch(`https://worker/api/sessions/${id}/abort`, {
+    method: "POST",
+    headers,
+  });
+
+  open();
+
+  expect((await stopping).status).toBeLessThan(300);
+
+  // Give the delivery everything it could do after the stop, then look.
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+
+  expect(replies()).toEqual([]);
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes"]);
+}, 90_000);
+
+it("costs the chief owner hosts exactly what it did: one counted Slack event, no new state", async () => {
+  const { replies, chief } = fake();
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  // A first event, so everything an instance reads once is read before this measurement.
+  await dm("902.1", "warm up");
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(1);
+
+  const owner = env.AGENT.getByName("owner");
+
+  const ops = await runInDurableObject(owner, (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+
+  const harness = harnesses.at(-1)!;
+  const snapshot = vi.spyOn(harness, "snapshot");
+  const commit = vi.spyOn(harness, "commit");
+
+  await dm("903.1", "hello again");
+
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(2);
+
+  // Drain the run-end tasks too (the relay), so the counts cover the whole event.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(
+          env.AGENT.getByName("owner"),
+          async () => (await harnesses.at(-1)!.inspect(BACKGROUND_CONTEXT)).tasks.length,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(0);
+
+  // The counts main's chief pays for one delivered message, pinned: the profile (twice: the intake
+  // and the host's own call), the chief record and the sender's thread state on the intake side, the
+  // credential and model reads `ensureChief` makes, and the delivery's own writes. Nothing here is
+  // this PR's to change — a chief in an object of its own pays these in its own object instead — so
+  // any movement here is a regression on the existing chief and fails this test.
+  // MEASURED on this head and pinned: the profile (intake, then each host call), the account's
+  // connections and models, `chief:session`, the chief's name and metadata, the thread snapshots the
+  // intake and the delivery make, and the delivery's own writes. Nothing of this PR moves them — the
+  // chief in an object of its own pays the same work in its own object — so a change here is a
+  // regression on the existing chief and fails this test.
+  expect({
+    get: ops.get.mock.calls.length,
+    put: ops.put.mock.calls.length,
+    list: ops.list.mock.calls.length,
+    delete: ops.delete.mock.calls.length,
+    snapshot: snapshot.mock.calls.length,
+    commit: commit.mock.calls.length,
+  }).toEqual({ get: 22, put: 3, list: 0, delete: 1, snapshot: 19, commit: 1 });
+
+  // Nothing of the session-object path is touched for it: no home, no open marker, no switch write.
+  // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
+  const keys = ops.get.mock.calls.map((call) =>
+    Array.isArray(call[0]) ? (call[0] as unknown[]).map(String) : String(call[0]),
+  );
+
+  expect(
+    keys.flat().filter((key) => key.startsWith("home:") || key.startsWith("create-open:")),
+  ).toEqual([]);
+  // SAFETY: a storage `put` spy records the value object it wrote.
+  expect(ops.put.mock.calls.flatMap((call) => Object.keys(call[0] as object))).not.toContain(
+    "settings:session-objects",
+  );
+
+  expect(chief).toBeDefined();
+}, 90_000);
 
 it("says in the thread when no model is connected", async () => {
   const { replies } = fake();

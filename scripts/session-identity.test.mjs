@@ -44,6 +44,10 @@ const CALLER_FIRST_ARGUMENT = {
   ownerRowOrigin: "the session whose sidebar row origin is being read",
   ownerRowPull: "the session whose pull request claim is being checked",
   ownerPullAuthority: "the session asking whether it may change a child's draft state",
+  ownerSlackReply: "the session posting in a Slack thread, granted only for the chief of staff",
+  ownerSlackWorking: "the session setting a Slack reaction, granted only for the chief of staff",
+  ownerSlackPrepare: "the session naming a Slack sender and its images",
+  ownerSlackEnabled: "the session asking whether Slack is configured, granted only for the chief",
   ownsChild: "the claimed parent of a relayed child call",
   recordsChild: "the session asking whether its parent's registry holds it",
   deliverFrom: "the claimed sender of a relayed delivery",
@@ -64,6 +68,7 @@ const CALLER_FIRST_ARGUMENT = {
  */
 const NOT_A_CALLER_ARGUMENT = {
   // Account-wide answers: nothing in the call names a session.
+  chiefSettings: "no caller: the chief of staff's display name, an owner setting",
   ownerClaudeTransport: "no caller: the owner's Claude transport",
   ownerCoauthor: "no caller: the owner's commit identity",
   ownerConnected: "no caller: the account's connections",
