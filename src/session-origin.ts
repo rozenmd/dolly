@@ -1,9 +1,10 @@
 /**
  * `owner`'s own record that it created a session in an object of its own, with no parent:
- * `session-origin:<public id>` → `{ kind, orchestrator?, at }`.
+ * `session-origin:<public id>` → `{ kind, orchestrator?, at }` for a web-app session, or
+ * `{ kind: "automation", automationId, at }` for a run of an automation.
  *
- * Every other session in its own object was spawned for a parent, so `child-parent:<public id>`
- * is the record that says where it came from (and is the only authorization `owner` had for its
+ * Every other session in its own object was spawned for a parent, so `child-parent:<public id>` is
+ * the record that says where it came from (and is the only authorization `owner` had for its
  * facts push). A session `owner` starts itself — the web app is the only such path — has no parent
  * at all, so that key says nothing about it, and this is the record that does: what kind of session
  * it is, whether it was started as an orchestrator, and when `owner` created it.
@@ -19,7 +20,32 @@
  * a plain start, `orchestrator` for one started as an orchestrator — and a start whose kind's
  * switch is off is hosted in `owner` and writes no such record.
  *
- * It is read by four `owner` checks, and by nothing else:
+ * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
+ * is still a conversation in `owner`. The readers split in two, and only the first group refuses a
+ * record of a kind it does not accept:
+ *
+ * - **Permission readers**, which decide what a session may do or reach with another, accept the
+ *   `web` shape alone (`StoredSessionOrigin` in agent.ts decodes it, or `originFromRecord` narrows
+ *   to it) and so refuse an `automation` record exactly as they refuse a value this build cannot
+ *   read: `hostedFrom` (and, through the origin it reports, `workerScope`, `originMayReadSessions`,
+ *   `statusFrom`'s widest leg — `webRooted`, asked before a target outside the caller's own family is
+ *   read — and the local `sessionOrigin`/`mayReadSessions` rule they mirror), `homedTarget`,
+ *   `deliverFrom` and `ownerAutomations`. `sessionOrigin` itself never reads this record: it answers
+ *   for a conversation in `owner`, and a session in an object of its own has none there.
+ *   `statusInHomedObject` — the read `statusFrom` and `task_status` share — never reads it either: a
+ *   target is placed by its `home:` and the two family edges, so the target's own kind decides
+ *   nothing there.
+ * - **Presence readers**, which only need to know that `owner` created this session itself, take any
+ *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
+ *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`
+ *   (`RowOrigin.ownWorkspace`), `remoteOwnWorkspace` (a workspace still on its way) and
+ *   `createChildForSessionObject` (a parentless session is at the top of a tree: depth 0). A record
+ *   of the `automation` kind is accepted by all five today, exactly as an unknown value is, so the
+ *   change that first writes one must decide each of them — whether the run's row states its own
+ *   workspace, whether it may spawn, and at what depth — before it ships. Nothing is reachable
+ *   meanwhile: nothing writes such a record.
+ *
+ * The checks it is read by, and nothing else:
  *
  * - the facts push (`Agent.sessionFacts`): a push is accepted when its id has a `home:` naming its
  *   own object and either a recorded parent or this record; and this record is what tells the push
@@ -65,24 +91,48 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
  * `orchestrator` is present only for a session started as one (orchestrator.ts), and `at` is when
  * `owner` created it, from its own clock — the instant the directory record written from the
  * session's first push carries.
+ *
+ * `automation` is the second shape: a run of an automation, in an object of its own, recorded with
+ * the automation's own id — the id its document in `AutomationDoc` has, never a conversation. It is
+ * vocabulary in this change and nothing more: no path writes one yet (an automation run is still a
+ * conversation in `owner`), and every reader of this record still treats it exactly as it treats a
+ * value it does not know, so a record of this kind is refused where a `web` one is accepted. The
+ * creation that writes it, behind the `automation` switch, is a later change.
  */
-export type SessionOriginRecord = {
-  /** What kind of session `owner` created: a web-app session (`kind: "web"`), today the only one. */
-  kind: "web";
-  /** Started as an orchestrator: listed under the chief of staff (orchestrator.ts). */
-  orchestrator?: true;
-  /** Epoch ms, from `owner`'s clock, when the session was created. */
-  at: number;
-};
+export type SessionOriginRecord =
+  | {
+      /** What kind of session `owner` created: a web-app session (`kind: "web"`), today the only one. */
+      kind: "web";
+      /** Started as an orchestrator: listed under the chief of staff (orchestrator.ts). */
+      orchestrator?: true;
+      /** Epoch ms, from `owner`'s clock, when the session was created. */
+      at: number;
+    }
+  | {
+      /** A run of an automation, in an object of its own: vocabulary, written by nothing yet. */
+      kind: "automation";
+      /** The automation's id, as its run's document stores it (`AutomationProvenance.automationId`). */
+      automationId: string;
+      /** Epoch ms, from `owner`'s clock, when the run's session was created. */
+      at: number;
+    };
 
 /** What a creation knows when it records this: the rest is derived here, once. */
-export type SessionOriginEntry = {
-  /** The kind the creation path decided (`Agent`'s `SessionCreation.kind`). */
-  kind: SessionOriginRecord["kind"];
-  /** `input.orchestrator` on a web-app start. */
-  orchestrator?: boolean;
-  at: number;
-};
+export type SessionOriginEntry =
+  | {
+      /** The kind the creation path decided (`Agent`'s `SessionCreation.kind`). */
+      kind: "web";
+      /** `input.orchestrator` on a web-app start. */
+      orchestrator?: boolean;
+      at: number;
+    }
+  | {
+      /** A run of an automation: the kind only an automation's own creation path decides. */
+      kind: "automation";
+      /** The automation it is a run of. */
+      automationId: string;
+      at: number;
+    };
 
 /**
  * The value for one creation, encoded for storage: an optional field is written only when it is
@@ -90,9 +140,11 @@ export type SessionOriginEntry = {
  * can rely on, and the same rule the directory record follows.
  */
 export function sessionOriginRecord(entry: SessionOriginEntry): SessionOriginRecord {
-  return {
-    kind: entry.kind,
-    ...(entry.orchestrator === true && { orchestrator: true }),
-    at: entry.at,
-  };
+  return entry.kind === "automation"
+    ? { kind: "automation", automationId: entry.automationId, at: entry.at }
+    : {
+        kind: "web",
+        ...(entry.orchestrator === true && { orchestrator: true }),
+        at: entry.at,
+      };
 }
