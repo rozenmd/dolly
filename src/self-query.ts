@@ -1108,6 +1108,7 @@ async function searchSessions(
     hits = fused.slice(offset, offset + limit).map((entry) => entry.hit);
 
     if (filtered) partialReasons.push(FILTERED_TOTAL_NOTE);
+
     if (asked === undefined || sources.some((source) => source.partial))
       partialReasons.push(FAILED_SOURCE_NOTE);
   } else if (asksHomed) {

@@ -1395,22 +1395,27 @@ const LOCAL_ONE = searchRow("1", "Local one", "example-org/app");
 const LOCAL_TWO = searchRow("2", "Local two", "example-org/secret");
 const HOMED_ONE = searchRow("homedsearch0001a", "Homed one", "example-org/app");
 const HOMED_TWO = searchRow("homedsearch0002b", "Homed two", "example-org/secret");
-const HOMED_REVIEW = {
+
+const HOMED_REVIEW: SavedSession = {
   ...searchRow("homedsearch0003c", "Homed review", "example-org/app"),
   automation: "review",
-} as const;
+};
+
+const LOCAL_CONVERSATIONS: [string, number][] = [
+  [LOCAL_ONE.id, 1],
+  [LOCAL_TWO.id, 2],
+];
+
+const REPOSITORY_VISIBILITY = {
+  "example-org/app": "public",
+  "example-org/secret": "private",
+} satisfies Record<string, Visibility>;
 
 function searchFixture() {
   return {
     sessions: [LOCAL_ONE, LOCAL_TWO, HOMED_ONE, HOMED_TWO, HOMED_REVIEW],
-    conversations: [
-      [LOCAL_ONE.id, 1],
-      [LOCAL_TWO.id, 2],
-    ] as [string, number][],
-    visibilities: {
-      "example-org/app": "public",
-      "example-org/secret": "private",
-    } as Record<string, Visibility>,
+    conversations: LOCAL_CONVERSATIONS,
+    visibilities: REPOSITORY_VISIBILITY,
   };
 }
 
@@ -1454,7 +1459,8 @@ const SearchAnswer = Schema.Struct({
   ),
 });
 
-const searchAnswer = (value: unknown) => Schema.decodeUnknownSync(SearchAnswer)(value);
+const searchAnswer = (value: Awaited<ReturnType<typeof selfQuery>>) =>
+  Schema.decodeUnknownSync(SearchAnswer)(value);
 
 it("answers search_sessions with no search objects exactly as before", async () => {
   const deps = searchDeps({ ...searchFixture(), hits: LOCAL_HITS, caller: "example-org/app" });
@@ -1538,6 +1544,7 @@ it("pages through a merged answer without duplicates or gaps", async () => {
   const local = Array.from({ length: 120 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
+
   const homed = Array.from({ length: 120 }, (_, index) =>
     homedSearchHit(HOMED_ONE.id, 500 + index, `homed ${index}`),
   );
@@ -1576,9 +1583,11 @@ it("stops merging at 250 hits and answers from this object's index past it", asy
   const local = Array.from({ length: 300 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
+
   const homed = Array.from({ length: 300 }, (_, index) =>
     homedSearchHit(HOMED_ONE.id, 900 + index, `homed ${index}`),
   );
+
   const depths: number[] = [];
 
   const deps = searchDeps({
@@ -1809,9 +1818,11 @@ it("applies repository and kind after the merge and reports a floor total", asyn
 
 it("drops the lowest-ranked hits when a merged answer passes its character cap", async () => {
   const snippet = (name: string) => `${name} ${"x".repeat(1_500)} notes`;
+
   const local = Array.from({ length: 25 }, (_, index) =>
     localSearchHit(1, index + 1, snippet(`local ${index}`)),
   );
+
   const homed = Array.from({ length: 25 }, (_, index) =>
     homedSearchHit(HOMED_ONE.id, 500 + index, snippet(`homed ${index}`)),
   );
