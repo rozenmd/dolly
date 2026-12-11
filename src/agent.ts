@@ -69,11 +69,6 @@ import { orchestratorNote } from "./orchestrator";
 import { formatHandoffEvidence, evidenceFromTranscript, lastReply } from "./child-report";
 import { workerReportMessage } from "./child-report-message";
 import {
-  PROJECTS_SETTING_KEY,
-  storedProjectsSetting,
-  type ProjectsSetting,
-} from "./projects-setting";
-import {
   REMOTE_CHILD_PLACEHOLDER,
   resolveRemoteIds,
   resolveWorkspaceIds,
@@ -2248,8 +2243,6 @@ export class Agent extends DurableObject<Env> {
   private homesRecorded: boolean | undefined;
   /** The session-objects setting, read once per instance; `setSessionObjects` updates it. */
   private sessionObjectsCache: SessionObjectsSetting | undefined;
-  /** The issue tracker's switch, read once per instance; `setProjects` updates it. */
-  private projectsCache: ProjectsSetting | undefined;
   /** `owner`'s stored remote facts, cached in memory (session-facts.ts). Unused in a session object. */
   private readonly remoteFacts: RemoteFacts;
   /**
@@ -3236,45 +3229,6 @@ export class Agent extends DurableObject<Env> {
     this.sessionObjectsCache = value;
 
     return value;
-  }
-
-  /**
-   * The issue tracker's switch as stored (`settings:projects`), off unless the owner turned it on.
-   * It decides whether the Worker answers the tracker's read routes (`/api/projects…`,
-   * src/projects-routes.ts) and nothing else: the tracker's data is in the `Projects` objects, so a
-   * switch that is off costs those objects no call at all.
-   *
-   * Read once per instance and then answered from memory, like the session-objects setting: the
-   * routes ask this object that question, and only that question, once per tracker request.
-   */
-  projects() {
-    this.ownerOnly();
-
-    return this.projectsSetting();
-  }
-
-  /**
-   * Store the issue tracker's switch. No route writes it yet — the settings step adds one, and this
-   * step's tests turn the tracker on here — so it is off in every deployment until then. The whole
-   * value is written, so calling it again with `false` turns the routes off again; nothing in the
-   * tracker's own objects is read, moved or deleted either way.
-   */
-  async setProjects(enabled: boolean) {
-    this.ownerOnly();
-
-    const value: ProjectsSetting = { enabled: enabled === true };
-
-    await this.ctx.storage.put(PROJECTS_SETTING_KEY, value);
-    this.projectsCache = value;
-
-    return value;
-  }
-
-  /** The switch, read from storage the first time this instance is asked. */
-  private async projectsSetting(): Promise<ProjectsSetting> {
-    this.projectsCache ??= await storedProjectsSetting(this.ctx.storage);
-
-    return this.projectsCache;
   }
 
   /**
