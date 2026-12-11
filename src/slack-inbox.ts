@@ -807,7 +807,11 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
 
 export const slackThreadKey = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 
-/** How many files one event may carry to the chief's object: main's intake names the rest, never attaches them. */
+/**
+ * How many files one event may carry into the chief's object: more than a Slack message carries in
+ * practice (images are attached at most six at a time, and the rest are named), and a bound on what
+ * an object can put in front of `owner` in one call.
+ */
 export const MAX_SLACK_FILES = 20;
 
 /** The longest text one event may carry, the slice `owner`'s own intake takes (`handleSlackEvent`). */
