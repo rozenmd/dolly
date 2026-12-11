@@ -198,6 +198,9 @@ type Counts = {
   shardKey: number;
   query: number;
   parts: number;
+  /** The harness reads and commits the answer's row lookups make (`snapshot`/`commit`). */
+  snapshot: number;
+  commit: number;
 };
 
 /**
@@ -210,6 +213,8 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
     const spies = {
       get: vi.spyOn(state.storage, "get"),
       list: vi.spyOn(state.storage, "list"),
+      snapshot: vi.spyOn(agent["harness"], "snapshot"),
+      commit: vi.spyOn(agent["harness"], "commit"),
     };
 
     const statements = () =>
@@ -238,6 +243,8 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
         .filter((key) => key === SEARCH_SHARD_CURRENT_KEY).length,
       query: queries.mock.calls.length - started.query,
       parts: reads.mock.calls.length - started.parts,
+      snapshot: spies.snapshot.mock.calls.length,
+      commit: spies.commit.mock.calls.length,
     };
 
     for (const spy of Object.values(spies)) spy.mockRestore();
@@ -247,6 +254,21 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
 }
 
 const hitsOf = (answer: Answer) => answer.hits ?? [];
+
+/**
+ * What one `search_sessions` costs `owner` on a deployment with nothing homed: measured once by
+ * printing the counters, then pinned so that any work added to the path changes a number.
+ */
+const MEASURED_NOTHING_HOMED: Counts = {
+  get: 28,
+  list: 3,
+  statements: 100,
+  shardKey: 0,
+  query: 0,
+  parts: 0,
+  snapshot: 22,
+  commit: 11,
+};
 
 /** One hit as a search object answers it: the fields a page carries, and its part's key. */
 function hit(session: string, seq: number, snippet: string) {
@@ -272,15 +294,18 @@ it("makes no call and reads no key while nothing homed exists", async () => {
   const { reply, counts } = await search({ action: "search_sessions", query: "needle" }, caller);
 
   expect(reply.ok).toBe(true);
-  expect(counts.shardKey).toBe(0);
-  expect(counts.query).toBe(0);
-  expect(counts.parts).toBe(0);
-  // Nothing else moved either: these are the numbers a search has on a deployment with no search
-  // object, which is what `main` serves.
-  expect(counts).toMatchObject({
-    get: counts.get,
-    list: counts.list,
-    statements: counts.statements,
+  // The numbers a search costs on a deployment with no session in its own object: no read of the
+  // shard key, no call to one, and nothing about the provider anywhere in it. They are asserted
+  // exactly, so any work added to this path shows up as a changed number rather than as a shape.
+  expect(counts).toEqual({
+    get: MEASURED_NOTHING_HOMED.get,
+    list: MEASURED_NOTHING_HOMED.list,
+    statements: MEASURED_NOTHING_HOMED.statements,
+    shardKey: 0,
+    query: 0,
+    parts: 0,
+    snapshot: MEASURED_NOTHING_HOMED.snapshot,
+    commit: MEASURED_NOTHING_HOMED.commit,
   });
 });
 
@@ -357,6 +382,16 @@ it("drops a hit for a session owner lists no row for, silently", async () => {
   const sessions = hitsOf(reply).map((hit) => hit.session);
 
   expect(sessions).toEqual([known]);
+
+  // The dropped hit is still inside the total the object counted, so the source cannot claim that
+  // total: it reports `partial` and says nothing else about the drop — no count, which would answer
+  // a question about a session `owner` does not list.
+  const [source] = await sources({ query: "needle" });
+
+  expect(source?.hits.map((hit) => hit.session)).toEqual([known]);
+  expect(source?.total).toBe(2);
+  expect(source?.partial).toBe(true);
+  expect(reply.partial).toBe(true);
 });
 
 it("returns nothing and asks nothing for a caller that may not read sessions", async () => {
