@@ -1154,3 +1154,77 @@ it("keeps a compaction summary out of the rail's prompt index", async () => {
 
   expect(body).not.toContain("compacted into the following summary");
 });
+
+it("ends a prompt's turn at a compaction summary, as the transcript does", async () => {
+  mockFetch(async () =>
+    Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
+  );
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  // A compaction can land between a prompt and its reply (the threshold case in
+  // test/long-turn.test.ts). The browser starts a promptless turn at it, so the reply belongs to no
+  // rail card; the indexed card must agree, or loading the history would strip its reply.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversationId, {
+        kind: "pi.user",
+        model: [{ role: "user", content: "Continue the work", timestamp: 1 }],
+      });
+      await tx.appendEntry(conversationId, {
+        kind: CompactionEntry.kind,
+        model: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier: the sample dashboard.\n</summary>",
+              },
+            ],
+            timestamp: 2,
+          },
+        ],
+        data: { reason: "threshold" },
+      });
+      await tx.appendEntry(conversationId, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Continued successfully" }],
+            api: "openai-codex-responses",
+            provider: "openai",
+            model: "gpt-6-luna",
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: 3,
+          },
+        ],
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const body = await (
+    await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
+  ).text();
+
+  // The summary is no prompt, and the prompt before it claims no reply.
+  expect(
+    JSON.parse(body).prompts.map(({ text, reply }: { text: string; reply?: string }) => ({
+      text,
+      reply,
+    })),
+  ).toEqual([{ text: "Continue the work", reply: undefined }]);
+  expect(body).not.toContain("compacted into the following summary");
+});

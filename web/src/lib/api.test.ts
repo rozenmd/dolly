@@ -965,6 +965,41 @@ describe("compaction summaries", () => {
     ).toHaveLength(1);
   });
 
+  it("gives a reply after a summary to the notice's turn, leaving the prompt before it without one", () => {
+    const turns = turnsFromSnapshot(
+      transcript([
+        {
+          id: 1,
+          kind: "pi.user",
+          model: [{ role: "user", content: "Continue the work", timestamp: 1 }],
+        },
+        summary(2, wrapped("Earlier: the sample dashboard."), 2),
+        {
+          id: 3,
+          kind: "pi.assistant",
+          model: [
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "Continued successfully" }],
+              stopReason: "stop",
+              timestamp: 3,
+            },
+          ],
+        },
+      ]),
+    );
+
+    // The compaction starts a turn of its own, as it does in the transcript: the reply is its
+    // answer, so the rail card for the prompt before it carries no reply (the server's index
+    // agrees, which is what keeps an indexed card the same as the loaded one).
+    expect(turns[1]?.answer).toEqual({ id: "3-0-0", text: "Continued successfully" });
+    expect(turns[0]?.answer).toBeUndefined();
+    expect(railMarks(turns)).toEqual([
+      expect.objectContaining({ id: "1-0", preview: "Continue the work" }),
+    ]);
+    expect(railMarks(turns)[0]?.reply).toBeUndefined();
+  });
+
   it("strips the lead-in and the wrapper, and shows a summary stored without them as it stands", () => {
     const [wrappedTurn, bareTurn, leadInTurn] = turnsFromSnapshot(
       transcript([

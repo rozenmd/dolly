@@ -155,14 +155,17 @@ export async function promptIndex(
     );
 
     for (const entry of page.items) {
-      // A compaction summary is a user-role message nobody typed: not a prompt, so not a rail mark.
+      // A compaction summary is a user-role message nobody typed: it ends the turn before it and
+      // starts one of its own, as it does in the browser, but the rail has no prompt to mark.
       const compaction = entry.kind === COMPACTION_ENTRY_KIND;
 
       for (const [index, message] of (entry.model ?? []).entries()) {
-        if (message.role === "user" && !compaction) {
+        if (message.role === "user") {
           close();
 
           if (entry.id > through) break scan;
+
+          if (compaction) continue;
 
           const images = Predicate.isString(message.content)
             ? 0
