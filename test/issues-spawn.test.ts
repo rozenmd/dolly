@@ -41,6 +41,10 @@ async function newIssue(code: string, title: string) {
 
 /** One spawn call with an issue, and the tool result the model saw. */
 async function spawnWithIssue(home: Home, issue: string | undefined) {
+  // A unique final answer: a repeated one would satisfy `settled` from an earlier spawn's answer
+  // before this model round had run.
+  const answer = `Spawned ${crypto.randomUUID()}`;
+
   home.script(
     scripted([
       {
@@ -52,11 +56,11 @@ async function spawnWithIssue(home: Home, issue: string | undefined) {
           }),
         },
       },
-      { say: "Spawned" },
+      { say: answer },
     ]),
   );
 
-  await home.prompt(issue === undefined ? "Spawn it" : `Spawn ${issue}`, { answer: "Spawned" });
+  await home.prompt(issue === undefined ? "Spawn it" : `Spawn ${issue}`, { answer });
 
   const result = (await home.toolResults()).filter((entry) => entry.tool === "spawn_task").at(-1);
 
@@ -126,6 +130,44 @@ it("links a spawned session to the issue its spawn names", async () => {
     expect(plain.isError).toBe(false);
     expect(plain.text).not.toContain("Issue:");
     expect(access).not.toHaveBeenCalled();
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("lets the chief link an issue in another project", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject("ACME", home.publicId);
+    await newProject("OTHER");
+
+    const issue = await newIssue("OTHER", "Link across projects");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put("chief:session", {
+        session: home.publicId,
+        // SAFETY: `localId` is the chief conversation's canonical id in `owner`.
+        conversation: Number(home.localId) as ConversationId,
+      });
+    });
+
+    const spawned = await spawnWithIssue(home, "OTHER-1");
+
+    expect(spawned.isError).toBe(false);
+    expect(spawned.child).toBeTruthy();
+    expect(spawned.text).toContain("is linked to this session");
+
+    await expect(projectObject("OTHER").getIssue({ number: issue.number })).resolves.toMatchObject({
+      issue: { number: 1, sessionId: spawned.child },
+    });
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

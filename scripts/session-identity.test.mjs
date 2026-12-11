@@ -353,6 +353,7 @@ const TRACKER_IDENTITY_FIELDS = {
 };
 
 const TRACKER_NO_IDENTITY = {
+  settings: "the tracker switch names no session",
   listProjects: "the project list names no session",
   resolve: "a code names a project, not a caller",
   announceProjects: "codes name projects, not a caller",
