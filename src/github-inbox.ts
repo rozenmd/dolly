@@ -1322,14 +1322,21 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       const receipt = thread?.events[deliveryKey(event)];
 
       // A thread whose session lives in an object of its own has no conversation here to queue a task
-      // in: its deliveries go to that object (`Agent.admitGitHubObject` → `githubDeliver`), which the
-      // admission path takes before this function. This is the one race it cannot close — the
-      // thread's record written by that path between the caller's read and this commit — and a
-      // refusal is the safe answer: GitHub redelivers, and the next attempt finds the record.
-      if (thread !== undefined && thread.id === undefined)
-        throw new Error(
-          `The GitHub thread \`${key}\` lives in a session object of its own: this delivery was not taken here`,
-        );
+      // in: this commit is where its record is read anyway, so it answers the session it names and
+      // writes nothing. The caller delivers to that object (`Agent.deliverGitHubObject`), which is
+      // also what a switch that was turned off again leaves working: the switch decides where a new
+      // thread's session starts, never where an existing one answers.
+      const hostedElsewhere = thread?.id === undefined ? thread?.publicId : undefined;
+
+      if (hostedElsewhere !== undefined)
+        return {
+          status: 202 as const,
+          id: hostedElsewhere,
+          taskId: "",
+          duplicate: true,
+          created: false,
+          hostedElsewhere,
+        };
 
       if (receipt && thread !== undefined)
         return {

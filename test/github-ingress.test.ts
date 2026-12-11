@@ -1510,6 +1510,35 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   // redelivery started no second turn.
   expect(reactions.filter((reaction) => reaction.startsWith("eyes:"))).toHaveLength(1);
   expect(reactions.filter((reaction) => reaction.startsWith("rocket:"))).toHaveLength(1);
+
+  // The switch off again changes nothing for a thread that already has its session in an object:
+  // the switch decides where a NEW thread's session starts. A later comment on the same pull
+  // request is delivered to the same session, and answered there.
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, {}),
+  );
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        comment: { ...payload.comment, id: 124, body: "/dolly And the tests" },
+      })
+    ).status,
+  ).toBe(202);
+
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(2);
+  expect(posted[1]).toContain("Read it.");
+
+  // Still one session: the second comment joined the thread's, it did not create one.
+  const hosted = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(hosted?.publicId).toBe(thread?.publicId);
+  expect(Object.keys(hosted?.events ?? {})).toEqual(["123", "124"]);
 }, 60_000);
 
 it("reviews a pull request from a session in its own object, prompt and hand-off in owner", async () => {

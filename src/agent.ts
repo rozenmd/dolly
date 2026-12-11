@@ -1107,7 +1107,8 @@ type SearchCurrentRead = { n: number } | { unreadable: true };
  */
 export type GitHubObjectAdmission = {
   status: 202;
-  id: PublicSessionId;
+  /** The session's public id, as `owner`'s own record spells it. */
+  id: string;
   /** The object's own task id, absent while the delivery waits for the repair (creation window). */
   taskId?: string;
   duplicate: boolean;
@@ -13840,7 +13841,6 @@ export class Agent extends DurableObject<Env> {
   private async admitGitHubObject(
     event: GitHubDelivery,
     agent: IntakeAgent,
-    create: boolean,
   ): Promise<GitHubObjectAdmission | { error: string } | undefined> {
     const key = githubThreadKey(event);
 
@@ -13850,11 +13850,6 @@ export class Agent extends DurableObject<Env> {
 
     // A thread this object hosts: today's path, and nothing written here.
     if (thread?.id !== undefined) return undefined;
-
-    // A thread whose session lives in an object keeps going to it even when the switch is turned
-    // off again: the switch decides where a NEW thread's session starts, never where an existing
-    // one answers. A thread with no session at all takes today's path while the switch is off.
-    if (thread?.publicId === undefined && !create) return undefined;
 
     const created = thread?.publicId === undefined;
 
@@ -13886,9 +13881,16 @@ export class Agent extends DurableObject<Env> {
    */
   private async deliverGitHubObject(
     event: GitHubDelivery,
-    publicId: PublicSessionId,
+    recorded: string,
     created: boolean,
   ): Promise<GitHubObjectAdmission | { error: string }> {
+    // `owner`'s own record of the session, minted by this object: a value that is not a public id
+    // names no object to deliver to, and nothing is written for it.
+    const publicId = parsePublicId(recorded);
+
+    if (publicId === undefined)
+      return { error: `The thread records \`${recorded}\`, which is not a public session id` };
+
     const key = githubThreadKey(event);
     const delivery = deliveryKey(event);
     const review = "kind" in event;
@@ -14410,16 +14412,18 @@ export class Agent extends DurableObject<Env> {
             : verified.event;
 
         // With the setting's `github` switch on, a thread that has no session yet starts one in an
-        // object of its own, and every delivery to such a thread goes to that object. A thread
-        // hosted here is answered undefined, and the admission below is unchanged.
+        // object of its own, and every delivery to such a thread goes to that object. With the
+        // switch off this read costs nothing on the path: the admission below reads the thread
+        // anyway, and answers the session a thread record names when that session lives in an object
+        // of its own (a switch turned off again changes nothing for a thread that already has one).
         const objectHosted = sessionObjectKindEnabled(
           yield* attempt("github.switch", () => this.sessionObjectsSetting()),
           "github",
         );
 
-        const viaObject = yield* attempt("github.admit.object", () =>
-          this.admitGitHubObject(delivery, agent, objectHosted),
-        );
+        const viaObject = objectHosted
+          ? yield* attempt("github.admit.object", () => this.admitGitHubObject(delivery, agent))
+          : undefined;
 
         if (viaObject !== undefined && "error" in viaObject) return { status: 503 as const };
 
@@ -14445,17 +14449,31 @@ export class Agent extends DurableObject<Env> {
                     })),
               );
 
+        // A thread whose session lives in an object of its own: the admission found its record, wrote
+        // nothing and named the session — the delivery goes to that object (`githubDeliver`).
+        const elsewhere = "hostedElsewhere" in admitted ? String(admitted.id) : undefined;
+
+        const delivered =
+          elsewhere === undefined
+            ? admitted
+            : yield* attempt("github.admit.object", () =>
+                this.deliverGitHubObject(delivery, elsewhere, false),
+              );
+
+        if ("error" in delivered) return { status: 503 as const };
+
         // A new review/work session is a new row (and an existing row's latest delivery moves).
-        if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);
+        if (!delivered.duplicate) this.sessionsChanged("writer:github", [String(delivered.id)]);
 
         // A session that starts on the owner's fallback records it, so it returns to its own model
         // at the provider's reset time like a session that switched at the start of a message.
         // Only a delivery that created the thread started a session: a later command on a pull
         // request that already has one leaves its session on the model it is running on.
-        const startedOn = admitted.created ? agent.startedOn : undefined;
+        const startedOn = delivered.created ? agent.startedOn : undefined;
         // `created` is only ever true of a thread hosted here (a thread in an object of its own is
         // created by the admission path, which records the fallback itself), so it has a conversation.
-        const started = admitted.conversation;
+        // A thread whose session lives in an object has no conversation here.
+        const started = "conversation" in delivered ? delivered.conversation : undefined;
 
         if (startedOn && started !== undefined)
           yield* attempt("session.fallback.start", () =>
@@ -14463,7 +14481,7 @@ export class Agent extends DurableObject<Env> {
           );
 
         // Acknowledge on GitHub straight away. Best effort: the task is already queued.
-        if (!admitted.duplicate)
+        if (!delivered.duplicate)
           yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
             Effect.catchTag("OperationError", (error) =>
               Effect.logError({
@@ -14475,7 +14493,7 @@ export class Agent extends DurableObject<Env> {
             ),
           );
 
-        return admitted;
+        return delivered;
       }).pipe(
         Effect.provide(this.services),
         Effect.catchTag("OperationError", (error) =>
