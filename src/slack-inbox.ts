@@ -14,18 +14,22 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import type { ChiefRecord } from "./chief";
 import { exceptionDetails } from "./diagnostics";
 import { attempt, OperationError } from "./operations";
 import {
   pruneSlackChief,
   SLACK_ENTRY_KIND,
+  SLACK_SENDER_RULE,
   SLACK_THREAD_QUIET_MS,
   SlackChiefThreads,
+  slackSenderRule,
   type SlackEntryData,
+  type SlackSenderDecision,
 } from "./slack-chief";
 import { slackChiefText } from "./slack-message";
-import { slackChunks, type SlackDelivery } from "./slack-events";
+import { slackChunks, SlackDelivery } from "./slack-events";
 
 /** Slack thread (`channel:threadTs`) → its Dolly conversation and the messages delivered to it. */
 export const SlackThreads = defineDoc<{
@@ -804,41 +808,61 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
 export const slackThreadKey = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 
 /**
- * Durably admit one Slack message to the chief before acknowledging Slack: a delivery task in the
- * chief's conversation, recorded once per Slack message so Slack's retries are not admitted again.
- * A carry that has gone quiet on the way is dropped here, and its messages lose their :eyes:.
- *
- * The chief's record is what names that conversation (chief.ts), so a record without one — the
- * shape a chief hosted in an object of its own will be recorded as — refuses here, typed and
- * logged, before any task is created: `undefined` never reaches `createTask` as a conversation id.
- * The caller answers Slack an error for it (`handleSlackEvent`'s failed intake), so Slack retries
- * the message rather than the message being lost.
+ * What `owner` sends a session object to deliver one Slack event: the message, and the facts about
+ * its sender that live in `owner` (Slack's settings). The object decides with the same rule
+ * `owner` uses for the chief it hosts, from those facts and the threads it holds itself — so no
+ * member list, no token and no secret reaches the object, and one event is one call.
  */
-export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
+export const SlackDeliverInput = Schema.Struct({
+  event: SlackDelivery,
+  sender: Schema.Struct({
+    /** The sender is on the members list (Settings > Slack). */
+    listed: Schema.Boolean,
+    /** The members list is empty. */
+    noMembers: Schema.Boolean,
+    /** The message came from an externally shared (Slack Connect) channel. */
+    sharedChannel: Schema.Boolean,
+  }),
+});
+
+export type SlackDeliverInput = typeof SlackDeliverInput.Type;
+
+/**
+ * What a session object answers for one event: accepted (the receipt and the task are committed
+ * together), duplicate (the receipt was already there, so this is Slack retrying or a second copy),
+ * or refused by the sender rule, which is logged rather than failed.
+ */
+export type SlackDeliverAnswer =
+  | { status: "accepted" }
+  | { status: "duplicate" }
+  | { status: "refused"; reason: string };
+
+/**
+ * The sender rule, decided where the threads are: `owner` for the chief it hosts, the object that
+ * hosts the chief otherwise (its own `SlackChiefThreads` says whether the thread is known).
+ */
+export function slackDeliverDecision(
+  knownThread: boolean,
+  sender: SlackDeliverInput["sender"],
+): SlackSenderDecision {
+  return slackSenderRule(SLACK_SENDER_RULE, { ...sender, knownThread });
+}
+
+/**
+ * Durably admit one Slack message to a chief whose conversation `conversation` names: a delivery
+ * task in it, recorded once per Slack message so Slack's retries are not admitted again. A carry
+ * that has gone quiet on the way is dropped here, and its messages lose their :eyes:.
+ *
+ * One commit: the receipt, the thread and the task are written together, so a delivery that exists
+ * is a delivery that is recorded, and a retry of it finds the receipt.
+ */
+export const admitSlack = Effect.fn("Slack.admit")(function* (
   harness: Harness,
   delivery: ReturnType<typeof slackDelivery>,
   reply: ReturnType<typeof slackChiefReply>,
-  chief: ChiefRecord,
+  conversation: ConversationId,
   event: SlackDelivery,
 ) {
-  const conversation = chief.conversation;
-
-  if (conversation === undefined) {
-    yield* Effect.logError({
-      event: "slack_chief_unreachable",
-      reason: "chief-record-without-conversation",
-      session: chief.session,
-    });
-
-    return yield* Effect.fail(
-      new OperationError({
-        operation: "slack.intake",
-        message: `The chief of staff's record names no conversation, so a Slack message cannot be delivered to it: ${chief.session}`,
-        details: { reason: "chief-record-without-conversation" },
-      }),
-    );
-  }
-
   return yield* attempt("slack.intake", () =>
     harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
@@ -877,4 +901,39 @@ export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
       return { status: "accepted" as const, taskId: String(taskId) };
     }, BACKGROUND_CONTEXT),
   );
+});
+
+/**
+ * Admit one Slack message to the chief `owner` hosts. The record names that conversation
+ * (chief.ts); a record without one refuses here, typed and logged, before any task is created.
+ * `owner` routes a chief in an object of its own to that object instead (`slackDeliver`), so this
+ * refusal is what an older `owner` reading such a record still answers — Slack retries it — and a
+ * guard for a record that names neither.
+ */
+export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
+  harness: Harness,
+  delivery: ReturnType<typeof slackDelivery>,
+  reply: ReturnType<typeof slackChiefReply>,
+  chief: ChiefRecord,
+  event: SlackDelivery,
+) {
+  const conversation = chief.conversation;
+
+  if (conversation === undefined) {
+    yield* Effect.logError({
+      event: "slack_chief_unreachable",
+      reason: "chief-record-without-conversation",
+      session: chief.session,
+    });
+
+    return yield* Effect.fail(
+      new OperationError({
+        operation: "slack.intake",
+        message: `The chief of staff's record names no conversation, so a Slack message cannot be delivered to it: ${chief.session}`,
+        details: { reason: "chief-record-without-conversation" },
+      }),
+    );
+  }
+
+  return yield* admitSlack(harness, delivery, reply, conversation, event);
 });

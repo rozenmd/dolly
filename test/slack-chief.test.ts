@@ -647,8 +647,9 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   for (const method of ["log", "error", "warn", "info"] as const)
     vi.spyOn(console, method).mockImplementation(capture);
 
-  // The shape a later step writes for a chief in a session object of its own: no conversation for a
-  // delivery task to run in (chief.ts).
+  // A record naming no conversation and no home `owner` minted for it: a chief in an object of its
+  // own whose object this `owner` has no record of (chief.ts). One with a home is delivered to that
+  // object instead (test/slack-chief-remote.test.ts).
   const session = "AbCdEfGhIjKlMnOp";
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -667,8 +668,9 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   // No :eyes: on the message and no reply in its thread: it never reached a session.
   expect(posted.map((call) => call.method)).not.toContain("reactions.add");
   expect(replies()).toHaveLength(0);
-  // The logged refusal is the intake's own, with the record it could not deliver to.
-  expect(logged.join("\n")).toContain("chief-record-without-conversation");
+  // The logged refusal is the intake's own, with the record it could not deliver to: no
+  // conversation here, and no object of its own that `owner` recorded a home for either.
+  expect(logged.join("\n")).toContain("chief-record-without-home");
   expect(logged.join("\n")).not.toContain("requires options.conversationId");
 });
 

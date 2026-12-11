@@ -1,0 +1,585 @@
+import { Harness } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { env } from "cloudflare:workers";
+import {
+  SELF,
+  abortAllDurableObjects,
+  createExecutionContext,
+  reset,
+  runInDurableObject,
+} from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { Agent } from "../src/agent";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import { ingress } from "../src/ingress";
+import { homeKey } from "../src/session-home";
+import { SlackChiefThreads } from "../src/slack-chief";
+import { SlackIngress } from "../src/slack-ingress";
+import { Live, Snapshot } from "../src/transcript";
+import { headers, signIn } from "./session";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
+import { mockFetch } from "./titles";
+
+/**
+ * Slack for a chief in an object of its own: `owner` keeps the token and the Slack settings, the
+ * object keeps its receipts and threads, and one RPC carries each admitted event into it.
+ *
+ * Real Durable Objects, the real ingress Worker and its signature check, and the same signed-event
+ * helper test/slack-chief.test.ts uses. Slack and the model are faked at `fetch`.
+ */
+
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+
+/** A Slack event's fields. */
+type Fields = Record<string, Json>;
+
+const signingSecret = "0123456789abcdef0123456789abcdef";
+const botToken = "xoxb-1111-2222-abcdefghijkl";
+const claudeToken = `sk-ant-oat01-${"a".repeat(64)}`;
+const slackEntry = new SlackIngress(createExecutionContext(), env);
+const githubEntry = { fetch: async () => new Response(null, { status: 404 }) };
+
+const profile = {
+  enabled: true,
+  botToken,
+  signingSecret,
+  members: [
+    { slackId: "UOWNER", github: "octocat" },
+    { slackId: "UPARTNER", github: null },
+  ],
+  defaultRepository: null,
+  teamId: "THOME",
+  teamName: "Home",
+  botUserId: "UBOT",
+};
+
+async function sign(body: string, timestamp: number) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(signingSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+
+  const signed = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`v0:${timestamp}:${body}`),
+  );
+
+  return `v0=${Array.from(new Uint8Array(signed), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** One signed Slack event through the real ingress: `status` is what Slack is answered. */
+async function slack(event: Fields, status = 200) {
+  const body = JSON.stringify({ type: "event_callback", team_id: "THOME", event });
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const response = await ingress.request(
+    "https://ingress/slack/events",
+    {
+      method: "POST",
+      headers: {
+        "X-Slack-Request-Timestamp": String(timestamp),
+        "X-Slack-Signature": await sign(body, timestamp),
+      },
+      body,
+    },
+    { INGRESS: githubEntry, SLACK: slackEntry },
+  );
+
+  expect(response.status).toBe(status);
+}
+
+const dm = (ts: string, text: string, extra: Fields = {}, status = 200) =>
+  slack(
+    {
+      type: "message",
+      channel_type: "im",
+      channel: "D0DM",
+      user: "UOWNER",
+      team: "THOME",
+      text,
+      ts,
+      ...extra,
+    },
+    status,
+  );
+
+/** A Claude Messages stream: one text answer. */
+function claude(text: string) {
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: `msg_${crypto.randomUUID()}`,
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    },
+    {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text },
+    },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+type Posted = { method: string; body: Record<string, string> };
+
+/** Fake Slack and Claude, and every URL either was asked for. */
+function fake(answers: string[] = []) {
+  const posted: Posted[] = [];
+  const urls: string[] = [];
+  const bodies: string[] = [];
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    urls.push(`${parsed.hostname}${parsed.pathname}`);
+
+    if (parsed.hostname === "slack.com") {
+      const method = parsed.pathname.slice(5);
+      const body = JSON.parse(String(init?.body ?? "{}"));
+
+      if (method === "users.info")
+        return Response.json({ ok: true, user: { profile: { display_name: "Ada Owner" } } });
+
+      if (method === "conversations.info")
+        return Response.json({ ok: true, channel: { name: "eng" } });
+
+      posted.push({ method, body });
+
+      return Response.json({ ok: true, ts: "9.9" });
+    }
+
+    if (parsed.hostname === "api.anthropic.com") {
+      bodies.push(String(init?.body));
+
+      return claude(answers.shift() ?? "Done");
+    }
+
+    throw new Error(`Unexpected request to ${parsed.hostname}`);
+  });
+
+  const replies = () => posted.filter((call) => call.method === "chat.postMessage");
+
+  return { posted, replies, urls, bodies };
+}
+
+const open = Harness.open;
+let harnesses: Harness[] = [];
+
+beforeEach(async () => {
+  harnesses = [];
+  vi.spyOn(Harness, "open").mockImplementation(async (...args) => {
+    const harness = await open(...args);
+    harnesses.push(harness);
+
+    return harness;
+  });
+  await reset();
+  await signIn();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("slack:profile", profile);
+    await state.storage.put("credential:anthropic", { type: "api_key", key: claudeToken });
+    await state.storage.delete("credential:openai");
+    await state.storage.delete("settings:default-model");
+    await state.storage.delete(CHIEF_KEY);
+  });
+});
+
+afterEach(async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async () => {
+    await harnesses.at(-1)?.close(BACKGROUND_CONTEXT);
+  });
+  await abortAllDurableObjects();
+  vi.restoreAllMocks();
+});
+
+/** The switch this file is behind: a new chief in an object of its own. */
+async function switchChiefOn(also: { web?: boolean } = {}) {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { chief: true, ...also });
+}
+
+/** The chief's record, and the object that hosts it. */
+async function chief() {
+  const record = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
+    state.storage.get<ChiefRecord>(CHIEF_KEY),
+  );
+
+  if (record === undefined) throw new Error("no chief was created");
+
+  const id = asPublicId(record.session);
+
+  return { record, id, home: sessionObjectNameOf(id) };
+}
+
+/** The chief's session snapshot, as the web app reads it. */
+async function chiefSnapshot(id: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+
+  return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(await response.text());
+}
+
+/**
+ * Wait until the chief's run has ended with `answer` in its transcript, and every task it left in
+ * its object's background context has finished: the run-end relay and the reply it starts post
+ * after the run, so a test asserting what was posted must not race them.
+ */
+async function chiefAnswered(id: string, home: string, answer: string) {
+  await expect
+    .poll(
+      async () => {
+        const snapshot = await chiefSnapshot(id);
+
+        const live = Option.getOrUndefined(
+          Schema.decodeUnknownOption(Live)(snapshot.docs["pi.live"]),
+        );
+
+        return (
+          live !== undefined &&
+          live.run === undefined &&
+          snapshot.entries.some((entry) =>
+            (entry.model ?? []).some((message) => JSON.stringify(message.content).includes(answer)),
+          )
+        );
+      },
+      { timeout: 20_000 },
+    )
+    .toBe(true);
+
+  await expect
+    .poll(
+      async () =>
+        runInDurableObject(env.AGENT.getByName(home), async (agent) => {
+          const state = await agent["harness"].inspect(BACKGROUND_CONTEXT);
+
+          return state.tasks.length === 0;
+        }),
+      { timeout: 20_000 },
+    )
+    .toBe(true);
+}
+
+/** The chief's own thread state, in its own object. */
+function threadState(home: string) {
+  return runInDurableObject(env.AGENT.getByName(home), async (agent) =>
+    agent["harness"].snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
+  );
+}
+
+/** Every value the chief's object stores, as text, for the secret scan. */
+async function storedValues(home: string) {
+  return runInDurableObject(env.AGENT.getByName(home), async (_, state) => [
+    ...(await state.storage.list()).entries(),
+  ]);
+}
+
+const turnCount = (bodies: readonly string[]) => bodies.length;
+
+it("delivers a Slack DM to a chief in its own object, and posts its answer there", async () => {
+  await switchChiefOn();
+
+  const { urls, posted, replies, bodies } = fake(["On it."]);
+
+  // The list creates the chief, as it does for the sidebar.
+  const listed = await SELF.fetch("https://worker/api/sessions", { headers });
+  expect(listed.status).toBe(200);
+
+  const { record, id, home } = await chief();
+
+  expect(record.conversation).toBeUndefined();
+
+  await dm("1.1", "hello");
+
+  await chiefAnswered(id, home, "On it.");
+
+  // One turn, in the object.
+  expect(turnCount(bodies)).toBe(1);
+
+  // :eyes: on the message and off again, and the answer in its thread: the same Slack calls main's
+  // chief makes, made by `owner` on the object's behalf.
+  const reactions = posted
+    .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+    .map((call) => `${call.method}:${call.body.name}`);
+
+  expect(reactions).toEqual(["reactions.add:eyes", "reactions.remove:eyes"]);
+
+  const posts = replies().filter((call) => call.method === "chat.postMessage");
+
+  expect(posts).toHaveLength(1);
+  expect(posts[0]?.body).toMatchObject({ channel: "D0DM", thread_ts: "1.1", text: "On it." });
+
+  // The receipt and the thread are the chief's own object's: `owner` holds the settings and nothing
+  // of the delivery.
+  expect(await threadState(home)).toMatchObject({
+    events: { "D0DM:1.1": expect.any(Number) },
+    threads: { "D0DM:1.1": { channel: "D0DM", threadTs: "1.1" } },
+  });
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => [
+      ...(await state.storage.list({ prefix: "slack:" })).keys(),
+    ]),
+  ).toEqual(["slack:profile"]);
+
+  // No token in the object: not in its storage, not in a stored task, not in a URL it asked for.
+  const stored = JSON.stringify(await storedValues(home));
+
+  expect(stored).not.toContain(botToken);
+  expect(stored).not.toContain(signingSecret);
+  expect(urls.every((url) => !url.includes(botToken))).toBe(true);
+}, 90_000);
+
+it("answers a Slack retry, and a second identical delivery, with one turn", async () => {
+  await switchChiefOn();
+
+  const { bodies } = fake(["Once."]);
+  await env.AGENT.getByName("owner").sessions();
+  const { id, home } = await chief();
+
+  await dm("2.2", "hello");
+  await chiefAnswered(id, home, "Once.");
+
+  // Slack retries the same event: the receipt the object wrote with the task answers it.
+  await dm("2.2", "hello");
+
+  const delivery = {
+    event: {
+      kind: "direct_message" as const,
+      channel: "D0DM",
+      ts: "3.3",
+      threadTs: "3.3",
+      user: "UOWNER",
+      text: "again",
+      reply: false,
+      files: [],
+    },
+    sender: { listed: true, noMembers: false, sharedChannel: false },
+  };
+
+  // Two deliveries straight at the object, at once: the commit is the guard, so one is accepted
+  // and the other is the duplicate the first wrote.
+  const answers = await Promise.all([
+    env.AGENT.getByName(home).slackDeliver(delivery),
+    env.AGENT.getByName(home).slackDeliver(delivery),
+  ]);
+
+  expect(answers.map((answer) => answer.status).sort()).toEqual(["accepted", "duplicate"]);
+
+  await chiefAnswered(id, home, "Once.");
+
+  // One turn for the first message: the retry and the duplicate started nothing. (The direct
+  // delivery's own turn is the second.)
+  expect(turnCount(bodies)).toBe(2);
+}, 90_000);
+
+it("refuses a sender the rule refuses, and posts nothing", async () => {
+  await switchChiefOn();
+
+  const { replies, bodies } = fake();
+  await env.AGENT.getByName("owner").sessions();
+  const { home } = await chief();
+
+  // A stranger, whose message starts a new thread: the workspace rule refuses them.
+  await slack({
+    type: "message",
+    channel_type: "im",
+    channel: "D0DM",
+    user: "USTRANGER",
+    team: "THOME",
+    text: "hello",
+    ts: "4.4",
+  });
+
+  expect(turnCount(bodies)).toBe(0);
+  expect(replies()).toEqual([]);
+  expect(await threadState(home)).toBeUndefined();
+}, 60_000);
+
+it("refuses every Slack call from a session that is not the chief, without a request", async () => {
+  // A web session in an object of its own, beside the chief: a caller that knows an id but is not
+  // the chief.
+  await switchChiefOn({ web: true });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", { type: "oauth", access: "openai-access" });
+  });
+
+  const web = await env.AGENT.getByName("owner").createWebSession({ model: "gpt-6-luna" });
+
+  if ("error" in web) throw new Error(web.error);
+
+  await env.AGENT.getByName("owner").sessions();
+
+  const { id, home } = await chief();
+  const other = web.publicId;
+
+  expect(other).not.toBe(id);
+
+  const { posted, urls } = fake();
+  const owner = env.AGENT.getByName("owner");
+
+  const answers = await Promise.all([
+    owner.ownerSlackReply(other, { channel: "D0DM", threadTs: "5.5", text: "hi" }),
+    owner.ownerSlackWorking(other, { channel: "D0DM", ts: "5.5", on: true }),
+    owner.ownerSlackPrepare(other, {
+      kind: "direct_message",
+      channel: "D0DM",
+      ts: "5.5",
+      threadTs: "5.5",
+      user: "UOWNER",
+      text: "hi",
+      reply: false,
+      files: [],
+    }),
+    owner.ownerSlackEnabled(other),
+  ]);
+
+  for (const answer of answers) expect(answer).toEqual({ error: expect.any(String) });
+
+  // Nothing was posted, no reaction was set and no Slack request was made at all.
+  expect(posted).toEqual([]);
+  expect(urls).toEqual([]);
+
+  // The chief itself is granted: the same calls answer with a result for its id.
+  const enabled = await owner.ownerSlackEnabled(id);
+
+  expect(enabled).toEqual({ enabled: true });
+  expect(home).toBe(sessionObjectNameOf(id));
+}, 90_000);
+
+it("never sends the Slack token to a host a message names", async () => {
+  await switchChiefOn();
+
+  const { urls } = fake();
+  await env.AGENT.getByName("owner").sessions();
+
+  const { id } = await chief();
+  const owner = env.AGENT.getByName("owner");
+
+  // A file the object names, on a host that is not Slack: the check main applies refuses it before
+  // a request is made, so nothing is fetched and the token never leaves `owner`.
+  const prepared = await owner.ownerSlackPrepare(id, {
+    kind: "direct_message",
+    channel: "D0DM",
+    ts: "6.6",
+    threadTs: "6.6",
+    user: "UOWNER",
+    text: "look",
+    reply: false,
+    files: [
+      { id: "F1", name: "cat.png", mimetype: "image/png", size: 10, url: "https://evil.example/x" },
+    ],
+  });
+
+  expect("prepared" in prepared).toBe(true);
+  expect(urls).toEqual(["slack.com/api/users.info"]);
+}, 60_000);
+
+it("answers Slack 503 when the object cannot be reached, and the retry is a duplicate", async () => {
+  await switchChiefOn();
+
+  const { replies, bodies } = fake(["Late."]);
+  await env.AGENT.getByName("owner").sessions();
+  const { id, home } = await chief();
+
+  // The object commits the delivery and the answer never reaches `owner`: the state a call cut off
+  // between the two leaves.
+  const lost = vi.spyOn(Agent.prototype, "slackDeliver").mockImplementationOnce(async function (
+    this: Agent,
+    input,
+  ) {
+    await Agent.prototype.slackDeliver.call(this, input);
+
+    throw new Error("the connection to owner was lost");
+  });
+
+  await dm("7.7", "hello", {}, 503);
+
+  lost.mockRestore();
+
+  // Slack retries: the object finds the receipt it wrote and answers duplicate, so one turn ran.
+  await dm("7.7", "hello");
+
+  await chiefAnswered(id, home, "Late.");
+
+  expect(turnCount(bodies)).toBe(1);
+  expect(replies().filter((call) => call.method === "chat.postMessage")).toHaveLength(1);
+}, 90_000);
+
+it("costs owner a handful of reads per Slack event, and writes nothing for it", async () => {
+  await switchChiefOn();
+
+  fake(["Costed."]);
+  await env.AGENT.getByName("owner").sessions();
+
+  const { id, home } = await chief();
+
+  // A first event, so everything an instance reads once (the switch, the model defaults) is read
+  // before this measurement.
+  await dm("8.8", "warm up");
+  await chiefAnswered(id, home, "Costed.");
+
+  const ops = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+
+  await dm("9.9", "hello again");
+  await chiefAnswered(id, home, "Costed.");
+
+  // Nothing of the delivery is written in `owner`: the receipt and the task are the object's. What
+  // `owner` writes is the chief's own facts push after its run, and the list version that follows it
+  // — the two writes any session in an object of its own makes for a run, Slack or not.
+  // SAFETY: every `put` a Durable Object storage spy records is called with a value object.
+  const written = ops.put.mock.calls.flatMap((call) => Object.keys(call[0] as object));
+
+  expect(written.filter((key) => key.startsWith("slack") || key.startsWith("home:"))).toEqual([]);
+  expect(ops.delete.mock.calls).toEqual([]);
+
+  // Reads: the profile main's intake already reads, the chief's `home:`, and one batched record read
+  // per Slack call the object makes (the identity check — prepare, :eyes: on, the post, :eyes: off),
+  // plus the object's borrowed settings. A fixed handful, never proportional to the message.
+  expect(ops.get.mock.calls.length).toBeGreaterThanOrEqual(8);
+  expect(ops.get.mock.calls.length).toBeLessThanOrEqual(16);
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      state.storage.get(homeKey(id)),
+    ),
+  ).toBe(home);
+}, 90_000);

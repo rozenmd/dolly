@@ -156,12 +156,18 @@ import {
 import { followShellJob, shellJobWaitTask } from "./shell-job-wait";
 import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from "./github-inbox";
 import {
+  admitSlack,
   admitSlackToChief,
+  SlackDeliverInput,
   slackChiefReply,
+  slackDeliverDecision,
   slackDelivery,
   slackNotice,
   slackRelay,
   slackThreadKey,
+  type SlackDeliverAnswer,
+  type SlackHost,
+  type SlackPrepared,
   type SlackThread,
 } from "./slack-inbox";
 import { SlackHostService } from "./slack-host";
@@ -183,6 +189,8 @@ import {
   configureSlack,
   postSlackReply,
   readSlackProfile,
+  setSlackReaction,
+  type SlackProfile,
   readPublicBaseUrl,
   rememberPublicBaseUrl,
   removeSlack,
@@ -195,8 +203,10 @@ import {
 import {
   isExternalSlackSender,
   parseSlackEvent,
+  SLACK_CHUNK,
   slackEventSenderTeam,
   slackPromptText,
+  SlackDelivery,
   verifySlackSignature,
 } from "./slack-events";
 import { GitHub, PullOwner, pullOwnerKey, type ExecuteOptions } from "./github";
@@ -888,6 +898,24 @@ const PushedWaiter = Schema.Struct({ id: Schema.String, token: Schema.String });
 const RowPullRefInput = Schema.Struct({
   repository: Schema.String.check(Schema.isMinLength(1)),
   number: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+
+/**
+ * One Slack reply from a chief in an object of its own (`ownerSlackReply`): the thread, and one
+ * already-formatted message. Bounded to a Slack message — every caller chunks its answer before
+ * asking — so a call can never carry text no Slack post could take.
+ */
+const OwnerSlackReplyInput = Schema.Struct({
+  channel: Schema.String.check(Schema.isMinLength(1)),
+  threadTs: Schema.String.check(Schema.isMinLength(1)),
+  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SLACK_CHUNK)),
+});
+
+/** One :eyes: reaction from a chief in an object of its own (`ownerSlackWorking`). */
+const OwnerSlackWorkingInput = Schema.Struct({
+  channel: Schema.String.check(Schema.isMinLength(1)),
+  ts: Schema.String.check(Schema.isMinLength(1)),
+  on: Schema.Boolean,
 });
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
@@ -2460,15 +2488,16 @@ export class Agent extends DurableObject<Env> {
   private readonly mcp: McpConnections;
   private readonly services: Layer.Layer<Account | ChatGPTProtocol | GitHub | GitHubAuth>;
   private readonly slackServices: Layer.Layer<SlackHostService>;
+  /** The Slack host the tasks of THIS object use: `slackHost()` below decides it per object. */
   /** Turns nobody typed in Slack (review handoffs), answered in the session's own thread. */
   private readonly slackNoticeTask = slackNotice({
     reply: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.reply(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     enabled: () =>
       Effect.flatMap(SlackHostService, (host) => host.enabled()).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   private readonly githubTask = githubDelivery({
@@ -2521,30 +2550,30 @@ export class Agent extends DurableObject<Env> {
   private readonly slackTask = slackDelivery({
     prepare: (input) =>
       Effect.flatMap(SlackHostService, (host) => host.prepare(input)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     post: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     working: (input, on) =>
       Effect.flatMap(SlackHostService, (host) => host.working(input, on)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   /** A later answer of the chief, posted in the Slack thread that started the work. */
   private readonly slackReplyTask = slackChiefReply({
     post: (thread, text) =>
       Effect.flatMap(SlackHostService, (host) => host.post(thread, text)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     working: (message, on) =>
       Effect.flatMap(SlackHostService, (host) => host.working(message, on)).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
     enabled: () =>
       Effect.flatMap(SlackHostService, (host) => host.enabled()).pipe(
-        Effect.provide(this.slackServices),
+        Effect.provide(this.slackHost()),
       ),
   });
   private readonly slackRelayTask = slackRelay(this.slackReplyTask);
@@ -13923,11 +13952,373 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The Slack host this object's tasks use. `owner` keeps its own: the chief it hosts makes exactly
+   * the Slack calls main makes, from the same storage and the same token, and pays nothing for a
+   * chief that lives elsewhere. A session object forwards every call to `owner`
+   * (`forwardedSlackHost`): the token and the Slack settings stay in `owner`, and the object holds
+   * only the receipts and the threads of the chief it hosts.
+   */
+  private slackHost(): Layer.Layer<SlackHostService> {
+    if (this.role === "owner") return this.slackServices;
+
+    return Layer.succeed(SlackHostService, this.forwardedSlackHost());
+  }
+
+  /**
+   * A session object's Slack host: every method is one call to `owner` naming this session by the
+   * id it adopted (`this.callerName()`, written at each call site), and `owner` grants it only when
+   * its own `chief:session` names that id and its `home:` record names this object (`slackCaller`).
+   * A chief in an object of its own therefore makes the same Slack calls the chief `owner` hosts
+   * makes — the same thread, the same :eyes:, the same text — and no token, signing secret or member
+   * list is ever in the object.
+   *
+   * A session object that is not the chief answers as it did before this host existed: its calls
+   * fail as "Slack is not configured" — its own storage holds no profile — without reaching `owner`
+   * at all. That is main's behaviour for every session object, unchanged.
+   *
+   * The guarantee, exactly: the id is the object's own adoption record, written at the call site,
+   * and `owner` decides from its own two records. Knowing another session's id is not enough to be
+   * granted anything: `owner` answers for the id the caller IS, never for one it names.
+   */
+  private forwardedSlackHost(): SlackHost {
+    const owner = () => this.env.AGENT.getByName("owner");
+
+    const refuse = (): Effect.Effect<never, OperationError> =>
+      Effect.fail(
+        new OperationError({
+          operation: "slack.profile",
+          message: "Slack is not configured",
+          details: null,
+        }),
+      );
+
+    // Every call below runs only for the object that hosts the chief, and names itself by the id it
+    // adopted: one cached answer for an instance (`hostsChief` reads its metadata once).
+    const asChief = <A, E, R>(
+      run: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | OperationError, R> =>
+      Effect.suspend(() => {
+        const adopted = this.adopted;
+
+        return adopted === undefined
+          ? Effect.succeed<boolean>(false)
+          : Effect.promise<boolean>(() => this.hostsChief(adopted.conversation));
+      }).pipe(
+        Effect.flatMap((chief): Effect.Effect<A, E | OperationError, R> =>
+          chief ? run : refuse(),
+        ),
+      );
+
+    // One owner call whose answer is `{ ok: true }` or `{ error }`: a refusal fails the task, which
+    // is what a Slack failure does too, so the same retry and the same log line apply. The
+    // callbacks are `async` so a Durable Object stub's method type arrives as its plain answer.
+    const call = (operation: string, run: () => PromiseLike<{ ok: true } | { error: string }>) =>
+      attempt(operation, run).pipe(
+        Effect.flatMap((answer): Effect.Effect<void, OperationError> =>
+          "error" in answer
+            ? Effect.fail(new OperationError({ operation, message: answer.error, details: null }))
+            : Effect.void,
+        ),
+      );
+
+    return {
+      prepare: (input) =>
+        asChief(
+          attempt<{ prepared: SlackPrepared } | { error: string }>(
+            "slack.owner.prepare",
+            async () => owner().ownerSlackPrepare(this.callerName(), input),
+          ).pipe(
+            Effect.flatMap((answer): Effect.Effect<SlackPrepared, OperationError> =>
+              "error" in answer
+                ? Effect.fail(
+                    new OperationError({
+                      operation: "slack.owner.prepare",
+                      message: answer.error,
+                      details: null,
+                    }),
+                  )
+                : Effect.succeed(answer.prepared),
+            ),
+          ),
+        ),
+      reply: (thread, text) =>
+        asChief(
+          call("slack.owner.reply", async () =>
+            owner().ownerSlackReply(this.callerName(), { ...thread, text }),
+          ),
+        ),
+      post: (thread, text) =>
+        asChief(
+          call("slack.owner.reply", async () =>
+            owner().ownerSlackReply(this.callerName(), { ...thread, text }),
+          ),
+        ),
+      // The task hands the whole Slack event to `working` (the message it reacts to), so only the two
+      // fields a reaction needs are sent: the channel and the message's own timestamp.
+      working: (message, on) =>
+        asChief(
+          call("slack.owner.working", async () =>
+            owner().ownerSlackWorking(this.callerName(), {
+              channel: message.channel,
+              ts: message.ts,
+              on,
+            }),
+          ),
+        ),
+      // `enabled` never fails on main: an object with no profile answers false. A refused caller
+      // answers the same.
+      enabled: () =>
+        asChief(
+          attempt<{ enabled: boolean } | { error: string }>("slack.owner.enabled", async () =>
+            owner().ownerSlackEnabled(this.callerName()),
+          ).pipe(
+            Effect.map((answer) => !("error" in answer) && answer.enabled),
+            Effect.orElseSucceed((): boolean => false),
+          ),
+        ),
+    };
+  }
+
+  /**
+   * Whether the caller of a Slack RPC is the chief of staff, from `owner`'s own records: the object
+   * that calls is the object `home:<id>` names, and `chief:session` names the same id. One batched
+   * get, and nothing the caller says about itself is read: an id it merely knows names no session.
+   */
+  private async slackCaller(caller: string): Promise<boolean> {
+    const id = parsePublicId(caller);
+
+    if (id === undefined) return false;
+
+    const recorded = await this.ctx.storage.get<unknown>([homeKey(id), CHIEF_KEY]);
+
+    // The caller must be a session of an object of its own that `owner` minted: a `home:` record
+    // naming exactly its object. A missing or rewritten home names no session to grant anything.
+    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
+
+    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
+    return isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id);
+  }
+
+  /** The refusal every Slack RPC answers a caller that is not the chief. */
+  private static readonly SLACK_NOT_THE_CHIEF = "Only the chief of staff's own session may ask.";
+
+  /**
+   * Whether Slack is configured and enabled, as the chief's object sees it (`SlackHost.enabled`).
+   * The object has no profile of its own; this is `owner`'s, read for a caller `slackCaller`
+   * authorises.
+   */
+  async ownerSlackEnabled(caller: string): Promise<{ enabled: boolean } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    return { enabled: profile?.enabled === true };
+  }
+
+  /**
+   * Post one already-formatted Slack message in a thread, for the chief's object
+   * (`SlackHost.reply` / `post`). The text is bounded to one Slack message (`SLACK_CHUNK`): every
+   * caller chunks its answer before posting, and a longer text is refused rather than split here.
+   */
+  async ownerSlackReply(
+    caller: string,
+    thread: { channel: string; threadTs: string; text: string },
+  ): Promise<{ ok: true } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(OwnerSlackReplyInput)(thread));
+
+    if (input === undefined)
+      return { error: "A Slack reply names a channel, a thread and its text." };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    if (profile == null) return { error: "Slack is not configured" };
+
+    // Best effort, as the chief `owner` hosts treats it: a failed post is a task failure, logged
+    // and retried by the task itself, never a second message.
+    await Effect.runPromise(
+      postSlackReply(profile.botToken, input.channel, input.threadTs, input.text),
+    );
+
+    return { ok: true };
+  }
+
+  /** The :eyes: reaction that shows a message was picked up (`SlackHost.working`). */
+  async ownerSlackWorking(
+    caller: string,
+    message: { channel: string; ts: string; on: boolean },
+  ): Promise<{ ok: true } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    const input = Option.getOrUndefined(
+      Schema.decodeUnknownOption(OwnerSlackWorkingInput)(message),
+    );
+
+    if (input === undefined) return { error: "A Slack reaction names a channel and a message." };
+
+    const profile = await Effect.runPromise(readSlackProfile(this.ctx.storage));
+
+    if (profile == null) return { error: "Slack is not configured" };
+
+    await Effect.runPromise(
+      setSlackReaction(profile.botToken, input.channel, input.ts, "eyes", input.on),
+    );
+
+    return { ok: true };
+  }
+
+  /**
+   * Name the sender, download the message's images and build the chief's input (`SlackHost.prepare`),
+   * from `owner`'s token and settings. The file URL is the message's, so it is a value an object
+   * supplies: `downloadSlackFile` — the same check main applies — refuses anything that is not
+   * `https://files.slack.com/` before a request is made, and never follows a redirect.
+   */
+  async ownerSlackPrepare(
+    caller: string,
+    event: SlackDelivery,
+  ): Promise<{ prepared: SlackPrepared } | { error: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.slack");
+
+    if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
+
+    // Decoded at the boundary: this crosses an RPC, and everything in it came from a Slack event.
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SlackDelivery)(event));
+
+    if (input === undefined) return { error: "A Slack message this build cannot read." };
+
+    const prepared = await Effect.runPromise(
+      Effect.flatMap(SlackHostService, (host) => host.prepare(input)).pipe(
+        Effect.provide(this.slackServices),
+      ),
+    );
+
+    return { prepared };
+  }
+
+  /**
+   * Deliver one Slack message to a chief whose record names no conversation: it lives in an object
+   * of its own, so `owner` sends the event there and that object decides and admits it
+   * (`slackDeliver`). One call per admitted event.
+   *
+   * A record whose session has no `home:` names no object: nothing is written and Slack is answered
+   * the retryable error the merged intake answers, so the message is retried once the home lands
+   * (the version skew this leaves with an older `owner`). A call that fails after the object
+   * committed is retried by Slack and answered duplicate by the object's own receipt.
+   */
+  private admitSlackRemotely(
+    profile: SlackProfile,
+    chief: ChiefRecord,
+    parsed: { sharedChannel: boolean },
+    event: SlackDelivery,
+  ) {
+    return Effect.gen({ self: this }, function* () {
+      const home = yield* attempt("slack.home", () => this.homeOf(chief.session));
+
+      if (home === undefined) {
+        yield* Effect.logError({
+          event: "slack_chief_unreachable",
+          reason: "chief-record-without-home",
+          session: chief.session,
+        });
+
+        return yield* Effect.fail(
+          new OperationError({
+            operation: "slack.intake",
+            message: `The chief of staff's session lives in no object of its own: ${chief.session}`,
+            details: { reason: "chief-record-without-home" },
+          }),
+        );
+      }
+
+      const members = slackMembers(profile).map((member) => member.slackId);
+
+      const answer = yield* attempt<SlackDeliverAnswer>("slack.deliver", async () =>
+        this.env.AGENT.getByName(home).slackDeliver({
+          event,
+          sender: {
+            listed: members.includes(event.user),
+            noMembers: members.length === 0,
+            sharedChannel: parsed.sharedChannel,
+          },
+        }),
+      );
+
+      return answer;
+    });
+  }
+
+  /**
+   * Deliver one Slack event to THIS object, when it hosts the chief of staff in an object of its
+   * own: the sender rule (from the facts `owner` holds and the threads here), then the same durable
+   * admission the chief `owner` hosts gets — the receipt and the delivery task in one commit.
+   *
+   * Nothing is written for a duplicate, and nothing for a refused sender; a failure after the
+   * commit surfaces to `owner`, which answers Slack the retryable error, and the retry finds the
+   * receipt and answers duplicate.
+   */
+  async slackDeliver(input: SlackDeliverInput): Promise<SlackDeliverAnswer> {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+    const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(SlackDeliverInput)(input));
+
+    if (adopted === undefined || parsed === undefined)
+      return { status: "refused", reason: "no_session" };
+
+    if (!(await this.hostsChief(adopted.conversation)))
+      return { status: "refused", reason: "not_chief" };
+
+    const threads = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
+
+    const decision = slackDeliverDecision(
+      threads?.threads[slackThreadKey(parsed.event.channel, parsed.event.threadTs)] !== undefined,
+      parsed.sender,
+    );
+
+    if (!decision.ok) {
+      await Effect.runPromise(
+        Effect.logInfo({ event: "slack_sender_refused", reason: decision.reason }),
+      );
+
+      return { status: "refused", reason: decision.reason };
+    }
+
+    // The delivery and the reply run here, on this object's own background context, so the alarm
+    // must be armed before `owner` answers Slack.
+    await Effect.runPromise(this.arm({ active: true }));
+
+    const admitted = await Effect.runPromise(
+      admitSlack(
+        this.harness,
+        this.slackTask,
+        this.slackReplyTask,
+        adopted.conversation,
+        parsed.event,
+      ),
+    );
+
+    return { status: admitted.status };
+  }
+
+  /**
    * The run-end task that posts the chief's answer to the Slack threads its inputs' sources came
    * from, beyond the ones a Slack message in the run already answers. Undefined for any other run.
    */
   private async slackRelayFor(run: RunSummary, id: ConversationId, context: Context) {
-    if (run.reason !== "answer" || !(await this.isChief(id))) return undefined;
+    // `hostsChief`, not `isChief`: a session object hosts the chief with no record of its own here,
+    // and it is the one that has the run to relay (chief.ts).
+    if (run.reason !== "answer" || !(await this.hostsChief(id))) return undefined;
 
     const conversation = await this.harness.conversation(id, context);
 
@@ -14095,6 +14486,29 @@ export class Agent extends DurableObject<Env> {
           return { status: 200 as const };
         }
 
+        const delivery: SlackDelivery = {
+          kind: parsed.kind,
+          channel: event.channel,
+          ts: event.ts,
+          threadTs,
+          user: event.user,
+          text: text.slice(0, 16_384),
+          reply: event.thread_ts !== undefined,
+          files,
+        };
+
+        // A chief in an object of its own: `owner` holds the settings and the token, and the object
+        // holds the threads and the receipts, so the event goes there and that object admits it
+        // (`slackDeliver`). One call, and a refusal by the sender rule is answered 200 here.
+        if (chief.conversation === undefined) {
+          const answer = yield* this.admitSlackRemotely(profile, chief, parsed, delivery);
+
+          if (answer.status === "refused")
+            yield* Effect.logInfo({ event: "slack_sender_refused", reason: answer.reason });
+
+          return { status: 200 as const };
+        }
+
         yield* this.arm({ active: true });
 
         const admitted = yield* admitSlackToChief(
@@ -14102,16 +14516,7 @@ export class Agent extends DurableObject<Env> {
           this.slackTask,
           this.slackReplyTask,
           chief,
-          {
-            kind: parsed.kind,
-            channel: event.channel,
-            ts: event.ts,
-            threadTs,
-            user: event.user,
-            text: text.slice(0, 16_384),
-            reply: event.thread_ts !== undefined,
-            files,
-          },
+          delivery,
         );
 
         // Its delivery runs the chief: its row moves as it would for a web prompt.
