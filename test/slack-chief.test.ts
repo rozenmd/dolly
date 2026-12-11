@@ -624,6 +624,29 @@ it("admits only listed members under the default rule, and never partners or sha
 it("refuses a Slack message when the chief's record names no conversation", async () => {
   const { replies, posted } = fake();
 
+  // What the agent logs while the webhook is answered: the intake's refusal must be its own, typed
+  // and logged, and not a throw from inside task creation (`Tx.createTask() requires …`).
+  const logged: string[] = [];
+
+  const capture = (...args: unknown[]) => {
+    logged.push(
+      args
+        .map((arg) => {
+          if (Schema.is(Schema.String)(arg)) return arg;
+
+          try {
+            return JSON.stringify(arg);
+          } catch {
+            return String(arg);
+          }
+        })
+        .join(" "),
+    );
+  };
+
+  for (const method of ["log", "error", "warn", "info"] as const)
+    vi.spyOn(console, method).mockImplementation(capture);
+
   // The shape a later step writes for a chief in a session object of its own: no conversation for a
   // delivery task to run in (chief.ts).
   const session = "AbCdEfGhIjKlMnOp";
@@ -644,6 +667,9 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   // No :eyes: on the message and no reply in its thread: it never reached a session.
   expect(posted.map((call) => call.method)).not.toContain("reactions.add");
   expect(replies()).toHaveLength(0);
+  // The logged refusal is the intake's own, with the record it could not deliver to.
+  expect(logged.join("\n")).toContain("chief-record-without-conversation");
+  expect(logged.join("\n")).not.toContain("requires options.conversationId");
 });
 
 it("says in the thread when no model is connected", async () => {

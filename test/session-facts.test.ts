@@ -7,6 +7,8 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { mockFetch } from "./titles";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { isLocalConversationId, mintPublicId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import {
@@ -716,3 +718,96 @@ it("builds a chief's delegation row from its own workspace, without the review m
   expect(root).not.toHaveProperty("workspaceId");
   expect(root).not.toHaveProperty("parentId");
 });
+
+/**
+ * The chief reader in the push path (chief.ts, `isChiefSession`): whether a pushed row belongs to a
+ * chief's delegation is decided from the record the push's one batched get already carries, so the
+ * decision adds no storage operation — and a record without a conversation is still the chief's for
+ * its children, exactly as it was when the record always had one.
+ */
+it("decides a chief's child from the record it already read, in one read and no write", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const parentConversation = await conversationOf(parent);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, {
+      session: parent,
+      // SAFETY: `conversationOf` answers the conversation id `owner` stored, a number as text.
+      conversation: Number(parentConversation) as ConversationId,
+    } satisfies ChiefRecord),
+  );
+
+  const push = (publicId: string): SessionFacts => ({
+    publicId,
+    seq: 1,
+    row: {
+      id: publicId,
+      model: "gpt-6-sol",
+      title: "Pushed by the worker",
+      repository: "",
+      updatedAt: Date.now(),
+      // What a read-only worker's own object sets: it cannot see that its parent is the chief.
+      automation: "review",
+    },
+    running: false,
+    at: Date.now(),
+  });
+
+  const first = mintPublicId();
+  const second = mintPublicId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${first}`]: sessionObjectNameOf(first),
+      [remoteParentKey(first)]: parentConversation,
+      [`home:${second}`]: sessionObjectNameOf(second),
+      [remoteParentKey(second)]: parentConversation,
+      "homes:any": true,
+    }),
+  );
+
+  const spy = await runInDurableObject(owner(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+  }));
+
+  spy.get.mockClear();
+  spy.put.mockClear();
+
+  const names = (call: readonly unknown[]) =>
+    Array.isArray(call[0]) ? call[0].map(String) : [String(call[0])];
+
+  const chiefReads = () => spy.get.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
+  const chiefWrites = () => spy.put.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.sessionFacts(push(first))),
+  ).toMatchObject({ stored: true });
+
+  // One read, in the batched get the push already makes; the record is never written back.
+  expect(chiefReads()).toHaveLength(1);
+  expect(Array.isArray(chiefReads()[0]?.[0])).toBe(true);
+  expect(chiefWrites()).toHaveLength(0);
+  // Its delegation is not an automatic review: the marker a read-only worker sets is dropped.
+  expect((await factsOf(first)).row.automation).toBeUndefined();
+
+  // A record with no conversation is still the chief of its children: same one read, same row.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, { session: parent } satisfies ChiefRecord),
+  );
+
+  spy.get.mockClear();
+  spy.put.mockClear();
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.sessionFacts(push(second))),
+  ).toMatchObject({ stored: true });
+
+  expect(chiefReads()).toHaveLength(1);
+  expect(chiefWrites()).toHaveLength(0);
+  expect((await factsOf(second)).row.automation).toBeUndefined();
+}, 30_000);
