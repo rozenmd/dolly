@@ -11,19 +11,22 @@ import {
   projectViews,
   ProjectsAnswer,
   ThreadAnswer,
+  trackerSwitch,
 } from "../src/projects-routes";
 import { headers, signIn } from "./session";
 
 /**
  * The issue tracker's read API (`GET /api/projects…`, src/projects-routes.ts), driven through the
  * Worker entry the way the web app calls it: real Durable Objects and real SQLite storage, the
- * directory named `projects`, one object per project, and the `owner` object that holds the switch.
+ * directory named `projects`, one object per project, and the switch in that directory's own `meta`
+ * table.
  *
  * The routes answer only while the switch is on, and this step ships no route that writes it, so
- * the tests turn it on the way the settings step will — `owner`'s own `setProjects`. Off, nothing
- * under `/api/projects` exists and no `Projects` method is called at all, which is counted on the
- * class prototype (the way test/auth.test.ts counts `Auth` calls): these tests run in one isolate
- * with the Worker's module graph, so a spy sees the call an object makes.
+ * the tests turn it on the way the settings step will — the directory's own `setSettings`. Off,
+ * nothing under `/api/projects` exists, exactly one read-only call reaches the directory per
+ * request and no `project-<CODE>` object is touched at all. Calls are counted on the class
+ * prototype, the way test/auth.test.ts counts `Auth` calls: these tests share the Worker's isolate,
+ * so a spy sees the call an object makes.
  */
 
 const NOW = 1_700_000_000_000;
@@ -55,9 +58,9 @@ function count(sql: SqlStorage, table: string) {
   return sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count;
 }
 
-/** Turn the tracker on the way the settings step will, through `owner`'s own setter. */
+/** Turn the tracker on the way the settings step will, through the directory's own setter. */
 async function trackerOn() {
-  await env.AGENT.getByName("owner").setProjects(true);
+  await directory().setSettings({ enabled: true });
 }
 
 /** One tracker route, signed in as the owner, exactly as the web app calls it. */
@@ -74,10 +77,10 @@ type Body = {
     createdAt: number;
   }[];
   code?: string;
-  issues?: { number: number; key: string; status: string; updatedAt: number }[];
+  issues?: { number: number; code: string; key: string; status: string; updatedAt: number }[];
   counts?: { needsYou: number; inReview: number; done: number; epics: number };
   nextCursor?: string | null;
-  issue?: { number: number; key: string; epicNumber: number | null; title: string };
+  issue?: { number: number; code: string; key: string; epicNumber: number | null; title: string };
   comments?: { id: number; body: string }[];
   pulls?: {
     repository: string;
@@ -104,8 +107,9 @@ async function newProject(code: string, title = `${code} work`) {
 }
 
 async function newIssue(code: string, title: string, at = NOW) {
-  return (await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() }))
-    .issue;
+  return (
+    await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() })
+  ).issue;
 }
 
 beforeEach(signIn);
@@ -114,28 +118,50 @@ beforeEach(signIn);
 // installed for the next test.
 afterEach(() => vi.restoreAllMocks());
 
-it("answers the app's 404, and calls no projects object, while the switch is off", async () => {
-  const spies = [
-    vi.spyOn(Projects.prototype, "listProjects"),
-    vi.spyOn(Projects.prototype, "resolve"),
-    vi.spyOn(Projects.prototype, "listIssues"),
-    vi.spyOn(Projects.prototype, "getIssue"),
-  ];
+it("answers exactly what an unmatched path answers, from one directory call, while the switch is off", async () => {
+  const listProjects = vi.spyOn(Projects.prototype, "listProjects");
+  const settings = vi.spyOn(Projects.prototype, "settings");
+  const resolve = vi.spyOn(Projects.prototype, "resolve");
+  const listIssues = vi.spyOn(Projects.prototype, "listIssues");
+  const getIssue = vi.spyOn(Projects.prototype, "getIssue");
 
-  // Every path under the tracker is the plain 404 while it is off — a bad code included: what is
-  // off validates nothing and can be probed for nothing.
-  for (const path of ["", "/ACME/issues", "/ACME/issues/1", "/ab/issues", "/ACME/issues/0"]) {
+  // What a path the Worker does not know answers: the off answer has to be that, byte for byte, so
+  // nothing about the tracker can be probed while it is off (a bad query included).
+  const unmatched = await SELF.fetch("https://worker/api/no-such-route", { headers });
+  const unmatchedBody = await unmatched.text();
+
+  for (const path of [
+    "",
+    "?archived=yes",
+    "/ACME/issues",
+    "/ACME/issues/1",
+    "/ab/issues",
+    "/ACME/issues/0",
+  ]) {
     const response = await api(path);
 
-    expect(response.status, path).toBe(404);
-    expect(await response.json(), path).toEqual({ error: "Not found" });
+    expect(response.status, path).toBe(unmatched.status);
+    expect(response.statusText, path).toBe(unmatched.statusText);
+    expect(response.headers.get("content-type"), path).toBe(unmatched.headers.get("content-type"));
+    expect(response.headers.get("cache-control"), path).toBe(
+      unmatched.headers.get("cache-control"),
+    );
+    expect(await response.text(), path).toBe(unmatchedBody);
   }
 
-  expect(spies.map((spy) => spy.mock.calls.length)).toEqual([0, 0, 0, 0]);
+  // One read-only call per request: `listProjects` for the list route (it carries the switch too),
+  // `settings` for each issue route. Nothing resolves or reads a project, and nothing writes.
+  expect(listProjects).toHaveBeenCalledTimes(2);
+  expect(settings).toHaveBeenCalledTimes(4);
+  expect([resolve, listIssues, getIssue].map((spy) => spy.mock.calls.length)).toEqual([0, 0, 0]);
 
-  // Nothing was even created: every `Projects` method creates its tables on its first call, so a
-  // directory with no tables is a directory no method of this class was ever called on.
-  expect(await tables("projects")).toEqual([]);
+  // No project object was reached: every method creates an object's tables on its first call, and a
+  // project object's database still has none.
+  expect(await tables(projectObjectName("ACME"))).toEqual([]);
+
+  // The directory's own tables exist (its first read creates them, the only write on a read path)
+  // and hold just the schema version: the switch was not written.
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
 });
 
 it("requires the owner's sign-in on every tracker route", async () => {
@@ -176,10 +202,7 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
   expect((await read("?archived=0")).body.projects?.map((project) => project.code)).toEqual([
     "ACME",
   ]);
-  expect(await read("?archived=yes")).toEqual({
-    status: 400,
-    body: { error: "Expected archived=1" },
-  });
+  expect(await read("?archived=yes")).toEqual({ status: 400, body: { error: "Expected archived=1" } });
 
   // The project's own page starts empty, and its header counts are the project object's answer.
   expect(await read("/ACME/issues")).toEqual({
@@ -202,7 +225,7 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
   ).toEqual(["ACME", "BETA"]);
 });
 
-it("pages issues with its cursor, with no duplicate or lost issue while one is updated", async () => {
+it("pages issues with its cursor, with no duplicate while one is updated between pages", async () => {
   await newProject("ACME");
 
   for (let index = 0; index < 5; index++) await newIssue("ACME", `Issue ${index}`, NOW + index);
@@ -223,7 +246,7 @@ it("pages issues with its cursor, with no duplicate or lost issue while one is u
   expect(() => JSON.parse(cursor)).toThrow();
 
   // An issue the first page already returned gains a comment between the pages: it moves above the
-  // cursor, so the rest of the traversal neither repeats it nor loses an issue below it.
+  // cursor, so the rest of the traversal does not repeat it.
   await projectObject("ACME").addComment(NOW + 100, {
     itemKind: "issue",
     itemNumber: 5,
@@ -262,6 +285,41 @@ it("pages issues with its cursor, with no duplicate or lost issue while one is u
   expect(filtered.body.counts).toEqual({ needsYou: 1, inReview: 4, done: 0, epics: 0 });
 });
 
+it("misses an issue that gains activity between pages, which the next fresh load shows", async () => {
+  await newProject("ACME");
+
+  for (let index = 1; index <= 3; index++) await newIssue("ACME", `Issue ${index}`, NOW + index);
+
+  await trackerOn();
+
+  const first = await read("/ACME/issues?limit=1");
+
+  expect(first.body.issues?.map((issue) => issue.key)).toEqual(["ACME-3"]);
+
+  // Issue 1 is the oldest and still below the cursor: a comment moves it above the cursor, so the
+  // rest of this traversal never returns it. That is the ordering by last activity, and it is the
+  // contract, not a surprise: a traversal is not a snapshot, and a fresh read from the top is what
+  // shows the issue that moved.
+  await projectObject("ACME").addComment(NOW + 100, {
+    itemKind: "issue",
+    itemNumber: 1,
+    body: "Activity",
+    author: "owner",
+    requestId: uuid(),
+  });
+
+  const second = await read(
+    `/ACME/issues?limit=1&cursor=${encodeURIComponent(first.body.nextCursor ?? "")}`,
+  );
+
+  expect(second.body.issues?.map((issue) => issue.key)).toEqual(["ACME-2"]);
+  expect(second.body.nextCursor).toBeNull();
+
+  const fresh = await read("/ACME/issues?limit=1");
+
+  expect(fresh.body.issues?.map((issue) => issue.key)).toEqual(["ACME-1"]);
+});
+
 it("answers 50 issues by default and never more than 100 of them", async () => {
   await newProject("ACME");
 
@@ -288,12 +346,18 @@ it("answers 50 issues by default and never more than 100 of them", async () => {
   expect(byDefault.body.issues?.[0]?.number).toBe(101);
   expect(byDefault.body.nextCursor).toEqual(expect.any(String));
 
-  // A limit past the maximum is clamped rather than refused.
+  // A limit past the maximum is clamped rather than refused, and the 400 for one that is not a
+  // limit at all says so.
   const clamped = await read("/ACME/issues?limit=1000");
 
   expect(clamped.status).toBe(200);
   expect(clamped.body.issues).toHaveLength(100);
   expect(clamped.body.nextCursor).toEqual(expect.any(String));
+
+  expect(await read("/ACME/issues?limit=0")).toEqual({
+    status: 400,
+    body: { error: "Expected a limit of at least 1 (it is clamped at 100)" },
+  });
 });
 
 it("finds a renamed project by its retired code and answers the current one", async () => {
@@ -334,11 +398,72 @@ it("finds a renamed project by its retired code and answers the current one", as
   expect((await read()).body.projects?.map((project) => project.code)).toEqual(["ZENO"]);
 });
 
+it("answers one current code even before a rename is synced to the project object", async () => {
+  await newProject("ACME");
+  await newIssue("ACME", "First issue");
+
+  // The directory has renamed the project; the project object has not applied the second call a
+  // rename makes, so the copy it keeps for display still spells the retired code.
+  await directory().renameProjectCode(NOW + 10, {
+    code: "ACME",
+    newCode: "ZENO",
+    requestId: uuid(),
+  });
+
+  expect(await projectObject("ACME").describe()).toMatchObject({ code: "ACME" });
+
+  await trackerOn();
+
+  // One consistent code: the directory is the authority for what a project is called, so every id
+  // in this answer is built from its code, never from the object's cached one.
+  expect(await read("/ACME/issues")).toEqual({
+    status: 200,
+    body: {
+      code: "ZENO",
+      issues: [expect.objectContaining({ code: "ZENO", key: "ZENO-1" })],
+      counts: { needsYou: 0, inReview: 1, done: 0, epics: 0 },
+      nextCursor: null,
+    },
+  });
+
+  expect(await read("/ACME/issues/1")).toMatchObject({
+    status: 200,
+    body: { code: "ZENO", issue: { code: "ZENO", key: "ZENO-1" } },
+  });
+});
+
+it("keeps an archived project's issues readable, and lists it only when asked", async () => {
+  await newProject("ACME", "Acme work");
+  await newIssue("ACME", "Still here");
+  await directory().archiveProject(NOW, { code: "ACME", requestId: uuid() });
+
+  await trackerOn();
+
+  // The list hides it unless the query asks, and then says it is archived.
+  expect((await read()).body.projects).toEqual([]);
+  expect(await read("?archived=1")).toEqual({
+    status: 200,
+    body: {
+      projects: [
+        { code: "ACME", title: "Acme work", description: null, archived: true, createdAt: NOW },
+      ],
+    },
+  });
+
+  // Its issues stay readable by code: archiving hides a project from the tray, it does not close
+  // the project or its tracker.
+  expect(await read("/ACME/issues")).toMatchObject({
+    status: 200,
+    body: { code: "ACME", issues: [{ key: "ACME-1" }] },
+  });
+  expect((await read("/ACME/issues/1")).status).toBe(200);
+});
+
 it("answers one issue with its comments, its epic number and its linked pulls", async () => {
   await newProject("ACME");
 
-  // An epic is created by a later step; the row is seeded the way that step will write it, with
-  // the number sequence issues and epics share moved past it.
+  // An epic is created by a later step; the row is seeded the way that step will write it, with the
+  // number sequence issues and epics share moved past it.
   await projectObject("ACME").describe();
   await inObject(projectObjectName("ACME"), (sql) => {
     sql.exec(
@@ -390,6 +515,7 @@ it("answers one issue with its comments, its epic number and its linked pulls", 
     title: "The export drops the last row",
   });
   expect(thread.body.comments?.map((comment) => comment.body)).toEqual(["one", "two"]);
+
   // The stored fields come back as they were stored, with no reshaping here.
   expect(thread.body.pulls).toEqual([
     {
@@ -440,7 +566,6 @@ it("refuses bad input with a 400 and a missing project or issue with a 404", asy
     "/ACME/issues/99999999999999999999",
     "/ACME/issues?status=blocked",
     "/ACME/issues?status=needs%20you",
-    "/ACME/issues?limit=0",
     "/ACME/issues?limit=abc",
     "/ACME/issues?limit=1.5",
     "/ACME/issues?cursor=not-a-cursor",
@@ -475,26 +600,39 @@ it("reads without writing: a GET creates no project, issue, comment or request r
 
   await trackerOn();
 
-  const before = {
+  const counts = async () => ({
     projects: await inObject("projects", (sql) => count(sql, "project")),
+    settings: await inObject("projects", (sql) => count(sql, "meta")),
     projectRequests: await inObject(projectObjectName("ACME"), (sql) => count(sql, "request")),
     issues: await inObject(projectObjectName("ACME"), (sql) => count(sql, "issue")),
     comments: await inObject(projectObjectName("ACME"), (sql) => count(sql, "comment")),
-  };
+  });
+
+  const before = await counts();
 
   expect((await read()).status).toBe(200);
   expect((await read("/ACME/issues")).status).toBe(200);
   expect((await read("/ACME/issues/1")).status).toBe(200);
 
-  expect({
-    projects: await inObject("projects", (sql) => count(sql, "project")),
-    projectRequests: await inObject(projectObjectName("ACME"), (sql) => count(sql, "request")),
-    issues: await inObject(projectObjectName("ACME"), (sql) => count(sql, "issue")),
-    comments: await inObject(projectObjectName("ACME"), (sql) => count(sql, "comment")),
-  }).toEqual(before);
+  expect(await counts()).toEqual(before);
 });
 
 it("reads an older answer as the shape it is, and refuses one it cannot read as a 503", async () => {
+  // An object from the build before the switch existed has no `settings` method at all, and a list
+  // answer with no `enabled`: both are OFF, not an error, so the routes answer the unmatched path's
+  // 404 rather than a 503.
+  await expect(trackerSwitch(() => Promise.resolve({}))).resolves.toBe(false);
+  await expect(
+    trackerSwitch(() =>
+      Promise.reject(new Error('The RPC receiver does not implement "settings".')),
+    ),
+  ).resolves.toBe(false);
+  await expect(trackerSwitch(() => Promise.resolve({ enabled: true }))).resolves.toBe(true);
+
+  const olderList = Schema.decodeUnknownOption(ProjectsAnswer)({ projects: [] });
+
+  expect(Option.isSome(olderList) && olderList.value.enabled !== true).toBe(true);
+
   // A step-1 directory's list answer: the fields this route reads, without the `objectName` step 2
   // added, and with an archived row a step-1 directory always listed whatever was asked for.
   const older = {
@@ -517,7 +655,7 @@ it("reads an older answer as the shape it is, and refuses one it cannot read as 
 
   // A page without the counts or the next position, and a thread without the pulls: a field an
   // answer does not carry is read as none, not refused.
-  expect(issuePageViews({ issues: [] })).toEqual({ issues: [], nextCursor: null });
+  expect(issuePageViews({ issues: [] }, "ACME")).toEqual({ issues: [], nextCursor: null });
 
   await newProject("ACME");
 
@@ -529,7 +667,7 @@ it("reads an older answer as the shape it is, and refuses one it cannot read as 
 
   const answered = await projectObject("ACME").getIssue({ number: issue.number });
 
-  expect(issueThreadViews({ issue: answered.issue, comments: answered.comments })).toEqual({
+  expect(issueThreadViews({ issue: answered.issue, comments: answered.comments }, "ACME")).toEqual({
     issue: answered.issue,
     comments: answered.comments,
     pulls: [],
