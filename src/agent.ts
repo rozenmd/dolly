@@ -46,6 +46,7 @@ import {
   Coordination,
   indexSession,
   isWorking,
+  messageNotTaken,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
@@ -516,6 +517,7 @@ import { sessionOriginKey, sessionOriginRecord, type SessionOriginRecord } from 
 import {
   canonicalSessionId,
   isLocalConversationId,
+  isObjectSessionId,
   mintObjectSessionId,
   mintPublicId,
   parsePublicId,
@@ -2433,6 +2435,14 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       ),
     reachesAll: (id) => this.startedFromWeb(id).catch(() => false),
+    // A session `owner` created itself in an object of its own (a web start): `send` asks this on a
+    // miss, so a web-started session here can message one. Only `owner` keeps those records, and a
+    // session object answers nothing — there `reachesAll` reads any adopted conversation as
+    // web-started, and nothing in an object may widen a worker's reach.
+    // The same answer's in-memory half: asked before the sender's own state is read, so a message
+    // that cannot name a session in an object of its own costs no read at all.
+    homedPossible: (id) => this.homedPossible(id),
+    homedTarget: (id) => this.homedTarget(id),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -4863,6 +4873,70 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Whether `id` could name a session `owner` created itself in an object of its own, answered from
+   * memory alone: this deployment has recorded a home (`homes:any` is written with the first one and
+   * never cleared), and `id` has the 16-character shape `mintObjectSessionId` is the only mint of, so
+   * every other id names a session in `owner`. No storage read and no conversation read, so
+   * `Coordination.send` can ask it before it reads the sender's own origin and workspace.
+   *
+   * A session object answers false: it keeps none of those records, and there `reachesAll` reads its
+   * own adopted conversation as web-started (it is `ownerless`, with no GitHub or Slack thread to say
+   * otherwise), so an answer there would let any adopted worker message every session.
+   */
+  private homedPossible(id: string) {
+    if (this.role !== "owner") return false;
+
+    if (this.homesRecorded !== true) return false;
+
+    const publicId = parsePublicId(id);
+
+    return publicId !== undefined && isObjectSessionId(publicId);
+  }
+
+  /**
+   * The session `id` names, when it is one `owner` created itself in an object of its own: the
+   * canonical public id, or undefined. `Coordination.send`'s last rung, for a sender that may reach
+   * every session, so a web-started session here can message a web session that lives in its own
+   * object (the two names `reach` knew before were a local conversation and a remote child of its
+   * own).
+   *
+   * Everything comes from `owner`'s own records, never from the caller: the home it wrote when it
+   * minted the id, the parent a spawn would have recorded, and the origin record of a session it
+   * created itself (`session-origin.ts`). One batched get, the three keys `sessionFacts` reads for
+   * the same question, and no write of any kind: this answer is remembered nowhere.
+   */
+  private async homedTarget(id: string): Promise<string | undefined> {
+    // The gate above, again: this method's answer never depends on the caller having asked it.
+    if (!this.homedPossible(id)) return undefined;
+
+    const publicId = parsePublicId(id);
+
+    if (publicId === undefined) return undefined;
+
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(publicId),
+      remoteParentKey(publicId),
+      sessionOriginKey(publicId),
+    ]);
+
+    const home = recorded.get(homeKey(publicId));
+    const parent = recorded.get(remoteParentKey(publicId));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+    );
+
+    // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
+    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // together mean a later creation path that gains one record without the other still cannot pass.
+    // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
+      return undefined;
+
+    return publicId;
+  }
+
+  /**
    * A child in its own object: hand the message to the object hosting it. `owner` is the directory,
    * so a session object asks it, which forwards to the child and is the only object that decides
    * which object that is.
@@ -5900,6 +5974,28 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Why this session cannot take a message from another session now, or undefined when it can.
+   *
+   * The local message path's own preflight (`Coordination.send`'s `modelUnavailable`): the model the
+   * conversation is on, against the account's connected providers. A read that fails is not a yes —
+   * and its raw operation message is not the sender's answer either — so the sender is told the same
+   * generic refusal a delivery this object cannot take answers (`messageNotTaken`).
+   */
+  private async deliverableModel(conversation: StreamConversation, publicId: string) {
+    try {
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+
+      const agent = await conversation.agent(BACKGROUND_CONTEXT);
+
+      const model = agent.model?.modelId;
+
+      return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
+    } catch {
+      return messageNotTaken(publicId);
+    }
+  }
+
+  /**
    * Deliver a message to this session's adopted conversation from `owner` (a parent's follow-up,
    * or a report). Idempotent on `requestId`: the library admits one input per request id, so a
    * retried delivery doesn't start a second turn.
@@ -5961,6 +6057,29 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (!conversation) return { ok: false as const, error: "The adopted conversation is gone" };
+
+        // A session `owner` created itself has no parent to notice a run that could not start, and
+        // the sender of this message has no task_status or wait_for to read one: it is told the same
+        // refusal the local message path gives a target whose model cannot run (`Coordination.send`'s
+        // `modelUnavailable` preflight), rather than handed a receipt for work the session cannot do.
+        // A spawned worker is unchanged: its parent can ask `task_status` and is told when its run
+        // dies. Not `messageStart`: a message from another session does not switch this session onto
+        // its fallback, exactly as `send_to_session` to a session here does not.
+        //
+        // Only a session's message (`automated` unset). A draft watch's nudge is automation, and its
+        // adapter reads this refusal as `retry`: it would keep the watch on this rung every sweep, so
+        // a stuck draft would never reach the owner's Feed. Automation keeps the path it had.
+        if (
+          adopted.kind === "web" &&
+          adopted.parentPublicId === undefined &&
+          input.automated !== true
+        ) {
+          const unavailable = yield* Effect.promise(() =>
+            this.deliverableModel(conversation, adopted.publicId),
+          );
+
+          if (unavailable) return { ok: false as const, error: unavailable };
+        }
 
         yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
