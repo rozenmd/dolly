@@ -489,7 +489,7 @@ it("keeps a fixed order for issues that share one updated_at, one page at a time
   expect(pages).toEqual(["ACME-3", "ACME-2", "ACME-1"]);
 });
 
-it("never moves an issue's updated_at backwards when a caller's clock is behind", async () => {
+it("never moves updated_at backwards, and leaves done_at at the moment reported", async () => {
   const first = await newIssue("ACME", "Written at 100", NOW + 100);
   const second = await newIssue("ACME", "Written at 50", NOW + 50);
 
@@ -530,6 +530,25 @@ it("never moves an issue's updated_at backwards when a caller's clock is behind"
   });
 
   expect(rest.issues.map((issue) => issue.key)).toEqual([second.issue.key]);
+
+  // `done_at` is deliberately NOT clamped: it is the moment the caller reported the move to
+  // `done`, behind its own activity or not, because nothing orders or pages by it and clamping
+  // would report a moment the transition did not happen.
+  const finished = await projectObject("ACME").updateIssue(NOW + 7, {
+    number: second.issue.number,
+    status: "done",
+    by: "owner",
+    requestId: uuid(),
+  });
+
+  expect(finished.issue).toMatchObject({ status: "done", doneAt: NOW + 7, updatedAt: NOW + 50 });
+
+  // The answer and a later read agree about both instants.
+  await expect(
+    projectObject("ACME").getIssue({ number: second.issue.number }),
+  ).resolves.toMatchObject({
+    issue: { status: "done", doneAt: NOW + 7, updatedAt: NOW + 50 },
+  });
 });
 
 it("orders a traversal by activity, so a commented issue moves above the cursor", async () => {
