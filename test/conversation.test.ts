@@ -2,7 +2,12 @@ import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { configure, InboxDoc, type ConversationId } from "@earendil-works/pi-durable";
+import {
+  CompactionEntry,
+  configure,
+  InboxDoc,
+  type ConversationId,
+} from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -1085,4 +1090,67 @@ it("switches an existing session's model, refusing providers that aren't connect
   expect(both.status).toBe(200);
   await abortAllDurableObjects();
   expect(await current()).toEqual({ model: "claude-opus-5-5", thinkingLevel: "low" });
+});
+
+it("keeps a compaction summary out of the rail's prompt index", async () => {
+  // No provider: every run fails at the model, which is enough to commit each prompt's entry.
+  mockFetch(async () =>
+    Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
+  );
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  const prompts = async () =>
+    (
+      await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
+    ).json<{ prompts: { text: string }[] }>();
+
+  const send = async (content: string) => {
+    const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+    expect(sent.status).toBe(202);
+  };
+
+  await send("First task");
+  await expect.poll(async () => (await prompts()).prompts.length).toBe(1);
+
+  // A compaction summary is Pi's user-role message nobody typed: it must not become a prompt.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversationId, {
+        kind: CompactionEntry.kind,
+        model: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier: the sample dashboard's totals card.\n</summary>",
+              },
+            ],
+            timestamp: Date.now(),
+          },
+        ],
+        data: { reason: "threshold" },
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await send("Second task");
+  await expect
+    .poll(async () => (await prompts()).prompts.map((prompt) => prompt.text))
+    .toEqual(["First task", "Second task"]);
+
+  const body = await (
+    await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
+  ).text();
+
+  expect(body).not.toContain("compacted into the following summary");
 });

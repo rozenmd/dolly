@@ -8,6 +8,7 @@ import type {
   EntryRecord,
 } from "@earendil-works/pi-durable";
 import { parseFilesNote } from "./attachment-files";
+import { COMPACTION_ENTRY_KIND } from "./compaction-summary";
 import { parseDocumentBlock } from "./document-block";
 
 /** Pi's default window size: a fresh view holds the newest 50 entries. */
@@ -154,8 +155,11 @@ export async function promptIndex(
     );
 
     for (const entry of page.items) {
+      // A compaction summary is a user-role message nobody typed: not a prompt, so not a rail mark.
+      const compaction = entry.kind === COMPACTION_ENTRY_KIND;
+
       for (const [index, message] of (entry.model ?? []).entries()) {
-        if (message.role === "user") {
+        if (message.role === "user" && !compaction) {
           close();
 
           if (entry.id > through) break scan;

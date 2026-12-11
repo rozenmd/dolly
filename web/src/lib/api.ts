@@ -17,6 +17,7 @@ import { parseCiWaitMessage, type CiWaitOutcome } from "../../../src/ci-wait-mes
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
 import { slackMessageBody } from "../../../src/slack-message";
 import { stepDetail } from "../../../src/tool-activity";
+import { COMPACTION_ENTRY_KIND, summaryText } from "../../../src/compaction-summary";
 import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
 
@@ -192,6 +193,11 @@ export type TurnItem =
 
 export type Turn = {
   id: string;
+  /**
+   * A compaction summary at its place in the transcript: a notice, not the owner's message. Nobody
+   * typed it, so it is no prompt, no rail mark and nothing to send again.
+   */
+  compaction?: { id: string; text: string; at?: number };
   prompt?: {
     text: string;
     at?: number;
@@ -331,6 +337,31 @@ function lastQuestion(turn: Turn, asked: Map<string, string>) {
   }
 
   return undefined;
+}
+
+/**
+ * The summary a compaction entry holds, when it has Pi's shape: one user message carrying it.
+ * Anything else (no message, or a message of another role) is left to the ordinary mapping, so an
+ * odd entry still shows rather than vanishing.
+ */
+function compactionSummary(
+  entry: (typeof Snapshot.Type)["entries"][number],
+): Turn["compaction"] | undefined {
+  if (entry.kind !== COMPACTION_ENTRY_KIND) return undefined;
+
+  const [message, ...rest] = entry.model ?? [];
+
+  if (rest.length > 0 || message?.role !== "user") return undefined;
+
+  const text = summaryText(messageText(message));
+
+  if (!text.trim()) return undefined;
+
+  const summary: NonNullable<Turn["compaction"]> = { id: String(entry.id), text };
+
+  if (message.timestamp !== undefined) summary.at = message.timestamp;
+
+  return summary;
 }
 
 /** Groups a flat Pi transcript into prompt/response turns, folding tool calls into steps. */
@@ -581,8 +612,13 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         text: notice.text,
       });
 
-    for (const [index, message] of (entry.model ?? []).entries())
-      add(message, `${entry.id}-${index}`);
+    const compaction = compactionSummary(entry);
+
+    if (compaction)
+      turns.push({ id: `${entry.id}-0`, compaction, items: [], steps: 0, running: false });
+    else
+      for (const [index, message] of (entry.model ?? []).entries())
+        add(message, `${entry.id}-${index}`);
     const turn = turns.at(-1);
 
     // A Slack message to the chief: labelled with its sender and place, shown without its header.

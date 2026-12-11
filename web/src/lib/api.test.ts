@@ -6,6 +6,8 @@ import { sessionWaitMessage } from "../../../src/ci-wait-message";
 import { INTERRUPT_NOTE_BLOCK } from "../../../src/interrupt-message";
 import { readSessions, Snapshot, turnsFromSnapshot, sessionBody, queueFromSnapshot } from "./api";
 import { spawnedThreadId } from "./session-threads";
+import { pendingSends } from "./pending-sends";
+import { railMarks } from "./turn-rail";
 
 /** What ask_owner returns in these fixtures (src/session-status.ts's AskResult). */
 type AskResult = { ok: boolean; question?: string; error?: string };
@@ -903,6 +905,136 @@ describe("session transcript", () => {
 
     expect(turn?.running).toBe(true);
     expect(turn?.answer).toEqual({ id: "2-0-0", text: "Long" });
+  });
+});
+
+describe("compaction summaries", () => {
+  const summary = (id: number, text: string, timestamp = id) => ({
+    id,
+    kind: "pi.compaction",
+    model: [{ role: "user", content: [{ type: "text", text }], timestamp }],
+  });
+
+  const wrapped = (body: string) =>
+    `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${body}\n</summary>`;
+
+  const transcript = (entries: unknown[]) =>
+    Schema.decodeUnknownSync(Snapshot)({ entries, docs: {} });
+
+  it("shows a summary as a notice in its place, never as the owner's prompt", () => {
+    const turns = turnsFromSnapshot(
+      transcript([
+        summary(1, wrapped("## Goal\nShip the sample dashboard.")),
+        {
+          id: 2,
+          kind: "pi.user",
+          model: [{ role: "user", content: "Next task", timestamp: 2 }],
+        },
+        { id: 3, kind: "pi.assistant", model: [{ role: "assistant", content: "Done" }] },
+      ]),
+    );
+
+    // The notice keeps the entry's place in the transcript, and carries the summary alone.
+    expect(turns[0]).toEqual({
+      id: "1-0",
+      compaction: { id: "1", text: "## Goal\nShip the sample dashboard.", at: 1 },
+      items: [],
+      steps: 0,
+      running: false,
+    });
+    expect(turns[0]?.prompt).toBeUndefined();
+    expect(turns[1]?.prompt).toEqual({ text: "Next task", at: 2 });
+
+    // Not the owner's: no rail mark (nothing to jump to, nothing to show in the list).
+    expect(railMarks(turns)).toEqual([
+      expect.objectContaining({ id: "2-0", preview: "Next task" }),
+    ]);
+
+    // Nor a prompt a pending send can settle against, and never one it matches by its text.
+    const sending = (content: string, after: number) => ({
+      requestId: content,
+      session: "s",
+      content,
+      attachments: [],
+      after,
+    });
+
+    expect(pendingSends([sending("Next task", 1)], "s", turns, [])).toEqual([]);
+    expect(
+      pendingSends([sending("## Goal\nShip the sample dashboard.", 1)], "s", turns, []),
+    ).toHaveLength(1);
+  });
+
+  it("strips the lead-in and the wrapper, and shows a summary stored without them as it stands", () => {
+    const [wrappedTurn, bareTurn, leadInTurn] = turnsFromSnapshot(
+      transcript([
+        summary(1, wrapped("Plain summary")),
+        summary(2, "Plain summary"),
+        summary(
+          3,
+          "The conversation history before this point was compacted into the following summary: Plain summary",
+        ),
+      ]),
+    );
+
+    expect(wrappedTurn?.compaction?.text).toBe("Plain summary");
+    expect(bareTurn?.compaction?.text).toBe("Plain summary");
+    expect(leadInTurn?.compaction?.text).toBe(" Plain summary");
+  });
+
+  it("leaves a transcript without a compaction entry exactly as it was", () => {
+    expect(
+      turnsFromSnapshot(
+        transcript([
+          {
+            id: 1,
+            kind: "pi.user",
+            model: [{ role: "user", content: "Explain the build", timestamp: 1 }],
+          },
+          {
+            id: 2,
+            kind: "pi.assistant",
+            model: [{ role: "assistant", content: "It bundles the app.", timestamp: 2 }],
+          },
+        ]),
+      ),
+    ).toEqual([
+      {
+        id: "1-0",
+        prompt: { text: "Explain the build", at: 1 },
+        items: [],
+        steps: 0,
+        running: false,
+        startedAt: 2,
+        endedAt: 2,
+        answer: { id: "2-0", text: "It bundles the app." },
+      },
+    ]);
+  });
+
+  it("falls back to today's rendering for a compaction entry it cannot read", () => {
+    const [assistantEntry, emptyEntry] = turnsFromSnapshot(
+      transcript([
+        {
+          id: 1,
+          kind: "pi.compaction",
+          model: [{ role: "assistant", content: [{ type: "text", text: "Not a summary" }] }],
+        },
+        {
+          id: 2,
+          kind: "pi.compaction",
+          model: [{ role: "user", content: [{ type: "text", text: "" }], timestamp: 2 }],
+        },
+      ]),
+    );
+
+    // An entry whose message is not the summary is mapped as it always was: shown, not dropped.
+    expect(assistantEntry?.compaction).toBeUndefined();
+    expect(assistantEntry?.answer).toEqual({ id: "1-0-0", text: "Not a summary" });
+
+    // An empty summary is still a user-role message, so it keeps today's (empty) prompt.
+    expect(emptyEntry?.compaction).toBeUndefined();
+    expect(emptyEntry?.prompt).toEqual({ text: "", at: 2 });
   });
 });
 
